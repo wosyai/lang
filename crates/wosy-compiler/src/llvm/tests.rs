@@ -156,10 +156,10 @@ if (witness()!=4) { core.system_panic(); };
             emit_scalar_build_single_module_llvm(&build).unwrap().to_text(),
             emit_scalar_build_project_llvm(&build).unwrap().to_text(),
         ] {
-            assert!(text.contains("extractvalue { ptr, i64 }"), "{text}");
+            assert!(text.contains("extractvalue { ptr, i64, ptr, ptr, ptr }"), "{text}");
             assert!(text.contains("call void @__wosy_std_check_index_in_extent(i64 "), "{text}");
             assert!(text.lines().any(|line| line.starts_with("define i64 @") && line.contains("()")), "{text}");
-            assert!(text.contains("store { ptr, i64 } zeroinitializer"), "{text}");
+            assert!(text.contains("store { ptr, i64, ptr, ptr, ptr } zeroinitializer"), "{text}");
         }
     }
 }
@@ -2824,7 +2824,7 @@ fn checked_core_free_releases_backing_once_and_preserves_raw_abi_on_both_targets
             let checked = &llvm[llvm.find(&format!("@{checked_name}(")).unwrap()..];
             let checked = &checked[..checked.find("\n}").unwrap()];
             assert!(
-                checked.contains("%checked_release_descriptor = load { ptr, i64 }, ptr %bytes"),
+                checked.contains("%checked_release_descriptor = load { ptr, i64, ptr, ptr, ptr }, ptr %bytes"),
                 "{llvm}"
             );
             assert!(
@@ -2888,8 +2888,8 @@ fn checked_core_free_selects_joined_owner_without_freeing_other_allocation() {
                 2,
                 "{llvm}"
             );
-            assert!(llvm.contains("load { ptr, i64 }, ptr %first"), "{llvm}");
-            assert!(llvm.contains("load { ptr, i64 }, ptr %second"), "{llvm}");
+            assert!(llvm.contains("load { ptr, i64, ptr, ptr, ptr }, ptr %first"), "{llvm}");
+            assert!(llvm.contains("load { ptr, i64, ptr, ptr, ptr }, ptr %second"), "{llvm}");
             assert_eq!(
                 llvm.matches("call void @__wosy_core_free(ptr %checked_release_backing")
                     .count(),
@@ -3001,7 +3001,7 @@ fn joined_projections_of_one_owner_apply_each_core_effect_once() {
             );
             assert_eq!(
                 bodies[1]
-                    .lines().filter(|line| line.contains("insertvalue { ptr, i64 } zeroinitializer, ptr %raw"))
+                    .lines().filter(|line| line.contains("insertvalue { ptr, i64, ptr, ptr, ptr } zeroinitializer, ptr %raw"))
                     .count(),
                 1,
                 "{llvm}"
@@ -3009,7 +3009,7 @@ fn joined_projections_of_one_owner_apply_each_core_effect_once() {
             assert_eq!(
                 bodies[1]
                     .lines()
-                    .filter(|line| line.contains("insertvalue { ptr, i64 }") && line.ends_with(", 1"))
+                    .filter(|line| line.contains("insertvalue { ptr, i64, ptr, ptr, ptr }") && line.ends_with(", 1"))
                     .count(),
                 2,
                 "{llvm}"
@@ -3384,12 +3384,12 @@ fn emits_typed_invalidation_and_rebind_effects_in_both_pipelines_and_targets() {
             assert!(!discard.contains("@core.invalidate"), "{llvm}");
             let replace = &llvm[llvm.find(&format!("@{replace_name}(")).unwrap()..];
             let replace = &replace[..replace.find("\n}").unwrap()];
-            assert!(replace.contains("%bytes = alloca { ptr, i64 }"), "{llvm}");
+            assert!(replace.contains("%bytes = alloca { ptr, i64, ptr, ptr, ptr }"), "{llvm}");
             assert!(!replace.contains("inttoptr"), "{llvm}");
-            assert!(replace.contains("insertvalue { ptr, i64 } zeroinitializer, ptr %raw5, 0"), "{llvm}");
+            assert!(replace.contains("insertvalue { ptr, i64, ptr, ptr, ptr } zeroinitializer, ptr %raw5, 0"), "{llvm}");
             assert!(replace.contains("i64 %next6, 1"), "{llvm}");
-            assert!(replace.lines().any(|line| line.contains("store { ptr, i64 } %array_extent") && line.contains(", ptr %bytes,")), "{llvm}");
-            assert!(replace.contains("load { ptr, i64 }, ptr %bytes"), "{llvm}");
+            assert!(replace.lines().any(|line| line.contains("store { ptr, i64, ptr, ptr, ptr } %array_extent") && line.contains(", ptr %bytes,")), "{llvm}");
+            assert!(replace.contains("load { ptr, i64, ptr, ptr, ptr }, ptr %bytes"), "{llvm}");
             assert!(!replace.contains("@core.rebind"), "{llvm}");
         }
     }
@@ -4092,7 +4092,7 @@ fn publishes_runtime_array_storage_for_ordinary_module_calls_before_root_cleanup
             };
             let entry = body("define i32 @main()");
             let allocation = entry.find("call ptr @__wosy_core_alloc").unwrap();
-            let publication = entry.lines().find(|line| line.contains("store { ptr, i64 } %array_extent") && line.contains(&format!(", ptr @{global},"))).and_then(|line| entry.find(line)).unwrap();
+            let publication = entry.lines().find(|line| line.contains("store { ptr, i64, ptr, ptr, ptr } %array_extent") && line.contains(&format!(", ptr @{global},"))).and_then(|line| entry.find(line)).unwrap();
             let first_write = entry.find("store i8 7").unwrap();
             let first_read = entry.find(&format!("call i8 @{read}()")).unwrap();
             let write_call = entry.find(&format!("call void @{write}(i8 9)")).unwrap();
@@ -4105,7 +4105,7 @@ fn publishes_runtime_array_storage_for_ordinary_module_calls_before_root_cleanup
             for name in [read, write] {
                 let definition = text.lines().find(|line| line.starts_with("define ")
                     && line.contains(&format!("@{name}("))).unwrap();
-                assert!(body(definition).contains(&format!("load {{ ptr, i64 }}, ptr @{global}")), "{text}");
+                assert!(body(definition).contains(&format!("load {{ ptr, i64, ptr, ptr, ptr }}, ptr @{global}")), "{text}");
             }
         }
     }
@@ -4287,7 +4287,7 @@ fn runtime_array_group_captures_previous_releases_before_installs_on_both_routes
                         .iter()
                         .enumerate()
                         .filter(|(_, line)| {
-                            line.contains("store { ptr, i64 } ") && line.contains(&format!(", ptr {slot},"))
+                            line.contains("store { ptr, i64, ptr, ptr, ptr } ") && line.contains(&format!(", ptr {slot},"))
                         })
                         .last()
                         .unwrap_or_else(|| {
@@ -4302,7 +4302,7 @@ fn runtime_array_group_captures_previous_releases_before_installs_on_both_routes
                     .filter(|(index, line)| {
                         *index < installs[0]
                             && (line.contains("runtime_array_owner") || line.contains("global_runtime_array_previous"))
-                            && line.contains(" = load { ptr, i64 },")
+                            && line.contains(" = load { ptr, i64, ptr, ptr, ptr },")
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(captures.len(), expected_previous, "{case} {route}: {llvm}");
@@ -4339,7 +4339,7 @@ fn runtime_array_group_captures_previous_releases_before_installs_on_both_routes
                     assert!(index < first_release, "{case} {route}: {llvm}");
                     let descriptor = line.split_whitespace().next().unwrap();
                     let (extract_index, extract) = lines.iter().enumerate().find(|(_, line)|
-                        line.contains(&format!("extractvalue {{ ptr, i64 }} {descriptor}, 0")))
+                        line.contains(&format!("extractvalue {{ ptr, i64, ptr, ptr, ptr }} {descriptor}, 0")))
                         .expect("extract the previous allocation's data pointer");
                     assert!(index < extract_index && extract_index < first_release, "{case} {route}: {llvm}");
                     let pointer = extract.split_whitespace().next().unwrap();
@@ -4365,7 +4365,7 @@ fn runtime_array_group_captures_previous_releases_before_installs_on_both_routes
                         .filter(|(index, line)| {
                             *index > installs[1]
                                 && line.contains("runtime_array_owner")
-                                && line.contains(&format!("load {{ ptr, i64 }}, ptr {slot},"))
+                                && line.contains(&format!("load {{ ptr, i64, ptr, ptr, ptr }}, ptr {slot},"))
                         })
                         .collect::<Vec<_>>();
                     assert_eq!(
@@ -4375,7 +4375,7 @@ fn runtime_array_group_captures_previous_releases_before_installs_on_both_routes
                     );
                     let descriptor = remaining[0].1.split_whitespace().next().unwrap();
                     let pointer = lines.iter().skip(remaining[0].0 + 1)
-                        .find(|line| line.contains(&format!("extractvalue {{ ptr, i64 }} {descriptor}, 0")))
+                        .find(|line| line.contains(&format!("extractvalue {{ ptr, i64, ptr, ptr, ptr }} {descriptor}, 0")))
                         .expect("extract the scope owner's data pointer")
                         .split_whitespace().next().unwrap();
                     assert_eq!(
@@ -4393,7 +4393,7 @@ fn runtime_array_group_captures_previous_releases_before_installs_on_both_routes
                         !lines[..installs[0]]
                             .iter()
                             .any(|line| line.contains("runtime_array_owner")
-                                && line.contains(&format!("load {{ ptr, i64 }}, ptr {},", slots[1]))),
+                                && line.contains(&format!("load {{ ptr, i64, ptr, ptr, ptr }}, ptr {},", slots[1]))),
                         "transferred right released: {llvm}"
                     );
                 }
@@ -7402,7 +7402,7 @@ fn releases_same_named_top_level_runtime_arrays_per_project_module() {
             let read = project_function_name(source, "read");
             assert!(
                 text.lines().any(|line| {
-                    line.contains("store { ptr, i64 } %") && line.contains(&format!("ptr @{global}"))
+                    line.contains("store { ptr, i64, ptr, ptr, ptr } %") && line.contains(&format!("ptr @{global}"))
                 }),
                 "{text}"
             );
@@ -7414,7 +7414,7 @@ fn releases_same_named_top_level_runtime_arrays_per_project_module() {
                 .next()
                 .expect("read function body");
             let load = body
-                .find(&format!("load {{ ptr, i64 }}, ptr @{global}"))
+                .find(&format!("load {{ ptr, i64, ptr, ptr, ptr }}, ptr @{global}"))
                 .expect("global pointer load");
             let gep = body.find("getelementptr inbounds i8").expect("indexed GEP");
             assert!(load < gep, "{body}");
@@ -10038,7 +10038,7 @@ unit() use_discard = fn { u8[] values = [1, 2]; discard(values, 7); };
 }").unwrap().0;
                 assert_eq!(body.matches("call void @__wosy_core_free").count(), 1, "{symbol}: {body}");
                 if is_caller {
-                    let clear = body.find("store { ptr, i64 } zeroinitializer")
+                    let clear = body.find("store { ptr, i64, ptr, ptr, ptr } zeroinitializer")
                         .expect("moving the argument clears its source descriptor");
                     let call = body.find(&format!("call void @{discard}("))
                         .expect("caller passes the owned argument");
@@ -10106,7 +10106,7 @@ u64(bool) count = fn(short) { u8[] values = make(short); core.array_len(&values)
                     llvm.split_once(definition).unwrap().1.split_once("\n}").unwrap().0
                 };
                 let make = body(&make);
-                assert!(make.contains("phi { ptr, i64 }"), "{make}");
+                assert!(make.contains("phi { ptr, i64, ptr, ptr, ptr }"), "{make}");
                 assert!(make.contains("i64 2, 1") && make.contains("i64 3, 1"), "{make}");
                 assert_eq!(make.matches("call ptr @__wosy_core_alloc").count(), 2, "{make}");
                 assert!(!make.contains("call void @__wosy_core_free"), "{make}");
@@ -10172,7 +10172,7 @@ u64() moved_count = fn { u8[] values = [1, 2]; count(values) };
             };
             assert_eq!(body(&symbols[0]).matches("call void @__wosy_core_free").count(), 1, "{llvm}");
             assert!(body(&symbols[1]).contains("i64 3, 1"), "{llvm}");
-            assert!(body(&symbols[2]).contains("store { ptr, i64 } zeroinitializer"), "{llvm}");
+            assert!(body(&symbols[2]).contains("store { ptr, i64, ptr, ptr, ptr } zeroinitializer"), "{llvm}");
         }
     }
 }
@@ -10202,7 +10202,7 @@ u64() measure = fn {
             let body = llvm.split_once(definition).unwrap().1.split_once("\n}").unwrap().0;
             let capture = body.find("runtime_array_field_previous = load").expect("captured old descriptor");
             let release = body.find("call void @__wosy_core_free").expect("retired old data");
-            let install = body.rfind("store { ptr, i64 }").expect("installed replacement");
+            let install = body.rfind("store { ptr, i64, ptr, ptr, ptr }").expect("installed replacement");
             assert!(capture < release && release < install, "{body}");
         }
     }
@@ -10226,7 +10226,7 @@ u64() measure = fn {
         for llvm in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
             let llvm = llvm.expect("fixed array ownership transfer").to_text();
             assert!(llvm.contains("array.owner.place"), "{llvm}");
-            assert!(llvm.lines().any(|line| line.contains("store { ptr, i64 } zeroinitializer") && line.contains("%values")), "{llvm}");
+            assert!(llvm.lines().any(|line| line.contains("store { ptr, i64, ptr, ptr, ptr } zeroinitializer") && line.contains("%values")), "{llvm}");
         }
     }
 }
@@ -10496,7 +10496,7 @@ if (global_count != 9 || global_factor != 2.5 || collect(global_choice) != 12 ||
             let llvm = emitted.expect("lower startup and local assignments").to_text();
             assert!(llvm.contains("switch i32"));
             assert!(llvm.contains("%match.results = phi") || llvm.contains("match.results"));
-            assert!(llvm.contains("phi { { ptr, i64 }, i64 }"), "{llvm}");
+            assert!(llvm.contains("phi { { ptr, i64, ptr, ptr, ptr }, i64 }"), "{llvm}");
         }
     }
 }
@@ -11417,7 +11417,7 @@ u8(Data) inspect = fn(sample) {
         assert!(build.diagnostics().is_empty(), "{target_layout:?}: {:?}", build.diagnostics());
         for emitted in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
             let llvm = emitted.expect("the selected array must keep the actual backing owner").to_text();
-            assert!(llvm.contains("phi { ptr, i64 }"), "{llvm}");
+            assert!(llvm.contains("phi { ptr, i64, ptr, ptr, ptr }"), "{llvm}");
             assert!(llvm.lines().any(|line| line.contains("runtime_array_owner") && line.contains("load") && line.contains("ptr %selected")), "{llvm}");
         }
     }
@@ -11728,7 +11728,7 @@ if (output[0] != 11 || read_values(fixed) != 22) {
         ] {
             let ir = emitted.expect("indirect runtime-array transfers emit").to_text();
             // Array lengths are u64 in the package ABI, even on WASM32.
-            let descriptor = "{ ptr, i64 }";
+            let descriptor = "{ ptr, i64, ptr, ptr, ptr }";
             assert!(ir.contains(&format!("call {descriptor} %callable_code")), "{ir}");
             assert!(ir.lines().any(|line| line.contains("call i8 %callable_code")
                 && line.contains(descriptor)), "{ir}");
@@ -11757,7 +11757,7 @@ if (read_values(packet.bytes) != 12 || packet.bytes[0] != 11) {
         ] {
             let ir = emitted.expect("fixed member must widen before the call").to_text();
             assert!(ir.lines().any(|line| line.contains("call i8 %callable_code")
-                && line.contains("{ ptr, i64 }")), "{ir}");
+                && line.contains("{ ptr, i64, ptr, ptr, ptr }")), "{ir}");
         }
     }
 }
@@ -11815,7 +11815,7 @@ if (select(make()) != 12 || select(make_value()) != 12) {
         ] {
             let ir = emitted.expect("fixed call values widen before indirect dispatch").to_text();
             assert_eq!(ir.lines().filter(|line| line.contains("call i8 %callable_code")
-                && line.contains("{ ptr, i64 }")).count(), 2, "{ir}");
+                && line.contains("{ ptr, i64, ptr, ptr, ptr }")).count(), 2, "{ir}");
         }
     }
 }
@@ -11913,7 +11913,7 @@ if (apply(inputs.source) != 22 || inputs.source[0] != 21) { core.system_panic();
         let llvm = emit_scalar_build_project_llvm(&build)
             .expect("imported fixed values widen after exact source resolution").to_text();
         assert!(llvm.lines().any(|line| line.contains("call i8 %callable_code")
-            && line.contains("{ ptr, i64 }")), "{llvm}");
+            && line.contains("{ ptr, i64, ptr, ptr, ptr }")), "{llvm}");
     }
 }
 
@@ -12096,6 +12096,32 @@ if (first != 3 || second != 5 || third != 8 || fourth != 13) {
             let ir = result.expect("lower the returned callable and its separate outputs").to_text();
             let invocations = ir.lines().filter(|line| line.contains("call ") && line.contains("%callable_code")).count();
             assert_eq!(invocations, 3, "{ir}");
+        }
+    }
+}
+
+#[test]
+fn ordered_allocator_selection_carries_real_release_descriptor_in_both_pipelines() {
+    let cases = [
+        include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array.w"),
+        include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-explicit.w"),
+        include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-returned-explicit.w"),
+        include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-initialized.w"),
+        include_str!("../../../../tests/fixtures/build/generic_call_reservations/named-array-captured.w"),
+    ];
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for source in cases {
+            let prepared = prepare_initializer_test(source, target);
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            for emitted in [
+                emit_scalar_build_single_module_llvm(&build),
+                emit_scalar_build_project_llvm(&build),
+            ] {
+                let ir = emitted.expect("lower the selected allocator and release receipt").to_text();
+                assert!(ir.contains("allocation_instance") && ir.contains("array_release_code"), "{ir}");
+                assert!(ir.contains("__wosy_allocator_drop_owned_view"), "{ir}");
+            }
         }
     }
 }

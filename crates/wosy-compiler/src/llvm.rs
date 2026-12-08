@@ -2245,6 +2245,10 @@ fn emit_binding_value<'ctx, 'module>(
             &binding.output_sequence, expression::ExpressionPath::Single);
     }
     if binding.output_sequence.outputs.len() == 1 {
+        if let Some(allocator) = binding.receivers.first().and_then(|receiver| receiver.allocator.as_ref()) {
+            return expression::emit_contextual_runtime_array_for(context, state, &binding.value, &binding.declared_type,
+                expression::ExpressionPath::Single, ownership::select_array_allocator(state, Some(allocator))?);
+        }
         return emit_typed_expression(context, state, &binding.value, &binding.declared_type);
     }
     match binding.output_origin {
@@ -2261,7 +2265,12 @@ fn emit_binding_value<'ctx, 'module>(
                     else {
                         unreachable!("independent binding output evaluates its source");
                     };
-                    emit_typed_expression(context, state, expression, &output.ty)
+                    if let Some(allocator) = binding.receivers.get(position).and_then(|receiver| receiver.allocator.as_ref()) {
+                        expression::emit_contextual_runtime_array_for(context, state, expression, &output.ty,
+                            expression::ExpressionPath::Single, ownership::select_array_allocator(state, Some(allocator))?)
+                    } else {
+                        emit_typed_expression(context, state, expression, &output.ty)
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             build_aggregate(context, state, &binding.output_sequence, values)
@@ -2277,21 +2286,22 @@ fn install_local_runtime_array<'ctx, 'module>(
     element: &ScalarType,
     length: inkwell::values::IntValue<'ctx>,
 ) -> Result<(), String> {
-    let data = emit_runtime_array_allocation(context, state, element, length)?;
-    aggregate_transfer::record_allocation(state, binding, &receiver.name, data)?;
+    let (data, value) = ownership::emit_array_binding_backing(
+        context, state, element, length, ownership::select_array_allocator(state, receiver.allocator.as_ref())?,
+    )?;
+    aggregate_transfer::record_allocation(state, binding, &receiver.name, data, value)?;
     let token = Some(receiver.name_span);
     let promoted = reserve_declared_capture(context, state, token, &receiver.ty)?;
     let slot = match promoted {
         Some(node) => node.payload,
         None => entry_storage_alloca(context, state, &receiver.ty, &receiver.name)?,
     };
-    let value = runtime_array::descriptor(context, state.builder, data, length)?;
     state.builder.build_store(slot, value).map_err(builder_error)?;
     publish_declared_capture(context, state, promoted, &receiver.ty)?;
     let live = entry_alloca(state, context.bool_type().into(), &format!("{}_live", receiver.name))?;
     state.builder.build_store(live, context.bool_type().const_int(1, false)).map_err(builder_error)?;
     if state.mutable_runtime_allocations.contains(&(receiver.name_span.start, receiver.name_span.end)) {
-        aggregate_transfer::record_failure_allocation(state, binding, &receiver.name, data, live)?;
+        aggregate_transfer::record_failure_allocation(state, binding, &receiver.name, value, live)?;
     }
     state.runtime_array_live.insert(receiver.name.clone(), live);
     state.storage.insert_with_token(receiver.name.clone(), (slot, receiver.ty.clone()), token);
@@ -2331,7 +2341,7 @@ fn release_discarded_assignment_output<'ctx>(
             let release = state.builder.build_and(live, owner, "discarded_previous_reference_owns")
                 .map_err(builder_error)?;
             ownership::consume_runtime_array_release(context, state,
-                ownership::RuntimeArrayRelease { pointer: pointer.into(), live: Some(release) })?;
+                ownership::RuntimeArrayRelease { pointer: pointer.into(), receipt: None, live: Some(release) })?;
         }
     } else if memory::uses_address_value(ty, state.layouts) {
         runtime_array::drop_inline_owners(context, state, take_basic(value)?.into_pointer_value(), ty)?;
@@ -2911,6 +2921,10 @@ fn emit_project_binding_value<'ctx, 'module>(
             &binding.output_sequence, expression::ExpressionPath::Project { module, modules });
     }
     if binding.output_sequence.outputs.len() == 1 {
+        if let Some(allocator) = binding.receivers.first().and_then(|receiver| receiver.allocator.as_ref()) {
+            return expression::emit_contextual_runtime_array_for(context, state, &binding.value, &binding.declared_type,
+                expression::ExpressionPath::Project { module, modules }, ownership::select_array_allocator(state, Some(allocator))?);
+        }
         return emit_project_typed_expression(
             context,
             state,
@@ -2934,9 +2948,12 @@ fn emit_project_binding_value<'ctx, 'module>(
                     else {
                         unreachable!("independent binding output evaluates its source");
                     };
-                    emit_project_typed_expression(
-                        context, state, expression, &output.ty, module, modules,
-                    )
+                    if let Some(allocator) = binding.receivers.get(position).and_then(|receiver| receiver.allocator.as_ref()) {
+                        expression::emit_contextual_runtime_array_for(context, state, expression, &output.ty,
+                            expression::ExpressionPath::Project { module, modules }, ownership::select_array_allocator(state, Some(allocator))?)
+                    } else {
+                        emit_project_typed_expression(context, state, expression, &output.ty, module, modules)
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             build_aggregate(context, state, &binding.output_sequence, values)
@@ -3781,13 +3798,14 @@ fn initialize_runtime_array_global<'ctx, 'module>(
         .as_ref()
         .ok_or_else(|| "runtime allocation has no length".to_owned())?;
     let length = take_basic(emit_length(state, length)?)?.into_int_value();
-    let pointer = emit_runtime_array_allocation(context, state, element, length)?;
+    let (_, descriptor) = ownership::emit_array_binding_backing(
+        context, state, element, length, ownership::select_array_allocator(state, receiver.allocator.as_ref())?,
+    )?;
     let (global, _) = state
         .globals
         .get(&receiver.name)
         .ok_or_else(|| format!("unknown LLVM global {}", receiver.name))?;
     let storage = global.as_pointer_value();
-    let descriptor = runtime_array::descriptor(context, state.builder, pointer, length)?;
     state.builder.build_store(storage, descriptor).map_err(builder_error)?;
     state.storage.insert(receiver.name.clone(), (storage, receiver.ty.clone()));
     state.runtime_array_owners.insert(receiver.name.clone(), true);
@@ -3969,18 +3987,19 @@ fn initialize_project_module<'ctx, 'module>(
 }
 
 #[derive(Clone, Copy)]
-enum BlockEmission<'a> {
+enum BlockEmission<'a, 'ctx> {
     Ordinary,
     ContextualNumeric(&'a ScalarType),
     ContextualAggregate(&'a ScalarType),
+    QualifiedArray(&'a ScalarType, ownership::ArrayAllocatorSelection<'ctx>),
     Return(&'a crate::ScalarOutputSequence),
     TailArm(&'a crate::ScalarOutputSequence),
 }
 
-impl<'a> BlockEmission<'a> {
+impl<'a, 'ctx> BlockEmission<'a, 'ctx> {
     fn contextual_value_type(self) -> Option<&'a ScalarType> {
         match self {
-            Self::ContextualNumeric(ty) | Self::ContextualAggregate(ty) => Some(ty),
+            Self::ContextualNumeric(ty) | Self::ContextualAggregate(ty) | Self::QualifiedArray(ty, _) => Some(ty),
             Self::Return(outputs) | Self::TailArm(outputs) => match outputs.outputs.as_slice() {
                 [output]
                     if integer_width(&output.ty).is_some()
@@ -4036,9 +4055,9 @@ struct CanonicalTailIf<'syntax, 'signature> {
     outputs: &'signature crate::ScalarOutputSequence,
 }
 
-fn canonical_tail_if<'syntax, 'signature>(
+fn canonical_tail_if<'syntax, 'signature, 'ctx>(
     block: &'syntax ScalarBlock,
-    emission: BlockEmission<'signature>,
+    emission: BlockEmission<'signature, 'ctx>,
     inline: bool,
 ) -> Option<CanonicalTailIf<'syntax, 'signature>> {
     let outputs = if inline { emission.return_outputs()? } else { emission.ordered_outputs()? };
@@ -4074,7 +4093,7 @@ fn emit_block_at<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     block: &ScalarBlock,
-    emission: BlockEmission<'_>,
+    emission: BlockEmission<'_, 'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
     if let Some(lifetimes) = &mut state.capture_lifetimes {
         lifetimes.enter_scope();
@@ -4172,7 +4191,7 @@ fn emit_project_block_at<'ctx, 'module>(
     block: &ScalarBlock,
     module: &ScalarModule,
     modules: &[&ScalarModule],
-    emission: BlockEmission<'_>,
+    emission: BlockEmission<'_, 'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
     if let Some(lifetimes) = &mut state.capture_lifetimes {
         lifetimes.enter_scope();
@@ -4276,7 +4295,7 @@ fn emit_final_outputs<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     block: &ScalarBlock,
-    emission: BlockEmission<'_>,
+    emission: BlockEmission<'_, 'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
     if let (Some(expression), Some(outputs)) = (block.tail_assignment(), emission.ordered_outputs()) {
         let ScalarExpression::Assignment(assignment) = expression else { unreachable!() };
@@ -4354,9 +4373,12 @@ fn emit_final_outputs<'ctx, 'module>(
         } else {
             None
         };
-        let value = match snapshot {
-            Some(value) => value,
-            None => emit_typed_expression(context, state, expression, ty)?,
+        let value = match (snapshot, emission) {
+            (Some(value), _) => value,
+            (None, BlockEmission::QualifiedArray(_, allocator)) =>
+                expression::emit_contextual_runtime_array_for(context, state, expression, ty,
+                    expression::ExpressionPath::Single, Some(allocator))?,
+            (None, _) => emit_typed_expression(context, state, expression, ty)?,
         };
         if !state
             .branch_return_outputs
@@ -4420,7 +4442,7 @@ fn emit_project_final_outputs<'ctx, 'module>(
     block: &ScalarBlock,
     module: &ScalarModule,
     modules: &[&ScalarModule],
-    emission: BlockEmission<'_>,
+    emission: BlockEmission<'_, 'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
     if let (Some(expression), Some(outputs)) = (block.tail_assignment(), emission.ordered_outputs()) {
         let ScalarExpression::Assignment(assignment) = expression else { unreachable!() };
@@ -4506,11 +4528,14 @@ fn emit_project_final_outputs<'ctx, 'module>(
         } else {
             emission.contextual_value_type().unwrap_or(&output.ty)
         };
-        let value = match aggregate_transfer::emit_checked_ordinary_snapshot(
+        let value = match (aggregate_transfer::emit_checked_ordinary_snapshot(
             context, state, expression, Some(ProjectCallScope { module, modules }),
-        )? {
-            Some(value) => value,
-            None => emit_project_typed_expression(context, state, expression, ty, module, modules)?,
+        )?, emission) {
+            (Some(value), _) => value,
+            (None, BlockEmission::QualifiedArray(_, allocator)) =>
+                expression::emit_contextual_runtime_array_for(context, state, expression, ty,
+                    expression::ExpressionPath::Project { module, modules }, Some(allocator))?,
+            (None, _) => emit_project_typed_expression(context, state, expression, ty, module, modules)?,
         };
         if !state
             .branch_return_outputs
@@ -4874,7 +4899,7 @@ fn stage_runtime_array_assignments<'ctx>(
                 let descriptor = state.builder.build_load(
                     runtime_array::descriptor_type(context), global.as_pointer_value(), "global_runtime_array_previous",
                 ).map_err(builder_error)?;
-                Some(ownership::RuntimeArrayRelease { pointer: runtime_array::data(state.builder, descriptor)?.into(), live: None })
+                Some(ownership::RuntimeArrayRelease { pointer: runtime_array::data(state.builder, descriptor)?.into(), receipt: Some(descriptor.into_struct_value()), live: None })
             } else {
                 ownership::capture_runtime_array_release(context, state, name)?
             }
@@ -5808,7 +5833,7 @@ fn stage_discarded_checked_assignment_owners<'ctx>(
                         .map_err(builder_error)?;
                     let live = state.builder.build_and(valid, owner, "discarded_previous_checked_live")
                         .map_err(builder_error)?;
-                    Some(ownership::RuntimeArrayRelease { pointer: pointer.into(), live: Some(live) })
+                    Some(ownership::RuntimeArrayRelease { pointer: pointer.into(), receipt: None, live: Some(live) })
                 }
             }
             _ => None,

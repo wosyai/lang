@@ -223,7 +223,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
             let ty = state.body_call_nodes.and_then(|nodes| nodes.checked_expression_type(expression))
                 .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_generated_array_type(expression)))
                 .ok_or("generated array is missing its checked type")?;
-            memory::emit_generated_array(context, state, ty, factory, count, *span, ExpressionPath::Single)
+            memory::emit_generated_array(context, state, ty, factory, count, *span, ExpressionPath::Single, None)
         }
         ScalarExpression::IndexedCall { place, arguments, span } =>
             emit_indexed_callable(context, state, place, arguments, *span, ExpressionPath::Single),
@@ -464,17 +464,50 @@ pub(super) fn emit_contextual_runtime_array<'ctx, 'module>(
     expected: &ScalarType,
     path: ExpressionPath<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_contextual_runtime_array_for(context, state, expression, expected, path, None)
+}
+
+/// Apply an allocator only to materialization of this result. Existing array
+/// descriptors already own storage; nested operands select their own policy.
+pub(super) fn emit_contextual_runtime_array_for<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+    expected: &ScalarType,
+    path: ExpressionPath<'_>,
+    allocator: Option<super::ownership::ArrayAllocatorSelection<'ctx>>,
+) -> Result<EmitValue<'ctx>, String> {
     let project = match path {
         ExpressionPath::Single => None,
         ExpressionPath::Project { module, modules } => Some(ProjectCallScope { module, modules }),
     };
     let declared = match expression {
+        ScalarExpression::If { condition, then_branch, else_branch, .. } if allocator.is_some() => {
+            let allocator = allocator.expect("qualified result");
+            let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
+            return emit_if_value(context, state, condition, then_branch, else_branch, |state, block| {
+                path.emit_block(context, state, block, BlockEmission::QualifiedArray(expected, allocator))
+            });
+        }
+        ScalarExpression::Block(block) if allocator.is_some() => {
+            return path.emit_block(context, state, block, BlockEmission::QualifiedArray(expected, allocator.expect("qualified result")));
+        }
+        ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
+            if let Some(allocator) = allocator {
+                let value = path.emit(context, state, scrutinee)?;
+                let ty = scrutinee_type.as_deref().ok_or("match scrutinee type was not resolved")?;
+                return emit_match_value(context, state, value, ty, arms, |state, block| {
+                    path.emit_block(context, state, block, BlockEmission::QualifiedArray(expected, allocator))
+                });
+            }
+            return emit_contextual_match(context, state, expression, expected, path);
+        }
         ScalarExpression::If { .. } | ScalarExpression::Block(_) =>
             return emit_contextual_aggregate(context, state, expression, expected, path),
         ScalarExpression::GeneratedArray { factory, count, span } =>
-            return memory::emit_generated_array(context, state, expected, factory, count, *span, path),
+            return memory::emit_generated_array(context, state, expected, factory, count, *span, path, allocator),
         ScalarExpression::ArrayLiteral { elements, .. } =>
-            return memory::emit_array_literal(context, state, expected, elements),
+            return memory::emit_array_literal_for(context, state, expected, elements, path, allocator),
         ScalarExpression::Name { name, .. } => memory::named_fixed_array_type(state, name),
         ScalarExpression::Member { receiver, name, enum_tag: None, .. } => {
             if let Some(member) = prepared_initializer_member(state, expression)? {
@@ -516,7 +549,7 @@ pub(super) fn emit_contextual_runtime_array<'ctx, 'module>(
         let BasicValueEnum::PointerValue(source) = take_basic(value)? else {
             return Err("fixed-array widening has no source address".into());
         };
-        return memory::emit_fixed_array_widening(context, state, source, &ty);
+        return memory::emit_fixed_array_widening(context, state, source, &ty, allocator);
     }
     Ok(value)
 }
@@ -664,7 +697,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             let ty = state.body_call_nodes.and_then(|nodes| nodes.checked_expression_type(expression))
                 .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_generated_array_type(expression)))
                 .ok_or("generated array is missing its checked type")?;
-            memory::emit_generated_array(context, state, ty, factory, count, *span, ExpressionPath::Project { module, modules })
+            memory::emit_generated_array(context, state, ty, factory, count, *span, ExpressionPath::Project { module, modules }, None)
         }
         ScalarExpression::IndexedCall { place, arguments, span } =>
             emit_indexed_callable(context, state, place, arguments, *span, ExpressionPath::Project { module, modules }),
@@ -1288,96 +1321,51 @@ fn emit_core_invalidation<'ctx, 'module>(
         if !matches!(inputs, InvalidationInputs::Free) || arguments.len() != 1 {
             return Err("inconsistent checked core.free inputs".to_owned());
         }
-        declare_core_runtime(context, state.module);
-        let deallocator = state
-            .module
-            .get_function(CORE_FREE_SYMBOL)
-            .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
         let owners = core_effect_owners(context, state, address, &candidates, project)?;
         let multiple = owners.len() > 1;
         for (name, selected) in owners {
-            let (slot, ty) = state
-                .storage
-                .get(&name)
-                .cloned()
+            let (slot, ty) = state.storage.get(&name).cloned()
                 .ok_or_else(|| format!("missing checked release storage for {name}"))?;
             if !matches!(ty, ScalarType::RuntimeArray { .. })
-                || state.runtime_array_allocations.get(&name) != Some(&false)
+                || state.runtime_array_owners.get(&name) != Some(&true)
             {
-                return Err(format!(
-                    "checked core.free requires an allocation owner {name}"
-                ));
+                return Err(format!("checked core.free requires an owning allocation: {name}"));
             }
-            let live_slot = *state
-                .runtime_array_live
-                .get(&name)
-                .ok_or_else(|| format!("missing checked release owner state for {name}"))?;
-            if multiple {
-                let block = state
-                    .builder
-                    .get_insert_block()
-                    .ok_or_else(|| "missing checked release block".to_owned())?;
-                let function = block
-                    .get_parent()
-                    .ok_or_else(|| "missing checked release function".to_owned())?;
+            let live_slot = state.runtime_array_live.get(&name).copied();
+            let next = if multiple {
+                let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+                    .ok_or("missing checked release function")?;
                 let update = context.append_basic_block(function, "checked_release.selected");
                 let next = context.append_basic_block(function, "checked_release.next");
-                state
-                    .builder
-                    .build_conditional_branch(selected, update, next)
-                    .map_err(builder_error)?;
+                state.builder.build_conditional_branch(selected, update, next).map_err(builder_error)?;
                 state.builder.position_at_end(update);
-                let live = state
-                    .builder
-                    .build_load(context.bool_type(), live_slot, "checked_release_live")
-                    .map_err(builder_error)?
-                    .into_int_value();
-                let release = context.append_basic_block(function, "checked_release.live");
-                state
-                    .builder
-                    .build_conditional_branch(live, release, next)
-                    .map_err(builder_error)?;
-                state.builder.position_at_end(release);
-                let backing = state
-                    .builder
-                    .build_load(
-                        super::runtime_array::descriptor_type(context),
-                        slot,
-                        "checked_release_descriptor",
-                    )
-                    .map_err(builder_error)?;
-                let backing = super::runtime_array::data_named(state.builder, backing, "checked_release_backing")?;
-                state
-                    .builder
-                    .build_call(deallocator, &[backing.into()], "checked_release")
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_store(live_slot, context.bool_type().const_zero())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(next)
-                    .map_err(builder_error)?;
-                state.builder.position_at_end(next);
+                Some((function, next))
             } else {
-                let backing = state
-                    .builder
-                    .build_load(
-                        super::runtime_array::descriptor_type(context),
-                        slot,
-                        "checked_release_descriptor",
-                    )
-                    .map_err(builder_error)?;
-                let backing = super::runtime_array::data_named(state.builder, backing, "checked_release_backing")?;
-                state
-                    .builder
-                    .build_call(deallocator, &[backing.into()], "checked_release")
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_store(live_slot, context.bool_type().const_zero())
-                    .map_err(builder_error)?;
+                None
+            };
+            let descriptor = state.builder.build_load(
+                super::runtime_array::descriptor_type(context), slot, "checked_release_descriptor",
+            ).map_err(builder_error)?.into_struct_value();
+            let backing = super::runtime_array::data_named(state.builder, descriptor.into(), "checked_release_backing")?;
+            if let Some((function, next)) = next {
+                let live = if let Some(slot) = live_slot {
+                    state.builder.build_load(context.bool_type(), slot, "checked_release_live")
+                        .map_err(builder_error)?.into_int_value()
+                } else {
+                    state.builder.build_is_not_null(backing, "checked_release_live").map_err(builder_error)?
+                };
+                let release = context.append_basic_block(function, "checked_release.live");
+                state.builder.build_conditional_branch(live, release, next).map_err(builder_error)?;
+                state.builder.position_at_end(release);
+            }
+            super::runtime_array::release_backing(context, state, backing, Some(descriptor))?;
+            state.builder.build_store(slot, descriptor.get_type().const_zero()).map_err(builder_error)?;
+            if let Some(slot) = live_slot {
+                state.builder.build_store(slot, context.bool_type().const_zero()).map_err(builder_error)?;
+            }
+            if let Some((_, next)) = next {
+                state.builder.build_unconditional_branch(next).map_err(builder_error)?;
+                state.builder.position_at_end(next);
             }
         }
         return Ok(EmitValue::Unit);
@@ -1625,7 +1613,12 @@ fn emit_core_free<'ctx, 'module>(
     let [pointer] = arguments else {
         return Err("core.free has invalid argument arity".to_owned());
     };
+    let target = pointer_target_type(state, pointer, None);
     let value = take_basic(emit_expression(context, state, pointer)?)?.into_pointer_value();
+    if let Some(ty @ ScalarType::RuntimeArray { .. }) = target {
+        super::runtime_array::drop_inline_owners(context, state, value, &ty)?;
+        return Ok(EmitValue::Unit);
+    }
     emit_core_free_value(context, state, value)
 }
 
@@ -1650,10 +1643,15 @@ fn emit_core_free_project<'ctx, 'module>(
     let [pointer] = arguments else {
         return Err("core.free has invalid argument arity".to_owned());
     };
+    let target = pointer_target_type(state, pointer, Some(ProjectCallScope { module, modules }));
     let value = take_basic(emit_project_expression(
         context, state, pointer, module, modules,
     )?)?
     .into_pointer_value();
+    if let Some(ty @ ScalarType::RuntimeArray { .. }) = target {
+        super::runtime_array::drop_inline_owners(context, state, value, &ty)?;
+        return Ok(EmitValue::Unit);
+    }
     emit_core_free_value(context, state, value)
 }
 
@@ -3072,7 +3070,7 @@ impl ExpressionPath<'_> {
         context: &'ctx Context,
         state: &mut EmitState<'ctx, 'module>,
         block: &ScalarBlock,
-        emission: BlockEmission<'_>,
+        emission: BlockEmission<'_, 'ctx>,
     ) -> Result<EmitValue<'ctx>, String> {
         match self {
             Self::Single => emit_block_at(context, state, block, emission),

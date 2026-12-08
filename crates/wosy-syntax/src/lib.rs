@@ -109,6 +109,7 @@ pub enum SyntaxKind {
     BitFieldMember,
     BitFieldPadding,
     BitFieldWidth,
+    AllocatorQualifier,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -217,6 +218,7 @@ impl Language for WosyLanguage {
             96 => SyntaxKind::BitFieldMember,
             97 => SyntaxKind::BitFieldPadding,
             98 => SyntaxKind::BitFieldWidth,
+            99 => SyntaxKind::AllocatorQualifier,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -928,6 +930,7 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::local_binding => SyntaxKind::LocalBinding,
         Rule::allocation_binding => SyntaxKind::ReceiverList,
         Rule::runtime_receiver => SyntaxKind::Receiver,
+        Rule::allocator_qualifier => SyntaxKind::AllocatorQualifier,
         Rule::namespace_decl => SyntaxKind::NamespaceDecl,
         Rule::item => SyntaxKind::Item,
         Rule::type_spec | Rule::runtime_element_type => SyntaxKind::TypeSpec,

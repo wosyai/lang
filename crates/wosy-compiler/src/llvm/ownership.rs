@@ -662,6 +662,7 @@ pub(super) fn function_runtime_array_result_provenance(
 
 pub(super) struct RuntimeArrayRelease<'ctx> {
     pub(super) pointer: BasicValueEnum<'ctx>,
+    pub(super) receipt: Option<inkwell::values::StructValue<'ctx>>,
     pub(super) live: Option<inkwell::values::IntValue<'ctx>>,
 }
 
@@ -677,7 +678,7 @@ pub(super) fn capture_runtime_array_slot_release<'ctx, 'module>(
     let pointer = runtime_array::data(state.builder, descriptor)?;
     let live = state.builder.build_is_not_null(pointer, "runtime_array_field_has_backing")
         .map_err(builder_error)?;
-    Ok(RuntimeArrayRelease { pointer: pointer.into(), live: Some(live) })
+    Ok(RuntimeArrayRelease { pointer: pointer.into(), receipt: Some(descriptor.into_struct_value()), live: Some(live) })
 }
 
 pub(super) fn capture_runtime_array_release<'ctx, 'module>(
@@ -706,19 +707,16 @@ pub(super) fn capture_runtime_array_release<'ctx, 'module>(
         super::runtime_array::descriptor_type(context), slot, "runtime_array_owner",
     ).map_err(builder_error)?;
     let pointer: BasicValueEnum<'ctx> = super::runtime_array::data_named(state.builder, descriptor, "runtime_array_owner_data")?.into();
+    let present = state.builder.build_is_not_null(pointer.into_pointer_value(), "runtime_array_owner_is_live")
+        .map_err(builder_error)?;
     let live = if let Some(live) = state.runtime_array_live.get(name) {
-        Some(
-            state
-                .builder
-                .build_load(context.bool_type(), *live, "allocation_live")
-                .map_err(builder_error)?
-                .into_int_value(),
-        )
+        let owned = state.builder.build_load(context.bool_type(), *live, "allocation_live")
+            .map_err(builder_error)?.into_int_value();
+        Some(state.builder.build_and(owned, present, "array_owner_has_backing").map_err(builder_error)?)
     } else {
-        Some(state.builder.build_is_not_null(pointer.into_pointer_value(), "runtime_array_owner_is_live")
-            .map_err(builder_error)?)
+        Some(present)
     };
-    Ok(Some(RuntimeArrayRelease { pointer, live }))
+    Ok(Some(RuntimeArrayRelease { pointer, receipt: Some(descriptor.into_struct_value()), live }))
 }
 
 pub(super) fn consume_runtime_array_release<'ctx, 'module>(
@@ -726,11 +724,8 @@ pub(super) fn consume_runtime_array_release<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     handle: RuntimeArrayRelease<'ctx>,
 ) -> Result<(), String> {
-    let RuntimeArrayRelease { pointer, live } = handle;
-    let release = state
-        .module
-        .get_function(CORE_FREE_SYMBOL)
-        .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
+    let RuntimeArrayRelease { pointer, receipt, live } = handle;
+    let backing = pointer.into_pointer_value();
     if let Some(live) = live {
         let block = state
             .builder
@@ -746,10 +741,7 @@ pub(super) fn consume_runtime_array_release<'ctx, 'module>(
             .build_conditional_branch(live, free, next)
             .map_err(builder_error)?;
         state.builder.position_at_end(free);
-        state
-            .builder
-            .build_call(release, &[pointer.into()], "runtime_array_release")
-            .map_err(builder_error)?;
+        runtime_array::release_backing(context, state, backing, receipt)?;
         state
             .builder
             .build_unconditional_branch(next)
@@ -757,26 +749,25 @@ pub(super) fn consume_runtime_array_release<'ctx, 'module>(
         state.builder.position_at_end(next);
         return Ok(());
     }
-    state
-        .builder
-        .build_call(release, &[pointer.into()], "runtime_array_release")
-        .map_err(builder_error)?;
-    Ok(())
+    runtime_array::release_backing(context, state, backing, receipt)
 }
 
 pub(super) fn release_proven_local_array<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
-    pointer: PointerValue<'ctx>,
+    receipt: StructValue<'ctx>,
     live_slot: PointerValue<'ctx>,
 ) -> Result<(), String> {
     let live = state.builder
         .build_load(context.bool_type(), live_slot, "allocation_live")
         .map_err(builder_error)?
         .into_int_value();
+    let pointer = state.builder.build_extract_value(receipt, 0, "allocation_original")
+        .map_err(builder_error)?;
     declare_core_runtime(context, state.module);
     consume_runtime_array_release(context, state, RuntimeArrayRelease {
-        pointer: pointer.into(),
+        pointer,
+        receipt: Some(receipt),
         live: Some(live),
     })?;
     state.builder.build_store(live_slot, context.bool_type().const_zero())
@@ -1195,6 +1186,67 @@ pub(super) fn emit_runtime_array_allocation<'ctx, 'module>(
     element: &ScalarType,
     length: inkwell::values::IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
+    emit_array_backing(context, state, element, length, None).map(|(pointer, _)| pointer)
+}
+
+/// The qualifier is resolved in the binding's lexical environment. Capture a
+/// slot (not a copied allocator value) before evaluating the initializer, so
+/// branch-local shadowing cannot change the designated owner. Callback loads
+/// still occur only at the reached physical allocation.
+#[derive(Clone, Copy)]
+pub(super) struct ArrayAllocatorSelection<'ctx> {
+    slot: PointerValue<'ctx>,
+    alloc_offset: u64,
+    free_offset: u64,
+}
+
+pub(super) fn select_array_allocator<'ctx>(
+    state: &EmitState<'ctx, '_>,
+    qualifier: Option<&ScalarExpression>,
+) -> Result<Option<ArrayAllocatorSelection<'ctx>>, String> {
+    let Some(qualifier) = qualifier else { return Ok(None) };
+    let ScalarExpression::Name { name, .. } = qualifier else {
+        return Err("allocator qualifier lost its authored binding".into());
+    };
+    let (slot, ty) = state.storage.get(name).cloned()
+        .or_else(|| state.globals.get(name).map(|(global, ty)| (global.as_pointer_value(), ty.clone())))
+        .ok_or_else(|| format!("missing checked allocator instance {name}"))?;
+    let ScalarType::Struct(id) = ty else {
+        return Err("checked allocator instance lost its structure type".into());
+    };
+    let record = structure(state.structs, id)?;
+    let offset = |name| {
+        let field = crate::scalar::allocator_protocol_field(record, name)
+            .ok_or_else(|| format!("missing checked allocator {name}"))?;
+        state.layouts.field(&field.id).and_then(|layout| layout.offset)
+            .ok_or_else(|| format!("missing checked allocator field layout: {name}"))
+    };
+    Ok(Some(ArrayAllocatorSelection { slot, alloc_offset: offset("alloc")?, free_offset: offset("free")? }))
+}
+
+pub(super) fn emit_array_binding_backing<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    element: &ScalarType,
+    length: inkwell::values::IntValue<'ctx>,
+    qualifier: Option<ArrayAllocatorSelection<'ctx>>,
+) -> Result<(PointerValue<'ctx>, inkwell::values::StructValue<'ctx>), String> {
+    let (pointer, release) = emit_array_backing(context, state, element, length, qualifier)?;
+    let descriptor = runtime_array::descriptor(context, state.builder, pointer, length)?;
+    let descriptor = match release {
+        Some(release) => runtime_array::with_release(state.builder, descriptor, release)?,
+        None => descriptor,
+    };
+    Ok((pointer, descriptor))
+}
+
+fn emit_array_backing<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    element: &ScalarType,
+    length: inkwell::values::IntValue<'ctx>,
+    qualifier: Option<ArrayAllocatorSelection<'ctx>>,
+) -> Result<(PointerValue<'ctx>, Option<runtime_array::AllocatorRelease<'ctx>>), String> {
     declare_core_runtime(context, state.module);
     let (element_size, alignment) = allocation_layout(element, state.layouts, state.target_layout)?;
     let function = state
@@ -1239,25 +1291,38 @@ pub(super) fn emit_runtime_array_allocation<'ctx, 'module>(
                 .map_err(builder_error)?
         }
     };
-    let allocator = state
-        .module
-        .get_function(CORE_ALLOC_SYMBOL)
-        .ok_or_else(|| "core allocation runtime declaration is missing".to_owned())?;
-    let allocation = state
-        .builder
-        .build_call(
-            allocator,
-            &[
-                size.into(),
-                context.i64_type().const_int(alignment, false).into(),
-            ],
-            "allocation",
-        )
-        .map_err(builder_error)?
-        .try_as_basic_value()
-        .basic()
-        .ok_or_else(|| "core allocation runtime returned no pointer".to_owned())?
-        .into_pointer_value();
+    let align = integer.const_int(alignment, false);
+    let (allocation, release) = match qualifier {
+        Some(selection) => {
+            let slot = memory::byte_layout_field_pointer(context, state, selection.slot, selection.alloc_offset, "alloc")?;
+            let (entry, environment) = load_allocator_field(context, state, slot)?;
+            let free_slot = memory::byte_layout_field_pointer(context, state, selection.slot, selection.free_offset, "free")?;
+            let (free_code, free_env) = load_allocator_field(context, state, free_slot)?;
+            let runtime = closure_runtime::CaptureRuntime::link(context, state.module)?;
+            let alloc_root = runtime.retain_selected_view(state.builder, environment)?;
+            // Snapshot the owner callback before running user code. Allocation
+            // may modify the ordinary source instance or outlive its binding.
+            let _allocation_release_root = runtime.retain_selected_view(state.builder, free_env)?;
+            let drop_view = allocator_drop_view(context, state, &runtime)?
+                .as_global_value().as_pointer_value();
+            let pointer = context.ptr_type(AddressSpace::default());
+            let signature = pointer.fn_type(&[integer.into(), integer.into(), pointer.into()], false);
+            let allocation = state.builder.build_indirect_call(
+                signature, entry, &[size.into(), align.into(), environment.into()], "allocation_instance",
+            ).map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or("allocator instance returned no pointer")?.into_pointer_value();
+            runtime.release_selected_view(state.builder, alloc_root)?;
+            (allocation, Some(runtime_array::AllocatorRelease { code: free_code, environment: free_env, drop_view }))
+        }
+        None => {
+            let allocator = state.module.get_function(CORE_ALLOC_SYMBOL)
+                .ok_or("missing standard allocation operation")?;
+            let allocation = state.builder.build_call(allocator, &[size.into(), align.into()], "allocation")
+                .map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or("standard allocator returned no pointer")?.into_pointer_value();
+            (allocation, None)
+        }
+    };
     let failed = state
         .builder
         .build_is_null(allocation, "allocation_failed")
@@ -1278,7 +1343,48 @@ pub(super) fn emit_runtime_array_allocation<'ctx, 'module>(
         .map_err(builder_error)?;
     state.builder.build_unreachable().map_err(builder_error)?;
     state.builder.position_at_end(continue_block);
-    Ok(allocation)
+    Ok((allocation, release))
+}
+
+// A receipt carries the release operation of its owning view. This is
+// declared only when real custom allocation exists; generic array release
+// does not drag in the closure runtime for standard-only programs.
+fn allocator_drop_view<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    runtime: &closure_runtime::CaptureRuntime<'ctx>,
+) -> Result<FunctionValue<'ctx>, String> {
+    const SYMBOL: &str = "__wosy_allocator_drop_owned_view";
+    if let Some(function) = state.module.get_function(SYMBOL) {
+        return Ok(function);
+    }
+    let pointer = context.ptr_type(AddressSpace::default());
+    let signature = context.void_type().fn_type(&[pointer.into()], false);
+    let function = state.module.add_function(SYMBOL, signature, Some(inkwell::module::Linkage::Internal));
+    let block = context.append_basic_block(function, "entry");
+    let builder = context.create_builder();
+    builder.position_at_end(block);
+    let view = function.get_first_param().ok_or("allocator drop lacks selected view")?;
+    let root = builder.build_call(runtime.view_owner, &[view.into()], "view_owner")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("allocator drop did not resolve its retained view owner")?;
+    builder.build_call(runtime.release, &[root.into()], "").map_err(builder_error)?;
+    builder.build_return(None).map_err(builder_error)?;
+    Ok(function)
+}
+
+fn load_allocator_field<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    slot: PointerValue<'ctx>,
+) -> Result<(PointerValue<'ctx>, PointerValue<'ctx>), String> {
+    let descriptor = state.builder.build_load(memory::callable_descriptor_type(context), slot, "allocator_callable")
+        .map_err(builder_error)?.into_struct_value();
+    let code = state.builder.build_extract_value(descriptor, 0, "allocator_code")
+        .map_err(builder_error)?.into_pointer_value();
+    let environment = state.builder.build_extract_value(descriptor, 1, "allocator_context")
+        .map_err(builder_error)?.into_pointer_value();
+    Ok((code, environment))
 }
 
 pub(super) fn binding_receivers(binding: &crate::ScalarBinding) -> Vec<(String, ScalarType)> {

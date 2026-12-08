@@ -891,6 +891,7 @@ impl TailConditionalTyping<'_> {
         overloads: &ScalarTypingView<'_>,
         inference: &mut ScalarInferenceBuilder<'_>,
     ) -> ScalarType {
+        self.validate_named_array_allocator(binding, scope, diagnostics, inference);
         for receiver in &binding.receivers {
             if let Some(length) = &receiver.allocation_length {
                 diagnostics.push(self.diagnostic(
@@ -1029,6 +1030,42 @@ impl TailConditionalTyping<'_> {
     /// A callable handle represents authored code and (possibly) live closure
     /// state; there is no unwritten element value of that type. Walk fields
     /// and variant lanes by value, never through reference or pointer edges.
+    pub(super) fn validate_named_array_allocator(
+        self,
+        binding: &ScalarBinding,
+        scope: &BTreeMap<String, ScalarType>,
+        diagnostics: &mut Vec<Diagnostic>,
+        inference: &mut ScalarInferenceBuilder<'_>,
+    ) {
+        for receiver in &binding.receivers {
+            let Some(allocator @ ScalarExpression::Name { name, span }) = &receiver.allocator else { continue };
+            if !matches!(receiver.ty, ScalarType::RuntimeArray { .. }) {
+                diagnostics.push(self.diagnostic("B0003",
+                    "qualified materialization requires a runtime array binding", *span));
+                continue;
+            }
+            let Some(ty @ ScalarType::Struct(id)) = scope.get(name) else {
+                diagnostics.push(self.diagnostic("B0003",
+                    "allocation qualifier must name an allocator instance", *span));
+                continue;
+            };
+            // The qualifier is an authored ordinary binding read. Keep its actual
+            // lexical type on the same occurrence tape as its resolved identity.
+            inference.record_expression_type(allocator, ty, false);
+            let record = match self {
+                Self::Program(program) => program.structs.iter().find(|record| &record.id == id),
+                Self::Module { modules, .. } => modules.iter().flat_map(|m| m.structs)
+                    .find(|record| &record.id == id),
+            };
+            if !record.is_some_and(|record| allocator_protocol_field(record, "alloc").is_some()
+                && allocator_protocol_field(record, "free").is_some())
+            {
+                diagnostics.push(self.diagnostic("B0003",
+                    "this runtime array allocator requires exact alloc and free callable fields", *span));
+            }
+        }
+    }
+
     pub(super) fn validate_array_construction(
         self,
         binding: &ScalarBinding,
@@ -1522,6 +1559,7 @@ pub(super) fn block_item_type_in_module(
             }
             if binding.is_allocation {
                 TailConditionalTyping::Module { module, modules }.validate_array_construction(binding, diagnostics);
+                TailConditionalTyping::Module { module, modules }.validate_named_array_allocator(binding, &scope, diagnostics, inference);
                 for receiver in &binding.receivers {
                     let Some(length) = &receiver.allocation_length else {
                         continue;
@@ -2247,7 +2285,7 @@ fn type_core_memory_in_module(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     let diagnostics_before_call = diagnostics.len();
-    if matches!(operation, "alloc" | "free" | "invalidate" | "rebind") && !unsafe_context {
+    if matches!(operation, "alloc" | "invalidate" | "rebind") && !unsafe_context {
         diagnostics.push(module_diagnostic(
             module,
             "B0012",
@@ -2437,7 +2475,7 @@ fn type_core_memory(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     let diagnostics_before_call = diagnostics.len();
-    if matches!(operation, "alloc" | "free" | "invalidate" | "rebind") && !unsafe_context {
+    if matches!(operation, "alloc" | "invalidate" | "rebind") && !unsafe_context {
         diagnostics.push(diagnostic(
             program,
             "B0012",
@@ -8413,6 +8451,7 @@ pub(super) fn validate(
             ScalarItem::Binding(binding) => {
                 if binding.is_allocation {
                     TailConditionalTyping::Program(program).validate_array_construction(binding, &mut diagnostics);
+                TailConditionalTyping::Program(program).validate_named_array_allocator(binding, &scope, &mut diagnostics, inference);
                     for receiver in &binding.receivers {
                         let Some(length) = &receiver.allocation_length else {
                             continue;
@@ -8771,6 +8810,11 @@ impl<'tree> StaticUseAnalyzer<'tree> {
                 self.callable_body(&function.parameters, &function.parameter_spans, &function.body);
             }
             ScalarBlockItem::LocalBinding(binding) => {
+                for receiver in &binding.receivers {
+                    if let Some(name) = &receiver.allocator {
+                        self.expression(name);
+                    }
+                }
                 if binding.is_allocation {
                     for receiver in &binding.receivers {
                         if let Some(length) = &receiver.allocation_length {
@@ -9156,6 +9200,7 @@ fn block_item_type(
             }
             if binding.is_allocation {
                 TailConditionalTyping::Program(program).validate_array_construction(binding, diagnostics);
+                TailConditionalTyping::Program(program).validate_named_array_allocator(binding, &scope, diagnostics, inference);
                 for receiver in &binding.receivers {
                     let Some(length) = &receiver.allocation_length else {
                         continue;

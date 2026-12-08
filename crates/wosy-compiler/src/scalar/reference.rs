@@ -488,6 +488,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 points: Vec::new(),
                 initial_points: Vec::new(),
                 allocations: BTreeSet::new(),
+                array_receiver_release_candidates: BTreeSet::new(),
                 specialized_policies: Vec::new(),
             },
             next_scope: 0,
@@ -3476,6 +3477,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             };
             let previous = self.names.insert(receiver.name.clone(), id.clone());
             self.binding_types.insert(id.clone(), receiver.ty.clone());
+            if matches!(receiver.ty, ScalarType::RuntimeArray { .. }) {
+                self.cfg.array_receiver_release_candidates.insert(id.clone());
+            }
             declared.push((receiver.name.clone(), id.clone(), previous));
             if matches!(receiver.ty, ScalarType::CheckedReference { .. }) {
                 self.checked.insert(id.clone());
@@ -3788,6 +3792,21 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         block: ordinal,
                         item: item_index,
                     };
+                    {
+                        for (index, receiver) in binding.receivers.iter().enumerate() {
+                            if let Some(allocator) = &receiver.allocator {
+                                let parent = OccurrenceParent::Block(ordinal);
+                                let edge = OccurrenceEdge::BindingAllocator {
+                                    item: item_index, position: index,
+                                };
+                                let Some(OccurrenceNode::Expression(selected)) = calls.structure.edges.get(&(parent, edge)) else {
+                                    return Err(self.missing_context(receiver.span,
+                                        ReferenceAnalysisErrorReason::MissingResolvedBinding));
+                                };
+                                self.expression(allocator, scope, *selected)?;
+                            }
+                        }
+                    }
                     let (raw_null, prepared_raw_null) = match primary {
                         ScalarExpression::Name { name, span }
                             if matches!(receiver.ty, ScalarType::RawPointer(_)) =>
@@ -3864,6 +3883,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     self.binding_types.insert(id.clone(), receiver.ty.clone());
                     if binding.is_allocation {
                         self.cfg.allocations.insert(id.clone());
+                    } else if matches!(receiver.ty, ScalarType::RuntimeArray { .. }) {
+                        self.cfg.array_receiver_release_candidates.insert(id.clone());
                     }
                     let origins = match value {
                         ReferenceValue::Checked(origins) => Some(origins),
@@ -5149,6 +5170,7 @@ struct ReferenceTransferCfg<'a> {
     points: &'a mut [ReferenceFlowPoint],
     facts: &'a mut Vec<ReferenceOrigin>,
     allocations: &'a BTreeSet<ReferenceBindingId>,
+    array_receiver_release_candidates: &'a BTreeSet<ReferenceBindingId>,
 }
 
 impl<'a> From<&'a mut ScalarReferenceCfg> for ReferenceTransferCfg<'a> {
@@ -5158,6 +5180,7 @@ impl<'a> From<&'a mut ScalarReferenceCfg> for ReferenceTransferCfg<'a> {
             points: &mut cfg.points,
             facts: &mut cfg.facts,
             allocations: &cfg.allocations,
+            array_receiver_release_candidates: &cfg.array_receiver_release_candidates,
         }
     }
 }
@@ -5688,7 +5711,7 @@ fn transfer_reference_facts(
                         .map(|candidate| &candidate.place.binding)
                         .collect::<BTreeSet<_>>()
                     {
-                        if !cfg.allocations.contains(binding) {
+                        if !cfg.allocations.contains(binding) && !cfg.array_receiver_release_candidates.contains(binding) {
                             errors.push(ReferenceAnalysisError::MissingContext {
                                 source_span: address_span.clone(),
                                 reason:
@@ -6900,6 +6923,7 @@ pub(super) enum OccurrenceEdge {
     DereferencePointer,
     BindingRoot { item: usize, output: usize },
     BindingAllocationLength { item: usize, position: usize },
+    BindingAllocator { item: usize, position: usize },
     QueryAllocationPlaceholder { item: usize, output: usize },
     ExpressionItem { item: usize },
     FinalOutput { item: usize, output: usize },
@@ -7760,6 +7784,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 edge,
                 OccurrenceEdge::BindingRoot { output: 1.., .. }
                     | OccurrenceEdge::BindingAllocationLength { .. }
+                    | OccurrenceEdge::BindingAllocator { .. }
                     | OccurrenceEdge::QueryAllocationPlaceholder { .. }
                     | OccurrenceEdge::AssignmentRhs { output: 1.., .. }
                     | OccurrenceEdge::AssignmentDestination { .. }
@@ -8948,6 +8973,14 @@ impl StructuralWalker<'_, '_> {
         block_span: ByteSpan,
         scope: &mut WalkScope,
     ) -> Result<BindingRegion, ReferenceAnalysisError> {
+        for (index, receiver) in binding.receivers.iter().enumerate() {
+            if let Some(allocator) = &receiver.allocator {
+                self.expression_at(allocator, &scope.names, &scope.types,
+                    OccurrenceParent::Block(position.block), OccurrenceEdge::BindingAllocator {
+                        item: position.item, position: index,
+                    })?;
+            }
+        }
         let initialization = if binding.is_allocation {
             if matches!(&self.mode, WalkMode::Callable(_)) {
                 let outputs = self.binding_outputs(binding, position, scope)?;
@@ -10544,6 +10577,7 @@ fn derive_function_specialized_copy_policies(
                         points: &mut points,
                         facts: &mut facts,
                         allocations: &template_cfg.allocations,
+                        array_receiver_release_candidates: &template_cfg.array_receiver_release_candidates,
                     },
                     &deferred,
                     &HashMap::new(),
@@ -10990,6 +11024,11 @@ fn build_reference_body_cfg(
         }
         if matches!(ty, ScalarType::RawPointer(_)) {
             builder.aggregate_facts.raw_formals.insert(slot.ordinal, builder.names[name].clone());
+        }
+        if matches!(ty, ScalarType::RuntimeArray { .. }) {
+            // Erased arrays are passed by value, transferring their backing
+            // owner. Checked references have their own non-owning ABI.
+            builder.cfg.array_receiver_release_candidates.insert(builder.names[name].clone());
         }
         if let ScalarType::CheckedReference { mutability, .. } = ty {
             let binding = builder.names[name].clone();

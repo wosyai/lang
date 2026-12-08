@@ -901,7 +901,7 @@ pub(super) fn emit_struct_literal<'ctx, 'module>(
         }
         *value = Some(member);
         // Moving an erased allocation into a record transfers the backing
-        // allocation, not just the descriptor's two words.
+        // allocation and the selected release policy.
         if matches!(ty, ScalarType::RuntimeArray { .. }) {
             if let ScalarExpression::Name { name, .. } = &field.value {
                 if let Some((slot, source_type)) = state.storage.get(name).cloned() {
@@ -942,9 +942,20 @@ pub(super) fn emit_array_literal<'ctx, 'module>(
     expected: &ScalarType,
     elements: &[ScalarExpression],
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_array_literal_for(context, state, expected, elements, ExpressionPath::Single, None)
+}
+
+pub(super) fn emit_array_literal_for<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expected: &ScalarType,
+    elements: &[ScalarExpression],
+    path: ExpressionPath<'_>,
+    allocator: Option<super::ownership::ArrayAllocatorSelection<'ctx>>,
+) -> Result<EmitValue<'ctx>, String> {
     if let ScalarType::RuntimeArray { element, .. } = expected {
         let extent = context.i64_type().const_int(elements.len() as u64, false);
-        let data = emit_runtime_array_allocation(context, state, element, extent)?;
+        let (data, descriptor) = super::ownership::emit_array_binding_backing(context, state, element, extent, allocator)?;
         for (index, expression) in elements.iter().enumerate() {
             let storage = storage_type(context, element, state.layouts, state.target_layout)?;
             let place = unsafe {
@@ -952,13 +963,17 @@ pub(super) fn emit_array_literal<'ctx, 'module>(
                     storage, data, &[pointer_integer_type(context, state.target_layout).const_int(index as u64, false)], "array_element",
                 )
             }.map_err(builder_error)?;
-            let value = emit_typed_expression(context, state, expression, element)?;
+            let value = match path {
+                ExpressionPath::Single => emit_typed_expression(context, state, expression, element)?,
+                ExpressionPath::Project { module, modules } =>
+                    emit_project_typed_expression(context, state, expression, element, module, modules)?,
+            };
         if !super::expression_delivers_capture_root(expression) {
             super::capture_transport_value(context, state, value.clone(), element, super::CaptureTransport::Hold)?;
         }
             store_value(context, state, place, element, value)?;
         }
-        return Ok(EmitValue::Basic(super::runtime_array::descriptor(context, state.builder, data, extent)?.into()));
+        return Ok(EmitValue::Basic(descriptor.into()));
     }
     let ScalarType::Array {
         element, length, ..
@@ -1010,17 +1025,18 @@ pub(super) fn emit_fixed_array_widening<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     source: PointerValue<'ctx>,
     fixed_type: &ScalarType,
+    allocator: Option<super::ownership::ArrayAllocatorSelection<'ctx>>,
 ) -> Result<EmitValue<'ctx>, String> {
     let ScalarType::Array { element, length, .. } = fixed_type else {
         return Err("runtime array widening requires a fixed source type".into());
     };
     let extent = context.i64_type().const_int(*length, false);
-    let data = emit_runtime_array_allocation(context, state, element, extent)?;
+    let (data, descriptor) = super::ownership::emit_array_binding_backing(context, state, element, extent, allocator)?;
     // Fixed contents follow element copy/move policy; source-level move validation
     // owns invalidation of a move-only binding. The new storage receives its bytes.
     copy_fixed_aggregate(context, state, data, source, fixed_type)?;
     runtime_array::clear_inline_owners(context, state, source, fixed_type)?;
-    Ok(EmitValue::Basic(runtime_array::descriptor(context, state.builder, data, extent)?.into()))
+    Ok(EmitValue::Basic(descriptor.into()))
 }
 
 pub(super) fn emit_typed_expression<'ctx, 'module>(
@@ -1289,6 +1305,7 @@ pub(super) fn emit_generated_array<'ctx, 'module>(
     count: &ScalarExpression,
     site: wosy_syntax::ByteSpan,
     path: ExpressionPath<'_>,
+    allocator: Option<super::ownership::ArrayAllocatorSelection<'ctx>>,
 ) -> Result<EmitValue<'ctx>, String> {
     let (element, fixed) = match ty {
         ScalarType::Array { element, .. } => (element.as_ref(), true),
@@ -1323,10 +1340,11 @@ pub(super) fn emit_generated_array<'ctx, 'module>(
             context, state, count, &ScalarType::U64, module, modules,
         )?,
     })?.into_int_value();
-    let backing = if fixed {
-        entry_storage_alloca(context, state, ty, "generated_array")?
+    let (backing, array) = if fixed {
+        (entry_storage_alloca(context, state, ty, "generated_array")?, None)
     } else {
-        super::emit_runtime_array_allocation(context, state, element, extent)?
+        let (data, descriptor) = super::ownership::emit_array_binding_backing(context, state, element, extent, allocator)?;
+        (data, Some(descriptor))
     };
     let origin = state.builder.get_insert_block()
         .ok_or("generated array initializer has no LLVM block")?;
@@ -1376,9 +1394,9 @@ pub(super) fn emit_generated_array<'ctx, 'module>(
     ).map_err(builder_error)?;
     super::capture_transport_value(context, state, EmitValue::Basic(descriptor),
         factory_signature, super::CaptureTransport::Release)?;
-    if fixed {
-        Ok(EmitValue::Basic(backing.into()))
+    if let Some(array) = array {
+        Ok(EmitValue::Basic(array.into()))
     } else {
-        Ok(EmitValue::Basic(super::runtime_array::descriptor(context, state.builder, backing, extent)?.into()))
+        Ok(EmitValue::Basic(backing.into()))
     }
 }

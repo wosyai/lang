@@ -274,7 +274,7 @@ pub(super) fn finish_block_return<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     block: &ScalarBlock,
     value: EmitValue<'ctx>,
-    emission: BlockEmission<'_>,
+    emission: BlockEmission<'_, 'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
     let outputs = emission.ordered_outputs();
     let value = materialize_return_branch(context, state, block, value, outputs)?;

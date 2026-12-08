@@ -3,8 +3,9 @@
 use super::*;
 
 pub(super) fn descriptor_type(context: &Context) -> StructType<'_> {
+    let pointer = context.ptr_type(AddressSpace::default());
     context.struct_type(
-        &[context.ptr_type(AddressSpace::default()).into(), context.i64_type().into()],
+        &[pointer.into(), context.i64_type().into(), pointer.into(), pointer.into(), pointer.into()],
         false,
     )
 }
@@ -22,6 +23,73 @@ pub(super) fn descriptor<'ctx>(
     builder.build_insert_value(value, extent, 1, "array_extent")
         .map_err(builder_error)
         .map(|value| value.into_struct_value())
+}
+
+/// Selected release policy is stored beside the backing and extent. It moves
+/// with the descriptor, retaining the exact closure selected at allocation.
+#[derive(Clone, Copy)]
+pub(super) struct AllocatorRelease<'ctx> {
+    pub(super) code: PointerValue<'ctx>,
+    pub(super) environment: PointerValue<'ctx>,
+    pub(super) drop_view: PointerValue<'ctx>,
+}
+
+pub(super) fn with_release<'ctx>(
+    builder: &Builder<'ctx>,
+    descriptor: StructValue<'ctx>,
+    release: AllocatorRelease<'ctx>,
+) -> Result<StructValue<'ctx>, String> {
+    [(2, release.code), (3, release.environment), (4, release.drop_view)]
+        .into_iter().try_fold(descriptor, |value, (field, pointer)| {
+            builder.build_insert_value(value, pointer, field, "array_owner")
+                .map_err(builder_error).map(|result| result.into_struct_value())
+        })
+}
+
+pub(super) fn release_backing<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    backing: PointerValue<'ctx>,
+    receipt: Option<StructValue<'ctx>>,
+) -> Result<(), String> {
+    declare_core_runtime(context, state.module);
+    let standard = state.module.get_function(CORE_FREE_SYMBOL)
+        .ok_or("missing standard allocation release operation")?;
+    let Some(receipt) = receipt else {
+        state.builder.build_call(standard, &[backing.into()], "array_standard_free")
+            .map_err(builder_error)?;
+        return Ok(());
+    };
+    let code = state.builder.build_extract_value(receipt, 2, "array_release_code")
+        .map_err(builder_error)?.into_pointer_value();
+    let current = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("array release outside function")?;
+    let standard_block = context.append_basic_block(current, "array.release.standard");
+    let instance_block = context.append_basic_block(current, "array.release.instance");
+    let resume = context.append_basic_block(current, "array.release.done");
+    let custom = state.builder.build_is_not_null(code, "array_owns_instance")
+        .map_err(builder_error)?;
+    state.builder.build_conditional_branch(custom, instance_block, standard_block)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(standard_block);
+    state.builder.build_call(standard, &[backing.into()], "array_standard_free")
+        .map_err(builder_error)?;
+    state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
+    state.builder.position_at_end(instance_block);
+    let environment = state.builder.build_extract_value(receipt, 3, "array_release_env")
+        .map_err(builder_error)?.into_pointer_value();
+    let drop_view = state.builder.build_extract_value(receipt, 4, "array_drop_view")
+        .map_err(builder_error)?.into_pointer_value();
+    let pointer = context.ptr_type(AddressSpace::default());
+    let signature = context.void_type().fn_type(&[pointer.into(), pointer.into()], false);
+    state.builder.build_indirect_call(signature, code, &[backing.into(), environment.into()], "")
+        .map_err(builder_error)?;
+    let release_held_view = context.void_type().fn_type(&[pointer.into()], false);
+    state.builder.build_indirect_call(release_held_view, drop_view, &[environment.into()], "")
+        .map_err(builder_error)?;
+    state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
+    state.builder.position_at_end(resume);
+    Ok(())
 }
 
 pub(super) fn data<'ctx>(
@@ -256,9 +324,7 @@ fn runtime_array_drop_function<'ctx, 'module>(
             drop_inline_owners(context, state, address, element)
         })?;
     }
-    declare_core_runtime(context, state.module);
-    let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("drop glue missing core release declaration")?;
-    state.builder.build_call(free, &[data.into()], "drop_array_storage").map_err(builder_error)?;
+    release_backing(context, state, data, Some(receipt.into_struct_value()))?;
     state.builder.build_store(slot, descriptor_type(context).const_zero()).map_err(builder_error)?;
     state.builder.build_unconditional_branch(end).map_err(builder_error)?;
     state.builder.position_at_end(end);

@@ -69,15 +69,15 @@ pub(super) struct AggregateEmitter<'ctx, 'plan> {
     base: Option<PointerValue<'ctx>>,
     registered_allocation: Option<String>,
     failure_site: Option<((usize, usize), usize)>,
-    failure_allocation: Option<(PointerValue<'ctx>, PointerValue<'ctx>, String)>,
+    failure_allocation: Option<(StructValue<'ctx>, PointerValue<'ctx>, String)>,
     failure_arm_visited: bool,
     committed: bool,
     scalar_descriptor_enrolled: bool,
     checked_backing_output: Option<PointerValue<'ctx>>,
-    checked_backing_base: Option<(PointerValue<'ctx>, String)>,
+    checked_backing_base: Option<(StructValue<'ctx>, String)>,
     checked_backing_arms: u8,
-    checked_backing_pending: Option<PointerValue<'ctx>>,
-    checked_backing_receiver: Option<PointerValue<'ctx>>,
+    checked_backing_pending: Option<StructValue<'ctx>>,
+    checked_backing_receiver: Option<StructValue<'ctx>>,
     checked_backing_released: bool,
     checked_backing_forwarded: bool,
     receipts: BTreeMap<usize, PointerValue<'ctx>>,
@@ -253,13 +253,14 @@ pub(super) fn record_allocation<'ctx>(
     binding: &ScalarBinding,
     name: &str,
     base: PointerValue<'ctx>,
+    receipt: StructValue<'ctx>,
 ) -> Result<(), String> {
     let Some(aggregate) = &mut state.aggregate else {
         return Ok(());
     };
     if aggregate.plan.checked_backing_producer.is_some_and(|plan| {
         state.body_call_nodes.and_then(|nodes| nodes.binding_position(binding)) == Some(plan.allocation)
-    }) && aggregate.checked_backing_base.replace((base, name.to_owned())).is_some() {
+    }) && aggregate.checked_backing_base.replace((receipt, name.to_owned())).is_some() {
         return Err("duplicate private checked backing allocation".into());
     }
     let Some(ClosedReturn::Allocation { block, item }) = aggregate.plan.returning else {
@@ -281,7 +282,7 @@ pub(super) fn record_failure_allocation<'ctx>(
     state: &mut EmitState<'ctx, '_>,
     binding: &ScalarBinding,
     name: &str,
-    base: PointerValue<'ctx>,
+    receipt: StructValue<'ctx>,
     live: PointerValue<'ctx>,
 ) -> Result<(), String> {
     let Some(aggregate) = &mut state.aggregate else {
@@ -291,7 +292,7 @@ pub(super) fn record_failure_allocation<'ctx>(
         return Ok(());
     };
     if state.body_call_nodes.and_then(|nodes| nodes.binding_position(binding)) == Some(position)
-        && aggregate.failure_allocation.replace((base, live, name.to_owned())).is_some()
+        && aggregate.failure_allocation.replace((receipt, live, name.to_owned())).is_some()
     {
         return Err("duplicate local array failure allocation".into());
     }
@@ -317,7 +318,7 @@ pub(super) fn release_failure_allocation<'ctx>(
     if std::mem::replace(&mut aggregate.failure_arm_visited, true) {
         return Err("duplicate local array failure arm".into());
     }
-    let (base, live, owner) = aggregate.failure_allocation.take()
+    let (receipt, live, owner) = aggregate.failure_allocation.take()
         .ok_or_else(|| "missing original local array failure allocation".to_owned())?;
     if !state.automatic_return_result_owners.is_empty() || !state.joined_return_bindings.is_empty()
         || state.runtime_array_owners.keys().any(|name| name != &owner)
@@ -327,7 +328,7 @@ pub(super) fn release_failure_allocation<'ctx>(
         }
         return Ok(());
     }
-    super::ownership::release_proven_local_array(context, state, base, live)
+    super::ownership::release_proven_local_array(context, state, receipt, live)
 }
 
 pub(super) fn enroll_scalar_descriptor<'ctx>(
@@ -558,12 +559,12 @@ fn emit_checked_backing_call<'ctx, 'module>(
         operands.push(BasicMetadataValueEnum::from(take_basic(value)?));
     }
     let owner_slots = super::expression::stage_checked_return_sidecars(context, state, flags, &mut operands)?;
-    let pointer = context.ptr_type(AddressSpace::default());
+    let descriptor = super::runtime_array::descriptor_type(context);
     let slot = if forwards {
         state.aggregate.as_ref().and_then(|aggregate| aggregate.checked_backing_output)
             .ok_or_else(|| "missing private checked backing wrapper output".to_owned())?
     } else {
-        entry_alloca(state, pointer.into(), "checked_backing_out")?
+        entry_alloca(state, descriptor.into(), "checked_backing_out")?
     };
     operands.push(slot.into());
     let value = state.builder.build_call(function, &operands, "checked_backing_call").map_err(builder_error)?;
@@ -574,8 +575,8 @@ fn emit_checked_backing_call<'ctx, 'module>(
             return Err("duplicate private checked backing forwarding".into());
         }
     } else {
-        let base = state.builder.build_load(pointer, slot, "checked_backing_base").map_err(builder_error)?.into_pointer_value();
-        if aggregate.checked_backing_pending.replace(base).is_some() {
+        let receipt = state.builder.build_load(descriptor, slot, "checked_backing_receipt").map_err(builder_error)?.into_struct_value();
+        if aggregate.checked_backing_pending.replace(receipt).is_some() {
             return Err("overlapping private checked backing receipts".into());
         }
     }
@@ -596,16 +597,16 @@ pub(super) fn publish_checked_backing_arm<'ctx>(
     if aggregate.checked_backing_arms & bit != 0 {
         return Err("duplicate private checked backing arm".into());
     }
-    let (base, name) = aggregate.checked_backing_base.as_ref()
+    let (receipt, name) = aggregate.checked_backing_base.as_ref()
         .ok_or_else(|| "missing proved original checked backing".to_owned())?;
     let output = aggregate.checked_backing_output.ok_or_else(|| "missing proved checked backing output".to_owned())?;
     let published = if plan.failure == Some(ordinal) {
         if !aggregate.failure_arm_visited || aggregate.failure_allocation.is_some() {
             return Err("mixed checked backing arm did not consume the original allocation".into());
         }
-        base.get_type().const_null()
+        receipt.get_type().const_zero()
     } else {
-        *base
+        *receipt
     };
     state.builder.build_store(output, published).map_err(builder_error)?;
     aggregate.checked_backing_arms |= bit;
@@ -621,20 +622,22 @@ pub(super) fn release_checked_backing<'ctx>(
     if aggregate.plan.checked_backing_consumer.is_none() {
         return Ok(());
     }
-    let base = aggregate.checked_backing_receiver.take().ok_or_else(|| "missing checked backing at lexical exit".to_owned())?;
-    declare_core_runtime(context, state.module);
+    let receipt = aggregate.checked_backing_receiver.take().ok_or_else(|| "missing checked backing at lexical exit".to_owned())?;
     let optional = aggregate.plan.checked_backing_optional;
     aggregate.checked_backing_released = true;
-    if optional {
-        let live = state.builder.build_is_not_null(base, "checked_backing_present").map_err(builder_error)?;
-        super::ownership::consume_runtime_array_release(context, state, super::ownership::RuntimeArrayRelease {
-            pointer: base.into(),
-            live: Some(live),
-        })?;
+    let base = state.builder.build_extract_value(receipt, 0, "checked_backing_base")
+        .map_err(builder_error)?.into_pointer_value();
+    declare_core_runtime(context, state.module);
+    let live = if optional {
+        Some(state.builder.build_is_not_null(base, "checked_backing_present").map_err(builder_error)?)
     } else {
-        let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or_else(|| "missing checked backing runtime free".to_owned())?;
-        state.builder.build_call(free, &[base.into()], "checked_backing_release").map_err(builder_error)?;
-    }
+        None
+    };
+    super::ownership::consume_runtime_array_release(context, state, super::ownership::RuntimeArrayRelease {
+        pointer: base.into(),
+        receipt: Some(receipt),
+        live,
+    })?;
     Ok(())
 }
 

@@ -1450,6 +1450,11 @@ impl<'a> Binder<'a, '_> {
                     .insert(std::ptr::from_ref(binding), BlockPosition { block, item });
             }
         }
+        for (position, receiver) in binding.receivers.iter().enumerate() {
+            if let Some(allocator) = &receiver.allocator {
+                self.expression(parent, Edge::BindingAllocator { item, position }, allocator)?;
+            }
+        }
         if binding.is_allocation {
             for (position, receiver) in binding.receivers.iter().enumerate() {
                 if let Some(length) = &receiver.allocation_length {

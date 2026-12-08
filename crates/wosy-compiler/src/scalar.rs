@@ -674,6 +674,10 @@ pub struct ScalarReferenceCfg {
     pub points: Vec<ReferenceFlowPoint>,
     pub initial_points: Vec<ReferenceFlowPoint>,
     pub allocations: BTreeSet<ReferenceBindingId>,
+    // Typed local array receivers may own storage delivered by the initializer.
+    // Codegen's exact result provenance distinguishes those from aliases.
+    #[serde(default)]
+    pub(crate) array_receiver_release_candidates: BTreeSet<ReferenceBindingId>,
     #[serde(skip)]
     pub specialized_policies: Vec<SpecializedCopyPolicy>,
     #[serde(skip)]
@@ -689,6 +693,7 @@ impl PartialEq for ScalarReferenceCfg {
             && self.points == other.points
             && self.initial_points == other.initial_points
             && self.allocations == other.allocations
+            && self.array_receiver_release_candidates == other.array_receiver_release_candidates
             && self.specialized_policies == other.specialized_policies
     }
 }
@@ -1417,6 +1422,8 @@ pub struct ScalarOutputReceiver {
     pub name_span: ByteSpan,
     pub ty: ScalarType,
     pub allocation_length: Option<ScalarExpression>,
+    #[serde(default)]
+    pub allocator: Option<ScalarExpression>,
     pub span: ByteSpan,
 }
 
@@ -3168,6 +3175,8 @@ fn typecheck_scalar_project_with_occurrences(
                     if binding.is_allocation {
                         TailConditionalTyping::Module { module, modules: &modules }
                             .validate_array_construction(binding, &mut diagnostics);
+                        TailConditionalTyping::Module { module, modules: &modules }
+                            .validate_named_array_allocator(binding, &startup_types, &mut diagnostics, &mut inference);
                         for receiver in &binding.receivers {
                             let Some(length) = &receiver.allocation_length else {
                                 continue;
@@ -3606,7 +3615,7 @@ fn derive_binding(node: &CstNode) -> ScalarBinding {
                 || {
                     let ty_node = direct_nodes(&receiver)
                         .into_iter()
-                        .next()
+                        .find(|child| child.kind() == SyntaxKind::TypeSpec)
                         .expect("receiver type");
                     derive_type(&ty_node)
                 },
@@ -3625,6 +3634,12 @@ fn derive_binding(node: &CstNode) -> ScalarBinding {
                 name_span: token_span(&name),
                 ty,
                 allocation_length,
+                allocator: receiver.children()
+                    .find(|node| node.kind() == SyntaxKind::AllocatorQualifier)
+                    .and_then(|node| direct_token(&node, SyntaxKind::Identifier))
+                    .map(|name| ScalarExpression::Name {
+                        name: name.text().to_owned(), span: token_span(&name),
+                    }),
                 span: wosy_syntax::byte_span(&receiver),
             }
         })
@@ -3861,7 +3876,7 @@ enum LayoutError {
 pub(crate) fn runtime_array_descriptor_layout(target: ScalarTargetLayout) -> ScalarLayout {
     let alignment = target.pointer_alignment.max(8);
     let extent_offset = (target.pointer_size + 7) & !7;
-    let size = (extent_offset + 8 + alignment - 1) & !(alignment - 1);
+    let size = (extent_offset + 8 + 3 * target.pointer_size + alignment - 1) & !(alignment - 1);
     ScalarLayout { size, alignment }
 }
 
@@ -4043,6 +4058,7 @@ fn derive_function(node: &CstNode) -> ScalarFunction {
             points: Vec::new(),
             initial_points: Vec::new(),
             allocations: BTreeSet::new(),
+            array_receiver_release_candidates: BTreeSet::new(),
             specialized_policies: Vec::new(),
         },
     }
@@ -4119,6 +4135,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
                     points: Vec::new(),
                     initial_points: Vec::new(),
                     allocations: BTreeSet::new(),
+                    array_receiver_release_candidates: BTreeSet::new(),
                     specialized_policies: Vec::new(),
                 },
             }
@@ -4148,6 +4165,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
             points: Vec::new(),
             initial_points: Vec::new(),
             allocations: BTreeSet::new(),
+            array_receiver_release_candidates: BTreeSet::new(),
             specialized_policies: Vec::new(),
         },
     }
