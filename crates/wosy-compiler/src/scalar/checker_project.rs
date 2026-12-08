@@ -14398,8 +14398,12 @@ impl<'a> MainFlowProofObserver<'a> {
                 if scope == ScalarCheckerScope::CurrentPackage && group.requires_named_root_coverage() {
                     // A real receipt is required for each enrolled site. A
                     // direct call or another nested site cannot replace it.
-                    if unsupported || !scalar { return Err(ProjectCheck::Unsupported); }
-                    group.required_nested = sites;
+                    let dormant_forwarded=group.literal_leaf.is_some()
+                        && covers_dormant_literal_forwarders(prepared,*target).is_some();
+                    if !dormant_forwarded {
+                        if unsupported || !scalar { return Err(ProjectCheck::Unsupported); }
+                        group.required_nested=sites;
+                    }
                 }
             }
             group.compile_exact_citations(&mut self.named_exact_work)?;
@@ -14413,10 +14417,13 @@ impl<'a> MainFlowProofObserver<'a> {
         let (_, calls) = prepared.parts();
         // The canonical occurrence walk marks this when it resolves a
         // same-package nested edge to the exact proof declaration. An
-        // unused-root proof cannot replace such a call context.
+        // unused-root proof cannot replace an actual call context. A
+        // transparent unused root is different: its full typed domain
+        // reaches the literal leaf unchanged, as independently certified.
         if std::iter::once((&self.first.0, &self.first.1)).chain(&self.other)
             .any(|(&target, group)| group.requires_named_root_coverage() && calls.has_nested_proof_use(target)
-                && !self.dormant_arithmetic_peers.iter().any(|(_, peer)| *peer == target))
+                && !self.dormant_arithmetic_peers.iter().any(|(_, peer)| *peer == target)
+                && !(group.literal_leaf.is_some() && covers_dormant_literal_forwarders(prepared,target).is_some()))
         {
             return Err(ProjectCheck::Unsupported);
         }
@@ -14428,6 +14435,64 @@ impl<'a> MainFlowProofObserver<'a> {
             && self.first.1.complete(reached.contains(&self.first.0))
             && self.other.iter().all(|(target, proofs)| proofs.complete(reached.contains(target)))
     }
+}
+
+#[cfg(feature = "internal-checker")]
+fn covers_dormant_literal_forwarders(prepared:&PreparedCheckerProject,target:PreparedCallable)->Option<()> {
+    use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity};
+    let (project,calls)=prepared.parts();
+    let [module]=project.modules.as_slice() else {return None;};
+    if target.0!=0 || prepared.has_outside_dispatch() || calls.has_callable_value_uses {return None;}
+    let leaf=calls.function_body(target.0,target.1,None)?;
+    let [output]=leaf.boundary.results.as_slice() else {return None;};
+    let literal=ProofLiteralType::of(&output.ty)?;
+    if !pure_literal_proof_leaf(leaf,literal) {return None;}
+    let ScalarItem::Function(leaf_decl)=module.items.get(target.1)? else{return None;};
+    let calls_leaf=|call:&ResolvedCallTarget|matches!(call,ResolvedCallTarget::ModuleCallable {
+        source,declaration_span,concrete:ConcreteCallSelection::Declaration,
+    } if source==&module.source && *declaration_span==leaf_decl.name_span);
+    let mut declarations=Vec::new();
+    let mut symbolic_edges=Vec::new();
+    for (item,entry) in module.items.iter().enumerate() {
+        let ScalarItem::Function(function)=entry else {continue;};
+        let body=calls.function_body(0,item,None)?;
+        if !body.sites.iter().any(|site|calls_leaf(&site.target)) {continue;}
+        if item==target.1 || prepared.may_enter_independently((0,item)) {return None;}
+        let [result]=body.boundary.results.as_slice() else{return None;};
+        let [tail]=body.boundary.root_outputs.as_slice() else{return None;};
+        let [site]=body.call_occurrences.as_slice() else{return None;};
+        let [block]=body.structure.blocks.as_slice() else{return None;};
+        let [statement]=block.items.as_slice() else{return None;};
+        let BlockItemKind::FinalOutput(slot)=statement.kind else{return None;};
+        if block.unsafe_context || result.ty!=output.ty || tail.ty!=output.ty || slot.expression!=site.ordinal
+            || !body.checker_pure_calling_frame() || !body.structure.module_storage_uses.is_empty()
+            || !body.callable_escapes.is_empty() || body.contextual_formal().is_some()
+            || !body.structure.checker_directives.is_empty() || !body.assignments.is_empty()
+            || !body.resolved_call_site(site.ordinal).is_some_and(|site|calls_leaf(&site.target))
+        {return None;}
+        let caller_entry=body.boundary.checker_parameter_bindings.as_deref()?;
+        let signature=body.checked_call_signatures.get(&site.ordinal)?;
+        if caller_entry.len()!=leaf.boundary.parameters.len()
+            || caller_entry.len()!=body.boundary.parameters.len()
+            || caller_entry.len()!=signature.parameters.len()
+        {return None;}
+        for (index,(binding,formal)) in caller_entry.iter().zip(&body.boundary.parameters).enumerate() {
+            let OccurrenceNode::Expression(argument)=body.structure.edges.get(&(
+                OccurrenceParent::Expression(site.ordinal),OccurrenceEdge::CallArgument(index)))? else{return None;};
+            if signature.parameters[index]!=formal.ty || formal.ty!=leaf.boundary.parameters[index].ty
+                || !matches!(body.prepared_plain_name(*argument),Some(PlainNameIdentity::Lexical(got)) if got==binding)
+            {return None;}
+        }
+        declarations.push((&module.source,function.name_span));
+        symbolic_edges.push((&module.source,item,site.ordinal));
+    }
+    if declarations.is_empty() {return None;}
+    declarations.push((&module.source,leaf_decl.name_span));
+    let startup=calls.owned_startup_callable_uses_by_source(&module.source,&[&module.source],
+        declarations,None,None,&[],false,&[],&symbolic_edges)?;
+    // No concrete activation is replaced: the unused forwarding root
+    // passes every arbitrary typed argument, unchanged, to this leaf.
+    startup.values().all(Vec::is_empty).then_some(())
 }
 
 #[cfg(feature = "internal-checker")]

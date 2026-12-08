@@ -2925,8 +2925,8 @@ cases.extend([
     ("ordinary-boolean-return-proof-refuted", boolean_proof_symbolic.replace("core.show(out == true)", "core.show(!out)")
         .replace("where (entry != false) ensures (out)", "where (entry != false) ensures (!out)"),
         1, b"proof obligation failed"),
-    ("ordinary-boolean-return-proof-refuses-unanalyzed-nested-call", boolean_proof_symbolic.replace(
-        "%%end", "bool(bool) relay = fn(flag) { identity(flag) }; %%end"), 2, b"unsupported analysis"),
+    ("ordinary-boolean-return-proof-proves-dormant-forwarder", boolean_proof_symbolic.replace(
+        "%%end", "bool(bool) relay = fn(flag) { identity(flag) }; %%end"), 0, b""),
 ])
 character_proof_reached = """%%start
     char(char) identity = fn(letter) { letter };
@@ -2963,8 +2963,8 @@ cases.extend([
         .replace(r"proof nonzero for identity(entry) -> (out) where (entry != '\0') ensures (out != '\0')",
             r"proof nonzero for identity(entry) -> (out) where (entry != '\0') ensures (out != 'β')"),
         1, b"proof obligation failed"),
-    ("ordinary-character-return-proof-refuses-unanalyzed-nested-call", character_proof_symbolic.replace(
-        "%%end", "char(char) relay = fn(letter) { identity(letter) }; %%end"), 2, b"unsupported analysis"),
+    ("ordinary-character-return-proof-proves-dormant-forwarder", character_proof_symbolic.replace(
+        "%%end", "char(char) relay = fn(letter) { identity(letter) }; %%end"), 0, b""),
 ])
 result_pair_proof_reached = f"""%%start
     (u8, bool)(u8) duo = fn(value) {{ value, true }};
