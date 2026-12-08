@@ -971,10 +971,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..f1e6ce4
+index 0000000..bd314a2
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,1239 @@
+@@ -0,0 +1,1248 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -2055,8 +2055,17 @@ index 0000000..f1e6ce4
 +            };
 +            let policy = wosy_protocol::ParserPolicy { categories: Vec::new(), schema: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()) };
 +            assert!(!cold.has_verified_installed_package(overlay.locked(), policy.id()).unwrap());
-+            lease.seed_package_bases_with_compiler(&consumer_b, limits,
-+                Some(crate::source_preparation::pack_restored_git_member)).await.unwrap();
++            let demands = lease.pending_package_base_files(&consumer_b).unwrap();
++            assert_eq!(demands.len(), 1);
++            let scope = crate::installed_package_base_delivery::Scope { root: patched.root, sequence: 12 };
++            let (mut client, mut server) = tokio::io::duplex(64);
++            let (served, prepared) = tokio::join!(
++                crate::installed_package_base_delivery::serve(&mut server, &consumer_b, scope, Some(&lease), limits),
++                crate::installed_package_base_delivery::prepare(&mut client, &consumer_b, scope, &policy),
++            );
++            served.unwrap();
++            assert!(prepared.unwrap());
++            assert!(lease.pending_package_base_files(&consumer_b).unwrap().is_empty());
 +            assert!(cold.has_verified_installed_package(overlay.locked(), policy.id()).unwrap());
 +            let original_checkout = wosy_project::packages::capture_installed_git_inventory(&consumer, "leaf").unwrap().unwrap();
 +            let found = wosy_syntax::SourceIdentity::new(original_checkout.checkout_path().to_str().unwrap().into(),
@@ -5929,10 +5938,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..3b7f98d
+index 0000000..246a9f2
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1662 @@
+@@ -0,0 +1,1666 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6380,7 +6389,11 @@ index 0000000..3b7f98d
 +            let owner = crate::retained_build_exchange::replay_complete_base(
 +                root, "app", crate::retained_build_exchange::SelectedBuildOwner { overrides: Default::default(),
 +                    source_root: staged.root, deadline_budget: std::time::Duration::from_secs(20), operation_sequence: 0, artifact_byte_budget: None
-+                }, store, &mut server,
++                }, store, wosy_daemon::BaseCstAdmissionLimits {
++                    records: 100_000, record_bytes: 16 << 20, graph_edges: 100_000,
++                    expanded_record_bytes: 16 << 20, cst_occurrences: 100_000,
++                    cst_depth: 1024, authored_bytes: 1 << 20,
++                }, &mut server,
 +            );
 +            let client = async {
 +                assert!(wosy_protocol::write_encoded_session_frame(&mut outgoing, &frame, || true).await.unwrap());
@@ -7595,8 +7608,140 @@ index 0000000..3b7f98d
 +    }
 +
 +}
+diff --git a/crates/wosy-cli/src/installed_package_base_delivery.rs b/crates/wosy-cli/src/installed_package_base_delivery.rs
+new file mode 100644
+index 0000000..fda738d
+--- /dev/null
++++ b/crates/wosy-cli/src/installed_package_base_delivery.rs
+@@ -0,0 +1,126 @@
++//! Closed, role-separated pristine package preparation exchange. Only the
++//! client opens source bytes and runs the compiler parser. The daemon
++//! selects a reached package, admits its canonical CST and retains it.
++use std::{collections::BTreeMap, path::Path};
++use serde::{Deserialize, Serialize, de::DeserializeOwned};
++use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
++use wosy_project::{PackageRelativePath, packages::PristineGitSourceInventory};
++use wosy_protocol::{Delta, Node, NodeId, ParserPolicy, SessionFrameReader, encode_session_frame};
++
++type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct Scope { pub root: NodeId, pub sequence: u64 }
++
++#[derive(Serialize, Deserialize)]
++#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
++enum Offer {
++    Need { scope: Scope, package: String, policy: ParserPolicy,
++        files: BTreeMap<PackageRelativePath, [u8; 32]> },
++    Done { scope: Scope },
++    ReplayRequired { scope: Scope },
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
++enum Proof {
++    Start { scope: Scope, package: String, inventory: PristineGitSourceInventory, files: usize },
++    File { id: NodeId, records: usize },
++    Record { id: NodeId, bytes: usize },
++    Chunk { data: Vec<u8> },
++}
++
++async fn write(wire: &mut (impl AsyncWrite + Unpin), value: &impl Serialize) -> Result<()> {
++    wire.write_all(&encode_session_frame(value)?).await?;
++    wire.flush().await?;
++    Ok(())
++}
++
++async fn receive<T: DeserializeOwned>(r: &mut SessionFrameReader, wire: &mut (impl AsyncRead + Unpin)) -> Result<T> {
++    r.read(wire).await?.ok_or_else(|| "installed pristine-package exchange ended early".into())
++}
++
++pub async fn serve(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), root: &Path, scope: Scope,
++    lease: Option<&wosy_daemon::BuildDiagnosticSession<'_>>, limits: wosy_daemon::BaseCstAdmissionLimits,
++) -> Result<()> {
++    let Some(lease) = lease else { return write(wire, &Offer::ReplayRequired { scope }).await; };
++    let mut reader = SessionFrameReader::default();
++    let Some(policy) = lease.selected_package_base_policy(root)? else {
++        return Err("installed pristine-package source lease expired".into());
++    };
++    for (package, expected) in lease.pending_package_base_files(root)? {
++        let max_files = expected.len();
++        write(wire, &Offer::Need { scope, package: package.clone(), policy: policy.clone(), files: expected }).await?;
++        let Proof::Start { scope: observed, package: for_package, inventory, files } = receive(&mut reader, wire).await?
++            else { return Err("missing canonical pristine package closure".into()); };
++        if observed != scope || for_package != package || files > max_files {
++            return Err("pristine preparation concerns another package or command".into());
++        }
++        let mut remaining_records = limits.records;
++        let mut remaining_bytes = limits.record_bytes;
++        let mut packets = Vec::new();
++        for _ in 0..files {
++            let Proof::File { id, records } = receive(&mut reader, wire).await?
++                else { return Err("missing canonical pristine package file".into()); };
++            remaining_records = remaining_records.checked_sub(records).ok_or("pristine package packet exceeds graph budget")?;
++            let mut delta = Delta::default();
++            for _ in 0..records {
++                let Proof::Record { id, bytes } = receive(&mut reader, wire).await?
++                    else { return Err("missing canonical pristine package record".into()); };
++                remaining_bytes = remaining_bytes.checked_sub(bytes).ok_or("pristine package packet exceeds byte budget")?;
++                let mut content = Vec::new();
++                while content.len() < bytes {
++                    let Proof::Chunk { data } = receive(&mut reader, wire).await?
++                        else { return Err("missing canonical pristine record chunk".into()); };
++                    if data.is_empty() || data.len() > bytes - content.len() {
++                        return Err("invalid canonical pristine record chunk length".into());
++                    }
++                    content.extend(data);
++                }
++                if Node::id(&content) != id || delta.nodes.insert(id, content).is_some() {
++                    return Err("invalid canonical pristine package record".into());
++                }
++            }
++            packets.push((id, delta));
++        }
++        lease.admit_client_package_base(root, &package, inventory, &packets, limits).await?;
++    }
++    lease.seed_verified_package_bases(root, limits).await?;
++    if !lease.source_is_current() { return Err("installed package scope expired before completion".into()); }
++    write(wire, &Offer::Done { scope }).await
++}
++
++pub async fn prepare(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), root: &Path, scope: Scope,
++    expected_policy: &ParserPolicy,
++) -> Result<bool> {
++    let mut reader = SessionFrameReader::default();
++    let mut packages = std::collections::BTreeSet::new();
++    loop {
++        match receive(&mut reader, wire).await? {
++            Offer::Need { scope: offered, package, policy, files }
++                if offered == scope && policy.id() == expected_policy.id() && packages.insert(package.clone()) => {
++                let root = root.to_owned();
++                let owner = package.clone();
++                let (inventory, packets) = tokio::task::spawn_blocking(move ||
++                    crate::source_preparation::prepare_requested_pristine_package(&root, &owner, &files, &policy, usize::MAX)
++                ).await??;
++                write(wire, &Proof::Start { scope, package, inventory, files: packets.len() }).await?;
++                for (id, delta) in packets {
++                    write(wire, &Proof::File { id, records: delta.nodes.len() }).await?;
++                    for (id, bytes) in delta.nodes {
++                        write(wire, &Proof::Record { id, bytes: bytes.len() }).await?;
++                        for data in bytes.chunks(64 << 10) {
++                            write(wire, &Proof::Chunk { data: data.to_vec() }).await?;
++                        }
++                    }
++                }
++            }
++            Offer::Done { scope: observed } if observed == scope => return Ok(true),
++            Offer::ReplayRequired { scope: observed } if observed == scope && packages.is_empty() => return Ok(false),
++            _ => return Err("installed pristine-package exchange has a different source or policy".into()),
++        }
++    }
++}
 diff --git a/crates/wosy-cli/src/lib.rs b/crates/wosy-cli/src/lib.rs
-index d9d73f3..c27f31d 100644
+index d9d73f3..3bfd569 100644
 --- a/crates/wosy-cli/src/lib.rs
 +++ b/crates/wosy-cli/src/lib.rs
 @@ -1,3 +1,5 @@
@@ -7605,7 +7750,7 @@ index d9d73f3..c27f31d 100644
  pub mod artifact_inputs;
  pub mod comptime_fragment;
  pub mod diagnostic_output;
-@@ -10,3 +12,11 @@ pub mod source_state;
+@@ -10,3 +12,15 @@ pub mod source_state;
  pub mod artifact_reuse;
 
  pub mod local_build_daemon;
@@ -7617,6 +7762,10 @@ index d9d73f3..c27f31d 100644
 +#[cfg(target_os = "linux")]
 +#[doc(hidden)]
 +pub mod typed_comptime_execution;
++
++#[doc(hidden)]
++#[cfg(target_os = "linux")]
++pub mod installed_package_base_delivery;
 diff --git a/crates/wosy-cli/src/local_build_daemon/owned_child.rs b/crates/wosy-cli/src/local_build_daemon/owned_child.rs
 index 9983f23..aa4d3bc 100644
 --- a/crates/wosy-cli/src/local_build_daemon/owned_child.rs
@@ -9078,7 +9227,7 @@ index 9974f86..bb4ffd2 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..d73cb26 100644
+index 17d97ab..2c52fa6 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,69 @@
@@ -9124,7 +9273,7 @@ index 17d97ab..d73cb26 100644
          path::PathBuf, process::ExitCode, time::Duration};
 +    #[derive(Clone, Copy, Default, Deserialize)]
 +    #[serde(rename_all = "snake_case")]
-+    enum Operation { #[default] Check, Authored, BuildAuthored, PrepareBuildDelta, ReplayBuildSource, OrdinaryBuilderInputs, DeclaredArtifactInputs, TypedComptimeInputs, TypedCheckPreparation }
++    enum Operation { #[default] Check, Authored, BuildAuthored, PrepareBuildDelta, ReplayBuildSource, OrdinaryBuilderInputs, DeclaredArtifactInputs, TypedComptimeInputs, TypedCheckPreparation, SeedInstalledPackageBases }
 +
      #[derive(Deserialize)]
      #[serde(deny_unknown_fields)]
@@ -9168,7 +9317,7 @@ index 17d97ab..d73cb26 100644
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +97,134 @@ mod linux {
+@@ -63,10 +97,136 @@ mod linux {
          let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
@@ -9228,7 +9377,9 @@ index 17d97ab..d73cb26 100644
 +            Operation::TypedCheckPreparation =>
 +                super::retained_build_exchange::selected_typed_check_preparation(root, target, profile, selected, limits, storage, &mut stream).await,
 +            Operation::ReplayBuildSource =>
-+                super::retained_build_exchange::replay_complete_base(root, target, selected, graph, &mut stream).await,
++                super::retained_build_exchange::replay_complete_base(root, target, selected, graph, limits, &mut stream).await,
++            Operation::SeedInstalledPackageBases =>
++                super::retained_build_exchange::seed_installed_package_bases(root, target, selected, limits, storage, &mut stream).await,
 +            _ => Err("unknown retained Build session".into()),
 +        }
 +    }
@@ -9273,7 +9424,7 @@ index 17d97ab..d73cb26 100644
 +                                    &request.root, target, graph, &mut reader, &mut socket,
 +                                ))
 +                            }
-+                            Operation::PrepareBuildDelta | Operation::ReplayBuildSource | Operation::OrdinaryBuilderInputs | Operation::DeclaredArtifactInputs | Operation::TypedComptimeInputs | Operation::TypedCheckPreparation => {
++                            Operation::PrepareBuildDelta | Operation::ReplayBuildSource | Operation::OrdinaryBuilderInputs | Operation::DeclaredArtifactInputs | Operation::TypedComptimeInputs | Operation::TypedCheckPreparation | Operation::SeedInstalledPackageBases => {
 +                                let (Some(selected), Some(target)) = (request.selected_build, request.target.as_deref())
 +                                    else { continue; };
 +                                if reader.buffer().is_empty() {
@@ -10139,10 +10290,10 @@ index 0000000..0c55802
 +}
 diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
-index 0000000..cc71e99
+index 0000000..3d7a8ce
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_build_exchange.rs
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,351 @@
 +//! Drive the existing rooted Build protocols on the one daemon graph.
 +//! This transport never calls an external builder or publishes a client file.
 +use std::{path::Path, time::{Duration, Instant}};
@@ -10445,7 +10596,8 @@ index 0000000..cc71e99
 +
 +pub(super) async fn replay_complete_base(
 +    root: &Path, target: &str, activating: SelectedBuildOwner,
-+    store: &SourceStore, stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
++    store: &SourceStore, limits: BaseCstAdmissionLimits,
++    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
 +) -> Result<()> {
 +    use wosy_protocol::{Delta, Kind, Node, SessionFrameReader, SourceConfig, source_preparation_parts};
 +    let selected = selected(root, target, activating.source_root)?;
@@ -10471,18 +10623,34 @@ index 0000000..cc71e99
 +        if config.target != selected.target
 +            || config.namespaces.get(&config.entry.package).map(|ns| ns.project.as_str()) != Some(selected.project.as_str())
 +        { return Err("complete source configuration belongs to a different project or target".into()); }
-+        store.publish(base.source, &delta).await?;
++        store.publish_bound_source_replay(&selected, &delta, limits).await?;
 +        write_terminal(deadline, stream, Completion {
 +            operation_sequence: activating.operation_sequence, terminal: Terminal::Eligible,
 +        }).await
 +    }).await?
 +}
++
++pub(super) async fn seed_installed_package_bases(
++    root: &Path, target: &str, activating: SelectedBuildOwner, limits: BaseCstAdmissionLimits,
++    storage: &SourceStorageWorker, stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
++) -> Result<()> {
++    use wosy_cli::installed_package_base_delivery::{self, Scope};
++    let selection = selected(root, target, activating.source_root)?;
++    let scope = Scope { root: selection.root, sequence: activating.operation_sequence };
++    let deadline = tokio::time::Instant::now().checked_add(activating.deadline_budget).ok_or("package source deadline overflow")?;
++    tokio::time::timeout_at(deadline, async {
++        let session = storage.open_build_diagnostics(selection, activating.deadline_budget).await?;
++        installed_package_base_delivery::serve(stream, root, scope, session.as_ref(), limits).await?;
++        stream.shutdown().await?;
++        Ok(())
++    }).await?
++}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..bbfb93b
+index 0000000..59a971c
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,572 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -10538,7 +10706,7 @@ index 0000000..bbfb93b
 +/// Activate a framed rooted Build operation after verifying the same
 +/// installed companion inode as Parse and Check, without a side process.
 +#[derive(Clone, Copy)]
-+pub(super) enum BuildCommand<'a> { PrepareDelta, Replay, Inputs, DeclaredInputs { max_bytes: usize }, TypedInputs { max_bytes: usize, overrides: &'a wosy_project::ComptimeOverrides }, TypedCheckPreparation { max_bytes: usize, overrides: &'a wosy_project::ComptimeOverrides } }
++pub(super) enum BuildCommand<'a> { PrepareDelta, Replay, SeedInstalledPackageBases, Inputs, DeclaredInputs { max_bytes: usize }, TypedInputs { max_bytes: usize, overrides: &'a wosy_project::ComptimeOverrides }, TypedCheckPreparation { max_bytes: usize, overrides: &'a wosy_project::ComptimeOverrides } }
 +
 +pub(super) async fn activate(
 +    owner: File, selected: BuildSourceSelection, profile: &str, lifetime: Duration,
@@ -10576,6 +10744,7 @@ index 0000000..bbfb93b
 +        operation: match mode {
 +            BuildCommand::PrepareDelta => "prepare_build_delta",
 +            BuildCommand::Replay => "replay_build_source",
++            BuildCommand::SeedInstalledPackageBases => "seed_installed_package_bases",
 +            BuildCommand::Inputs => "ordinary_builder_inputs",
 +            BuildCommand::DeclaredInputs { .. } => "declared_artifact_inputs",
 +            BuildCommand::TypedInputs { .. } => "typed_comptime_inputs",
@@ -10720,6 +10889,31 @@ index 0000000..bbfb93b
 +    }
 +    let captured = state.capture_acknowledged_source(target)?.ok_or("retained Build has no acknowledged source")?;
 +    if captured.selection().root != stage.root { return Err("retained Build source changed after preparation".into()); }
++    if let Some(policy) = captured.selected_patch_parser_policy(state)? {
++        use wosy_cli::installed_package_base_delivery::{self, Scope};
++        let cutoff = tokio::time::Instant::now().checked_add(lifetime).ok_or("package preparation deadline overflow")?;
++        let mut admitted = false;
++        for retry in [false, true] {
++            sequence += 1;
++            let remaining = cutoff.saturating_duration_since(tokio::time::Instant::now());
++            let mut wire = activate(owner.try_clone()?, captured.selection().clone(), profile, remaining, sequence,
++                BuildCommand::SeedInstalledPackageBases).await?;
++            let scope = Scope { root: captured.selection().root, sequence };
++            if tokio::time::timeout_at(cutoff, installed_package_base_delivery::prepare(&mut wire, root, scope, &policy)).await?? {
++                admitted = true;
++                break;
++            }
++            if retry { break; }
++            sequence += 1;
++            let replay = state.replay_captured_source(&captured)?.ok_or("detached package preparation source changed before replay")?;
++            send_replay(owner.try_clone()?, captured.selection().clone(), replay, profile,
++                cutoff.saturating_duration_since(tokio::time::Instant::now()), sequence).await?;
++        }
++        if !admitted || state.capture_acknowledged_source(target)?.is_none_or(|now|
++            now.selection() != captured.selection() || now.generation() != captured.generation()) {
++            return Err("detached package preparation did not complete on the exact selected source".into());
++        }
++    }
 +    Ok((owner, captured, sequence))
 +}
 +
@@ -11107,10 +11301,10 @@ index 6f302a6..715cabf 100644
                  ObservationError::Source(message) => message,
                  ObservationError::LiveRead(_) | ObservationError::Changed =>
 diff --git a/crates/wosy-cli/src/source_preparation.rs b/crates/wosy-cli/src/source_preparation.rs
-index 264d2e9..24e7990 100644
+index 264d2e9..afaace4 100644
 --- a/crates/wosy-cli/src/source_preparation.rs
 +++ b/crates/wosy-cli/src/source_preparation.rs
-@@ -117,11 +117,57 @@ fn parse_file(
+@@ -117,11 +117,83 @@ fn parse_file(
          Some(checked) => checked,
          None => imports_from_cst(&result.canonical_cst().root)?,
      };
@@ -11169,10 +11363,36 @@ index 264d2e9..24e7990 100644
 +    let result = parsed.result();
 +    if !result.is_valid() { return Err("selected verified pristine Git member does not parse".into()); }
 +    pack_authenticated_authored_file(file, policy, &result.canonical_cst(), &result.comments)
++}
++
++/// Observe and prepare the detached pristine side only after the daemon
++/// requests that reached package's exact applied source revisions.
++#[doc(hidden)]
++pub fn prepare_requested_pristine_package(
++    root: &Path, package: &str, files: &BTreeMap<wosy_project::PackageRelativePath, [u8; 32]>,
++    policy: &wosy_protocol::ParserPolicy, mut byte_budget: usize,
++) -> Result<(wosy_project::packages::PristineGitSourceInventory, Vec<(NodeId, Delta)>), String> {
++    use wosy_project::packages::{match_installed_git_overlay_files, restore_git_overlay_base};
++    let overlay = match_installed_git_overlay_files(root, package, files.iter())?
++        .ok_or("selected package is not the locally installed overlay")?;
++    let recovered = restore_git_overlay_base(&overlay)?;
++    let inventory = recovered.pristine_inventory()?;
++    let originals = overlay.admit_pristine_inventory(inventory.clone())?;
++    let checkout = overlay.checkout_path().to_str().ok_or("verified installed checkout is not UTF-8")?;
++    let mut packets = Vec::new();
++    for (path, live) in overlay.visited_files() {
++        let Some(pristine) = originals.revision(path).filter(|pristine| *pristine != live) else { continue; };
++        let (source, revision) = recovered.selected_source(path, &mut byte_budget)?
++            .ok_or("verified original package source disappeared")?;
++        if &revision != pristine { return Err("reconstructed package source changed".into()); }
++        let identity = wosy_project::SourceIdentity::new(checkout.to_owned(), package.to_owned(), path.clone());
++        packets.push(pack_restored_git_member(&identity, policy, source, revision)?);
++    }
++    Ok((inventory, packets))
  }
 
  /// The compiler's resolved module graph has already established reachability,
-@@ -215,7 +261,7 @@ impl WatchSelection<'_> {
+@@ -215,7 +287,7 @@ impl WatchSelection<'_> {
                  ComptimeInputKind::Closed => {
                      let profile = input.selected_profile.as_ref().expect("observed selected profile");
                      derive_closed_comptime_fragment(fresh, self.id, input.layout, |name| {
@@ -11181,7 +11401,7 @@ index 264d2e9..24e7990 100644
                      }).map(ObservedComptimePlan::Closed)
                  }
                  ComptimeInputKind::Forwarded => derive_forwarded_pair_startup_comptime_plan(fresh, self.id, input.layout)
-@@ -260,7 +306,7 @@ pub fn prepare_comptime_watches(
+@@ -260,7 +332,7 @@ pub fn prepare_comptime_watches(
      root: &Path, target: &str, profile: &str, owner: &str, id: &str, limits: ComptimeWatchLimits,
  ) -> Result<(PreparedSources, PreparedComptimeWatches), String> {
      let selected = WatchSelection { profile, owner: Some(owner), id, limits, site: None, input: None };
@@ -11190,7 +11410,7 @@ index 264d2e9..24e7990 100644
          Ok((prepared, _, _, Some(ComptimeAttachment::Watches(watches)))) => Ok((prepared, watches)),
          Ok(_) => unreachable!("successful selection produces watch observation"),
          Err(ObservationError::Source(error)) => Err(error),
-@@ -282,7 +328,7 @@ pub fn prepare_closed_comptime_input_facts(
+@@ -282,7 +354,7 @@ pub fn prepare_closed_comptime_input_facts(
              selected_profile: None, observed: None,
          }),
      };
@@ -11199,7 +11419,7 @@ index 264d2e9..24e7990 100644
          Ok((prepared, _, _, Some(ComptimeAttachment::Closed(facts)))) => Ok((prepared, facts)),
          Ok(_) => unreachable!("successful attachment produces closed input facts"),
          Err(ObservationError::Source(error)) => Err(error),
-@@ -328,7 +374,7 @@ fn prepare_startup_comptime_inputs(
+@@ -328,7 +400,7 @@ fn prepare_startup_comptime_inputs(
              kind, layout: scope.evaluator_layout, ir_limit: scope.max_ir_bytes, selected_profile: None, observed: None,
          }),
      };
@@ -11208,7 +11428,7 @@ index 264d2e9..24e7990 100644
          Ok((prepared, _, _, Some(facts))) => Ok((prepared, facts)),
          Ok(_) => unreachable!("successful startup observation produces input facts"),
          Err(ObservationError::Source(error)) => Err(error),
-@@ -340,7 +386,33 @@ fn prepare_startup_comptime_inputs(
+@@ -340,7 +412,33 @@ fn prepare_startup_comptime_inputs(
  pub(crate) fn prepare_with_files(
      root: &Path, target: Option<&str>, base: Option<&Files>,
  ) -> Result<(PreparedSources, Files), String> {
@@ -11243,7 +11463,7 @@ index 264d2e9..24e7990 100644
          Ok((prepared, files, _, _)) => Ok((prepared, files)),
          Err(ObservationError::Source(error)) => Err(error),
          Err(ObservationError::LiveRead(_)) => unreachable!("fresh preparation uses the ordinary reader"),
-@@ -358,7 +430,7 @@ pub(crate) fn verify_live_source(
+@@ -358,7 +456,7 @@ pub(crate) fn verify_live_source(
      root: &Path, target: &str, base: &Files, selected: NodeId, reader: LiveSourceReader,
      observe_builder: bool,
  ) -> Result<Option<LiveSourceVerification>, Box<dyn std::error::Error + Send + Sync>> {
@@ -11252,7 +11472,7 @@ index 264d2e9..24e7990 100644
          Ok((observed, _, builder, _)) if observed.root == selected => Ok(Some(LiveSourceVerification { builder })),
          Ok(_) | Err(ObservationError::Changed) => Ok(None),
          Err(ObservationError::Source(error)) => Err(error.into()),
-@@ -384,6 +456,7 @@ fn prepare_from_observation(
+@@ -384,6 +482,7 @@ fn prepare_from_observation(
      root: &Path, target: Option<&str>, base: Option<&Files>, mut live: Option<LiveSourceReader>,
      builder_source: Option<NodeId>, mut watch: Option<WatchSelection<'_>>,
      wasip1: Option<Wasip1ComptimeInputSelection<'_>>,
@@ -11260,7 +11480,7 @@ index 264d2e9..24e7990 100644
  ) -> Result<(PreparedSources, Files, Option<ObservedBuilderBasis>, Option<ComptimeAttachment>), ObservationError> {
      let check_time = |live: &Option<LiveSourceReader>| {
          live.as_ref().map_or(Ok(()), LiveSourceReader::check_time).map_err(ObservationError::LiveRead)
-@@ -486,15 +559,28 @@ fn prepare_from_observation(
+@@ -486,15 +585,28 @@ fn prepare_from_observation(
              reused += 1;
              old.clone()
          } else if let Some(text) = text {
@@ -11295,7 +11515,7 @@ index 264d2e9..24e7990 100644
          } else {
              return Err(ObservationError::Changed);
          };
-@@ -521,12 +607,18 @@ fn prepare_from_observation(
+@@ -521,12 +633,18 @@ fn prepare_from_observation(
      let artifact_variants = cfg.targets[&target].profiles.keys().filter_map(|profile| {
          let variants: BTreeMap<_, _> = cfg.targets[&target].artifacts.iter().filter_map(|(key, artifact)| {
              artifact.profiles.get(profile).map(|selected| (key.clone(),
@@ -12181,7 +12401,7 @@ index dad7bbd..43656c2 100644
              return Err("ordinary LLVM partition exceeds the client byte budget".into());
          }
 diff --git a/crates/wosy-cli/src/source_state.rs b/crates/wosy-cli/src/source_state.rs
-index fff169d..7c18478 100644
+index fff169d..e445e45 100644
 --- a/crates/wosy-cli/src/source_state.rs
 +++ b/crates/wosy-cli/src/source_state.rs
 @@ -1,6 +1,6 @@
@@ -12192,7 +12412,33 @@ index fff169d..7c18478 100644
  use crate::source_recovery::{
      sparse_delta, trace_reachable, ClientSourceLimits, ClientSourceUsage, Closure, RetainedSources,
  };
-@@ -265,25 +265,38 @@ impl SqliteSourceState {
+@@ -79,6 +79,25 @@ impl AcknowledgedSourceGeneration {
+
+     pub fn generation(&self) -> i64 { self.generation }
+
++    /// Read only the two current stored header records. Ordinary projects
++    /// and unpatched locks need no detached-source round trip at all.
++    #[doc(hidden)]
++    pub fn selected_patch_parser_policy(&self, local: &SqliteSourceState) -> Result<Option<wosy_protocol::ParserPolicy>> {
++        if !self.is_current(local)? { return Err("detached package preparation source changed".into()); }
++        let tx = rusqlite::Transaction::new_unchecked(&local.db, TransactionBehavior::Deferred)?;
++        if !self.matches(read_selection(&tx, &self.selection.target)?) {
++            return Err("detached package preparation source changed".into());
++        }
++        let config = {
++            let mut rows = StoredNodes::new(&tx)?;
++            SqliteSourceState::header(&local.project, &mut rows, &self.selection.target, self.selection.root)?.0
++        };
++        tx.commit()?;
++        Ok(config.namespaces.values().any(|owner| owner.git.as_ref().is_some_and(|git| !git.patches.is_pristine()))
++            .then_some(config.parser))
++    }
++
++
+     fn matches(&self, state: SourceSelection) -> bool {
+         state.selected == Some(self.selection.root) && state.selected_generation == Some(self.generation)
+     }
+@@ -265,25 +284,38 @@ impl SqliteSourceState {
      /// Neither an existing confirmed root nor an earlier pending upload can
      /// be silently replaced by a concurrent observer.
      pub fn stage(&mut self, target: &str) -> Result<SourceStage> {
@@ -12203,9 +12449,8 @@ index fff169d..7c18478 100644
      pub(crate) fn stage_local_proposal(&mut self, target: &str) -> Result<SourceStage> {
 -        self.stage_observation(target, true)
 +        self.stage_observation(target, true, None)
-     }
-
--    fn stage_observation(&mut self, target: &str, make_proposal: bool) -> Result<SourceStage> {
++    }
++
 +    pub(crate) fn stage_local_proposal_with_shared_files(
 +        &mut self, target: &str, store: &wosy_daemon::SourceStore,
 +    ) -> Result<SourceStage> {
@@ -12217,8 +12462,9 @@ index fff169d..7c18478 100644
 +        &mut self, target: &str, reader: &dyn crate::source_preparation::RetainedAuthoredFiles,
 +    ) -> Result<SourceStage> {
 +        self.stage_observation(target, true, Some(reader))
-+    }
-+
+     }
+
+-    fn stage_observation(&mut self, target: &str, make_proposal: bool) -> Result<SourceStage> {
 +    fn stage_observation(&mut self, target: &str, make_proposal: bool, store: Option<&dyn crate::source_preparation::RetainedAuthoredFiles>) -> Result<SourceStage> {
          let before = self.selection(target)?;
          if before.pending.is_some() { return Err("an exact source upload is already pending".into()); }
@@ -12238,7 +12484,7 @@ index fff169d..7c18478 100644
          let usage_to_record = Some(source.usage());
          Ok(Observation {
              source: source.into_prepared(), usage_to_record, storage_reads,
-@@ -493,7 +506,7 @@ impl SqliteSourceState {
+@@ -493,7 +525,7 @@ impl SqliteSourceState {
          Ok(encoding == CstKindEncoding::Current)
      }
 
@@ -12247,7 +12493,7 @@ index fff169d..7c18478 100644
          let mut read = StoredNodes::new(&self.db)?;
          let mut metadata = ClientSourceUsage { nodes: 0, encoded_bytes: 0 };
          let (config, entries, encoding) = Self::read_source_header(
-@@ -510,12 +523,12 @@ impl SqliteSourceState {
+@@ -510,12 +542,12 @@ impl SqliteSourceState {
              // previous selection until the freshly parsed upload is acked.
              let storage_reads = read.count;
              drop((read, config, entries));
@@ -21501,7 +21747,7 @@ index 1f659ed..42f7b31 100644
      let (temp, mut file) = loop {
          let serial = NONCE.fetch_add(1, Ordering::Relaxed);
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..1222707 100644
+index df53c57..43d11e6 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -14,7 +14,7 @@ use super::{
@@ -21607,90 +21853,108 @@ index df53c57..1222707 100644
  /// Borrowed exact committed source owner. Dropping the parent session
  /// releases authority; this is neither a pending source nor a tool result.
  #[cfg(target_os = "linux")]
-@@ -492,6 +579,111 @@ impl SourceStorageWorker {
+@@ -491,7 +578,129 @@ impl SourceStorageWorker {
+     }
  }
 
++#[cfg(target_os = "linux")]
++type PatchBaseInputs = (wosy_project::packages::LockedInputId, wosy_project::packages::PatchStackId,
++    std::collections::BTreeMap<wosy_project::PackageRelativePath, [u8; 32]>);
++
  impl BuildDiagnosticSession<'_> {
-+    /// Record shared package bases from a normal admitted Build. Source
-+    /// observation is anchored to this workspace and is never a parser or
-+    /// substitute compiler. An already covered package needs no scan.
++    /// Return only the current lease's package files and parser configuration.
++    #[cfg(target_os = "linux")]
++    fn selected_git_package_files(
++        &self, root: &std::path::Path,
++    ) -> Result<Option<(wosy_protocol::ParserPolicy, std::collections::BTreeMap<String, PatchBaseInputs>)>> {
++        use std::{collections::BTreeMap, path::Path};
++        let store = self.worker.owned_source_store();
++        let Some(view) = store.leased_source_snapshot(self.lease.grant())? else { return Ok(None) };
++        let config = view.source_config()?;
++        if !config.namespaces.get(&config.entry.package).is_some_and(|owner| Path::new(&owner.project) == root) {
++            return Err("cannot witness a Git base for a different source workspace".into());
++        }
++        let mut groups = BTreeMap::<String, PatchBaseInputs>::new();
++        for (path, file) in &view.files {
++            if let Some(git) = config.namespaces.get(&path.package).and_then(|ns| ns.git.as_ref()) {
++                groups.entry(path.package.clone()).or_insert_with(|| (git.locked.clone(), git.patches, BTreeMap::new()))
++                    .2.insert(path.path.clone(), file.metadata.revision.0);
++            }
++        }
++        Ok(Some((config.parser, groups)))
++    }
++
++    #[doc(hidden)]
++    #[cfg(target_os = "linux")]
++    pub fn selected_package_base_policy(&self, root: &std::path::Path) -> Result<Option<wosy_protocol::ParserPolicy>> {
++        Ok(self.selected_git_package_files(root)?.map(|(policy, _)| policy))
++    }
++
++    #[doc(hidden)]
++    #[cfg(target_os = "linux")]
++    pub fn pending_package_base_files(
++        &self, root: &std::path::Path,
++    ) -> Result<Vec<(String, std::collections::BTreeMap<wosy_project::PackageRelativePath, [u8; 32]>)>> {
++        let store = self.worker.owned_source_store();
++        let Some((policy, groups)) = self.selected_git_package_files(root)? else { return Ok(Vec::new()); };
++        let mut requested = Vec::new();
++        for (package, (pin, patches, files)) in groups {
++            if !patches.is_pristine() && !store.has_verified_installed_package(&pin, policy.id())? {
++                requested.push((package, files));
++            }
++        }
++        Ok(requested)
++    }
++
++    #[doc(hidden)]
++    #[cfg(target_os = "linux")]
++    pub async fn admit_client_package_base(
++        &self, root: &std::path::Path, package: &str,
++        inventory: wosy_project::packages::PristineGitSourceInventory,
++        packets: &[(NodeId, Delta)], limits: BaseCstAdmissionLimits,
++    ) -> Result<()> {
++        use wosy_project::packages::match_installed_git_overlay_files;
++        let Some((_, mut groups)) = self.selected_git_package_files(root)? else { return Err("patch source lease expired".into()); };
++        let (pin, patches, files) = groups.remove(package).ok_or("patch base package was not selected")?;
++        if patches.is_pristine() { return Err("patch base request selects pristine source".into()); }
++        let root = root.to_owned();
++        let package = package.to_owned();
++        let witness = tokio::task::spawn_blocking(move || match_installed_git_overlay_files(&root, &package, files.iter()))
++            .await?.map_err(|error| format!("verified Git overlay observation failed: {error}"))?;
++        let overlay = witness.filter(|seen| seen.locked() == &pin && seen.patches() == patches)
++            .ok_or("patch base differs from the selected Git install")?;
++        self.worker.owned_source_store().retain_restored_package_base(&self.lease, &overlay,
++            inventory, packets, limits).await?.ok_or("patch base source lease expired")?;
++        self.retain_installed_package_overlay(&overlay, limits).await?.ok_or("patched source lease expired")?;
++        Ok(())
++    }
++
++    /// Record already-delivered canonical package source. A patched-first
++    /// package that needs a pristine view is prepared only by the client.
 +    #[doc(hidden)]
 +    #[cfg(target_os = "linux")]
 +    pub async fn seed_verified_package_bases(
 +        &self, root: &std::path::Path, limits: BaseCstAdmissionLimits,
 +    ) -> Result<()> {
-+        self.seed_package_bases_with_compiler(root, limits, None).await
-+    }
-+
-+    #[doc(hidden)]
-+    #[cfg(target_os = "linux")]
-+    pub async fn seed_package_bases_with_compiler(
-+        &self, root: &std::path::Path, limits: BaseCstAdmissionLimits,
-+        parse: Option<fn(&wosy_project::SourceIdentity, &wosy_protocol::ParserPolicy, String, [u8; 32])
-+            -> std::result::Result<(NodeId, Delta), String>>,
-+    ) -> Result<()> {
-+        use std::{collections::BTreeMap, path::Path};
-+        use wosy_project::{PackageRelativePath, packages::{LockedInputId, PatchStackId,
-+            match_installed_git_base_files, match_installed_git_overlay_files, restore_git_overlay_base}};
++        use wosy_project::packages::{match_installed_git_base_files, match_installed_git_overlay_files};
 +        let store = self.worker.owned_source_store();
-+        let (policy, groups) = {
-+            let Some(view) = store.leased_source_snapshot(self.lease.grant())? else { return Ok(()) };
-+            let config = view.source_config()?;
-+            if !config.namespaces.get(&config.entry.package).is_some_and(|owner| Path::new(&owner.project) == root) {
-+                return Err("cannot witness a Git base for a different Build workspace".into());
-+            }
-+            let mut groups = BTreeMap::<String, (LockedInputId, PatchStackId, BTreeMap<PackageRelativePath, [u8; 32]>)>::new();
-+            for (path, file) in &view.files {
-+                if let Some(git) = config.namespaces.get(&path.package).and_then(|ns| ns.git.as_ref()) {
-+                    groups.entry(path.package.clone()).or_insert_with(|| (git.locked.clone(), git.patches, BTreeMap::new()))
-+                        .2.insert(path.path.clone(), file.metadata.revision.0);
-+                }
-+            }
-+            (config.parser, groups)
-+        };
++        let Some((policy, groups)) = self.selected_git_package_files(root)? else { return Ok(()); };
 +        for (package, (pin, patches, files)) in groups {
 +            if !self.source_is_current() { return Ok(()); }
 +            let root = root.to_owned();
-+            let parser = policy.id();
 +            if patches.is_pristine() {
-+                if store.installed_package_has_members(&pin, parser, &files)? { continue; }
++                if store.installed_package_has_members(&pin, policy.id(), &files)? { continue; }
 +                let witness = tokio::task::spawn_blocking(move || match_installed_git_base_files(&root, &package, files.iter()))
 +                    .await?.map_err(|error| format!("verified Git base observation failed: {error}"))?;
 +                if let Some(base) = witness.filter(|seen| seen.locked() == &pin) {
 +                    self.retain_installed_package_base(&base, limits).await?;
 +                }
 +            } else {
-+                let already_verified = store.has_verified_installed_package(&pin, parser)?;
-+                if store.has_installed_package_overlay(&pin, patches, parser, &files)? { continue; }
-+                if !already_verified && parse.is_none() { continue; }
-+                let policy = policy.clone();
-+                let witnessed = tokio::task::spawn_blocking(move || -> std::result::Result<_, String> {
-+                    let Some(overlay) = match_installed_git_overlay_files(&root, &package, files.iter())?
-+                        .filter(|seen| seen.locked() == &pin && seen.patches() == patches)
-+                    else { return Ok(None); };
-+                    let base = if let Some(parse) = parse.filter(|_| !already_verified) {
-+                        let recovered = restore_git_overlay_base(&overlay)?;
-+                        let inventory = recovered.pristine_inventory()?;
-+                        let originals = overlay.admit_pristine_inventory(inventory.clone())?;
-+                        let checkout = overlay.checkout_path().to_str().ok_or("verified installed checkout is not UTF-8")?;
-+                        let mut budget = limits.authored_bytes;
-+                        let mut packets = Vec::new();
-+                        for (path, live) in overlay.visited_files() {
-+                            let Some(pristine) = originals.revision(path).filter(|pristine| *pristine != live) else { continue; };
-+                            let (source, revision) = recovered.selected_source(path, &mut budget)?
-+                                .ok_or("verified original package source disappeared")?;
-+                            if &revision != pristine { return Err("reconstructed package source changed".into()); }
-+                            let identity = wosy_project::SourceIdentity::new(checkout.to_owned(), package.clone(), path.clone());
-+                            packets.push(parse(&identity, &policy, source, revision)?);
-+                        }
-+                        Some((inventory, packets))
-+                    } else { None };
-+                    Ok(Some((overlay, base)))
-+                }).await?.map_err(|error| format!("verified Git overlay observation failed: {error}"))?;
-+                if let Some((overlay, base)) = witnessed {
-+                    if let Some((inventory, packets)) = base {
-+                        store.retain_restored_package_base(&self.lease, &overlay, inventory, &packets, limits).await?;
-+                    }
++                if !store.has_verified_installed_package(&pin, policy.id())?
++                    || store.has_installed_package_overlay(&pin, patches, policy.id(), &files)? { continue; }
++                let witness = tokio::task::spawn_blocking(move || match_installed_git_overlay_files(&root, &package, files.iter()))
++                    .await?.map_err(|error| format!("verified Git overlay observation failed: {error}"))?;
++                if let Some(overlay) = witness.filter(|seen| seen.locked() == &pin && seen.patches() == patches) {
 +                    self.retain_installed_package_overlay(&overlay, limits).await?;
 +                }
 +            }
@@ -21719,7 +21983,7 @@ index df53c57..1222707 100644
      /// Reserve the existing requested diagnostic projection under this
      /// live lease. Admission is not permission to schedule from a disk
      /// row, and does not run Build or a configured tool.
-@@ -536,6 +728,11 @@ impl BuildDiagnosticSession<'_> {
+@@ -536,6 +745,11 @@ impl BuildDiagnosticSession<'_> {
          self.lease.finish_current(apply)
      }
 
@@ -21731,7 +21995,7 @@ index df53c57..1222707 100644
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
 
-@@ -753,8 +950,559 @@ impl BuildDiagnosticSession<'_> {
+@@ -753,8 +967,559 @@ impl BuildDiagnosticSession<'_> {
      ) -> Result<super::RootedNamedArtifactProjection> {
          let slot = self.worker.try_slot()?;
          let lease = Arc::clone(&self.lease);
@@ -22292,7 +22556,7 @@ index df53c57..1222707 100644
          }).await?
      }
 
-@@ -798,6 +1546,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1563,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -22322,7 +22586,7 @@ index df53c57..1222707 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1668,118 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1685,118 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
 
@@ -22441,7 +22705,7 @@ index df53c57..1222707 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +1957,21 @@ mod tests {
+@@ -1074,6 +1974,21 @@ mod tests {
      }
  }
 
@@ -22786,10 +23050,10 @@ index 1d49efd..5182164 100644
 
 diff --git a/crates/wosy-daemon/src/installed_git_scope.rs b/crates/wosy-daemon/src/installed_git_scope.rs
 new file mode 100644
-index 0000000..1e00d0c
+index 0000000..d76072f
 --- /dev/null
 +++ b/crates/wosy-daemon/src/installed_git_scope.rs
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,466 @@
 +//! Bind a verified installed file subset to the exact selected source lease.
 +use super::{read_verified_node_with, source_proposal::take, BaseCstAdmissionLimits, Result};
 +use std::{collections::{BTreeMap, BTreeSet}, path::Path};
@@ -23040,6 +23304,18 @@ index 0000000..1e00d0c
 +                        || !paths.insert(source.path.clone()) {
 +                        return Err(InstalledGitScopeRejection::Files.into());
 +                    }
++                    // Never let a supplied digest resolve an omitted child
++                    // through another client's global graph.
++                    let mut selected = BTreeSet::new();
++                    let mut unresolved = vec![*id];
++                    while let Some(id) = unresolved.pop() {
++                        if !selected.insert(id) { continue; }
++                        let bytes = delta.nodes.get(&id).ok_or("pristine packet has an omitted child")?;
++                        if Node::id(bytes) != id { return Err("pristine packet child digest does not match".into()); }
++                        let node = Node::decode(bytes).ok_or("pristine packet child is not a node")?;
++                        unresolved.extend(node.children);
++                    }
++                    if selected.len() != delta.nodes.len() { return Err("pristine packet has unrelated records".into()); }
 +                    super::intern_closure(tx, *id, Kind::File, |id| delta.nodes.get(&id).map(Vec::as_slice))?;
 +                    members.push(file);
 +                }
@@ -24093,7 +24369,7 @@ index 0193c85..e544078 100644
  pub(super) enum SiteScope {
      AuthoredFile,
 diff --git a/crates/wosy-daemon/src/rooted_llvm.rs b/crates/wosy-daemon/src/rooted_llvm.rs
-index 2f4e297..faa4287 100644
+index 2f4e297..bdfd621 100644
 --- a/crates/wosy-daemon/src/rooted_llvm.rs
 +++ b/crates/wosy-daemon/src/rooted_llvm.rs
 @@ -9,7 +9,7 @@ use super::{
@@ -24734,12 +25010,17 @@ index 2f4e297..faa4287 100644
                  owners.push(owner);
                  original_owners.extend(authored);
              }
-@@ -600,7 +973,12 @@ impl SourceStore {
+@@ -600,7 +973,17 @@ impl SourceStore {
          let mut authored_sources = HashMap::new();
          let mut original_owners = original_owners.into_iter();
          for (ordinal, module) in order.modules.into_iter().enumerate() {
 -            let grammar_known = llvm_memo.is_some() && self.grammar_receipts.contains(&module.file);
-+            let grammar = llvm_memo.as_ref().and_then(|_| self.grammar_receipts.authored_comptime(&module.file));
++            let grammar = if llvm_memo.is_some() {
++                match self.grammar_receipts.authored_comptime(&module.file) {
++                    known @ Some(_) => known,
++                    None => super::grammar_receipts::persisted(tx, &module.file)?,
++                }
++            } else { None };
 +            let grammar_known = grammar.is_some();
 +            comptime_absent &= grammar != Some(true);
 +            if no_comptime && grammar == Some(true) {
@@ -24748,7 +25029,7 @@ index 2f4e297..faa4287 100644
              let trees = match (cache_hit, grammar_known) {
                  (true, true) => FileTree::None,
                  (true, false) => FileTree::Authored,
-@@ -615,10 +993,14 @@ impl SourceStore {
+@@ -615,10 +998,14 @@ impl SourceStore {
              if !grammar_known {
                  let verification = Instant::now();
                  let Some(present) = verified_authored_comptime(&module.file, &parser.categories, &checked)? else {
@@ -24764,7 +25045,7 @@ index 2f4e297..faa4287 100644
                  if let Some((_, grammar)) = llvm_memo.as_mut() { grammar.verified(&module.file, present); }
              }
              if cache_hit { continue; }
-@@ -663,7 +1045,7 @@ impl SourceStore {
+@@ -663,7 +1050,7 @@ impl SourceStore {
              };
              input.push((declarations, bindings));
          }
@@ -24773,7 +25054,7 @@ index 2f4e297..faa4287 100644
          if cache_hit {
              // This branch never prepares compiler state and is available
              // only to LLVM projection, not to historical diagnostics.
-@@ -722,6 +1104,26 @@ mod tests {
+@@ -722,6 +1109,26 @@ mod tests {
      use std::task::Poll;
      use wosy_protocol::BuildSourceSelection;
 
@@ -25462,6 +25743,42 @@ index 56bd171..ffec67a 100644
      Ok((validated_files, grammar))
  }
 
+diff --git a/crates/wosy-daemon/src/source_reconciliation.rs b/crates/wosy-daemon/src/source_reconciliation.rs
+index ee6b19f..7b71d9f 100644
+--- a/crates/wosy-daemon/src/source_reconciliation.rs
++++ b/crates/wosy-daemon/src/source_reconciliation.rs
+@@ -39,6 +39,31 @@ impl SourceStorageWorker {
+     }
+ }
+
++impl SourceStore {
++    /// The authenticated installed replay owner supplies only the complete
++    /// already-captured closure. Public cache markers do not confer grammar
++    /// authority, so this route stages the normal validator's exact receipts
++    /// together with the source publication.
++    #[doc(hidden)]
++    pub async fn publish_bound_source_replay(
++        &self, selected: &BuildSourceSelection, replay: &Delta, limits: BaseCstAdmissionLimits,
++    ) -> Result<()> {
++        let _write = self.guard_source_publication(selected.root, None)?;
++        for conflicts in 0..=1 {
++            match reconciliation_plan(self, selected, Some(replay), limits)? {
++                Plan::Known => return Ok(()),
++                Plan::ReplayRequired => return Err("complete source replay unexpectedly lacks its closure".into()),
++                Plan::Write { mut transaction, grammar, .. } => match transaction.commit().await {
++                    Ok(()) => { self.grammar_receipts.accept(grammar); return Ok(()); }
++                    Err(surrealkv::Error::TransactionWriteConflict) if conflicts == 0 => {}
++                    Err(error) => return Err(error.into()),
++                },
++            }
++        }
++        unreachable!("a second replay conflict is returned")
++    }
++}
++
+ pub(super) async fn reconcile_on_worker(
+     worker: &QueryWorker, selected: Arc<BuildSourceSelection>, replay: Option<Delta>,
+     limits: BaseCstAdmissionLimits,
 diff --git a/crates/wosy-daemon/src/storage_worker.rs b/crates/wosy-daemon/src/storage_worker.rs
 index ca07e31..f0073db 100644
 --- a/crates/wosy-daemon/src/storage_worker.rs
