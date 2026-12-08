@@ -16,7 +16,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 618338acb6cd4b35dd7e1338f45cc65e731f489e
+          ref: eacd67cd81a8f960e3fa8a53eced87116bcb6cbe
           path: exact
           persist-credentials: false
       - name: Verify source and hosted runner

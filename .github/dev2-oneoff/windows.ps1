@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Expected GitHub-hosted Windows x64' }
-$exact = '618338acb6cd4b35dd7e1338f45cc65e731f489e'
+$exact = 'eacd67cd81a8f960e3fa8a53eced87116bcb6cbe'
 Set-Location (Join-Path $env:GITHUB_WORKSPACE 'exact')
 Write-Host "BEGIN $Phase on GitHub-hosted Windows x64"
 if ((git rev-parse HEAD) -cne $exact -or (git status --porcelain --untracked-files=all)) { throw 'Git checkout differs from exact source' }
@@ -175,6 +175,7 @@ switch ($Phase) {
         Run-Native 'wasmtime.exe' @('--version')
         Run-Native 'cargo.exe' @('build','--release','--locked','--offline','-p','wosy-cli')
         Run-Native 'cargo.exe' @('test','--release','--locked','--offline','-p','wosy-project','--lib','packages::init::windows::tests::')
+        Run-Native 'cargo.exe' @('test','--release','--locked','--offline','-p','wosy-project','--lib','windows_private_rename_target_adopts_and_retires_exact_directory')
         if (git status --porcelain --untracked-files=all) { throw 'Exact checkout was modified' }
     }
 
