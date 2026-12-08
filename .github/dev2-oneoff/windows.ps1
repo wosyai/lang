@@ -213,17 +213,21 @@ switch ($Phase) {
     { $_ -in 'smoke-native','smoke-wasi' } {
         if ($Phase -eq 'smoke-native') { [void][IO.Directory]::CreateDirectory($stock) }
         Set-Location $stock
-        $msvcDir = ''
+        $systemPs = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0'
+        $isolatedPath = @($llvmBin, $wasmtimeDir, $systemPs, (Join-Path $env:SystemRoot 'System32'))
         if ($Phase -eq 'smoke-native') {
             Use-Msvc
-            $msvcDir = (Split-Path -Parent (Get-Command cl.exe -ErrorAction Stop).Source) + ';'
+            $isolatedPath += Split-Path -Parent (Get-Command cl.exe -ErrorAction Stop).Source
             $profile = 'dev'
         } else { $profile = 'wasm' }
-        $systemPs = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0'
-        $env:PATH = "$llvmBin;$wasmtimeDir;$msvcDir$systemPs;$env:SystemRoot/System32;$env:SystemRoot"
+        # Do not add the Windows root: the system-wide Python launcher may
+        # be installed there even when no Python path is inherited.
+        $env:PATH = $isolatedPath -join ';'
         foreach ($python in 'python.exe','python3.exe','py.exe') {
-            if (Get-Command $python -ErrorAction SilentlyContinue) { throw 'Expected no Python in stock scaffold PATH' }
+            $found = Get-Command $python -CommandType Application -ErrorAction SilentlyContinue
+            if ($found) { throw "Expected no Python in stock scaffold PATH; found $($found.Source)" }
         }
+        Write-Host 'No Python or Python launcher in controlled stock PATH'
         if ($Phase -eq 'smoke-native') {
             Run-Native $wosy @('init')
             Run-Native $wosy @('parse')
