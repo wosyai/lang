@@ -12706,6 +12706,17 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     return Some(IntegerControl::Returned);
                 }
                 #[cfg(feature = "internal-checker")]
+                if roots.allow_selected_callable_locals && COLLECT && SUSPEND_CALL
+                    && block==structure.root && branches.is_empty() && terminal.is_empty()
+                    && slot.output==0 && tail.is_some_and(is_integer_type) && tail==Some(ty)
+                    && selected_callable::has_returned_closure(calls,&path,slot.expression)
+                {
+                    *cursor=IntegerBlockCursor {block,next,depth,path,branches,terminal,guard,assignment_call:None};
+                    return Some(IntegerControl::PendingCall(ExactCallEffect::TailInteger {
+                        call:slot.expression,ty,
+                    }));
+                }
+                #[cfg(feature = "internal-checker")]
                 if roots.allow_real_integer_tail_call && COLLECT && SUSPEND_CALL && suspend_integer
                     && structure.checker_direct_targets.contains_key(&slot.expression)
                 {
@@ -15567,6 +15578,56 @@ impl<'a> ExactCallCursor<'a> {
         let ExactCallEffect::Scalar {call,binding:Some(slot),ty}=effect else {return Some(false);};
         if !selected_callable::has_returned_closure(caller,&self.block.path,call) {return Some(false);}
         selected_callable::call_returned_closure(caller,&mut self.roots,&mut self.block.path,call,slot,ty,None,body_of)?;
+        Some(true)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn apply_returned_closure_tail(
+        &mut self,caller:&'a FunctionCallSites,effect:ExactCallEffect<'a>,root_module:Option<usize>,
+        body_of:impl Fn((usize,usize))->Option<&'a FunctionCallSites>,
+    )->Option<bool> {
+        let ExactCallEffect::TailInteger {call,ty}=effect else {return Some(false);};
+        if !selected_callable::has_returned_closure(caller,&self.block.path,call) {return Some(false);}
+        if self.tail!=Some(ty) || self.tail_call_result.is_some() || !self.returned.is_empty()
+            || !self.computed_returns.is_empty() || self.block.block!=caller.structure.root
+            || self.projected_pair.is_some() || self.roots.independent_product.is_some()
+        {return None;}
+        let output=caller.structure.blocks.get(self.block.block.0)?
+            .items.get(self.block.next.checked_sub(1)?)?;
+        let BlockItemKind::FinalOutput(output)=output.kind else {return None;};
+        if output.output!=0 || output.expression!=call {return None;}
+        let axis=self.roots.axes.len();
+        let rows=selected_callable::returned_closure_rows(
+            caller,&mut self.roots,&self.block.path,call,ty,root_module,body_of,
+        )?;
+        if rows.0.is_empty() || rows.0.iter().any(|row|row.len()!=axis+1) {return None;}
+        let result=if self.discarded_return==Some(false) {
+            ActualCallResult::Unit
+        } else if let Some(slot)=self.projected_slot {
+            let mut pieces=Vec::with_capacity(rows.0.len());
+            for row in rows.0 {
+                let input=Rc::clone(row.entry_domain(slot));
+                let value=row.get(axis)?;
+                let result_value=if row.entry_alias(slot,axis) && input.singleton_value().is_none() {
+                    IntegerPartitionOutput::InputAlias
+                } else if value.singleton_value().is_some() {
+                    IntegerPartitionOutput::Singleton(Rc::clone(value))
+                } else {
+                    IntegerPartitionOutput::InputAffine(row.entry_affine(slot,axis)?)
+                };
+                if self.roots.callable_history.is_some() {self.unary_receipt_history.push(row.callable_history);}
+                pieces.push(IntegerReturnPartition {span:output.span,input,output:result_value});
+            }
+            ActualCallResult::PartitionedInteger(pieces)
+        } else {
+            let [row]=rows.0.as_slice() else {return None;};
+            if let Some((source,trace))=&self.roots.startup_trace {
+                trace.try_borrow_mut().ok()?.append(super::checker_project::failure_search::PathStep::Output(
+                    wosy_syntax::SourceSpan::new((*source).clone(),output.span)))?;
+            }
+            ActualCallResult::Integer(row.get(axis)?.singleton_value()?.clone())
+        };
+        self.tail_call_result=Some(result);
         Some(true)
     }
 

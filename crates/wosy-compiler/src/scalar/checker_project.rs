@@ -7937,6 +7937,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             self.note_reached(target);
                             continue;
                         }
+                        if frame.cursor.apply_returned_closure_tail(body,call,None,|(owner,item)|
+                            self.calls.function_body(owner,item,None)).ok_or(ProjectCheck::Unsupported)?
+                        {continue;}
                         if frame.cursor.apply_returned_closure_result(body,call,|(owner,item)|
                             self.calls.function_body(owner,item,None)).ok_or(ProjectCheck::Unsupported)?
                         {continue;}
@@ -20220,7 +20223,10 @@ pub(super) fn closed_selected_callable_history(body: &FunctionCallSites) -> bool
             if factories.values().any(|(_,call,_)|*call==site) {return true;}
             matches!(body.resolved_call_site(site).map(|call| &call.target),
                 Some(ResolvedCallTarget::LocalCallable(slot)) if known.contains(slot))
-                && structure.checker_integer_call_locals.values().any(|origin| origin.call == site)
+                && (structure.checker_integer_call_locals.values().any(|origin| origin.call == site)
+                    || (!factories.is_empty() && !body.checker_returns_unit() && structure.blocks.get(structure.root.0)
+                        .and_then(|block|block.items.last()).is_some_and(|item|
+                            matches!(item.kind,BlockItemKind::FinalOutput(output) if output.output==0 && output.expression==site))))
                 && body.checked_call_signatures.get(&site).is_some_and(|signature| {
                     (matches!(signature.parameters.as_slice(), [ty] if is_integer_type(ty))
                         || ((!closures.is_empty() || !factories.is_empty()) && signature.parameters.iter().all(is_integer_type)))

@@ -215,9 +215,19 @@ pub(super) fn call_returned_closure<'a>(
     root_module:Option<usize>,
     body_of:impl Fn((usize,usize))->Option<&'a FunctionCallSites>,
 ) -> Option<()> {
+    if roots.lookup(receiver).is_some() {return None;}
+    *path=returned_closure_rows(caller,roots,path,site,ty,root_module,body_of)?;
+    roots.add(receiver,ty);
+    Some(())
+}
+
+pub(super) fn returned_closure_rows<'a>(
+    caller:&'a FunctionCallSites,roots:&mut IntegerRoots<'a>,path:&IntegerInputs,
+    site:OccurrenceOrdinal,ty:&ScalarType,root_module:Option<usize>,
+    body_of:impl Fn((usize,usize))->Option<&'a FunctionCallSites>,
+)->Option<IntegerInputs> {
     let signature=caller.checked_call_signatures.get(&site)?;
-    if roots.lookup(receiver).is_some() || !is_integer_type(ty)
-        || !matches!(signature.outputs.outputs.as_slice(),[slot] if &slot.ty==ty)
+    if !is_integer_type(ty) || !matches!(signature.outputs.outputs.as_slice(),[slot] if &slot.ty==ty)
     {return None;}
     let mut output=Vec::new();
     for row in &path.0 {
@@ -249,9 +259,7 @@ pub(super) fn call_returned_closure<'a>(
         output.extend(super::projected_closure::project_with_environment(
             caller,leaf,captures,roots,row,site,writes,environment)?.0);
     }
-    roots.add(receiver,ty);
-    path.0=output;
-    Some(())
+    Some(IntegerInputs(output))
 }
 
 /// Materialize a closed integer result only when this particular activation's

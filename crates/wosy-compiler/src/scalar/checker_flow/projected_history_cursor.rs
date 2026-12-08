@@ -347,6 +347,12 @@ pub(in super::super) fn drive_finite_history<'p>(
             let signature = if body.structure.checker_ordinary_directive_calls.contains_key(&site) {
                 body.structure.checker_directives.get(&site)?.call_signature.as_ref()?
             } else { body.checked_call_signatures.get(&site)? };
+            if let Machine::Scalar {cursor,..}=&mut frame.machine {
+                if cursor.apply_returned_closure_tail(body,pending.effect,Some(root.0),|target|body_of(target))? {
+                    frame.pending=None;
+                    continue;
+                }
+            }
             let (roots, cursor) = frame.machine.parts();
             if let Some((binding,typed,ty))=body.structure.checker_returned_callable_bindings
                 .get(&(cursor.block,cursor.next.checked_sub(1)?))
