@@ -171,6 +171,8 @@ trait ScopedAuthoredReturn<'a>: Copy {
     #[cfg(feature = "internal-checker")]
     fn discards_closed_float_output(self) -> bool { false }
     #[cfg(feature = "internal-checker")]
+    fn models_closed_radix(self)->bool {self.discards_closed_float_output()}
+    #[cfg(feature = "internal-checker")]
     fn mixed_guard_plan(self) -> Option<&'a MixedGuardPlan> { None }
     #[cfg(feature = "internal-checker")]
     fn closed_unary_effect(self, _: OccurrenceOrdinal, _: ClosedUnaryKind) -> Option<&'a ClosedUnaryEffect> { None }
@@ -382,7 +384,7 @@ impl CallableHistories<'_> {
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Copy)]
-pub(super) enum HistoryFrameEffects<'a> { None, ClosedBooleanRoot, ScopedContextualScalar, ClosedConditionalScalar, Snapshot, LexicalContext, ClosedFloatRoot(&'a ClosedFloatPlan), MixedFloatGuards(&'a MixedGuardPlan) }
+pub(super) enum HistoryFrameEffects<'a> { None, ClosedBooleanRoot, ScopedContextualScalar, ClosedConditionalScalar, ClosedRadixUnit, Snapshot, LexicalContext, ClosedFloatRoot(&'a ClosedFloatPlan), MixedFloatGuards(&'a MixedGuardPlan) }
 
 #[cfg(feature = "internal-checker")]
 #[derive(Default)]
@@ -435,6 +437,9 @@ impl<'a, const ORDINARY_LOCALS: bool> ScopedAuthoredReturn<'a> for TrackCallable
     fn callable_history(self) -> Option<&'a std::cell::RefCell<CallableHistories<'a>>> { Some(self.0) }
     fn allows_snapshot_history(self) -> bool { matches!(self.1, HistoryFrameEffects::Snapshot) }
     fn discards_closed_float_output(self) -> bool { matches!(self.1, HistoryFrameEffects::ClosedFloatRoot(_)) }
+    fn models_closed_radix(self)->bool {
+        matches!(self.1,HistoryFrameEffects::ClosedFloatRoot(_) | HistoryFrameEffects::ClosedRadixUnit)
+    }
     fn mixed_guard_plan(self) -> Option<&'a MixedGuardPlan> {
         let HistoryFrameEffects::MixedFloatGuards(plan) = self.1 else { return None; };
         Some(plan)
@@ -2230,7 +2235,7 @@ struct IntegerRow {
     #[cfg(feature = "internal-checker")]
     observed_float_writes: StorageDelta<ReferenceBindingId, projected_f32::ExactF32>,
     #[cfg(feature = "internal-checker")]
-    closed_radix: Option<Rc<ClosedRadixAxes>>,
+    closed_radix: Option<Rc<Vec<ClosedRadixAxes>>>,
     #[cfg(feature = "internal-checker")]
     runtime_array_extents: Option<Rc<HashMap<ReferenceBindingId, RuntimeArrayExtent>>>,
     #[cfg(feature = "internal-checker")]
@@ -4746,7 +4751,7 @@ pub(super) fn search_callable_history_frame(
         { return None; }
         collect_integer_requirement_failures_in_scope(calls, entry, None, false, false,
             &mut sink, TrackCallableHistory::<true>(&histories, frame_effects))
-    } else if matches!(frame_effects, HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ClosedConditionalScalar) {
+    } else if matches!(frame_effects, HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ClosedConditionalScalar | HistoryFrameEffects::ClosedRadixUnit) {
         if allow_calls || capture_unit || !calls.checker_returns_unit() { return None; }
         collect_integer_requirement_failures_in_scope(calls, entry, None, false, false,
             &mut sink, TrackCallableHistory::<true>(&histories, frame_effects))
@@ -9092,7 +9097,8 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
         allow_ordinary_integer_locals: Authored::ALLOW_ORDINARY_INTEGER_LOCALS
             || authored_return.discards_closed_float_output() || authored_return.mixed_guard_plan().is_some(),
         #[cfg(feature = "internal-checker")]
-        allow_extended_scalar_locals: authored_return.allows_extended_scalar_locals() || authored_return.discards_closed_float_output(),
+        allow_extended_scalar_locals: authored_return.allows_extended_scalar_locals()
+            || authored_return.models_closed_radix(),
         #[cfg(feature = "internal-checker")]
         closed_float_guards: authored_return.discards_closed_float_output(),
         #[cfg(feature = "internal-checker")]
@@ -10064,33 +10070,51 @@ fn compound_lexical_operands(
 fn radix_lexical_representatives(
     before: &IntegerInputs, operands: &[[usize; 2]], work: &mut usize,
 ) -> Option<IntegerInputs> {
-    let mut scoped = Vec::new();
+    let mut scoped=Vec::new();
     for row in &before.0 {
-        let Some(relation) = row.closed_radix.as_ref() else {
-            charge_call_work(work, row.len())?;
+        let Some(factors)=&row.closed_radix else {
+            charge_call_work(work,row.len())?;
             scoped.push(row.clone());
             continue;
         };
-        if !operands.iter().all(|axes| radix_order_endpoints(row, *axes).is_some()) { return None; }
-        let original = [Some(relation.input), relation.quotient, relation.remainder];
-        let read = |axis: Option<usize>| match axis {
-            Some(axis) => row.get(axis).map(Rc::as_ref),
-            None => Some(relation.domain.as_ref()),
-        };
-        let representatives = super::symbolic_integer::signed_radix_order_representatives(
-            read(original[0])?, read(original[1])?, read(original[2])?, &relation.radix, work)?;
-        for point in representatives {
-            charge_call_work(work, row.len())?;
-            let mut witness = row.clone();
-            witness.closed_radix = None;
-            for (axis, value) in original.into_iter().zip(&point) {
-                if let Some(axis) = axis {
-                    witness.charge_affine_replacement(axis, 1, work)?;
-                    witness.replace_domain(axis, Rc::new(IntegerSet::singleton(value)));
+        if !operands.iter().all(|axes|radix_order_endpoints(row,*axes).is_some()) {return None;}
+        let mut base=row.clone();
+        base.closed_radix=None;
+        let mut active=vec![base];
+        for (index,relation) in factors.iter().enumerate() {
+            let original=relation.endpoints();
+            let read=|axis:Option<usize>|match axis {
+                Some(axis)=>row.get(axis).map(Rc::as_ref),
+                None=>Some(relation.domain.as_ref()),
+            };
+            let values=[read(original[0])?,read(original[1])?,read(original[2])?];
+            let relevant=operands.iter().any(|axes|radix_order_endpoints(row,*axes)
+                .is_some_and(|(dependency,_)|dependency==index));
+            let representatives=if relevant {
+                super::symbolic_integer::signed_radix_order_representatives(
+                    values[0],values[1],values[2],&relation.radix,work)?
+            } else {
+                super::symbolic_integer::signed_radix_projection(
+                    values[0],values[1],values[2],&relation.radix,work)?
+                    .map(|region|region.first).into_iter().collect()
+            };
+            let mut next=Vec::new();
+            for previous in active {
+                for point in &representatives {
+                    charge_call_work(work,previous.len())?;
+                    let mut witness=previous.clone();
+                    for (axis,value) in original.into_iter().zip(point) {
+                        if let Some(axis)=axis {
+                            witness.charge_affine_replacement(axis,1,work)?;
+                            witness.replace_domain(axis,Rc::new(IntegerSet::singleton(value)));
+                        }
+                    }
+                    next.push(witness);
                 }
             }
-            scoped.push(witness);
+            active=next;
         }
+        scoped.extend(active);
     }
     Some(IntegerInputs(scoped))
 }
@@ -10665,7 +10689,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
         }
 
         #[cfg(feature = "internal-checker")]
-        if authored_return.discards_closed_float_output() && path.0.iter().any(IntegerRow::has_closed_radix) {
+        if authored_return.models_closed_radix() && path.0.iter().any(IntegerRow::has_closed_radix) {
             path = path.close_radix_rows(false, roots.ordinary_local_work.get_or_insert(0))?;
         }
         #[cfg(feature = "internal-checker")]
@@ -10890,7 +10914,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 if let Some(directive) = structure.checker_directives.get(&expression) {
                     #[cfg(feature = "internal-checker")]
-                    if COLLECT && authored_return.discards_closed_float_output()
+                    if COLLECT && authored_return.models_closed_radix()
                         && path.0.iter().any(IntegerRow::has_closed_radix)
                         && matches!(directive.predicate,
                             Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
@@ -10942,7 +10966,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         continue;
                     }
                     #[cfg(feature = "internal-checker")]
-                    if COLLECT && authored_return.discards_closed_float_output()
+                    if COLLECT && authored_return.models_closed_radix()
                         && path.0.iter().any(IntegerRow::has_closed_radix)
                     {
                         if let Some(tree) = structure.checker_ordinary_booleans.get(&expression)
@@ -10954,7 +10978,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         }
                     }
                     #[cfg(feature = "internal-checker")]
-                    if COLLECT && authored_return.discards_closed_float_output()
+                    if COLLECT && authored_return.models_closed_radix()
                         && roots.callable_history.is_some() && path.0.iter().any(IntegerRow::has_closed_radix) && directive.operation == CheckerOperation::Require
                     {
                         if let Some(comparison) = structure.checker_ordinary_integer_comparisons.get(&expression) {
@@ -10989,7 +11013,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     // Expand only after enclosing guards have narrowed the
                     // source. No witness may use independent marginals.
                     #[cfg(feature = "internal-checker")]
-                    if authored_return.discards_closed_float_output() && path.0.iter().any(IntegerRow::has_closed_radix) {
+                    if authored_return.models_closed_radix() && path.0.iter().any(IntegerRow::has_closed_radix) {
                         path = path.close_radix_rows(true, roots.ordinary_local_work.get_or_insert(0))?;
                         if path.0.iter().any(IntegerRow::has_closed_radix) { return None; }
                         if path.is_unreachable() { continue; }
@@ -13359,7 +13383,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                     if has_exact_extended_integer_identity(&path, operation, left, right) {
                                         path.append_ordinary_calculation(operation, left, right, &receiver.ty,
                                             &mut roots.ordinary_local_work, &mut roots.affine_work)?;
-                                    } else if authored_return.discards_closed_float_output() && block == structure.root
+                                    } else if authored_return.models_closed_radix() && block == structure.root
                                         && matches!(operation, AuthoredIntegerOperation::Divide | AuthoredIntegerOperation::Remainder)
                                         && left.1.is_some_and(|axis| axis < roots.parameters)
                                         && right.0.is_some_and(|value| value.sign() == num_bigint::Sign::Plus)
@@ -15051,8 +15075,39 @@ fn realize_radix_rows(rows: Vec<IntegerRow>, work: &mut usize) -> Option<Vec<Int
 // projection's input hull alone is not sufficient when residue classes have
 // holes. Preserve all other typed axes and the original history identity.
 #[cfg(feature = "internal-checker")]
-fn realize_radix_witness(mut row: IntegerRow, work: &mut usize) -> Option<Option<IntegerRow>> {
-    let Some(relation) = row.closed_radix.take() else { return Some(Some(row)); };
+fn realize_radix_witness(mut row:IntegerRow,work:&mut usize)->Option<Option<IntegerRow>> {
+    if !independent_radix_factors(&row) {return None;}
+    let Some(factors)=row.closed_radix.take() else {return Some(Some(row));};
+    for relation in factors.iter() {
+        let Some(realized)=realize_radix_factor(row,relation,work)? else {return Some(None);};
+        row=realized;
+    }
+    Some(Some(row))
+}
+
+#[cfg(feature = "internal-checker")]
+impl ClosedRadixAxes {
+    fn endpoints(&self)->[Option<usize>;3] {[Some(self.input),self.quotient,self.remainder]}
+}
+
+#[cfg(feature = "internal-checker")]
+fn independent_radix_factors(row:&IntegerRow)->bool {
+    let Some(factors)=&row.closed_radix else {return true;};
+    let mut seen=HashSet::new();
+    for factor in factors.iter() {
+        for axis in factor.endpoints().into_iter().flatten() {
+            let canonical=row.canonical_axis(axis);
+            if !seen.insert(canonical) || row.joint_orders().iter().any(|edge|
+                edge.left==canonical || edge.right==canonical)
+            {return false;}
+        }
+    }
+    row.affine_classes().all(|class|
+        seen.iter().filter(|&&axis|class.contains(axis)).take(2).count()<2)
+}
+
+#[cfg(feature = "internal-checker")]
+fn realize_radix_factor(mut row:IntegerRow,relation:&ClosedRadixAxes,work:&mut usize)->Option<Option<IntegerRow>> {
     let read = |axis: Option<usize>| match axis {
         Some(axis) => row.get(axis).map(Rc::as_ref),
         None => Some(relation.domain.as_ref()),
@@ -15072,29 +15127,22 @@ fn realize_radix_witness(mut row: IntegerRow, work: &mut usize) -> Option<Option
 }
 
 #[cfg(feature = "internal-checker")]
-fn radix_order_endpoints(row: &IntegerRow, ordered_axes: [usize; 2]) -> Option<[usize; 2]> {
-    let relation = row.closed_radix.as_ref()?;
-    if row.entry.is_some() { return None; }
-    let original_axes = [Some(relation.input), relation.quotient, relation.remainder];
-    for class in row.affine_classes() {
-        if original_axes.iter().flatten().filter(|&&axis| class.contains(row.canonical_axis(axis))).count() > 1 {
-            return None;
-        }
-    }
-    let canonical = original_axes.map(|axis| axis.map(|axis| row.canonical_axis(axis)));
-    for (position, axis) in canonical.iter().enumerate() {
-        if axis.is_some() && canonical[..position].contains(axis) { return None; }
-    }
-    let endpoint = |axis| canonical.iter().position(|&candidate| candidate == Some(row.canonical_axis(axis)));
-    Some([endpoint(ordered_axes[0])?, endpoint(ordered_axes[1])?])
+fn radix_order_endpoints(row:&IntegerRow,ordered_axes:[usize;2])->Option<(usize,[usize;2])> {
+    if row.entry.is_some() || !independent_radix_factors(row) {return None;}
+    let axes=ordered_axes.map(|axis|row.canonical_axis(axis));
+    row.closed_radix.as_ref()?.iter().enumerate().find_map(|(index,relation)| {
+        let canonical=relation.endpoints().map(|axis|axis.map(|axis|row.canonical_axis(axis)));
+        Some((index,[canonical.iter().position(|candidate|*candidate==Some(axes[0]))?,
+            canonical.iter().position(|candidate|*candidate==Some(axes[1]))?]))
+    })
 }
 
 #[cfg(feature = "internal-checker")]
 fn realize_radix_order_witness(
     row: &IntegerRow, ordered_axes: [usize; 2], comparison: IntegerRelation, work: &mut usize,
 ) -> Option<Option<IntegerRow>> {
-    let endpoints = radix_order_endpoints(row, ordered_axes)?;
-    let relation = row.closed_radix.as_ref()?;
+    let (index,endpoints) = radix_order_endpoints(row, ordered_axes)?;
+    let relation = row.closed_radix.as_ref()?.get(index)?;
     let original_axes = [Some(relation.input), relation.quotient, relation.remainder];
     let read = |axis: Option<usize>| match axis {
         Some(axis) => row.get(axis).map(Rc::as_ref),
@@ -15106,14 +15154,16 @@ fn realize_radix_order_witness(
     )? else { return Some(None); };
     charge_call_work(work, row.len())?;
     let mut witness = row.clone();
-    witness.closed_radix = None;
+    let values=Rc::make_mut(witness.closed_radix.as_mut()?);
+    values.remove(index);
+    if values.is_empty() {witness.closed_radix=None;}
     for (axis, value) in original_axes.into_iter().zip(point) {
         if let Some(axis) = axis {
             witness.charge_affine_replacement(axis, 1, work)?;
             witness.replace_domain(axis, Rc::new(IntegerSet::singleton(&value)));
         }
     }
-    Some(Some(witness))
+    realize_radix_witness(witness,work)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -15132,31 +15182,62 @@ impl IntegerInputs {
                 continue;
             }
             let output = row.len();
-            let relation = row.closed_radix.get_or_insert_with(|| Rc::new(ClosedRadixAxes {
-                input, quotient: None, remainder: None, radix: radix.clone(), domain: Rc::clone(&domain), normalized: None,
-            }));
-            let relation = Rc::make_mut(relation);
-            relation.normalized = None;
-            if relation.input != input || &relation.radix != radix || relation.domain != domain { return None; }
-            let previous = match operation {
-                AuthoredIntegerOperation::Divide => relation.quotient.replace(output),
-                AuthoredIntegerOperation::Remainder => relation.remainder.replace(output),
-                _ => return None,
+            let input=row.canonical_axis(input);
+            let factors=Rc::make_mut(row.closed_radix.get_or_insert_with(||Rc::new(Vec::new())));
+            let index=if let Some(index)=factors.iter().position(|relation|relation.input==input) {
+                index
+            } else {
+                factors.push(ClosedRadixAxes {input,quotient:None,remainder:None,radix:radix.clone(),
+                    domain:Rc::clone(&domain),normalized:None});
+                factors.len()-1
             };
-            if previous.is_some() { return None; }
-            row.push(Rc::clone(&domain));
+            let relation=&mut factors[index];
+            if &relation.radix!=radix || relation.domain!=domain {return None;}
+            let binding=match operation {
+                AuthoredIntegerOperation::Divide=>&mut relation.quotient,
+                AuthoredIntegerOperation::Remainder=>&mut relation.remainder,
+                _=>return None,
+            };
+            if let Some(alias)=*binding {
+                row.append_alias(alias,Rc::clone(row.get(alias)?));
+            } else {
+                *binding=Some(output);
+                relation.normalized=None;
+                row.push(Rc::clone(&domain));
+            }
+            if !independent_radix_factors(row) {return None;}
         }
         Some(self)
     }
 
     fn close_radix_rows(self, materialize: bool, work: &mut usize) -> Option<Self> {
-        use super::symbolic_integer::signed_radix_projection;
         const MAX_MATERIALIZED_RADIX_POINTS: usize = 64;
         let mut remaining = MAX_MATERIALIZED_RADIX_POINTS;
         let mut output = Vec::new();
-        for mut row in self.0 {
-            charge_call_work(work, 1)?;
-            let Some(relation) = row.closed_radix.as_ref().cloned() else { output.push(row); continue; };
+        for row in self.0 {
+            charge_call_work(work,1)?;
+            if !independent_radix_factors(&row) {return None;}
+            let count=row.closed_radix.as_ref().map_or(0,|factors|factors.len());
+            let mut active=vec![row];
+            // Removing a materialized factor must not change the indexes
+            // of the earlier independent factors still waiting to close.
+            for index in (0..count).rev() {
+                let mut next=Vec::new();
+                for row in active {
+                    next.extend(Self::close_radix_factor(row,index,materialize,&mut remaining,work)?);
+                }
+                active=next;
+            }
+            output.extend(active);
+        }
+        Some(Self(output))
+    }
+
+    fn close_radix_factor(mut row:IntegerRow,index:usize,materialize:bool,remaining:&mut usize,
+        work:&mut usize)->Option<Vec<IntegerRow>> {
+        use super::symbolic_integer::signed_radix_projection;
+        let relation=row.closed_radix.as_ref()?.get(index)?.clone();
+        let mut output=Vec::new();
             if row.entry.is_some() { return None; }
             let endpoints = [Some(relation.input), relation.quotient, relation.remainder];
             for class in row.affine_classes() {
@@ -15178,11 +15259,10 @@ impl IntegerInputs {
                     _ => false,
                 }))
             {
-                output.push(row);
-                continue;
+                return Some(vec![row]);
             }
             let Some(projected) = signed_radix_projection(row.get(relation.input)?, read(relation.quotient)?,
-                read(relation.remainder)?, &relation.radix, work)? else { continue; };
+                read(relation.remainder)?, &relation.radix, work)? else { return Some(Vec::new()); };
             let input = IntegerSet::closed_interval(projected.first[0].clone(), projected.last[0].clone())?;
             let input = match row[relation.input].intersection(&input) {
                 IntegerIntersection::Unchanged => Rc::clone(&row[relation.input]),
@@ -15212,14 +15292,13 @@ impl IntegerInputs {
             if !materialize {
                 charge_call_work(work, 4)?;
                 let domains = endpoints.map(|axis| axis.and_then(|axis| row.get(axis).cloned()));
-                Rc::make_mut(row.closed_radix.as_mut()?).normalized = Some(domains);
-                output.push(row);
-                continue;
+                Rc::make_mut(row.closed_radix.as_mut()?).get_mut(index)?.normalized = Some(domains);
+                return Some(vec![row]);
             }
             let width = (&projected.last[0] - &projected.first[0]) + 1u8;
-            let Ok(width) = usize::try_from(width) else { output.push(row); continue; };
-            if width > remaining { output.push(row); continue; }
-            remaining -= width;
+            let Ok(width) = usize::try_from(width) else { return Some(vec![row]); };
+            if width > *remaining { return Some(vec![row]); }
+            *remaining -= width;
             let mut copy_cost = row.len().saturating_add(alias_pass.saturating_mul(4)).saturating_add(5);
             for axis in endpoints.into_iter().flatten() {
                 row.charge_affine_replacement(axis, 1, &mut copy_cost)?;
@@ -15234,7 +15313,9 @@ impl IntegerInputs {
                         && relation.remainder.is_none_or(|axis| row[axis].contains(&remainder))
                     {
                         let mut exact = row.clone();
-                        exact.closed_radix = None;
+                        let factors=Rc::make_mut(exact.closed_radix.as_mut()?);
+                        factors.remove(index);
+                        if factors.is_empty() {exact.closed_radix=None;}
                         for (axis, value) in endpoints.into_iter().zip([&point, &quotient, &remainder]) {
                             if let Some(axis) = axis { exact.replace_domain(axis, Rc::new(IntegerSet::singleton(value))); }
                         }
@@ -15243,8 +15324,7 @@ impl IntegerInputs {
                 }
                 point += 1u8;
             }
-        }
-        Some(Self(output))
+        Some(output)
     }
 
     fn overwrite_contextual_counter(
