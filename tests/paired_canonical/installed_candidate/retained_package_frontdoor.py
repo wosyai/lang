@@ -190,5 +190,21 @@ steps = [
             assert tools["read_ledger"](project, "run-ledger") == [
                 ["runner-v1", "before"], ["runner-v1", "after"], ["runner-v1", "after"], ["runner-v1", "after"]]
             print(layout, "packaged Parse/Build/Check/Run recovered through the retained owner without rebuilding equal binary")
+            report_source = """%%start
+core.require(false, { .stdout = ""; .stderr = ""; .code = 41; .files = [{ .path = "report.txt"; .text = "original"; }]; });
+%%end
+"""
+            (project / "src/main.w").write_text(report_source)
+            invoke(project, env, "inspect", expected=1)
+            report = project / ".wosy/outputs/inspect_reports/report.txt"
+            assert report.read_bytes() == b"original"
+            original_report_inode = report.stat().st_ino
+            invoke(project, env, "inspect", expected=1)
+            assert report.stat().st_ino == original_report_inode
+            (project / "src/main.w").write_text(report_source.replace("original", "changed"))
+            invoke(project, env, "inspect", expected=1)
+            assert report.read_bytes() == b"changed"
+            assert list(report.parent.iterdir()) == [report]
+            assert count_builds(project) == 1
     finally:
         stop_owner(manager)

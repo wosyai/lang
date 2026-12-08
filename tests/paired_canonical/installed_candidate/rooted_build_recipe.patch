@@ -4106,19 +4106,77 @@ index 648189b..d80a7e5 100644
 +}
 +
 diff --git a/crates/wosy-cli/src/check_file_publication.rs b/crates/wosy-cli/src/check_file_publication.rs
-index cf8647d..7382c1a 100644
+index cf8647d..ceb668f 100644
 --- a/crates/wosy-cli/src/check_file_publication.rs
 +++ b/crates/wosy-cli/src/check_file_publication.rs
-@@ -36,6 +36,16 @@ fn open_directory(parent: impl AsFd, name: &str, create: bool) -> io::Result<Own
+@@ -2,14 +2,54 @@ use std::{fs::File, io::{self, Write}, os::fd::AsRawFd, path::Path};
+ 
+ use rustix::{
+     fd::{AsFd, OwnedFd},
+-    fs::{self, AtFlags, Mode, OFlags, ResolveFlags},
++    fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags, XattrFlags},
+     io::Errno,
+ };
+ 
+ pub(super) struct PreparedFiles {
+     destination: OwnedFd,
+     process_fds: OwnedFd,
+-    pub(super) payloads: Vec<File>,
++    pub(super) payloads: Vec<PreparedReport>,
++}
++
++pub(super) struct PreparedReport {
++    new_file: Option<File>,
++    prior: Option<ReportStamp>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct ReportStamp {
++    device: u64,
++    inode: u64,
++    digest: blake3::Hash,
++}
++
++const SCRIPT_REPORT: &str = "user.wosy.script-report-v1";
++
++fn unowned_report(name: &Path) -> io::Error {
++    io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists and is not an unchanged managed report", name.display()))
++}
++
++/// The generated-content mark alone is not authority to replace a file.
++/// Verify the actual regular-file bytes and hold its identity across rename.
++fn observe_report(parent: impl AsFd, name: &Path) -> io::Result<ReportStamp> {
++    let file = fs::openat2(&parent, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
++        Mode::empty(), below_root()).map_err(|_| unowned_report(name))?;
++    let old = fs::fstat(&file)?;
++    if FileType::from_raw_mode(old.st_mode) != FileType::RegularFile || old.st_nlink != 1 {
++        return Err(unowned_report(name));
++    }
++    let mut expected = [0u8; 32];
++    if fs::fgetxattr(&file, SCRIPT_REPORT, &mut expected[..]).ok() != Some(expected.len()) {
++        return Err(unowned_report(name));
++    }
++    let mut content = File::from(file);
++    let digest = blake3::Hasher::new().update_reader(&mut content)?.finalize();
++    let current = fs::fstat(&content)?;
++    if digest.as_bytes() != &expected || (old.st_ctime, old.st_ctime_nsec) != (current.st_ctime, current.st_ctime_nsec) {
++        return Err(unowned_report(name));
++    }
++    Ok(ReportStamp { device: old.st_dev, inode: old.st_ino, digest })
+ }
+ 
+ fn below_root() -> ResolveFlags {
+@@ -36,6 +76,17 @@ fn open_directory(parent: impl AsFd, name: &str, create: bool) -> io::Result<Own
  
  impl PreparedFiles {
      pub(super) fn new(root: &Path, requests: &[(&Path, &[u8])]) -> io::Result<Self> {
-+        let output = std::env::var_os(wosy_cli::SCRIPT_OUTPUT_DIR)
-+            .map(std::path::PathBuf::from).unwrap_or_else(|| "check".into());
-+        Self::new_in(root, &output, requests)
++        let script = std::env::var_os(wosy_cli::SCRIPT_OUTPUT_DIR).map(std::path::PathBuf::from);
++        let managed = script.is_some();
++        let output = script.unwrap_or_else(|| "check".into());
++        Self::new_in(root, &output, requests, managed)
 +    }
 +
-+    fn new_in(root: &Path, output_path: &Path, requests: &[(&Path, &[u8])]) -> io::Result<Self> {
++    fn new_in(root: &Path, output_path: &Path, requests: &[(&Path, &[u8])], managed: bool) -> io::Result<Self> {
 +        if output_path.as_os_str().is_empty()
 +            || !output_path.components().all(|component| matches!(component, std::path::Component::Normal(_))) {
 +            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Check output must stay inside the project output directory"));
@@ -4126,22 +4184,106 @@ index cf8647d..7382c1a 100644
          let project = fs::openat2(fs::CWD, root, directory_flags(), Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
          let proc_root = fs::openat2(fs::CWD, "/proc", directory_flags(), Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
          if fs::fstatfs(&proc_root)?.f_type != fs::PROC_SUPER_MAGIC {
-@@ -45,7 +55,12 @@ impl PreparedFiles {
+@@ -45,30 +96,119 @@ impl PreparedFiles {
          let process_fds = open_directory(&process, "fd", false)?;
          let state = open_directory(&project, ".wosy", true)?;
          let output = open_directory(&state, "outputs", true)?;
 -        let destination = open_directory(&output, "check", true)?;
+-        for (name, _) in requests {
+-            match fs::statat(&destination, *name, AtFlags::SYMLINK_NOFOLLOW) {
+-                Err(Errno::NOENT) => {}
+-                Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", name.display()))),
+-                Err(error) => return Err(error.into()),
+-            }
 +        let mut destination = output;
 +        for component in output_path.components() {
 +            let std::path::Component::Normal(name) = component else { unreachable!("validated output path") };
 +            let name = name.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Check output path must be UTF-8"))?;
 +            destination = open_directory(&destination, name, true)?;
+         }
+         let mut payloads = Vec::with_capacity(requests.len());
+-        for (_, bytes) in requests {
+-            let mut file = File::from(fs::openat2(
+-                &destination, ".", OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+-                Mode::from_bits_truncate(0o600), below_root(),
+-            )?);
+-            file.write_all(bytes)?;
+-            payloads.push(file);
++        for (name, bytes) in requests {
++            let prior = match fs::statat(&destination, *name, AtFlags::SYMLINK_NOFOLLOW) {
++                Err(Errno::NOENT) => None,
++                Ok(_) if managed => Some(observe_report(&destination, name)?),
++                Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", name.display()))),
++                Err(error) => return Err(error.into()),
++            };
++            let digest = managed.then(|| blake3::hash(bytes));
++            let new_file = if prior.as_ref().is_some_and(|current| Some(current.digest) == digest) {
++                None
++            } else {
++                let mut file = File::from(fs::openat2(
++                    &destination, ".", OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
++                    Mode::from_bits_truncate(0o600), below_root(),
++                )?);
++                file.write_all(bytes)?;
++                if let Some(digest) = digest {
++                    fs::fsetxattr(&file, SCRIPT_REPORT, digest.as_bytes(), XattrFlags::CREATE)?;
++                }
++                Some(file)
++            };
++            payloads.push(PreparedReport { new_file, prior });
+         }
+         Ok(Self { destination, process_fds, payloads })
+     }
+ 
+-    pub(super) fn publish(&self, payload: &File, request: &Path) -> io::Result<()> {
+-        fs::linkat(
+-            &self.process_fds, payload.as_raw_fd().to_string().as_str(),
+-            &self.destination, request, AtFlags::SYMLINK_FOLLOW,
+-        ).map_err(|error| io::Error::new(io::Error::from(error).kind(), format!("{}: {}", request.display(), io::Error::from(error))))
++    fn link(&self, file: &File, request: &Path) -> rustix::io::Result<()> {
++        fs::linkat(&self.process_fds, file.as_raw_fd().to_string().as_str(), &self.destination, request, AtFlags::SYMLINK_FOLLOW)
++    }
++
++    pub(super) fn publish(&self, payload: &PreparedReport, request: &Path) -> io::Result<()> {
++        use std::sync::atomic::{AtomicU64, Ordering};
++        let Some(prior) = payload.prior else {
++            return self.link(payload.new_file.as_ref().expect("new report is staged"), request)
++                .map_err(|error| io::Error::new(io::Error::from(error).kind(), format!("{}: {}", request.display(), io::Error::from(error))));
++        };
++        let parent = &self.destination;
++        if observe_report(parent, request)? != prior { return Err(unowned_report(request)); }
++        let Some(new_file) = &payload.new_file else { return Ok(()); };
++        let identity = fs::fstat(new_file)?;
++        static NEXT: AtomicU64 = AtomicU64::new(0);
++        let temporary = loop {
++            let name = format!(".wosy-script-report-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
++            match self.link(new_file, Path::new(&name)) {
++                Ok(()) => break name,
++                Err(Errno::EXIST) => continue,
++                Err(error) => return Err(error.into()),
++            }
++        };
++        let is_new_file = |path: &Path| fs::statat(parent, path, AtFlags::SYMLINK_NOFOLLOW)
++            .is_ok_and(|stat| (stat.st_dev, stat.st_ino) == (identity.st_dev, identity.st_ino));
++        let staged = Path::new(&temporary);
++        if let Err(error) = fs::renameat_with(parent, staged, parent, request, RenameFlags::EXCHANGE) {
++            if is_new_file(staged) { let _ = fs::unlinkat(parent, staged, AtFlags::empty()); }
++            return Err(error.into());
 +        }
-         for (name, _) in requests {
-             match fs::statat(&destination, *name, AtFlags::SYMLINK_NOFOLLOW) {
-                 Err(Errno::NOENT) => {}
-@@ -72,3 +87,25 @@ impl PreparedFiles {
-         ).map_err(|error| io::Error::new(io::Error::from(error).kind(), format!("{}: {}", request.display(), io::Error::from(error))))
++        if is_new_file(request) && observe_report(parent, staged).is_ok_and(|seen| seen == prior) {
++            fs::unlinkat(parent, staged, AtFlags::empty())?;
++            return Ok(());
++        }
++        // Preserve the displaced file after any uncooperative replacement.
++        // The temporary name remains a recovery location if rollback races.
++        if is_new_file(request)
++            && fs::renameat_with(parent, staged, parent, request, RenameFlags::EXCHANGE).is_ok()
++            && is_new_file(staged)
++        {
++            fs::unlinkat(parent, staged, AtFlags::empty())?;
++            return Err(unowned_report(request));
++        }
++        Err(io::Error::other(format!("{} changed during report publication; recovery name {temporary}", request.display())))
      }
  }
 +
@@ -4155,13 +4297,28 @@ index cf8647d..7382c1a 100644
 +    let relative = Path::new("types/captures");
 +    let name = Path::new("state.json");
 +    let requests = [(name, b"{}" as &[u8])];
-+    let files = PreparedFiles::new_in(root, relative, &requests).unwrap();
++    let files = PreparedFiles::new_in(root, relative, &requests, true).unwrap();
 +    files.publish(&files.payloads[0], name).unwrap();
 +    assert_eq!(std::fs::read(root.join(".wosy/outputs").join(relative).join(name)).unwrap(), b"{}");
 +    assert!(!root.join(".wosy/outputs/check").exists());
-+    assert!(PreparedFiles::new_in(root, Path::new("../escape"), &requests).is_err());
++    let report = root.join(".wosy/outputs").join(relative).join(name);
++    use std::os::unix::fs::MetadataExt;
++    let initial = std::fs::metadata(&report).unwrap().ino();
++    let repeat = PreparedFiles::new_in(root, relative, &requests, true).unwrap();
++    repeat.publish(&repeat.payloads[0], name).unwrap();
++    assert_eq!(std::fs::metadata(&report).unwrap().ino(), initial);
++    let changed = PreparedFiles::new_in(root, relative, &[(name, b"new report")], true).unwrap();
++    changed.publish(&changed.payloads[0], name).unwrap();
++    assert_eq!(std::fs::read(&report).unwrap(), b"new report");
++    assert_ne!(std::fs::metadata(&report).unwrap().ino(), initial);
++    assert_eq!(std::fs::read_dir(report.parent().unwrap()).unwrap().count(), 1);
++    std::fs::write(&report, b"locally changed").unwrap();
++    assert!(PreparedFiles::new_in(root, relative, &requests, true).is_err());
++    assert_eq!(std::fs::read(&report).unwrap(), b"locally changed");
++    drop((repeat,changed));
++    assert!(PreparedFiles::new_in(root, Path::new("../escape"), &requests, true).is_err());
 +    std::os::unix::fs::symlink(root, root.join(".wosy/outputs/redirected")).unwrap();
-+    assert!(PreparedFiles::new_in(root, Path::new("redirected/unrelated"), &requests).is_err());
++    assert!(PreparedFiles::new_in(root, Path::new("redirected/unrelated"), &requests, true).is_err());
 +    assert!(!root.join("unrelated").exists());
 +    drop(files);
 +    std::fs::remove_dir_all(root).unwrap();
