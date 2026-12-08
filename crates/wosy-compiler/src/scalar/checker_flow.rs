@@ -1789,7 +1789,7 @@ enum EqualOverwrite {
 #[cfg(feature = "internal-checker")]
 enum AffineOverwrite {
     Unchanged,
-    Replace(Option<Rc<IntegerAffineAxes>>),
+    Replace { old_anchor:usize, component:Option<Rc<IntegerAffineAxes>> },
 }
 
 #[cfg(feature = "internal-checker")]
@@ -2216,7 +2216,7 @@ impl RuntimeArrayExtent {
 struct IntegerRow {
     cells: Vec<Rc<IntegerSet>>,
     equal_axes: Option<Rc<Vec<(usize, usize)>>>,
-    affine: Option<Rc<IntegerAffineAxes>>,
+    affine: Option<Rc<Vec<Rc<IntegerAffineAxes>>>>,
     entry: Option<Rc<ProjectedEntry>>,
     projected_from: usize,
     #[cfg(feature = "internal-checker")]
@@ -2303,11 +2303,38 @@ impl IntegerRow {
         self.cells.push(domain);
     }
 
+    fn affine_classes(&self) -> impl Iterator<Item=&Rc<IntegerAffineAxes>> {
+        self.affine.iter().flat_map(|classes| classes.iter())
+    }
+
+    // Coordinates in distinct components have distinct symbolic origins,
+    // even when their type or current interval happens to be identical.
+    fn affine_class(&self,axis:usize) -> Option<&Rc<IntegerAffineAxes>> {
+        self.affine_classes().find(|class| class.contains(axis))
+    }
+
+    fn replace_affine_component(&mut self, old_anchor:usize, component:Option<Rc<IntegerAffineAxes>>) {
+        if let Some(current)=&mut self.affine {
+            let classes=Rc::make_mut(current);
+            if let Some(at)=classes.iter().position(|class|class.anchor==old_anchor) {
+                classes.remove(at);
+            }
+            if classes.is_empty() {self.affine=None;}
+        }
+        if let Some(component)=component {
+            let classes=Rc::make_mut(self.affine.get_or_insert_with(||Rc::new(Vec::new())));
+            let at=classes.partition_point(|class|class.anchor<component.anchor);
+            classes.insert(at,component);
+        }
+    }
+
     fn prepare_affine(
         &self, from: usize, domain: &IntegerSet, transform: &Rc<IntegerAffineTransform>, work: &mut usize,
     ) -> Option<AffineAppend> {
         let from = self.canonical_axis(from);
-        let (anchor, count, inner) = match self.affine.as_deref() {
+        let components=self.affine.as_ref().map_or(0,|current|current.len());
+        charge_call_work(work,components)?;
+        let (anchor, count, inner) = match self.affine_class(from) {
             Some(class) if from != class.anchor =>
                 (class.anchor, class.members.len(), Some(class.member(from)?)),
             Some(class) => (from, class.members.len(), None),
@@ -2333,11 +2360,14 @@ impl IntegerRow {
         match plan {
             AffineAppend::Alias(anchor) => self.append_alias(anchor, Rc::clone(&self.cells[anchor])),
             AffineAppend::Member { anchor, transform } => {
-                let class = self.affine.get_or_insert_with(|| Rc::new(IntegerAffineAxes { anchor, members: Vec::new() }));
-                debug_assert_eq!(class.anchor, anchor);
                 let output = self.cells.len();
                 let domain = Rc::new(transform.apply(&self.cells[anchor], false));
-                Rc::make_mut(class).members.push((output, transform));
+                let classes=Rc::make_mut(self.affine.get_or_insert_with(||Rc::new(Vec::new())));
+                let at=classes.partition_point(|class| class.anchor<anchor);
+                if classes.get(at).is_none_or(|class| class.anchor!=anchor) {
+                    classes.insert(at,Rc::new(IntegerAffineAxes {anchor,members:Vec::new()}));
+                }
+                Rc::make_mut(&mut classes[at]).members.push((output, transform));
                 self.cells.push(domain);
             }
         }
@@ -2352,11 +2382,11 @@ impl IntegerRow {
     }
 
     fn affine_touches(&self, axis: usize) -> bool {
-        self.affine.as_ref().is_some_and(|class| class.contains(self.canonical_axis(axis)))
+        self.affine_class(self.canonical_axis(axis)).is_some()
     }
 
     fn charge_affine_replacement(&self, axis: usize, intervals: usize, work: &mut usize) -> Option<()> {
-        let axes = self.affine.as_ref().filter(|class| class.contains(self.canonical_axis(axis)))
+        let axes = self.affine_class(self.canonical_axis(axis))
             .map_or(0, |class| class.members.len());
         if axes != 0 {
             *work = work.saturating_add(intervals.saturating_add(self.equal_axes().len()).saturating_mul(axes));
@@ -2366,7 +2396,7 @@ impl IntegerRow {
 
     fn replace_domain(&mut self, index: usize, set: Rc<IntegerSet>) {
         let canonical = self.canonical_axis(index);
-        if let Some(class) = self.affine.as_ref().filter(|class| class.contains(canonical)).cloned() {
+        if let Some(class) = self.affine_class(canonical).cloned() {
             let anchor_domain = if let Some(transform) = class.member(canonical) {
                 let anchor = Rc::new(transform.apply(&set, true));
                 self.replace_equal_group(class.anchor, Rc::clone(&anchor));
@@ -2400,7 +2430,7 @@ impl IntegerRow {
     fn linked_axes(&self, first: usize, second: usize) -> bool {
         let first = self.canonical_axis(first);
         let second = self.canonical_axis(second);
-        first == second || self.affine.as_ref().is_some_and(|class| class.contains(first) && class.contains(second))
+        first == second || self.affine_class(first).is_some_and(|class| class.contains(second))
     }
 
     fn charge_affine_pair(&self, [first, second]: [usize; 2], [left, right]: [usize; 2], work: &mut usize) -> Option<()> {
@@ -2417,7 +2447,7 @@ impl IntegerRow {
     fn charge_link_lookup(&self, work: &mut usize) -> Option<()> {
         let depth = |count: usize| (usize::BITS - count.leading_zeros()) as usize;
         let aliases = depth(self.equal_axes().len());
-        let affine = self.affine.as_ref().map_or(0, |class| 1 + depth(class.members.len()));
+        let affine = self.affine_classes().map(|class|1+depth(class.members.len())).sum::<usize>();
         charge_call_work(work, aliases.saturating_add(affine).saturating_mul(2))
     }
 
@@ -2429,7 +2459,7 @@ impl IntegerRow {
         let left = self.canonical_axis(0);
         let right = self.canonical_axis(1);
         (self.entry.is_none() && left != right
-            && !self.affine.as_ref().is_some_and(|class| class.contains(left) && class.contains(right))).then_some(())
+            && !self.affine_class(left).is_some_and(|class|class.contains(right))).then_some(())
     }
 
     #[cfg(feature = "internal-checker")]
@@ -2481,13 +2511,12 @@ impl IntegerRow {
     }
 
     fn entry_affine(&self, formal: usize, axis: usize) -> Option<Rc<IntegerAffineTransform>> {
-        let class = self.affine.as_deref()?;
         let from = match self.entry.as_deref() {
             None => formal,
             Some(ProjectedEntry::Linked(root)) => *root,
             Some(ProjectedEntry::Detached(_)) => return None,
         };
-        class.between(from, self.canonical_axis(axis))
+        self.affine_class(from)?.between(from, self.canonical_axis(axis))
     }
 
     fn entry_key(&self) -> Option<Result<usize, *const IntegerSet>> {
@@ -2556,7 +2585,7 @@ impl IntegerRow {
             // Copy-on-write, removal and possible retargeting of the group.
             charge_call_work(work, aliases.saturating_mul(3))?;
         }
-        let Some(class) = self.affine.as_deref().filter(|class| class.contains(axis)) else {
+        let Some(class) = self.affine_class(axis) else {
             // A destination alias is not itself a class endpoint. Detaching it
             // leaves the pre-write class and its other aliases unchanged.
             return Some((equal, AffineOverwrite::Unchanged));
@@ -2572,7 +2601,7 @@ impl IntegerRow {
         }
         let survivors = class.members.len().checked_add(usize::from(promoted.is_some()))?;
         if survivors <= 1 {
-            return Some((equal, AffineOverwrite::Replace(None)));
+            return Some((equal, AffineOverwrite::Replace {old_anchor:class.anchor,component:None}));
         }
         // Pay for the actual endpoint list, ordering, one inverse and at
         // most one composition per endpoint.
@@ -2598,7 +2627,7 @@ impl IntegerRow {
             };
             Some((new_axis, transform))
         }).collect::<Option<Vec<_>>>()?;
-        Some((equal, AffineOverwrite::Replace(Some(Rc::new(IntegerAffineAxes { anchor: *anchor, members })))))
+        Some((equal, AffineOverwrite::Replace {old_anchor:class.anchor,component:Some(Rc::new(IntegerAffineAxes { anchor: *anchor, members }))}))
     }
 
     #[cfg(feature = "internal-checker")]
@@ -2619,19 +2648,20 @@ impl IntegerRow {
             else if old_canonical != axis { Some((old_canonical, transform)) }
             else if let EqualOverwrite::Promote { axis: next, .. } = &equal {
                 Some((*next, transform))
-            } else if let Some(class) = self.affine.as_deref().filter(|class| class.contains(axis)) {
+            } else if let Some(class) = self.affine_class(axis) {
                 let survivor = std::iter::once(class.anchor).chain(class.members.iter().map(|&(i, _)| i))
                     .find(|&i| i != axis)?;
                 Some((survivor, transform.compose(class.between(survivor, axis)?.as_ref())))
             } else { None };
 
         self.overwrite_prepared(axis, image, false, equal);
-        if let AffineOverwrite::Replace(next) = affine { self.affine = next; }
+        if let AffineOverwrite::Replace {old_anchor,component} = affine { self.replace_affine_component(old_anchor,component); }
         let Some((origin, transform)) = from else { return Some(()); };
-        if let Some(class) = &mut self.affine {
-            let for_anchor = if origin == class.anchor { transform } else { transform.compose(class.member(origin)?) };
-            charge_call_work(work, class.members.len().saturating_add(1))?;
-            let class = Rc::make_mut(class);
+        if let Some(old) = self.affine_class(origin).cloned() {
+            let mut replacement=old.clone();
+            let for_anchor = if origin == old.anchor { transform } else { transform.compose(old.member(origin)?) };
+            charge_call_work(work, old.members.len().saturating_add(1))?;
+            let class = Rc::make_mut(&mut replacement);
             if axis < class.anchor {
                 // Lexical truncation must not preserve a member after its
                 // anchor: rebase if the reassigned slot is now the first.
@@ -2645,10 +2675,11 @@ impl IntegerRow {
                 let at = class.members.partition_point(|&(member, _)| member < axis);
                 class.members.insert(at, (axis, Rc::new(for_anchor)));
             }
+            self.replace_affine_component(old.anchor,Some(replacement));
         } else {
             let (anchor, member, relation) = if origin < axis { (origin, axis, transform) }
                 else { (axis, origin, transform.inverse()) };
-            self.affine = Some(Rc::new(IntegerAffineAxes { anchor, members: vec![(member, Rc::new(relation))] }));
+            self.replace_affine_component(anchor,Some(Rc::new(IntegerAffineAxes { anchor, members: vec![(member, Rc::new(relation))] })));
         }
         Some(())
     }
@@ -2659,13 +2690,14 @@ impl IntegerRow {
                 self.entry = Some(Rc::new(ProjectedEntry::Detached(Rc::clone(&self.cells[*axis]))));
             }
         }
-        if let Some(class) = &mut self.affine {
-            let keep = class.members.partition_point(|(member, _)| *member < depth);
-            if keep == 0 {
-                self.affine = None;
-            } else if keep < class.members.len() {
-                Rc::make_mut(class).members.truncate(keep);
-            }
+        if let Some(classes) = &mut self.affine {
+            let classes=Rc::make_mut(classes);
+            classes.retain_mut(|class| {
+                let keep=class.members.partition_point(|(member,_)|*member<depth);
+                if keep< class.members.len() && keep!=0 {Rc::make_mut(class).members.truncate(keep);}
+                keep!=0
+            });
+            if classes.is_empty() {self.affine=None;}
         }
         #[cfg(feature = "internal-checker")]
         if let Some(extents) = &mut self.runtime_array_extents {
@@ -3163,7 +3195,7 @@ impl IntegerInputs {
                 *work = work.saturating_add(row.len());
             }
             if extra != 0 && row.affine_touches(axis) {
-                *work = work.saturating_add(extra.saturating_mul(4).saturating_mul(row.affine.as_ref()?.members.len()));
+                *work = work.saturating_add(extra.saturating_mul(4).saturating_mul(row.affine_class(row.canonical_axis(axis))?.members.len()));
             }
         }
         Some(())
@@ -3400,8 +3432,8 @@ impl IntegerInputs {
         for row in &mut self.0 {
             let (equal, affine) = row.prepare_affine_overwrite(axis, preserve_entry, work)?;
             row.overwrite_prepared(axis, Rc::clone(value), preserve_entry, equal);
-            if let AffineOverwrite::Replace(new) = affine {
-                row.affine = new;
+            if let AffineOverwrite::Replace {old_anchor,component} = affine {
+                row.replace_affine_component(old_anchor,component);
             }
         }
         // Keep source row order even if rewriting a row makes a relation
@@ -3486,7 +3518,8 @@ impl IntegerInputs {
         for row in &mut self.0 {
             charge_call_work(work, axes.len().saturating_add(1))?;
             let eq = visible_eq(row.equal_axes(), axes, work)?;
-            if let Some(affine) = &row.affine {
+            let mut classes=Vec::new();
+            for affine in row.affine_classes() {
                 let count = affine.members.len().checked_add(1)?;
                 charge_call_work(work, count.saturating_mul(row.equal_axes().len().saturating_add(count)))?;
                 let visible = |old: usize| axes[old].or_else(|| {
@@ -3497,7 +3530,7 @@ impl IntegerInputs {
                     .filter_map(|(old, transform)| visible(old).map(|new| (new, transform)))
                     .collect();
                 endpoints.sort_unstable_by_key(|&(new, _)| new);
-                row.affine = match endpoints.split_first() {
+                match endpoints.split_first() {
                     Some((&(anchor, anchor_transform), others)) if !others.is_empty() => {
                         let inverse = anchor_transform.map(|transform| Rc::new(transform.inverse()));
                         let members = others.iter().map(|&(axis, transform)| {
@@ -3509,11 +3542,13 @@ impl IntegerInputs {
                             };
                             (axis, transform)
                         }).collect();
-                        Some(Rc::new(IntegerAffineAxes { anchor, members }))
+                        classes.push(Rc::new(IntegerAffineAxes { anchor, members }));
                     }
-                    _ => None,
-                };
+                    _ => {}
+                }
             }
+            classes.sort_unstable_by_key(|class|class.anchor);
+            row.affine=(!classes.is_empty()).then(||Rc::new(classes));
             if let Some(ProjectedEntry::Linked(old)) = row.entry.as_deref() {
                 row.entry = Some(Rc::new(match axes[*old] {
                     Some(axis) => ProjectedEntry::Linked(axis),
@@ -3551,7 +3586,7 @@ impl IntegerInputs {
         self.0.iter().any(|row| {
             row.len() == coordinates.len()
                 && row.equal_axes().iter().all(|&(alias, root)| Into::<BigInt>::into(coordinates[alias]) == Into::<BigInt>::into(coordinates[root]))
-                && row.affine.as_ref().is_none_or(|class| class.members.iter().all(|(member, transform)| {
+                && row.affine_classes().all(|class| class.members.iter().all(|(member, transform)| {
                     let input: BigInt = coordinates[class.anchor].into();
                     let output: BigInt = coordinates[*member].into();
                     output == if transform.reflected { &transform.offset - input } else { input + &transform.offset }
@@ -4423,7 +4458,7 @@ pub(super) fn check_symbolic_contextual_unit(
         charge_call_work(work, 3 + 2 * width)?;
         if row.len() != width || row.entry.is_some() { return None; }
         let (entry_axis, exit_axis) = (row.canonical_axis(1), row.canonical_axis(0));
-        let related = |from, to| row.affine.as_ref()?.between(from, to);
+        let related = |from, to| row.affine_class(from)?.between(from, to);
         // A typed exact amount on this row is the same checked
         // translation as a written literal. Keep the original contextual
         // entry and exit relation rather than projecting either axis.
@@ -5863,9 +5898,9 @@ fn named_pair_independence_allows_one_affine_output_but_not_coupled_inputs() {
     let values = Rc::new(IntegerSet::from_type(&ScalarType::I16).unwrap());
     let mut row = IntegerRow::new(vec![Rc::clone(&values), Rc::clone(&values), values]);
     let transform = Rc::new(IntegerAffineTransform { reflected: true, offset: BigInt::from(-1) });
-    row.affine = Some(Rc::new(IntegerAffineAxes { anchor: 1, members: vec![(2, Rc::clone(&transform))] }));
+    row.replace_affine_component(0,Some(Rc::new(IntegerAffineAxes { anchor: 1, members: vec![(2, Rc::clone(&transform))] })));
     assert_eq!(row.require_independent_named_pair(&mut 0), Some(()));
-    row.affine = Some(Rc::new(IntegerAffineAxes { anchor: 0, members: vec![(1, transform)] }));
+    row.replace_affine_component(1,Some(Rc::new(IntegerAffineAxes { anchor: 0, members: vec![(1, transform)] })));
     assert_eq!(row.require_independent_named_pair(&mut 0), None);
 }
 
@@ -6366,12 +6401,12 @@ impl ProjectedIntegerArgument<'_> {
             let first_axis = row.canonical_axis(axes[0]);
             let second_axis = row.canonical_axis(axes[1]);
             let same = first_axis == second_axis;
-            let projected_class = if let Some(class) = row.affine.as_deref() {
+            let projected_class = if let Some(class) = row.affine_class(first_axis) {
                 if !same && class.contains(first_axis) && class.contains(second_axis) {
                     charge_call_work(affine_work.as_deref_mut()?, 1)?;
                     let transform = class.between(first_axis, second_axis)?;
                     seeded_affine = true;
-                    Some(Rc::new(IntegerAffineAxes { anchor: 0, members: vec![(1, transform)] }))
+                    Some(Rc::new(vec![Rc::new(IntegerAffineAxes { anchor: 0, members: vec![(1, transform)] })]))
                 } else {
                     None
                 }
@@ -6560,7 +6595,7 @@ impl ProjectedUnitHistory<'_> {
         // The first argument in the caller's affine class is the anchor
         // of the callee's projected class, even if the original anchor
         // was not passed or appears later in the argument list.
-        let mut projected_affine: Option<(usize, usize)> = None;
+        let mut projected_affine:HashMap<usize,(usize,usize)>=HashMap::new();
         for (slot, (operand, parameter)) in self.operands.iter().zip(integer_parameters).enumerate() {
             match *operand {
                 Exact((ty, value)) if ty == parameter && super::typecheck::integer_literal_fits_type(value, ty) => {
@@ -6574,15 +6609,15 @@ impl ProjectedUnitHistory<'_> {
                         row.append_alias(first, Rc::clone(domain));
                     } else {
                         aliases.insert(canonical, slot);
-                        if let Some(class) = self.row.affine.as_ref().filter(|class| class.contains(canonical)) {
-                            if let Some((parent_anchor, child_anchor)) = projected_affine {
+                        if let Some(class) = self.row.affine_class(canonical) {
+                            if let Some(&(parent_anchor, child_anchor)) = projected_affine.get(&class.anchor) {
                                 let projection = class.between(parent_anchor, canonical)?;
                                 let plan = row.prepare_affine(child_anchor, domain, &projection, &mut charged)?;
                                 row.append_affine(plan);
                                 if row.get(slot)?.as_ref() != domain.as_ref() { return None; }
                                 continue;
                             }
-                            projected_affine = Some((canonical, slot));
+                            projected_affine.insert(class.anchor,(canonical,slot));
                         }
                         row.cells.push(Rc::clone(domain));
                     }
@@ -7904,7 +7939,7 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
                             None => value.clone(),
                         }));
                     }
-                    let relation = row.affine.as_deref()?;
+                    let relation = row.affine_class(canonical)?;
                     let mapping = relation.member(canonical)?;
                     input_origin(relation.anchor).map(|input| GroupResultOrigin::AffineParameter(
                         input, transform.map_or_else(|| Rc::clone(mapping),
@@ -9247,7 +9282,7 @@ fn ordinary_comparison_cut(
         (None, None) => {}
     }
 
-    let Some(class) = row.affine.as_deref().filter(|class| class.contains(left) && class.contains(right)) else {
+    let Some(class) = row.affine_class(left).filter(|class| class.contains(right)) else {
         return Some(OrdinaryComparisonCut::Independent { axes: [left, right], relation });
     };
     let zero = BigInt::default();
@@ -10613,7 +10648,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
         if let Some(work) = &mut roots.affine_work {
             for row in &path.0 {
                 *work = work.saturating_add(1);
-                if let Some(relation) = row.affine.as_deref() {
+                for relation in row.affine_classes() {
                     // A single prepared cut can split one interval. Charge both pieces, both
                     // directions of transfer, and equality-group propagation up front.
                     let intervals = row[relation.anchor].interval_count().saturating_add(1);
@@ -15012,7 +15047,7 @@ fn radix_order_endpoints(row: &IntegerRow, ordered_axes: [usize; 2]) -> Option<[
     let relation = row.closed_radix.as_ref()?;
     if row.entry.is_some() { return None; }
     let original_axes = [Some(relation.input), relation.quotient, relation.remainder];
-    if let Some(class) = &row.affine {
+    for class in row.affine_classes() {
         if original_axes.iter().flatten().filter(|&&axis| class.contains(row.canonical_axis(axis))).count() > 1 {
             return None;
         }
@@ -15095,7 +15130,7 @@ impl IntegerInputs {
             let Some(relation) = row.closed_radix.as_ref().cloned() else { output.push(row); continue; };
             if row.entry.is_some() { return None; }
             let endpoints = [Some(relation.input), relation.quotient, relation.remainder];
-            if let Some(class) = &row.affine {
+            for class in row.affine_classes() {
                 // An affine local may depend on one radix coordinate, but
                 // intersecting two coordinates would add a new equation to
                 // the reduced product that this projection cannot represent.
@@ -15319,15 +15354,6 @@ impl IntegerInputs {
                 }
                 ComputedRowInteger::Affine(axis, transform) => {
                     let transform = Rc::new(transform);
-                    // A fixed independent class carries no remaining choice
-                    // that could be lost when this new view takes its slot.
-                    // Keep nonlocal entry transfers and live correlations.
-                    if row.entry.is_none() && row.affine.as_ref().is_some_and(|class| {
-                        !class.contains(row.canonical_axis(axis))
-                            && row[class.anchor].singleton_value().is_some()
-                    }) {
-                        row.affine = None;
-                    }
                     let meter = affine_work.as_mut().filter(|_| row.affine.is_some()).unwrap_or(&mut *work);
                     let plan = row.prepare_affine(axis, &row[axis], &transform, meter)?;
                     if matches!(&plan, AffineAppend::Member { .. }) {
@@ -15922,7 +15948,7 @@ fn freeze_parallel_rhs_before_arm(
                     continue;
                 }
                 let origin = row.canonical_axis(axis);
-                let affine = row.affine.as_deref();
+                let affine = row.affine_class(origin);
                 let equality_cost = (usize::BITS - row.equal_axes().len().leading_zeros()) as usize;
                 let affine_cost = affine.map_or(0, |class|
                     (usize::BITS - class.members.len().leading_zeros()) as usize);
@@ -16035,7 +16061,7 @@ fn ordinary_parallel_scalar_arm<'a>(
                 } else {
                     // The original affine preimage must survive projection.
                     // A range alone cannot prove what the sibling RHS reads.
-                    let class = row.affine.as_ref()?;
+                    let class = row.affine_class(origin)?;
                     if class.anchor >= depth { return None; }
                     let work = roots.ordinary_local_work.get_or_insert(0);
                     let lookup = (usize::BITS - class.members.len().leading_zeros()) as usize;
@@ -16125,7 +16151,8 @@ impl IntegerInputs {
             // A copy denotes the old origin even when its original
             // coordinate was overwritten. Rebase any surviving affine
             // class on the first of its new representatives.
-            let affine = if let Some(class) = &row.affine {
+            let mut affine=Vec::new();
+            for class in row.affine_classes() {
                 let lookup = (usize::BITS - class.members.len().leading_zeros()) as usize;
                 charge_call_work(work, representatives.len().saturating_mul(lookup.saturating_add(1)))?;
                 let mut surviving = representatives.iter().enumerate().filter_map(|(old, new)| {
@@ -16140,13 +16167,12 @@ impl IntegerInputs {
                         let members = members.iter().map(|&(member, old)| {
                             Some((member, class.between(*basis, old)?))
                         }).collect::<Option<_>>()?;
-                        Some(Rc::new(IntegerAffineAxes { anchor: *anchor, members }))
+                        affine.push(Rc::new(IntegerAffineAxes { anchor:*anchor,members }));
                     }
-                    _ => None,
+                    _ => {}
                 }
-            } else {
-                None
-            };
+            }
+            affine.sort_unstable_by_key(|class|class.anchor);
             // Relate only surviving old values, using the same recipient
             // representatives as exact copies. The old system was closed,
             // so dropping a slot with no surviving owner is a projection,
@@ -16155,14 +16181,14 @@ impl IntegerInputs {
                 let axes=representatives.iter().enumerate().filter_map(|(old, &new)|
                     new.map(|new|(old,new,BigInt::default()))).collect::<Vec<_>>();
                 let orders=row.project_orders(&axes,work)?;
-                if affine.as_deref().is_some_and(|class| orders.iter().any(
+                if affine.iter().any(|class| orders.iter().any(
                     |edge|class.contains(edge.left)||class.contains(edge.right))) {
                     return None;
                 }
                 row.order_facts=(!orders.is_empty()).then(||Rc::new(orders));
             }
             row.cells = cells;
-            row.affine = affine;
+            row.affine = (!affine.is_empty()).then(||Rc::new(affine));
             row.equal_axes = (!aliases.is_empty()).then(|| Rc::new(aliases));
             // The proof is attached to the pre-write local bindings only.
             row.closed_radix = None;
@@ -16177,13 +16203,13 @@ fn simultaneous_overwrite_rebases_to_the_first_surviving_affine_coordinate() {
         Rc::new(IntegerSet::closed_interval(first.into(), last.into()).expect("ordered bounds"))
     };
     let mut row = IntegerRow::new(vec![range(0, 4), range(1, 5), range(2, 6), range(90, 99)]);
-    row.affine = Some(Rc::new(IntegerAffineAxes {
+    row.replace_affine_component(0,Some(Rc::new(IntegerAffineAxes {
         anchor: 0,
         members: vec![
             (1, Rc::new(IntegerAffineTransform::unit(false, 1.into()))),
             (2, Rc::new(IntegerAffineTransform::unit(false, 2.into()))),
         ],
-    }));
+    })));
     let changes = [
         Some(ParallelScalarSource::Literal(range(0, 0))),
         Some(ParallelScalarSource::Copy(2)),
@@ -16192,7 +16218,7 @@ fn simultaneous_overwrite_rebases_to_the_first_surviving_affine_coordinate() {
     ];
     let inputs = IntegerInputs(vec![row]).parallel_overwrite(&changes, &mut 0).expect("valid pre-state");
     let [row] = inputs.0.as_slice() else { panic!("one exact row"); };
-    let class = row.affine.as_ref().expect("two old members survive");
+    let class = row.affine_classes().next().expect("two old members survive");
     assert_eq!(class.anchor, 1);
     assert_eq!(class.members.as_slice(), &[(2, Rc::new(IntegerAffineTransform::unit(false, (-1).into())))]);
     assert_eq!(row.equal_axes(), &[(3, 1)]);
@@ -18098,7 +18124,7 @@ fn affine_class_composes_and_refines_from_non_anchor_members() {
         assert_eq!(rows.singleton_at(axis), Some(&BigInt::from(value)));
     }
     rows.0[0].truncate(2);
-    assert_eq!(rows.0[0].affine.as_ref().unwrap().members.len(), 1);
+    assert_eq!(rows.0[0].affine_classes().next().unwrap().members.len(), 1);
     rows.0[0].truncate(1);
     assert!(rows.0[0].affine.is_none());
 }
@@ -18112,7 +18138,7 @@ fn wide_affine_class_allows_identity_alias_and_releases_truncated_members() {
     for index in 1..=members {
         row.test_append_affine(0, Rc::new(IntegerAffineTransform { reflected: false, offset: index.into() })).unwrap();
     }
-    assert_eq!(row.affine.as_ref().unwrap().members.len(), members);
+    assert_eq!(row.affine_classes().next().unwrap().members.len(), members);
     let next = Rc::new(IntegerAffineTransform { reflected: false, offset: (members + 1).into() });
     let cancel = Rc::new(IntegerAffineTransform { reflected: false, offset: -BigInt::from(members) });
     row.test_append_affine(members, cancel).unwrap();
@@ -18121,7 +18147,7 @@ fn wide_affine_class_allows_identity_alias_and_releases_truncated_members() {
     assert_eq!(row[0].singleton_value(), Some(&2.into()));
     assert_eq!(row[members + 1].singleton_value(), Some(&2.into()));
     row.truncate(members);
-    assert_eq!(row.affine.as_ref().unwrap().members.len(), members - 1);
+    assert_eq!(row.affine_classes().next().unwrap().members.len(), members - 1);
     assert_eq!(row.test_append_affine(0, next), Some(()));
 }
 
@@ -18363,7 +18389,7 @@ fn affine_overwrite_reanchors_a_promoted_old_anchor_behind_members() {
     let mut inputs = IntegerInputs(vec![row]);
     let mut work = 0;
     inputs.overwrite_affine(0, &Rc::new(IntegerSet::singleton(&7.into())), true, &mut work).unwrap();
-    assert_eq!(inputs.0[0].affine.as_ref().unwrap().anchor, 1);
+    assert_eq!(inputs.0[0].affine_classes().next().unwrap().anchor, 1);
     assert_eq!(inputs.0[0].entry.as_deref(), Some(&ProjectedEntry::Linked(3)));
     inputs.restrict_axis(2, &IntegerSet::singleton(&2.into()));
     assert!(inputs.includes_signed(&[7, 1, 2, 3]));
@@ -18386,7 +18412,7 @@ fn affine_overwrite_fails_closed_without_required_projected_snapshot() {
     let mut exhausted = FORMER_TRANSFER_CEILING;
     assert!(row.prepare_affine_overwrite(0, false, &mut exhausted).is_some());
     assert!(exhausted > FORMER_TRANSFER_CEILING);
-    assert_eq!(row.affine.as_ref().unwrap().anchor, 0);
+    assert_eq!(row.affine_classes().next().unwrap().anchor, 0);
     assert!(row.entry.is_none());
 }
 

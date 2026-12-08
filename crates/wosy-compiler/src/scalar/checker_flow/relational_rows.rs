@@ -24,7 +24,7 @@ impl IntegerRow {
     // replacement of the two correlated domains by their marginals.
     fn order_coordinate(&self,axis:usize) -> (usize,bool,BigInt) {
         let axis=self.canonical_axis(axis);
-        if let Some((class,map))=self.affine.as_deref().and_then(|class|
+        if let Some((class,map))=self.affine_class(axis).and_then(|class|
             class.member(axis).map(|map|(class,map)))
         {
             (class.anchor,map.reflected,map.offset.clone())
