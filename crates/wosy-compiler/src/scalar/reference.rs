@@ -8300,6 +8300,8 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) checker_local_integer_array_roots: HashMap<(BlockOrdinal,usize), ReferenceBindingId>,
     #[cfg(feature = "internal-checker")]
+    pub(super) checker_returned_array_bindings: HashMap<(BlockOrdinal,usize), (ReferenceBindingId, OccurrenceOrdinal, ScalarType)>,
+    #[cfg(feature = "internal-checker")]
     pub(super) checker_local_integer_array_reads: HashMap<(BlockOrdinal,usize), CheckerLocalIntegerCellUse>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_local_integer_array_writes: HashMap<(BlockOrdinal,usize), (CheckerLocalIntegerCellUse, OccurrenceOrdinal)>,
@@ -8587,6 +8589,8 @@ impl OccurrenceStructure {
             checker_local_integer_arrays: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_local_integer_array_roots: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_returned_array_bindings: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_local_integer_array_reads: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -13665,6 +13669,25 @@ impl StructuralWalker<'_, '_> {
                 #[cfg(feature = "internal-checker")]
                 if self.occurrence_typing.checker_directives_enabled() && binding.receivers.len() == 1 {
                     if let WalkMode::Callable(callable)=&self.mode {
+                        if let (ty @ ScalarType::Array { element, .. }, BindingInitialization::Outputs(outputs))
+                            = (&receiver.ty, &initialization)
+                        {
+                            if is_integer_type(element) && outputs.secondary.is_empty()
+                                && self.structure.checker_direct_targets.contains_key(&outputs.primary)
+                                && self.checked_call_signatures.get(&outputs.primary).is_some_and(|signature|
+                                    signature.parameters.iter().all(is_integer_type)
+                                        && matches!(signature.outputs.outputs.as_slice(), [result]
+                                            if scalar_type_equal(&result.ty, ty)))
+                            {
+                                // A checked return edge is not an uninitialized
+                                // array. Its cells need the reached call receipt.
+                                let resolver = callable.target_resolver;
+                                let owner = lexical.reference_id(resolver.source, resolver.function_span);
+                                self.structure.checker_returned_array_bindings.insert(
+                                    (position.block, position.item), (owner, outputs.primary, ty.clone()),
+                                );
+                            }
+                        }
                         // Allocation spelling with an extent expression lowers to a
                         // runtime-sized array even when that expression is constant.
                         let shape=match (&receiver.ty,&initialization) {
@@ -13678,6 +13701,9 @@ impl StructuralWalker<'_, '_> {
                                 },
                             (ScalarType::Array {element,length,..},BindingInitialization::Allocation { lengths })
                                 if lengths.is_empty()=>Some((element.as_ref(),Some(*length),None)),
+                            (ScalarType::Array {element,length,..},BindingInitialization::Outputs(outputs))
+                                if self.structure.checker_returned_array_bindings.contains_key(&(position.block,position.item)) =>
+                                    Some((element.as_ref(),Some(*length),Some(outputs.primary))),
                             (ScalarType::Array {element,length,..},BindingInitialization::Outputs(outputs))
                                 if outputs.secondary.is_empty() && matches!(&binding.value,ScalarExpression::ArrayLiteral { .. }) =>
                                     Some((element.as_ref(),Some(*length),Some(outputs.primary))),
@@ -13841,6 +13867,11 @@ impl StructuralWalker<'_, '_> {
             // instead retain the typed identities of actual cell observations.
             if let Some(initializer)=roster.initializer {
                 let extent=usize::try_from(roster.extent?).ok()?;
+                // Constructor leaves are authored explicitly. For a call,
+                // positions are admitted from its checked returned shape.
+                let returned = self.structure.checker_returned_array_bindings.values()
+                    .any(|(binding, call, _)| binding == owner && *call == initializer);
+                if returned {return None;}
                 if roster.cells.len()!=extent {
                     for index in 0..extent {
                         if !self.structure.edges.contains_key(&(OccurrenceParent::Expression(initializer),

@@ -119,7 +119,9 @@ impl<'a> Machine<'a> {
         }
         let ids = body.boundary.checker_parameter_bindings.as_deref()?;
         if ids.len() != body.boundary.parameters.len() { return None; }
-        let snapshots = !body.structure.checker_selected_snapshots.is_empty();
+        let local_arrays=super::super::checker_project::closed_local_integer_array_cells(body)
+            && !body.structure.checker_returned_array_bindings.is_empty();
+        let snapshots = local_arrays || !body.structure.checker_selected_snapshots.is_empty();
         let typed_boolean=body.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool);
         let projected_guards = symbolic && (super::super::checker_project::closed_projected_unit_guard_root(body)
             || super::super::checker_project::closed_symbolic_directive_predicate_root(body));
@@ -131,6 +133,7 @@ impl<'a> Machine<'a> {
         let mut roots = IntegerRoots { callable_history: Some(tracker), observed_float_field_read: field_read, observed_f32_array_read: array_read, observed_float_call: math_call, observed_scalar_getter: scalar_getter, observed_provider_call: provider_call, allow_snapshot_history: snapshots,
             allow_symbolic_history_locals: symbolic,
             allow_selected_callable_locals: selected_callables,
+            allow_local_integer_cells:local_arrays,
             closed_additive_guards: additive,
             allow_ordinary_integer_locals: additive || formal_write,
             allow_extended_scalar_locals: additive || lexical_context || typed_boolean || snapshots || projected_guards,
@@ -335,6 +338,16 @@ pub(in super::super) fn drive_finite_history<'p>(
                 body.structure.checker_directives.get(&site)?.call_signature.as_ref()?
             } else { body.checked_call_signatures.get(&site)? };
             let (roots, cursor) = frame.machine.parts();
+            if let Some(cells)=projected_array_result::returned_array_cells(body,cursor,pending.effect) {
+                let FiniteHistoryCall::Direct(provider)=resolve(target,body,site,signature,None)? else {return None;};
+                let callee=body_of(provider)?;
+                let owner=(provider.0!=root.0).then_some(provider.0);
+                projected_array_result::apply_direct_closed_array(body,callee,roots,&mut cursor.path,site,
+                    pending.effect.expected_for_frame()?,cells,None,Some(owner))?;
+                if let Some(exact)=&mut exact_group { exact.reached.push(provider); }
+                frame.pending=None;
+                continue;
+            }
             if let Some(group) = cursor.next.checked_sub(1)
                 .and_then(|position| body.structure.checker_integer_call_groups.get(&(cursor.block, position)))
                 .filter(|group| group.call == site)

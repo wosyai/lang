@@ -12,6 +12,8 @@ mod relational_rows;
 #[cfg(feature = "internal-checker")]
 pub(super) mod selected_callable;
 #[cfg(feature = "internal-checker")]
+pub(super) mod projected_array_result;
+#[cfg(feature = "internal-checker")]
 mod projected_closure;
 #[cfg(feature = "internal-checker")]
 use std::collections::HashSet;
@@ -8377,6 +8379,52 @@ struct GroupedReturnLane {
 }
 
 #[cfg(feature = "internal-checker")]
+fn grouped_entry_axis(roots:&IntegerRoots<'_>, index:usize)->usize {
+    roots.grouped_entry_axes.as_ref().map_or(index, |axes| axes[index])
+}
+
+#[cfg(feature = "internal-checker")]
+fn grouped_axis_origin(
+    roots:&IntegerRoots<'_>, row:&IntegerRow, axis:usize, transform:Option<&IntegerAffineTransform>,
+)->Option<GroupResultOrigin> {
+    let input_origin=|axis| {
+        let canonical=row.canonical_axis(axis);
+        (0..roots.parameters).find(|&index| row.canonical_axis(grouped_entry_axis(roots,index))==canonical)
+    };
+    let canonical=row.canonical_axis(axis);
+    if let Some(input)=input_origin(canonical) {
+        return Some(match transform {
+            Some(map) if !map.identity_everywhere() =>
+                GroupResultOrigin::AffineParameter(input,Rc::new(IntegerAffineTransform::unit(map.reflected,map.offset.clone()))),
+            _ => GroupResultOrigin::Parameter(input),
+        });
+    }
+    if let Some(value)=row.get(axis)?.singleton_value() {
+        return Some(GroupResultOrigin::Literal(transform.map_or_else(||value.clone(), |map|map.apply_point(value))));
+    }
+    let relation=row.affine_class(canonical)?;
+    let mapping=relation.member(canonical)?;
+    input_origin(relation.anchor).map(|input| GroupResultOrigin::AffineParameter(input,
+        transform.map_or_else(||Rc::clone(mapping),|outer|Rc::new(outer.compose(mapping)))))
+}
+
+#[cfg(feature = "internal-checker")]
+fn capture_grouped_return_lane(
+    roots:&IntegerRoots<'_>,row:&IntegerRow,values:Vec<GroupResultOrigin>,
+)->Option<GroupedReturnLane> {
+    let entry_axis=|index|grouped_entry_axis(roots,index);
+    let orders=if row.symbolic_order() {
+        let axes=(0..roots.parameters).map(|index|(entry_axis(index),index,BigInt::default()))
+            .collect::<Vec<_>>();
+        row.project_orders(&axes,&mut 0)?
+    } else { Vec::new() };
+    Some(GroupedReturnLane {
+        orders,entry:(0..roots.parameters).map(|index|row.get(entry_axis(index)).cloned()).collect::<Option<_>>()?,
+        values,history:row.callable_history,
+    })
+}
+
+#[cfg(feature = "internal-checker")]
 #[derive(Clone, Copy)]
 struct CaptureGroupedReturn<'run>(&'run std::cell::RefCell<Vec<GroupedReturnLane>>, usize);
 
@@ -8401,38 +8449,11 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
         if *terminals.first()?.0 != terminal { return None; }
         let mut receipts = self.0.borrow_mut();
         for row in &path.0 {
-            let entry_axis=|index| roots.grouped_entry_axes.as_ref().map_or(index, |axes| axes[index]);
-            let input_origin=|axis| {
-                let canonical=row.canonical_axis(axis);
-                (0..roots.parameters).find(|&index| row.canonical_axis(entry_axis(index))==canonical)
-            };
             let outputs = terminals.iter().map(|(slot,ty)| {
-                let axis_origin = |axis, transform: Option<&IntegerAffineTransform>| {
-                    let canonical = row.canonical_axis(axis);
-                    if let Some(input) = input_origin(canonical) {
-                        return Some(match transform {
-                            Some(map) if !map.identity_everywhere() =>
-                                GroupResultOrigin::AffineParameter(input, Rc::new(IntegerAffineTransform::unit(map.reflected, map.offset.clone()))),
-                            _ => GroupResultOrigin::Parameter(input),
-                        });
-                    }
-                    if let Some(value) = row.get(axis)?.singleton_value() {
-                        return Some(GroupResultOrigin::Literal(match transform {
-                            Some(map) => map.apply_point(value),
-                            None => value.clone(),
-                        }));
-                    }
-                    let relation = row.affine_class(canonical)?;
-                    let mapping = relation.member(canonical)?;
-                    input_origin(relation.anchor).map(|input| GroupResultOrigin::AffineParameter(
-                        input, transform.map_or_else(|| Rc::clone(mapping),
-                            |outer| Rc::new(outer.compose(mapping))),
-                    ))
-                };
                 if let Some(atom) = plain_typed_return(calls,slot,ty,roots) {
                     return match atom {
                         IntegerReturn::Const(value) => Some(GroupResultOrigin::Literal(value.clone())),
-                        IntegerReturn::Alias(binding) => axis_origin(roots.lookup(binding)?.0,None),
+                        IntegerReturn::Alias(binding) => grouped_axis_origin(roots,row,roots.lookup(binding)?.0,None),
                     };
                 }
                 // Every authored slot is evaluated, even if its caller will
@@ -8456,20 +8477,10 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
                 let operation = AuthoredIntegerOperation::checked(operator)?;
                 match compute_row_integer_operation(row,operation,operand(left)?,operand(right)?,&min,&max)? {
                     ComputedRowInteger::Singleton(value) => Some(GroupResultOrigin::Literal(value)),
-                    ComputedRowInteger::Affine(axis,map) => axis_origin(axis,Some(&map)),
+                    ComputedRowInteger::Affine(axis,map) => grouped_axis_origin(roots,row,axis,Some(&map)),
                 }
             }).collect::<Option<Vec<_>>>()?;
-            let orders = if row.symbolic_order() {
-                let axes=(0..roots.parameters).map(|index|(entry_axis(index),index,BigInt::default()))
-                    .collect::<Vec<_>>();
-                row.project_orders(&axes,&mut 0)?
-            } else { Vec::new() };
-            receipts.push(GroupedReturnLane {
-                orders,
-                entry: (0..roots.parameters).map(|index| row.get(entry_axis(index)).cloned()).collect::<Option<_>>()?,
-                values: outputs,
-                history: row.callable_history,
-            });
+            receipts.push(capture_grouped_return_lane(roots,row,outputs)?);
         }
         Some(())
     }
@@ -13322,6 +13333,14 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 #[cfg(feature = "internal-checker")]
                 if roots.allow_local_integer_cells {
+                    if let Some((owner,call,ty))=structure.checker_returned_array_bindings.get(&(block,item.position)) {
+                        if !roots.park_history_call(*call) && !SUSPEND_CALL { return None; }
+                        *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
+                            guard, assignment_call: None };
+                        return Some(IntegerControl::PendingCall(ExactCallEffect::FixedArray {
+                            call:*call, owner, ty,
+                        }));
+                    }
                     if let Some(owner)=structure.checker_local_integer_array_roots.get(&(block,item.position)) {
                         let array=structure.checker_local_integer_arrays.get(owner)?;
                         if let Some(extent)=array.extent {
@@ -14383,6 +14402,8 @@ pub(super) enum ExactCallEffect<'a> {
     Unit(OccurrenceOrdinal),
     Scalar { call: OccurrenceOrdinal, binding: Option<&'a ReferenceBindingId>, ty: &'a ScalarType },
     #[cfg(feature = "internal-checker")]
+    FixedArray { call: OccurrenceOrdinal, owner: &'a ReferenceBindingId, ty: &'a ScalarType },
+    #[cfg(feature = "internal-checker")]
     TailInteger { call: OccurrenceOrdinal, ty: &'a ScalarType },
     #[cfg(feature = "internal-checker")]
     AssignmentScalar { call: OccurrenceOrdinal, ty: &'a ScalarType },
@@ -14390,12 +14411,16 @@ pub(super) enum ExactCallEffect<'a> {
     CheckedArrayRead { place: OccurrenceOrdinal, read: OccurrenceOrdinal },
 }
 
-impl ExactCallEffect<'_> {
+impl<'a> ExactCallEffect<'a> {
+    #[cfg(feature = "internal-checker")]
+    fn expected_for_frame(self) -> Option<&'a ScalarType> {
+        match self { Self::FixedArray {ty,..} => Some(ty), _ => None }
+    }
     pub(super) fn occurrence(self) -> OccurrenceOrdinal {
         match self {
             Self::Unit(call) | Self::Scalar { call, .. } => call,
             #[cfg(feature = "internal-checker")]
-            Self::TailInteger { call, .. } | Self::AssignmentScalar { call, .. } => call,
+            Self::TailInteger { call, .. } | Self::AssignmentScalar { call, .. } | Self::FixedArray { call,.. } => call,
             #[cfg(feature = "internal-checker")]
             Self::CheckedArrayRead { place, .. } => place,
         }
@@ -14406,7 +14431,7 @@ impl ExactCallEffect<'_> {
             Self::Unit(_) => &ScalarType::Unit,
             Self::Scalar { ty, .. } => ty,
             #[cfg(feature = "internal-checker")]
-            Self::TailInteger { ty, .. } | Self::AssignmentScalar { ty, .. } => ty,
+            Self::TailInteger { ty, .. } | Self::AssignmentScalar { ty, .. } | Self::FixedArray { ty,.. } => ty,
             #[cfg(feature = "internal-checker")]
             Self::CheckedArrayRead { .. } => &ScalarType::Unit,
         }
@@ -15402,6 +15427,16 @@ impl<'a> ExactCallCursor<'a> {
         cursor.roots.ordinary_comparison_work = Some(0);
         cursor.mark_linked_access_body();
         Some(cursor)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn apply_returned_local_array(
+        &mut self, caller: &'a FunctionCallSites, callee: &'a FunctionCallSites, effect: ExactCallEffect<'a>,
+        owner: &'a wosy_syntax::SourceIdentity,
+    ) -> Option<()> {
+        let cells = projected_array_result::returned_array_cells(caller,&self.block,effect)?;
+        projected_array_result::apply_direct_closed_array(caller,callee,&mut self.roots,&mut self.block.path,
+            effect.occurrence(),effect.expected_for_frame()?,cells,Some(owner),None)
     }
 
     #[cfg(feature = "internal-checker")]

@@ -1650,7 +1650,8 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             continue;
         }
         #[cfg(feature = "internal-checker")]
-        if !Proof::ENABLED && (closed_grouped_requirements(body) || closed_selected_callable_history(body)) {
+        if !Proof::ENABLED && (closed_grouped_requirements(body) || closed_selected_callable_history(body)
+            || closed_returned_array_consumer(body)) {
             // The default quota and exhaustive quota consume the same
             // authenticated continuation; neither changes descriptor facts.
             let mut local = OrderedFailures::default();
@@ -7905,6 +7906,24 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 ExactCallProgress::Pending(call) => {
                     #[cfg(feature = "internal-checker")]
                     if ACTUAL_STARTUP && !NAMED && !Observer::ENABLED && !Observer::CONTEXTUAL {
+                        let occurrence=call.occurrence();
+                        if body.structure.checker_returned_array_bindings.values()
+                            .any(|(_,site,_)| *site==occurrence)
+                        {
+                            let site=body.resolved_call_site(occurrence).ok_or(ProjectCheck::MissingRootOccurrences)?;
+                            let ResolvedCallTarget::ModuleCallable {
+                                source: declaration_source, declaration_span, concrete: ConcreteCallSelection::Declaration,
+                            }=&site.target else {return Err(ProjectCheck::Unsupported);};
+                            let (target,owner,_,callee)=self.validated_direct_body(
+                                &body.structure,occurrence,declaration_source,*declaration_span)?;
+                            if &owner.source!=source && !active_collection.is_some_and(|ordered|
+                                completed_namespace_owner(source,&owner.source,target.0,ordered.visits)) {
+                                return Err(ProjectCheck::Unsupported);
+                            }
+                            frame.cursor.apply_returned_local_array(body,callee,call,&owner.source).ok_or(ProjectCheck::Unsupported)?;
+                            self.note_reached(target);
+                            continue;
+                        }
                         if let Some(group) = frame.cursor.pending_lexical_result_group(body, call) {
                             let site = body.resolved_call_site(group.call).ok_or(ProjectCheck::MissingRootOccurrences)?;
                             let ResolvedCallTarget::ModuleCallable {
@@ -18153,13 +18172,15 @@ fn witness_history_directives_policy(body:&FunctionCallSites,compound:bool,bool_
 pub(super) fn closed_local_integer_array_cells(body:&FunctionCallSites)->bool {
     use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity,PreparedArrayExtent};
     let structure=&body.structure;
+    let returned=&structure.checker_returned_array_bindings;
+    let returned_sites=returned.values().map(|(_,site,_)| *site).collect::<HashSet<_>>();
     let admitted=body.checker_returns_unit() && body.contextual_formal().is_none()
         && (!structure.checker_local_integer_array_reads.is_empty() || !structure.checker_local_integer_array_writes.is_empty())
-        && (structure.checker_local_integer_arrays.values().any(|array|array.initializer.is_none())
+        && (!returned.is_empty() || structure.checker_local_integer_arrays.values().any(|array|array.initializer.is_none())
             || !structure.checker_local_integer_array_writes.is_empty())
         && body.boundary.parameters.iter().all(|p|is_integer_type(&p.ty))
         && body.arms.is_empty() && body.callable_escapes.is_empty()
-        && body.call_occurrences.iter().all(|site|match body.array_extent_operand(site.ordinal) {
+        && body.call_occurrences.iter().all(|site|returned_sites.contains(&site.ordinal) || match body.array_extent_operand(site.ordinal) {
             Some(PreparedArrayExtent::Fixed(_))=>true,
             Some(PreparedArrayExtent::Runtime(owner))=>structure.checker_local_integer_arrays.contains_key(owner),
             None=>false,
@@ -18171,6 +18192,7 @@ pub(super) fn closed_local_integer_array_cells(body:&FunctionCallSites)->bool {
         && structure.checker_local_integer_arrays.values().all(|array|array.initializer.is_none_or(|origin| {
             let Some(ScalarType::Array {element,length,..})=structure.checked_types.expressions.get(&origin) else {return false;};
             if **element!=array.element || Some(*length)!=array.extent {return false;}
+            if returned_sites.contains(&origin) {return true;}
             let Ok(width)=usize::try_from(*length) else {return false;};
             (0..width).all(|slot| {
                 let Some(OccurrenceNode::Expression(at))=structure.edges.get(&(
@@ -18193,8 +18215,14 @@ pub(super) fn closed_local_integer_array_cells(body:&FunctionCallSites)->bool {
 }
 
 #[cfg(feature = "internal-checker")]
+fn closed_returned_array_consumer(body:&FunctionCallSites)->bool {
+    !body.structure.checker_returned_array_bindings.is_empty() && closed_local_integer_array_cells(body)
+}
+
+#[cfg(feature = "internal-checker")]
 fn local_integer_array_history_effect(body:&FunctionCallSites)->Option<super::checker_flow::HistoryFrameEffects<'static>> {
-    closed_local_integer_array_cells(body).then_some(super::checker_flow::HistoryFrameEffects::Snapshot)
+    (body.structure.checker_returned_array_bindings.is_empty() && closed_local_integer_array_cells(body))
+        .then_some(super::checker_flow::HistoryFrameEffects::Snapshot)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -19792,6 +19820,11 @@ fn symbolic_history_call_target(
     body: &FunctionCallSites, site: OccurrenceOrdinal, signature: &CheckedCallSignature,
 ) -> Option<PreparedCallable> {
     let (owner, item) = *body.structure.checker_direct_targets.get(&site)?;
+    if body.structure.checker_returned_array_bindings.values().any(|(_,call,_)| *call==site) {
+        if (owner,item)==(module,caller) || !super::checker_flow::projected_array_result::closed_readonly_array_provider(
+            calls.function_body(owner,item,None)?) {return None;}
+        return authenticate_prepared_direct_edge(project,calls,module,body,site,signature);
+    }
     if history_has_result_group(body, site) {
         if (owner, item) == (module, caller)
             || !closed_lexical_group_provider(calls.function_body(owner,item,None)?)
@@ -20142,6 +20175,10 @@ fn projected_history_children(
         return Some(Vec::new());
     }
     if !body.checker_returns_unit() {
+        if super::checker_flow::projected_array_result::closed_readonly_array_provider(body) {
+            super::checker_flow::charge_call_work(work,body.occurrences.len())?;
+            return Some(Vec::new());
+        }
         if closed_lexical_group_provider(body) {
             super::checker_flow::charge_call_work(work, body.occurrences.len())?;
             return body.call_occurrences.iter().map(|site| {
@@ -20169,14 +20206,15 @@ fn projected_history_children(
         .saturating_add(body.structure.checker_integer_call_locals.len())
         .saturating_add(body.structure.checker_direct_targets.len()))?;
     if !closed_callable_history_body(body) && !closed_affine_snapshot_history(body)
-        && !closed_additive_history_unit(body) && !closed_projected_unit_guard_root(body)
+        && !closed_local_integer_array_cells(body) && !closed_additive_history_unit(body) && !closed_projected_unit_guard_root(body)
         && !closed_symbolic_unit_formal_overwrite(body)
         && !(ordinary_parallel_scalar_write_shape(body) && closed_actual_unit_with_scalar_history_frame(body))
     { return None; }
     let scalar_sites = body.structure.checker_integer_call_locals.values().map(|local| local.call).collect::<HashSet<_>>();
     body.structure.checker_direct_targets.keys().map(|&site| {
         let signature = body.checked_call_signatures.get(&site)?;
-        if history_has_result_group(body, site) {
+        if history_has_result_group(body, site)
+            || body.structure.checker_returned_array_bindings.values().any(|(_,call,_)| *call==site) {
             return symbolic_history_call_target(project, calls, target.0, target.1, body, site, signature);
         }
         let [out] = signature.outputs.outputs.as_slice() else { return None; };
@@ -20951,7 +20989,16 @@ fn collect_unreached_authored_paths(
                 }
             }
         }
-        let result = if closed_inherited_context_root(body) {
+        let result = if proof_free_ranks && closed_returned_array_consumer(body) {
+            // The old local-cell route has no resolved child continuation.
+            // A returned array needs the original ordinary call at any quota.
+            let mut spent=work.get();
+            let mut completed=HashSet::new();
+            plan_finite_projected_history(project,calls,(ordinal,item),&mut completed,&mut spent,owner.callable_value_graph())
+                .ok_or(ProjectCheck::Unsupported)?;
+            work.set(spent);
+            graph.visit_with_qualified_scalars((ordinal,item),false,true)
+        } else if closed_inherited_context_root(body) {
             super::checker_flow::search_callable_history_frame(body, IntegerRequirementEntry::Arbitrary,
                 &work, Some(ordinal), false, super::checker_flow::HistoryFrameEffects::InheritedContextRoot, None,
                 |failure, steps| record((ordinal,item), failure, &[], steps))
