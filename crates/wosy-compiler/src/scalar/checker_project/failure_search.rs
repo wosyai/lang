@@ -199,6 +199,12 @@ impl StartUpSearch {
         Self::with_budget(root, cap.get(), true)
     }
 
+    pub(super) fn retain_typed_boundary_walk(&mut self) {
+        // In a mixed typed catalog, enrolled array sites do not account
+        // for all reachable scalar theorem activations.
+        self.finish_dormant_startup = true;
+    }
+
     fn with_budget(root: &SourceIdentity, remaining: usize, finish_dormant_startup: bool) -> Self {
         Self { budget: AuthoredPathBudget::new(remaining), prefix: vec![PathStep::Startup(root.clone())],
             work: 0, invalid: false,

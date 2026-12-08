@@ -197,3 +197,101 @@ pub(super) fn run_with_checkpoint<Scalar: ScalarCatalogEvidence>(
         additional_symbolic_diagnostics: scalar.additional, entry_evidence,
     })
 }
+
+/// Named literal/product and fixed-array observations share the *same* startup
+/// and failure budget. Array initializer sites are enrolled before the walk;
+/// neither proof observer can create authored paths after the budget is spent.
+pub(super) fn run_capped_typed(
+    owner: &PreparedProofModule, scope: ScalarCheckerScope, cap: Option<std::num::NonZeroUsize>,
+    scalar: NamedOrderedEvidence<'_>, plans: &[PlannedModuleProof<'_>],
+    arrays: Option<&array_quantifier::Cohort<'_>>,
+) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ProjectCheck> {
+    if let Some(arrays) = arrays {
+        let evidence = WithArrays { scalar, array: array_quantifier::Evidence::new(arrays)? };
+        run_capped_typed_walk(owner, scope, cap, evidence, plans, Some(arrays), |actual, (scalar, array)| {
+            Ok((actual.scalar.into_diagnostics(scalar), actual.array.into_diagnostics(scope, array)?))
+        })
+    } else {
+        run_capped_typed_walk(owner, scope, cap, scalar, plans, None, |actual, scalar| {
+            Ok((actual.into_diagnostics(scalar), Vec::new()))
+        })
+    }
+}
+
+fn run_capped_typed_walk<E: OrderedRunEvidence>(
+    owner: &PreparedProofModule, scope: ScalarCheckerScope, cap: Option<std::num::NonZeroUsize>,
+    evidence: E, plans: &[PlannedModuleProof<'_>], arrays: Option<&array_quantifier::Cohort<'_>>,
+    finish: impl FnOnce(E, E::SymbolicReport) -> Result<(ScalarDiagnostics, Vec<AggregateProofDiagnostic>), ProjectCheck>,
+) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ProjectCheck> {
+    let (project,calls)=owner.prepared.parts();
+    let (root,ordinals)=package_startup_order(project,&project.modules)?;
+    let mut trace=match cap {
+        Some(cap)=>failure_search::StartUpSearch::with_named_boundary_coverage(root,cap),
+        None=>failure_search::StartUpSearch::formal_only(root),
+    };
+    trace.proof_free_scalar_initializers=true;
+    if let Some(arrays) = arrays {
+        arrays.enroll_local_capped_startup(project, calls, root, &mut trace)?;
+        trace.retain_typed_boundary_walk();
+    }
+    let mut effects=OrderedFailures { startup_search:Some(Rc::new(RefCell::new(trace))),..OrderedFailures::default() };
+    let (outcome,evidence)=walk_prepared_initialization::<_,true,true>(
+        &owner.prepared,root,ordinals.clone(),evidence,Some(&mut effects),
+    );
+    let mut trace=Rc::try_unwrap(effects.startup_search.take().ok_or(ProjectCheck::Unsupported)?)
+        .map_err(|_|ProjectCheck::Unsupported)?.into_inner();
+    if trace.invalid() || trace.pending_proof_sites() {
+        return Err(ProjectCheck::Unsupported);
+    }
+    let initialization=outcome?;
+    let mut active=evidence.complete_startup(&initialization.reached)? || initialization.had_obligations;
+    let mut completion=if trace.remaining()==0 { StartupAuthoredCompletion::LimitReached }
+        else { StartupAuthoredCompletion::Exhausted };
+    let symbolic=if scope==ScalarCheckerScope::CurrentPackage {
+        let mut proof=evidence.symbolic();
+        if trace.remaining()>0 {
+            let (_,mut authored)=package_obligation_roots(&owner.prepared,scope,1,root)?;
+            for (&module,items) in &mut authored {
+                items.retain(|&item| !initialization.reached.contains(&(module,item))
+                    || owner.prepared.may_enter_independently((module,item)));
+            }
+            authored.retain(|_,items| !items.is_empty());
+            let (roots,_,_)=plan_closed_authored_roots(&owner.prepared,root,1,&ordinals,authored,true)?;
+            let (end,reported)=collect_unreached_authored_paths(
+                &owner.prepared,1,&initialization,&roots,true,&mut trace,&mut effects,
+            )?;
+            active|=reported;
+            completion=end;
+        }
+        let mut roots=HashMap::new();
+        proof.seed(&mut roots,&initialization.reached);
+        for plan in plans.iter().filter(|plan|owner.prepared.may_enter_independently(plan.target)) {
+            roots.entry(plan.target.0).or_default().insert(plan.target.1);
+        }
+        let mut roots: Vec<_>=roots.into_iter().flat_map(|(module,items)|
+            items.into_iter().map(move |item|(module,item))).collect();
+        roots.sort_unstable();
+        for (module,item) in roots {
+            let owner=project.modules.get(module).ok_or(ProjectCheck::Unsupported)?;
+            let Some(ScalarItem::Function(function))=owner.items.get(item) else {return Err(ProjectCheck::Unsupported);};
+            let body=calls.function_body(module,item,None).ok_or(ProjectCheck::Unsupported)?;
+            active|=proof.try_collect((module,item),body,function,&owner.source,&mut effects,
+                SymbolicProofRuntime {project,calls,visits:Some(&initialization.visits)})?
+                .ok_or(ProjectCheck::Unsupported)?;
+        }
+        proof.complete()?;
+        E::finish_symbolic(proof)
+    } else { E::SymbolicReport::default() };
+    if cap.map_or(0,std::num::NonZeroUsize::get).checked_sub(trace.remaining())!=Some(effects.records.len()) {
+        return Err(ProjectCheck::Unsupported);
+    }
+    effects.finalize_selected_outputs(false)?;
+    let (scalar,aggregate_diagnostics)=finish(evidence,symbolic)?;
+    Ok((MainFlowProofReceipt {
+        active, mixed_context_after_scalar:None, directives:effects.records,
+        diagnostics:scalar.actual, contextual_diagnostic:None,
+        additional_contextual_diagnostics:Vec::new(), pointer_effect_diagnostic:None,
+        aggregate_diagnostics, symbolic_diagnostic:scalar.symbolic,
+        additional_symbolic_diagnostics:scalar.additional, entry_evidence:None,
+    },completion))
+}

@@ -477,6 +477,32 @@ impl<'a> Cohort<'a> {
         Ok(Self { plans, groups })
     }
 
+    pub(super) fn enroll_local_capped_startup(
+        &self, project: &ScalarProject, calls: &ProjectCallSiteResults, root: &SourceIdentity,
+        trace: &mut failure_search::StartUpSearch,
+    ) -> Result<(), ProjectCheck> {
+        let mut targets = Vec::with_capacity(self.groups.len());
+        for (&target, group) in &self.groups {
+            let plan = &self.plans[group.ids[0]];
+            let module = project.modules.get(target.0).ok_or(ProjectCheck::Unsupported)?;
+            let Some(ScalarItem::Function(declaration)) = module.items.get(target.1)
+                else { return Err(ProjectCheck::Unsupported); };
+            if &module.source != root || plan.owner != root
+                || group.ids.iter().any(|&id| self.plans[id].source != root)
+            { return Err(ProjectCheck::Unsupported); }
+            targets.push((target,declaration.name_span));
+        }
+        let incoming = calls.owned_direct_startup_callable_uses(
+            root,None,targets.iter().map(|(_,span)|(root,*span)),None,
+        ).ok_or(ProjectCheck::Unsupported)?;
+        for (target,span) in targets {
+            let sites=incoming.get(&(root,span)).ok_or(ProjectCheck::Unsupported)?;
+            trace.enroll_proof_sites(target,failure_search::StartupProofRole::Aggregate,sites)
+                .ok_or(ProjectCheck::Unsupported)?;
+        }
+        Ok(())
+    }
+
     /// Actual proof receipts and closed no-incoming-edge deferred claims use
     /// one prepared owner and share a single metered startup walk.
     pub(super) fn run_capped(

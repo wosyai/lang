@@ -20684,10 +20684,10 @@ fn closed_capped_value_proof(plan:&PlannedModuleProof<'_>) -> bool {
 #[cfg(feature = "internal-checker")]
 fn run_private_typed_result_catalog(
     owner: &PreparedProofModule, scope: ScalarCheckerScope, cap: Option<std::num::NonZeroUsize>,
-    plans: &[PlannedModuleProof<'_>],
+    plans: &[PlannedModuleProof<'_>], arrays: Option<&array_quantifier::Cohort<'_>>,
 ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ProjectCheck> {
-    let (project,calls)=owner.prepared.parts();
-    let (root,ordinals)=package_startup_order(project,&project.modules)?;
+    let (project,_)=owner.prepared.parts();
+    let (root,_)=package_startup_order(project,&project.modules)?;
     let [first,rest @ ..]=plans else { return Err(ProjectCheck::MissingRoot); };
     let catalog=PublicProofCatalog { first, rest, index: std::cell::OnceCell::new() };
     let mut observer=MainFlowProofObserver::from_prepared_plan(
@@ -20697,64 +20697,7 @@ fn run_private_typed_result_catalog(
         observer.insert(scope,false,plan,prepare_ordered_public_observation(plan,Some(&catalog))?);
     }
     observer.finish_plans(&owner.prepared,scope)?;
-    let mut trace=match cap {
-        Some(cap)=>failure_search::StartUpSearch::with_named_boundary_coverage(root,cap),
-        None=>failure_search::StartUpSearch::formal_only(root),
-    };
-    trace.proof_free_scalar_initializers=true;
-    let mut effects=OrderedFailures { startup_search:Some(Rc::new(RefCell::new(trace))),..OrderedFailures::default() };
-    let (outcome,evidence)=walk_prepared_initialization::<_,true,true>(
-        &owner.prepared,root,ordinals.clone(),NamedOrderedEvidence { observed:observer },Some(&mut effects),
-    );
-    let mut trace=Rc::try_unwrap(effects.startup_search.take().ok_or(ProjectCheck::Unsupported)?)
-        .map_err(|_|ProjectCheck::Unsupported)?.into_inner();
-    if trace.invalid() || trace.pending_proof_sites() {
-        return Err(ProjectCheck::Unsupported);
-    }
-    let (completion,active,symbolic)=match outcome {
-        Ok(initialization) => {
-            let mut active=evidence.complete_startup(&initialization.reached)? || initialization.had_obligations;
-            let mut proof=evidence.symbolic();
-            let mut end=if trace.remaining()==0 { StartupAuthoredCompletion::LimitReached }
-                else { StartupAuthoredCompletion::Exhausted };
-            if scope==ScalarCheckerScope::CurrentPackage && trace.remaining()>0 {
-                let (_,mut authored)=package_obligation_roots(&owner.prepared,scope,1,root)?;
-                for (&module,items) in &mut authored {
-                    items.retain(|&item| !initialization.reached.contains(&(module,item))
-                        || owner.prepared.may_enter_independently((module,item)));
-                }
-                authored.retain(|_,items| !items.is_empty());
-                let (roots,_,_)=plan_closed_authored_roots(&owner.prepared,root,1,&ordinals,authored,true)?;
-                let (finish,reported)=collect_unreached_authored_paths(
-                    &owner.prepared,1,&initialization,&roots,true,&mut trace,&mut effects,
-                )?;
-                active|=reported;
-                end=finish;
-            }
-            if scope==ScalarCheckerScope::CurrentPackage {
-                for plan in plans.iter().filter(|plan| !initialization.reached.contains(&plan.target)
-                    || owner.prepared.may_enter_independently(plan.target)) {
-                    active|=proof.try_collect(plan.target,plan.typed.body,plan.function,root,&mut effects,
-                        SymbolicProofRuntime {project,calls,visits:Some(&initialization.visits)})?
-                        .ok_or(ProjectCheck::Unsupported)?;
-                }
-                proof.complete()?;
-            }
-            (end,active,NamedOrderedEvidence::finish_symbolic(proof))
-        }
-        Err(error)=>return Err(error),
-    };
-    if cap.map_or(0,std::num::NonZeroUsize::get).checked_sub(trace.remaining())!=Some(effects.records.len()) {
-        return Err(ProjectCheck::Unsupported);
-    }
-    effects.finalize_selected_outputs(false)?;
-    Ok((MainFlowProofReceipt {
-        active, mixed_context_after_scalar:None, directives:effects.records,
-        diagnostics:evidence.observed.diagnostics, contextual_diagnostic:None,
-        additional_contextual_diagnostics:Vec::new(), pointer_effect_diagnostic:None,
-        aggregate_diagnostics:Vec::new(), symbolic_diagnostic:symbolic.0,
-        additional_symbolic_diagnostics:symbolic.1, entry_evidence:None,
-    },completion))
+    catalog_composition::run_capped_typed(owner, scope, cap, NamedOrderedEvidence { observed:observer }, plans, arrays)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -20887,10 +20830,11 @@ fn run_private_named_after_startup(
             plans.push(plan);
         }
     }
-    if !qualified && !has_dormant && expected.is_none() && ranked.is_none() && arrays.is_empty()
+    if !qualified && !has_dormant && expected.is_none() && ranked.is_none()
         && !plans.is_empty() && plans.iter().all(closed_capped_value_proof)
     {
-        return run_private_typed_result_catalog(owner,scope,cap,&plans);
+        let cohort=if arrays.is_empty() { None } else { Some(array_quantifier::Cohort::new(arrays, Some(calls))?) };
+        return run_private_typed_result_catalog(owner,scope,cap,&plans,cohort.as_ref());
     }
     if plans.iter().any(|plan| ProofLiteralType::of(plan.typed.result_type).is_some()) {
         // The integer/catalog continuation below cannot observe literal
