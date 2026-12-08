@@ -1,7 +1,8 @@
 use super::{ROOT_ENTRIES, ScaffoldHost, scaffold_files, valid_package_name};
 use crate::packages::{
     GitDirectory, snapshot::windows::identity,
-    windows_fs::{child, open_root_with_access, remove_owned, rename_owned_no_replace, security},
+    windows_fs::{OwnedDescriptor, child, child_with_security, open_root_with_access, remove_owned,
+        rename_owned_no_replace, security},
 };
 use std::{fs::File, io::{self, Read, Write}, path::Path};
 use windows_sys::{
@@ -9,9 +10,48 @@ use windows_sys::{
     Win32::{
         Foundation::{GENERIC_READ, GENERIC_WRITE},
         Storage::FileSystem::{DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_LIST_DIRECTORY,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_READ},
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE},
     },
 };
+
+/// The operation retains this private directory without DELETE access.
+/// Windows Server 2022 reopens a rename destination directory without
+/// sharing DELETE; holding a DELETE-capable handle conflicts with that open.
+/// This handle still denies sharing DELETE, keeping the directory anchored
+/// while its children are prepared and published.
+struct ScaffoldStage {
+    handle: File,
+    identity: (u64, [u8; 16]),
+    access_snapshot: Vec<u8>,
+}
+
+impl ScaffoldStage {
+    fn create(root: &File, label: &str) -> io::Result<Self> {
+        let private = OwnedDescriptor::from_sddl("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)")?;
+        let handle = child_with_security(
+            root, label, GENERIC_READ | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_CREATE, FILE_DIRECTORY_FILE, Some(&private),
+        )?;
+        let identity = identity(&handle)?;
+        let access_snapshot = security(&handle)?;
+        Ok(Self { handle, identity, access_snapshot })
+    }
+
+    fn file(&self) -> &File { &self.handle }
+
+    fn remove_empty(self, root: &File, label: &str) -> io::Result<()> {
+        let Self { handle, identity: expected, access_snapshot } = self;
+        // Do not give the active destination handle DELETE access. Reopen only
+        // after it is no longer used for publication, from the still held root.
+        drop(handle);
+        let owned = child(root, label, GENERIC_READ | DELETE, FILE_SHARE_READ, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+        if identity(&owned)? != expected || security(&owned)? != access_snapshot {
+            return Err(io::Error::other("staging directory identity or permissions changed; preserved"));
+        }
+        // Native disposition is empty-only for a directory. Never recurse.
+        remove_owned(&owned)
+    }
+}
 
 struct Entry {
     name: &'static str,
@@ -124,10 +164,10 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
             Err(error) => return Err(format!("cannot inspect {entry}: {error}")),
         }
     }
-    let project_root = held.try_clone().map_err(|error| error.to_string())?;
-    let project = GitDirectory::new_detached_windows(held)?;
+    let project_root = held;
     let label = format!(".wosy-init-{}", uuid::Uuid::now_v7());
-    let stage = project.detached_private_stage(Path::new(&label)).map_err(|error| error.to_string())?;
+    let stage = ScaffoldStage::create(&project_root, &label)
+        .map_err(|error| format!("cannot create private scaffold stage {label}: {error}"))?;
     // A stage that contains an unexpected entry is never removed recursively.
     let mut entries = write_scaffold(&project_root, stage.file(), name)
         .map_err(|error| format!("cannot stage project: {error}; recovery under {label}"))?;
@@ -158,7 +198,8 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
     debug_assert_eq!(manifest.name, super::MANIFEST);
     drop(entries);
     drop(manifest);
-    stage.remove_empty().map_err(|error| format!("project initialized; cannot remove empty stage {label}: {error}"))
+    stage.remove_empty(&project_root, &label)
+        .map_err(|error| format!("project initialized; cannot remove empty stage {label}: {error}"))
 }
 
 fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, String> {
@@ -180,4 +221,35 @@ fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, S
         entries.push(Entry { name, handle, access_snapshot, children: Vec::new() });
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn windows_init_publishes_scaffold_and_leaves_no_staging_entries() {
+        let raw = uuid::Uuid::now_v7().simple().to_string();
+        let path = std::env::temp_dir().join(format!("wosy_scaffold_{raw}"));
+        fs::create_dir(&path).expect("create test project");
+        let root = Scratch(path);
+        fs::write(root.0.join("notes.txt"), b"preserve").unwrap();
+
+        init_windows(&root.0).expect("publish stock scaffold into an empty Windows project");
+
+        assert!(root.0.join("src/main.w").is_file());
+        assert!(root.0.join("scripts/run-program.ps1").is_file());
+        assert!(root.0.join("wosy.toml").is_file());
+        assert_eq!(fs::read(root.0.join("notes.txt")).unwrap(), b"preserve");
+        for entry in fs::read_dir(&root.0).unwrap() {
+            assert!(!entry.unwrap().file_name().to_string_lossy().starts_with(".wosy-init-"));
+        }
+    }
 }
