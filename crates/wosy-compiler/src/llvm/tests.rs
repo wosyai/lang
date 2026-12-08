@@ -75,6 +75,20 @@ fn callable_array_factory_contract_through_checked_llvm_lowering() {
 }
 
 #[test]
+fn explicit_allocator_retirement_selects_typed_instance_in_startup_and_callable() {
+    let source = include_str!("../../../../tests/fixtures/build/generic_call_reservations/allocator-free-all.w");
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target:?}: {:?}", build.diagnostics());
+        emit_scalar_build_single_module_llvm(&build)
+            .unwrap_or_else(|error| panic!("{target:?} standalone: {error:?}"));
+        emit_scalar_build_project_llvm(&build)
+            .unwrap_or_else(|error| panic!("{target:?} project: {error:?}"));
+    }
+}
+
+#[test]
 fn callable_storage_uses_two_target_pointers() {
     let context = Context::create();
     let descriptor = super::memory::callable_descriptor_type(&context);
