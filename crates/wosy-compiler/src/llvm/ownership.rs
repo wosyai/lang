@@ -258,6 +258,7 @@ pub(super) enum CallableOutputOwner {
 
 #[derive(Default)]
 pub(super) struct CallableReturnOwners {
+    pub(super) regional_pairs: Vec<(usize, usize)>,
     pub(super) dynamic: BTreeSet<usize>,
     // Nothing is inferred from a lack of hidden parameters. Static
     // flags need the same explicit proof of the checked return's origin.
@@ -301,7 +302,7 @@ pub(super) fn callable_return_owners(
         };
         Some((output, owner))
     }).collect();
-    CallableReturnOwners { dynamic, checked }
+    CallableReturnOwners { dynamic, checked, regional_pairs: cfg.regional_return_pairs.clone() }
 }
 
 pub(super) fn joined_return_binding_types(
@@ -1228,6 +1229,7 @@ pub(super) struct ArrayAllocatorSelection<'ctx> {
     alloc_offset: u64,
     release_offset: u64,
     region_only: bool,
+    initializer_root: bool,
 }
 
 pub(super) fn select_array_allocator<'ctx>(
@@ -1256,7 +1258,9 @@ pub(super) fn select_array_allocator<'ctx>(
         crate::scalar::AllocatorReleaseMode::Region(field) => (field, true),
     };
     Ok(Some(ArrayAllocatorSelection { slot, alloc_offset: offset(protocol.allocate)?,
-        release_offset: offset(release)?, region_only }))
+        release_offset: offset(release)?, region_only,
+        initializer_root: state.initializer_nodes.is_some_and(|nodes| nodes.is_module_root_allocator(qualifier)),
+    }))
 
 }
 
@@ -1546,7 +1550,7 @@ fn emit_physical_backing<'ctx, 'module>(
     let align = integer.const_int(alignment, false);
     let (allocation, release) = match qualifier {
         Some(selection) => {
-            if selection.region_only && state.body_call_nodes.is_none() {
+            if selection.region_only && state.body_call_nodes.is_none() && !selection.initializer_root {
                 return Err("regional allocation has no validated owner in initialization flow".into());
             }
             let slot = memory::byte_layout_field_pointer(context, state, selection.slot, selection.alloc_offset, "alloc")?;

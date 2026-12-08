@@ -782,6 +782,7 @@ impl Clone for ScalarReferenceCfg {
             nominal_qualified_owners: self.nominal_qualified_owners.clone(),
             kinded_region_plan: None,
             regional_receiving_pairs: self.regional_receiving_pairs.clone(),
+            regional_return_pairs: self.regional_return_pairs.clone(),
             unwritten_raw_bindings: self.unwritten_raw_bindings.clone(),
             fallible_array_declarations: self.fallible_array_declarations.clone(),
             fallible_array_guards: self.fallible_array_guards.clone(),

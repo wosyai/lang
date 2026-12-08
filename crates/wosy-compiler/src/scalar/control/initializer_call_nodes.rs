@@ -29,6 +29,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     integer_conversion_sources: HashMap<*const ScalarExpression, &'a ScalarType>,
     ordered_comparison_operands: HashMap<*const ScalarExpression, &'a ScalarType>,
     module_introductions: std::collections::HashSet<*const ScalarPlace>,
+    module_allocator_roots: std::collections::HashSet<*const ScalarExpression>,
     lexical_constructions: Vec<AuthoredLexicalOccurrence<'a>>,
     items: PhantomData<&'a [ScalarItem]>,
 }
@@ -80,6 +81,10 @@ impl<'a> InitializerCallNodes<'a> {
         self.value_projections.get(&std::ptr::from_ref(expression)).copied()
     }
 
+    pub(crate) fn is_module_root_allocator(&self, expression: &ScalarExpression) -> bool {
+        self.module_allocator_roots.contains(&std::ptr::from_ref(expression))
+    }
+
     pub(crate) fn introduced_module_place(&self, place: &ScalarPlace) -> Option<&SourceIdentity> {
         self.module_introductions.contains(&std::ptr::from_ref(place)).then_some(self.source)
     }
@@ -109,6 +114,10 @@ impl<'a> InitializerCallNodes<'a> {
             integer_conversion_sources: HashMap::new(),
             ordered_comparison_operands: HashMap::new(),
             module_introductions: std::collections::HashSet::new(),
+            module_allocator_roots: region.steps.iter().filter_map(|step| {
+                let ScalarItem::Binding(binding) = items.get(step.item)? else { return None; };
+                Some(binding.receivers.iter().filter_map(|receiver| receiver.allocator.as_ref().map(std::ptr::from_ref)))
+            }).flatten().collect(),
             lexical_constructions: Vec::new(),
             items: PhantomData,
         };

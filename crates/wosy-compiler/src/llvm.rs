@@ -2689,6 +2689,35 @@ fn store_binding_outputs<'ctx, 'module>(
     Ok(())
 }
 
+fn register_startup_region_receivers<'ctx>(
+    state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
+) -> Result<(), String> {
+    if !matches!(&binding.value, ScalarExpression::Call { .. }) ||
+        binding.output_origin != ScalarBindingOutputOrigin::SingleExpression
+    {
+        return Ok(());
+    }
+    let Some(nodes) = state.initializer_nodes else { return Ok(()); };
+    let Ok(target @ ModuleInitializationCallTarget::Direct { .. }) = nodes.target(&binding.value) else {
+        return Ok(());
+    };
+    let selected = state.direct_aggregate_symbol(&binding.value, Some(target))?;
+    let Some(proven) = state.dynamic_owner_outputs.get(selected) else { return Ok(()); };
+    for &(owner, member) in &proven.regional_pairs {
+        let slot = |position| -> Result<_, String> {
+            let receiver: &crate::ScalarOutputReceiver = binding.receivers.get(position)
+                .ok_or("received startup region has no typed receiver")?;
+            let (global, ty) = state.globals.get(&receiver.name).ok_or("received startup region receiver is not in module storage")?;
+            if ty != &receiver.ty { return Err("received startup region receiver changed type".into()); }
+            Ok((global.as_pointer_value(), ty.clone()))
+        };
+        let (owner, _) = slot(owner)?;
+        let (member, ty) = slot(member)?;
+        state.storage.region_members.push((member, owner, ty));
+    }
+    Ok(())
+}
+
 fn register_received_region_bindings<'ctx>(
     state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
 ) -> Result<(), String> {
@@ -3505,6 +3534,8 @@ fn emit_main<'ctx, 'module>(
                         context, &mut state, global.as_pointer_value(), ty, binding, position,
                     )?;
                     if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                        let receiver = binding.receivers.get(position).ok_or("startup array lost its declared receiver")?;
+                        ownership::associate_regional_storage(&mut state, global.as_pointer_value(), ty, receiver.allocator.as_ref())?;
                         state
                             .storage
                             .insert(name.clone(), (global.as_pointer_value(), ty.clone()));
@@ -3517,6 +3548,7 @@ fn emit_main<'ctx, 'module>(
                         position,
                     )?;
                 }
+                register_startup_region_receivers(&mut state, binding)?;
             }
             (ModuleInitializationStepKind::ExecutableItem, ScalarItem::Executable(item)) => {
                 emit_block_item(context, &mut state, item)?;
@@ -3966,6 +3998,7 @@ fn initialize_runtime_array_global<'ctx, 'module>(
     state.storage.insert(receiver.name.clone(), (storage, receiver.ty.clone()));
     state.runtime_array_owners.insert(receiver.name.clone(), true);
     state.runtime_array_allocations.insert(receiver.name.clone(), false);
+    ownership::associate_regional_storage(state, storage, &receiver.ty, receiver.allocator.as_ref())?;
     Ok(())
 }
 
@@ -4072,6 +4105,8 @@ fn initialize_project_module<'ctx, 'module>(
                         context, state, global.as_pointer_value(), ty, binding, position,
                     )?;
                     if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                        let receiver = binding.receivers.get(position).ok_or("startup array lost its declared receiver")?;
+                        ownership::associate_regional_storage(state, global.as_pointer_value(), ty, receiver.allocator.as_ref())?;
                         state
                             .storage
                             .insert(name.clone(), (global.as_pointer_value(), ty.clone()));
@@ -4084,6 +4119,7 @@ fn initialize_project_module<'ctx, 'module>(
                         position,
                     )?;
                 }
+                register_startup_region_receivers(state, binding)?;
             }
             (ModuleInitializationStepKind::ExecutableItem, ScalarItem::Executable(item)) => {
                 emit_project_block_item(context, state, item, module, modules)?;

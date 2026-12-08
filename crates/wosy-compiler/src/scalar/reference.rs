@@ -25,6 +25,7 @@ mod input_tests;
 mod callable_provenance;
 mod closure_placement;
 pub(crate) mod region_obligations;
+mod startup_region_flow;
 
 #[cfg(test)]
 pub(super) mod call_site_comparisons {
@@ -206,7 +207,7 @@ pub(super) fn analyze_program_references(
         let contracts = collect_region_contracts(&[ModuleReferenceView {
             source: &program.source, items: &program.items, results: &mut updates,
         }]);
-        validate_initializer_region_returns(&call_sites.initialization, &contracts, &mut errors);
+        validate_initializer_region_returns(&call_sites.initialization, &program.items, &program.structs, &contracts, &mut errors);
         let mut roots = derive_initializer_lexical_flows(&call_sites.initialization, &program.items, &program.structs, &program.enums, &mut errors);
         for root in &mut roots { finalize_lexical_regions(root, &contracts, &mut errors); }
         roots
@@ -501,6 +502,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 nominal_qualified_owners: BTreeSet::new(),
                 kinded_region_plan: None,
                 regional_receiving_pairs: Vec::new(),
+                regional_return_pairs: Vec::new(),
                 unwritten_raw_bindings: BTreeSet::new(),
                 fallible_array_declarations: Vec::new(),
                 fallible_array_guards: Vec::new(),
@@ -10327,7 +10329,7 @@ pub(super) fn analyze_project_references_with_call_points(
             let contracts = collect_region_contracts(&views);
             for (index, module) in modules.iter().enumerate() {
                 let Some(region) = call_sites.initialization_region(index) else { continue; };
-                validate_initializer_region_returns(region, &contracts, &mut errors);
+                validate_initializer_region_returns(region, &module.items, &structs, &contracts, &mut errors);
                 let mut roots = derive_initializer_lexical_flows(region, &module.items, &structs, &enums, &mut errors);
                 for root in &mut roots { finalize_lexical_regions(root, &contracts, &mut errors); }
                 if !roots.is_empty() {
@@ -10760,24 +10762,141 @@ impl From<&region_obligations::DirectRegionReturn> for RegionCallShape {
 
 fn validate_initializer_region_returns(
     initialization: &ModuleInitializationRegion,
+    items: &[ScalarItem],
+    structs: &[ScalarStruct],
     contracts: &HashMap<RegionCallableKey, RegionCallShape>,
     errors: &mut Vec<ReferenceAnalysisError>,
 ) {
-    if contracts.is_empty() { return; }
+    use startup_region_flow::{BoundStartupRegionActions, StartupRegionBindings, StartupRegionLowering};
     let ModuleInitializationDetail::Occurrences(topology) = &initialization.detail else { return; };
-    for &call in &topology.calls {
-        let Some(ModuleInitializationCallTarget::Direct { declaration, concrete }) =
-            initialization.call_target(call) else { continue; };
+    let scope = topology.structure.root;
+    let mut bindings = StartupRegionBindings::default();
+    let mut actions = BoundStartupRegionActions::default();
+    let mut consumed_calls = HashSet::new();
+    let source = |span| SourceSpan::new(initialization.source.clone(), span);
+    let bound = |span| module_binding(&source(span));
+    let report = |range| ReferenceAnalysisError::MissingContext {
+        source_span: source(range),
+        reason: ReferenceAnalysisErrorReason::RegionOwnerOutsideFlow,
+    };
+    let contract_at = |call| -> Option<&RegionCallShape> {
+        let ModuleInitializationCallTarget::Direct { declaration, concrete } = initialization.call_target(call)? else { return None; };
         let arm = match concrete {
             ConcreteCallSelection::Declaration => None,
             ConcreteCallSelection::Overload(selection) => Some(selection.arm_index),
         };
-        if contracts.contains_key(&(declaration.source.clone(), declaration.range, arm)) {
-            errors.push(ReferenceAnalysisError::MissingContext {
-                source_span: SourceSpan::new(initialization.source.clone(), topology.occurrences[call.0].span),
-                reason: ReferenceAnalysisErrorReason::RegionOwnerOutsideFlow,
-            });
+        contracts.get(&(declaration.source.clone(), declaration.range, arm))
+    };
+    let region_type = |ty: &ScalarType| matches!(ty, ScalarType::Struct(id)
+        if structs.iter().find(|item| &item.id == id).and_then(super::allocator_protocol)
+            .is_some_and(|protocol| matches!(protocol.release, super::AllocatorReleaseMode::Region(_))));
+    for item in &topology.structure.blocks[scope.0].items {
+        let BlockItemKind::Binding(binding) = &item.kind else { continue; };
+        if let Some(ScalarItem::Binding(authored)) = items.get(item.position) {
+            if matches!(&authored.value, ScalarExpression::StructLiteral { .. }) {
+                for receiver in binding.receivers().iter().filter(|receiver| region_type(&receiver.ty)) {
+                    let action = bindings.enter(bound(receiver.span), source(receiver.span));
+                    actions.bindings.entry((scope, item.position)).or_default().push(action);
+                }
+            }
         }
+        for receiver in binding.receivers() {
+            let Some(OccurrenceNode::Expression(qualifier)) = topology.structure.edges.get(&(
+                OccurrenceParent::Block(scope), OccurrenceEdge::BindingAllocator { item: item.position, position: receiver.position },
+            )) else { continue; };
+            if !topology.structure.checked_types.expressions.get(qualifier).is_some_and(&region_type) {
+                continue;
+            }
+            let Some(InitializationName::Storage(InitializationStorage::Module(owner))) = topology.identities.names.get(qualifier) else {
+                errors.push(report(topology.occurrences[qualifier.0].span));
+                continue;
+            };
+            let action = bindings.materialize(bound(receiver.span), bound(*owner), source(receiver.span));
+            actions.bindings.entry((scope, item.position)).or_default().push(action);
+        }
+        let BindingInitialization::Outputs(outputs) = &binding.initialization else { continue; };
+        let Some(shape) = contract_at(outputs.primary) else { continue; };
+        let receiver = |position| {
+            let slot: &BindingReceiverSlot = binding.receivers().get(position)?;
+            if position == 0 || matches!(outputs.secondary.get(position - 1),
+                Some(BindingOutput::ProjectPrimary { output }) if *output == position) { Some(slot) } else { None }
+        };
+        for &owner_output in &shape.owners {
+            let Some(owner) = receiver(owner_output) else {
+                errors.push(report(topology.occurrences[outputs.primary.0].span));
+                continue;
+            };
+            let token = bound(owner.span);
+            actions.bindings.entry((scope, item.position)).or_default().push(bindings.enter(token, source(owner.span)));
+        }
+        for member in &shape.members {
+            if let (Some(allocation), Some(owner)) = (receiver(member.member_output), receiver(member.owner_output)) {
+                let action = bindings.materialize(bound(allocation.span), bound(owner.span), source(allocation.span));
+                actions.bindings.entry((scope, item.position)).or_default().push(action);
+            }
+        }
+        consumed_calls.insert(outputs.primary);
+    }
+    if actions.bindings.is_empty() && contracts.is_empty() { return; }
+    for &call in &topology.calls {
+        if contract_at(call).is_some() && !consumed_calls.contains(&call) {
+            errors.push(report(topology.occurrences[call.0].span));
+        }
+        if matches!(initialization.call_target(call), Some(ModuleInitializationCallTarget::Core(CoreOperationId::Free))) {
+            if let Some(OccurrenceNode::Expression(argument)) = topology.structure.edges.get(&(
+                OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(0),
+            )) {
+                if let Some(OccurrenceNode::Place(place)) = topology.structure.edges.get(&(
+                    OccurrenceParent::Expression(*argument), OccurrenceEdge::ExpressionPlace,
+                )) {
+                    let mut root = *place;
+                    while let Some(OccurrenceNode::Place(base)) = topology.structure.edges.get(&(
+                        OccurrenceParent::Place(root), OccurrenceEdge::PlaceBase,
+                    )) { root = *base; }
+                    if let Some(InitializationStorage::Module(declaration)) = topology.identities.roots.get(&root) {
+                        if let Some(action) = bindings.retire_member(&bound(*declaration), source(topology.occurrences[call.0].span)) {
+                            actions.values.entry(call).or_default().push(action);
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(initialization.call_target(call), Some(ModuleInitializationCallTarget::Core(CoreOperationId::FreeAll))) {
+            if let Some(OccurrenceNode::Expression(argument)) = topology.structure.edges.get(&(OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(0))) {
+                if let Some(InitializationName::Storage(InitializationStorage::Module(declaration))) = topology.identities.names.get(argument) {
+                    if let Some(action) = bindings.retire(&bound(*declaration), source(topology.occurrences[call.0].span)) {
+                        actions.values.entry(call).or_default().push(action);
+                    }
+                }
+            }
+        }
+    }
+    for (point, binding) in topology.identities.names.iter().filter_map(|(point, name)| match name {
+        InitializationName::Storage(InitializationStorage::Module(span)) => Some((*point, *span)),
+        _ => None,
+    }).chain(topology.identities.roots.iter().filter_map(|(point, name)| match name {
+        InitializationStorage::Module(span) => Some((*point, *span)),
+        _ => None,
+    })) {
+        if let Some(action) = bindings.use_value(&bound(binding), source(topology.occurrences[point.0].span)) {
+            actions.values.entry(point).or_default().push(action);
+        }
+    }
+    if !actions.bindings.is_empty() {
+        let graph = bindings.finish(StartupRegionLowering::new(topology, actions).lower());
+        errors.extend(startup_region_flow::analyze(graph).into_iter().map(|(source_span, error)| {
+            let reason = region_error_reason(error);
+            ReferenceAnalysisError::MissingContext { source_span, reason }
+        }));
+    }
+}
+
+fn region_error_reason(error: region_obligations::Error) -> ReferenceAnalysisErrorReason {
+    match error {
+        region_obligations::Error::MissingRetirement => ReferenceAnalysisErrorReason::RegionReleaseMissing,
+        region_obligations::Error::ReleasedOrTransferred => ReferenceAnalysisErrorReason::RegionReleaseRepeated,
+        region_obligations::Error::RetiringRegionMember => ReferenceAnalysisErrorReason::RegionMemberRequiresFreeAll,
+        _ => ReferenceAnalysisErrorReason::RegionOwnerOutsideFlow,
     }
 }
 
@@ -10834,8 +10953,10 @@ fn finalized_region_validation(
     let mut plan = cfg.kinded_region_plan.as_deref().cloned().unwrap_or_default();
     let (receipts, mut errors) = attach_received_regions(cfg, &mut plan, contracts);
     if !plan.has_facts() { return errors; }
+    let mut returned = Vec::new();
     match plan.direct_return_proof(cfg) {
         Ok(Some(proof)) => {
+            returned.extend(proof.members.iter().map(|item| (item.owner_output, item.member_output)));
             plan.transfers.insert(proof.terminal, proof.owners.into_iter().map(|(_, owner)| owner).collect());
         }
         Ok(None) => {},
@@ -10850,17 +10971,13 @@ fn finalized_region_validation(
     let events = plan.events(cfg);
     if !events.is_empty() {
         errors.extend(region_obligations::analyze(cfg, &events).into_iter().map(|(point, error)| {
-            let reason = match error {
-                region_obligations::Error::MissingRetirement => ReferenceAnalysisErrorReason::RegionReleaseMissing,
-                region_obligations::Error::ReleasedOrTransferred => ReferenceAnalysisErrorReason::RegionReleaseRepeated,
-                region_obligations::Error::RetiringRegionMember => ReferenceAnalysisErrorReason::RegionMemberRequiresFreeAll,
-                _ => ReferenceAnalysisErrorReason::RegionOwnerOutsideFlow,
-            };
+            let reason = region_error_reason(error);
             ReferenceAnalysisError::MissingContext { source_span: cfg.points[point.0].source_span.clone(), reason }
         }));
     }
     if errors.is_empty() {
         cfg.regional_receiving_pairs = receipts;
+        cfg.regional_return_pairs = returned;
     }
     errors
 }

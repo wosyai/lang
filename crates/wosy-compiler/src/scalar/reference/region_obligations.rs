@@ -280,7 +280,21 @@ pub(super) fn analyze(
     cfg: &ScalarReferenceCfg,
     events: &BTreeMap<CfgPointId, Vec<Event>>,
 ) -> BTreeSet<(CfgPointId, Error)> {
-    let Some(entry) = cfg.points.first().map(|point| point.id) else { return BTreeSet::new(); };
+    analyze_control(cfg.points.first().map(|point| point.id), events, |point| {
+        let node = cfg.points.get(point.0).filter(|node| node.id == point)
+            .expect("region event graph uses the canonical control-flow points");
+        let terminates = matches!(node.kind, CfgPointKind::Call {
+            target: ResolvedCallTarget::Core(CoreOperationId::SystemPanic), .. });
+        if terminates { &[] } else { node.successors.as_slice() }
+    })
+}
+
+pub(super) fn analyze_control<'a>(
+    entry: Option<CfgPointId>,
+    events: &BTreeMap<CfgPointId, Vec<Event>>,
+    successors: impl Fn(CfgPointId) -> &'a [CfgPointId],
+) -> BTreeSet<(CfgPointId, Error)> {
+    let Some(entry) = entry else { return BTreeSet::new(); };
     let mut visited = BTreeMap::<CfgPointId, BTreeSet<State>>::new();
     let mut errors = BTreeSet::new();
     let mut work = VecDeque::from([(entry, State::new())]);
@@ -297,13 +311,7 @@ pub(super) fn analyze(
             }
         }
         if !failed {
-            let node = cfg.points.get(point.0).filter(|node| node.id == point)
-                .expect("region event graph uses the canonical control-flow points");
-            if !matches!(node.kind, CfgPointKind::Call {
-                target: ResolvedCallTarget::Core(CoreOperationId::SystemPanic), .. })
-            {
-                work.extend(node.successors.iter().map(|successor| (*successor, state.clone())));
-            }
+            work.extend(successors(point).iter().map(|successor| (*successor, state.clone())));
         }
     }
     errors
