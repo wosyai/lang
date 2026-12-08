@@ -7485,6 +7485,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         #[allow(unused_mut)]
         let mut cursor = ExactCallCursor::new(body, exact, expected).ok_or(ProjectCheck::Unsupported)?;
         #[cfg(feature = "internal-checker")]
+        if ACTUAL_STARTUP && !NAMED && collection.is_some() && is_integer_type(expected)
+            && closed_scoped_contextual_integer_output(body)
+        {
+            cursor.allow_scoped_contextual_integer_output();
+        }
+        #[cfg(feature = "internal-checker")]
         if ACTUAL_STARTUP && !NAMED && collection.is_some() && *expected==ScalarType::Unit
             && closed_local_integer_array_cells(body)
         {
@@ -17694,6 +17700,11 @@ fn closed_independent_integer_leaf(body: &FunctionCallSites) -> bool {
 
 #[cfg(feature = "internal-checker")]
 fn closed_startup_scalar_history(body: &FunctionCallSites) -> bool {
+    if closed_scoped_contextual_integer_output(body) {
+        // Declared places belong only to this authenticated activation:
+        // a surviving scalar travels to its caller, the bindings do not.
+        return true;
+    }
     let bool_result = matches!(body.boundary.results.as_slice(), [output] if output.ty == ScalarType::Bool);
     body.checker_closed_calling_frame() && body.contextual_formal().is_none()
         && (body.boundary.parameters.len()<=2 || bool_result
@@ -18773,9 +18784,20 @@ fn closed_scoped_contextual_boolean_frame(body: &FunctionCallSites) -> bool {
 /// typed walker must prove the actual or symbolic preimage and its bounds.
 #[cfg(feature = "internal-checker")]
 fn closed_scoped_contextual_integer_frame(body: &FunctionCallSites) -> bool {
+    body.checker_returns_unit() && closed_scoped_contextual_integer_history(body)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_scoped_contextual_integer_output(body: &FunctionCallSites) -> bool {
+    matches!(body.boundary.results.as_slice(), [result] if is_integer_type(&result.ty))
+        && closed_scoped_contextual_integer_history(body)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_scoped_contextual_integer_history(body: &FunctionCallSites) -> bool {
     use super::reference::CheckerContextualCounterOperand;
     let structure = &body.structure;
-    body.checker_returns_unit() && body.contextual_formal().is_none()
+    body.contextual_formal().is_none()
         && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
         && body.call_occurrences.iter().all(|site| super::checker_flow::checked_terminal_system_panic(body, site.ordinal)) && structure.checker_direct_targets.is_empty()
         && body.callable_escapes.is_empty() && body.arms.is_empty() && body.allocation_length_calls.is_empty()

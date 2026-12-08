@@ -3062,6 +3062,8 @@ struct IntegerRoots<'a> {
     #[cfg(feature = "internal-checker")]
     allow_exact_contextual_counter_argument: bool,
     #[cfg(feature = "internal-checker")]
+    allow_scoped_contextual_integer_output: bool,
+    #[cfg(feature = "internal-checker")]
     allow_exact_contextual_resource_guard: bool,
     #[cfg(feature = "internal-checker")]
     allow_symbolic_contextual_bool: bool,
@@ -12934,7 +12936,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 #[cfg(feature = "internal-checker")]
                 if roots.allow_extended_scalar_locals && roots.allow_ordinary_contextual_places
-                    && matches!(calls.boundary.results.as_slice(), [result] if result.ty == ScalarType::Unit)
+                    && (matches!(calls.boundary.results.as_slice(), [result] if result.ty == ScalarType::Unit)
+                        || roots.allow_scoped_contextual_integer_output)
                 {
                     if let Some(update) = structure.checker_contextual_counter_updates.get(&(group.block, group.item)) {
                         let (binding, ty, rhs, destination) = checked_scalar_assignment(calls, group)?;
@@ -14820,6 +14823,15 @@ impl<'a> ExactCallCursor<'a> {
         debug_assert!(self.projected_slot.is_none() && self.projected_pair.is_none());
         debug_assert!(self.tail.is_some_and(is_integer_type));
         self.roots.exact_returning_local_writes = true;
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn allow_scoped_contextual_integer_output(&mut self) {
+        debug_assert!(self.tail.is_some_and(is_integer_type));
+        debug_assert!(self.projected_slot.is_none() && self.projected_pair.is_none());
+        self.roots.allow_scoped_contextual_integer_output = true;
+        self.roots.allow_extended_scalar_locals = true;
+        self.roots.allow_exact_contextual_counter_argument = true;
     }
 
     #[cfg(feature = "internal-checker")]
