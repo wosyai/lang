@@ -7916,7 +7916,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         ExactCallEffect::Unit(occurrence) if ordinary_named && body.checker_returns_unit() => {
                             let &target = body.structure.checker_direct_targets.get(&occurrence)
                                 .ok_or(ProjectCheck::MissingRootOccurrences)?;
-                            if !self.observer.named_nested_scalar_route(target) {
+                            if !self.observer.named_nested_scalar_route(target)
+                                && active_collection.is_none_or(|ordered|ordered.failures.borrow().startup_search.is_none())
+                            {
                                 // A Unit sibling outside the proof route
                                 // keeps its ordinary call policy. Only its
                                 // one completed result is resumed here.
@@ -7930,6 +7932,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                                 frame.cursor.resume(call, None, result).ok_or(ProjectCheck::Unsupported)?;
                                 continue;
                             }
+                            // With a structural quota, retain the real
+                            // sibling frame as well. The ordinary nested
+                            // helper otherwise inherits the outer startup site.
                             true
                         }
                         _ => false,
@@ -8042,13 +8047,18 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             frames.push(child);
                             continue;
                         }
+                        // The named cursor already authenticated a real
+                        // checked edge and retained its exact authored site.
+                        // Keep it in the same structural trace as other calls.
+                        let named_value_edge = NAMED && ACTUAL_STARTUP && frame.named_nested_scalars
+                            && frame.source == child.source && child.named_site.is_some();
                         if !(qualified_scalar || local_scalar || exact_self || context_edge || cited_helper || wide_forward || plain_unit_edge
-                            || (rank_self && frame.source == child.source)) {
+                            || named_value_edge || (rank_self && frame.source == child.source)) {
                             return Err(ProjectCheck::Unsupported);
                         }
                         trace.borrow_mut().append(failure_search::PathStep::Call(
                             wosy_syntax::SourceSpan::new(frame.source.clone(), span))).ok_or(ProjectCheck::Unsupported)?;
-                        let exact_local_bool = local_scalar && child.cursor.returns_startup_bool();
+                        let exact_local_bool = (local_scalar || named_value_edge) && child.cursor.returns_startup_bool();
                         child.cursor.track_startup_path(child.source, Rc::clone(&trace), exact_local_bool)
                             .ok_or(ProjectCheck::Unsupported)?;
                         #[cfg(test)]
@@ -8072,6 +8082,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     if let Some(route) = &completed.callback_route {
                         for relay in &route.relays { self.active.remove(relay); }
                     }
+                    #[cfg(feature = "internal-checker")]
+                    let named_return = NAMED && ACTUAL_STARTUP && completed.named_site.is_some();
                     #[cfg(feature = "internal-checker")]
                     if NAMED {
                         let site = completed.named_site.ok_or(ProjectCheck::Unsupported)?;
@@ -8203,7 +8215,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             parent.cursor.resume(effect, caller_axis, result).ok_or(ProjectCheck::Unsupported)?;
                             continue;
                         }
-                        let plain_unit_return = (parent.plain_unit_frame && completed.plain_unit_frame
+                        let traced_named_return = named_return && parent.named_nested_scalars
+                            && parent.source==completed.source;
+                        let plain_unit_return = ((parent.plain_unit_frame && completed.plain_unit_frame || traced_named_return)
                             && matches!(effect, ExactCallEffect::Unit(_)))
                             || (completed.plain_unit_frame && is_linked_access_source(completed.source)
                                 && matches!(effect, ExactCallEffect::CheckedArrayRead { .. }));
@@ -8249,7 +8263,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             matches!(&result, ActualCallResult::Unit)
                                 || (is_linked_access_source(completed.source) && matches!(&result, ActualCallResult::ProjectedUnit(_)))
                         } else {
-                            (qualified_scalar || local_scalar || exact_self || cited_helper || trace_state.ranked_target == Some(target))
+                            (qualified_scalar || local_scalar || exact_self || cited_helper
+                                || traced_named_return || trace_state.ranked_target == Some(target))
                                 && matches!(&result, ActualCallResult::Integer(_))
                         };
                         if !eligible_return {
@@ -9057,9 +9072,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && ordered.scalar_initializer.is_some();
             let plain_scalar_wrapper = search.proof_free_scalar_initializers && caller == &owner.source
                 && closed_startup_qualified_scalar_wrapper(body, &owner.source);
+            let follows_named_value = search.proof_free_scalar_initializers && caller == &owner.source
+                && (self.observer.named_nested_scalar_route(target)
+                    || self.observer.named_exact_watch(target).is_some_and(|watch|
+                        watch.literal_leaf.is_some_and(|leaf| leaf.ty() == expected)))
+                && body.checker_named_route_frame() && body.contextual_formal().is_none()
+                && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty();
             let matches_plain_scalar = search.proof_free_scalar_initializers
                 && ordered.startup_site.is_some()
-                && (ordinary_result_pair || ordinary_result_vector
+                && (ordinary_result_pair || ordinary_result_vector || follows_named_value
                     || (is_integer_type(expected) || (module_bool_initializer && *expected == ScalarType::Bool))
                     && closed_startup_scalar_history(body)
                     || (is_integer_type(expected) && caller == &owner.source
@@ -9163,7 +9184,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             if plain_unit_tree {
                 search.charge_plain_history_frame(body).ok_or(ProjectCheck::Unsupported)?;
             }
-            (matches_named, matches_plain_scalar, matches_ranked, matches_cited, matches_wide_rank, plain_unit_tree)
+            // Admission to the startup selector must not drop the named
+            // observer from its already authenticated typed call stack.
+            (matches_named, matches_plain_scalar && !follows_named_value, matches_ranked,
+                matches_cited, matches_wide_rank, plain_unit_tree && !follows_named_value)
         } else { (false, false, false, false, false, false) };
         #[cfg(feature = "internal-checker")]
         let collection = collection.map(|(caller, ordered)| (caller, OrderedCallCollection { plain_unit_root, ..ordered }));
@@ -20650,6 +20674,79 @@ fn run_private_citation_catalog(
 }
 
 #[cfg(feature = "internal-checker")]
+fn run_private_boolean_catalog(
+    owner: &PreparedProofModule, scope: ScalarCheckerScope, cap: std::num::NonZeroUsize,
+    plans: &[PlannedModuleProof<'_>],
+) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ProjectCheck> {
+    let (project,calls)=owner.prepared.parts();
+    let (root,ordinals)=package_startup_order(project,&project.modules)?;
+    let [first,rest @ ..]=plans else { return Err(ProjectCheck::MissingRoot); };
+    let catalog=PublicProofCatalog { first, rest, index: std::cell::OnceCell::new() };
+    let mut observer=MainFlowProofObserver::from_prepared_plan(
+        scope,root,first,prepare_ordered_public_observation(first,Some(&catalog))?,
+    );
+    for plan in rest {
+        observer.insert(scope,false,plan,prepare_ordered_public_observation(plan,Some(&catalog))?);
+    }
+    observer.finish_plans(&owner.prepared,scope)?;
+    let mut trace=failure_search::StartUpSearch::with_named_boundary_coverage(root,cap);
+    trace.proof_free_scalar_initializers=true;
+    let mut effects=OrderedFailures { startup_search:Some(Rc::new(RefCell::new(trace))),..OrderedFailures::default() };
+    let (outcome,evidence)=walk_prepared_initialization::<_,true,true>(
+        &owner.prepared,root,ordinals.clone(),NamedOrderedEvidence { observed:observer },Some(&mut effects),
+    );
+    let mut trace=Rc::try_unwrap(effects.startup_search.take().ok_or(ProjectCheck::Unsupported)?)
+        .map_err(|_|ProjectCheck::Unsupported)?.into_inner();
+    if trace.invalid() || trace.pending_proof_sites() {
+        return Err(ProjectCheck::Unsupported);
+    }
+    let (completion,active,symbolic)=match outcome {
+        Ok(initialization) => {
+            let mut active=evidence.complete_startup(&initialization.reached)? || initialization.had_obligations;
+            let mut proof=evidence.symbolic();
+            let mut end=if trace.remaining()==0 { StartupAuthoredCompletion::LimitReached }
+                else { StartupAuthoredCompletion::Exhausted };
+            if scope==ScalarCheckerScope::CurrentPackage && trace.remaining()>0 {
+                let (_,mut authored)=package_obligation_roots(&owner.prepared,scope,1,root)?;
+                for (&module,items) in &mut authored {
+                    items.retain(|&item| !initialization.reached.contains(&(module,item))
+                        || owner.prepared.may_enter_independently((module,item)));
+                }
+                authored.retain(|_,items| !items.is_empty());
+                let (roots,_,_)=plan_closed_authored_roots(&owner.prepared,root,1,&ordinals,authored,true)?;
+                let (finish,reported)=collect_unreached_authored_paths(
+                    &owner.prepared,1,&initialization,&roots,true,&mut trace,&mut effects,
+                )?;
+                active|=reported;
+                end=finish;
+            }
+            if scope==ScalarCheckerScope::CurrentPackage {
+                for plan in plans.iter().filter(|plan| !initialization.reached.contains(&plan.target)
+                    || owner.prepared.may_enter_independently(plan.target)) {
+                    active|=proof.try_collect(plan.target,plan.typed.body,plan.function,root,&mut effects,
+                        SymbolicProofRuntime {project,calls,visits:Some(&initialization.visits)})?
+                        .ok_or(ProjectCheck::Unsupported)?;
+                }
+                proof.complete()?;
+            }
+            (end,active,NamedOrderedEvidence::finish_symbolic(proof))
+        }
+        Err(error)=>return Err(error),
+    };
+    if cap.get().checked_sub(trace.remaining())!=Some(effects.records.len()) {
+        return Err(ProjectCheck::Unsupported);
+    }
+    effects.finalize_selected_outputs(false)?;
+    Ok((MainFlowProofReceipt {
+        active, mixed_context_after_scalar:None, directives:effects.records,
+        diagnostics:evidence.observed.diagnostics, contextual_diagnostic:None,
+        additional_contextual_diagnostics:Vec::new(), pointer_effect_diagnostic:None,
+        aggregate_diagnostics:Vec::new(), symbolic_diagnostic:symbolic.0,
+        additional_symbolic_diagnostics:symbolic.1, entry_evidence:None,
+    },completion))
+}
+
+#[cfg(feature = "internal-checker")]
 fn run_private_named_after_startup(
     owner: &PreparedProofModule, scope: ScalarCheckerScope, cap: Option<std::num::NonZeroUsize>, expected: Option<StartupNamedMode>,
 ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ProjectCheck> {
@@ -20761,7 +20858,11 @@ fn run_private_named_after_startup(
         let body = plan.typed.body;
         if project.modules.get(plan.target.0).map(|module| &module.source) != Some(proof_source)
             || &plan.typed.target.source != proof_source
-            || !is_integer_type(plan.typed.result_type) || !body.checker_pure_calling_frame()
+            || !(is_integer_type(plan.typed.result_type)
+                || (cap.is_some() && !qualified && !has_dormant && expected.is_none()
+                    && *plan.typed.result_type==ScalarType::Bool
+                    && pure_literal_proof_leaf(body,ProofLiteralType::Boolean)))
+            || !body.checker_pure_calling_frame()
             || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
             || body.contextual_formal().is_some() || !plan.function.generic_parameters.is_empty()
             || !plan.function.overload_arms.is_empty()
@@ -20775,6 +20876,12 @@ fn run_private_named_after_startup(
         } else {
             plans.push(plan);
         }
+    }
+    if plans.iter().any(|plan|*plan.typed.result_type==ScalarType::Bool) {
+        if ranked.is_some() || !arrays.is_empty() || plans.iter().any(|plan|*plan.typed.result_type!=ScalarType::Bool) {
+            return Err(ProjectCheck::Unsupported);
+        }
+        return run_private_boolean_catalog(owner,scope,cap.ok_or(ProjectCheck::Unsupported)?,&plans);
     }
     let mut dormant_targets = HashSet::new();
     if has_dormant {

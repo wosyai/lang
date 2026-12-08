@@ -192,6 +192,13 @@ impl StartUpSearch {
         Self::with_budget(root, cap.get(), false)
     }
 
+    // The intact typed observer still needs its original reachable
+    // returns after the ordinary output budget is exhausted. Those
+    // proof-only steps reserve no more authored paths.
+    pub(super) fn with_named_boundary_coverage(root: &SourceIdentity, cap: NonZeroUsize) -> Self {
+        Self::with_budget(root, cap.get(), true)
+    }
+
     fn with_budget(root: &SourceIdentity, remaining: usize, finish_dormant_startup: bool) -> Self {
         Self { budget: AuthoredPathBudget::new(remaining), prefix: vec![PathStep::Startup(root.clone())],
             work: 0, invalid: false,
