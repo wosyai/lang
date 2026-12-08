@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "3408d69d52a5111241cc0dad4bc466671e804dc60c344d966195a20f6f82e074",
+  "patch_sha256": "d1808be7f1545196bf25ce84d40628cb4b0fc44734b80f52a70a477f48dc5076",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -428,7 +428,7 @@
       "path": "crates/wosy-cli/src/ordinary_incremental.rs",
       "base": "dev6",
       "base_sha256": "c0d53831944a01555ee554c4680fbd2e716e94b5ba941d8573054d4a8f9fb187",
-      "sha256": "2086a420b10f35cf54c8afe95154fd7356ad41146a2599aa6e09829c8d95581f"
+      "sha256": "93b3205a8dad8c86658cd1e52ab7a7c440f04dc5d3d1d2427637517fb42e64b0"
     },
     {
       "path": "crates/wosy-cli/src/project_sources.rs",
@@ -452,7 +452,7 @@
       "path": "crates/wosy-cli/src/retained_builder_client.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "acd1237975ae2c085a7258bc46bfb8504cd3e7f22577f8a78fe4a6c0582c2435"
+      "sha256": "4d16331db7e762fbd95139b9b4efb3902c43b889ad46358e7de7a9feaee648eb"
     },
     {
       "path": "crates/wosy-cli/src/retained_daemon_client.rs",
@@ -506,7 +506,7 @@
       "path": "crates/wosy-cli/src/source_state/diagnostic_report.rs",
       "base": "dev6",
       "base_sha256": "928e5ed3747b060c5de7de8790eab47ec252032be7eeadc0a0b8e374ce04acd4",
-      "sha256": "b026bbd3d44dd6a812358b3e872257a0a1342e78c23c1fa4d23b798d025d6df2"
+      "sha256": "2cd1835a0d6f4b052dcc9a541adcef9342caf64fa2bbf204c8eed3b8335bf5f0"
     },
     {
       "path": "crates/wosy-cli/src/source_state/diagnostics.rs",
@@ -578,13 +578,13 @@
       "path": "crates/wosy-cli/src/typed_comptime_delivery.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "910f37afa47938da397e44cc45ade4dd1fac7f247160204373f6e4bdc408f87c"
+      "sha256": "a3104ccc5833b362e2ee5f397d15c994ab928af7fa3be31adba33bf18785e9bb"
     },
     {
       "path": "crates/wosy-cli/src/typed_comptime_execution.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "bbfc99ec07f91d8d64fd6d466c2ca0783479b503b3965f0881bf87601bbeb77a"
+      "sha256": "3e2b70177d5041f5515e2904953e6f9a30a32ea2a9ddb83c137beb1283046520"
     },
     {
       "path": "crates/wosy-cli/tests/check_cap_process.rs",
@@ -1100,7 +1100,7 @@
       "path": "crates/wosy-compiler/src/scalar/comptime/stdout.rs",
       "base": "dev6",
       "base_sha256": "877b3561d5bfa39cd5b43bf4c11b6f4b19204071557059eff884e9c9dee9f46f",
-      "sha256": "b03de55bcc901349091f05a67560c4e2bcdf0467a5283c81a3316cc91dfac5de"
+      "sha256": "e27d1e9e489334c90e24862f45e2a6822030ec67d01b2d10ea524bcb0b229b2d"
     },
     {
       "path": "crates/wosy-compiler/src/scalar/comptime.rs",
@@ -1562,7 +1562,7 @@
       "path": "crates/wosy-daemon/src/build_session.rs",
       "base": "dev6",
       "base_sha256": "8ce5102ba44a05d855c83c6b32a55b60d0b6e3b408f95d2a33fbb9fa6b3f7082",
-      "sha256": "573eff87ae872cd8e31f674a79f0e6833c8e4db390f9942208270a6a0bcdc7cb"
+      "sha256": "e4ce53073b622f09482ac77725a51f03861d27a24b1247a4be6a6672265d989e"
     },
     {
       "path": "crates/wosy-daemon/src/canonical_check_queries.rs",
@@ -1676,7 +1676,7 @@
       "path": "crates/wosy-daemon/src/rooted_comptime.rs",
       "base": "dev6",
       "base_sha256": "4e484881db1436036b9bd18a88fe014cfd3d50f92a3635885a0cc01c539638e9",
-      "sha256": "0698032d38cee92ce4370f57eec0872cf7fae854075a3fc189646b0862efd7fa"
+      "sha256": "bbad6614f8956dc52f94b28b473cebaa480f5df03ca381b5f9aa0397cb5eb88c"
     },
     {
       "path": "crates/wosy-daemon/src/rooted_llvm.rs",
@@ -1766,7 +1766,7 @@
       "path": "crates/wosy-project/src/packages/artifact_generation.rs",
       "base": "dev6",
       "base_sha256": "4b4a1799fd65b5ae7fc55158707c66537a8315c548a6964a36ed452182086c1a",
-      "sha256": "ff938a2e38a5bfb4577b6b58c2e8aaed6140a9844d88779667fd68876d820433"
+      "sha256": "af250e3ae4b574fc5c86846cc5038f8907b4c4ab582593fd5f3fb2b45a214103"
     },
     {
       "path": "crates/wosy-project/src/packages/comptime_process.rs",
