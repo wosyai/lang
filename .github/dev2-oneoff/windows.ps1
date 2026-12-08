@@ -67,7 +67,46 @@ switch ($Phase) {
         $size = (Get-Item -LiteralPath $llvmArchive).Length
         $clock = [Diagnostics.Stopwatch]::StartNew()
         Write-Host "Extracting verified LLVM archive: $size bytes"
-        Run-Native "$env:SystemRoot/System32/tar.exe" @('-xf',$llvmArchive,'-C',$scratch,"$llvmId/bin","$llvmId/include","$llvmId/lib")
+        # Stream XZ with the runner's preinstalled 7-Zip. Windows BSD tar now
+        # receives an uncompressed tar byte stream, with no extra archive on disk.
+        $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+        if (!(Test-Path -LiteralPath $sevenZip -PathType Leaf)) { throw 'Hosted runner 7-Zip executable not found' }
+        $decoder = [Diagnostics.ProcessStartInfo]::new()
+        $decoder.FileName = $sevenZip
+        $decoder.UseShellExecute = $false
+        $decoder.RedirectStandardOutput = $true
+        foreach ($arg in @('e','-txz','-so','-bd','-y',$llvmArchive)) { $decoder.ArgumentList.Add($arg) }
+        $extractor = [Diagnostics.ProcessStartInfo]::new()
+        $extractor.FileName = "$env:SystemRoot/System32/tar.exe"
+        $extractor.UseShellExecute = $false
+        $extractor.RedirectStandardInput = $true
+        foreach ($arg in @('-xf','-','-C',$scratch,"$llvmId/bin","$llvmId/include","$llvmId/lib")) {
+            $extractor.ArgumentList.Add($arg)
+        }
+        Write-Host 'Starting runner 7-Zip XZ decoder and streaming tar extractor'
+        $consumer = [Diagnostics.Process]::Start($extractor)
+        $producer = $null
+        try {
+            $producer = [Diagnostics.Process]::Start($decoder)
+            $inputBytes = $consumer.StandardInput.BaseStream
+            try {
+                $producer.StandardOutput.BaseStream.CopyTo($inputBytes, 1048576)
+            } finally {
+                $inputBytes.Dispose()
+            }
+            $producer.WaitForExit()
+            $consumer.WaitForExit()
+            if ($producer.ExitCode -ne 0 -or $consumer.ExitCode -ne 0) {
+                throw "LLVM extraction failed (7-Zip=$($producer.ExitCode); tar=$($consumer.ExitCode))"
+            }
+        } finally {
+            if ($null -ne $producer) {
+                if (!$producer.HasExited) { $producer.Kill($true) }
+                $producer.Dispose()
+            }
+            if (!$consumer.HasExited) { $consumer.Kill($true) }
+            $consumer.Dispose()
+        }
         Write-Host "LLVM archive extracted in $([math]::Round($clock.Elapsed.TotalSeconds, 2)) s"
         Remove-Item -LiteralPath $llvmArchive
         if ((& (Join-Path $llvmBin 'llvm-config.exe') --version) -cne '18.1.8') { throw 'LLVM version differs' }
