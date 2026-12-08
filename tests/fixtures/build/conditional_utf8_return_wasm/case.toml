@@ -6,6 +6,6 @@ exit = 0
 command = ["wosy", "build", "app"]
 exit = 0
 
-[[steps]]
+[[assert]]
 command = ["wosy", "run", "app"]
 exit = 0
