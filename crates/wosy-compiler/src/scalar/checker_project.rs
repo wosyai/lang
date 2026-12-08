@@ -9163,9 +9163,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && caller == &owner.source && ordered.scalar_initializer.is_some() && signature.parameters.len() == 1
                 && is_integer_type(expected);
             let matches_context_entry = (search.contextual_roster.as_ref().is_some_and(|route|
-                target == route.entry && route.root_site == call && !route.pending.is_empty())
-                || search.mixed_context.as_ref().is_some_and(|route| target == route.entry && route.root_site == call && !route.finished))
-                && caller == &owner.source && *expected == ScalarType::Unit && signature.parameters.is_empty();
+                target == route.entry && route.root_site == call && !route.pending.is_empty()
+                    && (signature.parameters.is_empty() || (effects.contextual_proofs.entries.is_empty()
+                        && signature.parameters.iter().all(is_integer_type))))
+                || (signature.parameters.is_empty() && search.mixed_context.as_ref().is_some_and(|route|
+                    target == route.entry && route.root_site == call && !route.finished)))
+                && caller == &owner.source && *expected == ScalarType::Unit;
             let matches_pointee_entry = Observer::EXACT_POINTEE_UPDATE
                 && search.pointee_route.as_ref().is_some_and(|route| route.caller == target && route.startup_site == call)
                 && search.owns_initialization(caller) && caller == &owner.source
@@ -20783,11 +20786,16 @@ fn prepare_private_contextual_roster(
         }
         // A real callee with a checked update is still a contextual leaf
         // without a theorem. Its exact execution must supply its exit value.
-        if parent != entry && super::checker_flow::exact_contextual_summary_leaf(body) {
+        if parent != entry && (super::checker_flow::exact_contextual_summary_leaf(body)
+            || super::checker_flow::exact_contextual_lexical_leaf(body))
+        {
             graph.insert(parent, Vec::new());
             continue;
         }
-        if !body.boundary.parameters.is_empty() || !body.conditionals.is_empty() || body.call_occurrences.is_empty()
+        let typed_entry_inputs = parent == entry && proofs.entries.is_empty()
+            && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty));
+        if (!body.boundary.parameters.is_empty() && !typed_entry_inputs)
+            || !body.conditionals.is_empty() || body.call_occurrences.is_empty()
             || (if parent == entry {
                 body.contextual_formal().is_some() || !literal_history_directives(body)
             } else {

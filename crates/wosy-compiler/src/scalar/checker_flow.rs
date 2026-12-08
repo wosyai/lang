@@ -13161,6 +13161,19 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 let allow_contextual_local_transfers = || COLLECT && !USE_IMPORTED_BOUND
                     && failures.as_deref().is_some_and(|failure| failure.allow_contextual_local_transfers);
+                #[cfg(feature = "internal-checker")]
+                if SUSPEND_CALL && allow_contextual_local_transfers() && exact_contextual_lexical_leaf(calls) {
+                    let (binding, ty, rhs, _) = checked_scalar_assignment(calls, group)?;
+                    let (axis, active_ty) = roots.lookup(binding)?;
+                    if active_ty != ty { return None; }
+                    let recipe = calls.structure.checker_exact_integer_values.get(&rhs)?;
+                    let [row] = path.0.as_mut_slice() else { return None; };
+                    // Evaluate the original lexical snapshot before updating
+                    // the actual incoming place. Do not rewrite the snapshot.
+                    let value = exact_row_integer_value(calls, roots, row, ty, recipe)?;
+                    row.overwrite(axis, Rc::new(IntegerSet::singleton(&value)), false);
+                    continue;
+                }
                 let (axis, value, rhs, destination) = integer_assignment(calls, roots, group, &path, allow_contextual_local_transfers)?;
                 #[cfg(not(feature = "internal-checker"))]
                 let _ = (rhs, destination);
@@ -18944,6 +18957,31 @@ pub(super) fn checked_scalar_assignment(
     else { return None; };
     let AssignmentReplacement::Resolved(replacement) = &destination.replacement else { return None; };
     Some((binding, replacement, rhs.expression, destination.destination))
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn exact_contextual_lexical_leaf(calls: &FunctionCallSites) -> bool {
+    fn eligible(calls: &FunctionCallSites) -> Option<()> {
+        let (formal, ty) = calls.contextual_formal()?;
+        let structure = &calls.structure;
+        if !matches!(calls.boundary.results.as_slice(), [out] if out.ty == ScalarType::Unit)
+            || !calls.boundary.parameters.is_empty() || structure.blocks.len() != 1 || calls.assignments.len() != 1
+            || !calls.arms.is_empty() || !calls.call_occurrences.is_empty() || !calls.callable_escapes.is_empty()
+            || !calls.allocation_length_calls.is_empty() || !structure.checker_directives.is_empty()
+            || !structure.module_storage_uses.is_empty()
+        { return None; }
+        let root = structure.blocks.get(structure.root.0)?;
+        if root.unsafe_context { return None; }
+        let [read, update] = root.items.as_slice() else { return None; };
+        if !structure.checker_contextual_read_locals.contains_key(&(structure.root, read.position)) {
+            return None;
+        }
+        let BlockItemKind::Assignment { group } = update.kind else { return None; };
+        let (binding, target_type, rhs, destination) = checked_scalar_assignment(calls, group)?;
+        (binding == formal && target_type == ty && structure.checker_contextual_occurrences.contains(&destination)
+            && structure.checker_exact_integer_values.contains_key(&rhs)).then_some(())
+    }
+    eligible(calls).is_some()
 }
 
 #[cfg(feature = "internal-checker")]
