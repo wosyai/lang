@@ -12490,10 +12490,10 @@ index 0000000..ad53efb
 +}
 diff --git b/crates/wosy-cli/src/semantic_build_delivery.rs b/crates/wosy-cli/src/semantic_build_delivery.rs
 new file mode 100644
-index 0000000..d0b0978
+index 0000000..669dc3f
 --- /dev/null
 +++ b/crates/wosy-cli/src/semantic_build_delivery.rs
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,134 @@
 +//! Authenticate semantic activation for a completed ordinary Build. The
 +//! installed front supplies an earlier worktree witness and confirms its
 +//! expected source generation. The owning daemon takes both actual selected
@@ -12615,7 +12615,8 @@ index 0000000..d0b0978
 +                return Err("automatic semantic retention could not achieve its durable storage cut".into());
 +            }
 +            match graph.reflect_semantic_pin(&intent).await? {
-+                SemanticPinReflection::Durable => break,
++                SemanticPinReflection::Durable if client.record_confirmed_semantic_pin(&intent)? => break,
++                SemanticPinReflection::Durable => return Ok(Activation::WorkspaceChanged),
 +                SemanticPinReflection::RetryAfterConflict => tokio::task::yield_now().await,
 +                SemanticPinReflection::MissingSnapshot => return Ok(Activation::NotRetained),
 +                SemanticPinReflection::Superseded => return Ok(Activation::WorkspaceChanged),
@@ -12731,10 +12732,10 @@ index 6c812bf..0e7b2d6 100644
 +
 diff --git b/crates/wosy-cli/src/semantic_check_owner.rs b/crates/wosy-cli/src/semantic_check_owner.rs
 new file mode 100644
-index 0000000..b4705c7
+index 0000000..963b0d3
 --- /dev/null
 +++ b/crates/wosy-cli/src/semantic_check_owner.rs
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,108 @@
 +//! Bind published canonical Check results to an admitted source selection.
 +//! This never opens backend code generation, a builder or a runtime phase.
 +use crate::{local_build_daemon::SourceStoreCustody, project_sources::LiveSourceReader, semantic_worktree,
@@ -12831,7 +12832,8 @@ index 0000000..b4705c7
 +                return Err("Check did not confirm the dirty-worktree pin before its deadline".into());
 +            }
 +            match graph.reflect_semantic_pin(&intent).await? {
-+                SemanticPinReflection::Durable => break,
++                SemanticPinReflection::Durable if state.record_confirmed_semantic_pin(&intent)? => break,
++                SemanticPinReflection::Durable => return Ok(false),
 +                SemanticPinReflection::RetryAfterConflict => tokio::task::yield_now().await,
 +                SemanticPinReflection::MissingSnapshot | SemanticPinReflection::Superseded => return Ok(false),
 +            }
@@ -12844,10 +12846,10 @@ index 0000000..b4705c7
 +}
 diff --git b/crates/wosy-cli/src/semantic_pin_delivery.rs b/crates/wosy-cli/src/semantic_pin_delivery.rs
 new file mode 100644
-index 0000000..2c3ef78
+index 0000000..50d4c0f
 --- /dev/null
 +++ b/crates/wosy-cli/src/semantic_pin_delivery.rs
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,94 @@
 +//! One installed daemon owns graph mutations. The authenticated client asks
 +//! for a human-facing pin operation; it cannot submit an arbitrary pin
 +//! intent, root digest or compiler-state replacement.
@@ -12934,7 +12936,8 @@ index 0000000..2c3ef78
 +    // The intent is local, canonical SQLite custody; peers never choose
 +    // the digest, generation or bytes of a retained compiler graph.
 +    match global.reflect_semantic_pin(&intent).await? {
-+        SemanticPinReflection::Durable => Ok(()),
++        SemanticPinReflection::Durable if client.record_confirmed_semantic_pin(&intent)? => Ok(()),
++        SemanticPinReflection::Durable => Err("the acknowledged semantic pin differs from the current local intent".into()),
 +        SemanticPinReflection::MissingSnapshot => Err(format!("semantic SnapshotRoot {} absent",
 +            intent.snapshot.hex()).into()),
 +        SemanticPinReflection::Superseded => Err("semantic pin superseded by a newer local intent".into()),
@@ -14269,10 +14272,95 @@ index dad7bbd..43656c2 100644
              return Err("ordinary LLVM partition exceeds the client byte budget".into());
          }
 diff --git a/crates/wosy-cli/src/source_state/semantic_pins.rs b/crates/wosy-cli/src/source_state/semantic_pins.rs
-index a5174dc..c6c714c 100644
+index a5174dc..933025c 100644
 --- a/crates/wosy-cli/src/source_state/semantic_pins.rs
 +++ b/crates/wosy-cli/src/source_state/semantic_pins.rs
-@@ -300,6 +300,70 @@ fn named_reflection(project: String, name: &str, pin: Intent) -> wosy_daemon::Se
+@@ -63,6 +63,42 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
+     Ok(())
+ }
+ 
++pub(super) fn initialize_confirmed_receipts(db: &Connection) -> Result<()> {
++    db.execute_batch(
++        "CREATE TABLE semantic_pin_confirmations (
++             key_kind INTEGER NOT NULL CHECK (key_kind IN (0,1,2)),
++             key_name TEXT NOT NULL CHECK ((key_kind = 2) = (key_name = '')),
++             pin_generation INTEGER NOT NULL CHECK (pin_generation > 0),
++             retained INTEGER NOT NULL CHECK (retained IN (0,1)),
++             PRIMARY KEY(key_kind,key_name)
++         ) STRICT, WITHOUT ROWID;
++         PRAGMA main.user_version = 10;",
++    )?;
++    Ok(())
++}
++
++/// A receipt is local evidence that the exact graph operation completed.
++/// Do not acknowledge a stale intent after the exact key changed or was
++/// removed during a reentry. Earlier schema rows are never guessed durable.
++#[cfg(target_os = "linux")]
++fn confirm_pin(tx: &Transaction<'_>, key: Key<'_>, intent: &wosy_daemon::SemanticPinIntent) -> Result<bool> {
++    let Some(expected) = read(tx, key)? else { return Ok(false); };
++    if expected.generation != intent.generation || expected.retained != intent.retained
++        || expected.exact.target != intent.target || expected.exact.profile != intent.profile
++        || expected.exact.source != intent.source || expected.exact.source_generation != intent.source_generation
++        || expected.exact.snapshot.identity() != intent.snapshot {
++        return Ok(false);
++    }
++    let (kind, name) = key.coordinates()?;
++    tx.execute(
++        "INSERT INTO semantic_pin_confirmations VALUES (?1,?2,?3,?4)
++         ON CONFLICT(key_kind,key_name) DO UPDATE SET pin_generation=excluded.pin_generation, retained=excluded.retained
++         WHERE pin_generation!=excluded.pin_generation OR retained!=excluded.retained",
++        params![kind, name, intent.generation, intent.retained],
++    )?;
++    Ok(true)
++}
++
+ pub(super) fn read(conn: &Connection, key: Key<'_>) -> Result<Option<Intent>> {
+     let (kind, name) = key.coordinates()?;
+     Ok(conn
+@@ -190,6 +226,22 @@ impl super::SqliteSourceState {
+         Ok(read(&self.db, Key::Named(name))?.map(|intent| intent.generation))
+     }
+ 
++    /// Record the exact phase-owner acknowledgment only after SurrealKV
++    /// has confirmed Immediate durability for the matching graph intent.
++    pub(crate) fn record_confirmed_semantic_pin(&mut self, intent: &wosy_daemon::SemanticPinIntent) -> Result<bool> {
++        use wosy_daemon::SemanticPinKey;
++        if self.project.to_str() != Some(&intent.project) { return Ok(false); }
++        let key = match &intent.key {
++            SemanticPinKey::Named(name) => Key::Named(name),
++            SemanticPinKey::LatestCompiledBranch(branch) => Key::LatestCompiledBranch(branch),
++            SemanticPinKey::DirtyWorktree => Key::DirtyWorktree,
++        };
++        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
++        let exact = confirm_pin(&tx, key, intent)?;
++        tx.commit()?;
++        Ok(exact)
++    }
++
+     /// Listing doesn't open the daemon or create or migrate a database.
+     #[doc(hidden)]
+     pub fn readonly_semantic_pins(project: &std::path::Path) -> Result<Vec<wosy_daemon::SemanticPinIntent>> {
+@@ -214,11 +266,14 @@ impl super::SqliteSourceState {
+         let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+         location.check_database(&path)?;
+         let version: i64 = db.query_row("PRAGMA main.user_version", [], |row| row.get(0))?;
+-        if version < 8 { return Ok(Vec::new()); }
+-        if version != 8 && version != 9 { return Err("incompatible local semantic pin schema".into()); }
++        if version < 10 { return Ok(Vec::new()); }
++        if version != 10 { return Err("incompatible local semantic pin schema".into()); }
+         let mut statement = db.prepare(
+-            "SELECT key_kind,key_name,target,profile,source,source_generation,snapshot,pin_generation
+-             FROM semantic_pin_intents WHERE retained=1 ORDER BY key_kind,key_name",
++            "SELECT p.key_kind,p.key_name,p.target,p.profile,p.source,p.source_generation,p.snapshot,p.pin_generation
++             FROM semantic_pin_intents AS p
++             JOIN semantic_pin_confirmations AS c ON (p.key_kind,p.key_name,p.pin_generation,p.retained) =
++                 (c.key_kind,c.key_name,c.pin_generation,c.retained)
++             WHERE p.retained=1 ORDER BY p.key_kind,p.key_name",
+         )?;
+         let mut rows = statement.query([])?;
+         let mut result = Vec::new();
+@@ -300,6 +355,70 @@ fn named_reflection(project: String, name: &str, pin: Intent) -> wosy_daemon::Se
      }
  }
  
@@ -14343,10 +14431,59 @@ index a5174dc..c6c714c 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -314,6 +378,30 @@ mod tests {
+@@ -314,6 +433,79 @@ mod tests {
          }
      }
  
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn public_pin_list_hides_unconfirmed_crash_intervals_and_rejects_stale_receipts() -> Result<()> {
++        let root = std::env::temp_dir().join(format!("wosy-pin-receipt-{}", std::process::id()));
++        std::fs::create_dir(&root)?;
++        struct Scratch(std::path::PathBuf);
++        impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
++        let scratch = Scratch(root);
++        let root = scratch.0.canonicalize()?;
++        std::fs::create_dir(root.join(".wosy"))?;
++        let db_path = root.join(".wosy/client.sqlite");
++        let mut db = Connection::open(&db_path)?;
++        initialize(&db)?;
++        let name = "fixture";
++        let key = Key::Named(name);
++        let owner = root.to_str().unwrap().to_owned();
++        let first = {
++            let tx = db.transaction()?;
++            let first = named_reflection(owner.clone(), name, retain(&tx, key, exact(1))?);
++            tx.commit()?;
++            first
++        };
++        use super::super::SqliteSourceState;
++        assert!(SqliteSourceState::readonly_semantic_pins(&root)?.is_empty(), "old intent is not authenticated");
++        initialize_confirmed_receipts(&db)?;
++        assert!(SqliteSourceState::readonly_semantic_pins(&root)?.is_empty(), "unconfirmed intent is not listed");
++        {
++            let tx = db.transaction()?;
++            assert!(confirm_pin(&tx, key, &first)?);
++            tx.commit()?;
++        }
++        assert_eq!(SqliteSourceState::readonly_semantic_pins(&root)?, [first.clone()]);
++        let replacement = {
++            let tx = db.transaction()?;
++            let next = named_reflection(owner, name, retain(&tx, key, exact(2))?);
++            assert!(!confirm_pin(&tx, key, &first)?);
++            tx.commit()?;
++            next
++        };
++        assert!(SqliteSourceState::readonly_semantic_pins(&root)?.is_empty(), "old receipt cannot confirm a new generation");
++        {
++            let tx = db.transaction()?;
++            assert!(confirm_pin(&tx, key, &replacement)?);
++            tx.commit()?;
++        }
++        assert_eq!(SqliteSourceState::readonly_semantic_pins(&root)?, [replacement]);
++        Ok(())
++    }
++
 +    #[cfg(target_os = "linux")]
 +    #[test]
 +    fn dispatching_a_dirty_build_does_not_move_the_clean_branch_cut() {
@@ -14577,7 +14714,7 @@ index 2c5e11b..52a51d5 100644
              let mut mark_root = tx.prepare("INSERT OR IGNORE INTO temp.source_retained_nodes VALUES (?1, 1)")?;
              for id in keep {
 diff --git a/crates/wosy-cli/src/source_state.rs b/crates/wosy-cli/src/source_state.rs
-index fff169d..d9054cd 100644
+index fff169d..9f3aa1d 100644
 --- a/crates/wosy-cli/src/source_state.rs
 +++ b/crates/wosy-cli/src/source_state.rs
 @@ -1,6 +1,6 @@
@@ -14623,7 +14760,24 @@ index fff169d..d9054cd 100644
      fn matches(&self, state: SourceSelection) -> bool {
          state.selected == Some(self.selection.root) && state.selected_generation == Some(self.generation)
      }
-@@ -265,25 +284,38 @@ impl SqliteSourceState {
+@@ -190,7 +209,7 @@ impl SqliteSourceState {
+                  PRAGMA main.user_version = 1;
+                  PRAGMA cst.user_version = 1;",
+             )?,
+-            (1..=9, 1) => {}
++            (1..=10, 1) => {}
+             _ => return Err("incompatible local source state schema".into()),
+         }
+         if version < 2 {
+@@ -252,6 +271,7 @@ impl SqliteSourceState {
+                  PRAGMA main.user_version = 9;",
+             )?;
+         }
++        if version < 10 { semantic_pins::initialize_confirmed_receipts(&tx)?; }
+         tx.commit()?;
+         Ok(Self { project, db, limits })
+     }
+@@ -265,25 +285,38 @@ impl SqliteSourceState {
      /// Neither an existing confirmed root nor an earlier pending upload can
      /// be silently replaced by a concurrent observer.
      pub fn stage(&mut self, target: &str) -> Result<SourceStage> {
@@ -14669,7 +14823,7 @@ index fff169d..d9054cd 100644
          let usage_to_record = Some(source.usage());
          Ok(Observation {
              source: source.into_prepared(), usage_to_record, storage_reads,
-@@ -493,7 +525,7 @@ impl SqliteSourceState {
+@@ -493,7 +526,7 @@ impl SqliteSourceState {
          Ok(encoding == CstKindEncoding::Current)
      }
  
@@ -14678,7 +14832,7 @@ index fff169d..d9054cd 100644
          let mut read = StoredNodes::new(&self.db)?;
          let mut metadata = ClientSourceUsage { nodes: 0, encoded_bytes: 0 };
          let (config, entries, encoding) = Self::read_source_header(
-@@ -505,17 +537,17 @@ impl SqliteSourceState {
+@@ -505,17 +538,17 @@ impl SqliteSourceState {
                  })
              },
          )?;

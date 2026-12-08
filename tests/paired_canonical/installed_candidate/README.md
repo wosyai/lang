@@ -375,3 +375,9 @@ inert analysis portion without consuming protocol bytes. A disconnected
 consumer cannot publish effects or activate a selection. Pending elections
 release, completed immutable results remain reusable, and the compiler
 stops before preparing or evaluating the next independent owner.
+
+Client pin intents and graph confirmations are now separately persisted.
+A read-only cache list only reports a current exact pin generation after
+the retained owner confirmed durable graph publication. An interrupted
+or stale acknowledgment cannot be presented as a durable pin. Earlier
+intent records are preserved, but no confirmation is invented.

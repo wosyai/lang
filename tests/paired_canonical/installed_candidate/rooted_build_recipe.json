@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "af9b16ceb055142e43cbc8f37a7f62b7a0dfa01570818e778b68099e77e091d3",
+  "patch_sha256": "1440a13b6ced55a0b86738ea476232e6b736f20ca21752f0d41aaf507c310b7d",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -488,7 +488,7 @@
       "path": "crates/wosy-cli/src/semantic_build_delivery.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "fbc16ddc4d29e6c11cb40c13c6997107b9b4e331f5ddbca33b9a77e9e4e6d83e"
+      "sha256": "11d989ed13197bb3b06fb33b1afcce4612b228e4e24da6b07ba2e95588bf02b2"
     },
     {
       "path": "crates/wosy-cli/src/semantic_cache_command.rs",
@@ -500,13 +500,13 @@
       "path": "crates/wosy-cli/src/semantic_check_owner.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "4f1ac9b79a39485c4ed3cda35b3f2174f74569e1abcb3f8c8d0790c976b05d6b"
+      "sha256": "9329e24748ac1b64399944a36b83782a2f2e5f17114a2aaf790a1f5b34c91a33"
     },
     {
       "path": "crates/wosy-cli/src/semantic_pin_delivery.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "c483e936970ff77c8ac3b724882075336b75242367136fb4e9ef468e60bbf9ae"
+      "sha256": "cacc95a9c0eff3b7e71941dacb9f065ac6c6da5b40af4284d4d8b3a3df2bcd9c"
     },
     {
       "path": "crates/wosy-cli/src/semantic_worktree.rs",
@@ -602,7 +602,7 @@
       "path": "crates/wosy-cli/src/source_state/semantic_pins.rs",
       "base": "dev6",
       "base_sha256": "04899db2e9933b407bd41152ecdecf753a74c96949687025a7e6711a3791d5c1",
-      "sha256": "7b5165cdd972048ca7916dd9f40424f2616ef355ea7751f70504ac28cc39366c"
+      "sha256": "f969cf265f7bbc984529b9ce38722c45a0cc274a85425b7a289fd0af7bc3a6ab"
     },
     {
       "path": "crates/wosy-cli/src/source_state/semantic_selection.rs",
@@ -620,7 +620,7 @@
       "path": "crates/wosy-cli/src/source_state.rs",
       "base": "dev6",
       "base_sha256": "d20e688f9f5159087afcb6b34c010500ecb9db32a9d9ec2812995040987ba1dd",
-      "sha256": "572a413e703915b4264a02ba7eb4ae3d014d478fd4e47203b988e5b909b471b6"
+      "sha256": "1def4fb9bf6ea2a3a9917921800a83cf8459fd68802ea0588a1e2a9be2b15816"
     },
     {
       "path": "crates/wosy-cli/src/typed_comptime_delivery.rs",
