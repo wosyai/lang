@@ -20831,7 +20831,14 @@ fn run_private_named_after_startup(
         }
     }
     if !qualified && !has_dormant && expected.is_none() && ranked.is_none()
-        && !plans.is_empty() && plans.iter().all(closed_capped_value_proof)
+        && plans.iter().any(closed_capped_value_proof)
+        && plans.iter().all(|plan| closed_capped_value_proof(plan)
+            || (plan.typed.measure.is_none() && is_integer_type(plan.typed.result_type)
+                && !plan.typed.body.structure.has_ordinary_contextual_places()
+                && (super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(
+                    plan.typed.body,plan.typed.result_type)
+                    || (qualified_integer_proof_leaf(plan.typed.body,plan.typed.result_type)
+                        && closed_literal_proof_body(plan.typed.body)))))
     {
         let cohort=if arrays.is_empty() { None } else { Some(array_quantifier::Cohort::new(arrays, Some(calls))?) };
         return run_private_typed_result_catalog(owner,scope,cap,&plans,cohort.as_ref());

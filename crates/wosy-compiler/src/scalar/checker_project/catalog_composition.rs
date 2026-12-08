@@ -240,10 +240,14 @@ fn run_capped_typed_walk<E: OrderedRunEvidence>(
     );
     let mut trace=Rc::try_unwrap(effects.startup_search.take().ok_or(ProjectCheck::Unsupported)?)
         .map_err(|_|ProjectCheck::Unsupported)?.into_inner();
-    if trace.invalid() || trace.pending_proof_sites() {
+    let initialization=outcome?;
+    // This route has a single local startup owner. An unfinished walk
+    // that successfully returns has a typed empty lane, so enrolled
+    // initializer occurrences beyond the narrowing were never entered.
+    let pruned=matches!(initialization.visits.as_slice(),[InitializationVisit::Started]);
+    if trace.invalid() || (trace.pending_proof_sites() && !pruned) {
         return Err(ProjectCheck::Unsupported);
     }
-    let initialization=outcome?;
     let mut active=evidence.complete_startup(&initialization.reached)? || initialization.had_obligations;
     let mut completion=if trace.remaining()==0 { StartupAuthoredCompletion::LimitReached }
         else { StartupAuthoredCompletion::Exhausted };
