@@ -2621,12 +2621,17 @@ fn joined_checked_release_preserves_correlated_untouched_alias() {
 }
 
 #[test]
-fn checked_core_free_validates_unsafe_arity_types_and_owner_reuse_in_both_validators() {
+fn core_free_validates_checked_ownership_and_requires_unsafe_only_for_raw_release() {
+    let safe_checked = "%%start\nunit(u64) release = fn(count) { u8[count] bytes; core.free(&bytes); };\n%%end";
+    let (single, project) = both_reference_functions(safe_checked);
+    for diagnostics in [&single.diagnostics, &project.diagnostics] {
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
     for (text, code, marker) in [
             (
-                "%%start\nunit(u64) release = fn(count) { u8[count] bytes; core.free(&bytes); };\n%%end",
+                "%%start\nunit(*?u8) release = fn(pointer) { core.free(pointer, core.global_region()); };\n%%end",
                 "B0012",
-                "core.free(&bytes)",
+                "core.free(pointer, core.global_region())",
             ),
             (
                 "%%start\nunit(u64) release = fn(count) { u8[count] bytes; unsafe { core.free(); }; };\n%%end",
@@ -2635,8 +2640,8 @@ fn checked_core_free_validates_unsafe_arity_types_and_owner_reuse_in_both_valida
             ),
             (
                 "%%start\nunit(u64) release = fn(count) { u8[count] bytes; unsafe { core.free(&bytes, &bytes); }; };\n%%end",
-                "B0004",
-                "core.free(&bytes, &bytes)",
+                "B0003",
+                "&bytes, &bytes",
             ),
             (
                 "%%start\nunit(u64) release = fn(count) { u8[count] bytes; unsafe { core.free(count); }; };\n%%end",

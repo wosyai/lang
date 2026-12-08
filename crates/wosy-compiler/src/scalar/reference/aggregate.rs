@@ -3260,7 +3260,7 @@ leaf = overload {
 *u8(*?u8) unknown = fn(data) { u8 value = 0; if (data == null) { value = 0; }; &value };
 *u8(*?u8) consuming = fn(data) {
     u8 value = 0;
-    unsafe { value = core.load<u8>(data); core.free(data); };
+    unsafe { value = core.load<u8>(data); core.free(data, core.global_region()); };
     &value
 };
 %%end";
@@ -3328,7 +3328,7 @@ struct AmbiguousBuffer { *?u8 data; *?u8 spare; }
 };
 *u32(OtherBuffer) consume = fn(input) {
     u32 out = 0;
-    unsafe { out = core.load<u32>(input.data); core.free(input.data); };
+    unsafe { out = core.load<u32>(input.data); core.free(input.data, core.global_region()); };
     &out
 };
 *u8(AmbiguousBuffer) ambiguous = fn(input) {

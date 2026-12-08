@@ -74,7 +74,7 @@ u8(u8) probe = fn(value) {
             .insert(OccurrenceOrdinal(0), CfgPointId(6));
         assert_eq!(cloned.primary_call_point(OccurrenceOrdinal(0)), None);
         let encoded = serde_json::to_value(cfg).unwrap();
-        assert_eq!(encoded.as_object().unwrap().len(), 4);
+        assert!(!encoded.as_object().unwrap().contains_key("primary_call_points"));
         let decoded: ScalarReferenceCfg = serde_json::from_value(encoded.clone()).unwrap();
         assert!(decoded.primary_call_points.is_empty());
         assert_eq!(&decoded, cfg);

@@ -5055,10 +5055,18 @@ fn emit_ordered_final_outputs<'ctx, 'module>(
                 ScalarExpression::If { .. } | ScalarExpression::Match { .. }));
         let call = matches!(expression, ScalarExpression::Call { .. });
         let result = if let Some(types) = branch {
-            let destinations = outputs.outputs.get(offset..offset + types.len())
-                .ok_or("ordered branch produces too many results")?;
-            let sequence = crate::ScalarOutputSequence { span: outputs.span, outputs: destinations.to_vec() };
-            expression::emit_ordered_branch_outputs(context, state, expression, &sequence, path)?
+            let retained = (outputs.outputs.len() - offset).min(types.len());
+            if retained < types.len() {
+                // A preceding expression can fill part of this return
+                // sequence. Evaluate the whole selected arm, retiring
+                // unobserved outputs there, then keep only the remaining slots.
+                expression::emit_projected_branch_outputs(context, state, expression, retained, path)?
+                    .ok_or("missing checked branch output sequence")?
+            } else {
+                let destinations = &outputs.outputs[offset..offset + retained];
+                let sequence = crate::ScalarOutputSequence { span: outputs.span, outputs: destinations.to_vec() };
+                expression::emit_ordered_branch_outputs(context, state, expression, &sequence, path)?
+            }
         } else if call {
             // The checked call owns its complete result sequence even when
             // another expression supplies the next segment of the arm.
