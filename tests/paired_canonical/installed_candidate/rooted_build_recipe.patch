@@ -6413,10 +6413,10 @@ index 0000000..f9d3703
 +}
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..273a0be
+index 0000000..8e296de
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2182 @@
+@@ -0,0 +1,2197 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -7168,7 +7168,22 @@ index 0000000..273a0be
 +            });
 +            assert!(parse_graph.independently_retained_authored_file(&file, &source, &policy).unwrap().is_some());
 +            assert_eq!(fs::read(root.join(".wosy/cst/nodes.sqlite")).unwrap(), bytes_before);
-+            runtime.block_on(parse_graph.close()).unwrap();
++            let prior_generation = client.capture_acknowledged_source("app").unwrap().unwrap().generation();
++            fs::write(root.join("src/leaf.w"),
++                "%%start\n# WHY: interrupted source publication\ni32 value = 42;\n%%end\n").unwrap();
++            let interrupted = client.stage("app").unwrap().pending.unwrap();
++            assert!(interrupted.generation() > prior_generation);
++            assert!(parse_graph.snapshot(interrupted.root()).unwrap().is_none());
++            let after_crash = Arc::new(parse_graph);
++            let storage = SourceStorageWorker::new(after_crash.clone(), runtime.handle().clone(), slots, slots, slots).unwrap();
++            public_check(&root, &after_crash, &storage, &runtime, image);
++            assert!(client.selection("app").unwrap().pending.is_none());
++            let (selected, profile, semantic) = client.capture_current_semantic_selection().unwrap().unwrap();
++            assert_eq!((selected.selection().root, selected.generation()), (interrupted.root(), interrupted.generation()));
++            assert!(after_crash.installed_check_authored_files(selected.selection(), &profile, semantic).unwrap().is_some());
++            assert!(!after_crash.verified_installed_build_snapshot(selected.selection(), &profile, semantic).unwrap());
++            drop(storage);
++            runtime.block_on(Arc::into_inner(after_crash).unwrap().close()).unwrap();
 +        }
 +    }
 +
@@ -12877,10 +12892,10 @@ index 6c812bf..0e7b2d6 100644
 +
 diff --git b/crates/wosy-cli/src/semantic_check_owner.rs b/crates/wosy-cli/src/semantic_check_owner.rs
 new file mode 100644
-index 0000000..f51e305
+index 0000000..fadb337
 --- /dev/null
 +++ b/crates/wosy-cli/src/semantic_check_owner.rs
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,175 @@
 +//! Bind published canonical Check results to an admitted source selection.
 +//! This never opens backend code generation, a builder or a runtime phase.
 +use crate::{local_build_daemon::SourceStoreCustody, project_sources::LiveSourceReader, semantic_worktree,
@@ -12988,13 +13003,31 @@ index 0000000..f51e305
 +}
 +
 +
++/// Complete one exact durable SQLite proposal before making another one.
++async fn finish_check_source_attempt(
++    state: &SqliteSourceState, project: &str, target: &str, attempt: crate::source_state::SourceAttempt,
++    storage: &SourceStorageWorker, limits: wosy_daemon::BaseCstAdmissionLimits,
++) -> Result<bool> {
++    use crate::source_state::ReplaySource;
++    use wosy_daemon::SourceReconciliation;
++    let proposal = state.replay(target, ReplaySource::Pending)?.ok_or("Check source proposal disappeared")?;
++    if proposal.attempt != Some(attempt) || proposal.source.root != attempt.root() {
++        return Err("Check source proposal changed during preparation".into());
++    }
++    let selection = wosy_protocol::BuildSourceSelection { project: project.to_owned(), target: target.to_owned(), root: attempt.root() };
++    match storage.reconcile_acknowledged_source(selection, Some(proposal.source.delta), limits).await? {
++        SourceReconciliation::Known { root } | SourceReconciliation::Restored { root, .. } if root == attempt.root() =>
++            state.acknowledge(target, attempt),
++        _ => Err("Check source publication did not acknowledge the exact proposal".into()),
++    }
++}
++
 +/// Prepare only canonical source structure. No Build projection, LLVM, or
 +/// external builder is necessary for an independent Check snapshot.
 +async fn acknowledge_check_source(
 +    state: &mut SqliteSourceState, project: &str, target: &str,
 +    typed: Option<&wosy_protocol::TypedCheckInputAuthority>, graph: &SourceStore, storage: &SourceStorageWorker,
 +) -> Result<Option<crate::source_state::AcknowledgedSourceGeneration>> {
-+    use crate::source_state::ReplaySource;
 +    use wosy_daemon::{BaseCstAdmissionLimits, SourceReconciliation};
 +    use wosy_protocol::BuildSourceSelection;
 +    let limits = BaseCstAdmissionLimits { records: usize::MAX, record_bytes: usize::MAX,
@@ -13003,6 +13036,11 @@ index 0000000..f51e305
 +    if typed.is_some_and(|input| input.project != project || input.target != target) {
 +        return Ok(None);
 +    }
++    if let Some(interrupted) = state.selection(target)?.pending {
++        if !finish_check_source_attempt(state, project, target, interrupted, storage, limits).await? {
++            return Ok(None);
++        }
++    }
 +    let prepared = state.stage_local_proposal_with_authored_reader(target, graph)?;
 +    if typed.is_some_and(|input| input.source_root != prepared.root) {
 +        if let Some(pending) = prepared.pending { state.abandon(target, pending)?; }
@@ -13010,23 +13048,12 @@ index 0000000..f51e305
 +    }
 +    let selected = BuildSourceSelection { project: project.to_owned(), target: target.to_owned(), root: prepared.root };
 +    if let Some(attempt) = prepared.pending {
-+        let publish = async {
-+            let proposal = state.replay(target, ReplaySource::Pending)?.ok_or("Check source proposal disappeared")?;
-+            if proposal.attempt != Some(attempt) || proposal.source.root != prepared.root {
-+                return Err("Check source proposal changed during preparation".into());
-+            }
-+            Ok(storage.reconcile_acknowledged_source(selected.clone(), Some(proposal.source.delta), limits).await?)
-+        }.await;
-+        match publish {
-+            Ok(SourceReconciliation::Known { root } | SourceReconciliation::Restored { root, .. }) if root == prepared.root => {
-+                if !state.acknowledge(target, attempt)? { return Ok(None); }
-+            }
-+            other => {
++        match finish_check_source_attempt(state, project, target, attempt, storage, limits).await {
++            Ok(true) => (),
++            Ok(false) => return Ok(None),
++            Err(error) => {
 +                state.abandon(target, attempt)?;
-+                match other {
-+                    Err(error) => return Err(error),
-+                    Ok(_) => return Err("Check source publication did not acknowledge the exact proposal".into()),
-+                }
++                return Err(error);
 +            }
 +        }
 +    } else {
