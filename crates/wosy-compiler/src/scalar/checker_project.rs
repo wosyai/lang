@@ -7583,6 +7583,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             verified_contextual_result: None,
             target: None }];
         let result = self.drive_exact_calls::<NAMED>(&mut frames, collection, named_root);
+
         for frame in frames.into_iter().rev() {
             #[cfg(feature = "internal-checker")]
             if let Some(route) = &frame.callback_route {
@@ -9076,7 +9077,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && (self.observer.named_nested_scalar_route(target)
                     || self.observer.named_exact_watch(target).is_some_and(|watch|
                         watch.literal_leaf.is_some_and(|leaf| leaf.ty() == expected)
-                            || watch.result_pair && pair_receivers.is_some()))
+                            || watch.result_pair && pair_receivers.is_some()
+                            || (search.typed_named_call_stack && is_integer_type(expected)
+                                && watch.literal_leaf.is_none() && !watch.result_pair
+                                && !watch.citation && !watch.case_citation
+                                && named_stack_parameters(&signature.parameters)
+                                && !body.structure.checker_integer_call_locals.is_empty())))
                 && body.checker_named_route_frame() && body.contextual_formal().is_none()
                 && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty();
             let matches_plain_scalar = search.proof_free_scalar_initializers
@@ -9121,7 +9127,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let linked_fixed_snapshot = self.project.modules.last()
                 .is_some_and(|module| is_linked_access_source(&module.source)) && has_prepared_fixed_read_contract(body);
             let matches_plain_snapshot = snapshot_candidate
-                && closed_snapshot_history(body, linked_fixed_snapshot);
+                && (closed_snapshot_history(body, linked_fixed_snapshot)
+                    || closed_ordinary_local_snapshot_history(body));
             let scoped_context = search.proof_free_scalar_initializers && caller == &owner.source
                 && Observer::EXACT_CONTEXTUAL_BOOLEAN_UNIT
                 && (closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body));
@@ -9245,7 +9252,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && body.checker_named_route_frame()));
         #[cfg(feature = "internal-checker")]
         let named_root = if named_reached || ordinary_named {
-            candidate.map(|outer| NamedStackRoot { outer, nested_scalars: ordinary_named })
+            let bounded_typed_stack = named_reached && collection.is_some_and(|(_,ordered)|
+                ordered.failures.borrow().startup_search.as_ref()
+                    .is_some_and(|trace|trace.borrow().typed_named_call_stack));
+            candidate.map(|outer| NamedStackRoot { outer, nested_scalars: ordinary_named || bounded_typed_stack })
         } else { None };
         #[cfg(feature = "internal-checker")]
         if named_watch.is_some_and(|watch| (watch.citation && !named_reached)
@@ -20830,15 +20840,24 @@ fn run_private_named_after_startup(
             plans.push(plan);
         }
     }
-    if !qualified && !has_dormant && expected.is_none() && ranked.is_none()
-        && plans.iter().any(closed_capped_value_proof)
+    let exact_integer_catalog = arrays.is_empty() && plans.iter().any(|plan|
+        plan.typed.body.boundary.parameters.len()==2
+            && !plan.typed.body.structure.checker_integer_call_locals.is_empty())
+        && plans.iter().all(|plan| is_integer_type(plan.typed.result_type)
+            && plan.typed.body.boundary.parameters.iter().all(|parameter|is_integer_type(&parameter.ty))
+            && plan.typed.body.structure.checker_directives.is_empty()
+            && plan.has_no_authored_steps() && plan.public_calling_citation().is_none()
+            && closed_startup_integer_chain_frame(plan.typed.body, root));
+    let closed_value_catalog = plans.iter().any(closed_capped_value_proof)
         && plans.iter().all(|plan| closed_capped_value_proof(plan)
             || (plan.typed.measure.is_none() && is_integer_type(plan.typed.result_type)
                 && !plan.typed.body.structure.has_ordinary_contextual_places()
                 && (super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(
                     plan.typed.body,plan.typed.result_type)
                     || (qualified_integer_proof_leaf(plan.typed.body,plan.typed.result_type)
-                        && closed_literal_proof_body(plan.typed.body)))))
+                        && closed_literal_proof_body(plan.typed.body)))));
+    if !qualified && !has_dormant && expected.is_none() && ranked.is_none()
+        && (closed_value_catalog || exact_integer_catalog)
     {
         let cohort=if arrays.is_empty() { None } else { Some(array_quantifier::Cohort::new(arrays, Some(calls))?) };
         return run_private_typed_result_catalog(owner,scope,cap,&plans,cohort.as_ref());

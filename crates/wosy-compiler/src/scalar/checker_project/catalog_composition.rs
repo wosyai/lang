@@ -230,6 +230,7 @@ fn run_capped_typed_walk<E: OrderedRunEvidence>(
         None=>failure_search::StartUpSearch::formal_only(root),
     };
     trace.proof_free_scalar_initializers=true;
+    trace.typed_named_call_stack=true;
     if let Some(arrays) = arrays {
         arrays.enroll_local_capped_startup(project, calls, root, &mut trace)?;
         trace.retain_typed_boundary_walk();
