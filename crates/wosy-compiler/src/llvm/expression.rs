@@ -1321,6 +1321,24 @@ fn emit_core_invalidation<'ctx, 'module>(
         if !matches!(inputs, InvalidationInputs::Free) || arguments.len() != 1 {
             return Err("inconsistent checked core.free inputs".to_owned());
         }
+        let projected = candidates.iter().filter(|candidate| !candidate.place.projections.is_empty())
+            .find_map(|candidate| match memory::qualified_projected_place_type(state, &candidate.place.place, project) {
+                Ok(Some(ty @ ScalarType::RuntimeArray { .. })) => Some(Ok(ty)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            }).transpose()?;
+        if let Some(ty) = projected {
+            for candidate in &candidates {
+                let selected = memory::qualified_projected_place_type(state, &candidate.place.place, project)?;
+                if !selected.is_some_and(|selected| crate::scalar::scalar_type_equal(&ty, &selected)) {
+                    return Err("checked array release has inconsistent candidate storage".into());
+                }
+            }
+            // Use the already evaluated checked reference once. Rebuilding
+            // a projected place could evaluate an authored index twice.
+            runtime_array::drop_inline_owners(context, state, address, &ty)?;
+            return Ok(EmitValue::Unit);
+        }
         let owners = core_effect_owners(context, state, address, &candidates, project)?;
         let multiple = owners.len() > 1;
         for (name, selected) in owners {

@@ -1907,6 +1907,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 target: ReleaseTarget::Checked {
                                     address_point,
                                     candidates: Vec::new(),
+                                    addresses_runtime_array_descriptor: signature
+                                        .and_then(|signature| signature.parameters.first())
+                                        .is_some_and(|ty| matches!(ty, ScalarType::CheckedReference { inner, .. }
+                                            if matches!(inner.as_ref(), ScalarType::RuntimeArray { .. }))),
                                     address_span: SourceSpan::new(
                                         self.source.clone(),
                                         expression_span(&arguments[0]),
@@ -5768,25 +5772,55 @@ fn transfer_reference_facts(
                     }
                 }
                 if let CfgPointKind::Release {
-                    target: ReleaseTarget::Checked { address_span, .. },
+                    target: ReleaseTarget::Checked { address_span, addresses_runtime_array_descriptor, .. },
                 } = &point.kind
                 {
-                    for binding in candidates
-                        .iter()
-                        .map(|candidate| &candidate.place.binding)
-                        .collect::<BTreeSet<_>>()
+                    // A reference to an inner runtime-array value addresses
+                    // that descriptor, not all storage of the base binding.
+                    if *addresses_runtime_array_descriptor
+                        && candidates.iter().any(|candidate| !candidate.place.projections.is_empty())
                     {
-                        if !cfg.allocations.contains(binding) && !cfg.array_receiver_release_candidates.contains(binding) {
-                            errors.push(ReferenceAnalysisError::MissingContext {
-                                source_span: address_span.clone(),
-                                reason:
-                                    ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
-                            });
-                        } else if !state.released.insert(binding.clone()) {
-                            errors.push(ReferenceAnalysisError::MissingContext {
-                                source_span: point.source_span.clone(),
-                                reason: ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin,
-                            });
+                        let mut places = Vec::new();
+                        for candidate in candidates {
+                            let place = available_place(&candidate.place);
+                            if places.iter().any(|previous| reference_places_same(previous, &place)) {
+                                continue;
+                            }
+                            let bind = &place.binding;
+                            if place.projections.is_empty()
+                                && !cfg.allocations.contains(bind) && !cfg.array_receiver_release_candidates.contains(bind)
+                            {
+                                errors.push(ReferenceAnalysisError::MissingContext {
+                                    source_span: address_span.clone(),
+                                    reason: ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
+                                });
+                            }
+                            if unavailable_place(&state, &place) || state.released.contains(bind) {
+                                errors.push(ReferenceAnalysisError::ConflictingPlace {
+                                    source_span: point.source_span.clone(),
+                                    origins: unavailable_origins(&state, &place),
+                                });
+                            }
+                            places.push(place);
+                        }
+                        if let [place] = places.as_slice() {
+                            state.moved.push((place.clone(), point.source_span.clone()));
+                        } else {
+                            move_alternatives.extend(places.into_iter().map(|place| (place, point.source_span.clone())));
+                        }
+                    } else {
+                        for binding in candidates.iter().map(|candidate| &candidate.place.binding).collect::<BTreeSet<_>>() {
+                            if !cfg.allocations.contains(binding) && !cfg.array_receiver_release_candidates.contains(binding) {
+                                errors.push(ReferenceAnalysisError::MissingContext {
+                                    source_span: address_span.clone(),
+                                    reason: ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
+                                });
+                            } else if !state.released.insert(binding.clone()) {
+                                errors.push(ReferenceAnalysisError::MissingContext {
+                                    source_span: point.source_span.clone(),
+                                    reason: ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin,
+                                });
+                            }
                         }
                     }
                 }
@@ -6274,7 +6308,7 @@ fn transfer_reference_facts(
                 | CfgPointKind::BorrowEnumPayload { .. }
                 | CfgPointKind::Call { .. } => {
                     if let CfgPointKind::Borrow { place, .. } = &point.kind {
-                        if state.released.contains(&place.binding) {
+                        if state.released.contains(&place.binding) || unavailable_place(&state, place) {
                             errors.push(ReferenceAnalysisError::MissingContext {
                                 source_span: point.source_span.clone(),
                                 reason: ReferenceAnalysisErrorReason::MissingCheckedReferenceOrigin,

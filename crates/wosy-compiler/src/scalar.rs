@@ -557,6 +557,8 @@ pub enum ReleaseTarget {
         address_point: CfgPointId,
         candidates: Vec<InvalidationCandidate>,
         address_span: SourceSpan,
+        #[serde(default)]
+        addresses_runtime_array_descriptor: bool,
     },
 }
 

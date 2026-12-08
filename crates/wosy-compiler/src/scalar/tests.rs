@@ -2416,6 +2416,7 @@ fn checked_core_free_records_typed_owner_and_expires_derived_loans_in_both_valid
                     address_point,
                     candidates,
                     address_span,
+                    ..
                 },
         } = &release.kind
         else {
@@ -2511,6 +2512,7 @@ fn checked_core_free_retains_all_joined_owner_candidates_in_both_validators() {
                     candidates,
                     address_point,
                     address_span,
+                    ..
                 },
         } = &point.kind
         else {

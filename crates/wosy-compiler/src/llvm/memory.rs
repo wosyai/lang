@@ -258,10 +258,15 @@ fn allocation_leaf_layout(
             let layout = crate::scalar::callable_descriptor_layout(target_layout);
             Ok((layout.size, layout.alignment))
         }
+        ScalarType::RuntimeArray { .. } => {
+            // A runtime array value stored inside another aggregate occupies
+            // its target descriptor, not the dynamically sized backing.
+            let layout = crate::scalar::runtime_array_descriptor_layout(target_layout);
+            Ok((layout.size, layout.alignment))
+        }
         ScalarType::Array { .. } => unreachable!("fixed arrays are peeled before leaf allocation"),
         ScalarType::Named { .. }
         | ScalarType::Qualified { .. }
-        | ScalarType::RuntimeArray { .. }
         | ScalarType::Unit
         | ScalarType::Error => {
             Err("runtime allocation requires a sized element type".to_owned())
