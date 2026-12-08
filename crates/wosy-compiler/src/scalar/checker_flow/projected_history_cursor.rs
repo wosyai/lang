@@ -114,11 +114,18 @@ impl<'a> Machine<'a> {
             if !matches!(formal.ty, ScalarType::F32 | ScalarType::F64) { roots.add(id, &formal.ty); }
         }
         roots.parameters = roots.axes.len();
-        let row = match entry {
+        let mut row = match entry {
             Some(CallableHistoryEntry(row)) if row.len() == roots.parameters && row.iter().all(|d| !d.is_empty()) => row,
             Some(_) => return None,
             None => roots.axes.iter().map(|(_, ty)| ordinary_parameter_set(ty, body.checker_has_authored_match_history()).map(Rc::new)).collect::<Option<IntegerRow>>()?,
         };
+        if row.symbolic_order() && !body.assignments.is_empty() {return None;}
+        if symbolic && body.assignments.is_empty() && roots.parameters>1
+            && !body.structure.checker_ordinary_integer_comparisons.is_empty()
+        {
+            row.allow_wide_order=true;
+            roots.ordinary_comparison_work.get_or_insert(0);
+        }
         let block = IntegerBlockCursor::new(body.structure.root, roots.parameters, IntegerInputs(vec![row]));
         Some(Self::Unit { roots, block })
     }
@@ -368,7 +375,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                 continue;
             }
             if let Some(row) = cursor.path.0.get(pending.row) {
-                if row.symbolic_order() {return None;}
+                if row.symbolic_order() && !matches!(pending.effect,ExactCallEffect::Unit(_)) {return None;}
                 if pending.route.is_none() {
                     pending.route = Some(resolve(target,body,site,signature)?);
                 }
@@ -452,7 +459,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                     if let Some(trace)=trace { tracker.append(row,CallableHistoryStep::ObservedFloatTrace(trace)); }
                     pending.receipts.push_back(CallableHistoryCall::UnitPartitions(vec![UnitHistoryPiece {
                         storage:row.storage.take(),domains:std::mem::take(&mut row.cells),
-                        steps:ReturnHistory::Shared(row.callable_history),
+                        orders:Vec::new(),steps:ReturnHistory::Shared(row.callable_history),
                     }]));
                     continue;
                 }
@@ -527,7 +534,11 @@ pub(in super::super) fn drive_finite_history<'p>(
                         for row in path.0 {
                             let domains = row.cells.get(..roots.parameters)?;
                             histories.borrow().charge(domains.iter().map(|d| 1+d.interval_count()).sum())?;
-                            pieces.push(UnitHistoryPiece { storage: row.storage, domains: domains.to_vec(), steps: ReturnHistory::Shared(row.callable_history) });
+                            let mut fuel=work.get();
+                            let orders=row.formal_orders(roots.parameters,&mut fuel)?;
+                            work.set(fuel);
+                            pieces.push(UnitHistoryPiece { storage: row.storage, domains: domains.to_vec(), orders,
+                                steps: ReturnHistory::Shared(row.callable_history) });
                         }
                         Outcome::Return(CallableHistoryCall::UnitPartitions(pieces))
                     }
@@ -770,7 +781,7 @@ fn project_grouped_parent(row:&IntegerRow, operands:&[Atom],
     }
     let cost=Cell::new(0);
     let mut child=ProjectedUnitHistory { operands:&operands_in_frame, row:&materialized }
-        .entry(parameters,&cost)?.0;
+        .entry_with_orders(parameters,&cost,false)?.0;
     charge_call_work(work,cost.get())?;
     child.callable_history=row.callable_history;
     if row.symbolic_order() {

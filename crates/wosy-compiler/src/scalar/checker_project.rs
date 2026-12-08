@@ -18505,6 +18505,7 @@ pub(super) fn closed_grouped_requirements(body: &FunctionCallSites) -> bool {
             };
             matches!(body.structure.checker_branches.get(condition),
                 Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
+                || body.structure.checker_ordinary_integer_comparisons.contains_key(condition)
                 || (body.boundary.parameters.len()==1 && body.structure.checker_ordinary_booleans.get(condition)
                     .is_some_and(super::checker_flow::call_free_history_boolean))
         })

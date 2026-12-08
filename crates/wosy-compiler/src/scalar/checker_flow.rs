@@ -4578,6 +4578,7 @@ pub(super) enum CallableHistoryCompletion {
 pub(super) struct UnitHistoryPiece {
     storage: Option<Rc<ProjectedStorage>>,
     domains: Vec<Rc<IntegerSet>>,
+    orders: Vec<difference_bounds::Arc>,
     steps: ReturnHistory,
 }
 
@@ -6524,6 +6525,12 @@ impl<'a> NestedIntegerArgument<'a> {
 #[cfg(feature = "internal-checker")]
 impl ProjectedUnitHistory<'_> {
     fn entry(&self, parameters: &[ScalarType], work: &std::cell::Cell<usize>) -> Option<CallableHistoryEntry> {
+        self.entry_with_orders(parameters,work,true)
+    }
+
+    fn entry_with_orders(&self, parameters: &[ScalarType], work: &std::cell::Cell<usize>,
+        export_order:bool,
+    ) -> Option<CallableHistoryEntry> {
         use CallableHistoryOperand::{Axis, Exact};
         let integer_parameters = parameters.iter().filter(|ty| !matches!(ty, ScalarType::F32 | ScalarType::F64));
         if self.operands.len() != integer_parameters.clone().count() { return None; }
@@ -6563,6 +6570,16 @@ impl ProjectedUnitHistory<'_> {
                 }
                 _ => return None,
             }
+        }
+        if self.row.symbolic_order() && export_order {
+            let axes=self.operands.iter().enumerate().filter_map(|(position,operand)| match operand {
+                Axis(_,axis)=>Some((*axis,position,BigInt::default())),
+                Exact(..)=>None,
+            }).collect::<Vec<_>>();
+            let orders=self.row.project_orders(&axes,&mut charged)?;
+            let mut closed=row.normalize_orders(&orders,&mut charged)?.0;
+            if closed.len()!=1 {return None;}
+            row=closed.pop()?;
         }
         work.set(charged);
         Some(CallableHistoryEntry(row))
@@ -7797,6 +7814,9 @@ enum GroupResultOrigin {
 #[cfg(feature = "internal-checker")]
 fn grouped_entry<'a>(roots:&mut IntegerRoots<'a>, body:&'a FunctionCallSites,
     row:&mut IntegerRow) -> Option<()> {
+    // Even a direct provider may have two terminal arms. Reuse the
+    // same grouped cursor that owns both arms in a nested provider.
+    roots.resumable_group_terminal = true;
     row.allow_wide_order = roots.parameters > 1
         && !body.structure.checker_ordinary_integer_comparisons.is_empty();
     let captures=&body.boundary.checker_group_entry_captures;
@@ -9134,7 +9154,11 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
                     let domains = row.cells.get(..arity)?;
                     let cost = domains.iter().try_fold(arity, |cost, domain| cost.checked_add(domain.interval_count()))?;
                     tracker.charge(cost)?;
-                    pieces.push(UnitHistoryPiece { storage: row.storage.clone(), domains: domains.to_vec(), steps: tracker.retained(row.callable_history)? });
+                    let mut fuel=tracker.work.get();
+                    let orders=row.formal_orders(arity,&mut fuel)?;
+                    tracker.work.set(fuel);
+                    pieces.push(UnitHistoryPiece { storage: row.storage.clone(), domains: domains.to_vec(),
+                        orders, steps: tracker.retained(row.callable_history)? });
                 }
                 tracker.unit_return_paths = Some(pieces);
             }
@@ -11044,6 +11068,48 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     }
                     #[cfg(feature = "internal-checker")]
                     if COLLECT && roots.ordinary_comparison_work.is_some()
+                        && structure.checker_ordinary_integer_comparisons.contains_key(&expression)
+                    {
+                        if let Some(tracker)=roots.callable_history {
+                            if path.0.first().is_some_and(|first|
+                                path.0.iter().any(|other|other.callable_history!=first.callable_history))
+                            {
+                                let require=directive.operation==CheckerOperation::Require;
+                                let count=path.0.len();
+                                let groups=group_callable_rows(std::mem::take(&mut path.0),
+                                    |row|row.callable_history,count,tracker)?;
+                                let mut continued=Vec::new();
+                                for group in groups {
+                                    let original=IntegerInputs(group);
+                                    let [rejected,accepted]=original.ordinary_predicate_at(
+                                        structure,expression,roots,[require,!require])??;
+                                    roots.reached_obligation=true;
+                                    let witness=if require {
+                                        continued.extend(original.0);
+                                        rejected
+                                    } else if accepted.is_unreachable() {original} else {
+                                        continued.extend(accepted.0);
+                                        IntegerInputs::default()
+                                    };
+                                    if !witness.is_unreachable() {
+                                        let mut fuel=tracker.borrow().work.get();
+                                        let equal_axes=witness.common_equal_axes_bounded(&mut fuel)?;
+                                        charge_call_work(&mut fuel,roots.axes.len())?;
+                                        tracker.borrow().work.set(fuel);
+                                        (failures.as_deref_mut()?.sink)(IntegerCheckFailure {
+                                            directive:expression,equal_axes,state:witness,axes:roots.axes.clone(),
+                                        });
+                                        roots.after_startup_candidate()?;
+                                        if tracker.borrow().stopped {break;}
+                                    }
+                                }
+                                path=IntegerInputs(continued);
+                                continue;
+                            }
+                        }
+                    }
+                    #[cfg(feature = "internal-checker")]
+                    if COLLECT && roots.ordinary_comparison_work.is_some()
                         && !(authored_return.discards_closed_float_output() && structure.checker_ordinary_booleans.get(&expression)
                             .is_some_and(call_free_history_boolean))
                     {
@@ -11100,10 +11166,22 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         if let Some(work) = &mut roots.affine_work {
                             path.charge_affine_disjunction(axis, &cuts, directive.operation == CheckerOperation::Require, work)?;
                         }
-                        let failing = match directive.operation {
+                        #[allow(unused_mut)]
+                        let mut failing = match directive.operation {
                             CheckerOperation::Require => path.disjunction_failure_witness(axis, &cuts),
                             CheckerOperation::Narrow => path.narrow_disjunction_or_witness(axis, &cuts),
                         };
+                        #[cfg(feature = "internal-checker")]
+                        {
+                            if directive.operation == CheckerOperation::Narrow
+                                && path.0.iter().any(IntegerRow::symbolic_order)
+                            {
+                                path=path.refresh_order_domains()?;
+                            }
+                            if failing.0.iter().any(IntegerRow::symbolic_order) {
+                                failing=failing.refresh_order_domains()?;
+                            }
+                        }
                         if !failing.is_unreachable() {
                             (failures.as_deref_mut()?.sink)(IntegerCheckFailure {
                                 directive: expression, equal_axes: failing.common_equal_axes(), state: failing, axes: roots.axes.clone(),
@@ -11285,9 +11363,24 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 if applied.iter().any(|(&axis, domain)| next.get(axis) != Some(domain)) {
                                     return None;
                                 }
-                                tracker.resume_history(&mut next, &piece.steps)?;
-                                tracker.append(&mut next, returned);
-                                survivors.0.push(next);
+                                let mut fuel=tracker.work.get();
+                                let mut required=Vec::new();
+                                for edge in piece.orders {
+                                    match (operands.get(edge.left)?,operands.get(edge.right)?) {
+                                        (CallableHistoryOperand::Axis(_,left),CallableHistoryOperand::Axis(_,right))=>
+                                            required.push(difference_bounds::Arc {left:*left,right:*right,limit:edge.limit}),
+                                        // The selected domains already carry every consequence
+                                        // involving an original literal.
+                                        _=>{},
+                                    }
+                                }
+                                let closed=next.normalize_orders(&required,&mut fuel)?;
+                                tracker.work.set(fuel);
+                                for mut next in closed.0 {
+                                    tracker.resume_history(&mut next, &piece.steps)?;
+                                    tracker.append(&mut next, returned.clone());
+                                    survivors.0.push(next);
+                                }
                             }
                         }
                         path = survivors;

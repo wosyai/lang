@@ -19,6 +19,12 @@ impl IntegerRow {
         self.order_facts.as_deref().map_or(&[],Vec::as_slice)
     }
 
+    pub(super) fn formal_orders(&self, arity:usize, work:&mut usize) -> Option<Vec<OrderArc>> {
+        if !self.symbolic_order() {return Some(Vec::new());}
+        let axes=(0..arity).map(|axis|(axis,axis,BigInt::default())).collect::<Vec<_>>();
+        self.project_orders(&axes,work)
+    }
+
     // The bounds were transitively closed before storage. Restricting them
     // to a set of surviving coordinates is existential projection, not a
     // loss of a relation that formerly ran through a hidden lexical value.
