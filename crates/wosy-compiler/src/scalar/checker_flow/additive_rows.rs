@@ -7,7 +7,9 @@
 use super::*;
 use std::collections::BTreeMap;
 mod sum_factors;
-pub(super) use sum_factors::Fact as SumFact;
+pub(super) use sum_factors::{
+    Fact as SumFact, project_to_formals as sum_call_entry, merge_returned as merge_returned_sums,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AdditiveForm {
@@ -57,7 +59,7 @@ impl AdditiveForm {
 
 impl IntegerRow {
     pub(super) fn has_additive_forms(&self) -> bool {
-        self.additive_forms.is_some()
+        self.additive_forms.is_some() || self.additive_sum_facts.is_some()
     }
 
     fn additive_form(&self, axis: usize) -> Option<AdditiveForm> {

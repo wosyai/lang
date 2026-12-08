@@ -176,3 +176,84 @@ pub(super) fn realize(mut row: IntegerRow, work: &mut usize) -> Option<Option<In
     }
     Some(Some(row))
 }
+
+fn canonical_fact(mut basis: Vec<(usize,bool)>, mut domain: IntegerSet) -> Option<Fact> {
+    basis.sort_unstable_by_key(|&(axis,_)| axis);
+    if basis.windows(2).any(|pair| pair[0].0 == pair[1].0) { return None; }
+    if basis.first()?.1 {
+        for (_, negative) in &mut basis { *negative = !*negative; }
+        domain = domain.affine_unit(true,&BigInt::default(),false);
+    }
+    Some(Fact { basis:Rc::new(basis), domain:Rc::new(domain) })
+}
+
+fn attach(row: &mut IntegerRow, fact: Fact, work: &mut usize) -> Option<bool> {
+    if !compatible_basis(row, &fact.basis) { return None; }
+    charge_call_work(work, fact.basis.len().saturating_add(1))?;
+    let facts = Rc::make_mut(row.additive_sum_facts.get_or_insert_with(Default::default));
+    if let Some(previous) = facts.iter_mut().find(|prior| prior.basis == fact.basis) {
+        let Some(domain) = exact_intersection(&previous.domain,&fact.domain,work)? else { return Some(false); };
+        previous.domain = Rc::new(domain);
+    } else {
+        facts.push(fact);
+    }
+    Some(true)
+}
+
+pub(in super::super) fn project_to_formals(
+    source: &IntegerRow, child: &mut IntegerRow, aliases: &HashMap<usize,usize>, work: &mut usize,
+) -> Option<()> {
+    let Some(facts) = &source.additive_sum_facts else { return Some(()); };
+    child.additive_parameter_count = child.len();
+    for fact in facts.iter() {
+        let mut basis=Vec::new();
+        for &(axis, sign) in fact.basis.iter() {
+            if let Some(&formal) = aliases.get(&axis) {
+                basis.push((child.canonical_axis(formal), sign));
+            }
+        }
+        if basis.is_empty() { continue; }
+        // Losing a column of a live sum takes existential projection and
+        // reattachment to the original region. Never send its marginals
+        // as if the child had an unrelated product of integer inputs.
+        if basis.len() != fact.basis.len() { return None; }
+        let relation = canonical_fact(basis, fact.domain.as_ref().clone())?;
+        if !attach(child, relation, work)? { return None; }
+    }
+    let Some(projected)=close(child.clone(),work)? else { return None; };
+    *child=projected;
+    Some(())
+}
+
+pub(in super::super) fn merge_returned(
+    mut target: IntegerRow, formals: &[CallableHistoryOperand<'_>],
+    facts: Option<&[Fact]>, parameter_count: usize, work: &mut usize,
+) -> Option<Option<IntegerRow>> {
+    let Some(facts) = facts else { return close(target,work); };
+    target.additive_parameter_count = parameter_count;
+    for fact in facts {
+        let mut basis=Vec::new();
+        let mut constant=BigInt::default();
+        for &(slot, negated) in fact.basis.iter() {
+            match formals.get(slot)? {
+                CallableHistoryOperand::Axis(_, axis) => basis.push((target.canonical_axis(*axis), negated)),
+                CallableHistoryOperand::Exact((_, value)) => {
+                    if negated { constant -= *value; } else { constant += *value; }
+                }
+            }
+        }
+        let domain=fact.domain.affine_unit(false,&-constant,false);
+        if basis.is_empty() {
+            if !domain.contains(&BigInt::default()) { return Some(None); }
+            continue;
+        }
+        if basis.len() < 3 {
+            // Literal substitutions in an exported fact are visible in
+            // the compact formal cell; compact lower-arity transport is
+            // handled by its existing unary/difference rules.
+            return None;
+        }
+        if !attach(&mut target, canonical_fact(basis, domain)?, work)? { return Some(None); }
+    }
+    close(target,work)
+}

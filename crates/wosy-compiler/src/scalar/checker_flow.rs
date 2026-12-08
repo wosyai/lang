@@ -4697,6 +4697,7 @@ pub(super) struct UnitHistoryPiece {
     storage: Option<Rc<ProjectedStorage>>,
     domains: Vec<Rc<IntegerSet>>,
     orders: Vec<difference_bounds::Arc>,
+    sum_facts: Option<Rc<Vec<additive_rows::SumFact>>>,
     steps: ReturnHistory,
 }
 
@@ -6713,6 +6714,10 @@ impl ProjectedUnitHistory<'_> {
             let mut closed=row.normalize_orders(&orders,&mut charged)?.0;
             if closed.len()!=1 {return None;}
             row=closed.pop()?;
+        }
+        if self.row.additive_sum_facts.is_some() {
+            if !export_order { return None; }
+            additive_rows::sum_call_entry(self.row, &mut row, &aliases, &mut charged)?;
         }
         work.set(charged);
         Some(CallableHistoryEntry(row))
@@ -9300,8 +9305,8 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
                     let mut fuel=tracker.work.get();
                     let orders=row.formal_orders(arity,&mut fuel)?;
                     tracker.work.set(fuel);
-                    pieces.push(UnitHistoryPiece { storage: row.storage.clone(), domains: domains.to_vec(),
-                        orders, steps: tracker.retained(row.callable_history)? });
+                    pieces.push(UnitHistoryPiece { storage: row.storage.clone(), domains: domains.to_vec(), orders,
+                        sum_facts: row.additive_sum_facts.clone(), steps: tracker.retained(row.callable_history)? });
                 }
                 tracker.unit_return_paths = Some(pieces);
             }
@@ -10350,7 +10355,7 @@ fn project_callable_compound_directive<'a>(
         }).collect::<Option<Vec<_>>>()?);
         let carries_radix = before.0.iter().any(IntegerRow::has_closed_radix);
         let carries_additive = before.0.iter().any(IntegerRow::has_additive_forms);
-        let additive_guard = roots.closed_additive_guards;
+        let additive_guard = roots.closed_additive_guards || carries_additive;
         let [mut rejecting, mut passing] = 'prepared: {
             if require && carries_additive {
                 use super::reference::CheckerOrdinaryBoolean as Bool;
@@ -11052,7 +11057,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 if let Some(directive) = structure.checker_directives.get(&expression) {
                     #[cfg(feature = "internal-checker")]
-                    if COLLECT && roots.closed_additive_guards {
+                    if COLLECT && (roots.closed_additive_guards
+                        || path.0.iter().any(|row| row.additive_sum_facts.is_some()))
+                    {
 
                         use super::reference::CheckerOrdinaryBoolean as Bool;
                         let synthetic;
@@ -11657,12 +11664,18 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                     }
                                 }
                                 let closed=next.normalize_orders(&required,&mut fuel)?;
-                                tracker.work.set(fuel);
-                                for mut next in closed.0 {
+                                for next in closed.0 {
+                                    let sums=piece.sum_facts.as_deref().map(Vec::as_slice);
+                                    let Some(mut next)=additive_rows::merge_returned_sums(
+                                        next, &operands, sums, roots.parameters, &mut fuel)?
+                                        else {continue;};
+                                    tracker.work.set(fuel);
                                     tracker.resume_history(&mut next, &piece.steps)?;
                                     tracker.append(&mut next, returned.clone());
+                                    fuel=tracker.work.get();
                                     survivors.0.push(next);
                                 }
+                                tracker.work.set(fuel);
                             }
                         }
                         path = survivors;

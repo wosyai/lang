@@ -284,7 +284,6 @@ pub(in super::super) fn drive_finite_history<'p>(
     }
     let mut stack = vec![Frame { target: root, machine, pending: None }];
     loop {
-        let nested_frame = stack.len() > 1;
         let frame = stack.last_mut()?;
         let target = frame.target;
         let body = body_of(target)?;
@@ -479,7 +478,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                     if let Some(trace)=trace { tracker.append(row,CallableHistoryStep::ObservedFloatTrace(trace)); }
                     pending.receipts.push_back(CallableHistoryCall::UnitPartitions(vec![UnitHistoryPiece {
                         storage:row.storage.take(),domains:std::mem::take(&mut row.cells),
-                        orders:Vec::new(),steps:ReturnHistory::Shared(row.callable_history),
+                        orders:Vec::new(),sum_facts:None,steps:ReturnHistory::Shared(row.callable_history),
                     }]));
                     continue;
                 }
@@ -552,14 +551,13 @@ pub(in super::super) fn drive_finite_history<'p>(
                         observed.set(observed.get() || roots.reached_obligation);
                         let mut pieces = Vec::with_capacity(path.0.len());
                         for row in path.0 {
-                            if nested_frame && row.additive_sum_facts.is_some() { return None; }
                             let domains = row.cells.get(..roots.parameters)?;
                             histories.borrow().charge(domains.iter().map(|d| 1+d.interval_count()).sum())?;
                             let mut fuel=work.get();
                             let orders=row.formal_orders(roots.parameters,&mut fuel)?;
                             work.set(fuel);
                             pieces.push(UnitHistoryPiece { storage: row.storage, domains: domains.to_vec(), orders,
-                                steps: ReturnHistory::Shared(row.callable_history) });
+                                sum_facts: row.additive_sum_facts, steps: ReturnHistory::Shared(row.callable_history) });
                         }
                         Outcome::Return(CallableHistoryCall::UnitPartitions(pieces))
                     }
