@@ -6291,7 +6291,7 @@ pub(super) enum CheckerIntegerCallArgument {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct CheckerLocalIntegerArray {
     pub(super) element: ScalarType,
-    pub(super) extent: u64,
+    pub(super) extent: Option<u64>,
     pub(super) initializer: Option<OccurrenceOrdinal>,
     pub(super) cells: BTreeMap<usize, ReferenceBindingId>,
 }
@@ -11387,17 +11387,17 @@ impl StructuralWalker<'_, '_> {
                         let shape=match (&receiver.ty,&initialization) {
                             (ScalarType::RuntimeArray {element,..},BindingInitialization::Allocation {lengths}) =>
                                 match lengths.as_slice() {
-                                    [slot] if slot.position==0 && slot.ty==ScalarType::U64 =>
-                                        self.structure.prepared_range_literals.get(&slot.expression)
-                                            .and_then(|value|u64::try_from(value).ok())
-                                            .map(|extent|(element.as_ref(),extent,None)),
+                                    [slot] if slot.position==0 && slot.ty==ScalarType::U64
+                                        && self.structure.checked_types.expressions.get(&slot.expression)==Some(&ScalarType::U64) =>
+                                        Some((element.as_ref(),self.structure.prepared_range_literals.get(&slot.expression)
+                                            .and_then(|value|u64::try_from(value).ok()),None)),
                                     _=>None,
                                 },
                             (ScalarType::Array {element,length,..},BindingInitialization::Allocation { lengths })
-                                if lengths.is_empty()=>Some((element.as_ref(),*length,None)),
+                                if lengths.is_empty()=>Some((element.as_ref(),Some(*length),None)),
                             (ScalarType::Array {element,length,..},BindingInitialization::Outputs(outputs))
                                 if outputs.secondary.is_empty() && matches!(&binding.value,ScalarExpression::ArrayLiteral { .. }) =>
-                                    Some((element.as_ref(),*length,Some(outputs.primary))),
+                                    Some((element.as_ref(),Some(*length),Some(outputs.primary))),
                             _=>None,
                         };
                         if let Some((element,extent,initializer))=shape.filter(|(element,_,_)|is_integer_type(element)) {
@@ -11524,7 +11524,7 @@ impl StructuralWalker<'_, '_> {
         let NamedPlaceRootIdentity::Lexical(owner) = owners.get(&base)? else { return None; };
         let roster = self.structure.checker_local_integer_arrays.get_mut(owner)?;
         let element=match self.structure.checked_types.places.get(&base)? {
-            ScalarType::Array { element, length, .. } if *length==roster.extent=>element,
+            ScalarType::Array { element, length, .. } if Some(*length)==roster.extent=>element,
             ScalarType::RuntimeArray { element, .. } if roster.initializer.is_none()=>element,
             _=>return None,
         };
@@ -11532,7 +11532,8 @@ impl StructuralWalker<'_, '_> {
             || self.structure.checked_types.expressions.get(&at)? != &ScalarType::U64
         { return None; }
         let index = usize::try_from(self.structure.checker_integer_literals.get(&at)?).ok()?;
-        if u64::try_from(index).ok()? >= roster.extent { return None; }
+        let coordinate=u64::try_from(index).ok()?;
+        if roster.extent.is_some_and(|extent|coordinate>=extent) { return None; }
         roster.cells.entry(index).or_insert_with(|| ReferenceBindingId {
             kind: ReferenceBindingKind::CheckerSnapshotField(index), ..owner.clone()
         });

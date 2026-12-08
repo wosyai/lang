@@ -2787,11 +2787,25 @@ impl FromIterator<Rc<IntegerSet>> for IntegerRow {
 
 #[cfg(feature = "internal-checker")]
 fn array_cell_axis<'a>(
-    calls: &'a FunctionCallSites, roots: &IntegerRoots<'a>, cell: &super::reference::CheckerLocalIntegerCellUse,
+    calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, path:&IntegerInputs,
+    cell: &super::reference::CheckerLocalIntegerCellUse,
 ) -> Option<usize> {
     let owner=calls.structure.checker_local_integer_arrays.get(&cell.owner)?;
     let (axis,ty)=roots.lookup(owner.cells.get(&cell.index)?)?;
-    (ty==&owner.element).then_some(axis)
+    if ty!=&owner.element {return None;}
+    if owner.extent.is_none() {
+        let relation=IntegerRelation::from_operator(&BinaryOperator::Greater)?;
+        let coordinate=BigInt::from(cell.index);
+        let work=roots.ordinary_local_work.get_or_insert(0);
+        for row in &path.0 {
+            let extent=row.runtime_array_extents.as_ref()?.get(&cell.owner)?.values(row)?;
+            charge_call_work(work,extent.interval_count().saturating_add(1))?;
+            // Check the stored allocation extent, not the source spelling
+            // or a later equality of unrelated lengths.
+            if !extent.every_at_extremes(relation,&coordinate) {return None;}
+        }
+    }
+    Some(axis)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -12555,7 +12569,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 #[cfg(feature = "internal-checker")]
                 if roots.allow_local_integer_cells {
                     if let Some((cell,rhs))=structure.checker_local_integer_array_writes.get(&(group.block,group.item)) {
-                        let axis=array_cell_axis(calls,roots,cell)?;
+                        let axis=array_cell_axis(calls,roots,&path,cell)?;
                         let ty=&structure.checker_local_integer_arrays.get(&cell.owner)?.element;
                         let work=roots.ordinary_local_work.get_or_insert(0);
                         if let Some(value)=structure.checker_integer_literals.get(rhs) {
@@ -12968,20 +12982,23 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 if roots.allow_local_integer_cells {
                     if let Some(owner)=structure.checker_local_integer_array_roots.get(&(block,item.position)) {
                         let array=structure.checker_local_integer_arrays.get(owner)?;
-                        install_local_integer_cells(calls,roots,&mut path,array)?;
-                        if structure.checker_runtime_array_lengths.contains_key(&(block,item.position)) {
-                            let value=Rc::new(IntegerSet::singleton(&BigInt::from(array.extent)));
-                            let work=roots.ordinary_local_work.get_or_insert(0);
-                            for row in &mut path.0 {
-                                let extents=row.runtime_array_extents.get_or_insert_with(||Rc::new(HashMap::new()));
-                                charge_call_work(work,extents.len().saturating_add(1))?;
-                                Rc::make_mut(extents).insert(owner.clone(),RuntimeArrayExtent::Observed(Rc::clone(&value)));
+                        if let Some(extent)=array.extent {
+                            install_local_integer_cells(calls,roots,&mut path,array)?;
+                            if structure.checker_runtime_array_lengths.contains_key(&(block,item.position)) {
+                                let value=Rc::new(IntegerSet::singleton(&BigInt::from(extent)));
+                                let work=roots.ordinary_local_work.get_or_insert(0);
+                                for row in &mut path.0 {
+                                    let extents=row.runtime_array_extents.get_or_insert_with(||Rc::new(HashMap::new()));
+                                    charge_call_work(work,extents.len().saturating_add(1))?;
+                                    Rc::make_mut(extents).insert(owner.clone(),RuntimeArrayExtent::Observed(Rc::clone(&value)));
+                                }
                             }
+                            continue;
                         }
-                        continue;
+                        if !structure.checker_runtime_array_lengths.contains_key(&(block,item.position)) {return None;}
                     }
                     if let Some(cell)=structure.checker_local_integer_array_reads.get(&(block,item.position)) {
-                        let axis=array_cell_axis(calls,roots,cell)?;
+                        let axis=array_cell_axis(calls,roots,&path,cell)?;
                         let identity=structure.projected_integer_locals.get(&(block,item.position))?;
                         let [receiver]=binding.receivers() else {return None;};
                         if &receiver.ty!=roots.axes.get(axis)?.1 {return None;}
@@ -13003,9 +13020,13 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         }
                         _ => None,
                     };
-                    let immutable_extent = calls.assignments.is_empty()
+                    let local_cells=roots.allow_local_integer_cells
+                        .then(||structure.checker_local_integer_arrays.get(owner)).flatten();
+                    // This array frame authenticates every write as a cell
+                    // replacement. A lexical length source cannot be reassigned.
+                    let immutable_extent = local_cells.is_some() || (calls.assignments.is_empty()
                         && (super::checker_project::closed_grouped_array_extent_history(calls)
-                            || calls.call_occurrences.iter().all(|site| calls.array_extent_operand(site.ordinal).is_some()));
+                            || calls.call_occurrences.iter().all(|site| calls.array_extent_operand(site.ordinal).is_some())));
                     let capture_extent = !calls.assignments.is_empty()
                         && super::checker_project::closed_array_extent_history(calls);
                     let mut computed = None;
@@ -13092,6 +13113,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     if let Some((_,binding))=capture {
                         roots.add(binding,&ScalarType::U64);
                         roots.allow_ordinary_affine_overwrites=true;
+                    }
+                    if let Some(array)=local_cells {
+                        install_local_integer_cells(calls,roots,&mut path,array)?;
                     }
                     continue;
                 }

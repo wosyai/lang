@@ -17886,7 +17886,7 @@ pub(super) fn closed_local_integer_array_cells(body:&FunctionCallSites)->bool {
         && structure.blocks.iter().all(|block|!block.unsafe_context)
         && structure.checker_local_integer_arrays.values().all(|array|array.initializer.is_none_or(|origin| {
             let Some(ScalarType::Array {element,length,..})=structure.checked_types.expressions.get(&origin) else {return false;};
-            if **element!=array.element || *length!=array.extent {return false;}
+            if **element!=array.element || Some(*length)!=array.extent {return false;}
             let Ok(width)=usize::try_from(*length) else {return false;};
             (0..width).all(|slot| {
                 let Some(OccurrenceNode::Expression(at))=structure.edges.get(&(
