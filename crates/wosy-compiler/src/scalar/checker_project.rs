@@ -20937,6 +20937,16 @@ fn run_private_named_after_startup(
         // Standalone symbolic consumers need the verified return-partition
         // plan below, not just the exact observer for reached initializer calls.
         && package_obligation_roots(&owner.prepared, ScalarCheckerScope::CurrentPackage, startup_count, root)?.1.is_empty();
+    let case_shape=|plan:&PlannedModuleProof<'_>| matches!(
+        plan.ordered_shape.unwrap_or_else(||authored_shape(&plan.steps)), Some(AuthoredShape::Cases|AuthoredShape::Rewrite));
+    let exact_case_catalog=arrays.is_empty() && plans.iter().any(case_shape)
+        && plans.iter().all(|plan|{
+            let body=plan.typed.body;
+            is_integer_type(plan.typed.result_type) && matches!(body.boundary.parameters.as_slice(),[entry] if is_integer_type(&entry.ty))
+                && body.call_occurrences.is_empty() && closed_startup_scalar_history(body)
+                && (plan.has_no_authored_steps() || case_shape(plan))
+        })
+        && package_obligation_roots(&owner.prepared,ScalarCheckerScope::CurrentPackage,startup_count,root)?.1.is_empty();
     let closed_value_catalog = plans.iter().any(closed_capped_value_proof)
         && plans.iter().all(|plan| closed_capped_value_proof(plan)
             || (plan.typed.measure.is_none() && is_integer_type(plan.typed.result_type)
@@ -20946,7 +20956,7 @@ fn run_private_named_after_startup(
                     || (qualified_integer_proof_leaf(plan.typed.body,plan.typed.result_type)
                         && closed_literal_proof_body(plan.typed.body)))));
     if !qualified && !has_dormant && expected.is_none() && ranked.is_none()
-        && (closed_value_catalog || exact_integer_catalog)
+        && (closed_value_catalog || exact_integer_catalog || exact_case_catalog)
     {
         let cohort=if arrays.is_empty() { None } else { Some(array_quantifier::Cohort::new(arrays, Some(calls))?) };
         return run_private_typed_result_catalog(owner,scope,cap,&plans,cohort.as_ref());
