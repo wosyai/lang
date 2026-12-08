@@ -7310,7 +7310,7 @@ impl<'a> CallDeclarationIndex<'a> {
                         );
                     }
                     ScalarItem::Binding(binding) => {
-                        if matches!(binding.declared_type, ScalarType::RuntimeArray { .. }) {
+                        if matches!(binding.declared_type, ScalarType::RuntimeArray { .. } | ScalarType::Array { .. } | ScalarType::Struct(_)) {
                             if let Some(operator) = binding.fallible_allocation_span {
                                 headers.fallible_arrays.insert(binding.name_span, operator);
                             }
@@ -10057,7 +10057,9 @@ fn walk_module_initialization(
                     BindingInitialization::Outputs(outputs), [receiver]) =
                     (&walker.mode, &binding_region.initialization, binding.receivers.as_slice())
                 {
-                    if outputs.secondary.is_empty() {
+                    if outputs.secondary.is_empty() && binding.fallible_allocation_span.is_none()
+                        && receiver.allocator.is_none()
+                    {
                         if let Some(signature) = walker.checked_call_signatures.get(&outputs.primary) {
                             if matches!(signature.outputs.outputs.as_slice(), [out] if out.ty == receiver.ty)
                                 && matches!(&receiver.ty, ScalarType::Struct(id)

@@ -89,7 +89,26 @@ type GlobalStorage<'ctx> = (GlobalValue<'ctx>, ScalarType);
 struct GlobalNames<'ctx, 'module>(
     BTreeMap<&'module str, &'module GlobalStorage<'ctx>>,
     Vec<PointerValue<'ctx>>,
+    Vec<PointerValue<'ctx>>,
 );
+
+fn has_module_nominal_storage(binding: &crate::ScalarBinding) -> bool {
+    matches!(binding.receivers.as_slice(), [receiver]
+        if matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
+            && (binding.fallible_allocation_span.is_some() || receiver.allocator.is_some()))
+}
+
+fn global_object_address<'ctx>(
+    state: &EmitState<'ctx, '_>, slot: PointerValue<'ctx>,
+) -> Result<PointerValue<'ctx>, String> {
+    if !(state.globals.2.contains(&slot) || state.project_names.is_some_and(|names|
+        names.scopes.iter().any(|scope| scope.globals.2.contains(&slot))))
+    {
+        return Ok(slot);
+    }
+    state.builder.build_load(slot.get_type(), slot, "nominal_module_address")
+        .map_err(builder_error).map(|value| value.into_pointer_value())
+}
 
 fn is_fallible_global_runtime_array(binding: &crate::ScalarBinding) -> bool {
     binding.fallible_allocation_span.is_some() &&
@@ -311,6 +330,7 @@ struct EmitState<'ctx, 'module> {
     automatic_return_result_owners: BTreeMap<String, ScalarAutomaticReturnResult>,
     globals: &'module GlobalNames<'ctx, 'module>,
     all_globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
+    module_nominal_lifetimes: Vec<(PointerValue<'ctx>, ownership::NamedObjectStorage<'ctx>, PointerValue<'ctx>, ScalarType, bool)>,
     unit_values: &'module BTreeSet<&'module str>,
     project_names: Option<&'module ProjectNames<'ctx, 'module>>,
     structs: &'module [&'module ScalarStruct],
@@ -743,8 +763,11 @@ fn emit_single_module_llvm<'a>(
                 if *ty == ScalarType::Unit {
                     continue;
                 }
-                let (llvm_ty, alignment) =
-                    storage_type_and_alignment(&context, ty, &layouts, target_layout)?;
+                let (llvm_ty, alignment) = if has_module_nominal_storage(binding) {
+                    (context.ptr_type(AddressSpace::default()).into(), Some(target_layout.pointer_alignment))
+                } else {
+                    storage_type_and_alignment(&context, ty, &layouts, target_layout)?
+                };
                 let global = module.add_global(llvm_ty, None, name);
                 if let Some(alignment) = storage_alignment(alignment)? {
                     global.set_alignment(alignment);
@@ -963,6 +986,11 @@ fn emit_single_module_llvm<'a>(
                 .collect(),
             items.iter().filter_map(|item| match item {
                 ScalarItem::Binding(binding) if is_fallible_global_runtime_array(binding) =>
+                    globals.get(&binding.name).map(|(global, _)| global.as_pointer_value()),
+                _ => None,
+            }).collect(),
+            items.iter().filter_map(|item| match item {
+                ScalarItem::Binding(binding) if has_module_nominal_storage(binding) =>
                     globals.get(&binding.name).map(|(global, _)| global.as_pointer_value()),
                 _ => None,
             }).collect(),
@@ -1296,8 +1324,11 @@ fn emit_project_llvm<'a>(
                         continue;
                     }
                     let name = project_global_name(&source_module.source, name);
-                    let (llvm_ty, alignment) =
-                        storage_type_and_alignment(&context, ty, &layouts, target_layout)?;
+                    let (llvm_ty, alignment) = if has_module_nominal_storage(binding) {
+                        (context.ptr_type(AddressSpace::default()).into(), Some(target_layout.pointer_alignment))
+                    } else {
+                        storage_type_and_alignment(&context, ty, &layouts, target_layout)?
+                    };
                     let global = module.add_global(llvm_ty, None, &name);
                     if let Some(alignment) = storage_alignment(alignment)? {
                         global.set_alignment(alignment);
@@ -3355,6 +3386,7 @@ fn emit_function<'ctx, 'module>(
         automatic_return_result_owners: BTreeMap::new(),
         globals: &names.globals,
         all_globals: globals,
+        module_nominal_lifetimes: Vec::new(),
         unit_values: &names.unit_values,
         project_names: None,
         structs,
@@ -3580,6 +3612,7 @@ fn emit_main<'ctx, 'module>(
         automatic_return_result_owners: BTreeMap::new(),
         globals: &names.globals,
         all_globals: globals,
+        module_nominal_lifetimes: Vec::new(),
         unit_values: &names.unit_values,
         project_names: None,
         structs,
@@ -3592,6 +3625,9 @@ fn emit_main<'ctx, 'module>(
         match (&step.kind, &items[step.item]) {
             (ModuleInitializationStepKind::BindingInitialization, ScalarItem::Binding(binding)) => {
                 if binding.is_raw_uninitialized() {
+                    continue;
+                }
+                if emit_nominal_module_binding(context, &mut state, binding, expression::ExpressionPath::Single)? {
                     continue;
                 }
                 if aggregate_transfer::emit_initializer_binding(context, &mut state, binding, None)? {
@@ -3654,6 +3690,11 @@ fn emit_main<'ctx, 'module>(
     }
     release_scope_runtime_array_owners(context, &mut state, &BTreeMap::new())?;
     release_automatic_return_result_owners(context, &mut state, &BTreeMap::new())?;
+    if !keep_exported_globals {
+        for (_, allocation, live, ty, _) in std::mem::take(&mut state.module_nominal_lifetimes).into_iter().rev() {
+            allocation.finish(context, &mut state, live, &ty)?;
+        }
+    }
     if let Some(lifetime) = &mut state.capture_lifetimes {
         lifetime.leave_managed_scope(builder)?;
     }
@@ -3772,6 +3813,7 @@ fn emit_project_function<'ctx, 'module>(
         automatic_return_result_owners: BTreeMap::new(),
         globals: &names.globals,
         all_globals: globals,
+        module_nominal_lifetimes: Vec::new(),
         unit_values: &names.unit_values,
         project_names: Some(project_names),
         structs,
@@ -3964,7 +4006,7 @@ fn emit_project_main<'ctx, 'module>(
         .ok_or_else(|| "missing main".to_owned())?;
     let entry = context.append_basic_block(main, "entry");
     builder.position_at_end(entry);
-    let empty_globals = GlobalNames(BTreeMap::new(), Vec::new());
+    let empty_globals = GlobalNames(BTreeMap::new(), Vec::new(), Vec::new());
     let empty_unit_values = BTreeSet::new();
     let mut capture_lifetimes = capture_plan.map(|(plan, source)| {
         closure_lifetimes::CaptureLifetimes::new(
@@ -4023,6 +4065,7 @@ fn emit_project_main<'ctx, 'module>(
         automatic_return_result_owners: BTreeMap::new(),
         globals: &empty_globals,
         all_globals: globals,
+        module_nominal_lifetimes: Vec::new(),
         unit_values: &empty_unit_values,
         project_names: Some(names),
         structs,
@@ -4048,6 +4091,11 @@ fn emit_project_main<'ctx, 'module>(
     }
     release_scope_runtime_array_owners(context, &mut state, &BTreeMap::new())?;
     release_automatic_return_result_owners(context, &mut state, &BTreeMap::new())?;
+    if !keep_exported_globals {
+        for (_, allocation, live, ty, _) in std::mem::take(&mut state.module_nominal_lifetimes).into_iter().rev() {
+            allocation.finish(context, &mut state, live, &ty)?;
+        }
+    }
     if let Some(lifetime) = &mut state.capture_lifetimes {
         lifetime.leave_managed_scope(builder)?;
     }
@@ -4092,6 +4140,30 @@ fn initialize_runtime_array_global<'ctx, 'module>(
     state.runtime_array_allocations.insert(receiver.name.clone(), false);
     ownership::associate_regional_storage(state, storage, &receiver.ty, receiver.allocator.as_ref())?;
     Ok(())
+}
+
+fn emit_nominal_module_binding<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
+    binding: &crate::ScalarBinding, path: expression::ExpressionPath<'_>,
+) -> Result<bool, String> {
+    if !has_module_nominal_storage(binding) {
+        return Ok(false);
+    }
+    let [receiver] = binding.receivers.as_slice() else { unreachable!() };
+    let (global, _) = state.globals.get(&receiver.name).ok_or("materialized module binding lost storage")?;
+    let anchor = global.as_pointer_value();
+    ownership::install_materialized_binding(context, state, receiver, &binding.value, path,
+        binding.fallible_allocation_span.is_some())?;
+    let (allocated, _) = state.storage.get(&receiver.name)
+        .ok_or("materialized module binding lost physical storage")?;
+    state.builder.build_store(anchor, *allocated).map_err(builder_error)?;
+    if !state.storage.region_members.iter().any(|(member, _, _)| member == allocated) {
+        let (allocation, live) = state.storage.named_object_owners.get(allocated)
+            .copied().ok_or("materialized module binding lost its exact retirement receipt")?;
+        state.module_nominal_lifetimes.push((anchor, allocation, live, receiver.ty.clone(),
+            binding.fallible_allocation_span.is_some()));
+    }
+    Ok(true)
 }
 
 fn initialize_project_module<'ctx, 'module>(
@@ -4168,6 +4240,9 @@ fn initialize_project_module<'ctx, 'module>(
             }
             (ModuleInitializationStepKind::BindingInitialization, ScalarItem::Binding(binding)) => {
                 if binding.is_raw_uninitialized() {
+                    continue;
+                }
+                if emit_nominal_module_binding(context, state, binding, expression::ExpressionPath::Project { module, modules })? {
                     continue;
                 }
                 if aggregate_transfer::emit_initializer_binding(context, state, binding, Some((module, modules)))? {
@@ -5362,12 +5437,12 @@ fn retain_assignment_destination<'ctx>(
                     });
                 }
             }
-            match state.storage.get(name).map(|(slot, _)| *slot).or_else(|| {
-                state
-                    .globals
-                    .get(name)
-                    .map(|(global, _)| global.as_pointer_value())
-            }) {
+            let existing = match state.storage.get(name) {
+                Some((slot, _)) => Some(*slot),
+                None => state.globals.get(name).map(|(global, _)|
+                    global_object_address(state, global.as_pointer_value())).transpose()?,
+            };
+            match existing {
                 Some(destination) => Ok(AssignmentDestination::Existing(destination)),
                 None => {
                     let managed = if state.initializer_nodes
@@ -7503,7 +7578,7 @@ fn project_module_names<'ctx, 'module>(
     globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
 ) -> ModuleNames<'ctx, 'module> {
     let mut names = ModuleNames {
-        globals: GlobalNames(BTreeMap::new(), Vec::new()),
+        globals: GlobalNames(BTreeMap::new(), Vec::new(), Vec::new()),
         unit_values: BTreeSet::new(),
         members: BTreeMap::new(),
         namespaces: BTreeMap::new(),
@@ -7544,9 +7619,13 @@ fn project_module_names<'ctx, 'module>(
     }
     for item in &module.items {
         if let ScalarItem::Binding(binding) = item {
-            if is_fallible_global_runtime_array(binding) {
-                if let Some((global, _)) = names.globals.get(&binding.name) {
-                    names.globals.1.push(global.as_pointer_value());
+            if let Some((global, _)) = names.globals.get(&binding.name) {
+                let slot = global.as_pointer_value();
+                if is_fallible_global_runtime_array(binding) {
+                    names.globals.1.push(slot);
+                }
+                if has_module_nominal_storage(binding) {
+                    names.globals.2.push(slot);
                 }
             }
         }

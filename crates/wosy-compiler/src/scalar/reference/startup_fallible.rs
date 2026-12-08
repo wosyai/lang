@@ -17,6 +17,7 @@ pub(super) enum Path {
     Attempt { binding: ReferenceBindingId, initialize: Box<Path> },
     Assume { binding: ReferenceBindingId, succeeded: bool, imported: bool },
     Read { binding: ReferenceBindingId, site: SourceSpan },
+    Retire { binding: ReferenceBindingId, site: SourceSpan },
     Terminate,
 }
 
@@ -44,8 +45,8 @@ fn step(path: &Path, mut states: BTreeSet<State>, findings: &mut Vec<SourceSpan>
                 state.0.insert(binding.clone(), succeeded);
                 state
             };
-            let success = states.iter().cloned().map(|state| set_status(state, true)).collect();
-            let mut joined = step(initialize, success, findings);
+            let succeeded = step(initialize, states.clone(), findings);
+            let mut joined = succeeded.into_iter().map(|state| set_status(state, true)).collect::<BTreeSet<_>>();
             joined.extend(states.into_iter().map(|state| set_status(state, false)));
             joined
         }
@@ -64,6 +65,15 @@ fn step(path: &Path, mut states: BTreeSet<State>, findings: &mut Vec<SourceSpan>
             }
             states
         }
+        Path::Retire { binding, site } => {
+            if states.iter().any(|state| state.0.get(binding) != Some(&true)) {
+                findings.push(site.clone());
+            }
+            states.into_iter().map(|mut state| {
+                state.0.insert(binding.clone(), false);
+                state
+            }).collect()
+        }
         Path::Terminate => BTreeSet::new(),
     }
 }
@@ -75,7 +85,7 @@ pub(super) fn collect(
         let ScalarItem::Binding(binding) = item else { return None; };
         binding.fallible_allocation_span?;
         let [receiver] = binding.receivers.as_slice() else { return None; };
-        matches!(receiver.ty, ScalarType::RuntimeArray { .. }).then_some(module_binding(
+        matches!(receiver.ty, ScalarType::RuntimeArray { .. } | ScalarType::Array { .. } | ScalarType::Struct(_)).then_some(module_binding(
             &SourceSpan::new(source.clone(), receiver.name_span)
         ))
     }).collect()
@@ -123,7 +133,8 @@ impl StartupReads<'_> {
         if let [receiver] = binding.receivers.as_slice() {
             let id = module_binding(&self.site(receiver.name_span));
             if module && binding.fallible_allocation_span.is_some() && self.attempts.contains(&id) {
-                let initialize = if let ScalarExpression::GeneratedArray { factory, count, .. } = &binding.value {
+                let initialize = if let (ScalarType::RuntimeArray { .. }, ScalarExpression::GeneratedArray { factory, count, .. }) =
+                    (&receiver.ty, &binding.value) {
                     // The factory value and capacity are selected before the
                     // buffer attempt. Invocations run only on success.
                     order.push(self.expression(factory));
@@ -255,8 +266,19 @@ impl StartupReads<'_> {
             Unary { operand, .. } => self.expression(operand),
             Call { arguments, .. } => {
                 let mut order = arguments.iter().map(|argument| self.expression(argument)).collect::<Vec<_>>();
-                if matches!(self.nodes.target(value), Ok(ModuleInitializationCallTarget::Core(CoreOperationId::SystemPanic))) {
-                    order.push(Path::Terminate);
+                match self.nodes.target(value) {
+                    Ok(ModuleInitializationCallTarget::Core(CoreOperationId::SystemPanic)) =>
+                        order.push(Path::Terminate),
+                    Ok(ModuleInitializationCallTarget::Core(CoreOperationId::Free)) => {
+                        if let [CheckedAddress { place, .. }] = arguments.as_slice() {
+                            if let Some(binding) = self.nodes.module_place_value(place).as_ref().map(module_binding)
+                                .filter(|binding| self.attempts.contains(binding))
+                            {
+                                order.push(Path::Retire { binding, site: self.site(super::expression_span(value)) });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 Path::Sequence(order)
             }

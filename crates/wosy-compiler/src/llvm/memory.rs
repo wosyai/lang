@@ -438,7 +438,7 @@ pub(super) fn structure<'a>(
         .ok_or_else(|| format!("unknown LLVM struct {}", id.index))
 }
 
-fn namespace_place_storage<'ctx>(
+pub(super) fn namespace_place_storage<'ctx>(
     state: &EmitState<'ctx, '_>,
     place: &crate::ScalarPlace,
     project: Option<ProjectCallScope<'_>>,
@@ -482,15 +482,22 @@ pub(super) fn place_pointer<'ctx, 'module>(
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<PointerValue<'ctx>, String> {
     if let Some(storage) = namespace_place_storage(state, place, project) {
-        return storage?.0
-            .ok_or_else(|| "qualified module place has no LLVM storage".into())
-            .map(|global| global.as_pointer_value());
+        let global = storage?.0.ok_or("qualified module place has no LLVM storage")?;
+        return global_object_address(state, global.as_pointer_value());
     }
     match place {
-        crate::ScalarPlace::Name { name, .. } => state.storage.get(name)
-            .map(|(slot, _)| *slot)
-            .or_else(|| state.globals.get(name).map(|(storage, _)| storage.as_pointer_value()))
-            .ok_or_else(|| format!("unknown LLVM place {name}")),
+        crate::ScalarPlace::Name { name, .. } => {
+            if let Some((global, _)) = state.globals.get(name).filter(|(global, _)|
+                state.globals.2.contains(&global.as_pointer_value()))
+            {
+                return global_object_address(state, global.as_pointer_value());
+            }
+            if let Some((slot, _)) = state.storage.get(name) {
+                return Ok(*slot);
+            }
+            let (global, _) = state.globals.get(name).ok_or_else(|| format!("unknown LLVM place {name}"))?;
+            global_object_address(state, global.as_pointer_value())
+        },
         crate::ScalarPlace::Dereference { pointer, .. } => {
             let pointer_value = take_basic(match project {
                 Some(project) => emit_project_expression(

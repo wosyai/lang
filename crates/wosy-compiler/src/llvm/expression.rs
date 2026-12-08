@@ -41,16 +41,12 @@ fn emit_initializer_member<'ctx>(
                 return Err(format!("unknown LLVM member {receiver_name}.{name}"));
             }
             let base = match receiver {
-                InitializationStorage::Lexical(_) => {
-                    state.storage.get(receiver_name).map(|(slot, _)| *slot)
-                }
-                InitializationStorage::Module(_) => state
-                    .globals
-                    .get(receiver_name)
-                    .map(|(global, _)| global.as_pointer_value())
-                    .or_else(|| state.storage.get(receiver_name).map(|(slot, _)| *slot)),
-            }
-            .ok_or_else(|| format!("unknown LLVM place {receiver_name}"))?;
+                InitializationStorage::Lexical(_) => state.storage.get(receiver_name).map(|(slot, _)| *slot),
+                InitializationStorage::Module(_) => match state.globals.get(receiver_name) {
+                    Some((global, _)) => Some(global_object_address(state, global.as_pointer_value())?),
+                    None => state.storage.get(receiver_name).map(|(slot, _)| *slot),
+                },
+            }.ok_or_else(|| format!("unknown LLVM place {receiver_name}"))?;
             if let Some(packed) = packed_bits::PackedField::of(state, field) {
                 return packed.load(context, state, base);
             }
@@ -71,7 +67,7 @@ fn emit_initializer_member<'ctx>(
                     format!("unknown LLVM member storage {name}")
                 }
             })?;
-            let address = global.as_pointer_value();
+            let address = global_object_address(state, global.as_pointer_value())?;
             if memory::uses_address_value(&member.ty, state.layouts) {
                 return Ok(EmitValue::Basic(address.into()));
             }
@@ -151,6 +147,11 @@ pub(super) fn emit_expression<'ctx, 'module>(
                         .into(),
                 ));
             }
+            if let Some((global, _)) = state.globals.get(name).filter(|(global, _)|
+                state.globals.2.contains(&global.as_pointer_value()))
+            {
+                return Ok(EmitValue::Basic(global_object_address(state, global.as_pointer_value())?.into()));
+            }
             if let Some((slot, ty)) = state.storage.get(name).cloned() {
                 if ty == ScalarType::Unit {
                     return Ok(EmitValue::Unit);
@@ -173,15 +174,16 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 if *ty == ScalarType::Unit {
                     return Ok(EmitValue::Unit);
                 }
+                let place = global_object_address(state, global.as_pointer_value())?;
                 if memory::uses_address_value(&ty, state.layouts) {
-                    return Ok(EmitValue::Basic(global.as_pointer_value().into()));
+                    return Ok(EmitValue::Basic(place.into()));
                 }
                 return Ok(EmitValue::Basic(
                     state
                         .builder
                         .build_load(
                             storage_type(context, ty, state.layouts, state.target_layout)?,
-                            global.as_pointer_value(),
+                            place,
                             name,
                         )
                         .map_err(builder_error)?,
@@ -321,6 +323,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 return emit_core_alloc(context, state, arguments);
             }
             if receiver == Some("core") && name == "free" {
+                if finish_fallible_module_object(context, state, expression, arguments, None)? {
+                    return Ok(EmitValue::Unit);
+                }
                 return emit_core_free(context, state, arguments);
             }
             if receiver == Some("core") && name == "array_len" {
@@ -694,15 +699,16 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 return Ok(EmitValue::Unit);
             }
             let global = global.ok_or_else(|| format!("unknown LLVM member storage {name}"))?;
+            let place = global_object_address(state, global.as_pointer_value())?;
             if memory::uses_address_value(&ty, state.layouts) {
-                return Ok(EmitValue::Basic(global.as_pointer_value().into()));
+                return Ok(EmitValue::Basic(place.into()));
             }
             Ok(EmitValue::Basic(
                 state
                     .builder
                     .build_load(
                         storage_type(context, ty, state.layouts, state.target_layout)?,
-                        global.as_pointer_value(),
+                        place,
                         name,
                     )
                     .map_err(builder_error)?,
@@ -785,6 +791,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 return emit_core_alloc_project(context, state, arguments, module, modules);
             }
             if receiver == Some("core") && name == "free" {
+                if finish_fallible_module_object(context, state, expression, arguments, Some(ProjectCallScope { module, modules }))? {
+                    return Ok(EmitValue::Unit);
+                }
                 return emit_core_free_project(context, state, arguments, module, modules);
             }
             if receiver == Some("core") && name == "array_len" {
@@ -1260,6 +1269,35 @@ fn core_effect_owners<'ctx, 'module>(
         }
     }
     Ok(owners.into_values().collect())
+}
+
+fn finish_fallible_module_object<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
+    call: &ScalarExpression, arguments: &[ScalarExpression],
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<bool, String> {
+    let Some(nodes) = state.initializer_nodes else { return Ok(false); };
+    if !matches!(nodes.target(call), Ok(ModuleInitializationCallTarget::Core(CoreOperationId::Free))) {
+        return Ok(false);
+    }
+    let [ScalarExpression::CheckedAddress { place, .. }] = arguments else { return Ok(false); };
+    if nodes.module_place_value(place).is_none() { return Ok(false); }
+    let global = match place {
+        ScalarPlace::Name { name, .. } => state.globals.get(name).map(|(global, _)| *global),
+        ScalarPlace::Field { .. } => match memory::namespace_place_storage(state, place, project) {
+            Some(storage) => storage?.0,
+            None => None,
+        },
+        _ => None,
+    };
+    let Some(global) = global else { return Ok(false); };
+    let anchor = global.as_pointer_value();
+    let Some((_, receipt, live, ty, _)) = state.module_nominal_lifetimes.iter()
+        .find(|(slot, _, _, _, fallible)| *slot == anchor && *fallible).cloned()
+        else { return Ok(false); };
+    receipt.finish(context, state, live, &ty)?;
+    state.builder.build_store(anchor, anchor.get_type().const_null()).map_err(builder_error)?;
+    Ok(true)
 }
 
 fn uses_invalidation_event(
