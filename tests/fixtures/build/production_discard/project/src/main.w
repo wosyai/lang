@@ -14,18 +14,14 @@ unit(i32, std.ReadLineStatus) discard = fn(which, expected) {
 };
 
 unit() recover = fn {
-	*std.utf8 text = null;
-	std.ReadLineStatus status = std.ReadLineStatus::eof;
-	text, status = std.read_line(8);
+	*std.utf8 text, std.ReadLineStatus status = std.read_line(8);
 	if (status != std.ReadLineStatus::line || text == null) { core.system_panic(); };
 	*?u8 bytes = (*text).data;
 	if ((*text).length != 2 || bytes == null) { core.system_panic(); };
 	unsafe {
 		*?u8 slot = core.pointer_cast<*?u8>(&?text);
 		observer.checkpoint(2, 0, bytes, slot);
-		core.free(bytes);
 	};
-	observer.checkpoint(3, 0, null, null);
 };
 
 unit(i32) descriptor_probe = fn(which) {
@@ -39,7 +35,6 @@ unit(i32) descriptor_probe = fn(which) {
 		if (which == 0) {
 			if ((*text).length != 2 || bytes == null) { core.system_panic(); };
 			observer.checkpoint(6, which, bytes, null);
-			unsafe { core.free(bytes); };
 		} else {
 			if ((*text).length != 0 || bytes != null) { core.system_panic(); };
 			observer.checkpoint(6, which, null, null);
@@ -49,6 +44,7 @@ unit(i32) descriptor_probe = fn(which) {
 
 discard(0, std.ReadLineStatus::limit_exceeded);
 recover();
+observer.checkpoint(3, 0, null, null);
 discard(1, std.ReadLineStatus::limit_exceeded);
 discard(2, std.ReadLineStatus::limit_exceeded);
 discard(3, std.ReadLineStatus::io_error);

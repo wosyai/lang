@@ -253,9 +253,7 @@ void CHECKPOINT(int event, int sequence, word data, word slot) {
         phase = which == 0 ? RECOVERY : IDLE;
         return;
     case 3:
-        require(sequence == 0 && phase == RELEASING && releases == 1);
-        __wrap___wosy_core_free(record);
-        require(releases == 2);
+        require(sequence == 0 && phase == RELEASING && releases == 2);
         phase = IDLE;
         return;
     case 4:

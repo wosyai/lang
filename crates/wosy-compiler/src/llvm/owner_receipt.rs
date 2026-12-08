@@ -106,3 +106,48 @@ pub(super) fn retire_returned_storage<'ctx, 'module>(
     state.builder.position_at_end(resume);
     Ok(())
 }
+
+// Standard array memory that is still observed through a returned plain
+// carrier travels with the ordinary checked owner, not with the raw pointer.
+// Both allocations remain separate and neither changes its source layout.
+pub(super) fn dependent_standard_release<'ctx>(
+    context: &'ctx Context,
+    state: &EmitState<'ctx, '_>,
+    backing: PointerValue<'ctx>,
+) -> Result<runtime_array::AllocatorRelease<'ctx>, String> {
+    let pointer = context.ptr_type(AddressSpace::default());
+    let release = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing dependent backing release")?;
+    let name = "__wosy_retire_dependent_standard_storage";
+    let code = if let Some(code) = state.module.get_function(name) {
+        code
+    } else {
+        let code = state.module.add_function(
+            name, context.void_type().fn_type(&[pointer.into(), pointer.into()], false), Some(Linkage::Private),
+        );
+        let b = context.create_builder();
+        b.position_at_end(context.append_basic_block(code, "entry"));
+        let owner = code.get_nth_param(0).ok_or("missing dependent owner")?;
+        let backing = code.get_nth_param(1).ok_or("missing dependent backing pointer")?;
+        b.build_call(release, &[backing.into()], "").map_err(builder_error)?;
+        b.build_call(release, &[owner.into()], "").map_err(builder_error)?;
+        b.build_return(None).map_err(builder_error)?;
+        code
+    };
+    let empty_name = "__wosy_retire_no_allocator_view";
+    let drop_view = if let Some(function) = state.module.get_function(empty_name) {
+        function
+    } else {
+        let function = state.module.add_function(
+            empty_name, context.void_type().fn_type(&[pointer.into()], false), Some(Linkage::Private),
+        );
+        let b = context.create_builder();
+        b.position_at_end(context.append_basic_block(function, "entry"));
+        b.build_return(None).map_err(builder_error)?;
+        function
+    };
+    Ok(runtime_array::AllocatorRelease {
+        code: code.as_global_value().as_pointer_value(),
+        environment: backing,
+        drop_view: drop_view.as_global_value().as_pointer_value(),
+    })
+}

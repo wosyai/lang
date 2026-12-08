@@ -987,6 +987,14 @@ fn emit_single_module_llvm<'a>(
             );
         }
     }
+    for &(function, _, _, item, _) in &definitions[..ordinary_count] {
+        if aggregates.body(0, item, None).is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
+            let owners = dynamic_owner_outputs.get_mut(&function.name)
+                .ok_or("missing proved dependent result ownership convention")?;
+            owners.dynamic.insert(0);
+            owners.checked.insert(0, ownership::CallableOutputOwner::Dynamic);
+        }
+    }
     for &(function, cfg, name, _, _) in &definitions[ordinary_count..] {
         insert_function_result_provenance(
             &mut runtime_array_results,
@@ -1602,6 +1610,14 @@ fn emit_project_llvm<'a>(
             function,
             cfg,
         );
+    }
+    for (module, _, _, _, name, item, _) in &definitions {
+        if aggregates.body(*module, *item, None).is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
+            let owners = dynamic_owner_outputs.get_mut(name)
+                .ok_or("missing proved dependent result ownership convention")?;
+            owners.dynamic.insert(0);
+            owners.checked.insert(0, ownership::CallableOutputOwner::Dynamic);
+        }
     }
     for (_, _, function, cfg, name, _, _) in
         project_specializations.iter().chain(&project_overloads)
@@ -3429,10 +3445,11 @@ fn emit_function<'ctx, 'module>(
         .map(|(_, owner, _, _)| owner.declaration_span));
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
     if let ScalarType::Callable { parameters, .. } = function.signature {
-        for (position, output) in dynamic_return_outputs(function.span, reference_cfg)
-            .into_iter()
-            .enumerate()
-        {
+        let mut owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
+        if aggregate_plan.is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
+            owner_outputs.insert(0);
+        }
+        for (position, output) in owner_outputs.into_iter().enumerate() {
             let slot = value
                 .get_nth_param((parameters.len() + position) as u32)
                 .ok_or_else(|| format!("missing mixed-return owner slot {output}"))?
@@ -3856,10 +3873,11 @@ fn emit_project_function<'ctx, 'module>(
         .map(|(_, owner, _, _)| owner.declaration_span));
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
     if let ScalarType::Callable { parameters, .. } = function.signature {
-        for (position, output) in dynamic_return_outputs(function.span, reference_cfg)
-            .into_iter()
-            .enumerate()
-        {
+        let mut owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
+        if aggregate_plan.is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
+            owner_outputs.insert(0);
+        }
+        for (position, output) in owner_outputs.into_iter().enumerate() {
             let slot = value
                 .get_nth_param((parameters.len() + position) as u32)
                 .ok_or_else(|| format!("missing mixed-return owner slot {output}"))?
@@ -4537,7 +4555,7 @@ fn emit_block_at<'ctx, 'module>(
     release_automatic_return_result_owners(context, state, &automatic_return_result_owners)?;
     if matches!(emission, BlockEmission::TailArm(_)) {
         aggregate_transfer::release_failure_allocation(context, state, block)?;
-        aggregate_transfer::publish_checked_backing_arm(state, block)?;
+        aggregate_transfer::publish_checked_backing_arm(context, state, block)?;
     }
     if let Some(lifetimes) = &mut state.capture_lifetimes {
         lifetimes.leave_managed_scope(state.builder)?;
@@ -4655,7 +4673,7 @@ fn emit_project_block_at<'ctx, 'module>(
     release_automatic_return_result_owners(context, state, &automatic_return_result_owners)?;
     if matches!(emission, BlockEmission::TailArm(_)) {
         aggregate_transfer::release_failure_allocation(context, state, block)?;
-        aggregate_transfer::publish_checked_backing_arm(state, block)?;
+        aggregate_transfer::publish_checked_backing_arm(context, state, block)?;
     }
     if let Some(lifetimes) = &mut state.capture_lifetimes {
         lifetimes.leave_managed_scope(state.builder)?;
@@ -6427,6 +6445,14 @@ fn transition_runtime_array_assignment<'ctx, 'module>(
 ) -> Result<(), String> {
     let Some(staged) = staged else { return Ok(()) };
     if staged.same_array_rebind {
+        // Passing the descriptor by value cleared its live flag. The
+        // proved exact rebind republishes that same backing without freeing it.
+        if let crate::ScalarPlace::Name { name, .. } = &target.place {
+            if let Some(live) = state.runtime_array_live.get(name) {
+                state.builder.build_store(*live, context.bool_type().const_int(1, false))
+                    .map_err(builder_error)?;
+            }
+        }
         return Ok(());
     }
     if let Some(previous) = staged.previous {

@@ -190,6 +190,11 @@ pub(super) fn definition_type<'ctx>(
     layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
     plan: Option<&ClosedBody>,
 ) -> Result<FunctionType<'ctx>, String> {
+    if plan.is_some_and(|body| body.dependent_checked_backing.is_some()) {
+        let mut owners = dynamic_return_outputs(function.span, cfg);
+        owners.insert(0);
+        return super::authored_function_type(context, &function.signature, layout, layouts, None, owners.len());
+    }
     if plan.is_some_and(|body| body.ordinary_result) {
         let ScalarType::Callable { parameters, outputs } = &function.signature else {
             return Err("invalid ordinary aggregate declaration".into());
@@ -258,10 +263,15 @@ pub(super) fn record_allocation<'ctx>(
     let Some(aggregate) = &mut state.aggregate else {
         return Ok(());
     };
-    if aggregate.plan.checked_backing_producer.is_some_and(|plan| {
+    if aggregate.plan.checked_backing_producer.or(aggregate.plan.dependent_checked_backing).is_some_and(|plan| {
         state.body_call_nodes.and_then(|nodes| nodes.binding_position(binding)) == Some(plan.allocation)
-    }) && aggregate.checked_backing_base.replace((receipt, name.to_owned())).is_some() {
-        return Err("duplicate private checked backing allocation".into());
+    }) {
+        if aggregate.plan.dependent_checked_backing.is_some() && binding.receivers.iter().any(|receiver| receiver.allocator.is_some()) {
+            return Err("dependent standard backing lost default allocation provenance".into());
+        }
+        if aggregate.checked_backing_base.replace((receipt, name.to_owned())).is_some() {
+            return Err("duplicate private checked backing allocation".into());
+        }
     }
     let Some(ClosedReturn::Allocation { block, item }) = aggregate.plan.returning else {
         return Ok(());
@@ -584,11 +594,13 @@ fn emit_checked_backing_call<'ctx, 'module>(
 }
 
 pub(super) fn publish_checked_backing_arm<'ctx>(
+    context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
     block: &ScalarBlock,
 ) -> Result<(), String> {
     let Some(aggregate) = &mut state.aggregate else { return Ok(()) };
-    let Some(plan) = aggregate.plan.checked_backing_producer else { return Ok(()) };
+    let dependent = aggregate.plan.dependent_checked_backing.is_some();
+    let Some(plan) = aggregate.plan.checked_backing_producer.or(aggregate.plan.dependent_checked_backing) else { return Ok(()) };
     let Some(ordinal) = state.body_call_nodes.and_then(|nodes| nodes.block_ordinal(block)) else {
         return Err("missing checked backing arm ordinal".into());
     };
@@ -599,6 +611,36 @@ pub(super) fn publish_checked_backing_arm<'ctx>(
     }
     let (receipt, name) = aggregate.checked_backing_base.as_ref()
         .ok_or_else(|| "missing proved original checked backing".to_owned())?;
+    if dependent {
+        let (receipt, name) = (*receipt, name.clone());
+        let failure_visited = aggregate.failure_arm_visited;
+        aggregate.checked_backing_arms |= bit;
+        let carries_owner = plan.failure != Some(ordinal);
+        state.return_owner_flags.insert(0, context.bool_type().const_int(u64::from(carries_owner), false));
+        if !carries_owner {
+            if !failure_visited { return Err("dependent array did not retire in the null result arm".into()); }
+        } else {
+            let live = *state.runtime_array_live.get(&name).ok_or("dependent array has no exact live receipt")?;
+            let active = state.builder.build_load(context.bool_type(), live, "dependent_backing_live")
+                .map_err(builder_error)?.into_int_value();
+            let backing = runtime_array::data(state.builder, receipt.into())?;
+            declare_core_runtime(context, state.module);
+            let code = owner_receipt::dependent_standard_release(context, state, backing)?;
+            let null = backing.get_type().const_null();
+            let select = |pointer, name| state.builder.build_select(active, pointer, null, name)
+                .map_err(builder_error).map(BasicValueEnum::into_pointer_value);
+            let release = runtime_array::AllocatorRelease {
+                code: select(code.code, "dependent_backing_free")?,
+                environment: select(code.environment, "dependent_backing_address")?,
+                drop_view: select(code.drop_view, "dependent_backing_drop")?,
+            };
+            let output = *state.return_owner_slots.get(&0).ok_or("dependent transfer has no checked result sidecar")?;
+            owner_receipt::OwnerReceipt::write_release(context, state.builder, output, release)?;
+            state.builder.build_store(live, context.bool_type().const_zero()).map_err(builder_error)?;
+        }
+        state.runtime_array_owners.insert(name, false);
+        return Ok(());
+    }
     let output = aggregate.checked_backing_output.ok_or_else(|| "missing proved checked backing output".to_owned())?;
     let published = if plan.failure == Some(ordinal) {
         if !aggregate.failure_arm_visited || aggregate.failure_allocation.is_some() {
@@ -1125,7 +1167,7 @@ pub(super) fn finish_return<'ctx>(
     if aggregate.plan.checked_backing_wrapper.is_some() && !aggregate.checked_backing_forwarded {
         return Err("missing private checked backing forwarding".into());
     }
-    if aggregate.plan.checked_backing_producer.is_some() && aggregate.checked_backing_arms != 0b11 {
+    if aggregate.plan.checked_backing_producer.or(aggregate.plan.dependent_checked_backing).is_some() && aggregate.checked_backing_arms != 0b11 {
         return Err("incomplete checked backing producer arms".into());
     }
     if aggregate.plan.checked_backing_consumer.is_some() && (!aggregate.checked_backing_released

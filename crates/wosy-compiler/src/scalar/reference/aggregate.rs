@@ -37,9 +37,13 @@ pub(super) struct AggregateFlowFacts {
     pub(super) array_installs: BTreeSet<CfgPointId>,
     pub(super) neutral_array_calls: BTreeSet<CfgPointId>,
     pub(super) neutral_array_projections: BTreeMap<CfgPointId, CfgPointId>,
+    pub(super) array_projections: BTreeMap<CfgPointId, CfgPointId>,
     pub(super) neutral_array_scalars: BTreeSet<ReferenceBindingId>,
     pub(super) local_array_copy_allocation: Option<CfgPointId>,
     pub(super) local_array_nulls: BTreeSet<CfgPointId>,
+    pub(super) local_array_release_loans: BTreeMap<CfgPointId, CfgPointId>,
+    pub(super) local_array_releases: BTreeMap<CfgPointId, CfgPointId>,
+    pub(super) base_views: BTreeMap<CfgPointId, CfgPointId>,
     pub(super) local_array_failure_arms: BTreeMap<CfgPointId, BlockOrdinal>,
     pub(super) checked_producer_arms: Vec<(CfgPointId, CheckedProducerTerminal)>,
     pub(super) checked_nullable_literals: BTreeMap<CfgPointId, ReferenceBindingId>,
@@ -115,6 +119,8 @@ pub(super) enum CheckedProducerBacking {
     FreshWithAllocation(CfgPointId),
     FreshWithNullableAllocation(CfgPointId),
     FreshWithExplicitNullAndLiveAllocation(CfgPointId),
+    FreshWithExplicitNullAndRetiredAllocation(CfgPointId),
+    FreshWithConditionalBacking(CfgPointId),
     Unknown,
 }
 
@@ -122,7 +128,8 @@ impl CheckedProducerBacking {
     fn proven_allocation(self) -> Option<CfgPointId> {
         match self {
             Self::FreshWithAllocation(base) | Self::FreshWithNullableAllocation(base)
-            | Self::FreshWithExplicitNullAndLiveAllocation(base) => Some(base),
+            | Self::FreshWithExplicitNullAndLiveAllocation(base) | Self::FreshWithExplicitNullAndRetiredAllocation(base)
+            | Self::FreshWithConditionalBacking(base) => Some(base),
             Self::NoDescriptor | Self::FreshWithoutBacking | Self::Unknown => None,
         }
     }
@@ -266,6 +273,7 @@ struct LocalArrayLife {
     invalid: bool,
     has_rebind: bool,
     viewed: bool,
+    explicitly_retired: bool,
     checked_producer_conflict: bool,
     checked_borrow: Option<(CfgPointId, CheckedProducerBacking)>,
 }
@@ -539,7 +547,8 @@ impl AggregateFlowFacts {
                 if self.checked_producer_arms.is_empty() {
                     local.invalid = true;
                 } else {
-                    local.checked_producer_conflict |= local.viewed;
+                    local.checked_producer_conflict |= local.viewed || !local.live
+                        || self.base_views.get(&id) != Some(&allocation);
                     local.viewed = true;
                 }
             }
@@ -548,20 +557,34 @@ impl AggregateFlowFacts {
                     actual == binding && Some(*moved) == local.pending && !local.viewed
                 })
             };
+            let exact_release = self.local_array_releases.get(&id) == Some(&allocation);
+            let release_address = self.local_array_release_loans.get(&id) == Some(&allocation);
             if !self.checked_producer_arms.is_empty() {
                 local.checked_producer_conflict |= self.checked_producer_nonlocal_installs.contains(&id);
                 local.checked_producer_conflict |= match &point.kind {
-                    CfgPointKind::Call { output: 0, target: ResolvedCallTarget::Core(CoreOperationId::IntExtend), .. } => false,
-                    CfgPointKind::Call { output: 0, .. } => !self.neutral_array_calls.contains(&id) || !selected_recommit(id),
-                    CfgPointKind::Call { .. } => !self.neutral_array_projections.get(&id)
-                        .is_some_and(|&primary| selected_recommit(primary)),
+                    CfgPointKind::Call { target: ResolvedCallTarget::Core(CoreOperationId::Free), argument_points, .. }
+                        if argument_points.iter().any(|point| self.local_array_release_loans.get(point) == Some(&allocation)) => false,
+                    CfgPointKind::Call { output: 0, .. } if selected_recommit(id) => false,
+                    CfgPointKind::Call { .. } if self.array_projections.get(&id)
+                        .is_some_and(|&primary| selected_recommit(primary)) => false,
+                    // Until the first view is made, an unrelated call has no
+                    // address of this private local backing.
+                    CfgPointKind::Call { target: ResolvedCallTarget::Core(_)
+                        | ResolvedCallTarget::ModuleCallable { .. }
+                        | ResolvedCallTarget::ExternCallable { .. }, .. } =>
+                        local.viewed || local.pending.is_some(),
+                    CfgPointKind::Call { target: ResolvedCallTarget::LocalCallable(_)
+                        | ResolvedCallTarget::CallableField { .. }, .. } => true,
                     CfgPointKind::AssignThrough { .. }
                     | CfgPointKind::MoveThrough { .. } | CfgPointKind::DeferredMoveThrough { .. }
-                    | CfgPointKind::Invalidate { .. } | CfgPointKind::Release { .. }
-                    | CfgPointKind::Evaluate(ScalarExpression::ArrayLiteral { .. }) => true,
+                    | CfgPointKind::Invalidate { .. } => true,
+                    CfgPointKind::Release { .. } => !exact_release,
                     CfgPointKind::Assign { target, rhs_point, .. } => {
-                        !target.projections.is_empty()
-                            || if &target.binding == binding {
+                        if !target.projections.is_empty() {
+                            &target.binding != binding || !local.live || local.viewed
+                                || !matches!(target.projections.as_slice(), [ReferencePlaceProjection::Index(_)])
+                        }
+                        else if &target.binding == binding {
                                 !self.array_installs.contains(&id) || !selected_recommit(*rhs_point)
                             } else if self.neutral_array_scalars.contains(&target.binding) {
                                 false
@@ -584,7 +607,12 @@ impl AggregateFlowFacts {
                 };
             }
             match &point.kind {
-                CfgPointKind::Borrow { place, .. } if &place.binding == binding => local.invalid = true,
+                CfgPointKind::Borrow { place, .. } if &place.binding == binding && !release_address => local.invalid = true,
+                CfgPointKind::Release { .. } if exact_release => {
+                    local.invalid |= !local.live || local.viewed || local.pending.is_some();
+                    local.live = false;
+                    local.explicitly_retired = true;
+                }
                 CfgPointKind::Move { place, owner, .. } if owner == binding => {
                     if local.live && local.pending.is_none() && place.projections.is_empty() && &place.binding == binding {
                         local.live = false;
@@ -638,6 +666,8 @@ impl AggregateFlowFacts {
                         CheckedProducerBacking::FreshWithoutBacking,
                     Some(Value::CheckedNullDescriptor) if local.live && !local.viewed =>
                         CheckedProducerBacking::FreshWithExplicitNullAndLiveAllocation(allocation),
+                    Some(Value::CheckedNullDescriptor) if local.explicitly_retired && !local.viewed =>
+                        CheckedProducerBacking::FreshWithExplicitNullAndRetiredAllocation(allocation),
                     _ => CheckedProducerBacking::Unknown,
                 };
                 if local.checked_borrow.replace((id, backing)).is_some() {
@@ -668,6 +698,11 @@ impl AggregateFlowFacts {
                             | (FreshWithExplicitNullAndLiveAllocation(a) | FreshWithNullableAllocation(a), FreshWithAllocation(b))
                             | (FreshWithAllocation(a) | FreshWithExplicitNullAndLiveAllocation(a), FreshWithNullableAllocation(b))
                                 if a == b => FreshWithNullableAllocation(a),
+                            (FreshWithAllocation(a) | FreshWithConditionalBacking(a), FreshWithExplicitNullAndRetiredAllocation(b))
+                            | (FreshWithExplicitNullAndRetiredAllocation(a), FreshWithAllocation(b) | FreshWithConditionalBacking(b))
+                            | (FreshWithAllocation(a), FreshWithConditionalBacking(b))
+                            | (FreshWithConditionalBacking(a), FreshWithAllocation(b))
+                                if a == b => FreshWithConditionalBacking(a),
                             _ => Unknown,
                         };
                     })
@@ -1325,6 +1360,7 @@ impl ClosedIndexedSnapshot<&SourceSpan> {
 pub(crate) struct ClosedBody {
     pub(crate) scalar_descriptor_assignment: Option<(usize, usize, usize)>,
     pub(crate) checked_backing_producer: Option<ClosedCheckedBacking>,
+    pub(crate) dependent_checked_backing: Option<ClosedCheckedBacking>,
     pub(crate) checked_backing_wrapper: Option<usize>,
     pub(crate) checked_backing_consumer: Option<(usize, usize)>,
     pub(crate) checked_backing_optional: bool,
@@ -2605,6 +2641,45 @@ fn closed_aggregates<'a>(
         let Some(&position) = facts.allocation_slots.get(&allocation) else { continue };
         plan.local_array_failure = Some((position, *arm));
     }
+    // A proven fresh checked return may transport its already existing
+    // backing through the normal owner sidecar. It is not a special text
+    // ABI, and does not require a particular final consumer.
+    for (&key, body) in &bodies {
+        if !body.is_monomorphic || key.2.is_some() || !body.sites.closure_bodies.is_empty() {
+            continue;
+        }
+        let Some(facts) = body.facts else { continue };
+        if !facts.checked_producer_authoritative || facts.checked_producer_backing.len() != 2 { continue }
+        let mut success = None;
+        let mut empty = None;
+        for (point, shape) in &facts.checked_producer_backing {
+            let Some(&arm) = facts.checked_producer_blocks.get(point) else { continue };
+            match shape {
+                CheckedProducerBacking::FreshWithConditionalBacking(base) => success = Some((*base, arm)),
+                CheckedProducerBacking::NoDescriptor => empty = Some(arm),
+                _ => {}
+            }
+        }
+        let Some(((base, present), empty)) = success.zip(empty) else { continue };
+        let Some(&allocation) = facts.allocation_slots.get(&base) else { continue };
+        let Some(input) = module_at(key.0) else { continue };
+        let Some(ScalarItem::Function(function)) = input.items.get(key.1) else { continue };
+        if allocation.0 != body.sites.structure.root.0
+            || !matches!(function.body.items.get(allocation.1), Some(crate::ScalarBlockItem::LocalBinding(binding))
+                if binding.is_allocation && binding.receivers.iter().all(|receiver| receiver.allocator.is_none()))
+        { continue; }
+        let Some(plan) = result.bodies.get_mut(&key) else { continue };
+        if plan.local_array_failure != Some((allocation, empty)) || plan.returning.is_some()
+            || plan.input.is_some() || plan.ordinary_result
+        { continue; }
+        let Some(CfgPointKind::Bind { binding }) = body.cfg.points.get(base.0).map(|point| &point.kind) else { continue; };
+        if !facts.array_rebinds.values().filter(|(_, destination)| destination == binding).all(|(point, _)|
+            facts.array_calls.get(point).is_some_and(|(ordinal, _, _)| plan.same_array_rebinds.contains(&ordinal.0)))
+        { continue; }
+        plan.dependent_checked_backing = Some(ClosedCheckedBacking {
+            allocation, arms: [present, empty], failure: Some(empty),
+        });
+    }
     if outgoing.is_empty() {
         let mut producers = bodies.iter().filter_map(|(&key, body)| {
             if !body.is_monomorphic || key.2.is_some() {
@@ -2616,6 +2691,10 @@ fn closed_aggregates<'a>(
             }
             let mut arms = facts.checked_producer_backing.iter();
             let ((first, left), (last, right)) = (arms.next()?, arms.next()?);
+            if [left, right].iter().any(|&&state| matches!(state,
+                CheckedProducerBacking::FreshWithConditionalBacking(_)
+                | CheckedProducerBacking::FreshWithExplicitNullAndRetiredAllocation(_)))
+            { return None; }
             let arms = [*facts.checked_producer_blocks.get(first)?, *facts.checked_producer_blocks.get(last)?];
             let (base, failure) = match (left.proven_allocation(), right.proven_allocation()) {
                 (Some(left), Some(right)) if left == right => (left, None),

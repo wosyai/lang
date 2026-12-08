@@ -46,7 +46,9 @@ subprocess.run([
 ], check=True)
 if native:
     builtins = subprocess.check_output([*clang, "--rtlib=compiler-rt", "--print-libgcc-file-name"], text=True).strip()
-    link = [*clang, "-fuse-ld=lld", main, redirected, observer, builtins, "-Xlinker", "/stack:1048576,65536"]
+    link = [*clang, "-fuse-ld=lld", main, redirected, observer, builtins]
+    if sys.platform == "win32":
+        link.extend(["-Xlinker", "/stack:1048576,65536"])
 else:
     link = ["wasm-ld", "--no-entry", "--export=_start", "-z", "stack-size=32768",
             *(f"--wrap={op}" for op in ops), main, start, core, observer]

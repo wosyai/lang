@@ -51,6 +51,7 @@ pub(super) fn record_forwarded_return_owner_at<'ctx>(
             CheckedCallOwner::Fresh => context.bool_type().const_int(1, false),
             CheckedCallOwner::Borrowed => context.bool_type().const_zero(),
         },
+        ScalarExpression::Name { name, .. } if name == "null" => context.bool_type().const_zero(),
         ScalarExpression::Name { name, .. } => match state.checked_owner_flags.get(name) {
             Some(flag) => *flag,
             None if state.automatic_return_result_owners.contains_key(name) => {

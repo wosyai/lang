@@ -2159,7 +2159,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
                 if target == ResolvedCallTarget::Core(CoreOperationId::Free) {
                     if let Some(address_point) = checked_release_address {
-                        self.point(
+                        let release = self.point(
                             CfgPointKind::Release {
                                 target: ReleaseTarget::Checked {
                                     address_point,
@@ -2178,6 +2178,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             scope,
                             BTreeSet::new(),
                         );
+                        if let CfgPointKind::Borrow { place, .. } = &self.cfg.points[address_point.0].kind {
+                            if let Some(&allocation) = self.aggregate_facts.allocations.get(&place.binding)
+                                .filter(|_| place.projections.is_empty())
+                            {
+                                self.aggregate_facts.local_array_release_loans.insert(address_point, allocation);
+                                self.aggregate_facts.local_array_releases.insert(release, allocation);
+                            }
+                        }
                     } else if let Some(binding) = named_release_binding {
                         self.point(
                             CfgPointKind::Release {
@@ -2683,6 +2691,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             }
                             if let Some(&base) = self.aggregate_facts.allocations.get(binding) {
                                 self.aggregate_facts.views.insert(value, base);
+                                if let ScalarPlace::Index { base: indexed, index, .. } = place {
+                                    if matches!(indexed.as_ref(), ScalarPlace::Name { .. })
+                                        && matches!(index.as_ref(), ScalarExpression::Integer { value, .. } if value.sign() == num_bigint::Sign::NoSign)
+                                    {
+                                        self.aggregate_facts.base_views.insert(value, base);
+                                    }
+                                }
                             }
                         }
                     }
@@ -3837,6 +3852,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
         };
         let projection = self.point_with_origins(kind, point.source_span.range, point.scope, None);
         self.proof_points.indirect_selections.register_projection(projection, producer);
+        if self.aggregate_facts.array_calls.contains_key(&producer) {
+            self.aggregate_facts.array_projections.insert(projection, producer);
+        }
         if self.aggregate_facts.neutral_array_calls.contains(&producer) {
             self.aggregate_facts.neutral_array_projections.insert(projection, producer);
         }
@@ -4533,6 +4551,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         );
                     }
                     self.record_binding_definition(position, 0, binding.is_allocation, initializer);
+                    if binding.is_allocation && self.aggregate_facts.local_array_copy_allocation.is_some() {
+                        // Only bodies tracking an actual local backing need
+                        // to remember earlier ordinary scalar cells.
+                        self.aggregate_facts.neutral_array_scalars.extend(self.binding_types.iter()
+                            .filter(|(_, ty)| aggregate::array_neutral_scalar(ty))
+                            .map(|(binding, _)| binding.clone()));
+                    }
                     if let Some(fields) = self.checked_literal_fields.remove(&primary_ordinal) {
                         for (field, rhs_point) in fields {
                             let place = synthetic_member_place(&receiver.name, receiver.span,
