@@ -11520,10 +11520,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..b61175c
+index 0000000..45f4b87
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,674 @@
+@@ -0,0 +1,794 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -11585,6 +11585,19 @@ index 0000000..b61175c
 +    graph_restored: bool,
 +    codegen_cut: Option<NodeId>,
 +    artifacts: std::collections::BTreeMap<String, String>,
++    primary_names: Vec<String>,
++    primary_exports: Option<std::collections::BTreeMap<String, String>>,
++    alternates: Vec<AlternateBody>,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct AlternateBody {
++    names: Vec<String>,
++    exports: Option<std::collections::BTreeMap<String, String>>,
++    body: Body,
++    graph_restored: bool,
++    codegen_cut: Option<NodeId>,
 +}
 +
 +#[derive(Serialize, Deserialize)]
@@ -11618,6 +11631,34 @@ index 0000000..b61175c
 +
 +impl VerifiedTypedCompilerOutput {
 +    pub fn output(&self) -> &RootedTypedCompilerOutput { &self.0 }
++
++    pub fn named_partition(&self, name: &str) -> Option<(&[u8], NodeId, Option<NodeId>, bool)> {
++        let exact = &self.0;
++        if !exact.artifacts.contains_key(name) { return None; }
++        if let Some(alternate) = exact.alternates.iter().find(|variant| variant.names.iter().any(|key| key == name)) {
++            return Some((alternate.bytes.as_slice(), alternate.digest, alternate.codegen_cut, alternate.graph_restored));
++        }
++        exact.primary_names.iter().any(|key| key == name)
++            .then_some((exact.llvm.as_slice(), exact.digest, exact.codegen_cut, exact.graph_restored))
++    }
++
++    pub fn named_exports(&self, name: &str) -> Option<&Option<std::collections::BTreeMap<String, String>>> {
++        if self.0.primary_names.iter().any(|key| key == name) { return Some(&self.0.primary_exports); }
++        self.0.alternates.iter().find(|alternative| alternative.names.iter().any(|key| key == name))
++            .map(|alternative| &alternative.exports)
++    }
++
++    pub fn issue_named_partition(
++        &self, name: &str, source: &crate::source_state::AcknowledgedSourceGeneration,
++        observation: &wosy_project::ArtifactComptimeObservation,
++    ) -> Result<crate::artifact_inputs::VerifiedCompilerPartition> {
++        self.issue_partition(source, observation)?;
++        let (_, digest, _, _) = self.named_partition(name)
++            .ok_or("typed compiler did not issue an artifact with that name")?;
++        Ok(crate::artifact_inputs::VerifiedCompilerPartition::issued(
++            source.clone(), &self.0.profile, digest.hex(), None,
++        ))
++    }
 +
 +    pub fn issue_partition(
 +        &self, source: &crate::source_state::AcknowledgedSourceGeneration,
@@ -11748,9 +11789,16 @@ index 0000000..b61175c
 +        send(wire, &Final {
 +            scope: scope.clone(), configuration: compiled.configuration, authored_cst: compiled.authored_cst, members: compiled.members,
 +            llvm: Body { digest: compiled.digest, length: compiled.llvm.len() }, graph_restored: compiled.graph_restored, codegen_cut: compiled.codegen_cut, artifacts: compiled.artifacts,
++            primary_names: compiled.primary_names, primary_exports: compiled.primary_exports,
++            alternates: compiled.alternates.iter().map(|alternate| AlternateBody {
++                names: alternate.names.clone(), exports: alternate.exports.clone(),
++                body: Body { digest: alternate.digest, length: alternate.bytes.len() },
++                graph_restored: alternate.graph_restored, codegen_cut: alternate.codegen_cut,
++            }).collect(),
 +        }).await?;
 +        expect_ack(wire, &scope, Phase::FinalLlvm).await?;
 +        wire.write_all(&compiled.llvm).await?;
++        for alternate in compiled.alternates { wire.write_all(&alternate.bytes).await?; }
 +    } else {
 +        if offered_any.load(std::sync::atomic::Ordering::Relaxed) {
 +            return Err("typed compiler source lease expired before final output".into());
@@ -11820,18 +11868,65 @@ index 0000000..b61175c
 +    {
 +        return Err("typed compiler result does not bind the original ordered terminal values".into());
 +    }
++    let mut used = std::collections::BTreeSet::new();
++    if compiled.primary_names.iter().any(|name| !compiled.artifacts.contains_key(name) || !used.insert(name)) {
++        return Err("typed compiler announced an unowned or repeated primary artifact".into());
++    }
++    let mut available = budget - compiled.llvm.length;
++    for alternate in &compiled.alternates {
++        if alternate.body.length == 0 || alternate.names.is_empty()
++            || alternate.names.iter().any(|name| !compiled.artifacts.contains_key(name) || !used.insert(name))
++        {
++            return Err("typed compiler announced an unowned or repeated alternate artifact".into());
++        }
++        available = available.checked_sub(alternate.body.length).ok_or("typed artifacts exceed the output budget")?;
++    }
++    if used.len() != compiled.artifacts.len() {
++        return Err("typed compiler omitted an artifact from the selected LLVM roster".into());
++    }
 +    send(wire, &Acknowledgement { scope: scope.clone(), phase: Phase::FinalLlvm }).await?;
 +    let llvm = body(wire, &compiled.llvm, budget).await?;
++    let mut alternates = Vec::with_capacity(compiled.alternates.len());
++    for alternate in compiled.alternates {
++        let bytes = body(wire, &alternate.body, budget).await?;
++        alternates.push(wosy_daemon::RootedTypedArtifactOutput {
++            names: alternate.names, exports: alternate.exports, bytes, digest: alternate.body.digest,
++            graph_restored: alternate.graph_restored, codegen_cut: alternate.codegen_cut,
++        });
++    }
 +    end(wire).await?;
 +    Ok(Output::Compiled(VerifiedTypedCompilerOutput(RootedTypedCompilerOutput {
 +        root: scope.root, profile: scope.profile, configuration: roster.configuration, authored_cst: roster.authored_cst,
 +        members: compiled.members, digest: compiled.llvm.digest, llvm, graph_restored: compiled.graph_restored, codegen_cut: compiled.codegen_cut, artifacts: compiled.artifacts,
++        primary_names: compiled.primary_names, primary_exports: compiled.primary_exports, alternates,
 +    })))
 +}
 +
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn rooted_nominal_shape_is_independent_of_source_revision_and_neighbor_ordinal() -> Result<()> {
++        let shape = |revision: &str, name: &str, extra: &str, field: &str| -> Result<[u8; 32]> {
++            let source = wosy_syntax::SourceIdentity::new("/exact/app".into(), "app".into(),
++                "src/main.w".into(), revision.into());
++            let text = format!("%%start\n{extra}\nstruct copy {name} {{ u32 {field}; }}\n{name} value = comptime first {{ {{ .{field} = 7; }} }};\n%%end\n");
++            let parsed = wosy_syntax::parse_with_snapshot(source.clone(), text, &[]);
++            let plan = wosy_compiler::prepare_wasip1_comptime_continuation(
++                vec![(parsed, Vec::new())], vec![source], "first", 1 << 20, 1 << 16,
++            ).map_err(|error| format!("cannot prepare selected test shape: {error:?}"))?;
++            let mut hash = blake3::Hasher::new();
++            plan.evaluator().output().write_resolved_shape(&mut hash)?;
++            Ok(*hash.finalize().as_bytes())
++        };
++        let before = shape("old", "Pair", "", "value")?;
++        let same = shape("new", "Pair", "struct copy Neighbor { u32 unrelated; }", "value")?;
++        assert_eq!(before, same);
++        assert_ne!(before, shape("new", "Renamed", "", "value")?);
++        assert_ne!(before, shape("new", "Pair", "", "changed")?);
++        Ok(())
++    }
 +
 +    #[tokio::test]
 +    async fn typed_wire_resumes_one_held_compiler_plan_and_verifies_exact_bodies() -> Result<()> {
@@ -11847,7 +11942,9 @@ index 0000000..b61175c
 +        std::fs::write(root.join("src/main.w"), r#"%%start
 +helper = namespace helper "helper.w";
 +u32 value = comptime first { 7 };
++core.require(value == 7, { .stdout=""; .stderr="typed value differed"; .code=3; .files=[]; });
 +u32 imported = helper.value;
++u32() probe = fn { value };
 +%%end
 +"#)?;
 +        std::fs::create_dir_all(root.join("helper/src"))?;
@@ -11881,6 +11978,15 @@ index 0000000..b61175c
 +output = "wasm-wasip1"
 +builder = "fixture"
 +run_runner = "fixture"
++[targets.app.artifacts.exported]
++artifact = "Exported"
++[targets.app.artifacts.exported.profiles.dev]
++backend = "llvm"
++output = "wasm-wasip1"
++builder = "fixture"
++run_runner = "fixture"
++[targets.app.artifacts.exported.profiles.dev.exports]
++probe_alt = "probe"
 +[targets.app.profiles.dev]
 +main_artifact = "main"
 +comptime_builder = "fixture"
@@ -11922,6 +12028,8 @@ index 0000000..b61175c
 +            let (mut server, mut client) = tokio::io::duplex(64);
 +            let serve = async move { serve_typed(&mut server, &owner, scope.clone(), limits, 256 << 10, true).await };
 +            let client_scope = Scope { root: prepared.root, profile: "dev".into(), sequence };
++            let mut result_for_check = None;
++            let check_input = &mut result_for_check;
 +            let read = receive_typed(&mut client, client_scope, 256 << 10, |offer| async move {
 +                assert_eq!(offer.sites.iter().map(|input| input.site.as_str()).collect::<Vec<_>>(), ["first", "helper:second"]);
 +                use wosy_protocol::{ComptimeInputs, ComptimeResultRoot, ComptimeValue};
@@ -11954,6 +12062,7 @@ index 0000000..b61175c
 +                    });
 +                }
 +                let root = ComptimeResultRoot::identify(offer.root, "app", "dev", decoded)?;
++                *check_input = Some(root.identity());
 +                let proof = wosy_project::ArtifactComptimeObservation {
 +                    source_root: offer.root.0, result_root: root.identity().0, configuration_inputs: offer.configuration.0,
 +                    site: "first".into(), watches: Vec::new(),
@@ -11974,12 +12083,38 @@ index 0000000..b61175c
 +            }
 +            served?;
 +            let Output::Compiled(out) = received? else { return Err("valid terminal did not compile".into()); };
++            let (other, other_digest, _, other_restored) = out.named_partition("exported")
++                .ok_or("typed compiler has no separately selected export partition")?;
++            assert_eq!(out.named_exports("exported"), Some(&Some(std::collections::BTreeMap::from([
++                ("probe_alt".to_owned(), "probe".to_owned()),
++            ]))));
++            assert_eq!(other_restored, warm);
++            assert_eq!(other_digest.0, *blake3::hash(other).as_bytes());
 +            let out = out.output();
++            assert_ne!(other_digest, out.digest);
 +            assert_eq!(out.root, prepared.root);
 +            assert_eq!(out.digest.0, *blake3::hash(&out.llvm).as_bytes());
 +            assert_eq!(out.graph_restored, warm);
 +            assert_eq!(out.members[0].2.0, *blake3::hash(b"7\n").as_bytes());
 +            assert_eq!(out.members[1].2.0, *blake3::hash(b"9\n").as_bytes());
++            #[cfg(feature = "internal-checker")]
++            {
++                let check_owner = worker.open_build_diagnostics(published.clone(), std::time::Duration::from_secs(10)).await?
++                    .ok_or("symbolic typed fixture could not reopen its exact source")?;
++                let passed = check_owner.check_selected_typed_result("app".into(), "dev".into(),
++                    result_for_check.ok_or("fixture has no selected ComptimeResultRoot")?, wosy_compiler::ScalarCheckerScope::MainFlowOnly,
++                    limits, 256 << 10, |outcome| match outcome {
++                        Ok(receipt) if receipt.active && receipt.directives.is_empty() && receipt.diagnostics.is_empty()
++                            && receipt.contextual_diagnostic.is_none() && receipt.additional_contextual_diagnostics.is_empty()
++                            && receipt.pointer_effect_diagnostic.is_none() && receipt.aggregate_diagnostics.is_empty()
++                            && receipt.symbolic_diagnostic.is_none() && receipt.additional_symbolic_diagnostics.is_empty() =>
++                            "Passed".to_owned(),
++                        Ok(receipt) => format!("active={}, directives={}, diagnostics={}", receipt.active,
++                            receipt.directives.len(), receipt.diagnostics.len()),
++                        Err(error) => format!("{error:?}"),
++                    }).await?;
++                assert_eq!(passed.as_deref(), Some("Passed"));
++            }
 +        }
 +        drop(worker);
 +        Arc::into_inner(store).ok_or("fixture retained a compiler owner")?.close().await?;
@@ -12007,7 +12142,6 @@ index 0000000..b61175c
 +        std::fs::create_dir(root.join("src"))?;
 +        std::fs::write(root.join("src/main.w"), r#"%%start
 +u32 value = comptime first { 7 };
-+core.require(value == 7, { .stdout=""; .stderr="typed value differed"; .code=3; .files=[]; });
 +observation = extern wasm "observation" { u32(u32) probe; };
 +observation.probe(value);
 +%%end
@@ -12126,20 +12260,6 @@ index 0000000..b61175c
 +                .await?.ok_or("compiled typed result lacks its retained terminal input")?;
 +            assert_eq!(bodies.len(), 1);
 +            assert_eq!(bodies[0].stdout, b"7\n");
-+            let outcome = readback.check_selected_typed_result("app".into(), "dev".into(), result_id,
-+                wosy_compiler::ScalarCheckerScope::MainFlowOnly, limits, 1 << 20,
-+                |outcome| match outcome {
-+                    Ok(receipt) if receipt.active && receipt.directives.is_empty() && receipt.diagnostics.is_empty()
-+                        && receipt.contextual_diagnostic.is_none() && receipt.additional_contextual_diagnostics.is_empty()
-+                        && receipt.pointer_effect_diagnostic.is_none() && receipt.aggregate_diagnostics.is_empty()
-+                        && receipt.symbolic_diagnostic.is_none() && receipt.additional_symbolic_diagnostics.is_empty() =>
-+                        "Passed".to_owned(),
-+                    Ok(receipt) => format!("active={}, directives={}, diagnostics={}", receipt.active,
-+                        receipt.directives.len(), receipt.diagnostics.len()),
-+                    Err(error) => format!("{error:?}"),
-+                }).await?
-+                .ok_or("selected typed Check did not find its exact result")?;
-+            assert_eq!(outcome, "Passed");
 +            drop(readback);
 +            let result = publish_selected_typed_artifact(&root, &mut client_state, "dev",
 +                roster, selection, &out, &evidence)?;
@@ -12200,10 +12320,10 @@ index 0000000..b61175c
 +}
 diff --git a/crates/wosy-cli/src/typed_comptime_execution.rs b/crates/wosy-cli/src/typed_comptime_execution.rs
 new file mode 100644
-index 0000000..a94d4a7
+index 0000000..d649305
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_execution.rs
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,236 @@
 +//! Execute the configured tool pair for each authenticated daemon evaluator.
 +//! No parser or ordinary code generator runs in this client.
 +use std::{path::Path, time::Instant};
@@ -12359,7 +12479,14 @@ index 0000000..a94d4a7
 +    if compiled.artifacts != declared || !declared.contains_key(&target_profile.main_artifact) {
 +        return Err("typed LLVM names a different artifact roster than the current manifest".into());
 +    }
-+    let digests = declared.keys().map(|name| (name.clone(), compiled.digest)).collect::<BTreeMap<_, _>>();
++    for name in declared.keys() {
++        if output.named_exports(name) != Some(&target_config.artifacts[name].profiles[profile].exports) {
++            return Err("typed LLVM has different declared exports than the current artifact".into());
++        }
++    }
++    let digests = declared.keys().map(|name| output.named_partition(name)
++        .map(|(_, digest, _, _)| (name.clone(), digest)).ok_or("typed compiler omitted an exact declared artifact"))
++        .collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
 +    let directory = roster.output_dir();
 +    let mut builders = state.prepare_retained_named_inputs(source, profile, &digests, &directory, timeout)
 +        .map_err(|error| error.to_string())?.ok_or("typed builder no longer owns the selected authored generation")?;
@@ -12374,10 +12501,12 @@ index 0000000..a94d4a7
 +    { return Err("typed builder inputs changed after evaluator execution".into()); }
 +    let store = directory.parent().ok_or("typed roster has no parent")?;
 +    let names = builders.keys().cloned().collect();
-+    let verified = output.issue_partition(source, observation).map_err(|error| error.to_string())?;
 +    let mut outputs = BTreeMap::new();
 +    let mut reused_binary = true;
 +    for (name, expected) in &builders {
++        let (llvm, emitted_digest, codegen_cut, _) = output.named_partition(name)
++            .ok_or("typed compiler did not provide this declared artifact")?;
++        let verified = output.issue_named_partition(name, source, observation).map_err(|error| error.to_string())?;
 +        let variant = directory.join(name);
 +        fs::DirBuilder::new().mode(0o700).create(&variant).map_err(|error| error.to_string())?;
 +        let destination = variant.join("incremental");
@@ -12387,12 +12516,12 @@ index 0000000..a94d4a7
 +            return Err("typed artifact destination is not private".into());
 +        }
 +        let cache = crate::artifact_inputs::ObservedDirectBuilder::observe(root, &expected.builder)
-+            .zip(compiled.codegen_cut).map(|(builder, codegen)| {
++            .zip(codegen_cut).map(|(builder, codegen)| {
 +                let identity = &expected.manifest.identity;
 +                let mut digest = blake3::Hasher::new_derive_key("Wosy typed named binary cache key v1");
 +                let runtime = wosy_compiler::core_runtime(&identity.backend, &identity.output)?;
 +                serde_json::to_writer(&mut digest, &(
-+                    codegen, compiled.digest, name, &identity.artifact_identity,
++                    codegen, emitted_digest, name, &identity.artifact_identity,
 +                    &identity.backend, &identity.output, &identity.builder_identity, &identity.builder_toolchain_identity,
 +                    &identity.llvm_identity, builder.bytes.as_bytes(), blake3::hash(runtime.as_bytes()).as_bytes(),
 +                )).map_err(|error| error.to_string())?;
@@ -12420,7 +12549,7 @@ index 0000000..a94d4a7
 +            None => {
 +                let (stage, actual) = prepare()?;
 +                ExecutedOrdinaryGeneration::execute_typed_variant(
-+                    root, stage, actual, &compiled.llvm, profile, source.clone(), &verified, cache,
++                    root, stage, actual, llvm, profile, source.clone(), &verified, cache,
 +                )?.into()
 +            }
 +        };
@@ -12429,7 +12558,7 @@ index 0000000..a94d4a7
 +    if !state.publish_retained_declared_generation(source, profile, &digests, &builders, roster, outputs, timeout)
 +        .map_err(|error| error.to_string())?
 +    { return Err("workspace changed during selected typed Build".into()); }
-+    Ok(TypedArtifactPublication { graph_restored: compiled.graph_restored, binary_reused: reused_binary })
++    Ok(TypedArtifactPublication { graph_restored: compiled.graph_restored && compiled.alternates.iter().all(|item| item.graph_restored), binary_reused: reused_binary })
 +}
 diff --git a/crates/wosy-cli/tests/dep_sync.rs b/crates/wosy-cli/tests/dep_sync.rs
 index 3e2d216..f9c43b3 100644
@@ -15392,7 +15521,7 @@ index ec8f8ca..9f05632 100644
          let mut body = derive_block(&site.block);
          if supported_type(&result_type) {
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..57800b2 100644
+index 2666134..3003264 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -15420,10 +15549,24 @@ index 2666134..57800b2 100644
              id, max_authored_source_bytes, max_stdout)
      }
 
-@@ -159,6 +167,29 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -159,6 +167,49 @@ impl PreparedWasip1ComptimeContinuation {
          terminals: &[(&Self, &[u8], usize)],
          exports: Option<&std::collections::BTreeMap<String, String>>,
      ) -> Result<LlvmPartition, ClosedComptimeRejection> {
++        let requested = exports.cloned();
++        Self::resume_stdout_export_partitions(terminals, std::iter::once(requested.clone()))?
++            .remove(&requested).ok_or(ClosedComptimeRejection::InvalidParse)
++    }
++
++    /// Prepare and validate the ordinary Build once for the chosen
++    /// Wasm layout, then emit each requested distinct export projection.
++    /// Two artifact identities can share LLVM only when these inputs match.
++    /// No external tool invocation or output custody is performed here.
++    pub fn resume_stdout_export_partitions(
++        terminals: &[(&Self, &[u8], usize)],
++        demanded_exports: impl IntoIterator<Item = Option<std::collections::BTreeMap<String, String>>>,
++    ) -> Result<std::collections::BTreeMap<Option<std::collections::BTreeMap<String, String>>, LlvmPartition>,
++        ClosedComptimeRejection> {
 +        let (declarations, order, root) = Self::bind_typed_stdout_batch(terminals)?;
 +        let prepared = prepare_scalar_project(declarations, order, ScalarPreparationInputs {
 +            target_layout: ScalarTargetLayout::WASM32,
@@ -15432,13 +15575,19 @@ index 2666134..57800b2 100644
 +        if !checked.diagnostics().is_empty() {
 +            return Err(ClosedComptimeRejection::OrdinaryDiagnostics(checked.diagnostics().to_vec()));
 +        }
-+        let emitted = match exports {
-+            Some(exports) => crate::emit_scalar_build_wasm_root_exports_artifact_llvm(&checked, &root, exports),
-+            None if prepared.project().modules.len() == 1 => emit_scalar_build_single_module_artifact_llvm(&checked),
-+            None => emit_scalar_build_project_artifact_llvm(&checked),
-+        };
-+        emitted.map_err(ClosedComptimeRejection::Emitter)
++        let mut emitted = std::collections::BTreeMap::new();
++        let module_count = prepared.project().modules.len();
++        for exports in demanded_exports {
++            if let std::collections::btree_map::Entry::Vacant(entry) = emitted.entry(exports) {
++                let dispatch = entry.key().as_ref().map(|exports| (&root, exports));
++                let requested = crate::ScalarArtifactEmission::select(module_count, dispatch);
++                let module = requested.emit(&checked).map_err(ClosedComptimeRejection::Emitter)?;
++                entry.insert(module);
++            }
++        }
++        Ok(emitted)
 +    }
++
 +
 +    /// Bind canonical decoded values to their exact authored occurrences.
 +    /// The Check and Build projections consume these declarations separately;
@@ -15450,7 +15599,7 @@ index 2666134..57800b2 100644
          use ClosedComptimeRejection as Error;
          let Some((basis, _, _)) = terminals.first() else { return Err(Error::InvalidParse); };
          let (entry, _) = basis.sources.first().ok_or(Error::InvalidParse)?;
-@@ -175,42 +206,35 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -175,42 +226,35 @@ impl PreparedWasip1ComptimeContinuation {
              {
                  return Err(Error::Emitter("typed terminals belong to different authored source graphs".into()));
              }
@@ -15509,7 +15658,7 @@ index 2666134..57800b2 100644
  }
 
  /// Keep the exact selected CST handles used by the ordinary evaluator.
-@@ -222,17 +246,35 @@ pub fn prepare_wasip1_comptime_continuation(
+@@ -222,17 +266,35 @@ pub fn prepare_wasip1_comptime_continuation(
      max_authored_source_bytes: usize,
      max_stdout: usize,
  ) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
@@ -15547,7 +15696,7 @@ index 2666134..57800b2 100644
      let layout = ScalarTargetLayout::WASM32;
      let (output, llvm, occurrence) = prepare(borrowed, order.to_vec(), id, layout,
          Delivery::Wasip1 { max_authored_source_bytes, max_stdout }, true)?;
-@@ -308,9 +350,7 @@ fn prepare(
+@@ -308,9 +370,7 @@ fn prepare(
              _ => {}
          }
      }
@@ -15558,7 +15707,7 @@ index 2666134..57800b2 100644
      if !diagnostics.is_empty() { return Err(Error::OrdinaryDiagnostics(diagnostics)); }
      let block = derive_block(&site.block);
      if block.final_expressions().count() != 1 || !matches!(block.items.last(), Some(ScalarBlockItem::Expression(_))) {
-@@ -324,17 +364,22 @@ fn prepare(
+@@ -324,17 +384,22 @@ fn prepare(
      let value = ScalarExpression::Block(block);
      let mut modules = sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
          let source = fresh.result().canonical_cst();
@@ -15585,7 +15734,7 @@ index 2666134..57800b2 100644
              embeddings.extend(siblings.iter().map(|(site, expression, value)| EmbeddedComptimeExpression { site, expression, value }));
              derive_scalar_declarations_with_embeddings(source, &embeddings)
          } else {
-@@ -382,7 +427,7 @@ fn prepare(
+@@ -382,7 +447,7 @@ fn prepare(
                          },
                      },
                      parameters: Vec::new(), parameter_spans: Vec::new(), generic_parameters: Vec::new(),
@@ -15594,6 +15743,70 @@ index 2666134..57800b2 100644
                  }));
              }
          }
+@@ -509,10 +574,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+ #[derive(Debug)]
+ struct ShapePlan {
+     nodes: Vec<Shape>,
+-    nominal: Vec<Option<ScalarStructId>>,
++    nominal: Vec<Option<NominalShapeIdentity>>,
+     root: usize,
+ }
+
++/// A resolved nominal identity is independent of comment-only revisions
++/// and the ordinal assigned while preparing neighboring declarations.
++#[derive(Debug, serde::Serialize)]
++struct NominalShapeIdentity {
++    project: String,
++    package: String,
++    path: String,
++    name: String,
++}
++
++impl NominalShapeIdentity {
++    fn of(declaration: &ScalarStruct) -> Self {
++        let owner = &declaration.id.source;
++        Self { project: owner.project.clone(), package: owner.package.clone(), path: owner.path.clone(),
++            name: declaration.name.clone() }
++    }
++}
++
+ impl ShapePlan {
+     fn scalar(shape: Shape) -> Self {
+         Self { nodes: vec![shape], nominal: vec![None], root: 0 }
+@@ -524,7 +607,7 @@ impl ShapePlan {
+         fn length(out: &mut impl Write, value: usize) -> io::Result<()> {
+             out.write_all(&(value as u64).to_le_bytes())
+         }
+-        out.write_all(b"Wosy compiler resolved comptime stdout shape v1\0")?;
++        out.write_all(b"Wosy compiler resolved comptime stdout shape v2\0")?;
+         length(out, self.nodes.len())?;
+         length(out, self.root)?;
+         for (shape, nominal) in self.nodes.iter().zip(&self.nominal) {
+@@ -604,7 +687,7 @@ fn shape_for<'a>(
+                                 if let Some(fields) = text_fields {
+                                     fields.insert(id.clone(), [&data.id, &length.id]);
+                                 }
+-                                (Shape::Utf8, Some(&structure.id))
++                                (Shape::Utf8, Some(structure))
+                             } else {
+                                 memo.insert(&structure.id, Visit::Active);
+                                 tasks.push(Task::Struct(structure));
+@@ -624,12 +707,12 @@ fn shape_for<'a>(
+                 let first = results.len().checked_sub(structure.fields.len())?;
+                 let fields = structure.fields.iter().zip(results.drain(first..))
+                     .map(|(field, index)| (Arc::from(field.name.as_str()), index)).collect();
+-                (Shape::Struct(fields), Some(&structure.id))
++                (Shape::Struct(fields), Some(structure))
+             }
+         };
+         let index = nodes.len();
+-        if let Some(id) = complete { memo.insert(id, Visit::Complete(index)); }
+-        nominal.push(complete.cloned());
++        if let Some(declaration) = complete { memo.insert(&declaration.id, Visit::Complete(index)); }
++        nominal.push(complete.map(NominalShapeIdentity::of));
+         nodes.push(shape);
+         results.push(index);
+     }
 diff --git a/crates/wosy-compiler/src/scalar/comptime.rs b/crates/wosy-compiler/src/scalar/comptime.rs
 index db278ae..99549f8 100644
 --- a/crates/wosy-compiler/src/scalar/comptime.rs
@@ -18421,10 +18634,10 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..74d3fdc 100644
+index df53c57..0404758 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
-@@ -27,6 +27,67 @@ pub struct BuildDiagnosticSession<'a> {
+@@ -27,6 +27,81 @@ pub struct BuildDiagnosticSession<'a> {
      lease: Arc<SourceLease>,
  }
 
@@ -18487,15 +18700,31 @@ index df53c57..74d3fdc 100644
 +    pub graph_restored: bool,
 +    pub codegen_cut: Option<NodeId>,
 +    pub artifacts: std::collections::BTreeMap<String, String>,
++    pub primary_names: Vec<String>,
++    pub primary_exports: Option<std::collections::BTreeMap<String, String>>,
++    pub alternates: Vec<RootedTypedArtifactOutput>,
++}
++
++#[cfg(target_os = "linux")]
++#[derive(Debug)]
++pub struct RootedTypedArtifactOutput {
++    pub names: Vec<String>,
++    pub exports: Option<std::collections::BTreeMap<String, String>>,
++    pub bytes: Vec<u8>,
++    pub digest: NodeId,
++    pub graph_restored: bool,
++    pub codegen_cut: Option<NodeId>,
 +}
 +
  /// Borrowed exact committed source owner. Dropping the parent session
  /// releases authority; this is neither a pending source nor a tool result.
  #[cfg(target_os = "linux")]
-@@ -753,8 +814,371 @@ impl BuildDiagnosticSession<'_> {
+@@ -751,10 +826,418 @@ impl BuildDiagnosticSession<'_> {
+     pub async fn project_named_root_artifact(
+         &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
      ) -> Result<super::RootedNamedArtifactProjection> {
-         let slot = self.worker.try_slot()?;
-         let lease = Arc::clone(&self.lease);
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
 +        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
 +        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
 +            let leasing = lease.clone();
@@ -18563,8 +18792,7 @@ index df53c57..74d3fdc 100644
 +        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        self.worker.spawn_reserved(slot, move |store| {
 +            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget)? else {
 +                return Ok(None);
 +            };
@@ -18632,12 +18860,19 @@ index df53c57..74d3fdc 100644
 +        &self, target: String, profile: String, observation: wosy_project::ArtifactComptimeObservation,
 +        body: Vec<u8>, digest: NodeId,
 +    ) -> Result<Option<()>> {
++        self.retain_typed_named_llvm(target, profile, None, observation, body, digest).await
++    }
++
++    async fn retain_typed_named_llvm(
++        &self, target: String, profile: String, name: Option<String>,
++        observation: wosy_project::ArtifactComptimeObservation, body: Vec<u8>, digest: NodeId,
++    ) -> Result<Option<()>> {
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
 +        self.worker.spawn_reserved_query(slot, None, move |worker| async move {
 +            let selected = lease.clone();
 +            let cut = worker.phase(None, move |store|
-+                store.typed_project_llvm_cut(&selected, &target, &profile, &observation)
++                store.typed_artifact_llvm_cut(&selected, &target, &profile, name.as_deref(), &observation)
 +            ).await?;
 +            let Some(cut) = cut else { return Ok(None); };
 +            if lease.finish_current(|| ()).is_none() { return Ok(None); }
@@ -18738,7 +18973,7 @@ index df53c57..74d3fdc 100644
 +                // actual bytes again before they change an ordinary value.
 +                members.push((site.clone(), shape, NodeId(*blake3::hash(&result.stdout).as_bytes())));
 +            }
-+            let graph = if let Some(proof) = &results.proof {
++            if let Some(proof) = &results.proof {
 +                if proof.source_root != plan.source_root.0 || proof.configuration_inputs != plan.configuration.0
 +                    || !wosy_protocol::ComptimeResultRoot::matches_decoded_typed_artifact(proof, &plan.target, &profile)?
 +                    || !proof.typed_codegen_members().is_some_and(|observed| observed.into_iter().eq(
@@ -18749,28 +18984,61 @@ index df53c57..74d3fdc 100644
 +                {
 +                    return Err("typed evaluator provenance differs from the exact selected terminal roster".into());
 +                }
-+                store.typed_project_llvm_cut(&lease, &plan.target, &profile, proof)?
-+            } else { None };
-+            let codegen_cut = graph.map(|cut| cut.identity);
-+            let graph = graph.map(|cut| store.load_typed_project_llvm_for_lease(&lease, cut, max_ir)).transpose()?.flatten();
-+            let graph_restored = graph.is_some();
-+            let (llvm, digest) = if let Some((digest, body)) = graph {
-+                // Even a retained compiler query is not a substitute for
-+                // the exact compiler-decoding check of all current bytes.
++            }
++            use std::collections::BTreeMap;
++            let mut groups = BTreeMap::<_, Vec<_>>::new();
++            groups.entry(plan.exports.clone()).or_default();
++            for (name, exports) in plan.artifact_exports { groups.entry(exports).or_default().push(name); }
++            let mut available = BTreeMap::new();
++            let mut missing = Vec::new();
++            let mut body_room = max_ir;
++            for (exports, names) in groups {
++                let representative = if exports == plan.exports { None } else { names.first().map(String::as_str) };
++                let cut = if let Some(proof) = &results.proof {
++                    store.typed_artifact_llvm_cut(&lease, &plan.target, &profile, representative, proof)?
++                } else { None };
++                let retained = cut.map(|cut| store.load_typed_project_llvm_for_lease(&lease, cut, body_room)).transpose()?.flatten();
++                if let Some((_, body)) = &retained {
++                    body_room = body_room.checked_sub(body.len()).ok_or("typed LLVM roster exceeds its output budget")?;
++                } else {
++                    missing.push(exports.clone());
++                }
++                available.insert(exports, (names, cut, retained));
++            }
++            let mut new_code = if missing.is_empty() {
++                // A retained query does not validate arbitrary terminal bytes.
 +                for ((_, continuation), result) in plan.sites.iter().zip(&results.sites) {
 +                    continuation.evaluator().output().parse_stdout(&result.stdout, max_stdout)?;
 +                }
-+                (body, digest)
++                BTreeMap::new()
 +            } else {
 +                let selected = plan.sites.iter().zip(&results.sites).map(|((_, continuation), result)|
 +                    (continuation, result.stdout.as_slice(), max_stdout)).collect::<Vec<_>>();
-+                let llvm = wosy_compiler::PreparedWasip1ComptimeContinuation::resume_stdout_batch(&selected, plan.exports.as_ref())
-+                    .map_err(|error| format!("selected typed continuation rejected: {error:?}"))?;
-+                super::rooted_llvm::bounded_partition_bytes(&llvm, max_ir)?
++                wosy_compiler::PreparedWasip1ComptimeContinuation::resume_stdout_export_partitions(&selected, missing)
++                    .map_err(|error| format!("selected typed continuation rejected: {error:?}"))?
 +            };
++            let mut alternates = Vec::new();
++            let mut primary = None;
++            for (exports, (names, cut, retained)) in available {
++                let graph_restored = retained.is_some();
++                let (digest, bytes) = if let Some(old) = retained {
++                    old
++                } else {
++                    let module = new_code.remove(&exports).ok_or("selected typed variant did not emit an LLVM body")?;
++                    let (bytes, digest) = super::rooted_llvm::bounded_partition_bytes(&module, body_room)?;
++                    body_room = body_room.checked_sub(bytes.len()).ok_or("typed LLVM roster exceeds its output budget")?;
++                    (digest, bytes)
++                };
++                let partition = RootedTypedArtifactOutput { names, exports: exports.clone(), bytes, digest, graph_restored,
++                    codegen_cut: cut.map(|cut| cut.identity) };
++                if exports == plan.exports { primary = Some(partition); } else { alternates.push(partition); }
++            }
++            let RootedTypedArtifactOutput { names: primary_names, exports: primary_exports,
++                bytes: llvm, digest, graph_restored, codegen_cut } =
++                primary.ok_or("selected typed compiler did not emit its primary artifact")?;
 +            Ok(lease.finish_current(|| (RootedTypedCompilerOutput {
 +                root: plan.source_root, configuration: plan.configuration, authored_cst: plan.authored_cst,
-+                profile, members, llvm, digest, graph_restored, codegen_cut, artifacts: plan.artifacts,
++                profile, members, llvm, digest, graph_restored, codegen_cut, artifacts: plan.artifacts, primary_names, primary_exports, alternates,
 +            }, plan.target, results.proof.map(|proof| (proof, results.sites)))))
 +        });
 +        let drive = async move {
@@ -18794,8 +19062,13 @@ index df53c57..74d3fdc 100644
 +                self.retain_typed_project_completion(&target, &compiled.profile, &proof, image, compiled.digest).await?
 +                    .ok_or(BuildRequestRejection::Expired)?;
 +                if !compiled.graph_restored {
-+                    self.retain_typed_project_llvm(target, compiled.profile.clone(), proof,
++                    self.retain_typed_project_llvm(target.clone(), compiled.profile.clone(), proof.clone(),
 +                        compiled.llvm.clone(), compiled.digest).await?.ok_or(BuildRequestRejection::Expired)?;
++                }
++                for output in compiled.alternates.iter().filter(|output| !output.graph_restored) {
++                    let representative = output.names.first().ok_or("typed alternate has no selected artifact")?;
++                    self.retain_typed_named_llvm(target.clone(), compiled.profile.clone(), Some(representative.clone()),
++                        proof.clone(), output.bytes.clone(), output.digest).await?.ok_or(BuildRequestRejection::Expired)?;
 +                }
 +            }
 +            Ok(Some(compiled))
@@ -18824,9 +19097,10 @@ index df53c57..74d3fdc 100644
 +    pub async fn inspect_retained_declared_artifacts(
 +        &self, profile: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
 +    ) -> Result<Option<super::RetainedDeclaredRoster>> {
-+        let slot = self.worker.try_slot()?;
-+        let lease = Arc::clone(&self.lease);
-+        self.worker.spawn_reserved(slot, move |store| {
+         let slot = self.worker.try_slot()?;
+         let lease = Arc::clone(&self.lease);
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            store.inspect_declared_ll_for_lease(&lease, profile, limits, output_bytes)
 +        }).await?
 +    }
@@ -18865,7 +19139,7 @@ index df53c57..74d3fdc 100644
          }).await?
      }
 
-@@ -798,6 +1222,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1281,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -18895,7 +19169,7 @@ index df53c57..74d3fdc 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -1074,6 +1521,21 @@ mod tests {
+@@ -1074,6 +1580,21 @@ mod tests {
      }
  }
 
@@ -19158,7 +19432,7 @@ index dc22c3a..f3664c5 100644
                          }},
                      Ok(Completed::OrdinaryLlvm(..)) => Reply::Refused { reason: Refusal::OrdinaryLlvmUnavailable },
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..3dce0fd 100644
+index 3398902..5635cd2 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,7 @@ use wosy_syntax::{
@@ -19181,7 +19455,7 @@ index 3398902..3dce0fd 100644
  #[cfg(target_os = "linux")]
 +#[cfg(target_os = "linux")]
 +pub use build_session::{
-+    RootedTypedCompilerOutput, RootedTypedEvaluatorInput, RootedTypedEvaluatorOffer,
++    RootedTypedArtifactOutput, RootedTypedCompilerOutput, RootedTypedEvaluatorInput, RootedTypedEvaluatorOffer,
 +    RootedTypedEvaluatorTerminal, RootedTypedEvaluatorTerminals,
 +};
  pub use derivation_image::current_compiler_runtime_fingerprint;
@@ -19708,10 +19982,10 @@ index 5c3b482..e9ff5cd 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-daemon/src/rooted_comptime.rs b/crates/wosy-daemon/src/rooted_comptime.rs
-index 0193c85..f79bcdc 100644
+index 0193c85..baff039 100644
 --- a/crates/wosy-daemon/src/rooted_comptime.rs
 +++ b/crates/wosy-daemon/src/rooted_comptime.rs
-@@ -18,6 +18,104 @@ use wosy_compiler::{
+@@ -18,6 +18,106 @@ use wosy_compiler::{
  use wosy_protocol::{source_preparation_parts, CstKindEncoding, FileKey, NodeId};
  use wosy_syntax::{FreshParseResult, SourceSpan};
 
@@ -19723,6 +19997,7 @@ index 0193c85..f79bcdc 100644
 +    pub source_root: NodeId,
 +    pub target: String,
 +    pub artifacts: std::collections::BTreeMap<String, String>,
++    pub artifact_exports: std::collections::BTreeMap<String, Option<std::collections::BTreeMap<String, String>>>,
 +    pub configuration: NodeId,
 +    pub authored_cst: NodeId,
 +    pub exports: Option<std::collections::BTreeMap<String, String>>,
@@ -19786,15 +20061,16 @@ index 0193c85..f79bcdc 100644
 +        sites.sort_by(|(left, _, _, _), (right, _, _, _)| (left != &config.entry, left).cmp(&(right != &config.entry, right)));
 +        let Some(((first_key, first_source, first, qualified), rest)) = sites.split_first() else { return Ok(None); };
 +        let mut artifacts = std::collections::BTreeMap::new();
++        let mut artifact_exports = std::collections::BTreeMap::new();
 +        if let Some(named) = config.artifact_variants.get(profile) {
 +            for (name, artifact) in named {
 +                if artifact.entry.as_ref().is_some_and(|entry| entry != &config.entry)
 +                    || artifact.profile.backend != selected.backend || artifact.profile.output != selected.output
-+                    || artifact.profile.exports != selected.exports
 +                {
-+                    return Err(format!("typed variant {name:?} requires its own compiler-selected source or export partition").into());
++                    return Err(format!("typed variant {name:?} requires its own compiler-selected source or target layout").into());
 +                }
 +                artifacts.insert(name.clone(), artifact.identity.clone());
++                artifact_exports.insert(name.clone(), artifact.profile.exports.clone());
 +            }
 +        }
 +        let first_plan = wosy_compiler::prepare_wasip1_comptime_continuation_at(
@@ -19808,7 +20084,7 @@ index 0193c85..f79bcdc 100644
 +        }
 +        plans.insert(0, (qualified.clone(), first_plan));
 +        Ok(lease.finish_current(|| RootedTypedComptimePlan {
-+            source_root: grant.root, configuration: config.inputs, authored_cst, target: config.target, artifacts, exports: selected.exports.clone(), sites: plans,
++            source_root: grant.root, configuration: config.inputs, authored_cst, target: config.target, artifacts, artifact_exports, exports: selected.exports.clone(), sites: plans,
 +        }))
 +    }
 +}
@@ -19817,7 +20093,7 @@ index 0193c85..f79bcdc 100644
  pub(super) enum SiteScope {
      AuthoredFile,
 diff --git a/crates/wosy-daemon/src/rooted_llvm.rs b/crates/wosy-daemon/src/rooted_llvm.rs
-index 2f4e297..9bb6e70 100644
+index 2f4e297..3c1f836 100644
 --- a/crates/wosy-daemon/src/rooted_llvm.rs
 +++ b/crates/wosy-daemon/src/rooted_llvm.rs
 @@ -9,7 +9,7 @@ use super::{
@@ -20091,7 +20367,7 @@ index 2f4e297..9bb6e70 100644
      fn finish_ll(
          &self, lease: &SourceLease, result: &RootedLlvmProjection, evidence: ProjectionEvidence,
      ) -> Result<Option<Arc<ExecutableLlvmReceipt>>> {
-@@ -395,6 +535,173 @@ impl SourceStore {
+@@ -395,6 +535,190 @@ impl SourceStore {
          Ok(admitted.and_then(|(receipt, retired)| { drop(retired); receipt }))
      }
 
@@ -20160,6 +20436,13 @@ index 2f4e297..9bb6e70 100644
 +        &self, lease: &SourceLease, target: &str, profile: &str,
 +        observation: &wosy_project::ArtifactComptimeObservation,
 +    ) -> Result<Option<super::persisted_executable_llvm::DependencyCut>> {
++        self.typed_artifact_llvm_cut(lease, target, profile, None, observation)
++    }
++
++    pub(super) fn typed_artifact_llvm_cut(
++        &self, lease: &SourceLease, target: &str, profile: &str, artifact: Option<&str>,
++        observation: &wosy_project::ArtifactComptimeObservation,
++    ) -> Result<Option<super::persisted_executable_llvm::DependencyCut>> {
 +        use super::persisted_executable_llvm::DependencyCut;
 +        let grant = lease.grant();
 +        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
@@ -20174,7 +20457,17 @@ index 2f4e297..9bb6e70 100644
 +        if config.inputs.0 != observation.configuration_inputs || config.target != target {
 +            return Err("typed LLVM observation belongs to a different authored configuration".into());
 +        }
-+        let selected = config.profiles.get(profile).ok_or("typed LLVM profile is not selected")?;
++        let selected = match artifact {
++            Some(name) => {
++                let variant = config.artifact_variants.get(profile).and_then(|named| named.get(name))
++                    .ok_or("typed artifact LLVM variant is not selected")?;
++                if variant.entry.as_ref().is_some_and(|entry| entry != &config.entry) {
++                    return Err("typed artifact LLVM does not own that source entry".into());
++                }
++                &variant.profile
++            }
++            None => config.profiles.get(profile).ok_or("typed LLVM profile is not selected")?,
++        };
 +        let layout = selected.target_layout()?;
 +        let members = observation.typed_codegen_members().ok_or("typed LLVM has no ordered current values")?;
 +        let runtime_ir = wosy_compiler::core_runtime(&selected.backend, &selected.output)?;
@@ -20265,7 +20558,7 @@ index 2f4e297..9bb6e70 100644
      pub(super) fn project_named_ll_for_lease(
          &self, lease: &SourceLease, profile: String, requested: String,
          limits: BaseCstAdmissionLimits, output_bytes: usize,
-@@ -402,8 +709,8 @@ impl SourceStore {
+@@ -402,8 +726,8 @@ impl SourceStore {
          use RootedNamedArtifactProjection as Projection;
          let (tx, _read) = self.begin_leased_source(lease.grant(), Mode::ReadOnly)?
              .ok_or(BuildRequestRejection::Expired)?;
@@ -20276,7 +20569,7 @@ index 2f4e297..9bb6e70 100644
              &tx, lease.grant().root, profile, Some(&requested), limits, version,
              ExecutableReceiptPolicy::Derivation,
          )? {
-@@ -413,15 +720,28 @@ impl SourceStore {
+@@ -413,15 +737,28 @@ impl SourceStore {
                  return Ok(Projection::Unsupported(reason));
              }
          };
@@ -20308,7 +20601,7 @@ index 2f4e297..9bb6e70 100644
              RootedLlvmProjection::Unsupported(reason) => Projection::Unsupported(reason),
              RootedLlvmProjection::Rejected(reason) => Projection::Rejected(reason),
          })
-@@ -470,14 +790,14 @@ impl SourceStore {
+@@ -470,14 +807,14 @@ impl SourceStore {
          if !config.profiles.contains_key(&profile) {
              return Ok(ScalarPlanning::Unsupported(Unsupported::ProfileNotSelected));
          }
@@ -20326,7 +20619,7 @@ index 2f4e297..9bb6e70 100644
          };
          let layout = match artifact.target_layout() {
              Ok(layout) => layout,
-@@ -492,14 +812,27 @@ impl SourceStore {
+@@ -492,14 +829,27 @@ impl SourceStore {
          // The admitted index fixes the same first-discovery order and
          // ordered destinations as the ordinary project source loader.
          let order = RootedOrder::from_parts(&config.entry, index.modules, index.files, index.module_edges);
@@ -20355,7 +20648,7 @@ index 2f4e297..9bb6e70 100644
          } else if identity == RootedLlvmIdentity::Executable {
              Some(ExecutableLlvmKey::new(image, config_id, executable, dependencies, &profile, &order))
          } else {
-@@ -507,8 +840,8 @@ impl SourceStore {
+@@ -507,8 +857,8 @@ impl SourceStore {
          };
          let layout = ScalarTargetLayout { pointer_size: layout.pointer_size, pointer_alignment: layout.pointer_alignment };
          Ok(ScalarPlanning::Ready(ScalarPlan {
@@ -20366,7 +20659,7 @@ index 2f4e297..9bb6e70 100644
          }))
      }
 
-@@ -519,7 +852,9 @@ impl SourceStore {
+@@ -519,7 +869,9 @@ impl SourceStore {
          use RootedLlvmProjection as Projection;
          let exports = plan.exports.take();
          let identity = plan.identity;
@@ -20377,7 +20670,7 @@ index 2f4e297..9bb6e70 100644
              else { RootedLlvmOrigin::LiveExecutableReceipt };
          let receipt_key = plan.receipt_key;
          let ordinary = self.observe_planned_scalar(tx, plan, limits,
-@@ -532,12 +867,16 @@ impl SourceStore {
+@@ -532,12 +884,16 @@ impl SourceStore {
                          Ok(partition) => partition,
                          Err(error) => return Ok(Err(error)),
                      };
@@ -20395,7 +20688,7 @@ index 2f4e297..9bb6e70 100644
          });
          match ordinary.outcome {
              ScalarOutcome::Unsupported(reason) => Ok(Projection::Unsupported(reason)),
-@@ -566,13 +905,15 @@ impl SourceStore {
+@@ -566,13 +922,15 @@ impl SourceStore {
          use RootedLlvmRejection as Rejection;
          use RootedLlvmUnsupported as Unsupported;
 
@@ -20413,7 +20706,7 @@ index 2f4e297..9bb6e70 100644
          });
          let cache_hit = llvm_memo.as_ref().is_some_and(|(receipt, _)| receipt.is_some());
          let compile_modules = if !cache_hit { module_count } else { 0 };
-@@ -586,7 +927,7 @@ impl SourceStore {
+@@ -586,7 +944,7 @@ impl SourceStore {
              if module.file.metadata.source.path.as_path().to_str().is_none_or(|path| path.contains('\\')) {
                  // Legacy ordinary Build rewrites the display path. This is
                  // not the same identity as the rooted native path.
@@ -20422,7 +20715,7 @@ index 2f4e297..9bb6e70 100644
              }
              if !cache_hit {
                  let (owner, authored) = identity.owner(file_source(&module.file)?, module.file.executable, stable_symbols);
-@@ -600,7 +941,12 @@ impl SourceStore {
+@@ -600,7 +958,12 @@ impl SourceStore {
          let mut authored_sources = HashMap::new();
          let mut original_owners = original_owners.into_iter();
          for (ordinal, module) in order.modules.into_iter().enumerate() {
@@ -20436,7 +20729,7 @@ index 2f4e297..9bb6e70 100644
              let trees = match (cache_hit, grammar_known) {
                  (true, true) => FileTree::None,
                  (true, false) => FileTree::Authored,
-@@ -615,10 +961,14 @@ impl SourceStore {
+@@ -615,10 +978,14 @@ impl SourceStore {
              if !grammar_known {
                  let verification = Instant::now();
                  let Some(present) = verified_authored_comptime(&module.file, &parser.categories, &checked)? else {
@@ -20452,7 +20745,7 @@ index 2f4e297..9bb6e70 100644
                  if let Some((_, grammar)) = llvm_memo.as_mut() { grammar.verified(&module.file, present); }
              }
              if cache_hit { continue; }
-@@ -663,7 +1013,7 @@ impl SourceStore {
+@@ -663,7 +1030,7 @@ impl SourceStore {
              };
              input.push((declarations, bindings));
          }
@@ -20461,7 +20754,7 @@ index 2f4e297..9bb6e70 100644
          if cache_hit {
              // This branch never prepares compiler state and is available
              // only to LLVM projection, not to historical diagnostics.
-@@ -722,6 +1072,26 @@ mod tests {
+@@ -722,6 +1089,26 @@ mod tests {
      use std::task::Poll;
      use wosy_protocol::BuildSourceSelection;
 
