@@ -17974,8 +17974,10 @@ fn ordinary_unit_arithmetic_effect(
 ) -> Option<super::checker_flow::HistoryFrameEffects<'static>> {
     use super::reference::{CheckerOrdinaryScalarLocalKind as Local, CheckerOrdinaryIntegerOperand as Operand};
     use super::checker_flow::HistoryFrameEffects as Effect;
+    let captures_extent=closed_array_extent_history(body) && body.assignments.is_empty();
     if !body.checker_returns_unit() || !body.checker_closed_calling_frame()
-        || body.contextual_formal().is_some() || (!follow_calls && !body.call_occurrences.is_empty())
+        || body.contextual_formal().is_some()
+        || (!follow_calls && !body.call_occurrences.is_empty() && !captures_extent)
         || !body.callable_escapes.is_empty() || !body.structure.module_storage_uses.is_empty()
         || body.structure.checker_directives.is_empty()
         || body.structure.blocks.iter().any(|block| block.unsafe_context)
@@ -18014,6 +18016,7 @@ fn ordinary_unit_arithmetic_effect(
         let formals = body.boundary.checker_parameter_bindings.as_deref()?;
         for occurrence in &body.call_occurrences {
             let site = occurrence.ordinal;
+            if captures_extent && body.array_extent_operand(site).is_some() {continue;}
             if !body.structure.checker_direct_targets.contains_key(&site) { return None; }
             let signature = body.checked_call_signatures.get(&site)?;
             if !matches!(signature.outputs.outputs.as_slice(), [result] if result.ty == ScalarType::Unit)

@@ -9363,7 +9363,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                             if output.ty == ScalarType::Unit || is_integer_type(&output.ty))
                 }));
         #[cfg(feature = "internal-checker")]
-        if checker_enabled && matches!(self.mode, WalkMode::Callable(_)) {
+        if checker_enabled && matches!(self.mode, WalkMode::Callable(_) | WalkMode::CallableAllocationLength(_)) {
             match expression {
                 ScalarExpression::Boolean { value, .. }
                     if self.structure.checked_types.expressions.get(&ordinal) == Some(&ScalarType::Bool) => {
@@ -10355,7 +10355,9 @@ impl StructuralWalker<'_, '_> {
                 let right =
                     self.expression_at(right, names, types, parent, OccurrenceEdge::BinaryRight)?;
                 #[cfg(feature = "internal-checker")]
-                if self.occurrence_typing.checker_directives_enabled() && matches!(self.mode, WalkMode::Callable(_)) {
+                if self.occurrence_typing.checker_directives_enabled()
+                    && matches!(self.mode, WalkMode::Callable(_) | WalkMode::CallableAllocationLength(_))
+                {
                     let checked = &self.structure.checked_types.expressions;
                     if let (Some(lhs),Some(rhs),Some(output)) = (checked.get(&left),checked.get(&right),checked.get(&ordinal)) {
                         if lhs == rhs && is_integer_type(lhs)

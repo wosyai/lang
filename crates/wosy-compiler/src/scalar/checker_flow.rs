@@ -12683,7 +12683,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     use super::reference::PlainNameIdentity;
                     let literal = structure.checker_integer_literals.get(length)
                         .map(|value| Rc::new(IntegerSet::singleton(value)));
-                    let lexical = match calls.prepared_plain_name(*length) {
+                    let mut lexical = match calls.prepared_plain_name(*length) {
                         Some(PlainNameIdentity::Lexical(binding)) => {
                             let (axis, ty) = roots.lookup(binding)?;
                             if *ty != ScalarType::U64 { return None; }
@@ -12719,6 +12719,19 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             }
                         }
                         computed = Some(RuntimeArrayExtent::ImmutableAffine(axis,Rc::new(composed)));
+                    }
+                    if immutable_extent && literal.is_none() && lexical.is_none() && computed.is_none() {
+                        // The original typed length expression belongs to the
+                        // allocation, not to a later query. Keep its checked
+                        // result in a hidden immutable lexical coordinate.
+                        let program=exact_integer_tree(calls,roots,*length,&ScalarType::U64)?;
+                        if program.casts!=0 {return None;}
+                        let cell=roots.axes.len();
+                        let binding=structure.checker_runtime_array_captures.get(owner)?;
+                        path.append_exact_integer_tree(&program,roots.closed_additive_guards,
+                            roots.ordinary_local_work.get_or_insert(0))?;
+                        roots.add(binding,&ScalarType::U64);
+                        lexical=Some(cell);
                     }
                     let capture = if capture_extent && literal.is_none()
                         && (lexical.is_some() || computed.is_some())
