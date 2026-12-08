@@ -13,7 +13,7 @@ mod array_quantifier;
 #[cfg(feature = "internal-checker")]
 mod ordinary_fixed_array;
 #[cfg(feature = "internal-checker")]
-mod ordinary_factory;
+pub(in crate::scalar) mod ordinary_factory;
 #[cfg(feature = "internal-checker")]
 mod case_splits;
 #[cfg(feature = "internal-checker")]
@@ -7907,6 +7907,24 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     #[cfg(feature = "internal-checker")]
                     if ACTUAL_STARTUP && !NAMED && !Observer::ENABLED && !Observer::CONTEXTUAL {
                         let occurrence=call.occurrence();
+                        if body.structure.checker_returned_callable_bindings.values()
+                            .any(|(_,site,_)| *site==occurrence)
+                        {
+                            let site=body.resolved_call_site(occurrence).ok_or(ProjectCheck::MissingRootOccurrences)?;
+                            let ResolvedCallTarget::ModuleCallable {
+                                source:declaration_source,declaration_span,concrete:ConcreteCallSelection::Declaration,
+                            }=&site.target else {return Err(ProjectCheck::Unsupported);};
+                            let (target,owner,_,callee)=self.validated_direct_body(&body.structure,occurrence,declaration_source,*declaration_span)?;
+                            if &owner.source!=source && !active_collection.is_some_and(|ordered|
+                                completed_namespace_owner(source,&owner.source,target.0,ordered.visits))
+                            {return Err(ProjectCheck::Unsupported);}
+                            frame.cursor.apply_returned_local_callable(body,callee,call,target).ok_or(ProjectCheck::Unsupported)?;
+                            self.note_reached(target);
+                            continue;
+                        }
+                        if frame.cursor.apply_frozen_local_result(body,call,|(owner,item)|
+                            self.calls.function_body(owner,item,None)).ok_or(ProjectCheck::Unsupported)?
+                        {continue;}
                         if body.structure.checker_returned_array_bindings.values()
                             .any(|(_,site,_)| *site==occurrence)
                         {
@@ -19331,7 +19349,8 @@ fn closed_actual_unit_history_frame(body: &FunctionCallSites) -> bool {
 #[cfg(feature = "internal-checker")]
 fn closed_actual_unit_with_scalar_history_frame(body: &FunctionCallSites) -> bool {
     closed_actual_unit_history_shape(body,true)
-        || (!body.structure.projected_lexical_closures.is_empty() && closed_selected_callable_history(body))
+        || ((!body.structure.projected_lexical_closures.is_empty()
+            || !body.structure.checker_returned_callable_bindings.is_empty()) && closed_selected_callable_history(body))
 }
 
 #[cfg(feature = "internal-checker")]
@@ -19822,6 +19841,10 @@ fn symbolic_history_call_target(
     body: &FunctionCallSites, site: OccurrenceOrdinal, signature: &CheckedCallSignature,
 ) -> Option<PreparedCallable> {
     let (owner, item) = *body.structure.checker_direct_targets.get(&site)?;
+    if body.structure.checker_returned_callable_bindings.values().any(|(_,call,_)|*call==site) {
+        if (owner,item)==(module,caller) || !ordinary_factory::closed(calls.function_body(owner,item,None)?) {return None;}
+        return authenticate_prepared_direct_edge(project,calls,module,body,site,signature);
+    }
     if body.structure.checker_returned_array_bindings.values().any(|(_,call,_)| *call==site) {
         if (owner,item)==(module,caller) || !super::checker_flow::projected_array_result::closed_readonly_array_provider(
             calls.function_body(owner,item,None)?) {return None;}
@@ -20076,7 +20099,8 @@ pub(super) fn closed_selected_callable_history(body: &FunctionCallSites) -> bool
     use super::reference::PlainNameIdentity;
     let structure = &body.structure;
     let locals = &structure.projected_callable_locals;
-    let closures = &structure.projected_lexical_closures;
+    let closures=&structure.projected_lexical_closures;
+    let factories=&structure.checker_returned_callable_bindings;
     if (locals.is_empty() && closures.is_empty()) || !body.checker_returns_unit() || body.contextual_formal().is_some()
         || !body.arms.is_empty() || !body.allocation_length_calls.is_empty()
         || !structure.checker_selected_snapshots.is_empty()
@@ -20112,7 +20136,12 @@ pub(super) fn closed_selected_callable_history(body: &FunctionCallSites) -> bool
         let Some(item) = region.items.iter().find(|item| item.position == position) else { return false; };
         let BlockItemKind::Binding(binding) = &item.kind else { return false; };
         let BindingInitialization::Outputs(outputs) = &binding.initialization else { return false; };
-        if !outputs.secondary.is_empty() || !selected_rhs(outputs.primary) { return false; }
+        if !outputs.secondary.is_empty() {return false;}
+        if let Some((slot,site,ty))=factories.get(&(block,position)) {
+            if locals.get(&(block,position))!=Some(slot) || outputs.primary!=*site
+                || !structure.checked_types.expressions.get(site).is_some_and(|actual|super::scalar_type_equal(actual,ty))
+            {return false;}
+        } else if !selected_rhs(outputs.primary) {return false;}
     }
     for &(block, item) in body.assignments.keys() {
         let Some((target, ty, source, _)) = super::checker_flow::checked_scalar_assignment(body, BlockPosition { block, item }) else { return false; };
@@ -20125,15 +20154,16 @@ pub(super) fn closed_selected_callable_history(body: &FunctionCallSites) -> bool
     let admitted = body.conditionals.values().all(|region| matches!(region, ConditionalRegion::Unit { condition, .. }
         if matches!(structure.checker_branches.get(condition),
             Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
-            || (!closures.is_empty() && structure.checker_ordinary_booleans.contains_key(condition))))
+            || ((!closures.is_empty() || !factories.is_empty()) && structure.checker_ordinary_booleans.contains_key(condition))))
         && body.call_occurrences.iter().all(|call| {
-            let site = call.ordinal;
+            let site=call.ordinal;
+            if factories.values().any(|(_,call,_)|*call==site) {return true;}
             matches!(body.resolved_call_site(site).map(|call| &call.target),
                 Some(ResolvedCallTarget::LocalCallable(slot)) if known.contains(slot))
                 && structure.checker_integer_call_locals.values().any(|origin| origin.call == site)
                 && body.checked_call_signatures.get(&site).is_some_and(|signature| {
                     (matches!(signature.parameters.as_slice(), [ty] if is_integer_type(ty))
-                        || (!closures.is_empty() && signature.parameters.iter().all(is_integer_type)))
+                        || ((!closures.is_empty() || !factories.is_empty()) && signature.parameters.iter().all(is_integer_type)))
                         && matches!(signature.outputs.outputs.as_slice(), [slot] if is_integer_type(&slot.ty))
                 })
         });
@@ -20170,7 +20200,13 @@ fn projected_history_children(
         // roster: execution still selects the provider on the current row.
         let values = &body.structure.prepared_callable_value_uses;
         super::checker_flow::charge_call_work(work, body.occurrences.len().saturating_add(values.len()))?;
-        return values.values().map(|value| authenticate_selected_provider(project, calls, target.0, value)).collect();
+        let mut children=values.values().map(|value|authenticate_selected_provider(project,calls,target.0,value))
+            .collect::<Option<Vec<_>>>()?;
+        for (_,site,_) in body.structure.checker_returned_callable_bindings.values() {
+            let signature=body.checked_call_signatures.get(site)?;
+            children.push(symbolic_history_call_target(project,calls,target.0,target.1,body,*site,signature)?);
+        }
+        return Some(children);
     }
     if closed_array_extent_history(body) {
         // These original typed metadata effects read or replace the
@@ -20179,7 +20215,7 @@ fn projected_history_children(
         return Some(Vec::new());
     }
     if !body.checker_returns_unit() {
-        if super::checker_flow::projected_array_result::closed_readonly_array_provider(body) {
+        if ordinary_factory::closed(body) || super::checker_flow::projected_array_result::closed_readonly_array_provider(body) {
             super::checker_flow::charge_call_work(work,body.occurrences.len())?;
             return Some(Vec::new());
         }

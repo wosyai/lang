@@ -26,6 +26,16 @@ pub(super) fn project_result<'a>(
     roots: &mut IntegerRoots<'a>, original: &IntegerRow, site: OccurrenceOrdinal,
     writable: bool,
 ) -> Option<IntegerInputs> {
+    project_with_environment(caller,body,captures,roots,original,site,writable,None)
+}
+
+pub(super) fn project_with_environment<'a>(
+    caller:&'a FunctionCallSites,body:&'a FunctionCallSites,
+    captures:&'a [crate::scalar::reference::PreparedCaptureCell],
+    roots:&mut IntegerRoots<'a>,original:&IntegerRow,site:OccurrenceOrdinal,
+    writable:bool,environment:Option<&[usize]>,
+) -> Option<IntegerInputs> {
+    if environment.is_some_and(|axes|writable || axes.len()!=captures.len()) {return None;}
     let site_type = caller.checked_call_signatures.get(&site)?;
     let mut operands = Vec::with_capacity(site_type.parameters.len().checked_add(captures.len())?);
     let mut types = site_type.parameters.clone();
@@ -38,8 +48,11 @@ pub(super) fn project_result<'a>(
         });
     }
     let mut destinations=Vec::new();
-    for capture in captures {
-        let (axis, ty) = roots.lookup(&capture.identity)?;
+    for (position,capture) in captures.iter().enumerate() {
+        let (axis,ty)=if let Some(environment)=environment {
+            let axis=*environment.get(position)?;
+            (axis,roots.axes.get(axis)?.1)
+        } else {roots.lookup(&capture.identity)?};
         if ty != &capture.ty || !is_integer_type(ty) { return None; }
         operands.push(Atom::Axis(axis));
         types.push(ty.clone());

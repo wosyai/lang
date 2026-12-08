@@ -7,6 +7,7 @@ use crate::scalar::{ByteSpan, ResolvedCallTarget};
 pub(super) enum Value {
     Declaration(PreparedCallableValue),
     Lexical(ByteSpan),
+    Frozen {factory:(usize,usize), site:ByteSpan, owner:ReferenceBindingId, axes:Rc<[usize]>},
 }
 
 /// The lexical body itself is resolved by the typed walk. A local
@@ -74,6 +75,108 @@ pub(super) fn selection<'a>(
 ) -> Option<&'a Value> {
     let ResolvedCallTarget::LocalCallable(slot) = &calls.resolved_call_site(call)?.target else { return None; };
     row.selected_callables.as_deref()?.get(slot)
+}
+
+/// An independently returned closure carries the immutable environment of
+/// its own factory activation. Anonymous proof axes survive caller writes.
+pub(super) fn install_returned<'a>(
+    caller:&'a FunctionCallSites,body:&'a FunctionCallSites,
+    roots:&mut IntegerRoots<'a>,path:&mut IntegerInputs,
+    site:OccurrenceOrdinal,receiver:&'a ReferenceBindingId,ty:&ScalarType,
+    factory:(usize,usize),
+) -> Option<()> {
+    let shape=super::super::checker_project::ordinary_factory::template(body)?;
+    let signature=caller.checked_call_signatures.get(&site)?;
+    if !crate::scalar::scalar_type_equal(shape.ty,ty)
+        || !signature.parameters.iter().eq(body.boundary.parameters.iter().map(|slot|&slot.ty))
+        || !matches!(signature.outputs.outputs.as_slice(),[slot] if crate::scalar::scalar_type_equal(&slot.ty,ty))
+    {return None;}
+    let start=roots.axes.len();
+    let axes=(start..start.checked_add(shape.parameters.len())?).collect::<Vec<_>>();
+    for &index in &shape.parameters {
+        let formal=body.boundary.parameters.get(index)?;
+        let width=roots.axes.len();
+        let mut rows=std::mem::take(path);
+        let work=roots.ordinary_local_work.get_or_insert(0);
+        charge_call_work(work,rows.0.len().saturating_add(1))?;
+        for row in &mut rows.0 {
+            let old=IntegerInputs(vec![row.clone()]);
+            match super::projected_closure::argument(caller,site,index,roots,&old)? {
+                NestedIntegerOperand::Exact((ty,value)) if ty==&formal.ty=>
+                    row.cells.push(Rc::new(IntegerSet::singleton(value))),
+                NestedIntegerOperand::Axis(ty,source) if ty==&formal.ty=>
+                    row.append_alias(source,Rc::clone(row.get(source)?)),
+                _=>return None,
+            }
+            if row.len()!=width.checked_add(1)? {return None;}
+        }
+        roots.axes.push((receiver,&formal.ty));
+        *path=rows;
+    }
+    let axes=Rc::<[usize]>::from(axes);
+    let span=caller.occurrences.get(site.0)?.span;
+    if let Some((source,trace))=&roots.startup_trace {
+        use crate::scalar::checker_project::failure_search::PathStep;
+        let site=wosy_syntax::SourceSpan::new((*source).clone(),span);
+        trace.try_borrow_mut().ok()?.append(PathStep::Call(site.clone()))?;
+        trace.try_borrow_mut().ok()?.append(PathStep::Return(site))?;
+    }
+    if let Some(tracker)=roots.callable_history {
+        let mut tracker=tracker.try_borrow_mut().ok()?;
+        tracker.charge(body.occurrences.len().saturating_add(axes.len()))?;
+        let call=tracker.boundary(span,false);
+        let done=tracker.boundary(span,true);
+        for row in &mut path.0 {
+            tracker.append(row,call.clone());
+            tracker.append(row,done.clone());
+        }
+    }
+    for row in &mut path.0 {
+        store(roots,row,receiver,Value::Frozen {factory,site:shape.site,owner:receiver.clone(),axes:Rc::clone(&axes)},false)?;
+    }
+    Some(())
+}
+
+pub(super) fn has_frozen(body:&FunctionCallSites,path:&IntegerInputs,site:OccurrenceOrdinal)->bool {
+    path.0.iter().any(|row|matches!(selection(body,row,site),Some(Value::Frozen {..})))
+}
+
+pub(super) fn use_frozen<'a>(
+    caller:&'a FunctionCallSites,roots:&mut IntegerRoots<'a>,path:&mut IntegerInputs,
+    site:OccurrenceOrdinal,receiver:&'a ReferenceBindingId,ty:&'a ScalarType,
+    body_of:impl Fn((usize,usize))->Option<&'a FunctionCallSites>,
+) -> Option<()> {
+    let signature=caller.checked_call_signatures.get(&site)?;
+    if roots.lookup(receiver).is_some() || !is_integer_type(ty)
+        || !matches!(signature.outputs.outputs.as_slice(),[slot] if &slot.ty==ty)
+    {return None;}
+    let mut output=Vec::new();
+    for row in &path.0 {
+        let (leaf,captures,environment)=match selection(caller,row,site)? {
+            Value::Frozen {factory,site,owner,axes}=>{
+                // A cursor leaving this binding's scope cannot reinterpret a
+                // retired environment coordinate as another typed value.
+                if axes.iter().any(|&axis|roots.axes.get(axis).is_none_or(|(id,_)|*id!=owner)) {return None;}
+                let body=body_of(*factory)?;
+                let (leaf,captures)=body.checked_lexical_descriptor(*site)?;
+                (leaf,captures,Some(axes.as_ref()))
+            }
+            Value::Lexical(span)=>{
+                let (leaf,captures)=caller.checked_lexical_descriptor(*span)?;
+                (leaf,captures,None)
+            }
+            Value::Declaration(_)=>return None,
+        };
+        if !closed_read_only_body(leaf)
+            || !leaf.boundary.parameters.iter().map(|arg|&arg.ty).eq(&signature.parameters)
+            || !matches!(leaf.boundary.results.as_slice(),[slot] if &slot.ty==ty)
+        {return None;}
+        output.extend(super::projected_closure::project_with_environment(
+            caller,leaf,captures,roots,row,site,false,environment)?.0);
+    }
+    roots.add(receiver,ty);
+    path.0=output;
+    Some(())
 }
 
 /// Materialize a closed integer result only when this particular activation's

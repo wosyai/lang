@@ -8303,6 +8303,8 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) checker_returned_array_bindings: HashMap<(BlockOrdinal,usize), (ReferenceBindingId, OccurrenceOrdinal, ScalarType)>,
     #[cfg(feature = "internal-checker")]
+    pub(super) checker_returned_callable_bindings: HashMap<(BlockOrdinal,usize),(ReferenceBindingId,OccurrenceOrdinal,ScalarType)>,
+    #[cfg(feature = "internal-checker")]
     pub(super) checker_local_integer_array_reads: HashMap<(BlockOrdinal,usize), CheckerLocalIntegerCellUse>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_local_integer_array_writes: HashMap<(BlockOrdinal,usize), (CheckerLocalIntegerCellUse, OccurrenceOrdinal)>,
@@ -8592,6 +8594,8 @@ impl OccurrenceStructure {
             checker_local_integer_array_roots: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_returned_array_bindings: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_returned_callable_bindings: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_local_integer_array_reads: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -13927,8 +13931,16 @@ impl StructuralWalker<'_, '_> {
                             super::scalar_type_identity(actual) == super::scalar_type_identity(&receiver.ty))
                     {
                         let resolver = callable.target_resolver;
-                        self.structure.projected_callable_locals.insert((position.block, position.item),
-                            lexical.reference_id(resolver.source, resolver.function_span));
+                        let key=(position.block,position.item);
+                        let id=lexical.reference_id(resolver.source,resolver.function_span);
+                        if self.structure.checker_direct_targets.contains_key(&outputs.primary)
+                            && self.checked_call_signatures.get(&outputs.primary).is_some_and(|sig|
+                                sig.parameters.iter().all(is_integer_type)
+                                && matches!(sig.outputs.outputs.as_slice(),[result] if scalar_type_equal(&result.ty,&receiver.ty)))
+                        {
+                            self.structure.checker_returned_callable_bindings.insert(key,(id.clone(),outputs.primary,receiver.ty.clone()));
+                        }
+                        self.structure.projected_callable_locals.insert(key,id);
                     }
                     if binding.receivers.len() == 1 && is_integer_type(&receiver.ty) && outputs.secondary.is_empty()
                         && receiver.contextual_storage.is_none()

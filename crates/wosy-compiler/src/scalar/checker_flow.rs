@@ -13326,9 +13326,21 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
             BlockItemKind::Binding(ref binding) => {
                 #[cfg(feature = "internal-checker")]
                 if roots.allow_selected_callable_locals {
+                    if let Some((binding,call,ty))=structure.checker_returned_callable_bindings.get(&(block,item.position)) {
+                        if !roots.park_history_call(*call) && !SUSPEND_CALL {return None;}
+                        *cursor=IntegerBlockCursor {block,next,depth,path,branches,terminal,guard,assignment_call:None};
+                        return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {call:*call,binding:Some(binding),ty}));
+                    }
                     if let Some(origin) = structure.checker_integer_call_locals.get(&(block, item.position)) {
                         let [receiver] = binding.receivers() else { return None; };
                         let identity = structure.projected_integer_locals.get(&(block, item.position))?;
+                        if selected_callable::has_frozen(calls,&path,origin.call) {
+                            if !roots.park_history_call(origin.call) && !SUSPEND_CALL {return None;}
+                            *cursor=IntegerBlockCursor {block,next,depth,path,branches,terminal,guard,assignment_call:None};
+                            return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
+                                call:origin.call,binding:Some(identity),ty:&receiver.ty,
+                            }));
+                        }
                         if selected_callable::exact_lexical_result(calls, roots, &mut path, origin.call, identity, &receiver.ty)? {
                             continue;
                         }
@@ -15450,6 +15462,29 @@ impl<'a> ExactCallCursor<'a> {
     }
 
     #[cfg(feature = "internal-checker")]
+    pub(super) fn apply_returned_local_callable(
+        &mut self, caller:&'a FunctionCallSites,callee:&'a FunctionCallSites, effect:ExactCallEffect<'a>,
+        factory:(usize,usize),
+    )->Option<()> {
+        let ExactCallEffect::Scalar {call,binding:Some(slot),ty}=effect else {return None;};
+        let (original,site,output)=caller.structure.checker_returned_callable_bindings
+            .get(&(self.block.block,self.block.next.checked_sub(1)?))?;
+        if slot!=original || call!=*site || ty!=output {return None;}
+        selected_callable::install_returned(caller,callee,&mut self.roots,&mut self.block.path,call,slot,ty,factory)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn apply_frozen_local_result(
+        &mut self,caller:&'a FunctionCallSites,effect:ExactCallEffect<'a>,
+        body_of:impl Fn((usize,usize))->Option<&'a FunctionCallSites>,
+    )->Option<bool> {
+        let ExactCallEffect::Scalar {call,binding:Some(slot),ty}=effect else {return Some(false);};
+        if !selected_callable::has_frozen(caller,&self.block.path,call) {return Some(false);}
+        selected_callable::use_frozen(caller,&mut self.roots,&mut self.block.path,call,slot,ty,body_of)?;
+        Some(true)
+    }
+
+    #[cfg(feature = "internal-checker")]
     pub(super) fn pending_lexical_result_group(
         &self, calls: &'a FunctionCallSites, effect: ExactCallEffect<'a>,
     ) -> Option<&'a super::reference::CheckerIntegerCallGroup> {
@@ -15720,7 +15755,8 @@ impl<'a> ExactCallCursor<'a> {
                     || calls.structure.checker_has_exact_nested_integer_local
                     || !calls.structure.checker_integer_call_groups.is_empty());
             self.roots.allow_ordinary_affine_overwrites = allow_ordinary_integer_locals;
-            if !calls.structure.projected_lexical_closures.is_empty()
+            if (!calls.structure.projected_lexical_closures.is_empty()
+                || !calls.structure.checker_returned_callable_bindings.is_empty())
                 && super::checker_project::closed_selected_callable_history(calls)
             {
                 self.roots.allow_selected_callable_locals = true;

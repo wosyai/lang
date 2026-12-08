@@ -13,15 +13,15 @@ pub(super) struct Descriptor<'a> {
     pub(super) captures: Rc<Vec<BigInt>>,
 }
 
-struct Template<'a> {
-    ty: &'a ScalarType,
-    site: ByteSpan,
-    parameters: Vec<usize>,
+pub(in crate::scalar) struct Template<'a> {
+    pub(in crate::scalar) ty: &'a ScalarType,
+    pub(in crate::scalar) site: ByteSpan,
+    pub(in crate::scalar) parameters: Vec<usize>,
 }
 
 pub(super) fn closed(body: &FunctionCallSites) -> bool { template(body).is_some() }
 
-fn template(body: &FunctionCallSites) -> Option<Template<'_>> {
+pub(in crate::scalar) fn template(body: &FunctionCallSites) -> Option<Template<'_>> {
     let [out] = body.boundary.results.as_slice() else { return None; };
     let ScalarType::Callable { parameters, outputs } = &out.ty else { return None; };
     if !body.checker_pure_calling_frame() || body.contextual_formal().is_some()

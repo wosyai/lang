@@ -338,6 +338,23 @@ pub(in super::super) fn drive_finite_history<'p>(
                 body.structure.checker_directives.get(&site)?.call_signature.as_ref()?
             } else { body.checked_call_signatures.get(&site)? };
             let (roots, cursor) = frame.machine.parts();
+            if let Some((binding,typed,ty))=body.structure.checker_returned_callable_bindings
+                .get(&(cursor.block,cursor.next.checked_sub(1)?))
+            {
+                let ExactCallEffect::Scalar {call,binding:Some(slot),ty:output}=pending.effect else {return None;};
+                if slot!=binding || call!=*typed || output!=ty {return None;}
+                let FiniteHistoryCall::Direct(factory)=resolve(target,body,site,signature,None)? else {return None;};
+                selected_callable::install_returned(body,body_of(factory)?,roots,&mut cursor.path,call,slot,ty,factory)?;
+                if let Some(exact)=&mut exact_group {exact.reached.push(factory);}
+                frame.pending=None;
+                continue;
+            }
+            if selected_callable::has_frozen(body,&cursor.path,site) {
+                let ExactCallEffect::Scalar {call,binding:Some(slot),ty}=pending.effect else {return None;};
+                selected_callable::use_frozen(body,roots,&mut cursor.path,call,slot,ty,|callee|body_of(callee))?;
+                frame.pending=None;
+                continue;
+            }
             if let Some((binding,array))=projected_array_result::returned_array_cells(body,cursor,pending.effect) {
                 let FiniteHistoryCall::Direct(provider)=resolve(target,body,site,signature,None)? else {return None;};
                 let callee=body_of(provider)?;
