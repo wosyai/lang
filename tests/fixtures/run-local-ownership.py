@@ -1267,5 +1267,22 @@ if (&left == null) { 0 } else {
              "Cell item = { .value = 14; }; *Cell read = &item; Holder holder =? { .cell = item; .other = 4; }; if (&holder == null) { 0 } else { holder.other + (*read).value }"),
         ):
             results.append(check(cli, target, name, body, None))
+    guarded_inline_followup = [
+        ("guarded Bool scalar after explicit presence",
+         "bool x =? true; if (&x == null) { 0 } else { if (x) { 17 } else { 0 } }", (17, 17), ""),
+        ("guarded scalar lexical computation",
+         "u8 a = 4; u8 b = 9; u8 x =? a + b; if (&x == null) { 0 } else { x }", (13, 13), ""),
+        ("guarded allocation moves a whole existing nominal record",
+         "Cell item = { .value = 17; }; Cell owner =? item; if (&owner == null) { 0 } else { owner.value }", (17, 17), ""),
+        ("guarded allocation moves elements of a fixed linear array",
+         "Cell first = { .value = 3; }; Cell second = { .value = 9; }; Cell[2] cells =? [first, second]; if (&cells == null) { 0 } else { cells[0].value + cells[1].value }",
+         (12, 12), ""),
+        ("guarded fixed copyable array can be copied after presence",
+         "u8[2] values =? [4, 9]; if (&values == null) { 0 } else { u8[2] copy_values = values; values[0] + copy_values[1] }",
+         (13, 13), ""),
+    ]
+    for target in ("host", "wasi"):
+        for item in guarded_inline_followup:
+            results.append(check(cli, target, *item))
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)

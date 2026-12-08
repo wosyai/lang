@@ -7126,7 +7126,7 @@ pub(super) fn guarded_runtime_rhs(expression: &ScalarExpression) -> bool {
     true
 }
 
-fn guarded_fixed_payload<'a>(
+pub(super) fn guarded_fixed_payload<'a>(
     root: &ScalarType,
     structure: &impl Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
 ) -> bool {
@@ -7200,6 +7200,59 @@ fn guarded_inline_leaf(ty: &ScalarType, value: &ScalarExpression, scope: &BTreeM
     }
 }
 
+// Evaluate these with normal scalar semantics. The guarded assignment only
+// suppresses allocator failure, never ordinary arithmetic behavior.
+fn guarded_plain_scalar_rhs(expression: &ScalarExpression, scope: &BTreeMap<String, ScalarType>) -> bool {
+    let mut pending = vec![expression];
+    while let Some(value) = pending.pop() {
+        match value {
+            ScalarExpression::Name { name, .. } if scope.get(name).is_some_and(is_guarded_struct_field_type) => {}
+            ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }
+            | ScalarExpression::Char { .. } | ScalarExpression::Float { .. } => {}
+            ScalarExpression::Unary { operand, .. } => pending.push(operand),
+            ScalarExpression::Binary { left, right, .. } => pending.extend([left.as_ref(), right.as_ref()]),
+            _ => return false,
+        }
+    }
+    true
+}
+
+// Guarded array initialization accepts portable inline values with ordinary
+// move/copy behavior; resource-bearing or reference-bearing slots need their
+// own custody protocol rather than an untyped aggregate store.
+fn guarded_fixed_initializer<'a>(
+    root: &ScalarType,
+    expression: &ScalarExpression,
+    structure: &impl Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
+    scope: &BTreeMap<String, ScalarType>,
+) -> bool {
+    if !guarded_fixed_payload(root, structure) { return false; }
+    let mut pending = vec![(root.clone(), expression)];
+    while let Some((ty, value)) = pending.pop() {
+        match (&ty, value) {
+            (ScalarType::Struct(_) | ScalarType::Array { .. }, ScalarExpression::Name { name, .. })
+                if scope.get(name) == Some(&ty) => {}
+            (ScalarType::Struct(id), ScalarExpression::StructLiteral { fields, .. }) => {
+                let Some(row) = structure(id) else { return false; };
+                if fields.is_empty() { return false; }
+                for field in fields {
+                    let Some(member) = row.fields.iter().find(|member| member.name == field.name)
+                    else { return false; };
+                    pending.push((member.ty.clone(), &field.value));
+                }
+            }
+            (ScalarType::Array { element, length, .. }, ScalarExpression::ArrayLiteral { elements, .. })
+                if *length != 0 && *length == elements.len() as u64 =>
+            {
+                for value in elements { pending.push((element.as_ref().clone(), value)); }
+            }
+            (ty, value) if guarded_inline_leaf(ty, value, scope) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn pending_fallible_operator<'a>(
     binding: &ScalarBinding,
     structure: &impl Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
@@ -7219,15 +7272,17 @@ fn pending_fallible_operator<'a>(
     match (&receiver.ty, &binding.value) {
         (ty, ScalarExpression::Integer { .. } | ScalarExpression::Name { .. })
             if is_integer_type(ty) => None,
+        (ty, expression) if is_guarded_struct_field_type(ty)
+            && guarded_plain_scalar_rhs(expression, scope) => None,
+        (ty @ (ScalarType::Struct(_) | ScalarType::Array { .. }), name @ ScalarExpression::Name { .. })
+            if guarded_fixed_initializer(ty, name, structure, scope) => None,
         (ty, ScalarExpression::Call { type_arguments, .. })
             if (is_integer_type(ty) || *ty == ScalarType::Bool) && type_arguments.is_empty() => None,
         (ty, expression) if guarded_numeric_rhs(ty, expression) => None,
         (ScalarType::RuntimeArray { element, .. }, expression)
             if super::reference::aggregate::ordinary_value(element) && guarded_runtime_rhs(expression) => None,
-        (ScalarType::Array { element, length, .. }, ScalarExpression::ArrayLiteral { elements, .. })
-            if is_guarded_struct_field_type(element)
-                && *length != 0 && *length == elements.len() as u64
-                && elements.iter().all(|value| guarded_inline_leaf(element, value, scope)) => None,
+        (ty @ ScalarType::Array { .. }, literal @ ScalarExpression::ArrayLiteral { .. })
+            if guarded_fixed_initializer(ty, literal, structure, scope) => None,
         (ScalarType::Struct(id), ScalarExpression::StructLiteral { fields, .. }) => {
             if super::has_inline_aggregate_field(fields) {
                 return (!guarded_inline_struct_literal(id, fields, structure, scope)).then_some(operator);

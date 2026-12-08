@@ -46,6 +46,7 @@ pub(super) struct GuardedAllocationBinding {
     pub(super) scope: super::ReferenceScopeId,
     pub(super) ty: ScalarType,
     pub(super) whole_copy: bool,
+    pub(super) fixed_array_copy: bool,
     /// The entire nominal record is stored in its backing; no separate child ownership is required.
     pub(super) move_record_backing: bool,
     pub(super) runtime_literal_length: Option<u64>,

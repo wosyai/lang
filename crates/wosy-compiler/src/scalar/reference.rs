@@ -5815,7 +5815,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
                 (ScalarType::Array { element, length, .. }, ScalarExpression::ArrayLiteral { elements, .. })
                     if (matches!(element.as_ref(), ScalarType::U64 | ScalarType::I32)
-                        || (fresh_guarded && aggregate::ordinary_value(element)))
+                        || (fresh_guarded && (aggregate::ordinary_value(element)
+                            || matches!(element.as_ref(), ScalarType::Array { .. } | ScalarType::Struct(_)))))
                         && *length != 0 && *length == elements.len() as u64 =>
                 {
                     for (position, value) in elements.iter().enumerate().rev() {
@@ -7928,8 +7929,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             (length == values.len() as u64).then_some(length)
         });
         if binding.fallible_assignment.is_some()
-            && (runtime_returned || runtime_literal_length.is_some() || is_integer_type(&receiver.ty)
-                || matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. } | ScalarType::Bool))
+            && (runtime_returned || runtime_literal_length.is_some() || aggregate::ordinary_value(&receiver.ty)
+                || matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. }))
         {
             *declares_guarded_owner = true;
             let whole_copy = matches!(&receiver.ty, ScalarType::Struct(_))
@@ -7944,9 +7945,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
             self.proof_points.fallible_allocation_bindings.get_or_insert_with(HashMap::new).insert(
                 id.clone(), super::control::GuardedAllocationBinding {
                     scope, ty: receiver.ty.clone(), whole_copy,
-                    move_record_backing: !whole_copy && (inline_record_literal || matches!(&receiver.ty, ScalarType::Struct(id)
-                        if self.structs.iter().find(|row| &row.id == id)
-                            .is_some_and(|row| row.fields.iter().all(|field| aggregate::ordinary_value(&field.ty))))),
+                    fixed_array_copy: matches!(&receiver.ty, ScalarType::Array { .. })
+                        && matches!(copy_policy(&receiver.ty, self.structs, self.enums, &self.generic_parameters),
+                            Ok(CopyPolicy::Copy)),
+                    move_record_backing: !whole_copy && (inline_record_literal || (matches!(&receiver.ty, ScalarType::Struct(_))
+                        && super::typecheck::guarded_fixed_payload(&receiver.ty,
+                            &|id| self.structs.iter().find(|row| &row.id == id)))),
                     runtime_literal_length, runtime_returned,
                 },
             );
@@ -13566,7 +13570,7 @@ fn require_available_fallible_read(
     let unavailable = state.uninitialized.contains(binding) || state.released.contains(binding)
         || state.invalidated.contains(binding);
     let Some(site) = (whole || unavailable).then(|| bindings.get(binding)).flatten() else { return };
-    let reason = if whole && site.has_indexed_extent() {
+    let reason = if whole && site.has_indexed_extent() && !site.fixed_array_copy {
         ReferenceAnalysisErrorReason::UnsupportedFallibleAllocationAccess
     } else if whole && matches!(site.ty, ScalarType::Struct(_)) && !site.whole_copy {
         ReferenceAnalysisErrorReason::UnsupportedFallibleWholeAggregateRead

@@ -199,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn fallible_local_assignment_is_rejected_before_build_lowering() {
+    fn fallible_local_read_without_presence_is_rejected_before_build_lowering() {
         let source = SourceIdentity::new(
             "project".into(), "package".into(), "src/main.w".into(), "r1".into(),
         );
@@ -211,9 +211,9 @@ mod tests {
             panic!("{:?}", scalar.diagnostics);
         };
         assert_eq!(diagnostic.code, "B0003");
-        assert_eq!(diagnostic.message, "fallible allocation requires a local integer initialized by a literal or a same-type integer binding, or a local struct of integer, bool, char, or float fields initialized by literals or same-type lexical bindings");
+        assert!(diagnostic.message.contains("fallible allocation is not known to be available"));
         let range = diagnostic.labels[0].span.range;
-        assert_eq!(&text[range.start as usize..range.end as usize], "=?");
+        assert_eq!(&text[range.start as usize..range.end as usize], "result");
         assert!(emit_scalar_llvm(&scalar).is_err());
         scalar.diagnostics.clear();
         assert!(emit_scalar_llvm(&scalar).is_err());

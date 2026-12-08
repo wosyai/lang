@@ -1684,13 +1684,14 @@ pub(super) fn bind_guarded_scalar<'ctx>(
             }
         }
         (ScalarType::Array { element, length, .. }, ScalarExpression::ArrayLiteral { elements, .. }, None)
-            if *length == elements.len() as u64 && crate::scalar::is_inline_ordinary_scalar(element) =>
+            if *length == elements.len() as u64 =>
             Some(GuardedAggregateInitializer::Array(elements.iter().map(|value|
                 emit_member(state, value, element)).collect::<Result<Vec<_>, _>>()?)),
         (_, _, Some(BasicValueEnum::StructValue(_))) if rhs.is_some() => None,
-        (ty, _, Some(BasicValueEnum::IntValue(value)))
-            if memory::integer_width(ty) == Some(value.get_type().get_bit_width())
-                || (*ty == ScalarType::Bool && value.get_type().get_bit_width() == 1) => None,
+        (ty @ (ScalarType::Struct(_) | ScalarType::Array { .. }), ScalarExpression::Name { .. },
+            Some(BasicValueEnum::PointerValue(_))) if ty == &receiver.ty => None,
+        (ty, _, Some(value)) if crate::scalar::is_inline_ordinary_scalar(ty)
+            && memory::storage_type(context, ty, state.layouts, state.target_layout)? == value.get_type() => None,
         _ => return Err("invalid guarded allocation initializer".into()),
     };
     declare_core_runtime(context, state.module);
@@ -1738,9 +1739,9 @@ pub(super) fn bind_guarded_scalar<'ctx>(
         let value = if let Some(rhs) = rhs {
             state.builder.build_extract_value(rhs, 1, "fallible.rhs_payload").map_err(builder_error)?
         } else {
-            value.expect("checked integer initializer")
+            value.expect("checked inline initializer")
         };
-        state.builder.build_store(backing, value).map_err(builder_error)?;
+        memory::store_value(context, state, backing, materialized_ty, EmitValue::Basic(value))?;
     }
     state.builder.build_unconditional_branch(continuation).map_err(builder_error)?;
     state.builder.position_at_end(continuation);
