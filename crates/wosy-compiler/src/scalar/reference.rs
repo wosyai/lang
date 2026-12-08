@@ -14216,7 +14216,12 @@ fn transfer_reference_facts(
         .filter(|_| aggregate_expiry_allowed)
         .map(|(facts, _, _, _)| facts.value_deadlines(&last_use));
     let point_count = cfg.points.len();
-    let mut observed = None;
+    // A forward point's incoming edges are consumed together. Keep only
+    // changed snapshots rather than allocating a full flow-point slot for
+    // every node on the first observation. Cyclic replay still needs indexed
+    // storage because it can revisit an already observed point.
+    let mut forward_observed = Vec::new();
+    let mut revisited_observed = None;
     let mut incoming = ReferenceIncomingStates::new(point_count, strictly_forward && unbranched);
     incoming.slot(CfgPointId(0)).push(ReferenceEdgeState {
         aggregate: aggregate.as_ref().map(|(facts, _, _, _)| facts.entry_state()),
@@ -14288,10 +14293,13 @@ fn transfer_reference_facts(
         let incoming_count = states.as_slice().len();
         let mut local_access_conflicts = None;
         let keep_in_place = keep_forward_point_in_place(&original_points[id.0].kind, ordinary_forward, incoming_count);
+        let mut forward_snapshot = None;
         let mut snapshot = if keep_in_place {
             None
+        } else if strictly_forward {
+            Some(&mut forward_snapshot)
         } else {
-            Some(&mut observed.get_or_insert_with(|| vec![None::<ReferenceFlowPoint>; point_count])[id.0])
+            Some(&mut revisited_observed.get_or_insert_with(|| vec![None::<ReferenceFlowPoint>; point_count])[id.0])
         };
         if strictly_forward && incoming_count == 1
             && matches!(&original_points[id.0].kind, CfgPointKind::MoveThrough { place, .. }
@@ -16529,10 +16537,13 @@ fn transfer_reference_facts(
                 }
             }
         }
+        forward_observed.extend(forward_snapshot);
     }
     drop(incoming);
-    for (point, observed) in cfg.points.iter_mut().zip(observed.into_iter().flatten()) {
-        let Some(mut observed) = observed else { continue };
+    for mut observed in forward_observed.into_iter()
+        .chain(revisited_observed.into_iter().flatten().flatten())
+    {
+        let point = &mut cfg.points[observed.id.0];
         let canonical_move = matches!(&observed.kind, CfgPointKind::MoveThrough { place, candidates, .. }
             if !matches!(place, ScalarPlace::Dereference { .. }) && candidates.len() == 1)
             && fallback.as_ref().map_or_else(
