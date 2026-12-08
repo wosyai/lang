@@ -12172,3 +12172,39 @@ fn cli_artifact_routing_preserves_validated_ir_and_checked_access() {
         }
     }
 }
+
+#[test]
+fn linked_checked_access_guards_keep_comparison_and_panic_without_parameter_spills() {
+    use inkwell::attributes::{Attribute, AttributeLoc};
+    use inkwell::values::{CallSiteValue, InstructionOpcode};
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let context = Context::create();
+        let module = context.create_module("checked_guard");
+        let unit = context.void_type();
+        module.add_function(super::CHECKED_NON_NULL, unit.fn_type(&[context.ptr_type(inkwell::AddressSpace::default()).into()], false), None);
+        module.add_function(super::CHECKED_IN_EXTENT, unit.fn_type(&[context.i64_type().into(), context.i64_type().into()], false), None);
+        super::link_checked_access_stdlib(&context, &module, target).unwrap();
+        for (symbol, predicate) in [
+            (super::CHECKED_NON_NULL, inkwell::IntPredicate::EQ),
+            (super::CHECKED_IN_EXTENT, inkwell::IntPredicate::UGE),
+        ] {
+            let function = module.get_function(symbol).unwrap();
+            assert!(function.get_enum_attribute(AttributeLoc::Function, Attribute::get_named_enum_kind_id("alwaysinline")).is_some());
+            let mut saw_predicate = false;
+            let mut saw_panic = false;
+            for instruction in function.get_basic_blocks().into_iter().flat_map(|block| block.get_instructions()) {
+                match instruction.get_opcode() {
+                    InstructionOpcode::ICmp => saw_predicate |= instruction.get_icmp_predicate() == Some(predicate),
+                    InstructionOpcode::Call => saw_panic |= CallSiteValue::try_from(instruction).unwrap()
+                        .get_called_fn_value().is_some_and(|callee| callee.get_name().to_bytes() == super::CORE_SYSTEM_PANIC_SYMBOL.as_bytes()),
+                    InstructionOpcode::Alloca | InstructionOpcode::Load | InstructionOpcode::Store => {
+                        panic!("guard {symbol} still has parameter stack traffic");
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_predicate && saw_panic, "guard {symbol} lost runtime semantics");
+        }
+        module.verify().unwrap();
+    }
+}
