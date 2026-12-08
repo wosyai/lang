@@ -311,6 +311,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
             if uses_invalidation_event(state, &selected, *span)? {
                 return emit_core_invalidation(context, state, *span, arguments, None);
             }
+            if receiver == Some("core") && name == "free_all" {
+                return emit_core_free_all(context, state, arguments, *span, ExpressionPath::Single);
+            }
             if receiver == Some("core") && name == "global_region" {
                 return emit_core_global_region(context, state);
             }
@@ -716,6 +719,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                     Some(ProjectCallScope { module, modules }),
                 );
             }
+            if receiver == Some("core") && name == "free_all" {
+                return emit_core_free_all(context, state, arguments, *span, ExpressionPath::Project { module, modules });
+            }
             if receiver == Some("core") && name == "global_region" {
                 return emit_core_global_region(context, state);
             }
@@ -985,6 +991,7 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         Load => "load",
         Store => "store",
         GlobalRegion => "global_region",
+        FreeAll => "free_all",
         PointerCast => "pointer_cast",
         AddWrapping => "add_wrapping",
         SubWrapping => "sub_wrapping",
@@ -1458,6 +1465,30 @@ fn emit_core_invalidation<'ctx, 'module>(
         }
     }
     Ok(EmitValue::Unit)
+}
+
+fn emit_core_free_all<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    arguments: &[ScalarExpression],
+    span: wosy_syntax::ByteSpan,
+    path: ExpressionPath<'_>,
+) -> Result<EmitValue<'ctx>, String> {
+    let [allocator] = arguments else { return Err("checked core.free_all lost its allocator".into()); };
+    let project = match path {
+        ExpressionPath::Single => None,
+        ExpressionPath::Project { module, modules } => Some(ProjectCallScope { module, modules }),
+    };
+    let ty = state.body_call_nodes.and_then(|nodes| nodes.checked_expression_type(allocator)).cloned()
+        .map_or_else(|| bitcast_source_type(state, allocator, project.map(|scope| scope.module)), Ok)?;
+    let ScalarType::Struct(id) = ty else { return Err("checked core.free_all lost its allocator type".into()); };
+    let record = structure(state.structs, id)?;
+    let field = crate::scalar::allocator_protocol_field(record, "free_all")
+        .ok_or("checked allocator lost its exact free_all field")?;
+    let (field_id, signature) = (field.id.clone(), field.ty.clone());
+    let base = take_basic(path.emit(context, state, allocator)?)?.into_pointer_value();
+    let location = memory::resolved_field_pointer(context, state, base, &field_id)?;
+    callable_value::invoke(context, state, location, &signature, span, &[], project)
 }
 
 // Native and Wasi have one global storage domain within the target

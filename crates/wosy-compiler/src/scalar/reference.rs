@@ -1825,7 +1825,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         address = self.cursor;
                     }
                     let read = self.cursor;
-                    self.move_value(argument, scope, ordinal)?;
+                    if target != ResolvedCallTarget::Core(CoreOperationId::FreeAll) {
+                        self.move_value(argument, scope, ordinal)?;
+                    }
                     let parameter = signature.and_then(|signature| signature.parameters.get(position));
                     if matches!(parameter, Some(ScalarType::RawPointer(_))) {
                         raw_arguments.push(position);

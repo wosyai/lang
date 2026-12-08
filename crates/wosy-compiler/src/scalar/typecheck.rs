@@ -2111,6 +2111,53 @@ fn validate_assignment_target_distinctness_in_module(
     }
 }
 
+fn type_core_free_all(
+    expression: &ScalarExpression,
+    scope: &BTreeMap<String, ScalarType>,
+    names: &BTreeSet<String>,
+    folded_names: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> Option<ScalarType> {
+    let ScalarExpression::Call { receiver, name, arguments, type_arguments, span, .. } = expression else {
+        return None;
+    };
+    if receiver.as_deref() != Some("core") || name != "free_all" {
+        return None;
+    }
+    let [allocator] = arguments.as_slice() else {
+        diagnostics.push(typing.diagnostic("B0004", "core.free_all requires one allocator instance", *span));
+        return Some(ScalarType::Error);
+    };
+    if !type_arguments.is_empty() {
+        diagnostics.push(typing.diagnostic("B0004", "core.free_all does not accept type arguments", *span));
+        return Some(ScalarType::Error);
+    }
+    let actual = typing.expression_type(
+        allocator, None, scope, names, folded_names, diagnostics, unsafe_context, overloads, inference,
+    );
+    if is_error_type(&actual) { return Some(ScalarType::Error); }
+    let ScalarType::Struct(id) = &actual else {
+        diagnostics.push(typing.diagnostic("B0003", "core.free_all requires a struct allocator instance", expression_span(allocator)));
+        return Some(ScalarType::Error);
+    };
+    let found = match typing {
+        TailConditionalTyping::Program(program) => program.structs.iter().find(|record| &record.id == id),
+        TailConditionalTyping::Module { modules, .. } => modules.iter().flat_map(|module| module.structs).find(|record| &record.id == id),
+    };
+    if !found.is_some_and(|record| allocator_protocol_field(record, "alloc").is_some()
+        && allocator_protocol_field(record, "free_all").is_some())
+    {
+        diagnostics.push(typing.diagnostic("B0003", "core.free_all requires allocator fields alloc and free_all with their exact callable types", expression_span(allocator)));
+        return Some(ScalarType::Error);
+    }
+    inference.record_core_call_signature(expression, vec![actual], &ScalarType::Unit, *span);
+    Some(ScalarType::Unit)
+}
+
 fn type_core_region_memory(
     expression: &ScalarExpression,
     scope: &BTreeMap<String, ScalarType>,
@@ -4918,6 +4965,11 @@ fn check_expression_type_in_module(
                     }
                     result
                 };
+            }
+            if let Some(ty) = type_core_free_all(expression, scope, visible_names, folded_names,
+                TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
+            {
+                return ty;
             }
             if let Some(ty) = type_core_region_memory(expression, scope, visible_names, folded_names,
                 TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
@@ -10057,6 +10109,11 @@ fn check_expression_type(
                 let result = ScalarType::ArtifactId;
                 inference.record_core_call_signature(expression, vec![expected], &result, *span);
                 return result;
+            }
+            if let Some(ty) = type_core_free_all(expression, scope, visible_names, folded_names,
+                TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
+            {
+                return ty;
             }
             if let Some(ty) = type_core_region_memory(expression, scope, visible_names, folded_names,
                 TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)

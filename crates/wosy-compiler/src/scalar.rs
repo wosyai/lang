@@ -434,6 +434,7 @@ pub enum CoreOperationId {
     AlignOf,
     Store,
     GlobalRegion,
+    FreeAll,
 }
 
 impl CoreOperationId {
@@ -480,6 +481,7 @@ impl CoreOperationId {
             "load" => Self::Load,
             "store" => Self::Store,
             "global_region" => Self::GlobalRegion,
+            "free_all" => Self::FreeAll,
             "pointer_cast" => Self::PointerCast,
             "add_wrapping" => Self::AddWrapping,
             "sub_wrapping" => Self::SubWrapping,
@@ -1454,6 +1456,28 @@ pub struct ScalarTypeArgument {
 
 fn is_error_type(ty: &ScalarType) -> bool {
     matches!(ty, ScalarType::Error)
+}
+
+/// An allocator is an ordinary struct with exact callable fields, not a
+/// compiler-owned type. The selected callable is loaded from that instance.
+pub(crate) fn allocator_protocol_field<'a>(
+    record: &'a ScalarStruct,
+    name: &str,
+) -> Option<&'a ScalarStructField> {
+    let byte_pointer = ScalarType::RawPointer(Box::new(ScalarType::U8));
+    let (params, result): (&[ScalarType], _) = match name {
+        "alloc" => (&[ScalarType::U64, ScalarType::U64], &byte_pointer),
+        "free" => (std::slice::from_ref(&byte_pointer), &ScalarType::Unit),
+        "free_all" => (&[], &ScalarType::Unit),
+        _ => return None,
+    };
+    record.fields.iter().find(|field| {
+        let ScalarType::Callable { parameters, outputs } = &field.ty else { return false; };
+        let [output] = outputs.outputs.as_slice() else { return false; };
+        field.name == name && parameters.len() == params.len()
+            && parameters.iter().zip(params).all(|(a, b)| scalar_type_equal(a, b))
+            && scalar_type_equal(&output.ty, result)
+    })
 }
 
 pub(crate) fn scalar_type_equal(left: &ScalarType, right: &ScalarType) -> bool {
