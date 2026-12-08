@@ -121,7 +121,7 @@ fn verify_inherited_descriptor(before: &[u8], after: &[u8]) -> io::Result<()> {
     let after = descriptor_fingerprint(after)?;
     if before != after {
         return Err(io::Error::other(format!(
-            "staged entry did not retain destination ACL (owner changed: {}; group changed: {}; control changed: {}; DACL changed: {}; SACL changed: {})",
+            "scaffold entry has unexpected permissions (owner changed: {}; group changed: {}; control changed: {}; DACL changed: {}; SACL changed: {})",
             u8::from(before.owner != after.owner), u8::from(before.group != after.group),
             u8::from(before.control != after.control || before.resource_manager_control != after.resource_manager_control),
             u8::from(before.dacl != after.dacl), u8::from(before.sacl != after.sacl),
@@ -133,7 +133,8 @@ fn verify_inherited_descriptor(before: &[u8], after: &[u8]) -> io::Result<()> {
 struct Entry {
     name: &'static str,
     handle: File,
-    access_snapshot: Vec<u8>,
+    private_acl: Vec<u8>,
+    public_acl: Vec<u8>,
     children: Vec<ChildReceipt>,
 }
 
@@ -141,7 +142,8 @@ struct ChildReceipt {
     name: &'static str,
     identity: (u64, [u8; 16]),
     contents: Vec<u8>,
-    access_snapshot: Vec<u8>,
+    private_acl: Vec<u8>,
+    public_acl: Vec<u8>,
 }
 
 impl Entry {
@@ -152,76 +154,89 @@ impl Entry {
         Ok(file)
     }
 
-
-    // NTFS retains the source DACL on same-volume rename. Create an
-    // empty entry directly under the destination to inherit its normal
-    // ACL, then move the exact held object into the private stage before
-    // writing any scaffold data. No existing object's permissions change.
-    fn stage_inherited(root: &File, stage: &File, name: &str, access: u32, kind: u32)
-        -> Result<File, String> {
-        let scratch = format!(".wosy-init-acl-{}", uuid::Uuid::now_v7());
-        let file = child(root, &scratch, access, 0, FILE_CREATE, kind)
-            .map_err(|error| format!("cannot create inherited {name}: {error}"))?;
-        let stage_empty = || -> io::Result<()> {
-            let inherited = security(&file)?;
-            rename_owned_no_replace(&file, stage, name)?;
-            verify_inherited_descriptor(&inherited, &security(&file)?)
-        };
-        if let Err(cause) = stage_empty() {
-            return Err(match remove_owned(&file) {
-                Ok(()) => format!("cannot stage {name}: {cause}"),
-                Err(cleanup) => format!("cannot stage {name}: {cause}; recovery under {scratch}: {cleanup}"),
-            });
+    // Measure the OS's real, ordinary inheritance at the project root. The
+    // prototype is always an owned empty object: no scaffold data is written
+    // outside the private stage, and its exact handle is disposed immediately.
+    fn public_acl<T>(root: &File, access: u32, kind: u32, inspect: impl FnOnce(&File) -> io::Result<T>)
+        -> Result<(Vec<u8>, T), String> {
+        let label = format!(".wosy-init-acl-{}", uuid::Uuid::now_v7());
+        let file = child(root, &label, access, 0, FILE_CREATE, kind)
+            .map_err(|error| format!("cannot measure inherited permissions under {label}: {error}"))?;
+        let measured = security(&file).and_then(|acl| inspect(&file).map(|value| (acl, value)));
+        let removed = remove_owned(&file);
+        match (measured, removed) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), Ok(())) => Err(format!("cannot read inherited permissions: {error}")),
+            (_, Err(error)) => Err(format!("empty permission prototype retained under {label}: {error}")),
         }
-        Ok(file)
     }
 
     fn directory(root: &File, stage: &File, name: &'static str, children: &'static [&'static str],
         files: &[&[u8]]) -> Result<Self, String> {
-        let handle = Self::stage_inherited(root, stage, name, GENERIC_READ | DELETE | FILE_ADD_FILE,
-            FILE_DIRECTORY_FILE)?;
-        let directory = GitDirectory::new_detached_windows(handle.try_clone().map_err(|e| e.to_string())?)?;
-        if !directory.entries().map_err(|e| e.to_string())?.is_empty() {
-            return Err(format!("inherited directory {name} is not empty; preserved"));
-        }
+        let access = GENERIC_READ | DELETE | FILE_ADD_FILE;
+        let (public_acl, public_children) = Self::public_acl(root, access, FILE_DIRECTORY_FILE, |parent| {
+            children.iter().map(|name| {
+                let empty = Self::file(parent, name, &[])?;
+                let acl = security(&empty);
+                remove_owned(&empty)?;
+                acl
+            }).collect::<io::Result<Vec<_>>>()
+        })?;
+        let handle = child(stage, name, access, 0, FILE_CREATE, FILE_DIRECTORY_FILE)
+            .map_err(|error| format!("cannot create private {name}: {error}"))?;
+        let private_acl = security(&handle).map_err(|e| e.to_string())?;
         let mut receipts = Vec::new();
-        for (&name, bytes) in children.iter().zip(files) {
+        for ((&name, bytes), public_acl) in children.iter().zip(files).zip(public_children) {
             let file = Self::file(&handle, name, bytes).map_err(|e| e.to_string())?;
             receipts.push(ChildReceipt {
-                name,
-                identity: identity(&file).map_err(|e| e.to_string())?,
-                contents: bytes.to_vec(),
-                access_snapshot: security(&file).map_err(|e| e.to_string())?,
+                name, identity: identity(&file).map_err(|e| e.to_string())?,
+                contents: bytes.to_vec(), private_acl: security(&file).map_err(|e| e.to_string())?,
+                public_acl,
             });
         }
-        let access_snapshot = security(&handle).map_err(|e| e.to_string())?;
-        Ok(Self { name, handle, access_snapshot, children: receipts })
+        Ok(Self { name, handle, private_acl, public_acl, children: receipts })
     }
 
-    fn still_owned(&self) -> Result<bool, String> {
-        if security(&self.handle).map_err(|error| error.to_string())? != self.access_snapshot {
-            return Ok(false);
+    fn regular(root: &File, stage: &File, name: &'static str, bytes: &[u8]) -> Result<Self, String> {
+        let access = GENERIC_READ | GENERIC_WRITE | DELETE;
+        let (public_acl, ()) = Self::public_acl(root, access, FILE_NON_DIRECTORY_FILE, |_| Ok(()))?;
+        let mut handle = child(stage, name, access, 0, FILE_CREATE, FILE_NON_DIRECTORY_FILE)
+            .map_err(|error| format!("cannot create private {name}: {error}"))?;
+        handle.write_all(bytes).map_err(|error| format!("cannot write {name}: {error}"))?;
+        let private_acl = security(&handle).map_err(|e| e.to_string())?;
+        Ok(Self { name, handle, private_acl, public_acl, children: Vec::new() })
+    }
+
+    fn verify(&self, published: Option<bool>) -> Result<(), String> {
+        fn verify_acl(handle: &File, expected: &[u8]) -> Result<(), String> {
+            let actual = security(handle).map_err(|error| error.to_string())?;
+            verify_inherited_descriptor(expected, &actual).map_err(|error| error.to_string())
         }
-        if self.children.is_empty() { return Ok(true); }
+        if let Some(published) = published {
+            verify_acl(&self.handle, if published { &self.public_acl } else { &self.private_acl })?;
+        }
+        if self.children.is_empty() { return Ok(()); }
         let directory = GitDirectory::new_detached_windows(self.handle.try_clone()
             .map_err(|error| error.to_string())?)?;
         let names = directory.entries().map_err(|error| error.to_string())?;
-        if names.len() != self.children.len() { return Ok(false); }
+        if names.len() != self.children.len() { return Err("unexpected directory entries".into()); }
         for receipt in &self.children {
-            if !names.iter().any(|observed| observed == receipt.name) { return Ok(false); }
+            if !names.iter().any(|observed| observed == receipt.name) { return Err("expected scaffold file missing".into()); }
             let file = child(&self.handle, receipt.name, GENERIC_READ, FILE_SHARE_READ,
                 FILE_OPEN, FILE_NON_DIRECTORY_FILE).map_err(|error| error.to_string())?;
-            if identity(&file).map_err(|error| error.to_string())? != receipt.identity
-                || security(&file).map_err(|error| error.to_string())? != receipt.access_snapshot
-            {
-                return Ok(false);
+            if identity(&file).map_err(|error| error.to_string())? != receipt.identity {
+                return Err(format!("{} identity changed", receipt.name));
+            }
+            if let Some(published) = published {
+                verify_acl(&file, if published { &receipt.public_acl } else { &receipt.private_acl })
+                    .map_err(|error| format!("{}: {error}", receipt.name))?;
             }
             let mut bytes = Vec::new();
             file.take(receipt.contents.len() as u64 + 1).read_to_end(&mut bytes)
                 .map_err(|error| error.to_string())?;
-            if bytes != receipt.contents { return Ok(false); }
+            if bytes != receipt.contents { return Err(format!("{} contents changed", receipt.name)); }
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -246,18 +261,35 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
     let mut entries = write_scaffold(&project_root, stage.file(), name)
         .map_err(|error| format!("cannot stage project: {error}; recovery under {label}"))?;
     for (index, entry) in entries.iter().enumerate() {
-        if let Err(cause) = rename_owned_no_replace(&entry.handle, &project_root, entry.name) {
-            // The exact file/directory handles deny replacement and writes to
-            // their entries. Never recursively remove formerly live data.
+        let publication = entry.verify(Some(false)).and_then(|()| {
+            rename_owned_no_replace(&entry.handle, &project_root, entry.name)
+                .map_err(|error| error.to_string())
+        });
+        let outcome = match publication {
+            Ok(()) => entry.verify(Some(true)).map_err(|cause| {
+                // This entry just moved, but has never been released. Return
+                // it only after confirming identities/bytes independently of
+                // the failed ACL check. Preserve any unexpected file in place.
+                if let Err(error) = entry.verify(None) {
+                    return format!("{}: {cause}; owned contents not confirmed; left in place: {error}", entry.name);
+                }
+                match rename_owned_no_replace(&entry.handle, stage.file(), entry.name) {
+                    Ok(()) => format!("{}: {cause}; entry returned to private stage", entry.name),
+                    Err(error) => format!("{}: {cause}; could not return owned entry: {error}", entry.name),
+                }
+            }),
+            Err(cause) => Err(cause),
+        };
+        if let Err(cause) = outcome {
             let mut notes = Vec::new();
             for prior in entries[..index].iter().rev() {
-                if !prior.still_owned().unwrap_or(false) {
+                if prior.verify(Some(true)).is_err() {
                     notes.push(format!("{} changed or could not be verified; left in place", prior.name));
                 } else if let Err(error) = rename_owned_no_replace(&prior.handle, stage.file(), prior.name) {
                     notes.push(format!("{} was not moved: {error}", prior.name));
-                } else if !prior.still_owned().unwrap_or(false) {
+                } else if let Err(error) = prior.verify(Some(false)) {
                     match rename_owned_no_replace(&prior.handle, &project_root, prior.name) {
-                        Ok(()) => notes.push(format!("{} changed; restored in place", prior.name)),
+                        Ok(()) => notes.push(format!("{} did not retain private staging ownership; restored in place: {error}", prior.name)),
                         Err(error) => notes.push(format!("{} could not be restored: {error}", prior.name)),
                     }
                 }
@@ -288,11 +320,7 @@ fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, S
                 get("scripts/run-wasmtime.ps1"), get("scripts/run-program.ps1"), get("scripts/start.ll")])?,
     ];
     for &name in &ROOT_ENTRIES[2..] {
-        let mut handle = Entry::stage_inherited(root, stage, name, GENERIC_READ | GENERIC_WRITE | DELETE,
-            FILE_NON_DIRECTORY_FILE)?;
-        handle.write_all(get(name)).map_err(|error| format!("cannot write {name}: {error}"))?;
-        let access_snapshot = security(&handle).map_err(|error| error.to_string())?;
-        entries.push(Entry { name, handle, access_snapshot, children: Vec::new() });
+        entries.push(Entry::regular(root, stage, name, get(name))?);
     }
     Ok(entries)
 }
