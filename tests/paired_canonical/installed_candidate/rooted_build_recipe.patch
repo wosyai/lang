@@ -2625,10 +2625,10 @@ index 0000000..772929d
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..4a6453c
+index 0000000..3b7e013
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,537 @@
 +//! Installed Check owner. The peer supplies observed authored CST only.
 +//! This owner derives and evaluates the selected compiler queries, then
 +//! releases sealed inert output only after committing confirmed query roots.
@@ -2742,7 +2742,8 @@ index 0000000..4a6453c
 +
 +#[cfg(feature = "internal-checker")]
 +fn authenticated_owner_selection(
-+    root: &Path, demand: &CheckDemand, image: [u8; 32], selected: Selected, mut admitted: AdmittedFiles,
++    root: &Path, demand: &CheckDemand, image: [u8; 32], configuration_identity: NodeId,
++    selected: Selected, mut admitted: AdmittedFiles,
 +) -> Result<AcceptedCheck> {
 +    if demand.main_flow_only && selected.graph.initialization_order.len() != selected.graph.nodes.len() {
 +        return Err("main-flow Check received a dormant package projection".into());
@@ -2784,7 +2785,7 @@ index 0000000..4a6453c
 +        profile: selected.profile,
 +        main_flow_only: demand.main_flow_only,
 +        graph: NodeId(*graph.finalize().as_bytes()),
-+        configuration: NodeId(selected.manifest_digest),
++        configuration: configuration_identity,
 +        epoch,
 +        comptime: None,
 +    };
@@ -2796,7 +2797,7 @@ index 0000000..4a6453c
 +    root: &Path, target: Option<&str>, profile: &str, demand: CheckDemand,
 +    image: [u8; 32], store: &wosy_daemon::SourceStore, has_shared_build_client: bool,
 +    r: &mut impl BufRead, w: &mut impl Write,
-+    assert_owner: impl FnOnce(&Selected) -> Result<()>,
++    assert_owner: impl FnOnce(&Selected) -> Result<NodeId>,
 +) -> Result<Option<AcceptedCheck>> {
 +    // The canonical frontend may reject the source before it has any
 +    // admissible selection. This is a terminal compiler diagnostic, not
@@ -2890,8 +2891,8 @@ index 0000000..4a6453c
 +    if selected.profile!=profile || target.is_some_and(|t|t!=selected.target) || selected.demand!=demand {
 +        return Err("canonical Check selection differs from requested target/profile/scope/limit".into());
 +    }
-+    assert_owner(&selected)?;
-+    let accepted = authenticated_owner_selection(root, &demand, image, selected, admitted)?;
++    let configuration = assert_owner(&selected)?;
++    let accepted = authenticated_owner_selection(root, &demand, image, configuration, selected, admitted)?;
 +    send(w,&"selected")?;
 +    Ok(Some(accepted))
 +}
@@ -3053,8 +3054,13 @@ index 0000000..4a6453c
 +    let primary_target = configuration.resolve_target(target)?;
 +    let project = ProjectContext::from_manifest(root, &primary_target, manifest.as_table())?;
 +    let Some(mut accepted) = prepare_owner(root, target, profile, demand, image, store, shares_build_client, r, w,
-+        |actual| verify_primary_configuration(&primary_target, profile, &project.comment_categories,
-+            &configuration, *blake3::hash(manifest.raw().as_bytes()).as_bytes(), actual))
++        |actual| {
++            verify_primary_configuration(&primary_target, profile, &project.comment_categories,
++                &configuration, *blake3::hash(manifest.raw().as_bytes()).as_bytes(), actual)?;
++            Ok(NodeId(wosy_project::packages::compiler_source_configuration_identity(
++                manifest.raw(), &configuration.resolved_packages,
++            )?))
++        })
 +        .await? else { return Ok(false); };
 +    let (_, _, artifact, _) = configuration.artifact_profile(&primary_target, profile)?;
 +    let (layout, opaque, exports) = (artifact.target_layout()?, configuration.builders.contains_key(&artifact.builder),
@@ -3079,7 +3085,9 @@ index 0000000..4a6453c
 +                    || actual.opaque_artifact != dependency.opaque_artifact
 +                    || actual.exports != dependency.exports
 +                { return Err("Check dependency selection differs from its resolved owner".into()); }
-+                Ok(())
++                Ok(NodeId(wosy_project::packages::compiler_source_configuration_identity(
++                    dependency.manifest.raw(), &dependency.configuration.resolved_packages,
++                )?))
 +            }).await? else { return Ok(false); };
 +        let dependency_selection = accepted.selection.clone();
 +        let dependency_typed = accepted.typed.take();
@@ -6489,10 +6497,10 @@ index 0000000..f9d3703
 +}
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..543c951
+index 0000000..371d272
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2233 @@
+@@ -0,0 +1,2268 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6980,6 +6988,40 @@ index 0000000..543c951
 +        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
 +    }
 +
++    #[test]
++    fn script_only_edit_keeps_the_acknowledged_source_and_proved_check_snapshot() {
++        use wosy_cli::{source_recovery::ClientSourceLimits, source_state::SqliteSourceState};
++        let fixture = super::local_daemon_socket::TestScratch::new().unwrap();
++        let root = fixture.path().join("project");
++        fs::create_dir(&root).unwrap();
++        wosy_project::packages::init_project(&root, &crate::compiler_references()).unwrap();
++        fs::write(root.join("src/main.w"), "%%start\ni32 value = 2;\n%%end\n").unwrap();
++        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
++        let store = Arc::new(runtime.block_on(async { SourceStore::open(&root.join("owner"), 2 << 20).unwrap() }));
++        let one = NonZeroUsize::MIN;
++        let worker = SourceStorageWorker::new(Arc::clone(&store), runtime.handle().clone(), one, one, one).unwrap();
++        let observe = || {
++            let state = SqliteSourceState::open(&root, ClientSourceLimits { nodes: 4096, encoded_bytes: 1 << 20 }).unwrap();
++            let approved = state.capture_acknowledged_source("app").unwrap().unwrap();
++            let snapshot = state.acknowledged_semantic_snapshot(&approved,"dev").unwrap().unwrap();
++            (approved.selection().root, approved.generation(), snapshot)
++        };
++        public_check(&root, &store, &worker, &runtime, [91;32]);
++        let before = observe();
++        let manifest = root.join("wosy.toml");
++        let original = fs::read_to_string(&manifest).unwrap();
++        let edited = original.replace("output_dir = \"start\"", "output_dir = \"launch_reports\"");
++        assert_ne!(edited,original);
++        fs::write(&manifest, edited).unwrap();
++        public_check(&root, &store, &worker, &runtime, [91;32]);
++        assert_eq!(observe(), before);
++        fs::write(root.join("src/main.w"), "%%start\ni32 value = 3;\n%%end\n").unwrap();
++        public_check(&root, &store, &worker, &runtime, [91;32]);
++        assert_ne!(observe().0, before.0);
++        drop(worker);
++        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
++    }
++
 +    fn publish_build_source(
 +        root: &Path, text: &str, state: &mut wosy_cli::source_state::SqliteSourceState,
 +        store: &SourceStore,
@@ -7440,7 +7482,8 @@ index 0000000..543c951
 +                project: identity.project.clone(), target: "app".into(), profile: "dev".into(),
 +                main_flow_only: true,
 +                graph: NodeId(*blake3::hash(&serde_json::to_vec(&graph).unwrap()).as_bytes()),
-+                configuration: NodeId(*blake3::hash(manifest.raw().as_bytes()).as_bytes()),
++                configuration: NodeId(wosy_project::packages::compiler_source_configuration_identity(
++                    manifest.raw(), &config.resolved_packages).unwrap()),
 +                epoch: NodeId(*blake3::hash(label.as_bytes()).as_bytes()),
 +                comptime: None,
 +            };
@@ -35056,10 +35099,10 @@ index e552ed2..d7da100 100644
      }
      Ok(OwnedLocalComptimeExecution { attempt, observed: after, pairs })
 diff --git a/crates/wosy-project/src/packages/comptime_watches.rs b/crates/wosy-project/src/packages/comptime_watches.rs
-index ba3c3c6..eb28db6 100644
+index ba3c3c6..468ba80 100644
 --- a/crates/wosy-project/src/packages/comptime_watches.rs
 +++ b/crates/wosy-project/src/packages/comptime_watches.rs
-@@ -33,19 +33,19 @@ impl Default for ComptimeWatchLimits {
+@@ -33,27 +33,65 @@ impl Default for ComptimeWatchLimits {
  
  /// Exact client-minted declared inputs for the consumer-owned local
  /// comptime corridor. Not a statement about undeclared tool inputs.
@@ -35083,7 +35126,55 @@ index ba3c3c6..eb28db6 100644
      pub fn watches(&self) -> &[WatchedComptimeFile] { &self.watches }
  }
  
-@@ -71,6 +71,35 @@ pub fn observe_owned_local_comptime_inputs(
+ pub fn compiler_source_configuration_identity(
+     manifest: &str, packages: &std::collections::BTreeMap<String, crate::ResolvedPackage>,
+ ) -> Result<[u8; 32], String> {
+-    let bytes = serde_json::to_vec(&(manifest, packages)).map_err(|error| error.to_string())?;
+-    Ok(blake3::derive_key("wosy source configuration inputs v2", &bytes))
++    use serde_json::{Value as Json, json};
++    use toml_edit::{Item, TableLike, Value};
++    fn fields(table: &dyn TableLike, root: bool) -> std::collections::BTreeMap<&str, Json> {
++        table.iter()
++            .filter(|(key, item)| !item.is_none() && !(root && matches!(*key, "scripts" | "outputs")))
++            .map(|(key, value)| (key, item(value))).collect()
++    }
++    fn item(item: &Item) -> Json {
++        match item {
++            Item::None => Json::Null,
++            Item::Value(item) => value(item),
++            Item::Table(table) => json!(["table", fields(table, false)]),
++            Item::ArrayOfTables(array) => json!(["array-of-tables", array.iter().map(|table|fields(table,false)).collect::<Vec<_>>()]),
++        }
++    }
++    fn value(input: &Value) -> Json {
++        match input {
++            Value::String(text) => json!(["string", text.value()]),
++            Value::Integer(integer) => json!(["integer", integer.value()]),
++            Value::Float(float) => json!(["float", float.value().to_bits()]),
++            Value::Boolean(boolean) => json!(["boolean", boolean.value()]),
++            Value::Datetime(date) => json!(["datetime", date.value().to_string()]),
++            Value::Array(array) => json!(["array", array.iter().map(value).collect::<Vec<_>>()]),
++            Value::InlineTable(table) => json!(["inline-table", fields(table, false)]),
++        }
++    }
++    let parsed = toml_edit::ImDocument::parse(manifest).map_err(|error| error.to_string())?;
++    let bytes = serde_json::to_vec(&(fields(parsed.as_table(), true), packages)).map_err(|error| error.to_string())?;
++    Ok(blake3::derive_key("wosy source configuration inputs v3, compiler projection", &bytes))
++}
++
++#[test]
++fn script_and_output_edits_do_not_change_canonical_compiler_configuration() {
++    let packages = std::collections::BTreeMap::new();
++    let source = "[package]\nname = \"app\"\n[targets.app]\nroot = \"src/main.w\"";
++    let identity = compiler_source_configuration_identity(source, &packages).unwrap();
++    let routed = format!("{source}\n[outputs]\nshow_diff=true\n[scripts.start]\noutput_dir=\"changed\"\n");
++    assert_eq!(compiler_source_configuration_identity(&routed, &packages).unwrap(),identity);
++    let actual_change = routed.replace("src/main.w", "src/replaced.w");
++    assert_ne!(compiler_source_configuration_identity(&actual_change, &packages).unwrap(),identity);
+ }
+ 
+ /// Uses the existing anchored path/watch observer; no caller-supplied
+@@ -71,6 +109,35 @@ pub fn observe_owned_local_comptime_inputs(
      })
  }
  
@@ -35119,7 +35210,7 @@ index ba3c3c6..eb28db6 100644
  #[cfg(not(target_os = "linux"))]
  pub fn observe_owned_local_comptime_inputs(
      _: &Path, _: LocalComptimeInputScope<'_>, _: [u8; 32],
-@@ -198,6 +227,15 @@ mod linux {
+@@ -198,6 +265,15 @@ mod linux {
          root: &Path, target: &str, profile: &str, sites: &[&str], limits: ComptimeWatchLimits,
          scratch_relative: Option<&Path>, authority: LocalInputAuthority<'_>,
      ) -> Result<(ObservedClosedComptimeProfile, ScopedWatchObservations), String> {
@@ -35135,7 +35226,7 @@ index ba3c3c6..eb28db6 100644
          use super::super::{snapshot::MANIFEST, ProjectSnapshot, LOCKFILE};
          let (mut snapshot, directory) = ProjectSnapshot::anchored_compiler_reader(root)?;
          let bytes = observed_metadata(&directory, MANIFEST)?.ok_or("watched-project manifest is missing")?;
-@@ -223,11 +261,31 @@ mod linux {
+@@ -223,11 +299,31 @@ mod linux {
                  return Err("local comptime configuration changed after source staging".into());
              }
          }

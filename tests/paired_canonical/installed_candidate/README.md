@@ -430,3 +430,10 @@ to succeed. Fixtures cover graph rejection, subcommands, failure propagation
 and Check reports anchored under the script's configured output directory.
 The base-language scaffold includes `wosy start`, not the later replay or
 high-language renderer workflows.
+
+Script and output tables are execution and presentation inputs, not compiler
+source inputs. The installed owner still authenticates the exact manifest
+received from the client. Reuse compares its compiler projection instead.
+An actual configured Check retained the exact authored root, source generation,
+and proved semantic snapshot after changing only its script's report directory;
+changing source code then produced a different authored root.
