@@ -477,27 +477,33 @@ impl<'a> Cohort<'a> {
         Ok(Self { plans, groups })
     }
 
-    pub(super) fn enroll_local_capped_startup(
+    pub(super) fn enroll_typed_capped_startup(
         &self, project: &ScalarProject, calls: &ProjectCallSiteResults, root: &SourceIdentity,
         trace: &mut failure_search::StartUpSearch,
     ) -> Result<(), ProjectCheck> {
         let mut targets = Vec::with_capacity(self.groups.len());
+        let sources=project.initialization_order.iter().collect::<Vec<_>>();
         for (&target, group) in &self.groups {
-            let plan = &self.plans[group.ids[0]];
-            let module = project.modules.get(target.0).ok_or(ProjectCheck::Unsupported)?;
-            let Some(ScalarItem::Function(declaration)) = module.items.get(target.1)
-                else { return Err(ProjectCheck::Unsupported); };
-            if &module.source != root || plan.owner != root
-                || group.ids.iter().any(|&id| self.plans[id].source != root)
-            { return Err(ProjectCheck::Unsupported); }
-            targets.push((target,declaration.name_span));
+            let plan=&self.plans[group.ids[0]];
+            let module=project.modules.get(target.0).ok_or(ProjectCheck::Unsupported)?;
+            let Some(ScalarItem::Function(declaration))=module.items.get(target.1)
+                else {return Err(ProjectCheck::Unsupported);};
+            if &module.source!=plan.owner || !sources.contains(&plan.owner)
+                || plan.owner.project!=root.project || plan.owner.package!=root.package
+                || group.ids.iter().any(|&id| {
+                    let plan=&self.plans[id];
+                    plan.owner!=&module.source || (plan.source!=root && plan.source!=plan.owner)
+                })
+            {return Err(ProjectCheck::Unsupported);}
+            targets.push((target,plan.owner,declaration.name_span));
         }
-        let incoming = calls.owned_direct_startup_callable_uses(
-            root,None,targets.iter().map(|(_,span)|(root,*span)),None,
+        let incoming=calls.owned_startup_callable_uses_by_source(
+            root,&sources,targets.iter().map(|(_,source,span)|(*source,*span)),
+            None,None,&[],true,&[],&[],
         ).ok_or(ProjectCheck::Unsupported)?;
-        for (target,span) in targets {
-            let sites=incoming.get(&(root,span)).ok_or(ProjectCheck::Unsupported)?;
-            trace.enroll_proof_sites(target,failure_search::StartupProofRole::Aggregate,sites)
+        for (target,owner,span) in targets {
+            let sites=incoming.get(&(owner,span)).ok_or(ProjectCheck::Unsupported)?;
+            trace.enroll_source_proof_sites(target,failure_search::StartupProofRole::Aggregate,sites.iter().copied())
                 .ok_or(ProjectCheck::Unsupported)?;
         }
         Ok(())

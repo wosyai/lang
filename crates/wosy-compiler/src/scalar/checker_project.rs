@@ -9074,8 +9074,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let watched_namespace_leaf=caller!=&owner.source && search.named_cross_source
                 && search.typed_named_call_stack && proof_site.is_some()
                 && self.observer.named_exact_watch(target).is_some_and(|watch|
-                    watch.qualified_leaf && watch.literal_leaf.is_none() && !watch.result_pair)
-                && qualified_integer_proof_leaf(body,expected)
+                    (watch.qualified_leaf && watch.literal_leaf.is_none() && !watch.result_pair
+                        && qualified_integer_proof_leaf(body,expected))
+                    || watch.literal_leaf.is_some_and(|leaf|leaf.ty()==expected && pure_literal_proof_leaf(body,leaf))
+                    || (watch.result_pair && pair_receivers.is_some() && pure_result_pair_proof(body)))
                 && completed_namespace_owner(caller,&owner.source,target.0,ordered.visits);
             let plain_scalar_wrapper = search.proof_free_scalar_initializers && caller == &owner.source
                 && closed_startup_qualified_scalar_wrapper(body, &owner.source);
@@ -20818,8 +20820,11 @@ fn run_private_typed_result_catalog(
     let mut observer=MainFlowProofObserver::from_prepared_plan(
         scope,root,first,prepare_ordered_public_observation(first,Some(&catalog))?,
     );
+    let startup_count=project.initialization_order.len();
+    if startup_count>1 {observer.enroll_qualified(scope,root,startup_count,first)?;}
     for plan in rest {
         observer.insert(scope,false,plan,prepare_ordered_public_observation(plan,Some(&catalog))?);
+        if startup_count>1 {observer.enroll_qualified(scope,root,startup_count,plan)?;}
     }
     observer.finish_plans(&owner.prepared,scope)?;
     catalog_composition::run_capped_typed(owner, scope, cap, NamedOrderedEvidence { observed:observer }, plans, arrays)
@@ -20977,13 +20982,13 @@ fn run_private_named_after_startup(
         let typed_owner=&plan.typed.target.source;
         let qualified_leaf=qualified && expected.is_none() && !has_dormant && proof_source==root
             && ordinals.contains_key(typed_owner) && typed_owner.project==root.project
-            && typed_owner.package==root.package && plan.has_no_authored_steps()
-            && qualified_integer_proof_leaf(body,plan.typed.result_type);
+            && typed_owner.package==root.package
+            && (closed_capped_value_proof(&plan)
+                || (plan.has_no_authored_steps() && qualified_integer_proof_leaf(body,plan.typed.result_type)));
         if project.modules.get(plan.target.0).map(|module| &module.source) != Some(typed_owner)
             || (typed_owner!=proof_source && !qualified_leaf)
             || !(is_integer_type(plan.typed.result_type)
-                || (!qualified && !has_dormant && expected.is_none()
-                    && closed_capped_value_proof(&plan)))
+                || (!has_dormant && expected.is_none() && closed_capped_value_proof(&plan)))
             || !body.checker_pure_calling_frame()
             || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
             || body.contextual_formal().is_some() || !plan.function.generic_parameters.is_empty()
@@ -21045,10 +21050,12 @@ fn run_private_named_after_startup(
                     plan.typed.body,plan.typed.result_type)
                     || (qualified_integer_proof_leaf(plan.typed.body,plan.typed.result_type)
                         && closed_literal_proof_body(plan.typed.body)))));
-    let exact_qualified_catalog = qualified && !foreign_catalog && arrays.is_empty()
-        && plans.iter().any(|plan|&plan.typed.target.source!=plan.proof_source)
-        && plans.iter().all(|plan| plan.proof_source==root && plan.has_no_authored_steps()
-            && qualified_integer_proof_leaf(plan.typed.body,plan.typed.result_type))
+    let exact_qualified_catalog = qualified && !foreign_catalog
+        && plans.iter().any(|plan|&plan.typed.target.source!=root)
+        && plans.iter().all(|plan| (plan.proof_source==root || plan.proof_source==&plan.typed.target.source)
+            && plan.typed.target.source.project==root.project && plan.typed.target.source.package==root.package
+            && (closed_capped_value_proof(plan) || (plan.has_no_authored_steps()
+                && qualified_integer_proof_leaf(plan.typed.body,plan.typed.result_type))))
         && package_obligation_roots(&owner.prepared,ScalarCheckerScope::CurrentPackage,startup_count,root)?.1.is_empty();
     if !has_dormant && expected.is_none() && ranked.is_none()
         && ((!qualified && (closed_value_catalog || exact_integer_catalog || exact_case_catalog || exact_citation_catalog))

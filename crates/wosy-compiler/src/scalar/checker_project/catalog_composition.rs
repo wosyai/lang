@@ -234,7 +234,7 @@ fn run_capped_typed_walk<E: OrderedRunEvidence>(
     let startup_count=project.initialization_order.len();
     trace.named_cross_source=startup_count>1;
     if let Some(arrays) = arrays {
-        arrays.enroll_local_capped_startup(project, calls, root, &mut trace)?;
+        arrays.enroll_typed_capped_startup(project, calls, root, &mut trace)?;
         trace.retain_typed_boundary_walk();
     }
     let mut effects=OrderedFailures { startup_search:Some(Rc::new(RefCell::new(trace))),..OrderedFailures::default() };
