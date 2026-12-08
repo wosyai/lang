@@ -121,7 +121,7 @@ impl<'a> Machine<'a> {
         };
         if row.symbolic_order() && !body.assignments.is_empty() {return None;}
         if symbolic && body.assignments.is_empty() && roots.parameters>1
-            && !body.structure.checker_ordinary_integer_comparisons.is_empty()
+            && has_typed_lexical_order(&body.structure)
         {
             row.allow_wide_order=true;
             roots.ordinary_comparison_work.get_or_insert(0);
@@ -375,7 +375,11 @@ pub(in super::super) fn drive_finite_history<'p>(
                 continue;
             }
             if let Some(row) = cursor.path.0.get(pending.row) {
-                if row.symbolic_order() && !matches!(pending.effect,ExactCallEffect::Unit(_)) {return None;}
+                if row.symbolic_order() && !matches!(pending.effect,ExactCallEffect::Unit(_))
+                    && !matches!((pending.effect,signature.parameters.as_slice()),
+                        (ExactCallEffect::Scalar {binding:Some(_),ty,..},[input])
+                            if is_integer_type(ty) && is_integer_type(input))
+                {return None;}
                 if pending.route.is_none() {
                     pending.route = Some(resolve(target,body,site,signature)?);
                 }
@@ -577,6 +581,9 @@ pub(in super::super) fn drive_finite_history<'p>(
                 let boolean = cursor.tail == Some(&ScalarType::Bool);
                 let independent = cursor.discards_symbolic_integer_return();
                 let requirements=super::super::checker_project::closed_projected_integer_requirement_body(body);
+                let computed_contract=inputs.len()==1
+                    && (requirements || cursor.roots.projected_history_prunes.is_some())
+                    && !body.structure.checker_integer_final_operations.is_empty();
                 let progress = if independent {
                     // The shared history already suspends unresolved bound
                     // calls. A ready receipt must not re-enter exact suspension.
@@ -584,7 +591,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                 } else if boolean {
                     cursor.advance::<true>(body, None, false, false, false, true, &mut sink)
                 } else if requirements || cursor.roots.projected_history_prunes.is_some() {
-                    cursor.advance::<true>(body, None, false, false, false, false, &mut sink)
+                    cursor.advance::<true>(body, None, false, computed_contract, computed_contract, false, &mut sink)
                 } else if cursor.roots.projected_scalar_local_write {
                     cursor.advance::<false>(body, None, false, false, false, true, &mut sink)
                 } else {

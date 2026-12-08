@@ -2752,6 +2752,8 @@ struct IntegerRoots<'a> {
     #[cfg(feature = "internal-checker")]
     exact_returning_local_writes: bool,
     #[cfg(feature = "internal-checker")]
+    exact_unary_contract_arithmetic: bool,
+    #[cfg(feature = "internal-checker")]
     projected_narrow_integer: bool,
     #[cfg(feature = "internal-checker")]
     projected_history_prunes: Option<std::cell::RefCell<Vec<Rc<IntegerSet>>>>,
@@ -7818,7 +7820,7 @@ fn grouped_entry<'a>(roots:&mut IntegerRoots<'a>, body:&'a FunctionCallSites,
     // same grouped cursor that owns both arms in a nested provider.
     roots.resumable_group_terminal = true;
     row.allow_wide_order = roots.parameters > 1
-        && !body.structure.checker_ordinary_integer_comparisons.is_empty();
+        && has_typed_lexical_order(&body.structure);
     let captures=&body.boundary.checker_group_entry_captures;
     if captures.is_empty() {return Some(());}
     let mut entry=(0..roots.parameters).collect::<Vec<_>>();
@@ -10315,6 +10317,22 @@ pub(super) fn exact_startup_contextual_boolean_atom(
 }
 
 #[cfg(feature = "internal-checker")]
+fn has_typed_lexical_order(structure:&OccurrenceStructure) -> bool {
+    use super::reference::CheckerOrdinaryBoolean as Boolean;
+    if !structure.checker_ordinary_integer_comparisons.is_empty() {return true;}
+    let mut pending=structure.checker_ordinary_booleans.values().collect::<Vec<_>>();
+    while let Some(node)=pending.pop() {
+        match node {
+            Boolean::Lexical(_)=>return true,
+            Boolean::Not(child)=>pending.push(child),
+            Boolean::And(children)|Boolean::Or(children)=>pending.extend(children.iter()),
+            _=>{},
+        }
+    }
+    false
+}
+
+#[cfg(feature = "internal-checker")]
 pub(super) fn call_free_history_boolean(condition: &super::reference::CheckerOrdinaryBoolean) -> bool {
     call_free_history_boolean_with_difference(condition, false)
 }
@@ -11761,7 +11779,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 #[cfg(feature = "internal-checker")]
                 if let Some(target) = computed_returns.as_deref_mut() {
-                    if roots.exact_returning_local_writes && roots.projected_entry_axis.is_none()
+                    if (roots.exact_returning_local_writes || roots.exact_unary_contract_arithmetic)
+                        && roots.projected_entry_axis.is_none()
                         && !roots.named_pair_rectangles && roots.independent_product.is_none()
                     {
                         if let Some(recipe) = structure.checker_exact_integer_values.get(&slot.expression) {
@@ -11935,6 +11954,32 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 };
                 #[cfg(not(feature = "internal-checker"))]
                 let exact_boolean = None;
+                #[cfg(feature = "internal-checker")]
+                if let Some(complete)=discarded_return.as_deref_mut().filter(|_| is_integer_type(ty)) {
+                    if let Some((operator,[left,right]))=structure.checker_integer_final_operations.get(&slot.expression) {
+                        let checked_operand=|operand:&OccurrenceOrdinal| {
+                            if structure.checked_types.expressions.get(operand)!=Some(ty)
+                                || structure.checker_contextual_occurrences.contains(operand) {return None;}
+                            if let Some(value)=structure.checker_integer_literals.get(operand) {
+                                return Some((Some(value),None));
+                            }
+                            let PlainNameIdentity::Lexical(binding)=calls.prepared_plain_name(*operand)? else {return None;};
+                            let (axis,actual)=roots.lookup(binding)?;
+                            (actual==ty).then_some((None,Some(axis)))
+                        };
+                        let operands=[checked_operand(left)?,checked_operand(right)?];
+                        let operation=AuthoredIntegerOperation::checked(operator)?;
+                        let (min,max)=super::typecheck::integer_bounds(ty)?;
+                        let work=roots.ordinary_local_work.get_or_insert(0);
+                        for row in &path.0 {
+                            charge_call_work(work,row.len().saturating_add(1))?;
+                            compute_row_integer_operation(row,operation,operands[0],operands[1],&min,&max)?;
+                        }
+                        *complete=true;
+                        roots.truncate(depth);
+                        return Some(IntegerControl::Returned);
+                    }
+                }
                 let value = if let Some(value) = plain_typed_return(calls, &slot, ty, roots).or(exact_boolean) {
                     value
                 } else if Authored::ENABLED && tail.is_some() {
@@ -13679,8 +13724,12 @@ fn append_unary_history_return(
             rows.append_local(IntegerSet::singleton(&literal));
             rows
         };
+        let mut propagated=Vec::new();
+        for row in returned.0 {
+            propagated.extend(row.normalize_orders(&[],&mut work)?.0);
+        }
         tracker.work.set(work);
-        for mut row in returned.0 {
+        for mut row in propagated {
             tracker.resume_history(&mut row, &steps)?;
             let returned = tracker.boundary(span, true);
             tracker.append(&mut row, returned);
@@ -14552,16 +14601,27 @@ impl<'a> ExactCallCursor<'a> {
         #[cfg(feature = "internal-checker")]
         let projected_return = projected_return || self.roots.independent_product.is_some();
         #[cfg(feature = "internal-checker")]
-        let exact_mutated_return = self.roots.exact_returning_local_writes && !projected_return
-            && self.discarded_return.is_none() && COLLECT;
+        let exact_mutated_return = {
+            self.roots.exact_unary_contract_arithmetic=COLLECT && !projected_return
+                && self.discarded_return.is_none()
+                && !calls.structure.checker_integer_final_operations.is_empty()
+                && super::checker_project::closed_projected_integer_narrow_body(calls);
+            (self.roots.exact_returning_local_writes || self.roots.exact_unary_contract_arithmetic)
+                && !projected_return && self.discarded_return.is_none() && COLLECT
+        };
         #[cfg(not(feature = "internal-checker"))]
         let exact_mutated_return = false;
+        #[cfg(feature = "internal-checker")]
+        let exact_contract_enabled = self.roots.exact_unary_contract_arithmetic;
+        #[cfg(not(feature = "internal-checker"))]
+        let exact_contract_enabled = false;
         let control = drive_integer_block::<false, COLLECT, _, true>(
             calls, &mut self.roots, &mut self.block, self.tail, returns, &mut handle_call,
             &mut Some(&mut failures), &mut imports, (), suspend_integer,
             (projected_return || exact_mutated_return).then_some(&mut self.return_capture_work),
-            (suspend_integer && self.tail.is_some_and(is_integer_type)
-                && ((allow_ordinary_computed_returns && projected_return) || exact_mutated_return))
+            (self.tail.is_some_and(is_integer_type)
+                && ((suspend_integer && allow_ordinary_computed_returns && projected_return)
+                    || (exact_mutated_return && (suspend_integer || exact_contract_enabled))))
                 .then_some(&mut self.computed_returns),
             self.discarded_return.as_mut(),
         )?;

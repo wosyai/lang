@@ -18528,15 +18528,17 @@ pub(super) fn closed_grouped_requirements(body: &FunctionCallSites) -> bool {
             matches!(body.structure.checker_branches.get(condition),
                 Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
                 || body.structure.checker_ordinary_integer_comparisons.contains_key(condition)
-                || (body.boundary.parameters.len()==1 && body.structure.checker_ordinary_booleans.get(condition)
-                    .is_some_and(super::checker_flow::call_free_history_boolean))
+                || body.structure.checker_ordinary_booleans.get(condition)
+                    .is_some_and(super::checker_flow::call_free_history_boolean)
         })
         && body.boundary.parameters.iter().all(|formal| is_integer_type(&formal.ty))
         // A primitive typed order is cut into exact joint rows. Keep every
         // resulting pair of narrowed entry domains as one return receipt.
         && (body.boundary.parameters.len()==1 || body.structure.checker_directives.iter().all(|(site,directive)|
             matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
-                || body.structure.checker_ordinary_integer_comparisons.contains_key(site)))
+                || body.structure.checker_ordinary_integer_comparisons.contains_key(site)
+                || body.structure.checker_ordinary_booleans.get(site)
+                    .is_some_and(super::checker_flow::call_free_history_boolean)))
         && body.boundary.results.iter().all(|slot| is_integer_type(&slot.ty) || slot.ty == ScalarType::Bool)
         && witness_history_directives_projection(body,true,false,false,true)
 }
