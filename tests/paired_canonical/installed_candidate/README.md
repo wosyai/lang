@@ -388,3 +388,11 @@ local SQLite catalog. A changed source revision, parser policy, or local
 generation cannot qualify. The direct production-path fixture verifies both
 files on Native64 and WASIp1, from an empty daemon graph, without changing
 the local SQLite bytes or inventing a Build source acknowledgement.
+
+A cold configured Check now selects its own current semantic snapshot after
+validating that its settled authored roster still matches the workspace.
+Check acknowledges only the shared source preparation and publishes the
+Check projection. It never creates a Build projection or final executable.
+After daemon cache loss it replays the previously acknowledged source and
+restores a Check-only snapshot. Direct fixtures exercise Native64 and WASIp1,
+package quota, dependency ordering, and the real declared WASI comptime runner.

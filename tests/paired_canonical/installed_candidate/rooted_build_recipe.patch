@@ -6413,10 +6413,10 @@ index 0000000..f9d3703
 +}
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..61461f9
+index 0000000..625a311
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2147 @@
+@@ -0,0 +1,2157 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -7136,8 +7136,12 @@ index 0000000..61461f9
 +            public_check(&root, &replacement, &storage, &runtime, image);
 +            assert_eq!(RECOVERED_AUTHORED_CSTS.with(std::cell::Cell::get), before + 2);
 +            assert_eq!(fs::read(root.join(".wosy/cst/nodes.sqlite")).unwrap(), bytes_before);
-+            assert!(replacement.snapshot(staged.root).unwrap().is_none(),
-+                "Check authored recovery must not invent a Build source acknowledgement");
++            let (selected, profile, semantic) = client.capture_current_semantic_selection().unwrap().unwrap();
++            assert_eq!(selected.selection().root, staged.root);
++            assert!(replacement.installed_check_authored_files(selected.selection(), &profile, semantic).unwrap().is_some());
++            assert!(!replacement.verified_installed_build_snapshot(selected.selection(), &profile, semantic).unwrap(),
++                "recovering a shared authored root is not a Build result");
++            assert!(!root.join(".wosy/artifacts").exists());
 +            drop(storage);
 +            runtime.block_on(Arc::into_inner(replacement).unwrap().close()).unwrap();
 +        }
@@ -7193,7 +7197,13 @@ index 0000000..61461f9
 +            public_check(&root, &store, &worker, &runtime, image);
 +            public_check(&root, &store, &worker, &runtime, image);
 +            assert!(!root.join(".wosy/incremental-daemon").exists());
-+            assert!(!root.join(".wosy/client.sqlite").exists());
++            use wosy_cli::{source_recovery::ClientSourceLimits, source_state::SqliteSourceState};
++            let mut client = SqliteSourceState::open(&root,
++                ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX }).unwrap();
++            let (selected, profile, semantic) = client.capture_current_semantic_selection().unwrap().unwrap();
++            assert!(store.installed_check_authored_files(selected.selection(), &profile, semantic).unwrap().is_some());
++            assert!(!store.verified_installed_build_snapshot(selected.selection(), &profile, semantic).unwrap());
++            assert!(!root.join(".wosy/artifacts").exists());
 +            sources.push(source);
 +        }
 +        for source in sources {
@@ -12814,10 +12824,10 @@ index 6c812bf..0e7b2d6 100644
 +
 diff --git b/crates/wosy-cli/src/semantic_check_owner.rs b/crates/wosy-cli/src/semantic_check_owner.rs
 new file mode 100644
-index 0000000..963b0d3
+index 0000000..f51e305
 --- /dev/null
 +++ b/crates/wosy-cli/src/semantic_check_owner.rs
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,163 @@
 +//! Bind published canonical Check results to an admitted source selection.
 +//! This never opens backend code generation, a builder or a runtime phase.
 +use crate::{local_build_daemon::SourceStoreCustody, project_sources::LiveSourceReader, semantic_worktree,
@@ -12863,16 +12873,13 @@ index 0000000..963b0d3
 +    root: &Path, target: &str, profile: &str, receipt: NodeId, custody: &SourceStoreCustody,
 +    typed: Option<wosy_protocol::TypedCheckInputAuthority>, graph: &SourceStore, storage: &SourceStorageWorker,
 +) -> Result<bool> {
-+    let database = root.join(".wosy/client.sqlite");
-+    match std::fs::symlink_metadata(&database) {
-+        Ok(metadata) if metadata.is_file() => (),
-+        Ok(_) => return Err("canonical Check state is not owned by its workspace".into()),
-+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-+        Err(error) => return Err(error.into()),
-+    }
 +    custody.verify_project(root)?;
++    let project = root.to_str().ok_or("canonical Check project path is not UTF-8")?;
++    let files = graph.canonical_check_source_files(project, target, profile, receipt)?;
++    if !check_files_still_live(&files)? { return Ok(false); }
 +    let mut state = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })?;
-+    let Some(source) = state.capture_acknowledged_source(target)? else { return Ok(false); };
++    let Some(source) = acknowledge_check_source(&mut state, project, target, typed.as_ref(), graph, storage).await?
++        else { return Ok(false); };
 +    let selection = source.selection();
 +    let scope = SemanticSnapshotScope {
 +        authored: selection.root, project: selection.project.clone(),
@@ -12925,6 +12932,64 @@ index 0000000..963b0d3
 +        eprintln!("cache: semantic snapshot selected; could not finish obsolete-root collection: {error}");
 +    }
 +    Ok(true)
++}
++
++
++/// Prepare only canonical source structure. No Build projection, LLVM, or
++/// external builder is necessary for an independent Check snapshot.
++async fn acknowledge_check_source(
++    state: &mut SqliteSourceState, project: &str, target: &str,
++    typed: Option<&wosy_protocol::TypedCheckInputAuthority>, graph: &SourceStore, storage: &SourceStorageWorker,
++) -> Result<Option<crate::source_state::AcknowledgedSourceGeneration>> {
++    use crate::source_state::ReplaySource;
++    use wosy_daemon::{BaseCstAdmissionLimits, SourceReconciliation};
++    use wosy_protocol::BuildSourceSelection;
++    let limits = BaseCstAdmissionLimits { records: usize::MAX, record_bytes: usize::MAX,
++        graph_edges: usize::MAX, expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX,
++        cst_depth: usize::MAX, authored_bytes: usize::MAX };
++    if typed.is_some_and(|input| input.project != project || input.target != target) {
++        return Ok(None);
++    }
++    let prepared = state.stage_local_proposal_with_authored_reader(target, graph)?;
++    if typed.is_some_and(|input| input.source_root != prepared.root) {
++        if let Some(pending) = prepared.pending { state.abandon(target, pending)?; }
++        return Ok(None);
++    }
++    let selected = BuildSourceSelection { project: project.to_owned(), target: target.to_owned(), root: prepared.root };
++    if let Some(attempt) = prepared.pending {
++        let publish = async {
++            let proposal = state.replay(target, ReplaySource::Pending)?.ok_or("Check source proposal disappeared")?;
++            if proposal.attempt != Some(attempt) || proposal.source.root != prepared.root {
++                return Err("Check source proposal changed during preparation".into());
++            }
++            Ok(storage.reconcile_acknowledged_source(selected.clone(), Some(proposal.source.delta), limits).await?)
++        }.await;
++        match publish {
++            Ok(SourceReconciliation::Known { root } | SourceReconciliation::Restored { root, .. }) if root == prepared.root => {
++                if !state.acknowledge(target, attempt)? { return Ok(None); }
++            }
++            other => {
++                state.abandon(target, attempt)?;
++                match other {
++                    Err(error) => return Err(error),
++                    Ok(_) => return Err("Check source publication did not acknowledge the exact proposal".into()),
++                }
++            }
++        }
++    } else {
++        match storage.reconcile_acknowledged_source(selected.clone(), None, limits).await? {
++            SourceReconciliation::Known { root } if root == prepared.root => (),
++            SourceReconciliation::ReplayRequired { root } if root == prepared.root => {
++                let replay = state.replay_acknowledged_source(&selected)?.ok_or("Check source acknowledgment disappeared")?;
++                if !matches!(storage.reconcile_acknowledged_source(selected.clone(), Some(replay.source.delta), limits).await?,
++                    SourceReconciliation::Known { root } | SourceReconciliation::Restored { root, .. } if root == prepared.root) {
++                    return Err("Check source replay did not restore the selected root".into());
++                }
++            }
++            _ => return Err("Check source store returned a different root".into()),
++        }
++    }
++    Ok(state.capture_acknowledged_source(target)?.filter(|current| current.selection() == &selected))
 +}
 diff --git b/crates/wosy-cli/src/semantic_pin_delivery.rs b/crates/wosy-cli/src/semantic_pin_delivery.rs
 new file mode 100644
@@ -26466,10 +26531,10 @@ index a05f946..ac7b0a8 100644
          static NEXT: AtomicUsize = AtomicUsize::new(0);
 diff --git b/crates/wosy-daemon/src/canonical_check_selection.rs b/crates/wosy-daemon/src/canonical_check_selection.rs
 new file mode 100644
-index 0000000..977d13d
+index 0000000..57c82ae
 --- /dev/null
 +++ b/crates/wosy-daemon/src/canonical_check_selection.rs
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,147 @@
 +//! A selected Check owns its admitted source files and confirmed results.
 +//! This root is not a Build selection or a cached command report.
 +use serde::{Deserialize, Serialize};
@@ -26522,6 +26587,26 @@ index 0000000..977d13d
 +    let id = Node::id(&node.encode());
 +    semantic_snapshot::intern(tx, id, node)?;
 +    Ok(id)
++}
++
++impl super::SourceStore {
++    /// Verify the exact settled compiler's authorized file roster before
++    /// attempting any source-only client publication.
++    pub fn canonical_check_source_files(
++        &self, project: &str, target: &str, profile: &str, receipt: NodeId,
++    ) -> Result<Vec<wosy_protocol::FileEntry>> {
++        let tx = self.tree.begin_with_mode(surrealkv::Mode::ReadOnly)?;
++        let proof = read_expected(&tx, receipt, Kind::SemanticCheckSelection)?;
++        let basis = SelectionBasis::decode(&proof.data).ok_or("canonical Check has no exact selected scope")?;
++        if (&*basis.project, &*basis.target, &*basis.profile) != (project, target, profile) {
++            return Err("canonical Check source receipt belongs to another selection".into());
++        }
++        let files = read_expected(&tx, proof.children[0], Kind::CheckSelectionFiles)?;
++        files.children.into_iter().map(|id| {
++            let node = read_expected(&tx, id, Kind::File)?;
++            Ok(wosy_protocol::FileEntry::from_node(id, node)?)
++        }).collect()
++    }
 +}
 +
 +impl SourceStorageWorker {
@@ -31612,10 +31697,18 @@ index 56bd171..ffec67a 100644
  }
  
 diff --git a/crates/wosy-daemon/src/source_reconciliation.rs b/crates/wosy-daemon/src/source_reconciliation.rs
-index ee6b19f..7b71d9f 100644
+index ee6b19f..d363c37 100644
 --- a/crates/wosy-daemon/src/source_reconciliation.rs
 +++ b/crates/wosy-daemon/src/source_reconciliation.rs
-@@ -39,6 +39,31 @@ impl SourceStorageWorker {
+@@ -32,13 +32,38 @@ impl SourceStorageWorker {
+     pub async fn reconcile_acknowledged_source(
+         &self, selected: BuildSourceSelection, replay: Option<Delta>, limits: BaseCstAdmissionLimits,
+     ) -> Result<SourceReconciliation> {
+-        let slot = self.try_slot()?;
++        let slot = self.foreground_slot(None).await?;
+         self.spawn_reserved_query(slot, None, move |worker| async move {
+             reconcile_on_worker(&worker, Arc::new(selected), replay, limits).await
+         }).await?
      }
  }
  
