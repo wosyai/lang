@@ -196,7 +196,13 @@ impl CrossingRegion {
     pub(super) fn project_two_visible_groups(
         &self,row:&IntegerRow,facts:&[Fact],aliases:&HashMap<usize,usize>,work:&mut usize,
     )->Option<Option<Vec<Fact>>> {
-        let Self::Pair(pair)=self else {return Some(None);};
+        let pair=match self {
+            Self::Pair(pair)=>pair,
+            Self::Group{indices,order}=>{
+                let selected=indices.iter().map(|&index|facts.get(index)).collect::<Option<Vec<_>>>()?;
+                return order.project_complete_groups(row,&selected,aliases,work);
+            }
+        };
         let left=facts.get(pair.left)?;
         let right=facts.get(pair.right)?;
         let cut=&pair.cut;

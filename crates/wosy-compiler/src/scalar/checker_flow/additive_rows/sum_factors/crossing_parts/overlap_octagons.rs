@@ -109,6 +109,49 @@ impl Overlap {
         Some(true)
     }
 
+    pub(super) fn project_complete_groups(
+        &self,row:&IntegerRow,facts:&[&Fact],aliases:&HashMap<usize,usize>,work:&mut usize,
+    )->Option<Option<Vec<Fact>>> {
+        let seen=|basis:&[(usize,bool)]| basis.iter().any(|(axis,_)|aliases.contains_key(axis));
+        let complete=|basis:&[(usize,bool)]| basis.iter().all(|(axis,_)|aliases.contains_key(axis));
+        if self.groups.iter().any(|basis|seen(basis)&&!complete(basis)) {return Some(None);}
+        let zero=BigInt::default();
+        let selected=self.groups.iter().enumerate().filter(|(_,basis)|complete(basis))
+            .map(|(slot,_)|(slot,slot,&zero)).collect::<Vec<_>>();
+        if selected.len()<2 {return Some(None);}
+        let mut result=None;
+        let mut incompatible=false;
+        self.visit(row,facts,work,|proof,work| {
+            let hull=proof.hull();
+            let mut projected=Vec::new();
+            for &(index,_,_) in &selected {
+                let (low,high)=hull.get(index)?.clone();
+                projected.push(canonical_fact(self.groups.get(index)?.clone(),IntegerSet::closed_interval(low,high)?)?);
+            }
+            for relation in proof.project(&selected,work)? {
+                let [(a,neg_a),(b,neg_b)]=relation.sum_terms();
+                let mut terms=Vec::new();
+                let mut min=BigInt::default();
+                for (group,negative) in [(a,neg_a),(b,neg_b)] {
+                    let basis=self.groups.get(group)?;
+                    charge_call_work(work,basis.len().saturating_add(1))?;
+                    terms.extend(basis.iter().map(|&(axis,sign)|(axis,sign^negative)));
+                    let (lo,hi)=hull.get(group)?;
+                    min+=if negative {-hi} else {lo.clone()};
+                }
+                projected.push(canonical_fact(terms,IntegerSet::closed_interval(min,relation.limit)?)?);
+            }
+            if result.as_ref().is_some_and(|previous|previous!=&projected) {
+                // One row stores one closed region, never the union's hull.
+                incompatible=true;
+                return Some(true);
+            }
+            result=Some(projected);
+            Some(false)
+        })?;
+        Some(if incompatible {None} else {result})
+    }
+
     pub(super) fn partial_group(
         &self,row:&IntegerRow,facts:&[&Fact],aliases:&HashMap<usize,usize>,work:&mut usize,
     )->Option<(Vec<(usize,bool)>,IntegerSet)> {
