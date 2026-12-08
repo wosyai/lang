@@ -97,10 +97,10 @@ index 6a1a461..35fba06 100644
  [dev-dependencies]
  tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "time"] }
 diff --git a/crates/wosy-cli/examples/comptime_fragment.rs b/crates/wosy-cli/examples/comptime_fragment.rs
-index e89fcdd..44c9b3f 100644
+index e89fcdd..5dd00dc 100644
 --- a/crates/wosy-cli/examples/comptime_fragment.rs
 +++ b/crates/wosy-cli/examples/comptime_fragment.rs
-@@ -86,9 +86,10 @@ fn fixture_observation(
+@@ -86,9 +86,11 @@ fn fixture_observation(
              ComptimeParameterOrigin::Profile => serde_json::json!(["profile"]),
              ComptimeParameterOrigin::Default { literal } => serde_json::json!(["default", literal]),
          };
@@ -108,6 +108,7 @@ index e89fcdd..44c9b3f 100644
 +        let value = match &read.resolved {
              ComptimeParameterValue::Boolean(value) => serde_json::json!(value),
              ComptimeParameterValue::Integer(value) => serde_json::json!(value),
++            ComptimeParameterValue::UnsignedInteger(value) => serde_json::json!(value),
 +            ComptimeParameterValue::Text(value) => serde_json::json!(value),
          };
          serde_json::json!([read.name, read.call, read.context, value, origin])
@@ -2466,7 +2467,7 @@ index 0000000..0a1c974
 +}
 diff --git a/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..d420304
+index 0000000..789a701
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
 @@ -0,0 +1,441 @@
@@ -2838,8 +2839,8 @@ index 0000000..d420304
 +        let configuration = NodeId(wosy_project::packages::compiler_source_configuration_identity(
 +            manifest, &captured.configuration.resolved_packages,
 +        )?);
-+        let values = session.check_comptime_embeddings(selected.target.clone(), selected.profile.clone(),
-+            request.result, configuration, limits, usize::MAX).await?
++        let values = session.check_comptime_embeddings_with_overrides(selected.target.clone(), selected.profile.clone(),
++            request.result, configuration, limits, usize::MAX, request.overrides).await?
 +            .ok_or("configured Check has no verified typed inputs for this result")?;
 +        captured.comptime = Some(values);
 +        Ok(())
@@ -3773,7 +3774,7 @@ index f3583a2..91bd971 100644
          concrete_values: captures, target: watched.target.clone(), profile: watched.profile.clone(), compiler_image,
          builder: hash("Wosy declared comptime builder v1", &tools.builder())?,
 diff --git a/crates/wosy-cli/src/comptime_fragment.rs b/crates/wosy-cli/src/comptime_fragment.rs
-index 409d794..e232da8 100644
+index 409d794..a749ce2 100644
 --- a/crates/wosy-cli/src/comptime_fragment.rs
 +++ b/crates/wosy-cli/src/comptime_fragment.rs
 @@ -148,7 +148,7 @@ fn observe(
@@ -3785,9 +3786,11 @@ index 409d794..e232da8 100644
      }).map_err(ClosedComptimePlanError::Fragment)?;
      let staging = if let Some(profile) = stage_profile {
          let configuration_identity = project_configuration_identity(document.raw().as_bytes(), &configuration)?;
-@@ -185,6 +185,7 @@ pub(crate) fn compiler_parameter(value: DeclaredComptimeParameter) -> ComptimePa
+@@ -184,7 +184,9 @@ fn load_single_entry(
+ pub(crate) fn compiler_parameter(value: DeclaredComptimeParameter) -> ComptimeParameter {
      match value {
          DeclaredComptimeParameter::Integer(value) => ComptimeParameter::Integer(value),
++        DeclaredComptimeParameter::UnsignedInteger(value) => ComptimeParameter::UnsignedInteger(value),
          DeclaredComptimeParameter::Boolean(value) => ComptimeParameter::Boolean(value),
 +        DeclaredComptimeParameter::Text(value) => ComptimeParameter::Text(value),
          DeclaredComptimeParameter::Other => ComptimeParameter::UnsupportedValue,
@@ -5845,10 +5848,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..72f5eb3
+index 0000000..3b7f98d
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1656 @@
+@@ -0,0 +1,1662 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -5895,14 +5898,15 @@ index 0000000..72f5eb3
 +}
 +
 +pub(crate) fn dispatch(target: Option<&str>, profile: &str, main_flow_only: bool,
-+                       limit: Option<NonZeroUsize>, dependencies: bool) -> Option<Result<u8, String>> {
++                       limit: Option<NonZeroUsize>, dependencies: bool,
++                       overrides: &wosy_project::ComptimeOverrides) -> Option<Result<u8, String>> {
 +    PACKAGED_OWNER_BLAKE3.map(|digest| {
-+        run_installed(digest, target, profile, CheckDemand { main_flow_only, limit, dependencies })
++        run_installed(digest, target, profile, CheckDemand { main_flow_only, limit, dependencies }, overrides)
 +    })
 +}
 +
 +#[cfg(not(target_os = "linux"))]
-+fn run_installed(_: &str, _: Option<&str>, _: &str, _: CheckDemand) -> Result<u8, String> {
++fn run_installed(_: &str, _: Option<&str>, _: &str, _: CheckDemand, _: &wosy_project::ComptimeOverrides) -> Result<u8, String> {
 +    Err("check: this binary has a packaged MainFlow owner but its platform cannot verify that installation".into())
 +}
 +
@@ -5936,7 +5940,8 @@ index 0000000..72f5eb3
 +pub(crate) mod retained_authored_client;
 +
 +#[cfg(target_os = "linux")]
-+fn run_installed(digest: &str, target: Option<&str>, profile: &str, demand: CheckDemand) -> Result<u8, String> {
++fn run_installed(digest: &str, target: Option<&str>, profile: &str, demand: CheckDemand,
++    overrides: &wosy_project::ComptimeOverrides) -> Result<u8, String> {
 +    use std::{fs::File, io::Write,
 +        os::fd::{AsRawFd, OwnedFd}, os::unix::net::UnixStream,
 +        path::Path, process::{Command, Stdio}};
@@ -5952,6 +5957,9 @@ index 0000000..72f5eb3
 +    }
 +
 +    let error = |message: &str| format!("check: installed MainFlow owner: {message}");
++    if !overrides.is_empty() && !retained_owner_selected() {
++        return Err(error("--param needs the retained typed evaluator owner"));
++    }
 +    let owner = open_packaged_owner(digest).map_err(|why| error(&why))?;
 +
 +    let current = std::env::current_dir().map_err(|e| error(&e.to_string()))?;
@@ -5977,7 +5985,7 @@ index 0000000..72f5eb3
 +            .map_err(|e| error(&e.to_string()))?;
 +        typed = runtime.block_on(async {
 +            let mut prepared = Vec::new();
-+            if let Some(cut) = retained_builder_client::prepare_check_comptime(&root, &target_name, profile).await? {
++            if let Some(cut) = retained_builder_client::prepare_check_comptime(&root, &target_name, profile, overrides).await? {
 +                prepared.push(cut);
 +            }
 +            for dependency in dependencies {
@@ -5987,6 +5995,7 @@ index 0000000..72f5eb3
 +                if dependency.git_checkout.is_some() { continue; }
 +                if let Some(cut) = retained_builder_client::prepare_check_comptime(
 +                    &dependency.project.root, &dependency.target, &dependency.profile,
++                    &wosy_project::ComptimeOverrides::default(),
 +                ).await? { prepared.push(cut); }
 +            }
 +            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(prepared)
@@ -6288,7 +6297,7 @@ index 0000000..72f5eb3
 +            let records = proposal.source.delta.nodes.iter().map(|(id, bytes)| Record { id: *id, bytes }).collect();
 +            let frame = wosy_protocol::encode_session_frame(&Replay { source: staged.root, records }).unwrap();
 +            let owner = crate::retained_build_exchange::replay_complete_base(
-+                root, "app", crate::retained_build_exchange::SelectedBuildOwner {
++                root, "app", crate::retained_build_exchange::SelectedBuildOwner { overrides: Default::default(),
 +                    source_root: staged.root, deadline_budget: std::time::Duration::from_secs(20), operation_sequence: 0, artifact_byte_budget: None
 +                }, store, &mut server,
 +            );
@@ -6397,7 +6406,7 @@ index 0000000..72f5eb3
 +                        let project = std::path::PathBuf::from(&selection.project);
 +                        completion = Some(tokio::spawn(async move {
 +                            crate::retained_build_exchange::select_ordinary_inputs(&project, "app", "dev",
-+                                crate::retained_build_exchange::SelectedBuildOwner {
++                                crate::retained_build_exchange::SelectedBuildOwner { overrides: Default::default(),
 +                                    source_root: selection.root, deadline_budget: budget, operation_sequence: 1, artifact_byte_budget: None
 +                                }, wosy_daemon::BaseCstAdmissionLimits {
 +                                    records: 100_000, record_bytes: 16 << 20, graph_edges: 100_000,
@@ -6443,7 +6452,7 @@ index 0000000..72f5eb3
 +            let (mut reader, mut writer) = tokio::io::duplex(64 << 10);
 +            let owner = async move {
 +                crate::retained_build_exchange::select_declared_inputs(
-+                    root, "app", "dev", crate::retained_build_exchange::SelectedBuildOwner {
++                    root, "app", "dev", crate::retained_build_exchange::SelectedBuildOwner { overrides: Default::default(),
 +                        source_root: selection, deadline_budget: std::time::Duration::from_secs(20),
 +                        operation_sequence: 7, artifact_byte_budget: Some(budget),
 +                    }, BaseCstAdmissionLimits {
@@ -7750,7 +7759,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..bd50e08 100644
+index 9974f86..2f66dd9 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -14,8 +14,6 @@ use std::io::{BufWriter, Write};
@@ -7803,7 +7812,25 @@ index 9974f86..bd50e08 100644
      Parse {
          target: Option<String>,
      },
-@@ -88,6 +102,14 @@ enum Command {
+@@ -57,6 +71,8 @@ enum Command {
+         target: Option<String>,
+         #[arg(long, default_value = "dev")]
+         profile: String,
++        #[arg(long = "param", value_name = "NAME=VALUE")]
++        params: Vec<String>,
+     },
+     /// Check the selected target and unused functions in the current package
+     #[cfg(feature = "internal-checker")]
+@@ -65,6 +81,8 @@ enum Command {
+         target: Option<String>,
+         #[arg(long, default_value = "dev")]
+         profile: String,
++        #[arg(long = "param", value_name = "NAME=VALUE")]
++        params: Vec<String>,
+         #[arg(long, help = "Check only the selected target's main flow")]
+         main_flow_only: bool,
+         #[arg(long, help = "Check the current package (the default scope)")]
+@@ -88,6 +106,14 @@ enum Command {
      },
  }
 
@@ -7818,7 +7845,7 @@ index 9974f86..bd50e08 100644
  #[derive(Subcommand)]
  enum DepCommand {
      /// Add a local package or resolve and lock a Git package
-@@ -105,6 +127,10 @@ enum DepCommand {
+@@ -105,6 +131,10 @@ enum DepCommand {
  }
 
  fn main() -> ExitCode {
@@ -7829,7 +7856,7 @@ index 9974f86..bd50e08 100644
      let arguments = Arguments::parse();
      match arguments.command {
          Command::Init => match env::current_dir()
-@@ -134,6 +160,14 @@ fn main() -> ExitCode {
+@@ -134,6 +164,14 @@ fn main() -> ExitCode {
                  }
              }
          }
@@ -7844,17 +7871,43 @@ index 9974f86..bd50e08 100644
          Command::Parse { target } => match parse_command(target.as_deref()) {
              Ok(valid) => {
                  if valid {
-@@ -166,15 +200,15 @@ fn main() -> ExitCode {
+@@ -147,7 +185,8 @@ fn main() -> ExitCode {
+                 ExitCode::from(1)
+             }
+         },
+-        Command::Build { target, profile } => match build_command(target.as_deref(), &profile) {
++        Command::Build { target, profile, params } => match command_parameters(&params)
++            .and_then(|overrides| build_command(target.as_deref(), &profile, &overrides)) {
+             Ok(()) => ExitCode::SUCCESS,
+             Err(error) => {
+                 eprintln!("wosy: {error}");
+@@ -157,7 +196,7 @@ fn main() -> ExitCode {
+         #[cfg(feature = "internal-checker")]
+         Command::Check {
+             target, profile, main_flow_only, dependencies,
+-            max_errors, all_errors,
++            max_errors, all_errors, params,
+             ..
+         } => {
+             // Clap rejects both scope flags. An omitted scope is exactly the explicit package scope.
+@@ -166,15 +205,21 @@ fn main() -> ExitCode {
              } else {
                  ScalarCheckerScope::CurrentPackage
              };
 -            let installed = if all_errors && main_flow_only && !dependencies {
 -                installed_main_flow::dispatch(target.as_deref(), &profile)
 -            } else { None };
+-            let result = if let Some(dispatched) = installed {
 +            let limit = (!all_errors)
 +                .then(|| max_errors.unwrap_or(std::num::NonZeroUsize::MIN));
-+            let installed = installed_main_flow::dispatch(target.as_deref(), &profile, main_flow_only, limit, dependencies);
-             let result = if let Some(dispatched) = installed {
++            let overrides = match command_parameters(&params) {
++                Ok(values) => values,
++                Err(error) => { eprintln!("wosy: {error}"); return ExitCode::from(2); }
++            };
++            let installed = installed_main_flow::dispatch(target.as_deref(), &profile, main_flow_only, limit, dependencies, &overrides);
++            let result = if !overrides.is_empty() && installed.is_none() {
++                Err("check: --param needs the packaged typed evaluator owner".to_owned())
++            } else if let Some(dispatched) = installed {
                  dispatched
              } else if all_errors {
                  check_command(target.as_deref(), &profile, scope, dependencies)
@@ -7864,7 +7917,7 @@ index 9974f86..bd50e08 100644
                  check_and_publish(scope, dependencies, Some(limit), |root| {
                      let load = if dependencies {
                          configured_check::check_targets_with_private_authored_limit
-@@ -220,7 +254,7 @@ fn dep_command(action: impl FnOnce(&std::path::Path) -> Result<(), String>) -> R
+@@ -220,7 +265,7 @@ fn dep_command(action: impl FnOnce(&std::path::Path) -> Result<(), String>) -> R
  fn parse_command(target: Option<&str>) -> Result<bool, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
@@ -7873,7 +7926,7 @@ index 9974f86..bd50e08 100644
      let source_path = project.source_path();
      let text = fs::read_to_string(&source_path)
          .map_err(|error| format!("failed to read {}: {error}", source_path.display()))?;
-@@ -236,7 +270,24 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -236,7 +281,24 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
          relative,
          revision,
      );
@@ -7898,7 +7951,7 @@ index 9974f86..bd50e08 100644
      persist_cst(
          &root,
          &fresh.result().source.revision,
-@@ -246,13 +297,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -246,13 +308,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
          result: fresh.into_result(),
          diagnostics,
      };
@@ -7913,10 +7966,11 @@ index 9974f86..bd50e08 100644
      render_diagnostics(
          &output.result.text,
          &output.diagnostics,
-@@ -261,6 +306,16 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -261,7 +317,42 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
      Ok(output.diagnostics.is_empty())
  }
 
+-fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
 +fn publish_parse(root: &std::path::Path, view: &wosy_compiler::CstPublication) -> Result<(), String> {
 +    let json = serialize_publication(view).map_err(|error| error.to_string())?;
 +    let output_path = root.join(".wosy/cst/current.json");
@@ -7927,10 +7981,36 @@ index 9974f86..bd50e08 100644
 +    Ok(())
 +}
 +
- fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
++#[test]
++fn build_and_check_parse_repeatable_command_overrides() {
++    for command in ["build", "check"] {
++        #[cfg(not(feature = "internal-checker"))]
++        if command == "check" { continue; }
++        let invocation=Arguments::try_parse_from(["wosy", command, "app", "--param", "std.test.mode=replay",
++            "--param", "number=-9"]).unwrap();
++        let params=match invocation.command {
++            Command::Build { params, .. } => params,
++            #[cfg(feature = "internal-checker")]
++            Command::Check { params, .. } => params,
++            _ => unreachable!(),
++        };
++        assert_eq!(params, ["std.test.mode=replay", "number=-9"]);
++        assert!(!command_parameters(&params).unwrap().is_empty());
++        assert!(command_parameters(&["same=1".into(), "same=2".into()]).is_err());
++    }
++}
++
++fn command_parameters(values: &[String]) -> Result<wosy_project::ComptimeOverrides, String> {
++    let mut overrides = wosy_project::ComptimeOverrides::default();
++    for value in values { overrides.insert(value)?; }
++    Ok(overrides)
++}
++
++fn build_command(target: Option<&str>, profile: &str, overrides: &wosy_project::ComptimeOverrides) -> Result<(), String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
-@@ -272,68 +327,72 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
+     let (configuration, document) = ProjectConfiguration::load_with_manifest(&root)?;
+@@ -272,68 +363,73 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
      let target_layout = artifact_profile.target_layout().map(scalar_target_layout)?;
      let configuration_identity = project_configuration_identity(document.raw().as_bytes(), &configuration)?;
      drop(document);
@@ -7955,8 +8035,9 @@ index 9974f86..bd50e08 100644
 +        .join(&target_name).join(profile).join(artifact_name));
 +    #[cfg(all(target_os = "linux", feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +    if installed_main_flow::retained_owner_selected() {
-+        return ordinary_incremental::build_from_retained_owner(&root, &target_name, profile, &paths);
++        return ordinary_incremental::build_from_retained_owner(&root, &target_name, profile, &paths, overrides);
 +    }
++    if !overrides.is_empty() { return Err("build: --param needs the packaged typed evaluator owner".into()); }
 +    // A no-comptime receipt predates selected-tool admission and cannot
 +    // skip a currently admissible configured evaluation.
 +    #[cfg(target_os = "linux")]
@@ -8058,7 +8139,7 @@ index 9974f86..bd50e08 100644
      Ok(())
  }
 
-@@ -365,62 +424,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
+@@ -365,62 +461,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
      Ok(writer.get_ref().identity.finalize().to_hex().to_string())
  }
 
@@ -8121,7 +8202,7 @@ index 9974f86..bd50e08 100644
  fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Result<u8, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
-@@ -432,11 +435,79 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -432,11 +472,79 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
      drop(document);
      let manifest_path =
          artifact_manifest_path(&root, &target_name, profile, &target_profile.main_artifact);
@@ -8202,7 +8283,7 @@ index 9974f86..bd50e08 100644
      let current_observations = manifest
          .source_observations
          .iter()
-@@ -473,16 +544,17 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -473,16 +581,17 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
          .runners
          .get(&artifact_profile.run_runner)
          .ok_or_else(|| format!("runner {} is missing", artifact_profile.run_runner))?;
@@ -8223,7 +8304,7 @@ index 9974f86..bd50e08 100644
          || identity.llvm_identity != llvm_identity()
          || identity.builder_toolchain_identity != builder.toolchain_identity
      {
-@@ -494,13 +566,27 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -494,13 +603,27 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              manifest.executable.display()
          ));
      }
@@ -8258,7 +8339,7 @@ index 9974f86..bd50e08 100644
  }
 
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -521,13 +607,36 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
+@@ -521,13 +644,36 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
  }
 
  mod canonical_loader;
@@ -8295,7 +8376,7 @@ index 9974f86..bd50e08 100644
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
 
-@@ -859,6 +968,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +1005,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -8325,7 +8406,7 @@ index 9974f86..bd50e08 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +998,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +1035,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -8338,7 +8419,7 @@ index 9974f86..bd50e08 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -941,75 +1077,7 @@ fn persist_fresh_cst(
+@@ -941,75 +1114,7 @@ fn persist_fresh_cst(
      root: &std::path::Path,
      fresh: &wosy_syntax::FreshParseResult,
  ) -> Result<(), String> {
@@ -8415,7 +8496,7 @@ index 9974f86..bd50e08 100644
  }
 
  #[cfg(test)]
-@@ -1186,11 +1254,21 @@ fn check_and_publish(
+@@ -1186,11 +1291,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -8440,7 +8521,7 @@ index 9974f86..bd50e08 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1278,7 @@ fn check_and_publish(
+@@ -1200,11 +1315,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -8453,7 +8534,7 @@ index 9974f86..bd50e08 100644
  }
 
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1217,31 +1291,7 @@ fn publish_configured_check_receipts(
+@@ -1217,31 +1328,7 @@ fn publish_configured_check_receipts(
  }
 
  #[cfg(feature = "internal-checker")]
@@ -8486,7 +8567,7 @@ index 9974f86..bd50e08 100644
 
  #[cfg(feature = "internal-checker")]
  fn publish_configured_check_receipts_with_limit(
-@@ -1307,378 +1357,6 @@ fn publish_configured_check_receipts_with_limit(
+@@ -1307,378 +1394,6 @@ fn publish_configured_check_receipts_with_limit(
      Ok(if authored_status != 0 { authored_status } else { u8::from(has_failure) })
  }
 
@@ -8865,7 +8946,7 @@ index 9974f86..bd50e08 100644
 
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1474,11 @@ mod routing_observations {
+@@ -1796,6 +1511,11 @@ mod routing_observations {
  mod tests {
      use super::*;
 
@@ -8877,7 +8958,7 @@ index 9974f86..bd50e08 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1572,33 @@ mod tests {
+@@ -1889,6 +1609,33 @@ mod tests {
          (project, configuration)
      }
 
@@ -8912,7 +8993,7 @@ index 9974f86..bd50e08 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..1ed3f3c 100644
+index 17d97ab..d73cb26 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,69 @@
@@ -9002,7 +9083,7 @@ index 17d97ab..1ed3f3c 100644
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +97,131 @@ mod linux {
+@@ -63,10 +97,134 @@ mod linux {
          let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
@@ -9037,6 +9118,9 @@ index 17d97ab..1ed3f3c 100644
 +        use wosy_daemon::BaseCstAdmissionLimits;
 +        if matches!(operation, Operation::DeclaredArtifactInputs | Operation::TypedComptimeInputs | Operation::TypedCheckPreparation) != selected.artifact_byte_budget.is_some() {
 +            return Err("artifact output budget does not match the selected Build operation".into());
++        }
++        if !selected.overrides.is_empty() && !matches!(operation, Operation::TypedComptimeInputs | Operation::TypedCheckPreparation) {
++            return Err("command parameters belong to a typed evaluator activation".into());
 +        }
 +        let limits = BaseCstAdmissionLimits {
 +            records: usize::MAX, record_bytes: usize::MAX, graph_edges: usize::MAX,
@@ -9137,7 +9221,7 @@ index 17d97ab..1ed3f3c 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..e0adc3c 100644
+index df9c9fd..cc3f277 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -9350,7 +9434,7 @@ index df9c9fd..e0adc3c 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,352 @@ pub(super) fn build(
+@@ -157,6 +222,353 @@ pub(super) fn build(
      Ok(())
  }
 
@@ -9372,6 +9456,7 @@ index df9c9fd..e0adc3c 100644
 +#[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +pub(super) fn build_from_retained_owner(
 +    root: &Path, target: &str, profile: &str, _ordinary_paths: &BuilderInputPaths,
++    overrides: &wosy_project::ComptimeOverrides,
 +) -> Result<(), String> {
 +    let _custody = SourceStoreCustody::try_acquire(root).map_err(|e| e.to_string())?
 +        .ok_or("another command is publishing this project's authored generation")?;
@@ -9403,7 +9488,7 @@ index df9c9fd..e0adc3c 100644
 +    let output = roster.output_dir();
 +    let typed = if wosy_project::SelectedComptimeTools::load(root, target, profile)?.is_some() {
 +        session.block_on(crate::installed_main_flow::retained_builder_client::plan_typed(
-+            &mut state, root, target, profile, &output, usize::MAX,
++            &mut state, root, target, profile, &output, usize::MAX, overrides,
 +        )).map_err(|error| error.to_string())?
 +    } else { None };
 +    if let Some(plan) = typed {
@@ -9703,7 +9788,7 @@ index df9c9fd..e0adc3c 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -346,6 +757,8 @@ pub(super) fn try_selected_comptime(
+@@ -346,6 +758,8 @@ pub(super) fn try_selected_comptime(
              let result = state.prepare_selected_typed_ordinary_inputs(&exact, target, profile, &store_path,
                  &paths.output, budget()).map_err(|error| error.to_string())?
                  .ok_or("selected project comptime did not produce a current builder input")?;
@@ -9712,7 +9797,7 @@ index df9c9fd..e0adc3c 100644
              (state, result)
          }
          Preparation::Finished(state, inputs) => (state, inputs),
-@@ -363,6 +776,58 @@ pub(super) fn try_selected_comptime(
+@@ -363,6 +777,58 @@ pub(super) fn try_selected_comptime(
          false, Some(compiler_partition))
  }
 
@@ -9771,7 +9856,7 @@ index df9c9fd..e0adc3c 100644
  fn publish_generation(
      root: &Path, profile: &str, ordinary_paths: &BuilderInputPaths,
      mut pending: PendingBuilderInputs, partition: Option<&[u8]>,
-@@ -382,7 +847,7 @@ fn publish_generation(
+@@ -382,7 +848,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -9780,7 +9865,7 @@ index df9c9fd..e0adc3c 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +864,10 @@ fn publish_generation(
+@@ -399,7 +865,10 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -9792,7 +9877,7 @@ index df9c9fd..e0adc3c 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +924,11 @@ fn selected_source(
+@@ -456,9 +925,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -9969,10 +10054,10 @@ index 0000000..0c55802
 +}
 diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
-index 0000000..ac4fe89
+index 0000000..cc71e99
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_build_exchange.rs
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,334 @@
 +//! Drive the existing rooted Build protocols on the one daemon graph.
 +//! This transport never calls an external builder or publishes a client file.
 +use std::{path::Path, time::{Duration, Instant}};
@@ -9990,6 +10075,8 @@ index 0000000..ac4fe89
 +    pub(super) deadline_budget: Duration,
 +    pub(super) operation_sequence: u64,
 +    pub(super) artifact_byte_budget: Option<usize>,
++    #[serde(default)]
++    pub(super) overrides: wosy_project::ComptimeOverrides,
 +}
 +
 +fn selected(root: &Path, target: &str, source_root: NodeId) -> Result<BuildSourceSelection> {
@@ -10077,7 +10164,7 @@ index 0000000..ac4fe89
 +    root: &Path, target: &str, profile: &str, activating: SelectedBuildOwner,
 +    limits: BaseCstAdmissionLimits, storage: &SourceStorageWorker, stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
 +) -> Result<()> {
-+    use super::typed_comptime_delivery::{replay_required, serve_typed, Scope};
++    use super::typed_comptime_delivery::{replay_required, serve_typed_with_overrides, Scope};
 +    use wosy_daemon::BuildSourceOpening;
 +    if profile.is_empty() { return Err("typed program has no selected profile".into()); }
 +    let budget = activating.artifact_byte_budget.ok_or("typed program has no selected IR/value budget")?;
@@ -10089,7 +10176,7 @@ index 0000000..ac4fe89
 +        match storage.open_recoverable_build_diagnostics(selection, None, limits, activating.deadline_budget).await? {
 +            BuildSourceOpening::Opened { session, .. } => {
 +                session.seed_verified_package_bases(root, limits).await?;
-+                serve_typed(stream, &session, scope, limits, budget, true).await
++                serve_typed_with_overrides(stream, &session, scope, limits, budget, true, activating.overrides).await
 +            },
 +            BuildSourceOpening::ReplayRequired { root } if root == scope.root =>
 +                replay_required(stream, scope).await,
@@ -10104,7 +10191,7 @@ index 0000000..ac4fe89
 +    limits: BaseCstAdmissionLimits, storage: &SourceStorageWorker,
 +    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
 +) -> Result<()> {
-+    use super::typed_comptime_delivery::{replay_required, serve_typed_check_preparation, Scope};
++    use super::typed_comptime_delivery::{replay_required, serve_typed_check_preparation_with_overrides, Scope};
 +    use wosy_daemon::BuildSourceOpening;
 +    let budget = activating.artifact_byte_budget.ok_or("typed Check has no selected preparation budget")?;
 +    let selection = selected(root, target, activating.source_root)?;
@@ -10114,7 +10201,7 @@ index 0000000..ac4fe89
 +    tokio::time::timeout_at(deadline, async {
 +        match storage.open_recoverable_build_diagnostics(selection, None, limits, activating.deadline_budget).await? {
 +            BuildSourceOpening::Opened { session, .. } =>
-+                serve_typed_check_preparation(stream, &session, scope, limits, budget).await,
++                serve_typed_check_preparation_with_overrides(stream, &session, scope, limits, budget, activating.overrides).await,
 +            BuildSourceOpening::ReplayRequired { root } if root == scope.root =>
 +                replay_required(stream, scope).await,
 +            _ => Err("typed Check could not acquire the selected source".into()),
@@ -10307,10 +10394,10 @@ index 0000000..ac4fe89
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..4d2b34b
+index 0000000..bbfb93b
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,540 @@
+@@ -0,0 +1,546 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -10366,21 +10453,23 @@ index 0000000..4d2b34b
 +/// Activate a framed rooted Build operation after verifying the same
 +/// installed companion inode as Parse and Check, without a side process.
 +#[derive(Clone, Copy)]
-+pub(super) enum BuildCommand { PrepareDelta, Replay, Inputs, DeclaredInputs { max_bytes: usize }, TypedInputs { max_bytes: usize }, TypedCheckPreparation { max_bytes: usize } }
++pub(super) enum BuildCommand<'a> { PrepareDelta, Replay, Inputs, DeclaredInputs { max_bytes: usize }, TypedInputs { max_bytes: usize, overrides: &'a wosy_project::ComptimeOverrides }, TypedCheckPreparation { max_bytes: usize, overrides: &'a wosy_project::ComptimeOverrides } }
 +
 +pub(super) async fn activate(
 +    owner: File, selected: BuildSourceSelection, profile: &str, lifetime: Duration,
-+    operation_sequence: u64, mode: BuildCommand,
++    operation_sequence: u64, mode: BuildCommand<'_>,
 +) -> Result<tokio::net::UnixStream> {
 +    use serde::Serialize;
 +    use std::io::{BufRead, BufReader, Write};
 +    #[derive(Serialize)]
-+    struct Activation {
++    struct Activation<'a> {
 +        source_root: wosy_protocol::NodeId,
 +        deadline_budget: Duration,
 +        operation_sequence: u64,
 +        #[serde(skip_serializing_if = "Option::is_none")]
 +        artifact_byte_budget: Option<usize>,
++        #[serde(skip_serializing_if = "Option::is_none")]
++        overrides: Option<&'a wosy_project::ComptimeOverrides>,
 +    }
 +    #[derive(Serialize)]
 +    struct Begin<'a> {
@@ -10391,7 +10480,7 @@ index 0000000..4d2b34b
 +        profile: &'a str,
 +        demand: super::CheckDemand,
 +        provider_blake3: String,
-+        selected_build: Activation,
++        selected_build: Activation<'a>,
 +    }
 +    let mut channel = super::retained_daemon_client::connect(&owner)?;
 +    channel.set_read_timeout(Some(lifetime))?;
@@ -10413,8 +10502,12 @@ index 0000000..4d2b34b
 +        selected_build: Activation {
 +            source_root: selected.root, deadline_budget: lifetime, operation_sequence,
 +            artifact_byte_budget: match mode {
-+                BuildCommand::DeclaredInputs { max_bytes } | BuildCommand::TypedInputs { max_bytes }
-+                    | BuildCommand::TypedCheckPreparation { max_bytes } => Some(max_bytes),
++                BuildCommand::DeclaredInputs { max_bytes } | BuildCommand::TypedInputs { max_bytes, .. }
++                    | BuildCommand::TypedCheckPreparation { max_bytes, .. } => Some(max_bytes),
++                _ => None,
++            },
++            overrides: match mode {
++                BuildCommand::TypedInputs { overrides, .. } | BuildCommand::TypedCheckPreparation { overrides, .. } if !overrides.is_empty() => Some(overrides),
 +                _ => None,
 +            },
 +        },
@@ -10437,7 +10530,7 @@ index 0000000..4d2b34b
 +/// Start the exact typed evaluator exchange with the authenticated owner.
 +pub(super) async fn typed_inputs<Demand, Execute, Execution>(
 +    owner: File, selected: BuildSourceSelection, profile: &str, lifetime: Duration, sequence: u64,
-+    max_bytes: usize, demand: Demand, execute: Execute,
++    max_bytes: usize, overrides: &wosy_project::ComptimeOverrides, demand: Demand, execute: Execute,
 +) -> Result<crate::typed_comptime_delivery::Output>
 +where
 +    Demand: FnOnce(&wosy_daemon::RootedTypedEvaluatorOffer) -> Result<Vec<Option<wosy_protocol::NodeId>>>,
@@ -10447,7 +10540,7 @@ index 0000000..4d2b34b
 +    let deadline = tokio::time::Instant::now().checked_add(lifetime).ok_or("typed Build deadline overflow")?;
 +    let scope = crate::typed_comptime_delivery::Scope { root: selected.root, profile: profile.to_owned(), sequence };
 +    tokio::time::timeout_at(deadline, async {
-+        let mut wire = activate(owner, selected, profile, lifetime, sequence, BuildCommand::TypedInputs { max_bytes }).await?;
++        let mut wire = activate(owner, selected, profile, lifetime, sequence, BuildCommand::TypedInputs { max_bytes, overrides }).await?;
 +        crate::typed_comptime_delivery::receive_typed_candidates(&mut wire, scope, max_bytes, demand, execute).await
 +    }).await?
 +}
@@ -10583,7 +10676,7 @@ index 0000000..4d2b34b
 +
 +pub(crate) async fn plan_typed(
 +    state: &mut SqliteSourceState, root: &std::path::Path, target: &str, profile: &str,
-+    scratch: &std::path::Path, max_bytes: usize,
++    scratch: &std::path::Path, max_bytes: usize, overrides: &wosy_project::ComptimeOverrides,
 +) -> Result<Option<TypedBuildPlan>> {
 +    use crate::typed_comptime_delivery::Output;
 +    use std::io::{Seek, SeekFrom};
@@ -10605,14 +10698,14 @@ index 0000000..4d2b34b
 +        let selected = &source;
 +        let watch = ComptimeWatchLimits { entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX };
 +        let demand = |offer: &wosy_daemon::RootedTypedEvaluatorOffer| {
-+            wosy_cli::typed_comptime_execution::selected_typed_candidate_keys(selected, offer, profile, compiler_image, watch)
++            wosy_cli::typed_comptime_execution::selected_typed_candidate_keys_with_overrides(selected, offer, profile, compiler_image, watch, overrides)
 +        };
 +        let projection = typed_inputs(owner.try_clone()?, source.selection().clone(), profile,
-+            deadline.saturating_duration_since(std::time::Instant::now()), sequence, max_bytes, demand,
++            deadline.saturating_duration_since(std::time::Instant::now()), sequence, max_bytes, overrides, demand,
 +            move |offered, candidates| async move {
-+                let actual = wosy_cli::typed_comptime_execution::execute_selected_typed_offer_with_candidates(
++                let actual = wosy_cli::typed_comptime_execution::execute_selected_typed_offer_with_override_candidates(
 +                    local, selected, offered, profile, scratch, compiler_image, watch,
-+                    max_bytes, u64::MAX, max_bytes, Some(deadline), candidates,
++                    max_bytes, u64::MAX, max_bytes, Some(deadline), overrides, candidates,
 +                )?;
 +                *observed = Some(actual.observation);
 +                Ok(actual.terminals)
@@ -10645,7 +10738,7 @@ index 0000000..4d2b34b
 +/// this preparation returns only an exact typed input cut.
 +#[cfg(feature = "internal-checker")]
 +pub(super) async fn prepare_check_comptime(
-+    root: &std::path::Path, target: &str, profile: &str,
++    root: &std::path::Path, target: &str, profile: &str, overrides: &wosy_project::ComptimeOverrides,
 +) -> Result<Option<wosy_protocol::TypedCheckInputAuthority>> {
 +    use std::io::{Seek, SeekFrom};
 +    use wosy_cli::source_recovery::ClientSourceLimits;
@@ -10680,7 +10773,7 @@ index 0000000..4d2b34b
 +        sequence += 1;
 +        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
 +        let mut wire = activate(owner.try_clone()?, source.selection().clone(), profile, remaining,
-+            sequence, BuildCommand::TypedCheckPreparation { max_bytes }).await?;
++            sequence, BuildCommand::TypedCheckPreparation { max_bytes, overrides }).await?;
 +        let scope = Scope { root: source.selection().root, profile: profile.to_owned(), sequence };
 +        let mut evidence = None;
 +        let observed = &mut evidence;
@@ -10689,13 +10782,13 @@ index 0000000..4d2b34b
 +        let scratch_dir = scratch.output_dir();
 +        let watch = ComptimeWatchLimits { entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX };
 +        let demand = |offer: &wosy_daemon::RootedTypedEvaluatorOffer| {
-+            wosy_cli::typed_comptime_execution::selected_typed_candidate_keys(selected, offer, profile, compiler_image, watch)
++            wosy_cli::typed_comptime_execution::selected_typed_candidate_keys_with_overrides(selected, offer, profile, compiler_image, watch, overrides)
 +        };
 +        let projection = tokio::time::timeout(remaining, crate::typed_comptime_delivery::receive_typed_check_candidates(
 +            &mut wire, scope, max_bytes, demand, move |offer, candidates| async move {
-+                let actual = wosy_cli::typed_comptime_execution::execute_selected_typed_offer_with_candidates(
++                let actual = wosy_cli::typed_comptime_execution::execute_selected_typed_offer_with_override_candidates(
 +                    local, selected, offer, profile, scratch_dir, compiler_image, watch,
-+                    max_bytes, u64::MAX, max_bytes, Some(deadline), candidates,
++                    max_bytes, u64::MAX, max_bytes, Some(deadline), overrides, candidates,
 +                )?;
 +                *observed = Some(wosy_protocol::NodeId(actual.observation.result_root));
 +                Ok(actual.terminals)
@@ -10708,7 +10801,7 @@ index 0000000..4d2b34b
 +                { return Err("typed Check input receipt differs from its current source".into()); }
 +                return Ok(Some(wosy_protocol::TypedCheckInputAuthority {
 +                    project: source.selection().project.clone(), target: source.selection().target.clone(),
-+                    source_root: source.selection().root, profile: profile.to_owned(), result,
++                    source_root: source.selection().root, profile: profile.to_owned(), result, overrides: overrides.clone(),
 +                }));
 +            }
 +            TypedCheckOutput::ReplayRequired if !retry && evidence.is_none() => {
@@ -12041,10 +12134,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..4854470
+index 0000000..1a3bc33
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,1527 @@
+@@ -0,0 +1,1620 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -12378,11 +12471,21 @@ index 0000000..4854470
 +    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), owner: &wosy_daemon::BuildDiagnosticSession<'_>,
 +    scope: Scope, limits: wosy_daemon::BaseCstAdmissionLimits, budget: usize, require_fresh_receipt: bool,
 +) -> Result<()> {
++    serve_typed_with_overrides(wire, owner, scope, limits, budget, require_fresh_receipt,
++        wosy_project::ComptimeOverrides::default()).await
++}
++
++#[doc(hidden)]
++pub async fn serve_typed_with_overrides(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), owner: &wosy_daemon::BuildDiagnosticSession<'_>,
++    scope: Scope, limits: wosy_daemon::BaseCstAdmissionLimits, budget: usize, require_fresh_receipt: bool,
++    overrides: wosy_project::ComptimeOverrides,
++) -> Result<()> {
 +    let exchange = &mut *wire;
 +    let offered_any = std::sync::atomic::AtomicBool::new(false);
 +    let offered_flag = &offered_any;
 +    let active = scope.clone();
-+    let output = owner.run_rooted_typed_comptime(scope.profile.clone(), limits, budget, budget, move |offer| async move {
++    let output = owner.run_rooted_typed_comptime_with_overrides(scope.profile.clone(), limits, budget, budget, overrides, move |offer| async move {
 +        exchange_selected_evaluators(exchange, active, offer, owner, budget, require_fresh_receipt, offered_flag).await
 +    }).await?;
 +    if let Some(compiled) = output {
@@ -12643,13 +12746,24 @@ index 0000000..4854470
 +    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), owner: &wosy_daemon::BuildDiagnosticSession<'_>,
 +    scope: Scope, limits: wosy_daemon::BaseCstAdmissionLimits, budget: usize,
 +) -> Result<()> {
++    serve_typed_check_preparation_with_overrides(wire, owner, scope, limits, budget,
++        wosy_project::ComptimeOverrides::default()).await
++}
++
++#[cfg(feature = "internal-checker")]
++#[doc(hidden)]
++pub async fn serve_typed_check_preparation_with_overrides(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), owner: &wosy_daemon::BuildDiagnosticSession<'_>,
++    scope: Scope, limits: wosy_daemon::BaseCstAdmissionLimits, budget: usize,
++    overrides: wosy_project::ComptimeOverrides,
++) -> Result<()> {
 +    let active = scope.clone();
 +    let exchange = &mut *wire;
 +    let mut source = None;
 +    let confirmed = &mut source;
 +    let offered = std::sync::atomic::AtomicBool::new(false);
 +    let offered_flag = &offered;
-+    let checked = owner.retain_typed_inputs_for_configured_check(scope.profile.clone(), limits, budget,
++    let checked = owner.retain_typed_inputs_for_configured_check_with_overrides(scope.profile.clone(), limits, budget, overrides,
 +        move |offer| async move {
 +            let terminal = exchange_selected_evaluators(exchange, active, offer, owner, budget, true, offered_flag).await?;
 +            let members = terminal.sites.iter().map(|site| (site.site.clone(), site.shape,
@@ -12748,7 +12862,8 @@ index 0000000..4854470
 +    #[ignore = "requires the real clang, wasm-ld and Wasmtime toolchain"]
 +    async fn closed_wasi_comptime_reuses_exact_members_before_build_and_after_a_watch_change() -> Result<()> {
 +        use crate::{source_recovery::ClientSourceLimits, source_state::{ReplaySource, SqliteSourceState}};
-+        use crate::typed_comptime_execution::{execute_selected_typed_offer_with_candidates, selected_typed_candidate_keys};
++        use crate::typed_comptime_execution::{execute_selected_typed_offer_with_override_candidates,
++            selected_typed_candidate_keys_with_overrides};
 +        use std::{fs, num::NonZeroUsize, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 +        use wosy_project::packages::ComptimeWatchLimits;
 +        use std::os::unix::fs::DirBuilderExt;
@@ -12787,6 +12902,8 @@ index 0000000..4854470
 +default_target = "app"
 +[comments]
 +categories = []
++[params]
++fixture.value = 3
 +[builders.comptime]
 +command = ["./scripts/build-comptime-wasi"]
 +toolchain_identity = "fixture wasm toolchain"
@@ -12794,6 +12911,8 @@ index 0000000..4854470
 +command = ["./scripts/run-comptime-wasi"]
 +[targets.app]
 +root = "src/main.w"
++[targets.app.params]
++fixture.value = 5
 +[targets.app.artifacts.main]
 +artifact = "Main"
 +[targets.app.artifacts.main.profiles.dev]
@@ -12833,7 +12952,7 @@ index 0000000..4854470
 +        let worker = wosy_daemon::SourceStorageWorker::new(store.clone(), tokio::runtime::Handle::current(), one, one, one)?;
 +        let mut last = None;
 +        let mut last_keys = None;
-+        for (sequence, expected_reuse) in [(1, 0), (2, 2), (3, 1), (4, 1), (5, 1), (6, 1)] {
++        for (sequence, expected_reuse) in [(1, 0), (2, 2), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1), (8, 1), (9, 1), (10, 2), (11, 2)] {
 +            if sequence == 3 {
 +                fs::write(root.join("first.input"), "first changed")?;
 +                let latest = state.stage_local_proposal_with_authored_reader("app", store.as_ref())?;
@@ -12865,6 +12984,27 @@ index 0000000..4854470
 +                store.publish(current.root, &replay.source.delta).await?;
 +                assert!(state.acknowledge("app", pending)?);
 +            }
++            if (7..=8).contains(&sequence) {
++                let path = root.join("wosy.toml");
++                let previous = fs::read_to_string(&path)?;
++                let remove = if sequence == 7 { "\"fixture.value\" = 8\n" } else { "fixture.value = 5\n" };
++                assert!(previous.contains(remove));
++                fs::write(&path, previous.replace(remove, ""))?;
++                let current = state.stage_local_proposal_with_authored_reader("app", store.as_ref())?;
++                let pending = current.pending.ok_or("parameter scope removal did not alter configuration")?;
++                let replay = state.replay("app", ReplaySource::Pending)?.ok_or("changed parameter scope has no delta")?;
++                store.publish(current.root, &replay.source.delta).await?;
++                assert!(state.acknowledge("app", pending)?);
++            }
++            let mut overrides = wosy_project::ComptimeOverrides::default();
++            if (9..=10).contains(&sequence) {
++                let current = state.capture_acknowledged_source("app")?.ok_or("missing command input root")?;
++                let unmodified = state.stage_local_proposal_with_authored_reader("app", store.as_ref())?;
++                assert_eq!(unmodified.root, current.selection().root);
++                assert!(unmodified.pending.is_none(), "an override must not publish an authored delta");
++                overrides.insert("fixture.value=13")?;
++            }
++            if sequence == 10 { overrides.insert("unused=true")?; }
 +            let source = state.capture_acknowledged_source("app")?.ok_or("closed test lacks acknowledged source")?;
 +            let owner = worker.open_build_diagnostics(source.selection().clone(), Duration::from_secs(60)).await?
 +                .ok_or("cannot open the current closed tool source")?;
@@ -12877,23 +13017,25 @@ index 0000000..4854470
 +            // staging parent. The second invocation must skip both tools.
 +            let scratch = if sequence == 2 { root.join("no-staging-parent") } else { root.clone() };
 +            let demand = |offer: &RootedTypedEvaluatorOffer| {
-+                selected_typed_candidate_keys(selected, offer, "dev", image, watches)
++                selected_typed_candidate_keys_with_overrides(selected, offer, "dev", image, watches, &overrides)
 +            };
++            let invocation = overrides.clone();
 +            let execute = move |offer, candidates| async move {
-+                let evidence = execute_selected_typed_offer_with_candidates(local, selected, offer, "dev", &scratch, image, watches,
-+                    1 << 20, 1 << 20, 1 << 20, Some(std::time::Instant::now() + Duration::from_secs(40)), candidates)?;
++                let evidence = execute_selected_typed_offer_with_override_candidates(local, selected, offer, "dev", &scratch, image, watches,
++                    1 << 20, 1 << 20, 1 << 20, Some(std::time::Instant::now() + Duration::from_secs(40)), &invocation, candidates)?;
 +                assert_eq!(evidence.reused_evaluators, expected_reuse);
-+                assert_eq!(evidence.terminals.sites[0].stdout, if sequence >= 4 { b"8\n" } else { b"7\n" });
-+                assert_eq!(evidence.terminals.sites[1].stdout, if sequence == 6 { b"12\n".as_slice() } else { b"9\n".as_slice() });
++                let app_value: &[u8] = match sequence { 9..=10 => b"13\n", 8 | 11 => b"3\n", 7 => b"5\n", 4..=6 => b"8\n", _ => b"7\n" };
++                assert_eq!(evidence.terminals.sites[0].stdout, app_value);
++                assert_eq!(evidence.terminals.sites[1].stdout, if sequence >= 6 { b"12\n".as_slice() } else { b"9\n".as_slice() });
 +                let keys = evidence.observation.observed_evaluators.iter().map(|site| site.key).collect::<Vec<_>>();
 +                *slot = Some((evidence.result_root.identity(), keys));
 +                Ok(evidence.terminals)
 +            };
 +            let (mut server, mut client) = tokio::io::duplex(4096);
-+            let check_receipt = if sequence == 2 {
++            let check_receipt = if sequence == 2 || sequence == 10 {
 +                let (served, received) = tokio::time::timeout(Duration::from_secs(50), async {
 +                    tokio::join!(
-+                        serve_typed(&mut server, &owner, scope.clone(), limits, 1 << 20, true),
++                        serve_typed_with_overrides(&mut server, &owner, scope.clone(), limits, 1 << 20, true, overrides.clone()),
 +                        receive_typed_candidates(&mut client, scope, 1 << 20, demand, execute),
 +                    )
 +                }).await?;
@@ -12904,7 +13046,7 @@ index 0000000..4854470
 +            } else {
 +                let (served, received) = tokio::time::timeout(Duration::from_secs(50), async {
 +                    tokio::join!(
-+                        serve_typed_check_preparation(&mut server, &owner, scope.clone(), limits, 1 << 20),
++                        serve_typed_check_preparation_with_overrides(&mut server, &owner, scope.clone(), limits, 1 << 20, overrides.clone()),
 +                        receive_typed_check_candidates(&mut client, scope, 1 << 20, demand, execute),
 +                    )
 +                }).await?;
@@ -12914,14 +13056,14 @@ index 0000000..4854470
 +            };
 +            let (result, keys) = receipt.ok_or("missing closed tool result identity")?;
 +            if let Some(body) = check_receipt { assert_eq!(body.as_slice(), result.0); }
-+            if sequence == 2 {
++            if sequence == 2 || sequence == 10 {
 +                assert_eq!(Some(result), last);
 +                assert_eq!(Some(&keys), last_keys.as_ref());
 +            }
-+            if sequence >= 3 {
++            if sequence >= 3 && sequence != 10 {
 +                assert_ne!(Some(result), last);
 +                let before = last_keys.as_ref().ok_or("no prior evaluator keys")?;
-+                if sequence >= 5 {
++                if (5..=6).contains(&sequence) {
 +                    assert_eq!(keys[0], before[0]);
 +                    assert_ne!(keys[1], before[1]);
 +                } else {
@@ -13006,6 +13148,50 @@ index 0000000..4854470
 +            assert_eq!(run.stdout, expected);
 +            fs::remove_file(&module)?;
 +        }
++        Ok(())
++    }
++
++    #[test]
++    #[ignore = "requires the real clang, wasm-ld and Wasmtime toolchain"]
++    fn computed_wide_integer_boundaries_resume_canonical_compiler() -> Result<()> {
++        use std::{fs, process::Command, time::{SystemTime, UNIX_EPOCH}};
++        use wosy_syntax::SourceIdentity;
++        let source = SourceIdentity::new("wide".into(), "app".into(), "main.w".into(), "wide".into());
++        let entry = wosy_syntax::parse_with_snapshot(source.clone(), r#"%%start
++struct copy Pair { i64 low; u64 high; }
++Pair output = comptime selected {
++    i64 low = core.comp_param("low", -9223372036854775808);
++    u64 high = core.comp_param("high", 18446744073709551615);
++    { .low = low | 0; .high = high | 0; }
++};
++%%end
++"#.to_owned(), &[]);
++        let owner = wosy_compiler::prepare_wasip1_comptime_continuation_with_parameters(
++            vec![(entry, Vec::new())], vec![source.clone()], &source, "selected",
++            std::collections::BTreeMap::new(), 1 << 20, 128,
++        ).map_err(|error| format!("{error:?}"))?;
++        struct Temp(std::path::PathBuf);
++        impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
++        let temp = Temp(std::env::temp_dir().join(format!("wosy-wide-{}-{}", std::process::id(),
++            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())));
++        fs::create_dir(&temp.0)?;
++        let ir = temp.0.join("evaluator.ll");
++        let manifest = temp.0.join("manifest.json");
++        let wasm = temp.0.join("selected.wasm");
++        fs::write(temp.0.join("ordinary.py"), include_str!("../tests/fixtures/ordinary_wasip1_pair.py"))?;
++        fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"executable": wasm}))?)?;
++        fs::write(&ir, owner.evaluator().llvm().to_text())?;
++        let built = Command::new("python3").current_dir(&temp.0).args(["ordinary.py", "build"])
++            .arg(&ir).arg(&temp.0).arg(&manifest).output()?;
++        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
++        let run = Command::new("wasmtime").args(["run", "-C", "cache=n"]).arg(&wasm).output()?;
++        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
++        assert_eq!(run.stdout, b"[-9223372036854775808,18446744073709551615]\n");
++        assert!(owner.resume_stdout(b"[-9223372036854775809,18446744073709551615]\n", 128, None).is_err());
++        assert!(owner.resume_stdout(b"[-9223372036854775808,18446744073709551616]\n", 128, None).is_err());
++        let final_ir = owner.resume_stdout(&run.stdout, 128, None).map_err(|error| format!("{error:?}"))?.to_text();
++        assert!(final_ir.contains("i64 -9223372036854775808") && (final_ir.contains("i64 -1") || final_ir.contains("i64 18446744073709551615")));
++        assert!(!final_ir.contains("@fd_write"));
 +        Ok(())
 +    }
 +
@@ -13574,10 +13760,10 @@ index 0000000..4854470
 +}
 diff --git a/crates/wosy-cli/src/typed_comptime_execution.rs b/crates/wosy-cli/src/typed_comptime_execution.rs
 new file mode 100644
-index 0000000..e18e1c7
+index 0000000..b4ff86c
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_execution.rs
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,471 @@
 +//! Execute the configured tool pair for each authenticated daemon evaluator.
 +//! No parser or ordinary code generator runs in this client.
 +use std::{path::Path, time::Instant};
@@ -13585,7 +13771,7 @@ index 0000000..e18e1c7
 +use wosy_project::{
 +    ArtifactComptimeObservation, ArtifactComptimeSiteObservation, ObservedArtifactEvaluator,
 +    packages::{observe_configured_local_comptime_inputs, observe_effective_comptime_capabilities,
-+        execute_configured_typed_comptime_pair, OwnedConfiguredComptimeInputs, EffectiveComptimeCapabilities,
++        execute_configured_typed_comptime_pair_with_overrides, OwnedConfiguredComptimeInputs, EffectiveComptimeCapabilities,
 +        ComptimeWatchLimits, LocalComptimeInputScope, StreamedComptimeStageLimits,
 +        WatchRoot},
 +};
@@ -13733,6 +13919,7 @@ index 0000000..e18e1c7
 +    source: &AcknowledgedSourceGeneration, site: &RootedTypedEvaluatorInput,
 +    expected_profile: &str, compiler_image: NodeId, inputs: &OwnedConfiguredComptimeInputs,
 +    capabilities: &EffectiveComptimeCapabilities, observed_toolchain: Option<NodeId>,
++    overrides: &wosy_project::ComptimeOverrides,
 +) -> Result<wosy_protocol::ComptimeKey> {
 +    let tools = inputs.declarations().tools();
 +    let (_, builder) = tools.builder();
@@ -13744,13 +13931,13 @@ index 0000000..e18e1c7
 +            content: NodeId::parse_hex(&watch.revision.0)?,
 +        })
 +    }).collect::<Result<Vec<_>>>()?;
-+    let declared_parameters = inputs.declarations().parameter_values();
++    let declared_parameters = overrides.effective_runner_values(inputs.declarations().parameter_values())?;
 +    let relevant_parameters = observed_toolchain.map(|_| site.parameter_names.iter().filter_map(|name|
 +        declared_parameters.get(name).map(|value| (name, value))
 +    ).collect::<std::collections::BTreeMap<_, _>>());
 +    let parameter_identity = match relevant_parameters {
 +        Some(ref used) if !used.is_empty() => hash("Wosy selected comptime parameters v1", used)?,
-+        None if !declared_parameters.is_empty() => hash("Wosy selected comptime parameters v1", declared_parameters)?,
++        None if !declared_parameters.is_empty() => hash("Wosy selected comptime parameters v1", &declared_parameters)?,
 +        _ => hash("Wosy empty comptime parameters v1", &())?,
 +    };
 +    Ok(ComptimeInputs {
@@ -13773,6 +13960,15 @@ index 0000000..e18e1c7
 +    source: &AcknowledgedSourceGeneration, offer: &RootedTypedEvaluatorOffer,
 +    expected_profile: &str, compiler_image: NodeId, watch_limits: ComptimeWatchLimits,
 +) -> Result<Vec<Option<NodeId>>> {
++    selected_typed_candidate_keys_with_overrides(source, offer, expected_profile, compiler_image, watch_limits,
++        &wosy_project::ComptimeOverrides::default())
++}
++
++pub fn selected_typed_candidate_keys_with_overrides(
++    source: &AcknowledgedSourceGeneration, offer: &RootedTypedEvaluatorOffer,
++    expected_profile: &str, compiler_image: NodeId, watch_limits: ComptimeWatchLimits,
++    overrides: &wosy_project::ComptimeOverrides,
++) -> Result<Vec<Option<NodeId>>> {
 +    let selected = source.selection();
 +    if offer.root != selected.root || offer.target != selected.target || offer.profile != expected_profile {
 +        return Err("typed evaluator candidates do not match the selected input scope".into());
@@ -13786,7 +13982,7 @@ index 0000000..e18e1c7
 +    let Some(toolchain) = observe_closed_toolchain(project, &first, &capabilities) else { return Ok(Vec::new()); };
 +    offer.sites.iter().map(|site| -> Result<_> {
 +        let inputs = observe(site)?;
-+        Ok(Some(selected_key(source, site, expected_profile, compiler_image, &inputs, &capabilities, Some(toolchain))?.identity()))
++        Ok(Some(selected_key(source, site, expected_profile, compiler_image, &inputs, &capabilities, Some(toolchain), overrides)?.identity()))
 +    }).collect()
 +}
 +
@@ -13807,6 +14003,19 @@ index 0000000..e18e1c7
 +    private_parent: &Path, compiler_image: NodeId,
 +    watch_limits: ComptimeWatchLimits, max_ir: usize, max_module: u64, max_stdout: usize,
 +    deadline: Option<Instant>, candidates: Vec<Option<RetainedTypedEvaluatorCandidate>>,
++) -> Result<TypedToolEvidence> {
++    execute_selected_typed_offer_with_override_candidates(state, source, offer, expected_profile, private_parent,
++        compiler_image, watch_limits, max_ir, max_module, max_stdout, deadline,
++        &wosy_project::ComptimeOverrides::default(), candidates)
++}
++
++pub fn execute_selected_typed_offer_with_override_candidates(
++    state: &mut SqliteSourceState, source: &AcknowledgedSourceGeneration,
++    offer: RootedTypedEvaluatorOffer, expected_profile: &str,
++    private_parent: &Path, compiler_image: NodeId,
++    watch_limits: ComptimeWatchLimits, max_ir: usize, max_module: u64, max_stdout: usize,
++    deadline: Option<Instant>, overrides: &wosy_project::ComptimeOverrides,
++    candidates: Vec<Option<RetainedTypedEvaluatorCandidate>>,
 +) -> Result<TypedToolEvidence> {
 +    let selected = source.selection();
 +    if offer.root != selected.root || offer.target != selected.target || offer.profile != expected_profile || offer.sites.is_empty() {
@@ -13850,7 +14059,7 @@ index 0000000..e18e1c7
 +        let watch_scope = || LocalComptimeInputScope { target: &selected.target, profile: expected_profile,
 +            site: &site.site, watch_limits };
 +        let inputs = observe_configured_local_comptime_inputs(project, watch_scope(), offer.configuration.0)?;
-+        let key = selected_key(source, &site, expected_profile, compiler_image, &inputs, &capabilities, observed_toolchain)?;
++        let key = selected_key(source, &site, expected_profile, compiler_image, &inputs, &capabilities, observed_toolchain, overrides)?;
 +        let candidate = candidates.next().flatten();
 +        let candidate = candidate.filter(|candidate| {
 +            let size_ok = u64::try_from(candidate.module.len()).is_ok_and(|len| len <= max_module);
@@ -13863,11 +14072,11 @@ index 0000000..e18e1c7
 +            reused_evaluators += 1;
 +            (candidate.stdout, candidate.module)
 +        } else {
-+            let actual = execute_configured_typed_comptime_pair(project, watch_scope(), offer.configuration.0,
++            let actual = execute_configured_typed_comptime_pair_with_overrides(project, watch_scope(), offer.configuration.0,
 +                inputs.watches(), &capabilities, &site.ir,
 +                StreamedComptimeStageLimits { private_parent, aggregate_ir_bytes: max_ir,
 +                    module_bytes: max_module, stdout_bytes: max_stdout },
-+                deadline, &|| !still_live())?;
++                deadline, &|| !still_live(), overrides)?;
 +            if actual.ir().as_bytes() != &site.fragment.0 { return Err("typed evaluator tool receipt is from another fragment".into()); }
 +            (actual.runner().stdout().to_vec(), actual.verified_module_bytes()?)
 +        };
@@ -14439,6 +14648,96 @@ index e18d592..904aa2b 100644
  pub fn parse_source_with_snapshot(
      source: SourceIdentity,
      text: String,
+diff --git a/crates/wosy-compiler/src/llvm/comptime_stdout.rs b/crates/wosy-compiler/src/llvm/comptime_stdout.rs
+index 7015fdf..e4db439 100644
+--- a/crates/wosy-compiler/src/llvm/comptime_stdout.rs
++++ b/crates/wosy-compiler/src/llvm/comptime_stdout.rs
+@@ -48,7 +48,7 @@ impl Wasip1ComptimeOutput<'_> {
+
+ enum Wire {
+     Bool,
+-    Int { signed: bool },
++    Int { signed: bool, wide: bool },
+     Utf8 { data: u32, length: u32 },
+     Struct(Vec<(u32, usize)>),
+     Fixed { count: u32, stride: u32, element: usize },
+@@ -85,8 +85,10 @@ fn wire(
+         let (node, bound, minimum, size, done) = match task {
+             Task::Enter(kind) => match kind {
+                 ScalarType::Bool => (Wire::Bool, 5, 4, allocation(kind)?, None),
+-                ScalarType::I32 => (Wire::Int { signed: true }, 11, 1, allocation(kind)?, None),
+-                ScalarType::U32 => (Wire::Int { signed: false }, 10, 1, allocation(kind)?, None),
++                ScalarType::I32 => (Wire::Int { signed: true, wide: false }, 11, 1, allocation(kind)?, None),
++                ScalarType::U32 => (Wire::Int { signed: false, wide: false }, 10, 1, allocation(kind)?, None),
++                ScalarType::I64 => (Wire::Int { signed: true, wide: true }, 20, 1, allocation(kind)?, None),
++                ScalarType::U64 => (Wire::Int { signed: false, wide: true }, 20, 1, allocation(kind)?, None),
+                 ScalarType::Struct(id) => {
+                     match memo.get(id) {
+                         Some(Visit::Active) => return Err("cyclic comptime result layout".into()),
+@@ -109,7 +111,7 @@ fn wire(
+                     tasks.push(Task::Enter(element));
+                     continue;
+                 }
+-                _ => return Err("comptime WASI stdout bridge supports bool, i32, u32, std.utf8 and fixed aggregates of those values".into()),
++                _ => return Err("comptime WASI stdout bridge supports bool, i32, u32, i64, u64, std.utf8 and fixed aggregates of those values".into()),
+             },
+             Task::Struct(structure) => {
+                 let start = rows.len() - structure.fields.len();
+@@ -184,22 +186,25 @@ pub(super) fn emit<'ctx>(
+     let ptr = context.ptr_type(inkwell::AddressSpace::default());
+     let byte = context.i8_type();
+     let builder = context.create_builder();
++    let decimal_type = if wire.nodes.iter().any(|shape| matches!(shape, Wire::Int { wide: true, .. })) {
++        context.i64_type()
++    } else { word };
+     let decimal = module.add_function("__wosy_ct_decimal", context.void_type().fn_type(
+-        &[word.into(), ptr.into(), ptr.into()], false,
++        &[decimal_type.into(), ptr.into(), ptr.into()], false,
+     ), Some(Linkage::Internal));
+     let [number, buffer, cursor] = decimal.get_params()[..] else { unreachable!("compiler-defined decimal signature"); };
+     let (n, buffer, cursor) = (number.into_int_value(), buffer.into_pointer_value(), cursor.into_pointer_value());
+     builder.position_at_end(context.append_basic_block(decimal, "entry"));
+     let digits = Encoder { context, builder: &builder, function: decimal, decimal, quote: None, buffer, cursor, guarded };
+-    let ten = word.const_int(10, false);
++    let ten = decimal_type.const_int(10, false);
+     let quotient = ir!(builder.build_int_unsigned_div(n, ten, "quotient"));
+-    let more = ir!(builder.build_int_compare(IntPredicate::NE, quotient, word.const_zero(), "more"));
++    let more = ir!(builder.build_int_compare(IntPredicate::NE, quotient, decimal_type.const_zero(), "more"));
+     digits.then(more, || {
+         ir!(builder.build_call(decimal, &[quotient.into(), buffer.into(), cursor.into()], ""));
+         Ok(())
+     })?;
+     let remainder = ir!(builder.build_int_unsigned_rem(n, ten, "remainder"));
+-    let ascii = ir!(builder.build_int_add(remainder, word.const_int(b'0' as u64, false), "ascii"));
++    let ascii = ir!(builder.build_int_add(remainder, decimal_type.const_int(b'0' as u64, false), "ascii"));
+     digits.put(ir!(builder.build_int_truncate(ascii, byte, "digit")))?;
+     ir!(builder.build_return(None));
+     let quote = (!output.text_fields.is_empty()).then(||
+@@ -395,15 +400,19 @@ impl<'ctx> Encoder<'_, 'ctx> {
+                     self.then(condition, || b"true".iter().try_for_each(|&byte| self.constant(byte)))?;
+                     self.then(no, || b"false".iter().try_for_each(|&byte| self.constant(byte)))?;
+                 }
+-                Wire::Int { signed } => {
+-                    let mut value = self.load(from, self.context.i32_type())?;
++                Wire::Int { signed, wide } => {
++                    let ty = if *wide { self.context.i64_type() } else { self.context.i32_type() };
++                    let mut value = self.load(from, ty)?;
+                     if *signed {
+-                        let negative = ir!(b.build_int_compare(IntPredicate::SLT, value, self.word(0), "wire.negative"));
++                        let negative = ir!(b.build_int_compare(IntPredicate::SLT, value, ty.const_zero(), "wire.negative"));
+                         self.then(negative, || self.constant(b'-'))?;
+-                        // Unsigned magnitude, including i32::MIN; no nsw flag.
+-                        let negated = ir!(b.build_int_sub(self.word(0), value, "wire.magnitude"));
++                        // Decimal takes an unsigned magnitude, including
++                        // the most negative signed value without an nsw flag.
++                        let negated = ir!(b.build_int_sub(ty.const_zero(), value, "wire.magnitude"));
+                         value = ir!(b.build_select(negative, negated, value, "wire.absolute")).into_int_value();
+                     }
++                    let decimal_type = self.decimal.get_nth_param(0).expect("decimal number").into_int_value().get_type();
++                    if decimal_type != ty { value = ir!(b.build_int_z_extend(value, decimal_type, "wire.widen")); }
+                     ir!(b.build_call(self.decimal, &[value.into(), self.buffer.into(), self.cursor.into()], ""));
+                 }
+                 Wire::Utf8 { data, length } => {
 diff --git a/crates/wosy-compiler/src/llvm/expression.rs b/crates/wosy-compiler/src/llvm/expression.rs
 index 43a19cd..efb1eb8 100644
 --- a/crates/wosy-compiler/src/llvm/expression.rs
@@ -17098,8 +17397,43 @@ index ec8f8ca..9f05632 100644
          if !diagnostics.is_empty() { return Err(Refusal::OrdinaryDiagnostics(diagnostics)); }
          let mut body = derive_block(&site.block);
          if supported_type(&result_type) {
+diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout/literal.rs b/crates/wosy-compiler/src/scalar/comptime/stdout/literal.rs
+index 2a81090..37d78d6 100644
+--- a/crates/wosy-compiler/src/scalar/comptime/stdout/literal.rs
++++ b/crates/wosy-compiler/src/scalar/comptime/stdout/literal.rs
+@@ -11,6 +11,8 @@ enum LiteralItem {
+     Bool(bool),
+     I32(i32),
+     U32(u32),
++    I64(i64),
++    U64(u64),
+     Utf8(Vec<u8>),
+     Delimiter(u8),
+ }
+@@ -36,6 +38,12 @@ impl LiteralStdout {
+                     LiteralItem::I32(i32::try_from(-value).ok()?)
+                 }
+                 (Shape::U32, Expr::Integer { value, .. }) => LiteralItem::U32(u32::try_from(value).ok()?),
++                (Shape::I64, Expr::Integer { value, .. }) => LiteralItem::I64(i64::try_from(value).ok()?),
++                (Shape::I64, Expr::Unary { operator: UnaryOperator::Negate, operand, .. }) => {
++                    let Expr::Integer { value, .. } = operand.as_ref() else { return None; };
++                    LiteralItem::I64(i64::try_from(-value).ok()?)
++                }
++                (Shape::U64, Expr::Integer { value, .. }) => LiteralItem::U64(u64::try_from(value).ok()?),
+                 (Shape::Utf8, Expr::Utf8 { value, .. }) => LiteralItem::Utf8(value.clone()),
+                 (Shape::Array { element, .. }, Expr::ArrayLiteral { elements, .. }) => {
+                     tasks.push(Task::Delimiter(b']'));
+@@ -70,6 +78,8 @@ impl LiteralStdout {
+                 LiteralItem::Bool(false) => writer.write_all(b"false")?,
+                 LiteralItem::I32(value) => write!(writer, "{value}")?,
+                 LiteralItem::U32(value) => write!(writer, "{value}")?,
++                LiteralItem::I64(value) => write!(writer, "{value}")?,
++                LiteralItem::U64(value) => write!(writer, "{value}")?,
+                 LiteralItem::Utf8(text) => write_text(text, &mut writer)?,
+                 LiteralItem::Delimiter(byte) => writer.write_all(&[*byte])?,
+             }
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..c035648 100644
+index 2666134..7158076 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -17118,7 +17452,25 @@ index 2666134..c035648 100644
  }
 
  #[derive(Debug)]
-@@ -67,7 +68,7 @@ pub fn prepare_comptime_stdout(
+@@ -39,6 +40,8 @@ enum Shape {
+     Bool,
+     I32,
+     U32,
++    I64,
++    U64,
+     Utf8,
+     Array { count: usize, element: usize },
+     Struct(Vec<(Arc<str>, usize)>),
+@@ -50,6 +53,8 @@ impl Shape {
+             ScalarType::Bool => Some(Self::Bool),
+             ScalarType::I32 => Some(Self::I32),
+             ScalarType::U32 => Some(Self::U32),
++            ScalarType::I64 => Some(Self::I64),
++            ScalarType::U64 => Some(Self::U64),
+             _ => None,
+         }
+     }
+@@ -67,7 +72,7 @@ pub fn prepare_comptime_stdout(
      id: &str,
      layout: ScalarTargetLayout,
  ) -> Result<PreparedComptimeStdout, ClosedComptimeRejection> {
@@ -17127,7 +17479,7 @@ index 2666134..c035648 100644
  }
 
  /// The compiler-issued standalone evaluator and the stdout type from that
-@@ -119,6 +120,7 @@ pub struct PreparedWasip1ComptimeContinuation {
+@@ -119,6 +124,7 @@ pub struct PreparedWasip1ComptimeContinuation {
      sources: std::rc::Rc<[(FreshParseResult, Vec<ScalarNamespaceBinding>)]>,
      order: std::rc::Rc<[SourceIdentity]>,
      occurrence: OrdinaryOccurrence,
@@ -17135,7 +17487,7 @@ index 2666134..c035648 100644
  }
 
  struct OrdinaryOccurrence {
-@@ -126,12 +128,76 @@ struct OrdinaryOccurrence {
+@@ -126,12 +132,76 @@ struct OrdinaryOccurrence {
      initializer: CstNode,
  }
 
@@ -17213,7 +17565,7 @@ index 2666134..c035648 100644
              id, max_authored_source_bytes, max_stdout)
      }
 
-@@ -159,6 +225,123 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -159,6 +229,123 @@ impl PreparedWasip1ComptimeContinuation {
          terminals: &[(&Self, &[u8], usize)],
          exports: Option<&std::collections::BTreeMap<String, String>>,
      ) -> Result<LlvmPartition, ClosedComptimeRejection> {
@@ -17337,7 +17689,7 @@ index 2666134..c035648 100644
          use ClosedComptimeRejection as Error;
          let Some((basis, _, _)) = terminals.first() else { return Err(Error::InvalidParse); };
          let (entry, _) = basis.sources.first().ok_or(Error::InvalidParse)?;
-@@ -175,42 +358,33 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -175,42 +362,33 @@ impl PreparedWasip1ComptimeContinuation {
              {
                  return Err(Error::Emitter("typed terminals belong to different authored source graphs".into()));
              }
@@ -17395,7 +17747,7 @@ index 2666134..c035648 100644
  }
 
  /// Keep the exact selected CST handles used by the ordinary evaluator.
-@@ -222,25 +396,58 @@ pub fn prepare_wasip1_comptime_continuation(
+@@ -222,25 +400,58 @@ pub fn prepare_wasip1_comptime_continuation(
      max_authored_source_bytes: usize,
      max_stdout: usize,
  ) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
@@ -17458,7 +17810,7 @@ index 2666134..c035648 100644
      })
  }
 
-@@ -251,7 +458,7 @@ fn prepare_evaluator(
+@@ -251,7 +462,7 @@ fn prepare_evaluator(
      layout: ScalarTargetLayout,
      delivery: Delivery,
  ) -> Result<PreparedComptimeStdoutEvaluator, ClosedComptimeRejection> {
@@ -17467,7 +17819,7 @@ index 2666134..c035648 100644
      let llvm = llvm.ok_or_else(|| ClosedComptimeRejection::Emitter("prepared evaluator is missing".into()))?;
      Ok(PreparedComptimeStdoutEvaluator { output, llvm, layout })
  }
-@@ -270,6 +477,7 @@ fn prepare(
+@@ -270,6 +481,7 @@ fn prepare(
      layout: ScalarTargetLayout,
      delivery: Delivery,
      retain_occurrence: bool,
@@ -17475,7 +17827,7 @@ index 2666134..c035648 100644
  ) -> Result<(PreparedComptimeStdout, Option<LlvmPartition>, Option<OrdinaryOccurrence>), ClosedComptimeRejection> {
      use ClosedComptimeRejection as Error;
      let emit = !matches!(delivery, Delivery::Observe);
-@@ -297,7 +505,7 @@ fn prepare(
+@@ -297,7 +509,7 @@ fn prepare(
      if let Some((_, repeated)) = occurrences.next() { return Err(Error::RepeatedSite(qualify(repeated.span))); }
      let scope = qualify(site.span);
      let unsupported = |feature| Error::Unsupported { site: scope.clone(), feature };
@@ -17484,7 +17836,7 @@ index 2666134..c035648 100644
          .ok_or_else(|| unsupported("expected one explicit root binding"))?;
      for child in site.block.descendants() {
          match child.kind() {
-@@ -308,11 +516,16 @@ fn prepare(
+@@ -308,11 +520,16 @@ fn prepare(
              _ => {}
          }
      }
@@ -17505,7 +17857,7 @@ index 2666134..c035648 100644
      if block.final_expressions().count() != 1 || !matches!(block.items.last(), Some(ScalarBlockItem::Expression(_))) {
          return Err(unsupported("expected one final comptime value"));
      }
-@@ -324,17 +537,22 @@ fn prepare(
+@@ -324,17 +541,22 @@ fn prepare(
      let value = ScalarExpression::Block(block);
      let mut modules = sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
          let source = fresh.result().canonical_cst();
@@ -17532,7 +17884,7 @@ index 2666134..c035648 100644
              embeddings.extend(siblings.iter().map(|(site, expression, value)| EmbeddedComptimeExpression { site, expression, value }));
              derive_scalar_declarations_with_embeddings(source, &embeddings)
          } else {
-@@ -382,7 +600,7 @@ fn prepare(
+@@ -382,7 +604,7 @@ fn prepare(
                          },
                      },
                      parameters: Vec::new(), parameter_spans: Vec::new(), generic_parameters: Vec::new(),
@@ -17541,7 +17893,7 @@ index 2666134..c035648 100644
                  }));
              }
          }
-@@ -456,6 +674,7 @@ fn prepare(
+@@ -456,6 +678,7 @@ fn prepare(
      let occurrence = retain_occurrence.then_some(OrdinaryOccurrence { site: node, initializer });
      Ok((PreparedComptimeStdout { site: scope, result_type: result_type.clone(), shape, literal,
          captures: captures.into_iter().map(|capture| capture.value).collect(),
@@ -17549,7 +17901,7 @@ index 2666134..c035648 100644
      }, llvm, occurrence))
  }
 
-@@ -467,6 +686,50 @@ struct ClosedBodyFacts {
+@@ -467,6 +690,50 @@ struct ClosedBodyFacts {
      imports: BTreeSet<(String, String)>,
  }
 
@@ -17600,7 +17952,7 @@ index 2666134..c035648 100644
  fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<ClosedBodyFacts> {
      if body.unsafe_context { return None; }
      let (ScalarBlockItem::Expression(tail), locals) = body.items.split_last()? else { return None; };
-@@ -494,7 +757,12 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+@@ -494,7 +761,12 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
                  if audited_closed_unary(operator) ||
                     (*operator == UnaryOperator::Negate && matches!(operand.as_ref(), ScalarExpression::Integer { .. })) =>
                  values.push(operand),
@@ -17614,7 +17966,7 @@ index 2666134..c035648 100644
                  values.extend([left.as_ref(), right.as_ref()]),
              ScalarExpression::ArrayLiteral { elements, .. } => values.extend(elements.iter()),
              ScalarExpression::StructLiteral { fields, .. } => values.extend(fields.iter().map(|field| &field.value)),
-@@ -509,10 +777,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+@@ -509,10 +781,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
  #[derive(Debug)]
  struct ShapePlan {
      nodes: Vec<Shape>,
@@ -17644,7 +17996,7 @@ index 2666134..c035648 100644
  impl ShapePlan {
      fn scalar(shape: Shape) -> Self {
          Self { nodes: vec![shape], nominal: vec![None], root: 0 }
-@@ -524,7 +810,7 @@ impl ShapePlan {
+@@ -524,7 +814,7 @@ impl ShapePlan {
          fn length(out: &mut impl Write, value: usize) -> io::Result<()> {
              out.write_all(&(value as u64).to_le_bytes())
          }
@@ -17653,7 +18005,16 @@ index 2666134..c035648 100644
          length(out, self.nodes.len())?;
          length(out, self.root)?;
          for (shape, nominal) in self.nodes.iter().zip(&self.nominal) {
-@@ -604,7 +890,7 @@ fn shape_for<'a>(
+@@ -533,6 +823,8 @@ impl ShapePlan {
+                 Shape::Bool => out.write_all(b"b")?,
+                 Shape::I32 => out.write_all(b"i")?,
+                 Shape::U32 => out.write_all(b"u")?,
++                Shape::I64 => out.write_all(b"I")?,
++                Shape::U64 => out.write_all(b"U")?,
+                 Shape::Utf8 => out.write_all(b"t")?,
+                 Shape::Array { count, element } => {
+                     out.write_all(b"a")?;
+@@ -604,7 +896,7 @@ fn shape_for<'a>(
                                  if let Some(fields) = text_fields {
                                      fields.insert(id.clone(), [&data.id, &length.id]);
                                  }
@@ -17662,7 +18023,7 @@ index 2666134..c035648 100644
                              } else {
                                  memo.insert(&structure.id, Visit::Active);
                                  tasks.push(Task::Struct(structure));
-@@ -624,12 +910,12 @@ fn shape_for<'a>(
+@@ -624,12 +916,12 @@ fn shape_for<'a>(
                  let first = results.len().checked_sub(structure.fields.len())?;
                  let fields = structure.fields.iter().zip(results.drain(first..))
                      .map(|(field, index)| (Arc::from(field.name.as_str()), index)).collect();
@@ -17678,7 +18039,7 @@ index 2666134..c035648 100644
          nodes.push(shape);
          results.push(index);
      }
-@@ -662,6 +948,7 @@ impl PreparedComptimeStdout {
+@@ -662,6 +954,7 @@ impl PreparedComptimeStdout {
      pub fn site(&self) -> &SourceSpan { &self.site }
      pub fn result_type(&self) -> &ScalarType { &self.result_type }
      pub fn captured_scalars(&self) -> &[ComptimeCapturedScalar] { &self.captures }
@@ -17686,8 +18047,60 @@ index 2666134..c035648 100644
 
      /// Write the exact compiler-observed ordinary literal when the whole
      /// selected body is that value. A computed body still needs the evaluator.
+@@ -718,6 +1011,8 @@ enum DecodedItem {
+     Bool(bool),
+     I32(i32),
+     U32(u32),
++    I64(i64),
++    U64(u64),
+     Utf8(Vec<u8>),
+     EndCollection(usize),
+ }
+@@ -733,8 +1028,10 @@ impl DecodedRecord<'_> {
+         for item in self.items {
+             let value = match item {
+                 DecodedItem::Bool(value) => ScalarExpression::Boolean { value, span },
+-                DecodedItem::I32(value) => ScalarExpression::Integer { value: value.into(), span },
++                DecodedItem::I32(value) => super::signed_literal(value.into(), span),
+                 DecodedItem::U32(value) => ScalarExpression::Integer { value: value.into(), span },
++                DecodedItem::I64(value) => super::signed_literal(value, span),
++                DecodedItem::U64(value) => ScalarExpression::Integer { value: value.into(), span },
+                 DecodedItem::Utf8(value) => ScalarExpression::Utf8 { value, span },
+                 DecodedItem::EndCollection(index) => match &self.plan.nodes[index] {
+                     Shape::Array { count, .. } => {
+@@ -784,6 +1081,8 @@ fn decode<'plan>(shape: &'plan ShapePlan, stdout: &[u8], budget: usize) -> Resul
+                     }
+                     Shape::I32 => DecodedItem::I32(i32::try_from(parser.decimal(true)?).map_err(|_| Error::OutOfRange)?),
+                     Shape::U32 => DecodedItem::U32(u32::try_from(parser.decimal(false)?).map_err(|_| Error::OutOfRange)?),
++                    Shape::I64 => DecodedItem::I64(i64::try_from(parser.decimal(true)?).map_err(|_| Error::OutOfRange)?),
++                    Shape::U64 => DecodedItem::U64(u64::try_from(parser.decimal(false)?).map_err(|_| Error::OutOfRange)?),
+                     Shape::Utf8 => DecodedItem::Utf8(parser.text()?),
+                     Shape::Array { .. } | Shape::Struct(_) => {
+                         parser.eat(b"[")?;
+@@ -824,7 +1123,7 @@ impl Parser<'_> {
+         Ok(())
+     }
+
+-    fn decimal(&mut self, signed: bool) -> Result<i64, ComptimeStdoutError> {
++    fn decimal(&mut self, signed: bool) -> Result<i128, ComptimeStdoutError> {
+         use ComptimeStdoutError as Error;
+         let negative = signed && self.input.starts_with(b"-");
+         if negative { self.eat(b"-")?; }
+@@ -832,10 +1131,10 @@ impl Parser<'_> {
+         self.input = rest;
+         if first == b'0' && !negative { return Ok(0); }
+         if !(b'1'..=b'9').contains(&first) { return Err(Error::NonCanonical); }
+-        let mut value = i64::from(first - b'0');
++        let mut value = i128::from(first - b'0');
+         while let Some((&byte, tail)) = self.input.split_first() {
+             if !byte.is_ascii_digit() { break; }
+-            value = value.checked_mul(10).and_then(|v| v.checked_add(i64::from(byte - b'0')))
++            value = value.checked_mul(10).and_then(|v| v.checked_add(i128::from(byte - b'0')))
+                 .ok_or(Error::OutOfRange)?;
+             self.input = tail;
+         }
 diff --git a/crates/wosy-compiler/src/scalar/comptime.rs b/crates/wosy-compiler/src/scalar/comptime.rs
-index db278ae..3161410 100644
+index db278ae..680e5f1 100644
 --- a/crates/wosy-compiler/src/scalar/comptime.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime.rs
 @@ -1,6 +1,6 @@
@@ -17712,7 +18125,7 @@ index db278ae..3161410 100644
      PreparedComptimeStdout, PreparedComptimeStdoutEvaluator, PreparedWasip1ComptimeContinuation,
  };
  pub use direct::{prepare_exported_pair_wasip1, ExportedPairWasip1};
-@@ -35,10 +38,11 @@ pub use direct::{
+@@ -35,10 +38,12 @@ pub use direct::{
      PairStartupHopInput, PairStartupOccurrence, PairStartupSelector, StartupArgumentOrigin,
  };
 
@@ -17720,12 +18133,13 @@ index db278ae..3161410 100644
 +#[derive(Clone, Debug, Eq, PartialEq)]
  pub enum ComptimeParameter {
      Integer(i64),
++    UnsignedInteger(u64),
      Boolean(bool),
 +    Text(String),
      UnsupportedValue,
  }
 
-@@ -61,10 +65,11 @@ pub struct ComptimeParameterUse {
+@@ -61,10 +66,12 @@ pub struct ComptimeParameterUse {
      pub origin: ComptimeParameterOrigin,
  }
 
@@ -17733,12 +18147,13 @@ index db278ae..3161410 100644
 +#[derive(Clone, Debug, Eq, PartialEq)]
  pub enum ComptimeParameterValue {
      Integer(i64),
++    UnsignedInteger(u64),
      Boolean(bool),
 +    Text(String),
  }
 
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-@@ -190,7 +195,7 @@ fn with_closed_comptime_occurrence<R>(
+@@ -190,7 +197,7 @@ fn with_closed_comptime_occurrence<R>(
          }
      }
      let block_cst = CanonicalCstRoot::new(parsed.source.clone(), site.block.clone());
@@ -17747,7 +18162,7 @@ index db278ae..3161410 100644
      if !diagnostics.is_empty() { return Err(ClosedComptimeRejection::OrdinaryDiagnostics(diagnostics)); }
      let mut body = derive_block(&site.block);
      let parameter_uses = rewrite_body(&mut body, &result_type, &scope, &parameter)?;
-@@ -221,11 +226,12 @@ fn emit_closed_evaluator(
+@@ -221,11 +228,12 @@ fn emit_closed_evaluator(
              },
          },
          parameters: Vec::new(), parameter_spans: Vec::new(), generic_parameters: Vec::new(),
@@ -17761,7 +18176,7 @@ index db278ae..3161410 100644
      };
      let prepared = prepare_scalar_project(
          vec![(declarations, Vec::new())], vec![site.source.clone()],
-@@ -304,7 +310,6 @@ fn rewrite_body(
+@@ -304,7 +312,6 @@ fn rewrite_body(
      }
      if let Some(observed) = rewrite_parameter(final_value, result_type, scope, parameter)? {
          output.value = final_value.clone();
@@ -17769,7 +18184,7 @@ index db278ae..3161410 100644
          uses.push(observed);
      }
      output.ty = result_type.clone();
-@@ -331,29 +336,39 @@ fn rewrite_parameter(
+@@ -331,33 +338,69 @@ fn rewrite_parameter(
      let reject = |reason| ClosedComptimeRejection::Parameter { site: scope(span), name: name.into(), reason };
      // Validate the authored default even when the profile supplies a value.
      // It denotes an expression of the same contextual type, never a cast.
@@ -17779,22 +18194,37 @@ index db278ae..3161410 100644
 +        || matches!(expected, ScalarType::Qualified { member, .. } if member == "utf8");
      let default = match arguments.get(1) {
          None => None,
-         Some(ScalarExpression::Integer { value, span }) if integer_literal_fits_type(value, expected) =>
+-        Some(ScalarExpression::Integer { value, span }) if integer_literal_fits_type(value, expected) =>
 -            Some((ComptimeParameterValue::Integer(i64::try_from(value).expect("a supported scalar default fits i64")), *span)),
-+            Some((ComptimeParameterValue::Integer(i64::try_from(value)
-+                .map_err(|_| reject(ComptimeParameterRejection::UnsupportedDefault))?), *span)),
++        Some(ScalarExpression::Integer { value, span }) => {
++            if !integer_literal_fits_type(value, expected) { return Err(reject(ComptimeParameterRejection::DefaultType)); }
++            let value = if let Ok(value) = i64::try_from(value) { ComptimeParameterValue::Integer(value) }
++                else { ComptimeParameterValue::UnsignedInteger(u64::try_from(value)
++                    .map_err(|_| reject(ComptimeParameterRejection::UnsupportedDefault))?) };
++            Some((value, *span))
++        }
++        Some(ScalarExpression::Unary { operator: UnaryOperator::Negate, operand, span }) => {
++            let ScalarExpression::Integer { value, .. } = operand.as_ref() else {
++                return Err(reject(ComptimeParameterRejection::UnsupportedDefault));
++            };
++            let value = -value;
++            if !integer_literal_fits_type(&value, expected) { return Err(reject(ComptimeParameterRejection::DefaultType)); }
++            let value = i64::try_from(&value).map_err(|_| reject(ComptimeParameterRejection::UnsupportedDefault))?;
++            Some((ComptimeParameterValue::Integer(value), *span))
++        }
          Some(ScalarExpression::Boolean { value, span }) if *expected == ScalarType::Bool =>
              Some((ComptimeParameterValue::Boolean(*value), *span)),
 -        Some(ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }) =>
 +        Some(ScalarExpression::Utf8 { value, span }) if utf8_context =>
 +            Some((ComptimeParameterValue::Text(String::from_utf8(value.clone())
 +                .map_err(|_| reject(ComptimeParameterRejection::UnsupportedDefault))?), *span)),
-+        Some(ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. } | ScalarExpression::Utf8 { .. }) =>
++        Some(ScalarExpression::Boolean { .. } | ScalarExpression::Utf8 { .. }) =>
              return Err(reject(ComptimeParameterRejection::DefaultType)),
          Some(_) => return Err(reject(ComptimeParameterRejection::UnsupportedDefault)),
      };
      let (resolved, origin) = match parameter(name) {
          Some(ComptimeParameter::Integer(value)) => (ComptimeParameterValue::Integer(value), ComptimeParameterOrigin::Profile),
++        Some(ComptimeParameter::UnsignedInteger(value)) => (ComptimeParameterValue::UnsignedInteger(value), ComptimeParameterOrigin::Profile),
          Some(ComptimeParameter::Boolean(value)) => (ComptimeParameterValue::Boolean(value), ComptimeParameterOrigin::Profile),
 -        Some(ComptimeParameter::UnsupportedValue) => return Err(reject(ComptimeParameterRejection::UnsupportedProfileValue)),
 +        Some(ComptimeParameter::Text(value)) if utf8_context => (ComptimeParameterValue::Text(value), ComptimeParameterOrigin::Profile),
@@ -17807,13 +18237,41 @@ index db278ae..3161410 100644
 -    let observed = ComptimeParameterUse { name: name.into(), call: span, context: expected.clone(), resolved, origin };
 +    let observed = ComptimeParameterUse { name: name.into(), call: span, context: expected.clone(), resolved: resolved.clone(), origin };
      *expression = match resolved {
-         ComptimeParameterValue::Integer(value) => ScalarExpression::Integer { value: value.into(), span },
+-        ComptimeParameterValue::Integer(value) => ScalarExpression::Integer { value: value.into(), span },
++        ComptimeParameterValue::Integer(value) => signed_literal(value, span),
++        ComptimeParameterValue::UnsignedInteger(value) => ScalarExpression::Integer { value: value.into(), span },
          ComptimeParameterValue::Boolean(value) => ScalarExpression::Boolean { value, span },
 +        ComptimeParameterValue::Text(value) => ScalarExpression::Utf8 { value: value.into_bytes(), span },
      };
      Ok(Some(observed))
  }
-@@ -420,7 +435,7 @@ mod tests {
+
++/// Materialize the ordinary authored AST shape for a signed integer.
++/// The LLVM emitter accepts a positive magnitude and an explicit unary minus.
++fn signed_literal(value: i64, span: ByteSpan) -> ScalarExpression {
++    let magnitude = ScalarExpression::Integer { value: value.unsigned_abs().into(), span };
++    if value < 0 {
++        ScalarExpression::Unary { operator: UnaryOperator::Negate, operand: Box::new(magnitude), span }
++    } else {
++        magnitude
++    }
++}
++
+ fn audited_closed_unary(operator: &UnaryOperator) -> bool {
+     matches!(operator, UnaryOperator::LogicalNot | UnaryOperator::BitwiseNot)
+ }
+@@ -374,7 +417,9 @@ fn admit_pure_expression(
+     while let Some(expression) = pending.pop() {
+         match expression {
+             ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. } | ScalarExpression::Name { .. } => (),
+-            ScalarExpression::Unary { operator, operand, .. } if audited_closed_unary(operator) =>
++            ScalarExpression::Unary { operator, operand, .. }
++                if audited_closed_unary(operator) ||
++                    (*operator == UnaryOperator::Negate && matches!(operand.as_ref(), ScalarExpression::Integer { .. })) =>
+                 pending.push(operand),
+             ScalarExpression::Binary { operator, left, right, .. }
+                 if audited_closed_eager_binary(operator) || matches!(operator, BinaryOperator::And | BinaryOperator::Or) => {
+@@ -420,7 +465,7 @@ mod tests {
          sample: impl FnOnce(&ClosedComptimeFragment) -> FixtureReturn,
      ) -> Result<ScalarSourceDeclarations, &'static str> {
          with_closed_comptime_occurrence(
@@ -17822,7 +18280,7 @@ index db278ae..3161410 100644
              |fragment, canonical, site, initializer| {
                  let span = fragment.site().range;
                  let value = match (fragment.result_type(), sample(&fragment)) {
-@@ -497,7 +512,7 @@ mod tests {
+@@ -497,7 +542,7 @@ mod tests {
                  let source = fresh(&format!("{ty} result = {expression};"));
                  let canonical = source.result().canonical_cst();
                  assert_eq!(derive_scalar_declarations_from_cst(canonical).diagnostics.len(), 1);
@@ -17831,7 +18289,7 @@ index db278ae..3161410 100644
                      let [read] = fragment.parameter_uses() else { panic!("expected one observed read") };
                      assert_eq!(read.name, "value");
                      assert_eq!(&read.context, fragment.result_type());
-@@ -551,7 +566,7 @@ mod tests {
+@@ -551,7 +596,7 @@ mod tests {
      #[test]
      fn declared_parameter_diagnostics_preserve_the_authored_context() {
          let source = fresh(r#"i32 result = comptime solve { core.comp_param("limit") };"#);
@@ -20656,7 +21114,7 @@ index 1f659ed..42f7b31 100644
      let (temp, mut file) = loop {
          let serial = NONCE.fetch_add(1, Ordering::Relaxed);
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..854330d 100644
+index df53c57..2dd89bb 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -14,7 +14,7 @@ use super::{
@@ -20848,7 +21306,7 @@ index df53c57..854330d 100644
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
 
-@@ -751,10 +910,519 @@ impl BuildDiagnosticSession<'_> {
+@@ -751,10 +910,561 @@ impl BuildDiagnosticSession<'_> {
      pub async fn project_named_root_artifact(
          &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
      ) -> Result<super::RootedNamedArtifactProjection> {
@@ -20916,14 +21374,24 @@ index df53c57..854330d 100644
 +        &self, target: String, profile: String, result: NodeId, configuration: NodeId,
 +        limits: BaseCstAdmissionLimits, budget: usize,
 +    ) -> Result<Option<wosy_compiler::CheckComptimeEmbeddings>> {
++        self.check_comptime_embeddings_with_overrides(target, profile, result, configuration, limits, budget,
++            wosy_project::ComptimeOverrides::default()).await
++    }
++
++    #[cfg(all(target_os = "linux", feature = "internal-checker"))]
++    #[doc(hidden)]
++    pub async fn check_comptime_embeddings_with_overrides(
++        &self, target: String, profile: String, result: NodeId, configuration: NodeId,
++        limits: BaseCstAdmissionLimits, budget: usize, overrides: wosy_project::ComptimeOverrides,
++    ) -> Result<Option<wosy_compiler::CheckComptimeEmbeddings>> {
 +        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
 +        self.worker.spawn_reserved(slot, move |store| {
 +            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget, false)?
 +                else { return Ok(None); };
-+            let Some(plan) = store.prepare_rooted_typed_comptime_plan(
-+                &lease, &profile, limits, budget, super::rooted_comptime::TypedProjection::Check,
++            let Some(plan) = store.prepare_rooted_typed_comptime_plan_with_overrides(
++                &lease, &profile, limits, budget, super::rooted_comptime::TypedProjection::Check, &overrides,
 +            )? else { return Ok(None); };
 +            if plan.target != target || plan.configuration != configuration {
 +                return Err("typed input target or resolved configuration differs from configured Check".into());
@@ -21091,12 +21559,27 @@ index df53c57..854330d 100644
 +        Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
 +        Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
 +    {
++        self.run_rooted_typed_comptime_with_overrides(profile, limits, max_stdout, max_ir,
++            wosy_project::ComptimeOverrides::default(), execute).await
++    }
++
++    #[cfg(target_os = "linux")]
++    #[doc(hidden)]
++    pub async fn run_rooted_typed_comptime_with_overrides<Execute, Execution>(
++        &self, profile: String, limits: BaseCstAdmissionLimits, max_stdout: usize, max_ir: usize,
++        overrides: wosy_project::ComptimeOverrides, execute: Execute,
++    ) -> Result<Option<RootedTypedCompilerOutput>>
++    where
++        Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
++        Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
++    {
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
 +        let (deliver, offer) = tokio::sync::oneshot::channel();
 +        let (submit, terms) = tokio::sync::oneshot::channel::<RootedTypedEvaluatorTerminals>();
 +        let compile = self.worker.spawn_reserved(slot, move |store| -> Result<Option<(RootedTypedCompilerOutput, String, Option<(wosy_project::ArtifactComptimeObservation, Vec<RootedTypedEvaluatorTerminal>)>)>> {
-+            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, max_stdout, super::rooted_comptime::TypedProjection::Build)?
++            let Some(plan) = store.prepare_rooted_typed_comptime_plan_with_overrides(&lease, &profile, limits, max_stdout,
++                super::rooted_comptime::TypedProjection::Build, &overrides)?
 +                else { return Ok(None); };
 +            let Some((results, members)) = accept_rooted_evaluator_terminals(
 +                &plan, &profile, max_ir, || lease.finish_current(|| ()).is_some(), deliver, terms,
@@ -21222,7 +21705,8 @@ index df53c57..854330d 100644
 +        Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
 +        Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
 +    {
-+        self.run_rooted_typed_check_preparation(profile, limits, budget, execute, move |plan, results| {
++        self.run_rooted_typed_check_preparation(profile, limits, budget,
++            wosy_project::ComptimeOverrides::default(), execute, move |plan, results| {
 +            let outcome = run_configured_typed_proofs(plan, &results.sites, scope, budget)?;
 +            Ok(project(outcome))
 +        }).await
@@ -21240,10 +21724,24 @@ index df53c57..854330d 100644
 +        Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
 +        Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
 +    {
++        self.retain_typed_inputs_for_configured_check_with_overrides(profile, limits, budget,
++            wosy_project::ComptimeOverrides::default(), execute).await
++    }
++
++    #[cfg(all(target_os = "linux", feature = "internal-checker"))]
++    #[doc(hidden)]
++    pub async fn retain_typed_inputs_for_configured_check_with_overrides<Execute, Execution>(
++        &self, profile: String, limits: BaseCstAdmissionLimits, budget: usize,
++        overrides: wosy_project::ComptimeOverrides, execute: Execute,
++    ) -> Result<Option<NodeId>>
++    where
++        Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
++        Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
++    {
 +        if super::current_compiler_runtime_fingerprint().is_none() {
 +            return Err("typed Check cannot bind persistent values to its compiler image".into());
 +        }
-+        self.run_rooted_typed_check_preparation(profile, limits, budget, execute, move |plan, results| {
++        self.run_rooted_typed_check_preparation(profile, limits, budget, overrides, execute, move |plan, results| {
 +            let proof = results.proof.as_ref().ok_or("Check has no exact evaluator receipt")?;
 +            let inputs = selected_typed_check_inputs(plan, &results.sites, budget)?;
 +            // Validate the canonical result shape and bytes before opening
@@ -21257,7 +21755,8 @@ index df53c57..854330d 100644
 +
 +    #[cfg(all(target_os = "linux", feature = "internal-checker"))]
 +    async fn run_rooted_typed_check_preparation<T, Execute, Execution>(
-+        &self, profile: String, limits: BaseCstAdmissionLimits, budget: usize, execute: Execute,
++        &self, profile: String, limits: BaseCstAdmissionLimits, budget: usize,
++        overrides: wosy_project::ComptimeOverrides, execute: Execute,
 +        project: impl FnOnce(&super::rooted_comptime::RootedTypedComptimePlan, &RootedTypedEvaluatorTerminals)
 +            -> Result<T> + Send + 'static,
 +    ) -> Result<Option<T>>
@@ -21271,7 +21770,8 @@ index df53c57..854330d 100644
 +        let (deliver, offer) = tokio::sync::oneshot::channel();
 +        let (submit, terms) = tokio::sync::oneshot::channel();
 +        let check = self.worker.spawn_reserved(slot, move |store| -> Result<_> {
-+            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, budget, super::rooted_comptime::TypedProjection::Check)?
++            let Some(plan) = store.prepare_rooted_typed_comptime_plan_with_overrides(&lease, &profile, limits, budget,
++                super::rooted_comptime::TypedProjection::Check, &overrides)?
 +                else { return Ok(None); };
 +            let Some((results, _)) = accept_rooted_evaluator_terminals(
 +                &plan, &profile, budget, || lease.finish_current(|| ()).is_some(), deliver, terms,
@@ -21317,9 +21817,10 @@ index df53c57..854330d 100644
 +    pub async fn signed_artifact_candidates(
 +        &self, requests: Vec<wosy_protocol::LockedArtifactCatalogueRequest>, max_bytes: usize,
 +    ) -> Result<Vec<Vec<wosy_protocol::ArtifactCatalogueOffer>>> {
-+        let slot = self.worker.try_slot()?;
-+        let lease = Arc::clone(&self.lease);
-+        self.worker.spawn_reserved(slot, move |store| {
+         let slot = self.worker.try_slot()?;
+         let lease = Arc::clone(&self.lease);
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            store.locked_artifact_roster_candidates_for_lease(&lease, requests, max_bytes)
 +        }).await?
 +    }
@@ -21327,10 +21828,9 @@ index df53c57..854330d 100644
 +    pub async fn inspect_retained_declared_artifacts(
 +        &self, profile: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
 +    ) -> Result<Option<super::RetainedDeclaredRoster>> {
-         let slot = self.worker.try_slot()?;
-         let lease = Arc::clone(&self.lease);
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
++        self.worker.spawn_reserved(slot, move |store| {
 +            store.inspect_declared_ll_for_lease(&lease, profile, limits, output_bytes)
 +        }).await?
 +    }
@@ -21369,7 +21869,7 @@ index df53c57..854330d 100644
          }).await?
      }
 
-@@ -798,6 +1466,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1508,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -21399,7 +21899,7 @@ index df53c57..854330d 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1588,117 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1630,117 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
 
@@ -21517,7 +22017,7 @@ index df53c57..854330d 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +1876,21 @@ mod tests {
+@@ -1074,6 +1918,21 @@ mod tests {
      }
  }
 
@@ -22844,10 +23344,10 @@ index 5c3b482..079e2bf 100644
          // retention class, unless also referenced by a full historical root.
          rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
 diff --git a/crates/wosy-daemon/src/rooted_comptime.rs b/crates/wosy-daemon/src/rooted_comptime.rs
-index 0193c85..ca7eaac 100644
+index 0193c85..f3a80df 100644
 --- a/crates/wosy-daemon/src/rooted_comptime.rs
 +++ b/crates/wosy-daemon/src/rooted_comptime.rs
-@@ -18,6 +18,129 @@ use wosy_compiler::{
+@@ -18,6 +18,142 @@ use wosy_compiler::{
  use wosy_protocol::{source_preparation_parts, CstKindEncoding, FileKey, NodeId};
  use wosy_syntax::{FreshParseResult, SourceSpan};
 
@@ -22875,6 +23375,16 @@ index 0193c85..ca7eaac 100644
 +impl SourceStore {
 +    pub(super) fn prepare_rooted_typed_comptime_plan(
 +        &self, lease: &SourceLease, profile: &str, limits: BaseCstAdmissionLimits, max_stdout: usize, projection: TypedProjection,
++    ) -> Result<Option<RootedTypedComptimePlan>> {
++        self.prepare_rooted_typed_comptime_plan_with_overrides(lease, profile, limits, max_stdout,
++            projection, &wosy_project::ComptimeOverrides::default())
++    }
++
++    /// Reconcile command-only values against the same already-authenticated
++    /// authored graph. Overrides never create a new source generation.
++    pub(super) fn prepare_rooted_typed_comptime_plan_with_overrides(
++        &self, lease: &SourceLease, profile: &str, limits: BaseCstAdmissionLimits,
++        max_stdout: usize, projection: TypedProjection, overrides: &wosy_project::ComptimeOverrides,
 +    ) -> Result<Option<RootedTypedComptimePlan>> {
 +        use crate::project_declarations::RootedOrder;
 +        use wosy_compiler::ScalarNamespaceBinding;
@@ -22949,10 +23459,13 @@ index 0193c85..ca7eaac 100644
 +                artifact_projections.insert(name.clone(), (checked_layout(&artifact.profile)?, artifact.profile.exports.clone()));
 +            }
 +        }
-+        let parameters = config.comptime_parameters.get(profile).into_iter().flatten().map(|(name, value)| {
++        let mut selected_parameters = config.comptime_parameters.get(profile).cloned().unwrap_or_default();
++        overrides.apply_to(&mut selected_parameters)?;
++        let parameters = selected_parameters.iter().map(|(name, value)| {
 +            use wosy_project::DeclaredComptimeParameter as Decl;
 +            (name.clone(), match value {
 +                Decl::Integer(value) => ComptimeParameter::Integer(*value),
++                Decl::UnsignedInteger(value) => ComptimeParameter::UnsignedInteger(*value),
 +                Decl::Boolean(value) => ComptimeParameter::Boolean(*value),
 +                Decl::Text(value) => ComptimeParameter::Text(value.clone()),
 +                Decl::Other => ComptimeParameter::UnsupportedValue,
@@ -24339,10 +24852,10 @@ index ca07e31..f0073db 100644
      pub(super) fn owned_source_store(&self) -> &SourceStore { self.store.as_ref() }
 
 diff --git a/crates/wosy-project/src/comptime_tools.rs b/crates/wosy-project/src/comptime_tools.rs
-index 665acd7..a2b20e7 100644
+index 665acd7..342c48c 100644
 --- a/crates/wosy-project/src/comptime_tools.rs
 +++ b/crates/wosy-project/src/comptime_tools.rs
-@@ -2,10 +2,11 @@ use super::{string_array, BuilderConfig, ProjectConfiguration, RunnerConfig};
+@@ -2,37 +2,239 @@ use super::{string_array, BuilderConfig, ProjectConfiguration, RunnerConfig};
  use std::{collections::BTreeMap, path::Path};
  use toml_edit::{ImDocument, Item, TableLike};
 
@@ -24350,12 +24863,133 @@ index 665acd7..a2b20e7 100644
 +#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
  pub enum DeclaredComptimeParameter {
      Integer(i64),
++    UnsignedInteger(u64),
      Boolean(bool),
 +    Text(String),
      /// An authored value needing a compiler expansion not supported by
      /// the first closed scalar evaluator. Unused values stay irrelevant.
      Other,
-@@ -15,24 +16,106 @@ pub fn declared_comptime_parameters(
+ }
+
++/// Explicit command-scoped values. Does not mutate a manifest or change
++/// authored source identity. The compiler records only values a site reads.
++#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
++#[serde(transparent)]
++pub struct ComptimeOverrides(BTreeMap<String, DeclaredComptimeParameter>);
++
++impl ComptimeOverrides {
++    pub fn insert(&mut self, argument: &str) -> Result<(), String> {
++        let (name, raw) = argument.split_once('=')
++            .ok_or("--param requires name=value")?;
++        if !valid_parameter_path(name) {
++            return Err(format!("invalid compile-time parameter name {name:?}"));
++        }
++        let value = match raw {
++            "true" => DeclaredComptimeParameter::Boolean(true),
++            "false" => DeclaredComptimeParameter::Boolean(false),
++            raw if raw.starts_with(['"', '\'']) => {
++                let parsed = raw.parse::<toml_edit::Value>()
++                    .map_err(|_| format!("invalid quoted value for compile-time parameter {name}"))?;
++                DeclaredComptimeParameter::Text(parsed.as_str()
++                    .ok_or_else(|| format!("expected quoted text for compile-time parameter {name}"))?.to_owned())
++            }
++            raw if decimal_parameter(raw) => {
++                if let Ok(value) = raw.parse::<i64>() {
++                    DeclaredComptimeParameter::Integer(value)
++                } else if let Ok(value) = raw.parse::<u64>() {
++                    DeclaredComptimeParameter::UnsignedInteger(value)
++                } else {
++                    return Err(format!("compile-time parameter {name} is outside the representable integer range"));
++                }
++            }
++            raw => DeclaredComptimeParameter::Text(raw.to_owned()),
++        };
++        if self.0.contains_key(name) {
++            return Err(format!("compile-time parameter {name} is set more than once"));
++        }
++        self.0.insert(name.to_owned(), value);
++        Ok(())
++    }
++
++    pub fn is_empty(&self) -> bool { self.0.is_empty() }
++
++    /// Revalidate names and canonical scalar shapes after a wire exchange.
++    pub fn apply_to(&self, values: &mut BTreeMap<String, DeclaredComptimeParameter>) -> Result<(), String> {
++        for (name, value) in &self.0 {
++            if !valid_parameter_path(name) || *value == DeclaredComptimeParameter::Other {
++                return Err(format!("invalid command value for compile-time parameter {name:?}"));
++            }
++        }
++        values.extend(self.0.clone());
++        Ok(())
++    }
++
++    pub fn effective_runner_values(&self, declared: &BTreeMap<String, serde_json::Value>)
++        -> Result<BTreeMap<String, serde_json::Value>, String>
++    {
++        let mut selected = BTreeMap::new();
++        self.apply_to(&mut selected)?;
++        let mut effective = declared.clone();
++        for (name, value) in selected {
++            let value = match value {
++                DeclaredComptimeParameter::Integer(value) => serde_json::Value::from(value),
++                DeclaredComptimeParameter::UnsignedInteger(value) => serde_json::Value::from(value),
++                DeclaredComptimeParameter::Boolean(value) => serde_json::Value::from(value),
++                DeclaredComptimeParameter::Text(value) => serde_json::Value::from(value),
++                DeclaredComptimeParameter::Other => return Err("untyped command parameter".into()),
++            };
++            effective.insert(name, value);
++        }
++        Ok(effective)
++    }
++}
++
++fn valid_parameter_path(name: &str) -> bool {
++    fn valid_dotted(name: &str) -> bool {
++        name.split('.').all(|part| !part.is_empty() && part.bytes().all(|ch|
++            ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-')))
++    }
++    valid_dotted(name)
++}
++
++fn decimal_parameter(raw: &str) -> bool {
++    let digits = raw.strip_prefix(['-', '+']).unwrap_or(raw);
++    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
++}
++
++#[cfg(test)]
++#[test]
++fn command_parameter_overrides_are_typed_and_do_not_modify_declared_values() {
++    let declared = BTreeMap::from([
++        ("std.test.mode".to_owned(), DeclaredComptimeParameter::Text("collect".into())),
++        ("count".to_owned(), DeclaredComptimeParameter::Integer(7)),
++    ]);
++    let mut overrides = ComptimeOverrides::default();
++    overrides.insert("std.test.mode=replay").unwrap();
++    overrides.insert("std.test.selector=path:src/billing.w").unwrap();
++    overrides.insert("feature.enabled=true").unwrap();
++    overrides.insert("count=-9").unwrap();
++    overrides.insert("as_text=\"8\"").unwrap();
++    assert!(overrides.insert("count=0").is_err());
++    assert!(overrides.insert("std..name=x").is_err());
++    assert!(overrides.insert("broken").is_err());
++    assert!(overrides.insert("range=18446744073709551616").is_err());
++    assert!(overrides.insert("range=-9223372036854775809").is_err());
++    assert!(overrides.insert("helper:limit=1").is_err());
++    overrides.insert("helper.limit=18446744073709551615").unwrap();
++    let mut values = declared.clone();
++    overrides.apply_to(&mut values).unwrap();
++    assert_eq!(declared["count"], DeclaredComptimeParameter::Integer(7));
++    assert_eq!(values["count"], DeclaredComptimeParameter::Integer(-9));
++    assert_eq!(values["std.test.mode"], DeclaredComptimeParameter::Text("replay".into()));
++    assert_eq!(values["std.test.selector"], DeclaredComptimeParameter::Text("path:src/billing.w".into()));
++    assert_eq!(values["feature.enabled"], DeclaredComptimeParameter::Boolean(true));
++    assert_eq!(values["as_text"], DeclaredComptimeParameter::Text("8".into()));
++    assert_eq!(values["helper.limit"], DeclaredComptimeParameter::UnsignedInteger(u64::MAX));
++    assert_eq!(overrides.effective_runner_values(&BTreeMap::new()).unwrap()["helper.limit"].as_u64(), Some(u64::MAX));
++}
++
+ pub fn declared_comptime_parameters(
      configuration: &ProjectConfiguration, document: &ImDocument<String>, target: &str, profile: &str,
  ) -> Result<BTreeMap<String, DeclaredComptimeParameter>, String> {
      configuration.target_profile(target, profile)?;
@@ -24471,7 +25105,7 @@ index 665acd7..a2b20e7 100644
  }
 
  /// A real profile/pair observed in a single loaded project configuration
-@@ -40,6 +123,7 @@ fn parameters_in(authored: &toml_edit::Table) -> Result<BTreeMap<String, Declare
+@@ -40,6 +242,7 @@ fn parameters_in(authored: &toml_edit::Table) -> Result<BTreeMap<String, Declare
  pub struct ObservedClosedComptimeProfile {
      tools: SelectedComptimeTools,
      parameters: BTreeMap<String, DeclaredComptimeParameter>,
@@ -24479,7 +25113,7 @@ index 665acd7..a2b20e7 100644
  }
 
  impl ObservedClosedComptimeProfile {
-@@ -74,12 +158,16 @@ impl ObservedClosedComptimeProfile {
+@@ -74,12 +277,16 @@ impl ObservedClosedComptimeProfile {
              return Err("closed comptime staging does not resolve build permissions or mounts".into());
          }
          watches()?;
@@ -24498,7 +25132,7 @@ index 665acd7..a2b20e7 100644
      pub fn tools(&self) -> &SelectedComptimeTools { &self.tools }
 
      pub fn into_tools(self) -> SelectedComptimeTools { self.tools }
-@@ -136,7 +224,8 @@ pub struct ComptimeBuildMountDeclaration {
+@@ -136,7 +343,8 @@ pub struct ComptimeBuildMountDeclaration {
      access: ComptimeMountAccess,
  }
 
@@ -24509,10 +25143,10 @@ index 665acd7..a2b20e7 100644
      Read,
      ReadWrite,
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
-index 1a88b66..02da65c 100644
+index 1a88b66..73711df 100644
 --- a/crates/wosy-project/src/lib.rs
 +++ b/crates/wosy-project/src/lib.rs
-@@ -2,13 +2,21 @@ use serde::{Deserialize, Serialize};
+@@ -2,13 +2,22 @@ use serde::{Deserialize, Serialize};
  use std::borrow::Cow;
  use std::collections::{BTreeMap, HashMap};
  use std::fmt::Write as _;
@@ -24529,13 +25163,14 @@ index 1a88b66..02da65c 100644
 +#[doc(hidden)]
 +pub use packages::{PreparedArtifactGeneration, PreparedArtifactRoster, SelectedArtifactGeneration, StagedArtifactGeneration, StagedArtifactRoster, StagedOutput};
 +pub use comptime_tools::{
++    ComptimeOverrides,
 +    declared_comptime_parameters, ComptimeBuildMountDeclaration, ComptimeMountAccess,
 +    DeclaredComptimeParameter, ObservedClosedComptimeProfile, ObservedConfiguredComptimeProfile, SelectedComptimeTools,
 +};
 
  #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
  pub struct SourceIdentity {
-@@ -30,6 +38,23 @@ impl SourceIdentity {
+@@ -30,6 +39,23 @@ impl SourceIdentity {
  #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
  pub struct ContentRevision(pub String);
 
@@ -24559,7 +25194,7 @@ index 1a88b66..02da65c 100644
  #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
  pub struct SourceObservation {
      pub source: SourceIdentity,
-@@ -274,10 +299,7 @@ impl<'a> NamespacePackages<'a> {
+@@ -274,10 +300,7 @@ impl<'a> NamespacePackages<'a> {
              let (name, resolved) = self.dependencies.get_key_value(origin)?;
              (name.as_str(), Some(resolved), Some(&resolved.identity.path))
          };
@@ -24571,7 +25206,7 @@ index 1a88b66..02da65c 100644
          Some(NamespaceModule {
              package,
              dependency,
-@@ -286,6 +308,16 @@ impl<'a> NamespacePackages<'a> {
+@@ -286,6 +309,16 @@ impl<'a> NamespacePackages<'a> {
      }
  }
 
@@ -24588,7 +25223,7 @@ index 1a88b66..02da65c 100644
  pub fn load_reachable_source_graph(
      packages: &NamespacePackages<'_>,
      root: SourceNodeInput,
-@@ -535,9 +567,16 @@ pub struct ProjectConfiguration {
+@@ -535,9 +568,16 @@ pub struct ProjectConfiguration {
      pub resolved_packages: BTreeMap<String, ResolvedPackage>,
  }
 
@@ -24605,7 +25240,7 @@ index 1a88b66..02da65c 100644
      pub source_directory: PackageRelativePath,
      pub git_checkout: Option<packages::GitDirectory>,
      pub project: ProjectContext,
-@@ -552,17 +591,31 @@ impl ProjectConfiguration {
+@@ -552,17 +592,31 @@ impl ProjectConfiguration {
          Self::load_with_manifest(root).map(|(configuration, _)| configuration)
      }
 
@@ -24639,7 +25274,7 @@ index 1a88b66..02da65c 100644
          let package = document
              .get("package")
              .and_then(Item::as_table)
-@@ -587,7 +640,7 @@ impl ProjectConfiguration {
+@@ -587,7 +641,7 @@ impl ProjectConfiguration {
              }
          }
          let (resolved_packages, selected) =
@@ -24648,7 +25283,7 @@ index 1a88b66..02da65c 100644
          let configuration = Self::configure(&document, module_source_root, dependencies, resolved_packages)?;
          Ok((configuration, document, selected))
      }
-@@ -705,7 +758,10 @@ impl ProjectConfiguration {
+@@ -705,7 +759,10 @@ impl ProjectConfiguration {
          let exports = artifact.exports.clone();
          let git_checkout = self.git_package(dependency)?.map(|(_, checkout)| checkout.clone());
          let opaque_artifact=child_configuration.builders.contains_key(&artifact.builder);
@@ -24660,7 +25295,7 @@ index 1a88b66..02da65c 100644
      }
 
      pub fn git_package(&self, name: &str) -> Result<Option<(&ResolvedPackage, &packages::GitDirectory)>, String> {
-@@ -730,6 +786,13 @@ impl ProjectConfiguration {
+@@ -730,6 +787,13 @@ impl ProjectConfiguration {
              .ok_or_else(|| format!("target {target} is missing from wosy.toml"))
      }
 
@@ -24674,7 +25309,7 @@ index 1a88b66..02da65c 100644
      pub fn artifact_profile(
          &self,
          target: &str,
-@@ -743,11 +806,7 @@ impl ProjectConfiguration {
+@@ -743,11 +807,7 @@ impl ProjectConfiguration {
          ),
          String,
      > {
@@ -24687,7 +25322,7 @@ index 1a88b66..02da65c 100644
          let artifact = target_config
              .artifacts
              .get(&target_profile.main_artifact)
-@@ -1218,11 +1277,151 @@ pub struct ArtifactIdentity {
+@@ -1218,11 +1278,151 @@ pub struct ArtifactIdentity {
      pub builder_toolchain_identity: String,
  }
 
@@ -24839,7 +25474,7 @@ index 1a88b66..02da65c 100644
  }
 
  pub fn load_artifact_manifest(path: &Path) -> Result<ArtifactManifest, String> {
-@@ -1254,6 +1453,9 @@ pub fn publish_artifact(
+@@ -1254,6 +1454,9 @@ pub fn publish_artifact(
          identity,
          executable,
          source_observations,
@@ -24849,7 +25484,7 @@ index 1a88b66..02da65c 100644
      };
      let manifest_path = output_dir.join("artifact-manifest.json");
      let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
-@@ -1282,6 +1484,10 @@ impl ProjectContext {
+@@ -1282,6 +1485,10 @@ impl ProjectContext {
 
      /// Root-only parsing does not load package bindings or build profiles.
      pub fn load_parse_target(root: &Path, target: Option<&str>) -> Result<Self, String> {
@@ -24860,7 +25495,7 @@ index 1a88b66..02da65c 100644
          let path = root.join("wosy.toml");
          let content = fs::read_to_string(&path)
              .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-@@ -1294,7 +1500,8 @@ impl ProjectContext {
+@@ -1294,7 +1501,8 @@ impl ProjectContext {
                  scalar_string(package, "default_target")?
              }
          };
@@ -24870,7 +25505,7 @@ index 1a88b66..02da65c 100644
      }
 
      pub fn from_manifest(
-@@ -1395,6 +1602,48 @@ pub fn discover_root(start: &Path) -> Result<PathBuf, String> {
+@@ -1395,6 +1603,48 @@ pub fn discover_root(start: &Path) -> Result<PathBuf, String> {
 
  #[cfg(test)]
  mod tests {
@@ -24919,7 +25554,7 @@ index 1a88b66..02da65c 100644
      use super::*;
      use std::path::PathBuf;
 
-@@ -1506,6 +1755,9 @@ mod tests {
+@@ -1506,6 +1756,9 @@ mod tests {
              },
              executable: PathBuf::from("main"),
              source_observations: observations,
@@ -25930,7 +26565,7 @@ index 0000000..27fdc2c
 +    Ok(EffectiveComptimeCapabilities { permissions, mounts })
 +}
 diff --git a/crates/wosy-project/src/packages/comptime_process.rs b/crates/wosy-project/src/packages/comptime_process.rs
-index e552ed2..9b28470 100644
+index e552ed2..d7da100 100644
 --- a/crates/wosy-project/src/packages/comptime_process.rs
 +++ b/crates/wosy-project/src/packages/comptime_process.rs
 @@ -160,15 +160,28 @@ pub struct StagedComptimePairInputs {
@@ -26047,7 +26682,7 @@ index e552ed2..9b28470 100644
                  run(ComptimeEvaluatorStage {
                      scratch: &scratch,
                      inputs: StagedComptimePairInputs { ir_bytes: ir.len(), ir: blake3::hash(ir),
-@@ -346,22 +370,69 @@ pub fn execute_streamed_comptime_set<'ir>(
+@@ -346,22 +370,80 @@ pub fn execute_streamed_comptime_set<'ir>(
          })
  }
 
@@ -26070,6 +26705,16 @@ index e552ed2..9b28470 100644
 +    staged_watches: &[super::WatchedComptimeFile], staged_capabilities: &super::EffectiveComptimeCapabilities,
 +    ir: &[u8], limits: StreamedComptimeStageLimits<'_>,
 +    deadline: Option<Instant>, cancelled: &impl Fn() -> bool,
++) -> io::Result<OwnedStagedComptimePair> {
++    execute_configured_typed_comptime_pair_with_overrides(project, scope, expected_config, staged_watches,
++        staged_capabilities, ir, limits, deadline, cancelled, &crate::ComptimeOverrides::default())
++}
++
++pub fn execute_configured_typed_comptime_pair_with_overrides(
++    project: &Path, scope: super::LocalComptimeInputScope<'_>, expected_config: [u8; 32],
++    staged_watches: &[super::WatchedComptimeFile], staged_capabilities: &super::EffectiveComptimeCapabilities,
++    ir: &[u8], limits: StreamedComptimeStageLimits<'_>,
++    deadline: Option<Instant>, cancelled: &impl Fn() -> bool, overrides: &crate::ComptimeOverrides,
 +) -> io::Result<OwnedStagedComptimePair> {
 +    check_tool_budget(deadline, cancelled)?;
 +    if ir.len() > limits.aggregate_ir_bytes { return Err(io::Error::other("typed evaluator IR exceeds its input budget")); }
@@ -26094,7 +26739,8 @@ index e552ed2..9b28470 100644
 +    let scratch = super::ComptimeScratch::create(limits.private_parent)?;
 +    let ir_path = scratch.ir_path();
 +    let manifest_path = scratch.manifest_path();
-+    let manifest = comptime_runner_manifest(&scratch.module_path(), before.declarations().parameter_values(),
++    let selected_values = overrides.effective_runner_values(before.declarations().parameter_values()).map_err(io::Error::other)?;
++    let manifest = comptime_runner_manifest(&scratch.module_path(), &selected_values,
 +        &staged_capabilities.permissions, &staged_capabilities.mounts)?;
 +    scratch.create_ir()?.write_all(ir)?;
 +    scratch.create_manifest()?.write_all(&manifest)?;
@@ -26129,7 +26775,7 @@ index e552ed2..9b28470 100644
 
      check_tool_budget(deadline, cancelled)?;
      let observe = || super::observe_owned_local_comptime_inputs(project, super::LocalComptimeInputScope {
-@@ -371,7 +442,7 @@ fn execute_owned_comptime_sequence(
+@@ -371,7 +453,7 @@ fn execute_owned_comptime_sequence(
      if before.watches() != staged_watches {
          return Err(io::Error::other("declared comptime inputs changed after evaluator staging"));
      }
@@ -26138,7 +26784,7 @@ index e552ed2..9b28470 100644
          return Err(io::Error::other("closed comptime execution requires empty declared parameters"));
      }
      let tools = before.declarations().tools();
-@@ -381,17 +452,20 @@ fn execute_owned_comptime_sequence(
+@@ -381,17 +463,20 @@ fn execute_owned_comptime_sequence(
      visit(&mut |stage| {
          let ir = stage.scratch.ir_path();
          let manifest = stage.scratch.manifest_path();
@@ -26580,7 +27226,7 @@ index c564c6a..27541da 100644
 
  pub(super) struct PatchStack {
 diff --git a/crates/wosy-project/src/packages.rs b/crates/wosy-project/src/packages.rs
-index 4dddf29..851957f 100644
+index 4dddf29..f9dbd4c 100644
 --- a/crates/wosy-project/src/packages.rs
 +++ b/crates/wosy-project/src/packages.rs
 @@ -7,10 +7,22 @@ use toml_edit::{Item, Table};
@@ -26616,7 +27262,7 @@ index 4dddf29..851957f 100644
 +pub use comptime_scratch::ComptimeScratch;
 +#[cfg(target_os = "linux")]
 +pub use comptime_process::{empty_wasip1_comptime_manifest, execute_selected_comptime_tool, ComptimeToolInvocation, OwnedComptimeToolResult, OwnedStagedComptimePair, StagedComptimePairInputs,
-+    execute_configured_typed_comptime_pair, execute_observed_comptime_set, execute_streamed_comptime_set, ComptimeEvaluatorStage, StreamedComptimeStageLimits, ComptimeExecutionAttempt, OwnedLocalComptimeExecution, PreparedComptimeExecutionSeal};
++    execute_configured_typed_comptime_pair, execute_configured_typed_comptime_pair_with_overrides, execute_observed_comptime_set, execute_streamed_comptime_set, ComptimeEvaluatorStage, StreamedComptimeStageLimits, ComptimeExecutionAttempt, OwnedLocalComptimeExecution, PreparedComptimeExecutionSeal};
 +#[cfg(target_os = "linux")]
 +pub use comptime_watches::{observe_owned_comptime_inputs_with_scratch, observe_owned_local_comptime_inputs_batch, observe_owned_local_comptime_watch_batch};
 +pub use comptime_watches::OwnedConfiguredComptimeInputs;
@@ -27115,7 +27761,7 @@ index a7c2a89..ee68525 100644
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..fe2acd7 100644
+index acc34ef..2561c8b 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
 @@ -7,7 +7,8 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
@@ -27240,7 +27886,7 @@ index acc34ef..fe2acd7 100644
          }
      }
 
-@@ -629,3 +691,16 @@ pub mod main_flow_check;
+@@ -629,3 +691,18 @@ pub mod main_flow_check;
  pub mod canonical_check_snapshot;
 
  pub mod canonical_check_value;
@@ -27251,6 +27897,8 @@ index acc34ef..fe2acd7 100644
 +#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 +#[serde(deny_unknown_fields)]
 +pub struct TypedCheckInputAuthority {
++    #[serde(default, skip_serializing_if = "wosy_project::ComptimeOverrides::is_empty")]
++    pub overrides: wosy_project::ComptimeOverrides,
 +    pub project: String,
 +    pub target: String,
 +    pub source_root: NodeId,

@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "9afa2431850a93ff95dc84950b2328053f5864e3c75440da45722e5b8a014f45",
+  "patch_sha256": "d344ceac7374c8c8b120245473ebd61709144e2ec4fa5b58978f206082e4ca9d",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -32,7 +32,7 @@
       "path": "crates/wosy-cli/examples/comptime_fragment.rs",
       "base": "dev6",
       "base_sha256": "2ef4deb0b708e064a54930cab9656adbd00e0cd97eea2ceda33c73f7ee4a720b",
-      "sha256": "a4a371d829e041251cca4632219ae67b58c5e8ab577c980c2ddec04e449a5afc"
+      "sha256": "e81849ffb5f65e57cc32893d8122a6cbb1fa77bee8090a83488f704a1673cae5"
     },
     {
       "path": "crates/wosy-cli/examples/inspect-ordered-check.rs",
@@ -230,7 +230,7 @@
       "path": "crates/wosy-cli/src/canonical_check_owner.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "be9bbcefc0dc49e1e0ba1832aad997eb1a377566d3ba4fb4316d267261cefd5d"
+      "sha256": "0c7b863df69b1e49bc07c017a7b00304af1208269290629f349672a7fa57abf4"
     },
     {
       "path": "crates/wosy-cli/src/canonical_check_queries.rs",
@@ -278,7 +278,7 @@
       "path": "crates/wosy-cli/src/comptime_fragment.rs",
       "base": "dev6",
       "base_sha256": "6bd603a6a873eb94dac47afa0f0711fc5b2bfe445fa5ccc674ccc88869144d60",
-      "sha256": "20c8d506d5145a67eb3ca6f91dde12f0797c795c41f7e2991793f6cbf0f3b5b3"
+      "sha256": "4773234c07c5993accda836c89bcd1bd6c27dab88ca702ddfc7a33d4750f5a0c"
     },
     {
       "path": "crates/wosy-cli/src/configured_check.rs",
@@ -356,7 +356,7 @@
       "path": "crates/wosy-cli/src/installed_main_flow.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "c213264064e4ca3336a9f9e3b4bf99b06134668ea991988cb1c7ed75af647765"
+      "sha256": "9cda56a227a4a963f463a9b8bb532f11e2541dfca2daf3000a1390f507f269ac"
     },
     {
       "path": "crates/wosy-cli/src/lib.rs",
@@ -398,13 +398,13 @@
       "path": "crates/wosy-cli/src/main.rs",
       "base": "dev3",
       "base_sha256": "c6bb8c6ecc487b217e429963ae60a298de0d9f9ed1ff8a1f593796f0147ef5f4",
-      "sha256": "73912993cca3d0c784f16e5ee910a1137ecea161573e474ab81f055f77803883"
+      "sha256": "698ee1355664f1ebe0de21e5c11989afe20a292b7ea3438f2488dcc78321bb5b"
     },
     {
       "path": "crates/wosy-cli/src/main_flow_owner.rs",
       "base": "dev6",
       "base_sha256": "046b15e25b9d62d9527bb66c306c084c57af26b8ff878b246de515d540dc04ab",
-      "sha256": "d90fd3ce172934a64cc28f683da999795a8715d0fd5452b0d3a359836db3495f"
+      "sha256": "b8075024687563e7efc934ee67c0e3a727f662051a593f03f9d6f0ac6a61bf89"
     },
     {
       "path": "crates/wosy-cli/src/main_flow_provider.rs",
@@ -428,7 +428,7 @@
       "path": "crates/wosy-cli/src/ordinary_incremental.rs",
       "base": "dev6",
       "base_sha256": "c0d53831944a01555ee554c4680fbd2e716e94b5ba941d8573054d4a8f9fb187",
-      "sha256": "93b3205a8dad8c86658cd1e52ab7a7c440f04dc5d3d1d2427637517fb42e64b0"
+      "sha256": "f1dc4766639fec0735e2df9e23057374c9eb424d904d791130b9297b2d03bf8e"
     },
     {
       "path": "crates/wosy-cli/src/project_sources.rs",
@@ -446,13 +446,13 @@
       "path": "crates/wosy-cli/src/retained_build_exchange.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "397b750c635ad31241f79cb2054b50b60e0f38e8107a67ab769b40cb9814f6c0"
+      "sha256": "ec162ac4ccf00f4170b96e8965509992e710e1062247a0fb29c4ea81678f6140"
     },
     {
       "path": "crates/wosy-cli/src/retained_builder_client.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "beb4b4b45489ffbd77738d3475d78552876b3d6bb8490ff3dee49913382306f8"
+      "sha256": "416251036e9c63efe24d27663a5691759334666610840359f363f44190e62c35"
     },
     {
       "path": "crates/wosy-cli/src/retained_daemon_client.rs",
@@ -578,13 +578,13 @@
       "path": "crates/wosy-cli/src/typed_comptime_delivery.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "3630cfea1662e42e23c34aa6a77bee2550c6d784a5e5da9f9b6f97fef98a2365"
+      "sha256": "142838d78d1e06fbc12737a553346ad8b4092e0e03a427b01da5dc2f6cad2db1"
     },
     {
       "path": "crates/wosy-cli/src/typed_comptime_execution.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "7ed7a1f5b74b63ea90688435d18b2d604bfaa78c7172a3a2f237f257e27f3702"
+      "sha256": "9e67c8acbfdb96be328542f8aa8d8a6244902f721e65e4b83adcbd2d4dd6a865"
     },
     {
       "path": "crates/wosy-cli/tests/check_cap_process.rs",
@@ -800,7 +800,7 @@
       "path": "crates/wosy-compiler/src/llvm/comptime_stdout.rs",
       "base": "dev6",
       "base_sha256": "4a54c1cdfc686dbbaf3c0b2a44e48cf2e2b24561770cc052cabed7c5799aece6",
-      "sha256": "4a54c1cdfc686dbbaf3c0b2a44e48cf2e2b24561770cc052cabed7c5799aece6"
+      "sha256": "2b00f846e11c264e74caf44228651c381567404de582032387918aa34ac7247f"
     },
     {
       "path": "crates/wosy-compiler/src/llvm/exclusive_alias.rs",
@@ -1094,19 +1094,19 @@
       "path": "crates/wosy-compiler/src/scalar/comptime/stdout/literal.rs",
       "base": "dev6",
       "base_sha256": "ed78af4960e9370cae55f9c4baf7a088b9f90c86c747432fd6a2ba3ed602ccb6",
-      "sha256": "ed78af4960e9370cae55f9c4baf7a088b9f90c86c747432fd6a2ba3ed602ccb6"
+      "sha256": "e44d63e14ccb6e035bd039b62ec58dc5f906477daa078983773ff6e8d5da20c4"
     },
     {
       "path": "crates/wosy-compiler/src/scalar/comptime/stdout.rs",
       "base": "dev6",
       "base_sha256": "877b3561d5bfa39cd5b43bf4c11b6f4b19204071557059eff884e9c9dee9f46f",
-      "sha256": "e7d8ad06cb7c7f3ab28b409bab9dcc0019bcfcc02b03ab3f755b318f106e268c"
+      "sha256": "e78204dd2b75bd8e90784fe5e75d76e9019c43bef633a2c626e0a984cf75ae6d"
     },
     {
       "path": "crates/wosy-compiler/src/scalar/comptime.rs",
       "base": "dev6",
       "base_sha256": "fd33bc9d121afb5ad084888292800e705e95029481074e5927190aa6160dd595",
-      "sha256": "16e61e9a6021198ab286369efe6967c2ed6b1c58e9b3e17a884e21922af85e33"
+      "sha256": "ac107820a93feab7bc129f75cc9644bf891779e5cd4d25a01f40cec03c852c2d"
     },
     {
       "path": "crates/wosy-compiler/src/scalar/contextual.rs",
@@ -1562,7 +1562,7 @@
       "path": "crates/wosy-daemon/src/build_session.rs",
       "base": "dev6",
       "base_sha256": "8ce5102ba44a05d855c83c6b32a55b60d0b6e3b408f95d2a33fbb9fa6b3f7082",
-      "sha256": "e77b51b8e43d8b07ef1267d088b7b3b277518e0409d137a56216a06d24fd288b"
+      "sha256": "17beb3ec6eaa9c1abef451b9be8166fe7eccf46f605f1975aeedfe5c675aef27"
     },
     {
       "path": "crates/wosy-daemon/src/canonical_check_queries.rs",
@@ -1676,7 +1676,7 @@
       "path": "crates/wosy-daemon/src/rooted_comptime.rs",
       "base": "dev6",
       "base_sha256": "4e484881db1436036b9bd18a88fe014cfd3d50f92a3635885a0cc01c539638e9",
-      "sha256": "b79a131ad01efc8c3fac7d003f1fc0531c1ee6176aedc55f391ca0d960caf60d"
+      "sha256": "d62ca247f78ec1b3a22b6729c34ed11866c0eb6dd97fc19f77edfbf48cf56140"
     },
     {
       "path": "crates/wosy-daemon/src/rooted_llvm.rs",
@@ -1742,13 +1742,13 @@
       "path": "crates/wosy-project/src/comptime_tools.rs",
       "base": "dev6",
       "base_sha256": "c4c6209992c7ef72a1894fc33cb38cfadc2bbce90d7aad265bc7624945a78a72",
-      "sha256": "97ddbfbd7d145190b870fe3a8be4e66fbe4630d367e453a25f58fe0567d17e77"
+      "sha256": "c2205477c9d900221e0e0dcdb75414e06ab17bbf14370e60028578376648f56e"
     },
     {
       "path": "crates/wosy-project/src/lib.rs",
       "base": "dev3",
       "base_sha256": "a136b17374958c350d82879bb0e5a96a7ac599c2e1dbdf3961fe0906d4c19070",
-      "sha256": "ee9b7eebe58f64e9332d203dd5fcf3f7d6cfd4a03eaaec3567c4989f4fcfa8b0"
+      "sha256": "c88fe7e74700fdb11eb1b10a765d5cba1745c01555a6c21f8853dd9f21e32d97"
     },
     {
       "path": "crates/wosy-project/src/packages/add.rs",
@@ -1778,7 +1778,7 @@
       "path": "crates/wosy-project/src/packages/comptime_process.rs",
       "base": "dev6",
       "base_sha256": "ddda3dd1ce7690dae539df610715c3c1519e2b3a202c304b2e3f6b739b3fdbdb",
-      "sha256": "abfbe837d47c075b6eacc9ab707f2d88fe4da347c110ef0c165fc5ae29dc21ed"
+      "sha256": "b36d3bf69923ff01c41df5ae243a90ea52552a82ae81556d0991b4a90c026419"
     },
     {
       "path": "crates/wosy-project/src/packages/comptime_scratch.rs",
@@ -1892,7 +1892,7 @@
       "path": "crates/wosy-project/src/packages.rs",
       "base": "dev3",
       "base_sha256": "1060a88d870b282bf6af6e29650185201ceab1a6699e0889c0e87e7293ba02a9",
-      "sha256": "800d428acea683492c7a8f79ca2ab5473774de91fea7b720f8e730c83f3bab81"
+      "sha256": "4ae58d87001365be9edf1fb78e8f86c26055bdf72fbed4d344ee34b41de17e2b"
     },
     {
       "path": "crates/wosy-protocol/Cargo.toml",
@@ -1940,7 +1940,7 @@
       "path": "crates/wosy-protocol/src/lib.rs",
       "base": "dev6",
       "base_sha256": "526a41797e46223d8c7a0eb31f85573492b667873b386a41a3b4d8fd0e0388ae",
-      "sha256": "b9ca4f347592d5648604b4863ce3e5276f942ef46aec51cc87eb739b697fff73"
+      "sha256": "669131cbfe1991e49b29dc34f4c6ac4f95298884d46a6a41a9d929614951ff39"
     },
     {
       "path": "crates/wosy-protocol/src/main_flow_check.rs",
