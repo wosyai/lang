@@ -8015,7 +8015,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             &|id| self.structs.iter().find(|row| &row.id == id)))),
                     runtime_literal_length, runtime_returned,
                     discardable_literal: !binding.is_allocation
-                        && receiver.allocation_length.is_none()
+                        && matches!(binding.receivers.as_slice(), [local] if local.allocation_length.is_none())
                         && !runtime_returned && runtime_literal_length.is_none()
                         && discardable_guarded_literal(primary),
                 },
