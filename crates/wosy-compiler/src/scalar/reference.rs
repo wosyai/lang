@@ -10918,14 +10918,16 @@ impl StructuralWalker<'_, '_> {
             || output.ty != binding.declared_type {
             return None;
         }
-        self.checker_integer_call_argument_sites(arguments, call, signature)
+        self.checker_integer_call_argument_sites(arguments, call, signature, false)
     }
 
     #[cfg(any(test, feature = "internal-checker"))]
     fn checker_integer_call_argument_sites(
         &self, arguments: &[ScalarExpression], call: OccurrenceOrdinal,
-        signature: &CheckedCallSignature,
+        signature: &CheckedCallSignature, grouped_receipt: bool,
     ) -> Option<CheckerIntegerCallArguments> {
+        #[cfg(not(feature = "internal-checker"))]
+        let _ = grouped_receipt;
         let describe = |slot, expression: &ScalarExpression, parameter: &ScalarType| {
             let OccurrenceNode::Expression(argument) = self.structure.edges.get(&(
                 OccurrenceParent::Expression(call),
@@ -10978,13 +10980,14 @@ impl StructuralWalker<'_, '_> {
                     &site.target else { return None; };
                 let proof_targets=&walk.target_resolver.declarations.checker_proof_targets;
                 if !self.structure.checker_direct_targets.contains_key(&call)
-                    || !(proof_targets.contains(&(owner, *declaration_span))
+                    || !(grouped_receipt || proof_targets.contains(&(owner, *declaration_span))
                         || proof_targets.contains(&(source, walk.checker_name_span)))
                 {
                     return None;
                 }
-                // A selected caller proof can analyze an ordinary declaration.
-                // Record typed actuals; enrollment does not confer proof authority.
+                // A grouped return uses a separate authenticated, ordered
+                // consumer capable of replaying the typed joint receipt.
+                // Merely recording these arguments confers no proof authority.
                 let sites = expressions.iter().zip(parameters).enumerate().map(|(i, (argument, ty))| {
                     let site = describe(i, argument, ty)?;
                     match &site.1 {
@@ -11136,7 +11139,7 @@ impl StructuralWalker<'_, '_> {
                         && signature.outputs.outputs.iter().take(binding.receivers.len()).map(|slot| &slot.ty)
                             .eq(binding.receivers.iter().map(|r| &r.ty)))
                 {
-                    if let Some(arguments) = self.checker_integer_call_argument_sites(arguments, outputs.primary, signature) {
+                    if let Some(arguments) = self.checker_integer_call_argument_sites(arguments, outputs.primary, signature, true) {
                         let resolver = callable.target_resolver;
                         let bindings = binding.receivers.iter().map(|receiver| {
                             let lexical = WalkBinding { declaration_span: receiver.name_span, block_span,
@@ -11831,7 +11834,7 @@ impl StructuralWalker<'_, '_> {
                                 }
                                 Some((names.get(name)?.reference_id(resolver.source, resolver.function_span), ty.clone()))
                             }).collect::<Option<Vec<_>>>()?;
-                        let arguments = self.checker_integer_call_argument_sites(arguments,call,signature)?;
+                        let arguments = self.checker_integer_call_argument_sites(arguments,call,signature,true)?;
                         Some(CheckerIntegerCallGroup { assignment: true, call, bindings, arguments })
                     })();
                     if let Some(group) = grouped {
