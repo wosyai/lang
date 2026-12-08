@@ -3,7 +3,7 @@
 //! The envelope can prove a universal result. It cannot refute one unless an
 //! exact admitted tuple produces an actual disagreeing value.
 use super::*;
-use super::difference_bounds::{comparison_alternatives, Arc as OrderArc, DifferenceBounds};
+use super::difference_bounds::{signed_comparison_alternatives, Arc as OrderArc, DifferenceBounds};
 
 pub(in crate::scalar) fn has_checked_recipe(body: &FunctionCallSites, expected: &ScalarType) -> bool {
     ordered_recipe(body, expected).is_some()
@@ -32,7 +32,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
     expected: &'a ScalarType,
     domains: &[IntegerSet],
     classes: &[usize],
-    orders: &[(usize, IntegerRelation, usize, BigInt)],
+    orders: &[(usize, IntegerRelation, usize, bool, BigInt)],
     relation: IntegerRelation,
     bound: RectangleBound<'_>,
 ) -> Option<(bool, Option<SymbolicLiteralFailure<'a>>)> {
@@ -196,13 +196,13 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
 }
 
 fn expand_orders(
-    orders: &[(usize, IntegerRelation, usize, BigInt)], dimensions: &[usize], work: &mut usize,
+    orders: &[(usize, IntegerRelation, usize, bool, BigInt)], dimensions: &[usize], work: &mut usize,
 ) -> Option<Vec<Vec<OrderArc>>> {
     let mut result = vec![Vec::new()];
-    for (left,relation,right,offset) in orders {
+    for (left,relation,right,reflected,offset) in orders {
         let left=*dimensions.get(*left)?;
         let right=*dimensions.get(*right)?;
-        let alternatives=comparison_alternatives(left,right,offset,*relation);
+        let alternatives=signed_comparison_alternatives(left,false,right,*reflected,offset,*relation);
         charge_call_work(work,result.len().checked_mul(alternatives.len())?)?;
         if alternatives.len()==1 {
             let [only]=alternatives.as_slice() else {return None;};
@@ -248,7 +248,10 @@ impl Recipe<'_> {
         // This is a mathematical comparison with the authored proof's
         // transformed entry, not an additional source integer operation.
         if let Some(reflection) = transform.filter(|transform| transform.reflected) {
-            return Some((low + entry_low - &reflection.offset, high + entry_high - &reflection.offset));
+            let (low,high)=closed.and_then(|bounds|
+                bounds.sum(*axis_by_id.get(&result_key)?,*dimensions.get(entry)?))
+                .unwrap_or_else(||(low+entry_low,high+entry_high));
+            return Some((low-&reflection.offset,high-&reflection.offset));
         }
         let (low, high) = if result_key == *entry_key {
             (BigInt::default(), BigInt::default())
@@ -365,7 +368,9 @@ fn envelope<'a>(
                     _ => None,
                 };
                 let (low, high) = match operation {
-                    Add => (ll + rl, lh + rh),
+                    Add => order.and_then(|(bounds,axes)|
+                        bounds.sum(*axes.get(&left_key)?,*axes.get(&right_key)?))
+                        .unwrap_or_else(||(ll+rl,lh+rh)),
                     Subtract if same_value => (BigInt::default(), BigInt::default()),
                     Subtract => {
                         // A plain immutable alias and a value-preserving cast

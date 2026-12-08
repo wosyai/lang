@@ -22923,7 +22923,7 @@ struct CheckedIntegerGuardSlots<'a> {
     comparisons: Vec<ImportedEntryGuard<'a>>,
     domains: Vec<(usize, &'a IntegerSet)>,
     entry_equalities: Vec<(usize, usize)>,
-    entry_orders: Vec<(usize, IntegerRelation, usize, BigInt)>,
+    entry_orders: Vec<(usize, IntegerRelation, usize, bool, BigInt)>,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -23028,9 +23028,11 @@ impl<'a> CheckedIntegerGuardSlots<'a> {
     fn accepts(&self, arguments: &[&BigInt]) -> bool {
         self.arity == arguments.len() && !self.always_rejects
             && self.entry_equalities.iter().all(|(left, right)| arguments.get(*left) == arguments.get(*right))
-            && self.entry_orders.iter().all(|(left, relation, right, offset)|
-                arguments.get(*left).zip(arguments.get(*right)).is_some_and(|(&a,&b)|
-                    relation.accepts(a.cmp(&(b + offset)))))
+            && self.entry_orders.iter().all(|(left, relation, right, reflected, offset)|
+                arguments.get(*left).zip(arguments.get(*right)).is_some_and(|(&a,&b)| {
+                    let right=if *reflected {offset-b} else {b+offset};
+                    relation.accepts(a.cmp(&right))
+                }))
             && self.boolean.iter().all(|&(slot,required)| {
                 arguments.get(slot).and_then(|value| super::checker_flow::bool_result_lane(value)) == Some(usize::from(required))
             })
@@ -23101,17 +23103,17 @@ fn checked_scalar_guard_slots_with_constraints<'a, const ALLOW_DOMAIN: bool>(
                     guard.boolean.push((slot,*value));
                 }
             }
-            CheckerPredicate::ProofEntryRelation { left, right, ty, relation, offset } => {
+            CheckerPredicate::ProofEntryRelation { left, right, ty, relation, reflected, offset } => {
                 if !allow_equality || !is_integer_type(ty) { return None; }
                 let left = bindings.iter().position(|binding| binding == left)?;
                 let right = bindings.iter().position(|binding| binding == right)?;
                 if &parameters.get(left)?.ty != ty || &parameters.get(right)?.ty != ty { return None; }
-                if offset.sign() == num_bigint::Sign::NoSign
+                if !*reflected && offset.sign() == num_bigint::Sign::NoSign
                     && Some(*relation) == IntegerRelation::from_operator(&BinaryOperator::Equal)
                 {
                     guard.entry_equalities.push((left, right));
                 } else {
-                    guard.entry_orders.push((left, *relation, right, offset.clone()));
+                    guard.entry_orders.push((left, *relation, right, *reflected, offset.clone()));
                 }
             }
             CheckerPredicate::DirectiveDisjunction { .. } | CheckerPredicate::ProofReflexiveBranch(_) => return None,
@@ -23134,16 +23136,19 @@ fn checked_scalar_guard_slots_with_constraints<'a, const ALLOW_DOMAIN: bool>(
     // Use the original independently declared typed intervals to
     // authenticate each shifted input of the conjunction. No bound
     // derived from this shifted predicate can establish its own width.
-    if guard.entry_orders.iter().any(|(_, _, _, offset)| offset.sign() != num_bigint::Sign::NoSign) {
+    if guard.entry_orders.iter().any(|(_,_,_,reflected,offset)|*reflected || offset.sign()!=num_bigint::Sign::NoSign) {
         let mut work = 0;
         let axes = guard.independent_integer_axes(body, &mut work)?;
-        for (_, _, right, offset) in &guard.entry_orders {
-            if offset.sign() == num_bigint::Sign::NoSign { continue; }
+        for (_, _, right, reflected, offset) in &guard.entry_orders {
+            if !*reflected && offset.sign() == num_bigint::Sign::NoSign { continue; }
             let ty = &parameters.get(*right)?.ty;
             let input_axis = axes.get(*right)?;
             for (lo, hi) in input_axis.intervals() {
                 super::checker_flow::charge_call_work(&mut work, 1)?;
-                if [lo, hi].into_iter().any(|end| !integer_literal_fits_type(&(end + offset), ty)) { return None; }
+                if [lo,hi].into_iter().any(|end| {
+                    let actual=if *reflected {offset-end} else {end+offset};
+                    !integer_literal_fits_type(&actual,ty)
+                }) {return None;}
             }
         }
     }
@@ -25784,9 +25789,9 @@ fn typed_arithmetic_entry_relation(
         ScalarExpression::Binary { operator, left, right, .. } => {
             match (operator, left.as_ref(), right.as_ref()) {
                 (BinaryOperator::Add | BinaryOperator::Subtract, ScalarExpression::Name { name, .. }, value) =>
-                    (name, Some((concrete_integer_literal(value)?.into_owned(), *operator == BinaryOperator::Subtract))),
-                (BinaryOperator::Add, value, ScalarExpression::Name { name, .. }) =>
-                    (name, Some((concrete_integer_literal(value)?.into_owned(), false))),
+                    (name, Some((concrete_integer_literal(value)?.into_owned(), *operator == BinaryOperator::Subtract,false))),
+                (BinaryOperator::Add | BinaryOperator::Subtract, value, ScalarExpression::Name { name, .. }) =>
+                    (name, Some((concrete_integer_literal(value)?.into_owned(),false,*operator==BinaryOperator::Subtract))),
                 _ => return None,
             }
         }
@@ -25800,15 +25805,15 @@ fn typed_arithmetic_entry_relation(
     let right = inputs.iter().position(|name| name == right)?;
     let ty = &body.boundary.parameters.get(left)?.ty;
     if !is_integer_type(ty) || ty != &body.boundary.parameters.get(right)?.ty { return None; }
-    let offset = match shifted_literal {
-        Some((literal, negate)) if integer_literal_fits_type(&literal, ty) =>
-            if negate { -literal } else { literal },
+    let (offset,reflected) = match shifted_literal {
+        Some((literal, negate,reflected)) if integer_literal_fits_type(&literal, ty) =>
+            (if negate { -literal } else { literal },reflected),
         Some(_) => return None,
-        None => BigInt::default(),
+        None => (BigInt::default(),false),
     };
     let formals = body.boundary.checker_parameter_bindings.as_deref()?;
     Some(CheckerPredicate::ProofEntryRelation {
-        left: formals.get(left)?.clone(), right: formals.get(right)?.clone(), ty: ty.clone(), relation, offset,
+        left: formals.get(left)?.clone(), right: formals.get(right)?.clone(), ty: ty.clone(), relation, reflected,offset,
     })
 }
 

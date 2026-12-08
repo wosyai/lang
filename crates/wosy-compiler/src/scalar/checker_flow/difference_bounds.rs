@@ -119,6 +119,11 @@ impl DifferenceBounds {
         Some((-self.greatest.get(second)?.get(first)?.clone(), self.greatest.get(first)?.get(second)?.clone()))
     }
 
+    pub(super) fn sum(&self,first:usize,second:usize)->Option<(BigInt,BigInt)> {
+        let signed=self.signed.as_ref()?;
+        Some((-signed.upper(first*2+1,second*2)?.clone(),signed.upper(first*2,second*2+1)?.clone()))
+    }
+
     // Normalize one shortest-path potential vector to the fixed zero
     // coordinate. It obeys every original interval and every order edge,
     // and attains the upper differences relative to this chosen pivot.
@@ -135,9 +140,15 @@ impl DifferenceBounds {
 pub(super) fn comparison_alternatives(
     left:usize,right:usize,offset:&BigInt,relation:IntegerRelation,
 ) -> Vec<Vec<Arc>> {
+    signed_comparison_alternatives(left,false,right,false,offset,relation)
+}
+
+pub(super) fn signed_comparison_alternatives(
+    left:usize,lf:bool,right:usize,rf:bool,offset:&BigInt,relation:IntegerRelation,
+)->Vec<Vec<Arc>> {
     use std::cmp::Ordering::{Less,Equal,Greater};
-    let forward=|strict:bool| Arc::difference(left,right,if strict {offset-1u8} else {offset.clone()});
-    let reverse=|strict:bool| Arc::difference(right,left,if strict {-offset-1u8} else {-offset});
+    let forward=|strict:bool| Arc::signed(left,lf,right,rf,if strict {offset-1u8} else {offset.clone()});
+    let reverse=|strict:bool| Arc::signed(right,rf,left,lf,if strict {-offset-1u8} else {-offset});
     match [relation.accepts(Less),relation.accepts(Equal),relation.accepts(Greater)] {
         [false,false,false]=>Vec::new(),
         [true,false,false]=>vec![vec![forward(true)]],

@@ -33,7 +33,7 @@ pub(super) enum CheckerPredicate {
     #[cfg_attr(not(feature = "internal-checker"), allow(dead_code))]
     ProofReflexiveBranch(bool),
     #[cfg_attr(not(feature = "internal-checker"), allow(dead_code))]
-    ProofEntryRelation { left: ReferenceBindingId, right: ReferenceBindingId, ty: ScalarType, relation: IntegerRelation, offset: BigInt },
+    ProofEntryRelation { left: ReferenceBindingId, right: ReferenceBindingId, ty: ScalarType, relation: IntegerRelation, reflected:bool, offset: BigInt },
     Integer(IntegerPredicate),
     EntryDomain { binding: ReferenceBindingId, values: IntegerSet },
     DirectiveDisjunction {
@@ -3431,15 +3431,44 @@ impl IntegerInputs {
 
     #[cfg(feature = "internal-checker")]
     fn overwrite_affine(&mut self, axis: usize, value: &Rc<IntegerSet>, preserve_entry: bool, work: &mut usize) -> Option<()> {
-        for row in &mut self.0 {
+        let mut output=Vec::new();
+        for mut row in std::mem::take(&mut self.0) {
             let (equal, affine) = row.prepare_affine_overwrite(axis, preserve_entry, work)?;
+            // Saved aliases or another coordinate in the same affine class
+            // still denote the pre-write value. Otherwise project that value
+            // out of the already closed region, never constrain its new value.
+            let origin=match &equal {
+                EqualOverwrite::Promote {axis,..}=>Some((*axis,None)),
+                _=>row.affine_class(axis).and_then(|class| {
+                    let other=std::iter::once(class.anchor)
+                        .chain(class.members.iter().map(|&(member,_)|member))
+                        .find(|&other|other!=axis)?;
+                    Some((other,Some(class.between(other,axis)?)))
+                }),
+            };
+            let projected=row.order_facts.take();
             row.overwrite_prepared(axis, Rc::clone(value), preserve_entry, equal);
             if let AffineOverwrite::Replace {old_anchor,component} = affine {
                 row.replace_affine_component(old_anchor,component);
             }
+            if let Some(projected)=projected {
+                let zero=BigInt::default();
+                let operand=|coordinate| {
+                    if coordinate!=axis {return Some((coordinate,false,&zero));}
+                    let (old,transform)=origin.as_ref()?;
+                    Some((*old,transform.as_ref().is_some_and(|map|map.reflected),
+                        transform.as_ref().map_or(&zero,|map|&map.offset)))
+                };
+                charge_call_work(work,projected.len())?;
+                let retained=projected.iter().filter_map(|bound|
+                    Some(bound.substitute(operand(bound.left)?,operand(bound.right)?)))
+                    .collect::<Vec<_>>();
+                output.extend(row.normalize_orders(&retained,work)?.0);
+            } else {output.push(row);}
         }
         // Keep source row order even if rewriting a row makes a relation
         // disappear. Captured/anchored failure structure must not coalesce.
+        self.0=output;
         Some(())
     }
 
@@ -12099,8 +12128,6 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 let (axis,actual)=roots.lookup(binding)?;
                                 if actual!=ty || !super::typecheck::integer_literal_fits_type(literal,ty)
                                     || roots.projected_entry_axis.is_some()
-                                    || path.0.iter().any(|row|
-                                        row.affine_touches(axis) && row.order_mentions(axis))
                                 {return None;}
                                 let assigned=Rc::new(IntegerSet::singleton(literal));
                                 let work=roots.ordinary_local_work.get_or_insert(0);
