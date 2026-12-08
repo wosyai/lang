@@ -17248,10 +17248,11 @@ fn pruned_startup_independent_frame(
         // Use the dormant return interpreter only without initialized reads.
         || closed_dormant_float_plan(project, calls, root, body, false).is_some()
         || {
-            // A finite Unit call graph can be entered without any namespace
-            // snapshot only if every transitive frame is local and storage-free.
+            // A finite Unit or multi-result call graph can be entered
+            // independently after startup pruning, without a namespace
+            // snapshot, only when all transitive frames are local and storage-free.
             let mut frames = HashSet::new();
-            body.checker_returns_unit()
+            (body.checker_returns_unit() || closed_grouped_requirements(body))
                 && plan_finite_projected_history(project, calls, root, &mut frames, &mut 0, None).is_some()
                 && frames.into_iter().all(|(namespace, item)| namespace == root.0
                     && calls.function_body(namespace, item, None)

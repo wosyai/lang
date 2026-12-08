@@ -801,16 +801,14 @@ fn project_grouped_parent(row:&IntegerRow, operands:&[Atom],
     charge_call_work(work,cost.get())?;
     child.callable_history=row.callable_history;
     if row.symbolic_order() {
-        let mut axes=Vec::new();
-        for (slot,operand) in operands.iter().enumerate() {
-            match operand {
-                Atom::Axis(axis)=>axes.push((*axis,slot,BigInt::default())),
-                Atom::Affine(axis,map) if !map.reflected=>axes.push((*axis,slot,map.offset.clone())),
-                Atom::Affine(..)=>return None,
-                Atom::Literal(..)=>{},
-            }
-        }
-        let orders=row.project_orders(&axes,work)?;
+        // Materialization has authenticated the actual transformed
+        // argument. Project from that same row, including reflections,
+        // rather than reconstructing an unsigned approximation of it.
+        let axes=operands_in_frame.iter().enumerate().filter_map(|(slot,operand)|match operand {
+            CallableHistoryOperand::Axis(_,axis)=>Some((*axis,slot,BigInt::default())),
+            CallableHistoryOperand::Exact(..)=>None,
+        }).collect::<Vec<_>>();
+        let orders=materialized.project_orders(&axes,work)?;
         let mut projected=child.normalize_orders(&orders,work)?.0;
         if projected.len()!=1 {return None;}
         child=projected.pop()?;
@@ -863,7 +861,8 @@ fn apply_grouped_lane(row:&IntegerRow, operands:&[Atom], destinations:Option<&[u
                 ParallelScalarSource::Copy(axis) => continuation.append_alias(axis,Rc::clone(continuation.get(axis)?)),
                 ParallelScalarSource::Literal(value) => continuation.cells.push(value),
                 ParallelScalarSource::Affine(axis,transform) => {
-                    if continuation.order_mentions(axis) {return None;}
+                    // Adding a deterministic affine view cannot discard or
+                    // broaden the old row's constraints; it is re-closed below.
                     let plan=continuation.prepare_affine(axis,continuation.get(axis)?,&transform,work)?;
                     continuation.append_affine(plan);
                 }
