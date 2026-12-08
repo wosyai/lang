@@ -21406,16 +21406,17 @@ fn run_private_typed_result_catalog(
     catalog_composition::run_capped_typed(owner, scope, cap, NamedOrderedEvidence { observed:observer }, plans, arrays)
 }
 
-// A proof declared in the package root may target a private namespace
-// callable reached by that namespace's original initialization. Formal-only
-// traversal can service a bounded request only if no startup call can emit
-// an authored diagnostic. Authenticate every direct typed edge, rather than
-// inferring completeness from an empty report after the walk.
+// A root theorem may target a pure callable actually reached by its own
+// startup or by startup in a private namespace. No ordinary failure can
+// consume a bounded request only if the census and every direct typed edge
+// establish that before visiting the original proof obligations.
 #[cfg(feature = "internal-checker")]
-fn obligation_free_qualified_startup(owner:&PreparedCheckerProject, root:&SourceIdentity, startup_count:usize)->bool {
+fn obligation_free_typed_startup(owner:&PreparedCheckerProject, root:&SourceIdentity, startup_count:usize)->bool {
     let (project,calls)=owner.parts();
     if owner.has_opaque_artifact_dispatch() || project.modules.len()!=startup_count {return false;}
     let mut bodies=HashSet::new();
+    let mut candidates=HashSet::new();
+    let mut direct_targets=HashSet::new();
     for (module,source) in project.modules.iter().enumerate() {
         if (source.source.project!=root.project || source.source.package!=root.package)
             || is_linked_access_source(&source.source) {return false;}
@@ -21434,8 +21435,11 @@ fn obligation_free_qualified_startup(owner:&PreparedCheckerProject, root:&Source
                         Some(ResolvedCallTarget::ModuleCallable{concrete:ConcreteCallSelection::Declaration,..})))
             {return false;}
             bodies.insert((&source.source,function.name_span));
+            candidates.insert((module,item));
+            direct_targets.extend(body.structure.checker_direct_targets.values().copied());
         }
     }
+    if !direct_targets.is_subset(&candidates) { return false; }
     (0..startup_count).all(|module| calls.initialization_region(module).is_some_and(|region|
         matches!(&region.detail,ModuleInitializationDetail::Occurrences(topology)
             if topology.callable_escapes.is_empty() && topology.call_targets.values().all(|target|matches!(
@@ -21508,9 +21512,9 @@ fn run_private_named_after_startup(
         && ((0..startup_count).all(|ordinal| {
             calls.initialization_region(ordinal).is_some_and(|region|
                 matches!(&region.detail, ModuleInitializationDetail::Occurrences(topology) if topology.call_targets.is_empty()))
-        }) || (qualified && !foreign_catalog
+        }) || (!foreign_catalog
             && named_definitions.iter().all(|(source, ..)| *source == root)
-            && obligation_free_qualified_startup(&owner.prepared,root,startup_count)))
+            && obligation_free_typed_startup(&owner.prepared,root,startup_count)))
     {
         // A closed census found no authored path that could consume
         // this quota, and any initialization calls are proven silent. Verify the
