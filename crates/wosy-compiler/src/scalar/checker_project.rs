@@ -1784,8 +1784,16 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
                 )?;
                 continue;
             }
-            if (callbacks.is_some() || completed_visits.is_some())
-                && has_projected_unit_history_edge(calls,target,callbacks,completed_visits.is_some())
+            // A storage-free Unit leaf using typed lexical relations needs
+            // the authored symbolic cursor even though it has no call edge.
+            // An exhaustive quota selects paths, never a weaker evaluator.
+            let lexical_leaf=body.call_occurrences.is_empty() && body.assignments.is_empty()
+                && body.boundary.parameters.len()>1
+                && body.boundary.parameters.iter().all(|input|is_integer_type(&input.ty))
+                && !body.structure.checker_ordinary_integer_comparisons.is_empty()
+                && closed_actual_unit_with_scalar_history_frame(body);
+            if lexical_leaf || ((callbacks.is_some() || completed_visits.is_some())
+                && has_projected_unit_history_edge(calls,target,callbacks,completed_visits.is_some()))
             {
                 let mut spent = 0;
                 if plan_finite_projected_history(project,calls,target,&mut closed_units,&mut spent,callbacks).is_some() {
@@ -4737,9 +4745,14 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
             })
         }));
     #[cfg(feature = "internal-checker")]
+    let exact_unit_history = *expected == ScalarType::Unit
+        && collection.is_some_and(|(caller,_)| caller == &declaration.source)
+        && topology.structure.checker_direct_targets.get(&occurrence).is_some_and(|&(owner,item)|
+            actual.calls.function_body(owner,item,None).is_some_and(closed_actual_unit_with_scalar_history_frame));
+    #[cfg(feature = "internal-checker")]
     let exact_startup_wide = signature.parameters.len()>2
         && (((actual.real_integer_input_profile(expected,collection.is_some()) || checked_named_wide
-                || (pair_receivers.is_some() && collection.is_some()))
+                || exact_unit_history || (pair_receivers.is_some() && collection.is_some()))
                 && signature.parameters.iter().all(is_integer_type))
             || (module_bool_initializer && allow_bool
                 && signature.parameters.iter().all(|ty| *ty == ScalarType::Bool || is_integer_type(ty))));
@@ -9276,6 +9289,11 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             (parameters, slots, ActualProjectedArguments::ExactWide(tuple))
                 if (startup_wide_rank || startup_named || ordinary_named_wide || forwarded_arithmetic.is_some()
                     || fixed_array || startup_plain_scalar || module_bool_initializer || ordinary_result_vector
+                    // The original startup occurrence and typed directed
+                    // target have already supplied a concrete formal tuple.
+                    || (ACTUAL_STARTUP && *expected == ScalarType::Unit
+                        && passive_caller == Some(&owner.source) && collection.is_some()
+                        && closed_actual_unit_with_scalar_history_frame(body))
                     || self.real_integer_input_profile(expected,collection.is_some()))
                 && tuple.len() == parameters.len() && slots.len() == parameters.len()
                 && tuple.iter().zip(parameters.iter().zip(slots)).all(|((ty, value), (parameter, slot))|

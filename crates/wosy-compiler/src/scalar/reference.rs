@@ -9284,7 +9284,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                             // Do not give a qualified/indirect call new
                             // authority or revisit its entire signature per
                             // local argument.
-                            (&declaration.source == *source && is_integer_type(&output.ty))
+                            (&declaration.source == *source
+                                && (is_integer_type(&output.ty) || output.ty==ScalarType::Unit))
                                 || (declarations.checker_proof_targets.contains(&(&declaration.source, declaration.range))
                                     && signature.parameters.iter().all(is_integer_type)
                                     && (is_integer_type(&output.ty) || matches!(&output.ty,
