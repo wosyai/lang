@@ -1998,6 +1998,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let mut aggregate_arguments = BTreeMap::new();
                 let mut array_argument = None;
                 let mut raw_arguments = Vec::new();
+                let mut region_transfer_inputs = BTreeSet::new();
                 for (position, argument) in arguments.iter().enumerate() {
                     let ordinal =
                         self.expression_ordinal(parent, OccurrenceEdge::CallArgument(position));
@@ -2078,6 +2079,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     let parameter = signature.and_then(|signature| signature.parameters.get(position));
                     if matches!(parameter, Some(ScalarType::RawPointer(_))) {
                         raw_arguments.push(position);
+                    }
+                    if matches!(target, ResolvedCallTarget::ModuleCallable { .. })
+                        && parameter.is_some_and(|parameter| self.region_allocator_type(parameter))
+                    {
+                        if let Some(moved) = self.cursor.filter(|point| Some(*point) != read) {
+                            if let CfgPointKind::Move { place, .. } = &self.cfg.points[moved.0].kind {
+                                if place.projections.is_empty() {
+                                    region_transfer_inputs.insert(place.binding.clone());
+                                }
+                            }
+                        }
                     }
                     if position == 0 && matches!(parameter, Some(ScalarType::RuntimeArray { .. })) {
                         array_argument = self.cursor.filter(|point| Some(*point) != read)
@@ -2274,6 +2286,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 }
                 if let Some(owner) = retire_module_region {
                     self.region_plan.module_retirements.insert(id, owner);
+                }
+                if !region_transfer_inputs.is_empty() {
+                    self.region_plan.transfers.insert(id, region_transfer_inputs);
                 }
                 if let Some(receipt) = selected {
                     self.proof_points.indirect_selections.observe(id, receipt);
@@ -11445,6 +11460,21 @@ fn validate_initializer_region_returns(
     };
     let module_calls = inventory.compile(topology.calls.iter().copied().filter_map(direct_key), &bindings);
     for &call in &topology.calls {
+        if direct_key(call).is_some() {
+            if let Some(signature) = topology.checked_call_signatures.get(&call) {
+                for (index, parameter) in signature.parameters.iter().enumerate() {
+                    if !region_type(parameter) { continue; }
+                    let Some(OccurrenceNode::Expression(argument)) = topology.structure.edges.get(&(
+                        OccurrenceParent::Expression(call), OccurrenceEdge::CallArgument(index),
+                    )) else { continue; };
+                    let Some(InitializationName::Storage(InitializationStorage::Module(declaration))) =
+                        topology.identities.names.get(argument) else { continue; };
+                    if let Some(action) = bindings.transfer(&bound(*declaration), source(topology.occurrences[argument.0].span)) {
+                        actions.values.entry(call).or_default().push(action);
+                    }
+                }
+            }
+        }
         if let Some(effect) = direct_key(call).and_then(|key|
             module_calls.flow(&key, source(topology.occurrences[call.0].span)))
         {
@@ -12404,6 +12434,11 @@ fn build_reference_body_cfg(
                 && call_sites.allocation_length_call_targets.is_empty()
                 && call_sites.callable_escapes.is_empty()
                 && call_sites.structure.module_storage_uses.is_empty();
+        }
+        if builder.region_allocator_type(ty) {
+            let binding = builder.names[name].clone();
+            builder.region_plan.local_owners.insert(binding.clone(), ReferenceScopeId(0));
+            builder.region_plan.owned_formals.insert(binding);
         }
         if builder.aggregate_facts.array_formal.is_some() && aggregate::array_neutral_scalar(ty) {
             builder.aggregate_facts.neutral_array_scalars.insert(builder.names[name].clone());

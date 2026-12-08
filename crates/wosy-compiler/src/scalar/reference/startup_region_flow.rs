@@ -235,6 +235,14 @@ impl StartupRegionBindings {
             site, event: Event::Retire(owner.clone()),
         })
     }
+    pub(super) fn transfer(
+        &self, owner: &super::ReferenceBindingId, site: SourceSpan,
+    ) -> Option<OrderedRegionFlow> {
+        self.owners.contains_key(owner).then(|| OrderedRegionFlow::Action {
+            site, event: Event::Transfer(owner.clone()),
+        })
+    }
+
     pub(super) fn finish(self, body: OrderedRegionFlow) -> OrderedRegionFlow {
         OrderedRegionFlow::Sequence(std::iter::once(body).chain(self.owners.into_iter().map(
             |(owner, site)| OrderedRegionFlow::Action { site, event: Event::OwnerExit(owner) }

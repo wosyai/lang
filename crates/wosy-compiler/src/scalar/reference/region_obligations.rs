@@ -41,6 +41,7 @@ pub(super) enum Error {
 pub(crate) struct RegionPlan {
     pub(super) local_owners: BTreeMap<ReferenceBindingId, ReferenceScopeId>,
     pub(super) borrowed_owners: BTreeMap<ReferenceBindingId, usize>,
+    pub(super) owned_formals: BTreeSet<ReferenceBindingId>,
     pub(super) members: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     pub(super) member_fields: BTreeMap<ReferenceBindingId, Vec<(Vec<ScalarStructFieldId>, ReferenceBindingId)>>,
     pub(super) retire: BTreeMap<CfgPointId, ReferenceBindingId>,
@@ -210,8 +211,10 @@ impl RegionPlan {
                 row.extend(owners.iter().cloned().map(Event::EnterOwned));
             }
             match &point.kind {
-                CfgPointKind::Entry =>
-                    row.extend(self.borrowed_owners.keys().cloned().map(Event::EnterBorrowed)),
+                CfgPointKind::Entry => {
+                    row.extend(self.borrowed_owners.keys().cloned().map(Event::EnterBorrowed));
+                    row.extend(self.owned_formals.iter().cloned().map(Event::EnterOwned));
+                }
                 CfgPointKind::Bind { binding } => {
                     if self.local_owners.contains_key(binding) && !already_received.contains(binding) {
                         row.push(Event::EnterOwned(binding.clone()));
