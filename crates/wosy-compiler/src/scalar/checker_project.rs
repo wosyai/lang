@@ -4792,7 +4792,7 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
                         actual.project.modules.get(owner).is_some_and(|module|
                             module.source==declaration.source
                                 && actual.completed_namespace_call(caller,module,owner,body,signature,expected,ordered.visits))
-                            && body.call_occurrences.is_empty() && closed_additive_history_unit(body)
+                            && closed_additive_qualified_leaf(body)
                     }
                 })));
     #[cfg(feature = "internal-checker")]
@@ -7184,7 +7184,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 return (caller.project!=owner.source.project || caller.package!=owner.source.package)
                     && visits.and_then(|order|order.get(target))==Some(&InitializationVisit::Completed)
                     && self.calls.initialization_region(target).is_some_and(|region| region.source==owner.source)
-                    && body.call_occurrences.is_empty() && closed_additive_history_unit(body)
+                    && closed_additive_qualified_leaf(body)
                     && signature.parameters.iter().all(is_integer_type);
             }
             return completed_sibling;
@@ -9089,7 +9089,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             // inner calls; its proof is identical to an in-module activation
             // once the already initialized source and exact site are checked.
             let qualified_additive = caller != &owner.source && Observer::REAL_EXTENDED_SCALAR_LOCALS
-                && body.call_occurrences.is_empty() && closed_additive_history_unit(body)
+                && closed_additive_qualified_leaf(body)
                 && self.completed_namespace_call(caller, owner, target.0, body, signature, expected, ordered.visits);
             let plain_unit_tree = search.proof_free_scalar_initializers && *expected == ScalarType::Unit
                 && (conditional_scalar_tree || qualified_additive || ((!body.call_occurrences.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty()
@@ -9363,8 +9363,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                         } else {
                             // The original caller and completed namespace
                             // were authenticated above, before matching slots.
-                            passive_caller.is_some() && body.call_occurrences.is_empty()
-                                && closed_additive_history_unit(body)
+                            passive_caller.is_some() && closed_additive_qualified_leaf(body)
                         }))
                     || self.real_integer_input_profile(expected,collection.is_some()))
                 && tuple.len() == parameters.len() && slots.len() == parameters.len()
@@ -17966,6 +17965,14 @@ fn closed_ordinary_arithmetic_unit(body: &FunctionCallSites) -> bool {
 pub(super) fn closed_additive_history_unit(body: &FunctionCallSites) -> bool {
     matches!(ordinary_unit_arithmetic_effect(body, true),
         Some(super::checker_flow::HistoryFrameEffects::ClosedAdditiveUnit))
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_additive_qualified_leaf(body:&FunctionCallSites)->bool {
+    // The existing typed cursor reads a local allocation extent as an
+    // original ArrayLen operation. It is not a second user-defined frame.
+    (body.call_occurrences.is_empty() || closed_array_extent_history(body))
+        && closed_additive_history_unit(body)
 }
 
 #[cfg(feature = "internal-checker")]
