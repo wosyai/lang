@@ -126,7 +126,7 @@ choose = overload {{
         let start = text.find(call).unwrap() as u32;
         let span = SourceSpan::new(
             root.clone(),
-            ByteSpan::new(start, start + call.len() as u32),
+            ByteSpan::new(start, start + "choose".len() as u32),
         );
         let parsed = parse_source(root.clone(), text, &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -149,10 +149,10 @@ choose = overload {{
                     let [diagnostic] = diagnostics.as_slice() else {
                         panic!("{target_layout:?}: {diagnostics:?}");
                     };
-                    assert_eq!(diagnostic.code, "B0003");
+                    assert_eq!(diagnostic.code, "B0004");
                     assert_eq!(
                         diagnostic.message,
-                        "expression type does not match expected type"
+                        "overload output does not match the expected receiver"
                     );
                     assert_eq!(diagnostic.labels[0].span, span);
                 }
