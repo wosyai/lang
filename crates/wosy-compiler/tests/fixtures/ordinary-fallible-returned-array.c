@@ -26,6 +26,11 @@ void __wosy_core_free(void *pointer) {
     live = 0;
 }
 
+void __wosy_release_proven_owner(void *address) {
+    __wosy_core_free(address);
+}
+
+
 void __wosy_core_system_panic(void) { __builtin_trap(); }
 
 extern u64 wosy_ordinary_fallible(u64 count, u64 start);

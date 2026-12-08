@@ -53,6 +53,11 @@ void __wosy_core_free(void *pointer) {
     --live;
 }
 
+void __wosy_release_proven_owner(void *address) {
+    __wosy_core_free(address);
+}
+
+
 void __wosy_core_system_panic(void) { __builtin_trap(); }
 
 static void begin(unsigned first, unsigned second, unsigned count) {

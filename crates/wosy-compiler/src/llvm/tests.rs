@@ -9768,7 +9768,7 @@ fn guarded_fallible_scalar_uses_shared_lexical_ownership_on_both_targets() {
                 let body = self_tail_test_body(&llvm, "i32", &symbol);
                 assert_eq!(body.matches("call ptr @__wosy_core_alloc(i64 4, i64 4)").count(), 1, "{body}");
                 assert_eq!(body.matches("icmp ne ptr %allocation, null").count(), 1, "{body}");
-                assert_eq!(body.matches("call void @__wosy_core_free(ptr %allocation)").count(), 1, "{body}");
+                assert_eq!(body.matches("call void @__wosy_release_proven_owner(ptr %allocation)").count(), 1, "{body}");
                 assert_eq!(body.matches(&format!("store i32 {initial}, ptr %allocation")).count(), 1, "{body}");
                 assert!(body.contains("br i1 %fallible.present, label %fallible.initialize, label %fallible.continue"), "{body}");
                 assert!(body.contains("br i1 %fallible.present, label %fallible.release, label %fallible.released"), "{body}");
@@ -9782,7 +9782,7 @@ fn guarded_fallible_scalar_uses_shared_lexical_ownership_on_both_targets() {
                 assert!(initialize.contains(&format!("store i32 {initial}, ptr %allocation")), "{body}");
                 let (_, cleanup) = body.split_once("\nfallible.release:").expect("release block");
                 let (cleanup, _) = cleanup.split_once("\nfallible.released:").expect("release continuation");
-                assert!(cleanup.contains("call void @__wosy_core_free(ptr %allocation)"), "{body}");
+                assert!(cleanup.contains("call void @__wosy_release_proven_owner(ptr %allocation)"), "{body}");
             }
         }
     }
@@ -9810,7 +9810,7 @@ fn guarded_integer_literal_uses_exact_declared_layout() {
             let body = self_tail_test_body(&llvm, ir_ty, "checked");
             assert_eq!(body.matches(&format!("call ptr @__wosy_core_alloc(i64 {width}, i64 {width})")).count(), 1, "{body}");
             assert_eq!(body.matches(&format!("store {ir_ty} {stored}, ptr %allocation")).count(), 1, "{body}");
-            assert!(body.contains("call void @__wosy_core_free(ptr %allocation)"), "{body}");
+            assert!(body.contains("call void @__wosy_release_proven_owner(ptr %allocation)"), "{body}");
         }
     }
 }
@@ -9849,7 +9849,7 @@ fn guarded_fallible_named_integer_initializer_stays_single_evaluation() {
             let input_value = loads.next().expect("named initializer load");
             assert!(loads.next().is_none(), "{body}");
             assert_eq!(body.matches(&format!("store i64 {input_value}, ptr %allocation")).count(), 1, "{body}");
-            assert_eq!(body.matches("call void @__wosy_core_free(ptr %allocation)").count(), 1, "{body}");
+            assert_eq!(body.matches("call void @__wosy_release_proven_owner(ptr %allocation)").count(), 1, "{body}");
         }
     }
 }
@@ -9903,7 +9903,7 @@ i32() overlap = fn {
             let symbol = self_tail_test_symbol(&source, project_route, "siblings");
             let body = self_tail_test_body(&ir, "i32", &symbol);
             assert_eq!(body.matches("call ptr @__wosy_core_alloc(").count(), 2, "{body}");
-            assert_eq!(body.matches("call void @__wosy_core_free(").count(), 2, "{body}");
+            assert_eq!(body.matches("call void @__wosy_release_proven_owner(").count(), 2, "{body}");
             assert!(body.contains("call ptr @__wosy_core_alloc(i64 1, i64 1)"), "{body}");
             assert!(body.contains("call ptr @__wosy_core_alloc(i64 4, i64 4)"), "{body}");
             if let Some(output_dir) = std::env::var_os("WOSY_FALLIBLE_TEST_IR_DIR") {
@@ -9919,7 +9919,7 @@ i32() overlap = fn {
         let ir = emit_scalar_llvm(&overlap).unwrap().to_text();
         let body = self_tail_test_body(&ir, "i32", &self_tail_test_symbol(&source, false, "overlap"));
         assert_eq!(body.matches("call ptr @__wosy_core_alloc(").count(), 2, "{body}");
-        assert_eq!(body.matches("call void @__wosy_core_free(").count(), 2, "{body}");
+        assert_eq!(body.matches("call void @__wosy_release_proven_owner(").count(), 2, "{body}");
     }
 }
 
@@ -9975,7 +9975,7 @@ i32() nested = fn {
             let symbol = self_tail_test_symbol(&source, project_route, "sequential");
             let body = self_tail_test_body(&ir, "i32", &symbol);
             assert_eq!(body.matches("call ptr @__wosy_core_alloc(").count(), 2, "{body}");
-            assert_eq!(body.matches("call void @__wosy_core_free(").count(), 2, "{body}");
+            assert_eq!(body.matches("call void @__wosy_release_proven_owner(").count(), 2, "{body}");
             assert!(body.contains("call ptr @__wosy_core_alloc(i64 1, i64 1)"), "{body}");
             assert!(body.contains("call ptr @__wosy_core_alloc(i64 4, i64 4)"), "{body}");
             if let Some(output_dir) = std::env::var_os("WOSY_FALLIBLE_TEST_IR_DIR") {
@@ -9991,7 +9991,7 @@ i32() nested = fn {
         let ir = emit_scalar_llvm(&nested).unwrap().to_text();
         let body = self_tail_test_body(&ir, "i32", &self_tail_test_symbol(&source, false, "nested"));
         assert_eq!(body.matches("call ptr @__wosy_core_alloc(").count(), 2, "{body}");
-        assert_eq!(body.matches("call void @__wosy_core_free(").count(), 2, "{body}");
+        assert_eq!(body.matches("call void @__wosy_release_proven_owner(").count(), 2, "{body}");
     }
 }
 
@@ -10024,7 +10024,7 @@ if (observed() != 258) { core.system_panic(); };
             let symbol = self_tail_test_symbol(&source, project_route, "observed");
             let body = self_tail_test_body(&ir, "i32", &symbol);
             assert_eq!(body.matches("call ptr @__wosy_core_alloc(i64 8, i64 4)").count(), 1, "{body}");
-            assert_eq!(body.matches("call void @__wosy_core_free(ptr %allocation)").count(), 1, "{body}");
+            assert_eq!(body.matches("call void @__wosy_release_proven_owner(ptr %allocation)").count(), 1, "{body}");
             assert!(!body.contains("struct_literal") && !body.contains("memmove") && !body.contains("memcpy"), "{body}");
             let (_, initialize) = body.split_once("\nfallible.initialize:").expect("initialize block");
             let (initialize, _) = initialize.split_once("\nfallible.continue:").expect("initialize continuation");
@@ -10092,7 +10092,7 @@ if (observed() != 64) { core.system_panic(); };
             let symbol = self_tail_test_symbol(source, project_route, "observed");
             let body = self_tail_test_body(&ir, "i32", &symbol);
             assert_eq!(body.matches("call ptr @__wosy_core_alloc(").count(), 1, "{body}");
-            assert_eq!(body.matches("call void @__wosy_core_free(").count(), 1, "{body}");
+            assert_eq!(body.matches("call void @__wosy_release_proven_owner(").count(), 1, "{body}");
             assert!(body.contains("store i32 17"), "{body}");
             assert!(!body.contains("deref_is_null"), "{body}");
             if let Some(output_dir) = std::env::var_os("WOSY_GUARDED_NESTED_IR_DIR") {
@@ -10164,7 +10164,7 @@ if (observed(241,30001) != 30242) { core.system_panic(); };
             let (initialize, _) = initialize.split_once("\nfallible.continue:").expect("join block");
             assert!(initialize.contains(&format!("store i8 {tag}"))
                 && initialize.contains(&format!("store i32 {wide}")), "{body}");
-            assert_eq!(body.matches("call void @__wosy_core_free(ptr %allocation)").count(), 1, "{body}");
+            assert_eq!(body.matches("call void @__wosy_release_proven_owner(ptr %allocation)").count(), 1, "{body}");
             assert!(!body.contains("struct_literal") && !body.contains("memmove") && !body.contains("memcpy"), "{body}");
             if let Some(output_dir) = std::env::var_os("WOSY_FALLIBLE_TEST_IR_DIR") {
                 let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -10265,7 +10265,7 @@ if (observed(true,30001) != 30001 || observed(false,30001) != 13) { core.system_
             for offset in [0, 4, 8] {
                 assert!(initialize.contains(&format!("getelementptr inbounds i8, ptr %allocation, i8 {offset}")), "{body}");
             }
-            assert_eq!(body.matches("call void @__wosy_core_free(ptr %allocation)").count(), 1, "{body}");
+            assert_eq!(body.matches("call void @__wosy_release_proven_owner(ptr %allocation)").count(), 1, "{body}");
             assert!(!body.contains("struct_literal") && !body.contains("memmove") && !body.contains("memcpy"), "{body}");
             if let Some(output_dir) = std::env::var_os("WOSY_FALLIBLE_TEST_IR_DIR") {
                 let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -10348,7 +10348,7 @@ if (inspect('G') != 71) { core.system_panic(); };
             for offset in [0, 4, 8] {
                 assert!(initialize.contains(&format!("getelementptr inbounds i8, ptr %allocation, i8 {offset}")), "{body}");
             }
-            assert_eq!(body.matches("call void @__wosy_core_free(ptr %allocation)").count(), 1, "{body}");
+            assert_eq!(body.matches("call void @__wosy_release_proven_owner(ptr %allocation)").count(), 1, "{body}");
             assert!(!body.contains("struct_literal") && !body.contains("memmove") && !body.contains("memcpy"), "{body}");
             if let Some(output_dir) = std::env::var_os("WOSY_FALLIBLE_TEST_IR_DIR") {
                 let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -10429,7 +10429,7 @@ if (inspect(1.25) != 1067450368) { core.system_panic(); };
             for offset in [0, 4, 8] {
                 assert!(initialize.contains(&format!("getelementptr inbounds i8, ptr %allocation, i8 {offset}")), "{body}");
             }
-            assert_eq!(body.matches("call void @__wosy_core_free(ptr %allocation)").count(), 1, "{body}");
+            assert_eq!(body.matches("call void @__wosy_release_proven_owner(ptr %allocation)").count(), 1, "{body}");
             assert!(!body.contains("struct_literal") && !body.contains("memmove") && !body.contains("memcpy"), "{body}");
             if let Some(output_dir) = std::env::var_os("WOSY_FALLIBLE_TEST_IR_DIR") {
                 let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -10480,7 +10480,7 @@ fn guarded_fallible_whole_copy_overwrites_one_original_backing() {
             let symbol = self_tail_test_symbol(&source, project_route, "observed");
             let body = self_tail_test_body(&ir, "i32", &symbol);
             assert_eq!(body.matches("call ptr @__wosy_core_alloc(i64 8, i64 4)").count(), 1, "{body}");
-            assert_eq!(body.matches("call void @__wosy_core_free(ptr %allocation)").count(), 1, "{body}");
+            assert_eq!(body.matches("call void @__wosy_release_proven_owner(ptr %allocation)").count(), 1, "{body}");
             assert!(body.contains("br i1 %fallible.present, label %if.then, label %if.else"), "{body}");
             assert!(body.contains("br i1 %fallible.present, label %fallible.release, label %fallible.released"), "{body}");
             let (_, present) = body.split_once("\nif.then:").expect("present edge");
@@ -10532,7 +10532,7 @@ fn guarded_fallible_named_aliases_keep_one_backing_and_one_presence_guard() {
             ] {
                 let body = self_tail_test_body(&llvm, "i64", &self_tail_test_symbol(&source, project_route, name));
                 assert_eq!(body.matches("call ptr @__wosy_core_alloc(i64 8, i64 8)").count(), 1, "{body}");
-                assert_eq!(body.matches("call void @__wosy_core_free(ptr %allocation)").count(), 1, "{body}");
+                assert_eq!(body.matches("call void @__wosy_release_proven_owner(ptr %allocation)").count(), 1, "{body}");
                 assert_eq!(body.matches("icmp ne ptr %allocation, null").count(), 1, "{body}");
                 assert!(body.contains(&format!("br i1 %fallible.{condition}, label %if.then, label %if.else")), "{body}");
                 assert!(body.contains("br i1 %fallible.present, label %fallible.release, label %fallible.released"), "{body}");
@@ -10607,7 +10607,7 @@ fn guarded_fallible_composed_conditions_keep_one_presence_and_one_cleanup() {
             for name in ["shared", "exclusive"] {
                 let body = self_tail_test_body(&llvm, "i64", &self_tail_test_symbol(&source, project_route, name));
                 assert_eq!(body.matches("call ptr @__wosy_core_alloc(i64 8, i64 8)").count(), 1, "{body}");
-                assert_eq!(body.matches("call void @__wosy_core_free(ptr %allocation)").count(), 1, "{body}");
+                assert_eq!(body.matches("call void @__wosy_release_proven_owner(ptr %allocation)").count(), 1, "{body}");
                 assert_eq!(body.matches("icmp ne ptr %allocation, null").count(), 1, "{body}");
                 assert_eq!(body.matches("br i1 %fallible.present, label %if.then").count(), 2, "{body}");
                 assert_eq!(body.matches("br i1 %fallible.absent, label %if.then").count(), 1, "{body}");
@@ -13058,7 +13058,7 @@ if (observed() != 1155 || observed() != 155 || observed() != 1102
             let module = context.create_module_from_ir(buffer).unwrap();
             module.verify().unwrap();
             let alloc = module.get_function("__wosy_core_alloc").unwrap();
-            let free = module.get_function("__wosy_core_free").unwrap();
+            let free = module.get_function("__wosy_release_proven_owner").unwrap();
             let function = module.get_function(&self_tail_test_symbol(&source, in_project, "observed")).unwrap();
             let instructions = function.get_basic_blocks().into_iter().flat_map(|block|
                 std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
@@ -13124,7 +13124,7 @@ if (observed(7) != 15 || observed(7) != -1) { core.system_panic(); };
                 let module = context.create_module_from_ir(buffer).unwrap();
                 module.verify().unwrap();
                 let alloc = module.get_function("__wosy_core_alloc").unwrap();
-                let free = module.get_function("__wosy_core_free").unwrap();
+                let free = module.get_function("__wosy_release_proven_owner").unwrap();
                 let function = module.get_function(&self_tail_test_symbol(&source, in_project, "observed")).unwrap();
                 let wrapper = module.get_function(&self_tail_test_symbol(&source, in_project, "wrapper")).unwrap();
                 let instructions = function.get_basic_blocks().into_iter().flat_map(|block|
@@ -13267,7 +13267,7 @@ if (observed(7) != 0 || observed(7) != 0 || observed(7) != 0 || observed(7) != 0
                 }
                 let [rhs] = calls_to(caller, previous)[..] else { panic!("{llvm}") };
                 let [dest] = calls_to(caller, alloc)[..] else { panic!("{llvm}") };
-                assert_eq!(calls_to(caller, free).len(), 1);
+                assert_eq!(calls_to(caller, module.get_function("__wosy_release_proven_owner").unwrap()).len(), 1);
                 assert_eq!(dest.get_parent().unwrap().get_name().to_bytes(), b"fallible.destination");
                 let flag = rhs.get_next_instruction().unwrap();
                 assert_eq!(flag.get_opcode(), InstructionOpcode::ExtractValue);
@@ -14002,7 +14002,7 @@ if (observed(7, 9) != 99 || observed(7, 9) != 99 || observed(7, 9) != 99
             let [first] = calls_to(authored("_read_from_buffer"))[..] else { panic!("{llvm}") };
             let [second] = calls_to(authored("_read_next"))[..] else { panic!("{llvm}") };
             let [destination] = calls_to(module.get_function("__wosy_core_alloc").unwrap())[..] else { panic!("{llvm}") };
-            assert_eq!(calls_to(module.get_function("__wosy_core_free").unwrap()).len(), 1);
+            assert_eq!(calls_to(module.get_function("__wosy_release_proven_owner").unwrap()).len(), 1);
             let absence = *blocks.iter().find(|block| block.get_name().to_bytes() == b"fallible.field_absence").unwrap();
             let enters = |instruction: InstructionValue<'_>, block| instruction.get_operands()
                 .any(|operand| operand.and_then(|operand| operand.block()) == Some(block));
@@ -14092,7 +14092,7 @@ if (both_empty(7, 9) != 0 || both_empty(0, 9) != 0 || both_empty(0, 0) != 1
                 assert!(reaches_absence(first) && reaches_absence(second));
                 let [destination] = calls_to(module.get_function("__wosy_core_alloc").unwrap())[..] else { panic!("{llvm}") };
                 assert_eq!(destination.get_parent().unwrap().get_name().to_bytes(), b"fallible.destination");
-                assert_eq!(calls_to(module.get_function("__wosy_core_free").unwrap()).len(), 1);
+                assert_eq!(calls_to(module.get_function("__wosy_release_proven_owner").unwrap()).len(), 1);
                 if arms {
                     for (name, arm) in [("_then_value", b"if.then".as_slice()), ("_else_value", b"if.else".as_slice())] {
                         let [call] = calls_to(authored(name))[..] else { panic!("{llvm}") };
@@ -14175,7 +14175,7 @@ if (guarded(7, 9) != 14 || construct(0, 0) != 0 || replace(7, 9) != 14 || replac
                     assert!(enters(first_branch, second.get_parent().unwrap()));
                     assert!(enters(first_branch, failure) && enters(second_branch, failure));
                     assert_eq!(calls_to(module.get_function("__wosy_core_alloc").unwrap()).len(), usize::from(assignment));
-                    assert_eq!(calls_to(module.get_function("__wosy_core_free").unwrap()).len(), usize::from(assignment));
+                    assert_eq!(calls_to(module.get_function("__wosy_release_proven_owner").unwrap()).len(), usize::from(assignment));
                 }
                 if let Some(out) = std::env::var_os("WOSY_ORDINARY_STRUCT_FIELDS_IR_DIR") {
                     let target = if layout == ScalarTargetLayout::WASM32 { "wasm32" } else { "native64" };
@@ -14327,7 +14327,7 @@ if (observed(7, 9) != 99 || observed(7, 9) != 99 || observed(7, 9) != 99
             let [first] = calls_to(authored("_read_from_buffer"))[..] else { panic!("{llvm}") };
             let [second] = calls_to(authored("_read_next"))[..] else { panic!("{llvm}") };
             let [destination] = calls_to(module.get_function("__wosy_core_alloc").unwrap())[..] else { panic!("{llvm}") };
-            let [release] = calls_to(module.get_function("__wosy_core_free").unwrap())[..] else { panic!("{llvm}") };
+            let [release] = calls_to(module.get_function("__wosy_release_proven_owner").unwrap())[..] else { panic!("{llvm}") };
             let absent = *blocks.iter().find(|block| block.get_name().to_bytes() == b"fallible.field_absence").unwrap();
             let enters = |instruction: InstructionValue<'_>, block| instruction.get_operands()
                 .any(|operand| operand.and_then(|operand| operand.block()) == Some(block));
@@ -14416,7 +14416,7 @@ if (observed(true, 1) != 99 || observed(false, 0) != 41 || observed(true, 1) != 
             let [selection] = calls_to(choose)[..] else { panic!("{llvm}") };
             assert!(selection.get_parent().unwrap().get_name().to_bytes().starts_with(b"if.then"));
             assert_eq!(calls_to(module.get_function("__wosy_core_alloc").unwrap()).len(), 1);
-            assert_eq!(calls_to(module.get_function("__wosy_core_free").unwrap()).len(), 1);
+            assert_eq!(calls_to(module.get_function("__wosy_release_proven_owner").unwrap()).len(), 1);
             if let Some(helper_source) = release_source {
                 let helper = module.get_function(&project_function_name(helper_source, "check_index_in_extent")).unwrap();
                 let [bounds] = calls_to(helper)[..] else { panic!("{llvm}") };
@@ -14520,7 +14520,7 @@ if (observed(1) != 99 || observed(1) != 46 || observed(4294967297) != 0) { core.
             assert!(std::iter::successors(rhs.get_next_instruction(), |instruction| instruction.get_next_instruction())
                 .any(|instruction| instruction == selector));
             assert_eq!(calls_to(module.get_function("__wosy_core_alloc").unwrap()).len(), 1);
-            assert_eq!(calls_to(module.get_function("__wosy_core_free").unwrap()).len(), 1);
+            assert_eq!(calls_to(module.get_function("__wosy_release_proven_owner").unwrap()).len(), 1);
             let is_operand = |instruction, index, expected| known_field_operand(instruction, index)
                 .and_then(|value| value.as_instruction_value()) == Some(expected);
             let snapshot = instructions(rhs.get_parent().unwrap()).find(|instruction|
@@ -14646,7 +14646,7 @@ observed(4294967297);
                 let [selector] = calls_to(authored("_choose"))[..] else { panic!("{llvm}") };
                 assert_eq!(selector.get_parent().unwrap().get_name().to_bytes(), b"if.else");
                 assert_eq!(calls_to(module.get_function("__wosy_core_alloc").unwrap()).len(), 1);
-                assert_eq!(calls_to(module.get_function("__wosy_core_free").unwrap()).len(), 1);
+                assert_eq!(calls_to(module.get_function("__wosy_release_proven_owner").unwrap()).len(), 1);
                 let gep = blocks.iter().copied().flat_map(instructions).find(|instruction| {
                     if instruction.get_opcode() != InstructionOpcode::GetElementPtr { return false; }
                     let Some(index) = known_field_operand(*instruction, 2).and_then(|v| v.as_instruction_value()) else { return false; };
@@ -14744,7 +14744,7 @@ if (observed(7, 9, 0) != 99 || observed(7, 9, 0) != 99 || observed(7, 9, 0) != 9
                 .filter(|&instruction| CallSiteValue::try_from(instruction).ok()
                     .is_some_and(|call| call.get_called_fn_value() == Some(callee))).collect::<Vec<_>>();
             let [destination] = calls_to(module.get_function("__wosy_core_alloc").unwrap())[..] else { panic!("{llvm}") };
-            let [free] = calls_to(module.get_function("__wosy_core_free").unwrap())[..] else { panic!("{llvm}") };
+            let [free] = calls_to(module.get_function("__wosy_release_proven_owner").unwrap())[..] else { panic!("{llvm}") };
             let [first] = calls_to(authored("_read_from_buffer"))[..] else { panic!("{llvm}") };
             let [second] = calls_to(authored("_read_next"))[..] else { panic!("{llvm}") };
             let absent = *blocks.iter().find(|block| block.get_name().to_bytes() == b"fallible.field_absence").unwrap();
@@ -14862,7 +14862,7 @@ if (observed(3, 1) != 99 || observed(0, 0) != 0 || observed(3, 2) != 3
                     .filter(|&instruction| CallSiteValue::try_from(instruction).ok()
                         .is_some_and(|call| call.get_called_fn_value() == Some(callee))).collect::<Vec<_>>();
                 let alloc = module.get_function("__wosy_core_alloc").unwrap();
-                let free = module.get_function("__wosy_core_free").unwrap();
+                let free = module.get_function("__wosy_release_proven_owner").unwrap();
                 assert_eq!(calls_to(make, alloc).len(), 1);
                 assert!(calls_to(make, free).is_empty() && calls_to(observed, alloc).is_empty());
                 for (relay, target) in [(forward, middle), (middle, make)] {
@@ -15023,7 +15023,7 @@ if (observed(true, 3, 1) != 99 || observed(true, 3, 2) != 3 || observed(false, 2
             let backing = result.get_next_instruction().unwrap();
             assert_eq!(backing.get_indices(), vec![0]);
             assert!(calls_to(module.get_function("__wosy_core_alloc").unwrap()).is_empty());
-            let frees = calls_to(module.get_function("__wosy_core_free").unwrap());
+            let frees = calls_to(module.get_function("__wosy_release_proven_owner").unwrap());
             assert_eq!(frees.len(), 2);
             assert!(frees.iter().all(|&free| known_field_operand(free, 0).unwrap().as_instruction_value() == Some(backing)));
             if let Some(out) = std::env::var_os("WOSY_GUARDED_RUNTIME_ARRAY_MOVE_IR_DIR") {
@@ -15246,7 +15246,11 @@ if (guarded(2) != 99 || guarded(2) != 2 || ordinary(3, 2) != 3
             assert_eq!(called(make, alloc), 1);
             for receiver in [ordinary, guarded] {
                 assert_eq!(called(receiver, alloc), 0);
-                assert_eq!(called(receiver, free), 1);
+                let cleanup = if receiver == guarded {
+                    module.get_function("__wosy_release_proven_owner").unwrap()
+                } else { free };
+                assert_eq!(called(receiver, cleanup), 1);
+                assert_eq!(called(guarded, free), 0);
             }
             let failure = ordinary.get_basic_blocks().into_iter()
                 .find(|block| block.get_name().to_bytes() == b"ordinary.array_absent").unwrap();
@@ -15336,7 +15340,11 @@ ordinary(false, 2, 2);
             assert_eq!(called(other, alloc), 1);
             for receiver in [ordinary, guarded] {
                 assert_eq!(called(receiver, alloc), 0);
-                assert_eq!(called(receiver, free), 1);
+                let cleanup = if receiver == guarded {
+                    module.get_function("__wosy_release_proven_owner").unwrap()
+                } else { free };
+                assert_eq!(called(receiver, cleanup), 1);
+                assert_eq!(called(guarded, free), 0);
             }
             let joins = ordinary.get_basic_blocks().into_iter()
                 .flat_map(|block| std::iter::successors(block.get_first_instruction(),
@@ -16090,7 +16098,7 @@ if (observed(1) != 99 || observed(2) != 99 || observed(3) != 99
                 CallSiteValue::try_from(i).ok().is_some_and(|call| call.get_called_fn_value() == Some(callee)))
                 .collect::<Vec<_>>();
             assert_eq!(calls(module.get_function("__wosy_core_alloc").unwrap()).len(), 1);
-            assert_eq!(calls(module.get_function("__wosy_core_free").unwrap()).len(), 1);
+            assert_eq!(calls(module.get_function("__wosy_release_proven_owner").unwrap()).len(), 1);
             let initialize = blocks.iter().find(|block| block.get_name().to_bytes() == b"fallible.initialize").unwrap();
             assert_eq!(std::iter::successors(initialize.get_first_instruction(), |i| i.get_next_instruction())
                 .filter(|i| i.get_opcode() == InstructionOpcode::Store).count(), 6);
@@ -21184,7 +21192,7 @@ fn projected_owner_ordinary_fallible_result_computes_checked_index_and_retires_o
         let symbol = project_function_name(&source, "observe");
         let observe = module.get_function(&symbol).unwrap();
         let helper = module.get_function(&project_function_name(&selection.source, &selection.in_extent)).unwrap();
-        let free = module.get_function(super::CORE_FREE_SYMBOL).unwrap();
+        let free = module.get_function("__wosy_release_proven_owner").unwrap();
         let instructions = observe.get_basic_blocks().into_iter().flat_map(|block|
             std::iter::successors(block.get_first_instruction(), |instruction| instruction.get_next_instruction()))
             .collect::<Vec<_>>();
@@ -21273,7 +21281,8 @@ u64[](u64) _make = fn(count) {
             .filter(|&instruction| CallSiteValue::try_from(instruction).ok()
                 .is_some_and(|call| call.get_called_fn_value() == Some(callee))).count();
         assert_eq!(producer.get_type().get_return_type().unwrap().into_struct_type().count_fields(), 2);
-        assert_eq!((calls(producer, alloc), calls(producer, free), calls(caller, free), calls(caller, bounds)), (1, 0, 1, 2));
+        assert_eq!((calls(producer, alloc), calls(producer, free), calls(caller, module.get_function("__wosy_release_proven_owner").unwrap()), calls(caller, bounds)), (1, 0, 1, 2));
+        assert_eq!(calls(caller, free), 0);
         let absent = producer.get_basic_blocks().into_iter()
             .find(|block| block.get_name().to_bytes() == b"allocation_absent").unwrap();
         let ret = absent.get_first_instruction().unwrap();

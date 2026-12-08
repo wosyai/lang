@@ -5085,7 +5085,9 @@ fn emit_project_block_at_with_final<'ctx, 'module>(
                 store_binding_outputs(context, state, binding, value)?;
             }
             ScalarBlockItem::Expression(expression) => {
-                emit_project_expression(context, state, expression, module, modules)?;
+                if !ownership::omits_discarded_guarded_address(state, expression) {
+                    emit_project_expression(context, state, expression, module, modules)?;
+                }
             }
             ScalarBlockItem::Assignment(assignment) => {
                 emit_project_assignment(context, state, assignment, module, modules)?;

@@ -22513,7 +22513,10 @@ fn contract_replay_reset_borrows_only_immutable_point_structure() {
     assert_eq!(live[0].successors.as_ptr(), allocation);
     reset_contract_replay_points(&mut live, &pristine, false);
     assert_eq!(live.as_ptr(), outer_allocation);
-    assert_ne!(live[0].successors.as_ptr(), allocation);
+    assert_eq!(live[0].successors.as_ptr(), allocation);
+    live[0].successors.push(CfgPointId(2));
+    assert_ne!(live[0].successors.as_ptr(), pristine[0].successors.as_ptr());
+    assert_eq!(pristine[0].successors.len() + 1, live[0].successors.len());
 }
 
 fn transfer_function_output_contracts<'a>(

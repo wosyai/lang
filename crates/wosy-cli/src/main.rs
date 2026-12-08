@@ -1607,7 +1607,7 @@ unit() stop = fn { core.system_panic(); };
         let bounds = format!("__{}__{}(", symbol(&release.content_revision.0), symbol("check_index_in_extent"));
         assert_eq!(llvm.lines().filter(|row| row.contains("call void @") && row.contains(&bounds)).count(), 1);
         assert_eq!(llvm.matches("call ptr @__wosy_core_alloc(i64 8, i64 8)").count(), 1);
-        assert_eq!(llvm.matches("call void @__wosy_core_free(ptr %allocation)").count(), 1);
+        assert_eq!(llvm.matches("call void @__wosy_release_proven_owner(ptr %allocation)").count(), 1);
         let (baseline, baseline_observations) =
             compile_project(&project.root, &project, &configuration, ScalarTargetLayout::WASM32).unwrap();
         assert_eq!(baseline_observations, observations);
