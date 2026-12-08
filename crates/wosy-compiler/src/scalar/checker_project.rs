@@ -20760,7 +20760,7 @@ fn run_private_named_after_startup(
         // classification. A consumer requires an actual immutable receipt.
         let declared_receipt_candidate=receipt_producers.contains(&plan.target)
             && plan.proof_source==root && plan.has_no_authored_steps()
-            && body.boundary.parameters.len()>=2
+            && !body.boundary.parameters.is_empty()
             && body.boundary.parameters.iter().all(|parameter|is_integer_type(&parameter.ty))
             && (matches!(&plan.typed.goal,TypedProofGoal::Literal { .. })
                 || matches!(&plan.typed.goal, TypedProofGoal::EntryComparison { slot, .. } | TypedProofGoal::EntryAffine { slot, .. }

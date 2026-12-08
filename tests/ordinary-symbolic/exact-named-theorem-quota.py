@@ -71,7 +71,24 @@ unit(i16,i16) consumer=fn(tag,value) {
     core.require(observed!=7,{.stdout="";.stderr="CONSTANT";.code=240;.files=[];});
 };
 %%end"""
+    unary = """%%start
+u8(u8) select_value=fn(value) { if(value<5) {value} else {7} };
+u8(u8) producer=fn(value) { u8 result=select_value(value); result };
+proof bounded for producer(entry)->(out) where(entry>=1 && entry<=10) ensures(out<=7) {}
+unit(u8) consume=fn(input) {
+    core.narrow(input>=1,{.stdout="";.stderr="LOW";.code=241;.files=[];});
+    core.narrow(input<=10,{.stdout="";.stderr="HIGH";.code=241;.files=[];});
+    u8 observed=producer(input);
+    u8 fixed_result=producer(8);
+    core.require(fixed_result==7,{.stdout="";.stderr="FIXED";.code=242;.files=[];});
+    core.require(observed!=5,{.stdout="";.stderr="UNREACHABLE";.code=242;.files=[];});
+    if(input==3) { core.require(observed!=3,{.stdout="";.stderr="UNARY";.code=243;.files=[];}); };
+    if(input>=5) { core.require(observed==7,{.stdout="";.stderr="UPPER";.code=242;.files=[];}); };
+};
+%%end"""
     return (
+        ("declared-unary-refutation", unary, 243),
+        ("declared-unary-proof", unary.replace("observed!=3","observed==3"), 0),
         ("scalar-proof", basic.replace("before>=10","before==10"), 0),
         ("scalar-refutation", basic, 1),
         ("constant-refutation", basic.replace("selector>=0","selector<0"), 1),
@@ -102,6 +119,7 @@ with tempfile.TemporaryDirectory(prefix="dev3-closed-theorems-quota") as stage:
         assert reference.returncode==expected,(target,label,scope,reference)
         if expected==1: assert b"proof obligation failed" in reference.stderr,reference
         if expected==240: assert reference.stderr==b"CONSTANT",reference
+        if expected==243: assert reference.stderr==b"UNARY",reference
         result_tuple=lambda result:(result.returncode,result.stdout,result.stderr)
         for quota in ((),("--max-errors","2")):
             actual=check(*quota)
