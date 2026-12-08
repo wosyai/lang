@@ -9171,7 +9171,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && closed_additive_qualified_leaf(body)
                 && self.completed_namespace_call(caller, owner, target.0, body, signature, expected, ordered.visits);
             let plain_unit_tree = search.proof_free_scalar_initializers && *expected == ScalarType::Unit
-                && (conditional_scalar_tree || qualified_additive || ((!body.call_occurrences.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty()
+                && (conditional_scalar_tree || qualified_additive || closed_local_integer_array_cells(body)
+                    || ((!body.call_occurrences.is_empty() || !body.structure.checker_ordinary_directive_calls.is_empty()
                     || closed_startup_lexical_literal_writes(body)
                     || body.structure.checker_directives.iter().any(|(site, directive)|
                         directive.operation == CheckerOperation::Narrow
@@ -17866,14 +17867,19 @@ fn witness_history_directives_policy(body:&FunctionCallSites,compound:bool,bool_
 /// address, external effect or unknown write is admitted here.
 #[cfg(feature = "internal-checker")]
 pub(super) fn closed_local_integer_array_cells(body:&FunctionCallSites)->bool {
-    use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity};
+    use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity,PreparedArrayExtent};
     let structure=&body.structure;
     let admitted=body.checker_returns_unit() && body.contextual_formal().is_none()
         && (!structure.checker_local_integer_array_reads.is_empty() || !structure.checker_local_integer_array_writes.is_empty())
         && (structure.checker_local_integer_arrays.values().any(|array|array.initializer.is_none())
             || !structure.checker_local_integer_array_writes.is_empty())
         && body.boundary.parameters.iter().all(|p|is_integer_type(&p.ty))
-        && body.arms.is_empty() && body.call_occurrences.is_empty() && body.callable_escapes.is_empty()
+        && body.arms.is_empty() && body.callable_escapes.is_empty()
+        && body.call_occurrences.iter().all(|site|match body.array_extent_operand(site.ordinal) {
+            Some(PreparedArrayExtent::Fixed(_))=>true,
+            Some(PreparedArrayExtent::Runtime(owner))=>structure.checker_local_integer_arrays.contains_key(owner),
+            None=>false,
+        })
         && body.allocation_length_calls.is_empty() && structure.module_storage_uses.is_empty()
         && !structure.has_ordinary_contextual_places() && !structure.checker_has_bool_contextual_declaration
         && structure.checker_snapshot_copies.is_empty() && structure.checker_ordinary_directive_calls.is_empty()

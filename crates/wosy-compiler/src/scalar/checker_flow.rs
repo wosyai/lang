@@ -12969,6 +12969,15 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     if let Some(owner)=structure.checker_local_integer_array_roots.get(&(block,item.position)) {
                         let array=structure.checker_local_integer_arrays.get(owner)?;
                         install_local_integer_cells(calls,roots,&mut path,array)?;
+                        if structure.checker_runtime_array_lengths.contains_key(&(block,item.position)) {
+                            let value=Rc::new(IntegerSet::singleton(&BigInt::from(array.extent)));
+                            let work=roots.ordinary_local_work.get_or_insert(0);
+                            for row in &mut path.0 {
+                                let extents=row.runtime_array_extents.get_or_insert_with(||Rc::new(HashMap::new()));
+                                charge_call_work(work,extents.len().saturating_add(1))?;
+                                Rc::make_mut(extents).insert(owner.clone(),RuntimeArrayExtent::Observed(Rc::clone(&value)));
+                            }
+                        }
                         continue;
                     }
                     if let Some(cell)=structure.checker_local_integer_array_reads.get(&(block,item.position)) {

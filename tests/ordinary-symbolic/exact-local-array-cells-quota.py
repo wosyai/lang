@@ -60,15 +60,25 @@ def fixture(case):
     if case == "conditional-write":
         return ("i8[2] table=[3,7];i8 prior=table[0];if(prior==3){table[0]=9;};i8 value=table[0];"
             +require("value==9","CONDITIONAL",75), 0,b"",None)
+    if case.startswith("same-extent"):
+        initializer="=[3,7]" if case=="same-extent-fixed" else ""
+        return ("i8[2] table"+initializer+";u64 extent=core.array_len(&table);"
+            "table[1]=5;i8 selected=table[1];"
+            +require("extent==2","EXTENT",76)+require("selected==5","ELEMENT",77),0,b"",None)
+    if case=="independent-array-identities":
+        return ("i8[2] left;i8[2] right;left[0]=3;right[0]=5;i8 first=left[0];i8 second=right[0];"
+            +require("first==3","FIRST",78)+require("second==5","SECOND",79),0,b"",None)
     return ("i8[2] table=[3,7]; table[0]=5; i8 value=table[0];"
         +require("value==3","NEW",71,"value"), 71,b"NEW",b'{"type":{"kind":"i8"},"value":5}\n')
 
 
-for target, case, run, quota in product(
+for target, case, run, scope, quota in product(
     ("native", "wasm-wasip1"),
     ("unwritten-stability", "independent-cells", "written-cell", "preserve-old-and-sibling", "refuted-overwrite",
-     "local-source-write", "large-sparse", "conditional-write"),
-    ("", "inspect();"), ((), ("--max-errors", "2"), ("--all-errors",)),
+     "local-source-write", "large-sparse", "conditional-write", "same-extent-fixed",
+     "same-extent-runtime", "independent-array-identities"),
+    ("", "inspect();"), ((),("--main-flow-only",),("--declared-package",)),
+    ((), ("--max-errors", "2"), ("--all-errors",)),
 ):
     body, code, message, witness = fixture(case)
     with tempfile.TemporaryDirectory(prefix="dev3-array-cells-") as temporary:
@@ -76,12 +86,14 @@ for target, case, run, quota in product(
         (root/"src").mkdir()
         (root/"src/main.w").write_text("%%start\nunit() inspect=fn{"+body+"};"+run+"\n%%end\n")
         (root/"wosy.toml").write_text(manifest.format(output=target))
-        got = subprocess.run([cli,"check",*quota],cwd=root,capture_output=True,timeout=20)
-        assert (got.returncode,got.stdout,got.stderr)==(code,b"",message), (target,case,run,quota,got)
+        got = subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+        if scope==("--main-flow-only",) and not run:
+            code,message,witness=0,b"",None
+        assert (got.returncode,got.stdout,got.stderr)==(code,b"",message), (target,case,run,scope,quota,got)
         files=list(root.rglob("observed.json"))
-        assert len(files)==int(case in ("independent-cells","refuted-overwrite")), (target,case,run,quota,files)
+        assert len(files)==int(witness is not None), (target,case,run,quota,files)
         if witness is not None:
             assert files[0].read_bytes()==witness, (target,case,run,quota,files[0].read_bytes())
 
 
-print("96 ordinary-array Check cases track allocation, writes and exact read witnesses")
+print("396 ordinary-array Check cases track extent, identity, writes and exact read witnesses")
