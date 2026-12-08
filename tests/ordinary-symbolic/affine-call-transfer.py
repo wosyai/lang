@@ -2736,8 +2736,8 @@ cases.extend([
     ("exact-startup-fixed-array-dependent-proved", reached_fixed_array_dependent, 0, b""),
     ("exact-startup-fixed-array-dependent-refuted", reached_fixed_array_dependent.replace(
         "[value, -1, value]", "[value, -1, -2]"), 1, b"proof obligation failed"),
-    ("exact-startup-fixed-array-dependent-refuses-nonidentity", reached_fixed_array_dependent.replace(
-        "core.witness(i)", "core.witness(0)"), 2, b"unsupported analysis"),
+    ("exact-startup-fixed-array-dependent-constant-proved", reached_fixed_array_dependent.replace(
+        "core.witness(i)", "core.witness(0)"), 0, b""),
     ("exact-startup-fixed-array-dependent-refuses-excluded-witness", reached_fixed_array_dependent.replace(
         "j < 3", "j < 2"), 2, b"unsupported analysis"),
     ("exact-startup-fixed-array-dependent-refuses-unbounded-index", reached_fixed_array_dependent.replace(

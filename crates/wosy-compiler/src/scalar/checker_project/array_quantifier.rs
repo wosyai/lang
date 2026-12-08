@@ -12,7 +12,7 @@ pub(super) struct ArrayProof<'a> {
     target: PreparedCallable,
     goal: ByteSpan,
     failed_step: Option<ByteSpan>,
-    shifted_witness: Option<(String, BigInt)>,
+    witness_preimage: Option<(String, WitnessPreimage)>,
     entry_filter: Option<Vec<CheckerPredicate>>,
     entry_decision: Option<std::rc::Rc<EntryDecisionPlan>>,
     branches: WitnessBranches,
@@ -22,6 +22,22 @@ pub(super) struct ArrayProof<'a> {
     expected: BigInt,
     body: &'a FunctionCallSites,
     result: &'a ScalarType,
+}
+
+/// A failed checked image cell identifies an original outer-quantifier
+/// value. A constant has many incoming values; use the first active one.
+enum WitnessPreimage {
+    Translation(BigInt),
+    Constant(BigInt),
+}
+
+impl WitnessPreimage {
+    fn original(&self, image: &BigInt) -> BigInt {
+        match self {
+            Self::Translation(offset) => image - offset,
+            Self::Constant(first) => first.clone(),
+        }
+    }
 }
 
 pub(super) fn is_array_target(proof: &SelectedModuleProof<'_>) -> bool {
@@ -132,10 +148,10 @@ impl<'a> ArrayProof<'a> {
                 &mut |leaf, filter, path, work| {
                     let leaf = derive_witness_leaf(leaf, false)?;
                     let argument = authored_witness_argument(&leaf)?;
-                    let (image, quantifier, shifted_witness) = if let Some((universal, target)) = &witness_dependency {
-                        let (image, shift) = dependent_witness_image(argument, universal, &domain, target, work)?;
+                    let (image, quantifier, witness_preimage) = if let Some((universal, target)) = &witness_dependency {
+                        let (image, preimage) = dependent_witness_image(argument, universal, &domain, target, work)?;
                         check_array_index_domain(&image, *length)?;
-                        (image, FixedArrayQuantifier::All, Some((universal.clone(), shift.unwrap_or_default())))
+                        (image, FixedArrayQuantifier::All, Some((universal.clone(), preimage.unwrap_or_else(|| WitnessPreimage::Translation(BigInt::default())))))
                     } else {
                         let index = checked_explicit_index(argument, &domain, *length)?;
                         (Cow::Borrowed(&domain), FixedArrayQuantifier::ExplicitWitness(index), None)
@@ -148,7 +164,7 @@ impl<'a> ArrayProof<'a> {
                         .ok_or(ProjectCheck::Unsupported)?;
                     branches.push(Self {
                         proof, source, owner: &owner.source, target, goal: wosy_syntax::byte_span(&goal_node),
-                        failed_step: Some(witness_step_span(&leaf)?), shifted_witness, entry_filter: Some(filter.to_vec()),
+                        failed_step: Some(witness_step_span(&leaf)?), witness_preimage, entry_filter: Some(filter.to_vec()),
                         entry_decision: entry_decision.clone(), branches: path.clone(),
                         domain: image.into_owned(), quantifier, relation, expected: expected.clone(), body, result: &output.ty,
                     });
@@ -158,12 +174,12 @@ impl<'a> ArrayProof<'a> {
         }
         let steps = derive_witness_leaf(&block, true)?;
         let mut failed_step = None;
-        let mut shifted_witness = None;
+        let mut witness_preimage = None;
         let quantifier_kind = if let Some((universal, target_domain)) = witness_dependency {
             let argument = authored_witness_argument(&steps)?;
-            let (image, shift) = dependent_witness_image(argument, &universal, &domain, &target_domain, array_work)?;
+            let (image, preimage) = dependent_witness_image(argument, &universal, &domain, &target_domain, array_work)?;
             if let Cow::Owned(image) = image { domain = image; }
-            shifted_witness = shift.map(|offset| (universal, offset));
+            witness_preimage = preimage.map(|original| (universal, original));
             failed_step = Some(witness_step_span(&steps)?);
             FixedArrayQuantifier::All
         } else if existential && steps.items.is_empty() {
@@ -189,7 +205,7 @@ impl<'a> ArrayProof<'a> {
             check_array_index_domain(&domain, *length)?;
         }
         let goal = if matches!(quantifier_kind, FixedArrayQuantifier::FindWitness) { &quantifier } else { &goal_node };
-        Ok(vec![Self { proof, source, owner: &owner.source, target, goal: wosy_syntax::byte_span(goal), failed_step, shifted_witness,
+        Ok(vec![Self { proof, source, owner: &owner.source, target, goal: wosy_syntax::byte_span(goal), failed_step, witness_preimage,
             entry_filter, entry_decision, branches: WitnessBranches::default(), domain, quantifier: quantifier_kind, relation, expected, body,
             result: &output.ty }])
     }
@@ -214,7 +230,7 @@ impl<'a> ArrayProof<'a> {
             output: wosy_syntax::SourceSpan::new(source.clone(), failure.span), call,
             cell: failure.cell.map(|(index, value)| {
                 let index = BigInt::from(index);
-                let universal = self.shifted_witness.as_ref().map(|(name, offset)| (name.clone(), &index - offset));
+                let universal = self.witness_preimage.as_ref().map(|(name, preimage)| (name.clone(), preimage.original(&index)));
                 AggregateProofCell { index, value, universal }
             }),
             witness: ScalarCheckerIntegerWitness { equal_axes, axes, state: failure.inputs },
@@ -413,12 +429,19 @@ fn check_array_index_domain(domain: &IntegerSet, length: u64) -> Result<(), Proj
 fn dependent_witness_image<'a>(
     argument: &ScalarExpression, universal: &str, domain: &'a IntegerSet, target: &IntegerSet,
     work: &mut usize,
-) -> Result<(Cow<'a, IntegerSet>, Option<BigInt>), ProjectCheck> {
-    let (image, shift) = checked_quantified_witness_translation(argument, universal, domain, &ScalarType::U64, work)?;
+) -> Result<(Cow<'a, IntegerSet>, Option<WitnessPreimage>), ProjectCheck> {
+    let (image, preimage) = if let Some(value) = concrete_integer_literal(argument) {
+        let Some((first, _)) = domain.extremes() else { return Ok((Cow::Borrowed(domain), None)); };
+        if !integer_literal_fits_type(&value, &ScalarType::U64) { return Err(ProjectCheck::InvalidProof); }
+        (Cow::Owned(IntegerSet::singleton(&value)), Some(WitnessPreimage::Constant(first.clone())))
+    } else {
+        let (image, shift) = checked_quantified_witness_translation(argument, universal, domain, &ScalarType::U64, work)?;
+        (image, shift.map(WitnessPreimage::Translation))
+    };
     let cost = image.interval_count().saturating_add(target.interval_count());
     charge_call_work(work, cost).ok_or(ProjectCheck::Unsupported)?;
     if !image.is_subset_of(target) { return Err(ProjectCheck::Unsupported); }
-    Ok((image, shift))
+    Ok((image, preimage))
 }
 
 type ArrayCoverage = ProofCoverage<Option<AggregateProofDiagnostic>>;
