@@ -10,8 +10,12 @@ entry:
   %alignment_power_mask = and i64 %alignment, %alignment_minus_one
   %alignment_is_power_of_two = icmp eq i64 %alignment_power_mask, 0
   %alignment_is_not_power_of_two = xor i1 %alignment_is_power_of_two, true
-  %alignment_is_invalid = or i1 %alignment_is_zero, %alignment_is_not_power_of_two
-  br i1 %alignment_is_invalid, label %failure, label %size_padding
+  %alignment_bad_shape = or i1 %alignment_is_zero, %alignment_is_not_power_of_two
+  %alignment_outside_contract = icmp ugt i64 %alignment, 2147483648
+  %alignment_is_invalid = or i1 %alignment_bad_shape, %alignment_outside_contract
+  %size_outside_contract = icmp ugt i64 %size, 4294967295
+  %invalid_request = or i1 %alignment_is_invalid, %size_outside_contract
+  br i1 %invalid_request, label %failure, label %size_padding
 
 size_padding:
   %size_with_alignment = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %size, i64 %alignment_minus_one)

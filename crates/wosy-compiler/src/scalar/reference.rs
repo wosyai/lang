@@ -1913,13 +1913,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             scope,
                             BTreeSet::new(),
                         );
-                    } else if let [ScalarExpression::Name {
-                        name: place_name,
-                        span: argument_span,
-                    }] = arguments.as_slice()
-                    {
-                        let binding = named_release_binding
-                            .ok_or_else(|| self.missing_binding(place_name, *argument_span))?;
+                    } else if let Some(binding) = named_release_binding {
                         self.point(
                             CfgPointKind::Release {
                                 target: ReleaseTarget::Raw { binding },

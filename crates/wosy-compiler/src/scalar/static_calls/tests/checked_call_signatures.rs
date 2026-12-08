@@ -776,12 +776,13 @@ fn prepare_publishes_checked_core_memory_signatures_in_initialization_and_functi
     let body = "unsafe {
         u16 slot = 0;
         *?u16 raw = &?slot;
-        *?u8 allocated = core.alloc(16, 8);
-        core.free(allocated);
+        region = core.global_region();
+        *?u8 allocated = core.alloc(16, 8, region);
+        core.free(allocated, region);
         core.invalidate(&slot);
         core.rebind(&!slot, raw, 3);
         core.free(&!slot);
-        core.free(raw);
+        core.free(raw, region);
     };
     core.system_panic();";
     let text = format!("%%start\nunit() run = fn {{ {body} }};\n{body}\n%%end");
@@ -794,17 +795,18 @@ fn prepare_publishes_checked_core_memory_signatures_in_initialization_and_functi
     };
     let shared = reference(ScalarReferenceMutability::Shared);
     let mutable = reference(ScalarReferenceMutability::Mutable);
-    let expected: [(_, _, &[ScalarType], &[ScalarType]); 7] = [
+    let expected: [(_, _, &[ScalarType], &[ScalarType]); 8] = [
+        ("core.global_region()", CoreOperationId::GlobalRegion, &[], &[ScalarType::StorageRegion]),
         (
-            "core.alloc(16, 8)",
+            "core.alloc(16, 8, region)",
             CoreOperationId::Alloc,
-            &[ScalarType::U64, ScalarType::U64],
+            &[ScalarType::U64, ScalarType::U64, ScalarType::StorageRegion],
             std::slice::from_ref(&raw_u8),
         ),
         (
-            "core.free(allocated)",
+            "core.free(allocated, region)",
             CoreOperationId::Free,
-            std::slice::from_ref(&raw_u8),
+            &[raw_u8.clone(), ScalarType::StorageRegion],
             &[],
         ),
         (
@@ -820,7 +822,7 @@ fn prepare_publishes_checked_core_memory_signatures_in_initialization_and_functi
             &[],
         ),
         ("core.free(&!slot)", CoreOperationId::Free, &[mutable], &[]),
-        ("core.free(raw)", CoreOperationId::Free, &[raw_u16], &[]),
+        ("core.free(raw, region)", CoreOperationId::Free, &[raw_u16, ScalarType::StorageRegion], &[]),
         (
             "core.system_panic()",
             CoreOperationId::SystemPanic,

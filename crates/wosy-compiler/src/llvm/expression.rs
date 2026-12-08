@@ -311,6 +311,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
             if uses_invalidation_event(state, &selected, *span)? {
                 return emit_core_invalidation(context, state, *span, arguments, None);
             }
+            if receiver == Some("core") && name == "global_region" {
+                return emit_core_global_region(context, state);
+            }
             if receiver == Some("core") && name == "alloc" {
                 return emit_core_alloc(context, state, arguments);
             }
@@ -713,6 +716,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                     Some(ProjectCallScope { module, modules }),
                 );
             }
+            if receiver == Some("core") && name == "global_region" {
+                return emit_core_global_region(context, state);
+            }
             if receiver == Some("core") && name == "alloc" {
                 return emit_core_alloc_project(context, state, arguments, module, modules);
             }
@@ -978,6 +984,7 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         Offset => "offset",
         Load => "load",
         Store => "store",
+        GlobalRegion => "global_region",
         PointerCast => "pointer_cast",
         AddWrapping => "add_wrapping",
         SubWrapping => "sub_wrapping",
@@ -1453,13 +1460,30 @@ fn emit_core_invalidation<'ctx, 'module>(
     Ok(EmitValue::Unit)
 }
 
+// Native and Wasi have one global storage domain within the target
+// executable. The token is opaque; only region constructors can produce it.
+fn emit_core_global_region<'ctx>(
+    context: &'ctx Context,
+    state: &EmitState<'ctx, '_>,
+) -> Result<EmitValue<'ctx>, String> {
+    const GLOBAL_REGION: &str = "__wosy_global_storage_region";
+    let anchor = state.module.get_global(GLOBAL_REGION).unwrap_or_else(|| {
+        let anchor = state.module.add_global(context.i8_type(), None, GLOBAL_REGION);
+        anchor.set_initializer(&context.i8_type().const_zero());
+        anchor.set_constant(true);
+        anchor.set_linkage(Linkage::Internal);
+        anchor
+    });
+    Ok(EmitValue::Basic(anchor.as_pointer_value().into()))
+}
+
 fn emit_core_alloc<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     arguments: &[ScalarExpression],
 ) -> Result<EmitValue<'ctx>, String> {
     declare_core_runtime(context, state.module);
-    let [size, alignment] = arguments else {
+    let [size, alignment, region] = arguments else {
         return Err("core.alloc has invalid argument arity".to_owned());
     };
     let size = take_basic(emit_typed_expression(
@@ -1474,6 +1498,9 @@ fn emit_core_alloc<'ctx, 'module>(
         alignment,
         &ScalarType::U64,
     )?)?;
+    // Preserve evaluation of the supplied region before the allocation,
+    // even though the Native/Wasi runtime already operates on this domain.
+    let _domain = take_basic(emit_expression(context, state, region)?)?.into_pointer_value();
     emit_core_alloc_values(context, state, size, alignment)
 }
 
@@ -1485,7 +1512,7 @@ fn emit_core_alloc_project<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     declare_core_runtime(context, state.module);
-    let [size, alignment] = arguments else {
+    let [size, alignment, region] = arguments else {
         return Err("core.alloc has invalid argument arity".to_owned());
     };
     let size = take_basic(emit_project_typed_expression(
@@ -1504,6 +1531,9 @@ fn emit_core_alloc_project<'ctx, 'module>(
         module,
         modules,
     )?)?;
+    // Preserve evaluation of the supplied region before the allocation,
+    // even though the Native/Wasi runtime already operates on this domain.
+    let _domain = take_basic(emit_project_expression(context, state, region, module, modules)?)?.into_pointer_value();
     emit_core_alloc_values(context, state, size, alignment)
 }
 
@@ -1534,6 +1564,16 @@ fn emit_core_free<'ctx, 'module>(
     arguments: &[ScalarExpression],
 ) -> Result<EmitValue<'ctx>, String> {
     declare_core_runtime(context, state.module);
+    if let [pointer, region] = arguments {
+        let value = if matches!(pointer, ScalarExpression::Name { name, .. } if name == "null") {
+            emit_typed_expression(context, state, pointer, &ScalarType::RawPointer(Box::new(ScalarType::U8)))?
+        } else {
+            emit_expression(context, state, pointer)?
+        };
+        let address = take_basic(value)?.into_pointer_value();
+        let _domain = take_basic(emit_expression(context, state, region)?)?.into_pointer_value();
+        return emit_core_free_value(context, state, address);
+    }
     let [pointer] = arguments else {
         return Err("core.free has invalid argument arity".to_owned());
     };
@@ -1549,6 +1589,16 @@ fn emit_core_free_project<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     declare_core_runtime(context, state.module);
+    if let [pointer, region] = arguments {
+        let value = if matches!(pointer, ScalarExpression::Name { name, .. } if name == "null") {
+            emit_project_typed_expression(context, state, pointer, &ScalarType::RawPointer(Box::new(ScalarType::U8)), module, modules)?
+        } else {
+            emit_project_expression(context, state, pointer, module, modules)?
+        };
+        let address = take_basic(value)?.into_pointer_value();
+        let _domain = take_basic(emit_project_expression(context, state, region, module, modules)?)?.into_pointer_value();
+        return emit_core_free_value(context, state, address);
+    }
     let [pointer] = arguments else {
         return Err("core.free has invalid argument arity".to_owned());
     };

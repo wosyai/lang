@@ -7,7 +7,7 @@ struct Block {
 }
 
 unit() run = fn {
-	*?u8 storage = unsafe { core.alloc(8, 4) };
+	*?u8 storage = unsafe { core.alloc(8, 4, core.global_region()) };
 	*!u8 w0 = unsafe { core.pointer_cast<*!u8>(storage) };
 	*w0 = 7;
 	at4 = unsafe { core.offset<u8>(storage, 4) };
@@ -21,7 +21,7 @@ unit() run = fn {
 	std.print("\n");
 	std.print(std.format(fifth));
 	std.print("\n");
-	unsafe { core.free(storage) };
+	unsafe { core.free(storage, core.global_region()) };
 };
 
 run();

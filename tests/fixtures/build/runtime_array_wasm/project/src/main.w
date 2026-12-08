@@ -74,11 +74,11 @@ unit() run = fn {
 	u8[] alias = relay(replaced);
 	*Packet returned_packet = make_packet();
 	*Pair returned_pair = forward_pair();
-	*?u8 allocation = unsafe { core.alloc(1, 1) };
+	*?u8 allocation = unsafe { core.alloc(1, 1, core.global_region()) };
 	clobber_pair();
 	u64 pair_first = (*returned_pair).first;
 	u64 pair_second = (*returned_pair).second;
-	unsafe { core.free(allocation); };
+	unsafe { core.free(allocation, core.global_region()); };
 	u64 overwrite_length = 1;
 	u8[overwrite_length] overwrite;
 	overwrite[0] = 9;

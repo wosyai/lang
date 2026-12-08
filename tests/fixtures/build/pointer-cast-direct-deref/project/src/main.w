@@ -6,7 +6,7 @@ struct Record {
 }
 
 unit() run = fn {
-	*?u8 raw = unsafe { core.alloc(1, 1) };
+	*?u8 raw = unsafe { core.alloc(1, 1, core.global_region()) };
 	unsafe {
 		*!Record writer = core.pointer_cast<*!Record>(raw);
 		(*writer).tag = 65;
@@ -23,7 +23,7 @@ unit() run = fn {
 		u8 mutable_field = (*core.pointer_cast<*!Record>(raw)).tag;
 		std.print(std.format(mutable_field));
 		std.print("\n");
-		core.free(raw);
+		core.free(raw, core.global_region());
 	}
 };
 

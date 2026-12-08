@@ -450,7 +450,6 @@ fn source_only_extern_preserves_complete_ordered_recursive_type_and_style_diagno
                 name_span,
             ),
             expected(&source, "unknown scalar type", named_span),
-            expected(&source, "unsupported raw pointer type", nested_span),
             expected(&source, "unknown scalar type", qualified_span),
             expected(
                 &source,

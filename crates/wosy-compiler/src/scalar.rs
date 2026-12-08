@@ -30,6 +30,7 @@ pub enum ScalarType {
     F64,
     Char,
     ArtifactId,
+    StorageRegion,
     RawPointer(Box<ScalarType>),
     CheckedReference {
         mutability: ScalarReferenceMutability,
@@ -125,6 +126,7 @@ fn copy_policy_with(
         | ScalarType::F64
         | ScalarType::Char
         | ScalarType::ArtifactId
+        | ScalarType::StorageRegion
         | ScalarType::RawPointer(_)
         | ScalarType::Callable { .. }
         | ScalarType::CheckedReference {
@@ -431,6 +433,7 @@ pub enum CoreOperationId {
     SizeOf,
     AlignOf,
     Store,
+    GlobalRegion,
 }
 
 impl CoreOperationId {
@@ -476,6 +479,7 @@ impl CoreOperationId {
             "offset" => Self::Offset,
             "load" => Self::Load,
             "store" => Self::Store,
+            "global_region" => Self::GlobalRegion,
             "pointer_cast" => Self::PointerCast,
             "add_wrapping" => Self::AddWrapping,
             "sub_wrapping" => Self::SubWrapping,
@@ -1047,6 +1051,7 @@ enum ScalarTypeIdentity {
     F64,
     Char,
     ArtifactId,
+    StorageRegion,
     RawPointer(Box<ScalarTypeIdentity>),
     CheckedReference(ScalarReferenceMutability, Box<ScalarTypeIdentity>),
     Callable(Vec<ScalarTypeIdentity>, Vec<ScalarTypeIdentity>),
@@ -1244,6 +1249,7 @@ fn scalar_type_identity(ty: &ScalarType) -> ScalarTypeIdentity {
         ScalarType::F64 => ScalarTypeIdentity::F64,
         ScalarType::Char => ScalarTypeIdentity::Char,
         ScalarType::ArtifactId => ScalarTypeIdentity::ArtifactId,
+        ScalarType::StorageRegion => ScalarTypeIdentity::StorageRegion,
         ScalarType::RawPointer(inner) => {
             ScalarTypeIdentity::RawPointer(Box::new(scalar_type_identity(inner)))
         }
@@ -3882,7 +3888,7 @@ fn layout_for_type(
         },
         ScalarType::RawPointer(_)
         | ScalarType::CheckedReference { .. }
-        | ScalarType::ArtifactId => ScalarLayout {
+        | ScalarType::ArtifactId | ScalarType::StorageRegion => ScalarLayout {
             size: target_layout.pointer_size,
             alignment: target_layout.pointer_alignment,
         },
@@ -4200,7 +4206,11 @@ fn derive_type(node: &CstNode) -> ScalarType {
                 });
             ScalarType::RawPointer(Box::new(inner))
         }
-        SyntaxKind::QualifiedType => qualified_type(&actual),
+        SyntaxKind::QualifiedType => match qualified_type(&actual) {
+            ScalarType::Qualified { receiver, member, .. }
+                if receiver == "core" && member == "Region" => ScalarType::StorageRegion,
+            ty => ty,
+        },
         SyntaxKind::CallableType => {
             let output = actual
                 .descendants()

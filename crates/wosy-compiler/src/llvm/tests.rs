@@ -2780,7 +2780,7 @@ fn checked_core_free_releases_backing_once_and_preserves_raw_abi_on_both_targets
         "src/main.w".into(),
         "r1".into(),
     );
-    let text = "%%start\nunit(u64) checked = fn(count) { u8[count] bytes; *u8 reader = &bytes[0]; reader; unsafe { core.free(&bytes); } };\nunit() raw = fn { unsafe { *?u8 pointer = core.alloc(1, 1); core.free(pointer); core.free(core.alloc(1, 1)); } };\n%%end";
+    let text = "%%start\nunit(u64) checked = fn(count) { u8[count] bytes; *u8 reader = &bytes[0]; reader; unsafe { core.free(&bytes); } };\nunit() raw = fn { unsafe { *?u8 pointer = core.alloc(1, 1, core.global_region()); core.free(pointer, core.global_region()); core.free(core.alloc(1, 1, core.global_region()), core.global_region()); } };\n%%end";
     for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
         let parsed = parse_source(source.clone(), text.to_owned(), &[]);
         let single = derive_scalar_program_with_layout(&parsed.result, layout);
@@ -4397,7 +4397,7 @@ fn emits_shared_core_allocation_release_and_panic_abi_for_both_targets() {
         "src/main.w".into(),
         "r1".into(),
     );
-    let text = "%%start\nunit() release = fn { unsafe { *?u8 storage = core.alloc(16, 8); core.free(storage); }; };\nunit() panic = fn { core.system_panic(); };\ni64(u64) allocate = fn(length) { i64[length] values; values[0] = 7; values[0] };\n%%end";
+    let text = "%%start\nunit() release = fn { unsafe { *?u8 storage = core.alloc(16, 8, core.global_region()); core.free(storage, core.global_region()); }; };\nunit() panic = fn { core.system_panic(); };\ni64(u64) allocate = fn(length) { i64[length] values; values[0] = 7; values[0] };\n%%end";
     for layout in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
         let parsed = parse_source(source.clone(), text.to_owned(), &[]);
         let validation = crate::derive_scalar_program_with_layout(&parsed.result, layout);

@@ -7030,6 +7030,7 @@ fn generic_type_name(ty: &ScalarType) -> String {
         ScalarType::F64 => "f64".into(),
         ScalarType::Char => "char".into(),
         ScalarType::ArtifactId => "artifact_id".into(),
+        ScalarType::StorageRegion => "storage_region".into(),
         ScalarType::RawPointer(inner) => format!("ptr({})", generic_type_name(inner)),
         ScalarType::CheckedReference { mutability, inner } => format!(
             "checked_{}({})",

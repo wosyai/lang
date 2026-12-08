@@ -105,18 +105,10 @@ pub(super) fn validate_module_type(
         | ScalarType::F32
         | ScalarType::F64
         | ScalarType::Char
-        | ScalarType::ArtifactId => {}
-        ScalarType::CheckedReference { inner, .. } => {
+        | ScalarType::ArtifactId | ScalarType::StorageRegion => {}
+        ScalarType::CheckedReference { inner, .. } | ScalarType::RawPointer(inner) => {
             validate_module_type(source, inner, span, diagnostics)
         }
-        ScalarType::RawPointer(inner)
-            if matches!(inner.as_ref(), ScalarType::U8 | ScalarType::Struct(_)) => {}
-        ScalarType::RawPointer(_) => diagnostics.push(source_diagnostic(
-            source,
-            "B0003",
-            "unsupported raw pointer type",
-            span,
-        )),
         ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } => {
             validate_module_type(source, element, span, diagnostics)
         }
@@ -2116,6 +2108,79 @@ fn validate_assignment_target_distinctness_in_module(
     }
 }
 
+fn type_core_region_memory(
+    expression: &ScalarExpression,
+    scope: &BTreeMap<String, ScalarType>,
+    names: &BTreeSet<String>,
+    folded_names: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> Option<ScalarType> {
+    let ScalarExpression::Call { receiver, name, type_arguments, arguments, span, .. } = expression else {
+        return None;
+    };
+    if receiver.as_deref() != Some("core") {
+        return None;
+    }
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum RegionOperation { Domain, Allocate, Release }
+    use RegionOperation::*;
+    let operation = match name.as_str() {
+        "global_region" => Domain,
+        "alloc" => Allocate,
+        "free" if arguments.len() != 1 => Release,
+        _ => return None,
+    };
+    let necessary = match operation { Domain => 0, Allocate => 3, Release => 2 };
+    if arguments.len() != necessary || !type_arguments.is_empty() {
+        diagnostics.push(typing.diagnostic("B0004", match operation {
+            Domain => "core.global_region accepts no arguments",
+            Allocate => "raw core.alloc requires size, alignment, and a storage region",
+            Release => "raw core.free requires a raw pointer and its storage region",
+        }, *span));
+        return Some(ScalarType::Error);
+    }
+    let before = diagnostics.len();
+    if operation != Domain && !unsafe_context {
+        diagnostics.push(typing.diagnostic("B0012", &format!("core.{name} requires an unsafe block"), *span));
+    }
+    let mut parameters = Vec::with_capacity(necessary);
+    for (index, argument) in arguments.iter().enumerate() {
+        let byte_pointer = ScalarType::RawPointer(Box::new(ScalarType::U8));
+        let expected = if operation == Release && index == 0 {
+            is_null_expression(argument).then_some(&byte_pointer)
+        } else if index + 1 == necessary {
+            Some(&ScalarType::StorageRegion)
+        } else {
+            Some(&ScalarType::U64)
+        };
+        let actual = typing.expression_type(argument, expected, scope, names, folded_names,
+            diagnostics, unsafe_context, overloads, inference);
+        if operation == Release && index == 0 {
+            if !is_error_type(&actual) && !matches!(actual, ScalarType::RawPointer(_)) {
+                diagnostics.push(typing.diagnostic("B0003", "raw core.free requires a raw pointer",
+                    expression_span(argument)));
+            }
+        } else if let Some(expected) = expected {
+            typing.expect_type(expected, &actual, expression_span(argument), diagnostics);
+        }
+        parameters.push(actual);
+    }
+    if diagnostics.len() != before || parameters.iter().any(is_error_type) {
+        return Some(ScalarType::Error);
+    }
+    let result = match operation {
+        Domain => ScalarType::StorageRegion,
+        Allocate => ScalarType::RawPointer(Box::new(ScalarType::U8)),
+        Release => ScalarType::Unit,
+    };
+    inference.record_core_call_signature(expression, parameters, &result, *span);
+    Some(result)
+}
+
 fn type_core_memory_in_module(
     expression: &ScalarExpression,
     operation: &str,
@@ -2141,42 +2206,6 @@ fn type_core_memory_in_module(
         ));
     }
     let (parameters, result) = match operation {
-        "alloc" => {
-            if arguments.len() != 2 {
-                diagnostics.push(module_diagnostic(
-                    module,
-                    "B0004",
-                    "core.alloc requires size and alignment",
-                    span,
-                ));
-                return ScalarType::Error;
-            }
-            let mut parameters = Vec::with_capacity(2);
-            for argument in arguments {
-                let actual = expression_type_in_module_expected(
-                    argument,
-                    Some(&ScalarType::U64),
-                    scope,
-                    visible_names,
-                    folded_names,
-                    module,
-                    modules,
-                    diagnostics,
-                    unsafe_context,
-                    overloads,
-                    inference,
-                );
-                expect_module_type(
-                    module,
-                    &ScalarType::U64,
-                    &actual,
-                    expression_span(argument),
-                    diagnostics,
-                );
-                parameters.push(actual);
-            }
-            (parameters, ScalarType::RawPointer(Box::new(ScalarType::U8)))
-        }
         "free" => {
             let [pointer] = arguments else {
                 diagnostics.push(module_diagnostic(
@@ -2201,13 +2230,13 @@ fn type_core_memory_in_module(
             );
             if !matches!(
                 actual,
-                ScalarType::RawPointer(_) | ScalarType::CheckedReference { .. }
+                ScalarType::CheckedReference { .. }
             ) && !is_error_type(&actual)
             {
                 diagnostics.push(module_diagnostic(
                     module,
                     "B0003",
-                    "core.free requires a raw pointer or checked allocation place",
+                    "checked core.free requires a checked allocation place",
                     expression_span(pointer),
                 ));
                 return ScalarType::Error;
@@ -2367,41 +2396,6 @@ fn type_core_memory(
         ));
     }
     let (parameters, result) = match operation {
-        "alloc" => {
-            if arguments.len() != 2 {
-                diagnostics.push(diagnostic(
-                    program,
-                    "B0004",
-                    "core.alloc requires size and alignment",
-                    span,
-                ));
-                return ScalarType::Error;
-            }
-            let mut parameters = Vec::with_capacity(2);
-            for argument in arguments {
-                let actual = expression_type_expected(
-                    argument,
-                    &ScalarType::U64,
-                    scope,
-                    visible_names,
-                    folded_names,
-                    program,
-                    diagnostics,
-                    unsafe_context,
-                    overloads,
-                    inference,
-                );
-                expect_type(
-                    program,
-                    &ScalarType::U64,
-                    &actual,
-                    expression_span(argument),
-                    diagnostics,
-                );
-                parameters.push(actual);
-            }
-            (parameters, ScalarType::RawPointer(Box::new(ScalarType::U8)))
-        }
         "free" => {
             let [pointer] = arguments else {
                 diagnostics.push(diagnostic(
@@ -2425,13 +2419,13 @@ fn type_core_memory(
             );
             if !matches!(
                 actual,
-                ScalarType::RawPointer(_) | ScalarType::CheckedReference { .. }
+                ScalarType::CheckedReference { .. }
             ) && !is_error_type(&actual)
             {
                 diagnostics.push(diagnostic(
                     program,
                     "B0003",
-                    "core.free requires a raw pointer or checked allocation place",
+                    "checked core.free requires a checked allocation place",
                     expression_span(pointer),
                 ));
                 return ScalarType::Error;
@@ -4908,6 +4902,11 @@ fn check_expression_type_in_module(
                     overloads,
                     inference,
                 );
+            }
+            if let Some(ty) = type_core_region_memory(expression, scope, visible_names, folded_names,
+                TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
+            {
+                return ty;
             }
             if let Some(ty) = type_core_layout_query(expression, TailConditionalTyping::Module { module, modules }, diagnostics, inference) {
                 return ty;
@@ -8845,7 +8844,7 @@ fn validate_type(
         | ScalarType::F32
         | ScalarType::F64
         | ScalarType::Char
-        | ScalarType::ArtifactId => {}
+        | ScalarType::ArtifactId | ScalarType::StorageRegion => {}
         ScalarType::RawPointer(inner) if matches!(inner.as_ref(), ScalarType::U8) => {}
         ScalarType::RawPointer(inner) | ScalarType::CheckedReference { inner, .. } => {
             validate_type(program, inner, span, diagnostics)
@@ -9970,6 +9969,11 @@ fn check_expression_type(
                     overloads,
                     inference,
                 );
+            }
+            if let Some(ty) = type_core_region_memory(expression, scope, visible_names, folded_names,
+                TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
+            {
+                return ty;
             }
             if let Some(ty) = type_core_layout_query(expression, TailConditionalTyping::Program(program), diagnostics, inference) {
                 return ty;

@@ -71,7 +71,7 @@ pub(super) fn basic_type<'ctx>(
         ScalarType::Enum(_) => Ok(context.i32_type().into()),
         ScalarType::F32 => Ok(context.f32_type().into()),
         ScalarType::F64 => Ok(context.f64_type().into()),
-        ScalarType::ArtifactId => Ok(context.ptr_type(AddressSpace::default()).into()),
+        ScalarType::ArtifactId | ScalarType::StorageRegion => Ok(context.ptr_type(AddressSpace::default()).into()),
         ScalarType::RawPointer(_) | ScalarType::CheckedReference { .. } => {
             Ok(context.ptr_type(AddressSpace::default()).into())
         }
@@ -243,7 +243,7 @@ fn allocation_leaf_layout(
         ScalarType::I128 | ScalarType::U128 => Ok((16, 16)),
         ScalarType::RawPointer(_)
         | ScalarType::CheckedReference { .. }
-        | ScalarType::ArtifactId => {
+        | ScalarType::ArtifactId | ScalarType::StorageRegion => {
             Ok((target_layout.pointer_size, target_layout.pointer_alignment))
         }
         ScalarType::Enum(id) => layouts.enumeration(id)
@@ -281,6 +281,7 @@ pub(super) fn value_type(ty: &ScalarType) -> Result<LlvmValueType, String> {
         ScalarType::F64 => Ok(LlvmValueType::F64),
         ScalarType::Char => Ok(LlvmValueType::Char),
         ScalarType::ArtifactId => Ok(LlvmValueType::ArtifactId),
+        ScalarType::StorageRegion => Ok(LlvmValueType::Pointer),
         ScalarType::RawPointer(_) | ScalarType::CheckedReference { .. } => {
             Ok(LlvmValueType::Pointer)
         }

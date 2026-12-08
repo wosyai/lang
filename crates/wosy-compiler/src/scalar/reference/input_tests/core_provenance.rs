@@ -1,7 +1,7 @@
 use super::*;
 
 const TEXT: &str = "%%start
-unit() release_raw = fn { unsafe { *?u8 storage = core.alloc(1, 1); core.free(storage); } };
+unit() release_raw = fn { unsafe { *?u8 storage = core.alloc(1, 1, core.global_region()); core.free(storage, core.global_region()); } };
 unit(u64, bool) release_checked = fn(count, flag) { u8[count] first; u8[count] second; *u8 alias = &first[0]; if (flag) { alias = &second[0]; }; unsafe { core.free(alias); } };
 *!u8(*?u8) cast_name = fn(raw) { unsafe { core.pointer_cast<*!u8>(raw) } };
 *!u8(u8[2]) cast_address = fn(bytes) { unsafe { core.pointer_cast<*!u8>(&?bytes[0]) } };

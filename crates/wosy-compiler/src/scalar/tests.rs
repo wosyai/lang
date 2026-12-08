@@ -2237,7 +2237,7 @@ fn branch_aggregate_copy_and_move_preserve_availability_in_both_validators() {
 
 #[test]
 fn reference_cfg_distinguishes_core_release_from_user_free_and_records_runtime_array_moves() {
-    let text = "%%start\nunit(*?u8) free = fn(pointer) { pointer; };\nunit() release = fn { unsafe { *?u8 storage = core.alloc(1, 1); free(storage); core.free(storage); } };\nu8[](u8[]) relay = fn(values) { u8[] next = values; next };\n%%end";
+    let text = "%%start\nunit(*?u8) free = fn(pointer) { pointer; };\nunit() release = fn { unsafe { region = core.global_region(); *?u8 storage = core.alloc(1, 1, region); free(storage); core.free(storage, region); } };\nu8[](u8[]) relay = fn(values) { u8[] next = values; next };\n%%end";
     let (single, project) = both_reference_functions(text);
     for (items, diagnostics, source) in [
         (
@@ -2261,7 +2261,7 @@ fn reference_cfg_distinguishes_core_release_from_user_free_and_records_runtime_a
             .collect::<Vec<_>>();
         let release_cfg = &functions[1].reference_cfg;
         let storage = text.find("storage =").unwrap() as u32;
-        let core = text.find("core.free(storage)").unwrap() as u32;
+        let core = text.find("core.free(storage, region)").unwrap() as u32;
         let user = text.find("free(storage)").unwrap() as u32;
         let releases = release_cfg
             .points
@@ -2272,7 +2272,7 @@ fn reference_cfg_distinguishes_core_release_from_user_free_and_records_runtime_a
         assert_eq!(releases[0].source_span.source, *source);
         assert_eq!(
             releases[0].source_span.range,
-            ByteSpan::new(core, core + 18)
+            ByteSpan::new(core, core + "core.free(storage, region)".len() as u32)
         );
         assert!(
             matches!(&releases[0].kind, CfgPointKind::Release { target: ReleaseTarget::Raw { binding } } if binding.declaration_span == ByteSpan::new(storage, storage + 7) && binding.source == *source)
@@ -2287,7 +2287,7 @@ fn reference_cfg_distinguishes_core_release_from_user_free_and_records_runtime_a
 
 #[test]
 fn reference_cfg_call_targets_distinguish_core_free_from_local_free_in_both_validators() {
-    let text = "%%start\nunit((unit(*?u8))) release = fn(free) { unsafe { *?u8 storage = core.alloc(1, 1); free(storage); core.free(storage); } };\n%%end";
+    let text = "%%start\nunit((unit(*?u8))) release = fn(free) { unsafe { region = core.global_region(); *?u8 storage = core.alloc(1, 1, region); free(storage); core.free(storage, region); } };\n%%end";
     let (single, project) = both_reference_functions(text);
     for (items, diagnostics, source) in [
         (
@@ -2312,17 +2312,19 @@ fn reference_cfg_call_targets_distinguish_core_free_from_local_free_in_both_vali
             .filter_map(|point| match &point.kind {
                 CfgPointKind::Call {
                     target, output: 0, ..
-                } => Some((point, target)),
+                } if !matches!(target, ResolvedCallTarget::Core(CoreOperationId::GlobalRegion)) => {
+                    Some((point, target))
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(calls.len(), 3);
-        let alloc_start = text.find("core.alloc(1, 1)").unwrap() as u32;
+        let alloc_start = text.find("core.alloc(1, 1, region)").unwrap() as u32;
         let local_start = text.find("free(storage)").unwrap() as u32;
-        let core_start = text.find("core.free(storage)").unwrap() as u32;
+        let core_start = text.find("core.free(storage, region)").unwrap() as u32;
         assert_eq!(
             calls[0].0.source_span,
-            SourceSpan::new(source.clone(), ByteSpan::new(alloc_start, alloc_start + 16))
+            SourceSpan::new(source.clone(), ByteSpan::new(alloc_start, alloc_start + "core.alloc(1, 1, region)".len() as u32))
         );
         assert_eq!(
             calls[0].1,
@@ -2348,7 +2350,7 @@ fn reference_cfg_call_targets_distinguish_core_free_from_local_free_in_both_vali
         assert_eq!(calls[2].1, &ResolvedCallTarget::Core(CoreOperationId::Free));
         assert_eq!(
             calls[2].0.source_span.range,
-            ByteSpan::new(core_start, core_start + 18)
+            ByteSpan::new(core_start, core_start + "core.free(storage, region)".len() as u32)
         );
         let releases = function
             .reference_cfg
@@ -2676,7 +2678,7 @@ fn checked_core_free_validates_unsafe_arity_types_and_owner_reuse_in_both_valida
 
 #[test]
 fn callable_struct_field_free_has_source_identity_in_both_validators() {
-    let text = "%%start\nstruct Pool { unit(*?u8) free; }\nunit(*?u8) release = fn(storage) { storage; };\nunit((unit(*?u8))) invoke = fn(free) { Pool heap = { .free = release; }; unsafe { *?u8 storage = core.alloc(1, 1); free(storage); heap.free(storage); core.free(storage); } };\n%%end";
+    let text = "%%start\nstruct Pool { unit(*?u8) free; }\nunit(*?u8) release = fn(storage) { storage; };\nunit((unit(*?u8))) invoke = fn(free) { Pool heap = { .free = release; }; unsafe { region = core.global_region(); *?u8 storage = core.alloc(1, 1, region); free(storage); heap.free(storage); core.free(storage, region); } };\n%%end";
     let (single, project) = both_reference_functions(text);
     for (items, structs, diagnostics, source) in [
         (
@@ -2702,7 +2704,7 @@ fn callable_struct_field_free_has_source_identity_in_both_validators() {
         let heap_start = text.find("heap =").unwrap() as u32;
         let local_start = text.find("free(storage);").unwrap() as u32;
         let call_start = text.find("heap.free(storage)").unwrap() as u32;
-        let core_start = text.find("core.free(storage)").unwrap() as u32;
+        let core_start = text.find("core.free(storage, region)").unwrap() as u32;
         let calls = function
             .reference_cfg
             .points
@@ -2710,7 +2712,9 @@ fn callable_struct_field_free_has_source_identity_in_both_validators() {
             .filter_map(|point| match &point.kind {
                 CfgPointKind::Call {
                     output: 0, target, ..
-                } => Some((point, target)),
+                } if !matches!(target, ResolvedCallTarget::Core(CoreOperationId::GlobalRegion)) => {
+                    Some((point, target))
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -2765,7 +2769,7 @@ fn callable_struct_field_free_has_source_identity_in_both_validators() {
         assert_eq!(calls[3].1, &ResolvedCallTarget::Core(CoreOperationId::Free));
         assert_eq!(
             calls[3].0.source_span.range,
-            ByteSpan::new(core_start, core_start + 18)
+            ByteSpan::new(core_start, core_start + "core.free(storage, region)".len() as u32)
         );
         assert_eq!(
             function
@@ -4210,9 +4214,9 @@ fn constant_index_write_preserves_loan_to_other_element() {
 
 #[test]
 fn raw_core_free_tracks_owner_release_in_both_validators() {
-    let text = "%%start\nunit() release = fn { unsafe { *?u8 storage = core.alloc(1, 1); core.free(storage); core.free(storage); } };\n%%end";
+    let text = "%%start\nunit() release = fn { unsafe { region = core.global_region(); *?u8 storage = core.alloc(1, 1, region); core.free(storage, region); core.free(storage, region); } };\n%%end";
     let (single, project) = both_reference_functions(text);
-    let second = text.rfind("core.free(storage)").unwrap() as u32;
+    let second = text.rfind("core.free(storage, region)").unwrap() as u32;
     for diagnostics in [&single.diagnostics, &project.diagnostics] {
         assert!(
             diagnostics

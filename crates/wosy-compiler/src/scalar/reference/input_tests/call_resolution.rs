@@ -121,7 +121,7 @@ fn equal_call_spans_in_distinct_arms_keep_callable_owned_targets_without_resolut
 
 #[test]
 fn standalone_call_lookup_borrows_actual_inputs_and_preserves_complete_indirect_targets() {
-    let text = "%%start\nstruct Pool { unit(*?u8) free; }\nunit(*?u8) release = fn(storage) { storage; };\nunit((unit(*?u8))) invoke = fn(free) { Pool heap = { .free = release; }; unsafe { *?u8 storage = core.alloc(1, 1); free(storage); heap.free(storage); core.free(storage); } };\n%%end";
+    let text = "%%start\nstruct Pool { unit(*?u8) free; }\nunit(*?u8) release = fn(storage) { storage; };\nunit((unit(*?u8))) invoke = fn(free) { Pool heap = { .free = release; }; unsafe { region = core.global_region(); *?u8 storage = core.alloc(1, 1, region); free(storage); heap.free(storage); core.free(storage, region); } };\n%%end";
     for target in [ScalarTargetLayout::WASM32, ScalarTargetLayout::NATIVE64] {
         let parsed = parse_source(source(), text.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -151,8 +151,9 @@ fn standalone_call_lookup_borrows_actual_inputs_and_preserves_complete_indirect_
         let heap_span = ByteSpan::new(heap, heap + 4);
         let field_call = text.find("heap.free(storage)").unwrap() as u32;
         let expected = [
+            ("core.global_region()", ResolvedCallTarget::Core(CoreOperationId::GlobalRegion)),
             (
-                "core.alloc(1, 1)",
+                "core.alloc(1, 1, region)",
                 ResolvedCallTarget::Core(CoreOperationId::Alloc),
             ),
             ("free(storage)", ResolvedCallTarget::LocalCallable(binding)),
@@ -181,7 +182,7 @@ fn standalone_call_lookup_borrows_actual_inputs_and_preserves_complete_indirect_
                 },
             ),
             (
-                "core.free(storage)",
+                "core.free(storage, region)",
                 ResolvedCallTarget::Core(CoreOperationId::Free),
             ),
         ]
