@@ -7171,6 +7171,58 @@ impl FunctionCallSites {
         }
     }
 
+    /// Metadata-only effect on a directly referenced local runtime array.
+    /// Authenticates the typed occurrence and every operand; ownership and
+    /// reference invalidation are still handled by the reference analyser.
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn array_extent_rebind(&self,call:OccurrenceOrdinal)->Option<(&ReferenceBindingId,OccurrenceOrdinal)> {
+        if !matches!(self.resolved_call_site(call)?.target,ResolvedCallTarget::Core(CoreOperationId::Rebind))
+            || self.structure.checked_types.expressions.get(&call)!=Some(&ScalarType::Unit) {
+            return None;
+        }
+        let edges=&self.structure.edges;
+        let call_operand=|position|match edges.get(&(OccurrenceParent::Expression(call),OccurrenceEdge::CallArgument(position)))? {
+            OccurrenceNode::Expression(expression)=>Some(*expression),
+            _=>None,
+        };
+        let target=call_operand(0)?;
+        let replacement=call_operand(1)?;
+        let length=call_operand(2)?;
+        let ScalarType::CheckedReference {inner,..}=self.structure.checked_types.expressions.get(&target)? else {return None;};
+        let ScalarType::RuntimeArray {element,..}=inner.as_ref() else {return None;};
+        let ScalarType::RawPointer(raw_element)=self.structure.checked_types.expressions.get(&replacement)? else {return None;};
+        if raw_element.as_ref()!=element.as_ref() || self.structure.checked_types.expressions.get(&length)!=Some(&ScalarType::U64) {return None;}
+        let expr_place=|expression| match edges.get(&(OccurrenceParent::Expression(expression),OccurrenceEdge::ExpressionPlace))? {
+            OccurrenceNode::Place(place)=>Some(*place),
+            _=>None,
+        };
+        let owner_place=expr_place(target)?;
+        let replacement_place=expr_place(replacement)?;
+        // These two addresses denote directly named slots, so evaluating
+        // either has no hidden index, dereference, or computation effect.
+        if [owner_place,replacement_place].iter().any(|&place|
+            edges.contains_key(&(OccurrenceParent::Place(place),OccurrenceEdge::PlaceBase))) {return None;}
+        let NamedPlaceRootFacts::Prepared(roots)=&self.named_place_roots else {return None;};
+        let NamedPlaceRootIdentity::Lexical(owner)=roots.get(&owner_place)? else {return None;};
+        let NamedPlaceRootIdentity::Lexical(backing)=roots.get(&replacement_place)? else {return None;};
+        if backing==owner || self.structure.checked_types.places.get(&owner_place)!=Some(inner.as_ref())
+            || self.structure.checked_types.places.get(&replacement_place)!=Some(element.as_ref())
+            || !self.structure.checker_runtime_array_lengths.values().any(|(array,_)|array==owner) {return None;}
+        Some((owner,length))
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn array_extent_rebind_region(&self,expression:OccurrenceOrdinal)->Option<(BlockOrdinal,OccurrenceOrdinal)> {
+        let OccurrenceNode::Block(block)=*self.structure.edges.get(&(
+            OccurrenceParent::Expression(expression),OccurrenceEdge::BlockBody))? else {return None;};
+        let region=self.structure.blocks.get(block.0)?;
+        let [item]=region.items.as_slice() else {return None;};
+        let super::control::BlockItemKind::Evaluation {expression:call}=item.kind else {return None;};
+        if !region.unsafe_context || self.structure.checked_types.expressions.get(&expression)!=Some(&ScalarType::Unit) {return None;}
+        self.array_extent_rebind(call)?;
+        Some((block,call))
+    }
+
     #[cfg(feature = "internal-checker")]
     #[allow(dead_code)] // Consumed when the ordinary walker installs implicit helper activations.
     pub(super) fn checked_access_operands(&self, place: OccurrenceOrdinal) -> Option<CheckedAccessOperands> {

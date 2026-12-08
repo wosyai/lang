@@ -18919,15 +18919,42 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) fn closed_metadata_array_rebind_history(body:&FunctionCallSites)->bool {
+    let structure=&body.structure;
+    if !body.call_occurrences.iter().any(|site|body.resolved_call_site(site.ordinal).is_some_and(|call|matches!(call.target,super::ResolvedCallTarget::Core(super::CoreOperationId::Rebind)))) {return false;}
+
+    if !body.assignments.is_empty() || !body.checker_returns_unit()
+        || !structure.checker_local_integer_array_reads.is_empty()
+        || !structure.checker_local_integer_array_writes.is_empty()
+        || !structure.checker_snapshot_copies.is_empty() {
+        return false;
+    }
+    let mut regions=HashSet::new();
+    let mut calls=HashSet::new();
+    for item in structure.blocks.iter().flat_map(|region| &region.items) {
+        if let BlockItemKind::Evaluation {expression}=item.kind {
+            if let Some((region,call))=body.array_extent_rebind_region(expression) {
+                regions.insert(region);
+                calls.insert(call);
+            }
+        }
+    }
+    !calls.is_empty()
+        && structure.blocks.iter().enumerate().all(|(index,block)|!block.unsafe_context || regions.contains(&super::reference::BlockOrdinal(index)))
+        && body.call_occurrences.iter().all(|site|body.array_extent_operand(site.ordinal).is_some() || calls.contains(&site.ordinal))
+}
+
+#[cfg(feature = "internal-checker")]
 pub(super) fn closed_array_extent_history(body: &FunctionCallSites) -> bool {
+    let metadata_rebind=closed_metadata_array_rebind_history(body);
     !body.structure.checker_runtime_array_lengths.is_empty() && body.checker_returns_unit()
         && (body.assignments.is_empty() || closed_startup_lexical_literal_writes(body))
         && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
         && body.arms.is_empty() && body.allocation_length_calls.is_empty() && body.callable_escapes.is_empty()
         && !body.structure.has_ordinary_contextual_places() && body.structure.module_storage_uses.is_empty()
-        && body.structure.blocks.iter().all(|block| !block.unsafe_context)
-        && !body.call_occurrences.is_empty()
-        && body.call_occurrences.iter().all(|site| body.array_extent_operand(site.ordinal).is_some())
+        && (metadata_rebind || (body.structure.blocks.iter().all(|block| !block.unsafe_context)
+            && !body.call_occurrences.is_empty()
+            && body.call_occurrences.iter().all(|site| body.array_extent_operand(site.ordinal).is_some())))
 }
 
 #[cfg(feature = "internal-checker")]
@@ -19697,8 +19724,8 @@ fn projected_history_children(
 ) -> Option<Vec<PreparedCallable>> {
     let body = calls.function_body(target.0, target.1, None)?;
     if closed_array_extent_history(body) {
-        // All admitted calls are original typed ArrayLen operations. They
-        // read the captured extent in this same history, not another frame.
+        // These original typed metadata effects read or replace the
+        // selected array's extent within this same frame.
         super::checker_flow::charge_call_work(work, body.occurrences.len())?;
         return Some(Vec::new());
     }

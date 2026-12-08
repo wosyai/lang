@@ -11428,6 +11428,27 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
         match item.kind {
             BlockItemKind::Evaluation { expression } => {
                 #[cfg(feature = "internal-checker")]
+                if COLLECT && !USE_IMPORTED_BOUND {
+                    if let Some((_,site))=calls.array_extent_rebind_region(expression) {
+                        if !super::checker_project::closed_metadata_array_rebind_history(calls) {return None;}
+                        let (owner,source)=calls.array_extent_rebind(site)?;
+                        let extent=if let Some(value)=structure.prepared_range_literals.get(&source) {
+                            RuntimeArrayExtent::Observed(Rc::new(IntegerSet::singleton(value)))
+                        } else {
+                            let PlainNameIdentity::Lexical(binding)=calls.prepared_plain_name(source)? else {return None;};
+                            let (axis,ty)=roots.lookup(binding)?;
+                            if *ty!=ScalarType::U64 {return None;}
+                            RuntimeArrayExtent::ImmutableAxis(axis)
+                        };
+                        for row in &mut path.0 {
+                            let extents=Rc::make_mut(row.runtime_array_extents.as_mut()?);
+                            let stored=extents.get_mut(owner)?;
+                            *stored=extent.clone();
+                        }
+                        continue;
+                    }
+                }
+                #[cfg(feature = "internal-checker")]
                 if Authored::OBSERVE_RESULT_PAIR {
                     if let Some(PlainNameIdentity::Lexical(binding)) = calls.prepared_plain_name(expression) {
                         if let Some((_, ty)) = roots.lookup(binding) {
@@ -13191,6 +13212,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     // replacement. A lexical length source cannot be reassigned.
                     let immutable_extent = local_cells.is_some() || (calls.assignments.is_empty()
                         && (super::checker_project::closed_grouped_array_extent_history(calls)
+                            || super::checker_project::closed_metadata_array_rebind_history(calls)
                             || calls.call_occurrences.iter().all(|site| calls.array_extent_operand(site.ordinal).is_some())));
                     let capture_extent = !calls.assignments.is_empty()
                         && super::checker_project::closed_array_extent_history(calls);
