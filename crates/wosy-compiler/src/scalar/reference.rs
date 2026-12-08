@@ -8120,6 +8120,7 @@ pub(super) enum CheckerPreparedIntegerOperand {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct CheckerPreparedDifferenceComparison {
     pub(super) lhs: ReferenceBindingId,
+    pub(super) operation: BinaryOperator,
     pub(super) rhs: [CheckerPreparedIntegerOperand; 2],
     pub(super) ty: ScalarType,
     pub(super) relation: super::symbolic_integer::IntegerRelation,
@@ -8258,6 +8259,8 @@ pub(super) struct OccurrenceStructure {
     pub(super) checker_integer_assignment_operations: HashMap<OccurrenceOrdinal, (BinaryOperator, [OccurrenceOrdinal; 2])>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_exact_integer_values: HashMap<OccurrenceOrdinal, Vec<CheckerExactIntegerStep>>,
+    #[cfg(feature = "internal-checker")]
+    pub(super) checker_contextual_arithmetic_guards: HashMap<OccurrenceOrdinal, CheckerPreparedDifferenceComparison>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_integer_call_subtractions: HashMap<OccurrenceOrdinal, (OccurrenceOrdinal, BigInt)>,
     #[cfg(any(test, feature = "internal-checker"))]
@@ -8554,6 +8557,8 @@ impl OccurrenceStructure {
             checker_integer_assignment_operations: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_exact_integer_values: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_contextual_arithmetic_guards: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_integer_call_subtractions: HashMap::new(),
             #[cfg(any(test, feature = "internal-checker"))]
@@ -10675,20 +10680,29 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     // scalar operand; checker directive arguments are a different pathway.
     #[cfg(feature = "internal-checker")]
     fn prepared_difference_comparison(
-        &self, expression: &ScalarExpression, comparison: OccurrenceOrdinal,
+        &self, expression: &ScalarExpression, comparison: OccurrenceOrdinal, contextual_arithmetic: bool,
     ) -> Option<CheckerPreparedDifferenceComparison> {
         let ScalarExpression::Binary { operator, left, right, .. } = expression else { return None; };
-        let relation = super::symbolic_integer::IntegerRelation::from_operator(operator)?;
-        let ScalarExpression::Name { .. } = left.as_ref() else { return None; };
-        let ScalarExpression::Binary { operator: BinaryOperator::Subtract, left: sub_left, right: sub_right, .. } =
-            right.as_ref() else { return None; };
+        let mut relation = super::symbolic_integer::IntegerRelation::from_operator(operator)?;
+        let ((anchor, arithmetic), reversed) = match (left.as_ref(), right.as_ref()) {
+            (ScalarExpression::Name { .. }, ScalarExpression::Binary { .. }) => ((left.as_ref(), right.as_ref()), false),
+            (ScalarExpression::Binary { .. }, ScalarExpression::Name { .. }) if contextual_arithmetic =>
+                ((right.as_ref(), left.as_ref()), true),
+            _ => return None,
+        };
+        let ScalarExpression::Name { .. } = anchor else { return None; };
+        let ScalarExpression::Binary { operator: operation, left: sub_left, right: sub_right, .. } = arithmetic else { return None; };
+        if !matches!(operation, BinaryOperator::Subtract) && !(contextual_arithmetic && matches!(operation, BinaryOperator::Add)) {
+            return None;
+        }
+        if reversed { relation = relation.reversed(); }
         let child = |parent, edge| {
             let OccurrenceNode::Expression(ordinal) = self.structure.edges.get(&(OccurrenceParent::Expression(parent), edge))?
                 else { return None; };
             Some(*ordinal)
         };
-        let lhs = child(comparison, OccurrenceEdge::BinaryLeft)?;
-        let rhs = child(comparison, OccurrenceEdge::BinaryRight)?;
+        let lhs = child(comparison, if reversed { OccurrenceEdge::BinaryRight } else { OccurrenceEdge::BinaryLeft })?;
+        let rhs = child(comparison, if reversed { OccurrenceEdge::BinaryLeft } else { OccurrenceEdge::BinaryRight })?;
         let types = &self.structure.checked_types.expressions;
         let ty = types.get(&lhs)?.clone();
         if !is_integer_type(&ty) || types.get(&rhs)? != &ty || types.get(&comparison)? != &ScalarType::Bool {
@@ -10711,7 +10725,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             Some(CheckerPreparedIntegerOperand::Binding(source.clone()))
         };
         let operands = [operand(sub_left, OccurrenceEdge::BinaryLeft)?, operand(sub_right, OccurrenceEdge::BinaryRight)?];
-        Some(CheckerPreparedDifferenceComparison { lhs: binding.clone(), rhs: operands, ty, relation })
+        Some(CheckerPreparedDifferenceComparison { lhs: binding.clone(), operation: operation.clone(), rhs: operands, ty, relation })
     }
 
     #[cfg(feature = "internal-checker")]
@@ -10762,7 +10776,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                             Boolean::Lexical(comparison)
                         } else if let Some(predicate) = self.ordinary_literal_predicate(expression, names, occurrence) {
                             Boolean::Integer(predicate)
-                        } else if let Some(comparison) = occurrence.and_then(|site| self.prepared_difference_comparison(expression, site)) {
+                        } else if let Some(comparison) = occurrence.and_then(|site| self.prepared_difference_comparison(expression, site, false)) {
                             Boolean::Difference(Box::new(comparison))
                         } else {
                             Boolean::Opaque
@@ -11837,6 +11851,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 self.structure.checker_ordinary_integer_comparisons.insert(ordinal, comparison);
             }
             if self.structure.has_ordinary_contextual_places() {
+                if let Some(comparison) = self.prepared_difference_comparison(expression, ordinal, true) {
+                    self.structure.checker_contextual_arithmetic_guards.insert(ordinal, comparison);
+                }
                 // Preserve the emitted operand syntax and checked widths.
                 // Local arithmetic inside a condition is not a new binding.
                 if let (ScalarExpression::Binary { left, right, .. }, Some(&(lhs, ref operator, rhs))) =

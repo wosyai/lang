@@ -18809,6 +18809,7 @@ fn closed_scoped_contextual_additive_counter(body:&FunctionCallSites)->bool {
             matches!(update.operator,BinaryOperator::Add|BinaryOperator::Subtract))
         && (body.structure.checker_contextual_counter_updates.values().any(|update|
             matches!(update.amount,super::reference::CheckerContextualCounterOperand::Lexical(_)))
+            || !body.structure.checker_contextual_arithmetic_guards.is_empty()
             || super::checker_flow::has_checked_additive_local_tree(body)
             || body.structure.checker_ordinary_scalar_locals.values().any(|local|
                 matches!(local.kind,Local::Arithmetic {operator:BinaryOperator::Add|BinaryOperator::Subtract,..})))

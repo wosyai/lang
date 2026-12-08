@@ -10075,18 +10075,19 @@ impl IntegerInputs {
         }
         let lhs = operand(&comparison.rhs[0], roots, &comparison.ty)?;
         let rhs = operand(&comparison.rhs[1], roots, &comparison.ty)?;
+        let operation = AuthoredIntegerOperation::checked(&comparison.operation)?;
         charge_partition_capture(work, self, depth)?;
         let mut computed = Self(self.0.clone());
         let mut local = Some(*work);
         let mut affine = None;
         if additive || roots.closed_additive_guards {
             for row in &mut computed.0 {
-                row.append_additive(AuthoredIntegerOperation::Subtract, lhs, rhs, &comparison.ty,
+                row.append_additive(operation, lhs, rhs, &comparison.ty,
                     local.get_or_insert(0))?;
             }
         } else {
             computed.append_ordinary_calculation(
-                AuthoredIntegerOperation::Subtract, lhs, rhs, &comparison.ty, &mut local, &mut affine,
+                operation, lhs, rhs, &comparison.ty, &mut local, &mut affine,
             )?;
         }
         *work = local?;
@@ -10339,6 +10340,14 @@ impl IntegerInputs {
             || structure.checker_ordinary_integer_comparisons.contains_key(&condition)
             || structure.checker_branches.contains_key(&condition)
         { return Some(None); }
+        if roots.closed_additive_guards {
+            if let Some(comparison) = structure.checker_contextual_arithmetic_guards.get(&condition) {
+                let mut work = roots.ordinary_local_work.unwrap_or(0);
+                let result = self.prepared_difference_comparison(comparison, roots, [true, true], &mut work)?;
+                roots.ordinary_local_work = Some(work);
+                return Some(Some(result));
+            }
+        }
         let Some((left, operator, right)) = structure.prepared_range_binary.get(&condition) else {
             return Some(None);
         };
