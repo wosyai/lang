@@ -232,3 +232,34 @@ After Build publishes a complete selection, cleanup may reclaim only
 version-marked generations that no current binary or manifest references
 and that no cooperating reader or producer still holds. Unmarked directories
 are not assumed to be generated cache data.
+
+#### Rooted recipe: current qualification
+
+The rooted recipe retains one immutable authored, executable, annotation,
+dependency, comptime, Build and Check graph. Completing Check does not run a
+final artifact builder. Completing Build does not run Check. Independently
+completed results can be combined only for the same admitted source, target,
+profile and verified effective comptime result.
+
+The qualification fixtures cover:
+
+- The configured Check owner consumes a real WASI evaluator result, emits the
+  authored diagnostic effect and selects its graph without publishing a final
+  executable.
+- A native artifact built by Clang activates the acknowledged source generation
+  and its dirty-worktree pin. The typed WASI roster restores independently
+  verified LLVM and binary bytes. A wrong terminal cannot attach its Check
+  facts to the current graph.
+- A standalone or inline typed annotation changes the authored graph without
+  invalidating the executable partition. CRLF namespace offsets remain exact.
+- Reopening exclusive storage can reclaim withdrawn graph nodes and verified
+  orphaned CAS bytes. An active read, a current selection, or a reflected pin
+  remains an independent protection. A runner-only edit can publish a revised
+  execution manifest during Build without rebuilding the retained binary.
+
+These are in-process protocol and real toolchain qualifications. They do not
+establish the installed two-process transport or publish a release. For that
+gate, use the existing `run_global_candidate.sh` procedure above, with
+`WOSY_QUALIFY_RETAINED_PACKAGE=1`, one selected Cargo profile, and a host that
+permits the local daemon socket. The script refuses an unauthorized socket
+before consuming the build slot; do not substitute a fixture for this gate.

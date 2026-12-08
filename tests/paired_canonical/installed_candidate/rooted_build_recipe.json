@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "ea5ce07107053d9c937fbf46b6450330b6ebb645076c8f6c611a5e06b407ae65",
+  "patch_sha256": "b11505d119f1c8a868a588a9cf6da9a5cffe12c38110af1356fb9161f7f5be62",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -362,7 +362,7 @@
       "path": "crates/wosy-cli/src/installed_main_flow.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "10639a85a2fb53d45fb28c597ec262c1526d93df303a973ff4c5a21f4c89e947"
+      "sha256": "1fafccdf87b43a947cd7badd9189fa57fd2c8c41e8f0d6265be9f3efe3064535"
     },
     {
       "path": "crates/wosy-cli/src/installed_package_base_delivery.rs",
@@ -476,7 +476,7 @@
       "path": "crates/wosy-cli/src/retained_daemon_client.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "dce693c0d70f9a71e1cc106346516b1f39e36c5556f618a96f3863a33f388555"
+      "sha256": "fc4bbb1c29c623a5dd7a2203458193eec833399c560865efce87e8bb82b5ef05"
     },
     {
       "path": "crates/wosy-cli/src/semantic_build_delivery.rs",
@@ -602,7 +602,7 @@
       "path": "crates/wosy-cli/src/source_state/semantic_selection.rs",
       "base": "dev6",
       "base_sha256": "c39a008e4956e8138f5f71a0db617b6ecba7488a7ff4ace5a82cdc3c8f2ce9f3",
-      "sha256": "c9e0f8f46149b85f8849323562255f576d8cbde9070d821126d0f2144dcee456"
+      "sha256": "061e466de05119e8959222bc96002c9e908f8dfc8240f8877cb5eff058b00403"
     },
     {
       "path": "crates/wosy-cli/src/source_state/source_retirement.rs",
@@ -1730,7 +1730,7 @@
       "path": "crates/wosy-daemon/src/retention_plan.rs",
       "base": "dev6",
       "base_sha256": "01a49ac44806dde14001d44cbb5707ff8a87905a9bce174d4609eeddbdc56604",
-      "sha256": "b521da441f0e2301fe9a5b23e57876fa57d8f099562db175d9ea7d3a6f32c8b0"
+      "sha256": "447fd0c945f67642c808ef740c39b1198e0ab14768b3297e096d7974f988e7ca"
     },
     {
       "path": "crates/wosy-daemon/src/rooted_comptime.rs",
