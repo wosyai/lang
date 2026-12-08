@@ -111,10 +111,10 @@ index 1fc5539..32bf780 100644
      PlannedCheckEffect, PlannedCheckPublication,
 diff --git a/crates/wosy-cli/src/artifact_inputs/builder_entry.rs b/crates/wosy-cli/src/artifact_inputs/builder_entry.rs
 new file mode 100644
-index 0000000..035cfc9
+index 0000000..e6cfc5c
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_inputs/builder_entry.rs
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,50 @@
 +//! Observe the direct, project-relative entry of a selected host builder.
 +//! This is not a proof of the tool's interpreter, child programs, or reads.
 +use std::{fs::{File, Metadata}, io::Read, os::unix::fs::MetadataExt, path::{Component, Path}};
@@ -132,7 +132,11 @@ index 0000000..035cfc9
 +
 +impl ObservedDirectBuilder {
 +    pub fn observe(project: &Path, builder: &wosy_project::BuilderConfig) -> Option<Self> {
-+        let entry = builder.command.first()?;
++        Self::observe_command(project, &builder.command)
++    }
++
++    pub fn observe_command(project: &Path, command: &[String]) -> Option<Self> {
++        let entry = command.first()?;
 +        let relative = Path::new(entry);
 +        // A bare executable is PATH-resolved by Command and is not
 +        // equivalent to a file in the working directory. Do not pretend
@@ -10085,10 +10089,10 @@ index 0000000..eb772b9
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..558b1f3
+index 0000000..4d2b34b
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,532 @@
+@@ -0,0 +1,540 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -10213,19 +10217,20 @@ index 0000000..558b1f3
 +}
 +
 +/// Start the exact typed evaluator exchange with the authenticated owner.
-+pub(super) async fn typed_inputs<Execute, Execution>(
++pub(super) async fn typed_inputs<Demand, Execute, Execution>(
 +    owner: File, selected: BuildSourceSelection, profile: &str, lifetime: Duration, sequence: u64,
-+    max_bytes: usize, execute: Execute,
++    max_bytes: usize, demand: Demand, execute: Execute,
 +) -> Result<crate::typed_comptime_delivery::Output>
 +where
-+    Execute: FnOnce(wosy_daemon::RootedTypedEvaluatorOffer) -> Execution,
++    Demand: FnOnce(&wosy_daemon::RootedTypedEvaluatorOffer) -> Result<Vec<Option<wosy_protocol::NodeId>>>,
++    Execute: FnOnce(wosy_daemon::RootedTypedEvaluatorOffer, Vec<Option<wosy_daemon::RetainedTypedEvaluatorCandidate>>) -> Execution,
 +    Execution: Future<Output = Result<wosy_daemon::RootedTypedEvaluatorTerminals>>,
 +{
 +    let deadline = tokio::time::Instant::now().checked_add(lifetime).ok_or("typed Build deadline overflow")?;
 +    let scope = crate::typed_comptime_delivery::Scope { root: selected.root, profile: profile.to_owned(), sequence };
 +    tokio::time::timeout_at(deadline, async {
 +        let mut wire = activate(owner, selected, profile, lifetime, sequence, BuildCommand::TypedInputs { max_bytes }).await?;
-+        crate::typed_comptime_delivery::receive_typed(&mut wire, scope, max_bytes, execute).await
++        crate::typed_comptime_delivery::receive_typed_candidates(&mut wire, scope, max_bytes, demand, execute).await
 +    }).await?
 +}
 +
@@ -10380,12 +10385,16 @@ index 0000000..558b1f3
 +        let observed = &mut evidence;
 +        let local = &mut *state;
 +        let selected = &source;
++        let watch = ComptimeWatchLimits { entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX };
++        let demand = |offer: &wosy_daemon::RootedTypedEvaluatorOffer| {
++            wosy_cli::typed_comptime_execution::selected_typed_candidate_keys(selected, offer, profile, compiler_image, watch)
++        };
 +        let projection = typed_inputs(owner.try_clone()?, source.selection().clone(), profile,
-+            deadline.saturating_duration_since(std::time::Instant::now()), sequence, max_bytes, move |offered| async move {
-+                let actual = wosy_cli::typed_comptime_execution::execute_selected_typed_offer(
-+                    local, selected, offered, profile, scratch, compiler_image,
-+                    ComptimeWatchLimits { entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX },
-+                    max_bytes, u64::MAX, max_bytes, Some(deadline),
++            deadline.saturating_duration_since(std::time::Instant::now()), sequence, max_bytes, demand,
++            move |offered, candidates| async move {
++                let actual = wosy_cli::typed_comptime_execution::execute_selected_typed_offer_with_candidates(
++                    local, selected, offered, profile, scratch, compiler_image, watch,
++                    max_bytes, u64::MAX, max_bytes, Some(deadline), candidates,
 +                )?;
 +                *observed = Some(actual.observation);
 +                Ok(actual.terminals)
@@ -10460,12 +10469,15 @@ index 0000000..558b1f3
 +        let local = &mut state;
 +        let selected = &source;
 +        let scratch_dir = scratch.output_dir();
-+        let projection = tokio::time::timeout(remaining, crate::typed_comptime_delivery::receive_typed_check(
-+            &mut wire, scope, max_bytes, move |offer| async move {
-+                let actual = wosy_cli::typed_comptime_execution::execute_selected_typed_offer(
-+                    local, selected, offer, profile, scratch_dir, compiler_image,
-+                    ComptimeWatchLimits { entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX },
-+                    max_bytes, u64::MAX, max_bytes, Some(deadline),
++        let watch = ComptimeWatchLimits { entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX };
++        let demand = |offer: &wosy_daemon::RootedTypedEvaluatorOffer| {
++            wosy_cli::typed_comptime_execution::selected_typed_candidate_keys(selected, offer, profile, compiler_image, watch)
++        };
++        let projection = tokio::time::timeout(remaining, crate::typed_comptime_delivery::receive_typed_check_candidates(
++            &mut wire, scope, max_bytes, demand, move |offer, candidates| async move {
++                let actual = wosy_cli::typed_comptime_execution::execute_selected_typed_offer_with_candidates(
++                    local, selected, offer, profile, scratch_dir, compiler_image, watch,
++                    max_bytes, u64::MAX, max_bytes, Some(deadline), candidates,
 +                )?;
 +                *observed = Some(wosy_protocol::NodeId(actual.observation.result_root));
 +                Ok(actual.terminals)
@@ -11766,10 +11778,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..024674e
+index 0000000..ee57ef5
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,1102 @@
+@@ -0,0 +1,1338 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -11815,11 +11827,34 @@ index 0000000..024674e
 +    scope: Scope,
 +    configuration: NodeId,
 +    authored_cst: NodeId,
++    target: String,
 +    sites: Vec<(Site, Body)>,
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    proof: Option<wosy_project::ArtifactComptimeObservation>,
 +    #[serde(default, skip_serializing_if = "Vec::is_empty")]
 +    modules: Vec<Option<Body>>,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct EvaluatorDemand {
++    scope: Scope,
++    keys: Vec<Option<NodeId>>,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct EvaluatorCandidates {
++    scope: Scope,
++    candidates: Vec<Option<EvaluatorCandidate>>,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct EvaluatorCandidate {
++    result: NodeId,
++    stdout: Body,
++    module: Body,
 +}
 +
 +#[derive(Serialize, Deserialize)]
@@ -12001,14 +12036,14 @@ index 0000000..024674e
 +/// whether the caller will project a Build artifact or a Check delivery.
 +async fn exchange_selected_evaluators(
 +    exchange: &mut (impl AsyncRead + AsyncWrite + Unpin), active: Scope,
-+    offer: RootedTypedEvaluatorOffer, budget: usize, require_fresh_receipt: bool,
++    offer: RootedTypedEvaluatorOffer, owner: &wosy_daemon::BuildDiagnosticSession<'_>, budget: usize, require_fresh_receipt: bool,
 +    offered_flag: &std::sync::atomic::AtomicBool,
 +) -> Result<RootedTypedEvaluatorTerminals> {
 +    if offer.root != active.root || offer.profile != active.profile {
 +        return Err("typed compiler worker left its originating activation".into());
 +    }
 +    let offered = Roster {
-+        scope: active.clone(), configuration: offer.configuration, authored_cst: offer.authored_cst,
++        scope: active.clone(), configuration: offer.configuration, authored_cst: offer.authored_cst, target: offer.target.clone(),
 +        sites: offer.sites.iter().map(|input| (
 +            Site { site: input.site.clone(), fragment: input.fragment, shape: input.shape, function: input.function, captures: input.captures.clone() },
 +            Body { digest: input.fragment, length: input.ir.len() },
@@ -12023,10 +12058,39 @@ index 0000000..024674e
 +    send(exchange, &Opening::Evaluators(offered)).await?;
 +    expect_ack(exchange, &active, Phase::EvaluatorIr).await?;
 +    for site in offer.sites { exchange.write_all(&site.ir).await?; }
++    let demand: EvaluatorDemand = receive(exchange).await?;
++    if demand.scope != active || (!demand.keys.is_empty() && demand.keys.len() != expected.len()) {
++        return Err("typed evaluator lookup is outside its held roster".into());
++    }
++    if !demand.keys.is_empty() {
++        let mut available = Vec::with_capacity(expected.len());
++        let mut remaining = budget;
++        for (site, key) in expected.iter().zip(demand.keys) {
++            let mut receipt = None;
++            if let Some(key) = key {
++                receipt = owner.exchange_typed_evaluator_candidate(
++                    &offer.target, &active.profile, key, site.fragment, site.shape, remaining)?;
++            }
++            if let Some(receipt) = &receipt {
++                remaining = remaining.checked_sub(receipt.stdout.len()).and_then(|n| n.checked_sub(receipt.module.len()))
++                    .ok_or("typed candidate response exceeds its original budget")?;
++            }
++            available.push(receipt);
++        }
++        let candidates = available.iter().map(|candidate| candidate.as_ref().map(|value| {
++            let describe = |bytes: &[u8]| Body { digest: NodeId(*blake3::hash(bytes).as_bytes()), length: bytes.len() };
++            EvaluatorCandidate { result: value.result, stdout: describe(&value.stdout), module: describe(&value.module) }
++        })).collect();
++        send(exchange, &EvaluatorCandidates { scope: active.clone(), candidates }).await?;
++        for value in available.into_iter().flatten() {
++            exchange.write_all(&value.stdout).await?;
++            exchange.write_all(&value.module).await?;
++        }
++    }
 +    let submitted: Roster = receive(exchange).await?;
 +    admit_roster(&submitted, &active, budget)?;
 +    if (require_fresh_receipt && submitted.proof.is_none())
-+        || submitted.configuration != offer.configuration || submitted.authored_cst != offer.authored_cst
++        || submitted.target != offer.target || submitted.configuration != offer.configuration || submitted.authored_cst != offer.authored_cst
 +        || !submitted.sites.iter().map(|(site, _)| site).eq(expected.iter())
 +    {
 +        return Err("typed terminal commitment names a different evaluator roster".into());
@@ -12055,7 +12119,7 @@ index 0000000..024674e
 +    let offered_flag = &offered_any;
 +    let active = scope.clone();
 +    let output = owner.run_rooted_typed_comptime(scope.profile.clone(), limits, budget, budget, move |offer| async move {
-+        exchange_selected_evaluators(exchange, active, offer, budget, require_fresh_receipt, offered_flag).await
++        exchange_selected_evaluators(exchange, active, offer, owner, budget, require_fresh_receipt, offered_flag).await
 +    }).await?;
 +    if let Some(compiled) = output {
 +        if compiled.root != scope.root || compiled.profile != scope.profile {
@@ -12098,12 +12162,13 @@ index 0000000..024674e
 +    ReplayRequired,
 +}
 +
-+async fn receive_selected_evaluators<W, Execute, Execution>(
-+    wire: &mut W, scope: &Scope, budget: usize, execute: Execute,
++async fn receive_selected_evaluators<W, Demand, Execute, Execution>(
++    wire: &mut W, scope: &Scope, budget: usize, demand: Demand, execute: Execute,
 +) -> Result<EvaluatorInputStatus>
 +where
 +    W: AsyncRead + AsyncWrite + Unpin,
-+    Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
++    Demand: FnOnce(&RootedTypedEvaluatorOffer) -> Result<Vec<Option<NodeId>>>,
++    Execute: FnOnce(RootedTypedEvaluatorOffer, Vec<Option<wosy_daemon::RetainedTypedEvaluatorCandidate>>) -> Execution,
 +    Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
 +{
 +    let roster = match receive(wire).await? {
@@ -12125,9 +12190,33 @@ index 0000000..024674e
 +            site: site.site, fragment: site.fragment, shape: site.shape, function: site.function, captures: site.captures, ir: body(wire, &ir, budget).await?,
 +        });
 +    }
-+    let results = execute(RootedTypedEvaluatorOffer {
-+        root: scope.root, profile: scope.profile.clone(), configuration: roster.configuration, authored_cst: roster.authored_cst, sites,
-+    }).await?;
++    let offer = RootedTypedEvaluatorOffer {
++        root: scope.root, profile: scope.profile.clone(), configuration: roster.configuration, authored_cst: roster.authored_cst, sites, target: roster.target.clone(),
++    };
++    let keys = demand(&offer)?;
++    if !keys.is_empty() && keys.len() != offer.sites.len() {
++        return Err("local typed evaluator candidate demand changed its roster".into());
++    }
++    let requested = keys.iter().map(Option::is_some).collect::<Vec<_>>();
++    send(wire, &EvaluatorDemand { scope: scope.clone(), keys }).await?;
++    let mut candidates = Vec::new();
++    if !requested.is_empty() {
++        let reply: EvaluatorCandidates = receive(wire).await?;
++        if reply.scope != *scope || reply.candidates.len() != requested.len() {
++            return Err("typed evaluator candidates differ from their selected roster".into());
++        }
++        let mut room = budget;
++        for (allowed, candidate) in requested.into_iter().zip(reply.candidates) {
++            let Some(candidate) = candidate else { candidates.push(None); continue; };
++            if !allowed { return Err("owner offered an unrequested evaluator candidate".into()); }
++            room = room.checked_sub(candidate.stdout.length).and_then(|n| n.checked_sub(candidate.module.length))
++                .ok_or("typed evaluator candidates exceed the selected response budget")?;
++            let stdout = body(wire, &candidate.stdout, budget).await?;
++            let module = body(wire, &candidate.module, budget).await?;
++            candidates.push(Some(wosy_daemon::RetainedTypedEvaluatorCandidate { result: candidate.result, stdout, module }));
++        }
++    }
++    let results = execute(offer, candidates).await?;
 +    if results.root != scope.root || results.profile != scope.profile || results.configuration != roster.configuration
 +        || results.authored_cst != roster.authored_cst || results.sites.len() != expected.len()
 +    {
@@ -12144,7 +12233,7 @@ index 0000000..024674e
 +            digest: NodeId(*blake3::hash(bytes).as_bytes()), length: bytes.len(),
 +        })).collect()
 +    } else { Vec::new() };
-+    let advertisement = Roster { scope: scope.clone(), configuration: roster.configuration, authored_cst: roster.authored_cst, sites: terminals, proof: results.proof, modules };
++    let advertisement = Roster { scope: scope.clone(), configuration: roster.configuration, authored_cst: roster.authored_cst, target: roster.target, sites: terminals, proof: results.proof, modules };
 +    admit_roster(&advertisement, &scope, budget)?;
 +    send(wire, &advertisement).await?;
 +    expect_ack(wire, &scope, Phase::EvaluatorStdout).await?;
@@ -12167,7 +12256,19 @@ index 0000000..024674e
 +    Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
 +    Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
 +{
-+    let (configuration, authored_cst, expected_members) = match receive_selected_evaluators(wire, &scope, budget, execute).await? {
++    receive_typed_candidates(wire, scope, budget, |_| Ok(Vec::new()), |offer, _| execute(offer)).await
++}
++
++pub async fn receive_typed_candidates<W, Demand, Execute, Execution>(
++    wire: &mut W, scope: Scope, budget: usize, demand: Demand, execute: Execute,
++) -> Result<Output>
++where
++    W: AsyncRead + AsyncWrite + Unpin,
++    Demand: FnOnce(&RootedTypedEvaluatorOffer) -> Result<Vec<Option<NodeId>>>,
++    Execute: FnOnce(RootedTypedEvaluatorOffer, Vec<Option<wosy_daemon::RetainedTypedEvaluatorCandidate>>) -> Execution,
++    Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
++{
++    let (configuration, authored_cst, expected_members) = match receive_selected_evaluators(wire, &scope, budget, demand, execute).await? {
 +        EvaluatorInputStatus::Selected { configuration, authored_cst, members } => (configuration, authored_cst, members),
 +        EvaluatorInputStatus::NoSites => return Ok(Output::NoSites),
 +        EvaluatorInputStatus::ReplayRequired => return Ok(Output::ReplayRequired),
@@ -12247,7 +12348,7 @@ index 0000000..024674e
 +    let offered_flag = &offered;
 +    let check = owner.run_rooted_typed_check(scope.profile.clone(), check_scope, limits, budget, move |offer| async move {
 +        let terminal = exchange_selected_evaluators(
-+            exchange, active, offer, budget, require_fresh_receipt, offered_flag,
++            exchange, active, offer, owner, budget, require_fresh_receipt, offered_flag,
 +        ).await?;
 +        let members = terminal.sites.iter().map(|site| (site.site.clone(), site.shape,
 +            NodeId(*blake3::hash(&site.stdout).as_bytes()))).collect();
@@ -12286,7 +12387,7 @@ index 0000000..024674e
 +    let offered_flag = &offered;
 +    let checked = owner.retain_typed_inputs_for_configured_check(scope.profile.clone(), limits, budget,
 +        move |offer| async move {
-+            let terminal = exchange_selected_evaluators(exchange, active, offer, budget, true, offered_flag).await?;
++            let terminal = exchange_selected_evaluators(exchange, active, offer, owner, budget, true, offered_flag).await?;
 +            let members = terminal.sites.iter().map(|site| (site.site.clone(), site.shape,
 +                NodeId(*blake3::hash(&site.stdout).as_bytes()))).collect();
 +            *confirmed = Some((terminal.configuration, terminal.authored_cst, members));
@@ -12316,7 +12417,20 @@ index 0000000..024674e
 +    Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
 +    Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
 +{
-+    let (configuration, authored_cst, members) = match receive_selected_evaluators(wire, &scope, budget, execute).await? {
++    receive_typed_check_candidates(wire, scope, budget, |_| Ok(Vec::new()), |offer, _| execute(offer)).await
++}
++
++#[cfg(feature = "internal-checker")]
++pub async fn receive_typed_check_candidates<W, Demand, Execute, Execution>(
++    wire: &mut W, scope: Scope, budget: usize, demand: Demand, execute: Execute,
++) -> Result<TypedCheckOutput>
++where
++    W: AsyncRead + AsyncWrite + Unpin,
++    Demand: FnOnce(&RootedTypedEvaluatorOffer) -> Result<Vec<Option<NodeId>>>,
++    Execute: FnOnce(RootedTypedEvaluatorOffer, Vec<Option<wosy_daemon::RetainedTypedEvaluatorCandidate>>) -> Execution,
++    Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
++{
++    let (configuration, authored_cst, members) = match receive_selected_evaluators(wire, &scope, budget, demand, execute).await? {
 +        EvaluatorInputStatus::Selected { configuration, authored_cst, members } => (configuration, authored_cst, members),
 +        EvaluatorInputStatus::NoSites => return Ok(TypedCheckOutput::NoSites),
 +        EvaluatorInputStatus::ReplayRequired => return Ok(TypedCheckOutput::ReplayRequired),
@@ -12362,6 +12476,140 @@ index 0000000..024674e
 +        assert!(PreparedWasip1ComptimeContinuation::resume_stdout_artifact_partitions(
 +            &selected, ScalarTargetLayout::NATIVE64, [Some(Default::default())],
 +        ).is_err());
++        Ok(())
++    }
++
++    #[cfg(feature = "internal-checker")]
++    #[tokio::test(flavor = "multi_thread")]
++    #[ignore = "requires the real clang, wasm-ld and Wasmtime toolchain"]
++    async fn closed_wasi_comptime_reuses_exact_members_before_build_and_after_a_watch_change() -> Result<()> {
++        use crate::{source_recovery::ClientSourceLimits, source_state::{ReplaySource, SqliteSourceState}};
++        use crate::typed_comptime_execution::{execute_selected_typed_offer_with_candidates, selected_typed_candidate_keys};
++        use std::{fs, num::NonZeroUsize, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
++        use wosy_project::packages::ComptimeWatchLimits;
++        use std::os::unix::fs::DirBuilderExt;
++        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
++        let path = std::env::temp_dir().join(format!("wosy-closed-reuse-{}-{nonce}", std::process::id()));
++        fs::DirBuilder::new().mode(0o700).create(&path)?;
++        struct Clean(std::path::PathBuf);
++        impl Drop for Clean {
++            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
++        }
++        let _clean = Clean(path.clone());
++        let root = path.canonicalize()?;
++        fs::create_dir(root.join("src"))?;
++        fs::create_dir(root.join("scripts"))?;
++        let (builder, runner) = wosy_project::packages::bundled_closed_wasi_comptime_tools();
++        for (name, bytes) in [("build-comptime-wasi", builder), ("run-comptime-wasi", runner)] {
++            let path = root.join("scripts").join(name);
++            fs::write(&path, bytes)?;
++            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
++        }
++        fs::write(root.join("src/main.w"), "%%start\nu32 a = comptime first { 7 };\nu32 b = comptime second { 9 };\nu32() read = fn { a + b };\n%%end\n")?;
++        fs::write(root.join("first.input"), "first")?;
++        fs::write(root.join("second.input"), "second")?;
++        let manifest = r#"
++[package]
++name = "app"
++default_target = "app"
++[comments]
++categories = []
++[builders.comptime]
++command = ["./scripts/build-comptime-wasi"]
++toolchain_identity = "fixture wasm toolchain"
++[runners.comptime]
++command = ["./scripts/run-comptime-wasi"]
++[targets.app]
++root = "src/main.w"
++[targets.app.artifacts.main]
++artifact = "Main"
++[targets.app.artifacts.main.profiles.dev]
++backend = "llvm"
++output = "wasm-wasip1"
++builder = "comptime"
++run_runner = "comptime"
++[targets.app.profiles.dev]
++main_artifact = "main"
++comptime_builder = "comptime"
++comptime_runner = "comptime"
++[comptime.first]
++watch = ["first.input"]
++[comptime.second]
++watch = ["second.input"]
++"#;
++        fs::write(root.join("wosy.toml"), manifest)?;
++        let store = Arc::new(wosy_daemon::SourceStore::open(&root.join("graph"), 1 << 20)?);
++        let mut state = SqliteSourceState::open(&root, ClientSourceLimits { nodes: 100_000, encoded_bytes: 8 << 20 })?;
++        let stage = state.stage_local_proposal_with_authored_reader("app", store.as_ref())?;
++        let pending = stage.pending.ok_or("closed test has no initial source delta")?;
++        let proposal = state.replay("app", ReplaySource::Pending)?.ok_or("closed test has no replayable delta")?;
++        store.publish(stage.root, &proposal.source.delta).await?;
++        assert!(state.acknowledge("app", pending)?);
++        let source = state.capture_acknowledged_source("app")?.ok_or("closed test lacks acknowledged source")?;
++        let limits = wosy_daemon::BaseCstAdmissionLimits {
++            records: 100_000, record_bytes: 8 << 20, graph_edges: 100_000, expanded_record_bytes: 8 << 20,
++            cst_occurrences: 100_000, cst_depth: 512, authored_bytes: 1 << 20,
++        };
++        let watches = ComptimeWatchLimits { entries: 32, files: 32, content_bytes: 1 << 20 };
++        let image = NodeId([14; 32]);
++        let one = NonZeroUsize::MIN;
++        let worker = wosy_daemon::SourceStorageWorker::new(store.clone(), tokio::runtime::Handle::current(), one, one, one)?;
++        let mut last = None;
++        let mut last_keys = None;
++        for (sequence, expected_reuse) in [(1, 0), (2, 2), (3, 1)] {
++            if sequence == 3 {
++                fs::write(root.join("first.input"), "first changed")?;
++                let latest = state.stage_local_proposal_with_authored_reader("app", store.as_ref())?;
++                assert_eq!(latest.root, stage.root);
++                assert!(latest.pending.is_none(), "a watched-file edit must not send a CST delta");
++            }
++            let owner = worker.open_build_diagnostics(source.selection().clone(), Duration::from_secs(60)).await?
++                .ok_or("cannot open the current closed tool source")?;
++            let selected = &source;
++            let scope = Scope { root: stage.root, profile: "dev".into(), sequence };
++            let mut receipt = None;
++            let slot = &mut receipt;
++            let local = &mut state;
++            // A real cold execution cannot start with this nonexistent
++            // staging parent. The second invocation must skip both tools.
++            let scratch = if sequence == 2 { root.join("no-staging-parent") } else { root.clone() };
++            let demand = |offer: &RootedTypedEvaluatorOffer| {
++                selected_typed_candidate_keys(selected, offer, "dev", image, watches)
++            };
++            let execute = move |offer, candidates| async move {
++                let evidence = execute_selected_typed_offer_with_candidates(local, selected, offer, "dev", &scratch, image, watches,
++                    1 << 20, 1 << 20, 1 << 20, Some(std::time::Instant::now() + Duration::from_secs(40)), candidates)?;
++                assert_eq!(evidence.reused_evaluators, expected_reuse);
++                let keys = evidence.observation.observed_evaluators.iter().map(|site| site.key).collect::<Vec<_>>();
++                *slot = Some((evidence.result_root.identity(), keys));
++                Ok(evidence.terminals)
++            };
++            let (mut server, mut client) = tokio::io::duplex(4096);
++            let (served, received) = tokio::time::timeout(Duration::from_secs(50), async {
++                tokio::join!(
++                    serve_typed_check_preparation(&mut server, &owner, scope.clone(), limits, 1 << 20),
++                    receive_typed_check_candidates(&mut client, scope, 1 << 20, demand, execute),
++                )
++            }).await?;
++            served?;
++            let TypedCheckOutput::Checked(body) = received? else { return Err("closed tool Check gave no result".into()); };
++            let (result, keys) = receipt.ok_or("missing closed tool result identity")?;
++            assert_eq!(body.as_slice(), result.0);
++            if sequence == 2 {
++                assert_eq!(Some(result), last);
++                assert_eq!(Some(&keys), last_keys.as_ref());
++            }
++            if sequence == 3 {
++                assert_ne!(Some(result), last);
++                let before = last_keys.as_ref().ok_or("no prior evaluator keys")?;
++                assert_ne!(keys[0], before[0]);
++                assert_eq!(keys[1], before[1]);
++            }
++            last = Some(result);
++            last_keys = Some(keys);
++        }
++        drop(worker);
++        Arc::into_inner(store).ok_or("closed tool graph still held")?.close().await?;
 +        Ok(())
 +    }
 +
@@ -12874,17 +13122,17 @@ index 0000000..024674e
 +}
 diff --git a/crates/wosy-cli/src/typed_comptime_execution.rs b/crates/wosy-cli/src/typed_comptime_execution.rs
 new file mode 100644
-index 0000000..554d68e
+index 0000000..c35b220
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_execution.rs
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,415 @@
 +//! Execute the configured tool pair for each authenticated daemon evaluator.
 +//! No parser or ordinary code generator runs in this client.
 +use std::{path::Path, time::Instant};
-+use wosy_daemon::{RootedTypedEvaluatorOffer, RootedTypedEvaluatorTerminal, RootedTypedEvaluatorTerminals};
++use wosy_daemon::{RetainedTypedEvaluatorCandidate, RootedTypedEvaluatorInput, RootedTypedEvaluatorOffer, RootedTypedEvaluatorTerminal, RootedTypedEvaluatorTerminals};
 +use wosy_project::{
 +    ArtifactComptimeObservation, ArtifactComptimeSiteObservation, ObservedArtifactEvaluator,
-+    packages::{observe_owned_local_comptime_inputs, execute_streamed_comptime_set, ComptimeExecutionAttempt,
++    packages::{observe_owned_local_comptime_inputs, execute_streamed_comptime_set, ComptimeExecutionAttempt, OwnedLocalComptimeInputs,
 +        ComptimeWatchLimits, LocalComptimeInputScope, PreparedComptimeExecutionSeal, StreamedComptimeStageLimits,
 +        WatchRoot},
 +};
@@ -12897,12 +13145,164 @@ index 0000000..554d68e
 +    pub terminals: RootedTypedEvaluatorTerminals,
 +    pub observation: ArtifactComptimeObservation,
 +    pub result_root: ComptimeResultRoot,
++    pub reused_evaluators: usize,
 +}
 +
 +fn hash(domain: &str, value: &impl serde::Serialize) -> Result<NodeId> {
 +    let mut digest = blake3::Hasher::new_derive_key(domain);
 +    serde_json::to_writer(&mut digest, value)?;
 +    Ok(NodeId(*digest.finalize().as_bytes()))
++}
++
++/// Only the exact shipped closed tool pair is replay eligible. The
++/// selected host tools and their declared toolchain are part of the key;
++/// arbitrary project scripts continue to observe their real result.
++fn observe_closed_toolchain(project: &Path, inputs: &OwnedLocalComptimeInputs) -> Option<NodeId> {
++    use std::{fs::File, io::Read, os::unix::fs::MetadataExt, path::PathBuf};
++    let tools = inputs.declarations().tools();
++    let (_, builder) = tools.builder();
++    let (_, runner) = tools.runner();
++    if builder.command != ["./scripts/build-comptime-wasi"] || runner.command != ["./scripts/run-comptime-wasi"]
++        || !builder.args.is_empty() || !runner.args.is_empty() || !inputs.declarations().parameters().is_empty()
++    { return None; }
++    let (expected_builder, expected_runner) = wosy_project::packages::bundled_closed_wasi_comptime_tools();
++    let direct = crate::artifact_inputs::ObservedDirectBuilder::observe_command;
++    if direct(project, &builder.command)?.bytes != blake3::hash(expected_builder)
++        || direct(project, &runner.command)?.bytes != blake3::hash(expected_runner)
++    { return None; }
++    if ["LD_PRELOAD", "LD_AUDIT"].into_iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())) {
++        return None;
++    }
++    let path = std::env::var_os("PATH")?;
++    let libraries = std::env::var_os("LD_LIBRARY_PATH");
++    let mut identity = blake3::Hasher::new_derive_key("Wosy observed bundled closed WASI environment v1");
++    let environment = [Some(path.as_os_str()), libraries.as_deref()];
++    for item in environment {
++        let bytes = item.map(std::ffi::OsStr::as_encoded_bytes).unwrap_or_default();
++        identity.update(&(bytes.len() as u64).to_be_bytes()).update(bytes);
++    }
++    let resolve = |name: &str| -> Option<PathBuf> {
++        std::env::split_paths(&path).map(|directory| project.join(directory).join(name)).find(|file|
++            file.metadata().is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0))
++    };
++    let stamp = |meta: &std::fs::Metadata| (meta.dev(), meta.ino(), meta.len(), meta.mode(), meta.ctime(), meta.ctime_nsec());
++    for name in ["python3", "clang", "wasm-ld", "wasmtime"] {
++        let executable = resolve(name)?;
++        let mut file = File::open(&executable).ok()?;
++        let start = file.metadata().ok()?;
++        if !start.is_file() { return None; }
++        let mut exact = (&mut file).take(start.len());
++        let digest = blake3::Hasher::new().update_reader(&mut exact).ok()?.finalize();
++        if exact.limit() != 0 || stamp(&start) != stamp(&file.metadata().ok()?)
++            || resolve(name).as_ref() != Some(&executable)
++            || stamp(&start) != stamp(&executable.metadata().ok()?) { return None; }
++        identity.update(digest.as_bytes());
++    }
++    Some(NodeId(*identity.finalize().as_bytes()))
++}
++
++/// Inspect only the import descriptor boundary of an already executed
++/// WASI module. A cache hit cannot stand in for clocks, random, preopens,
++/// networking, imported memory, or custom host calls.
++fn closed_wasi_imports(mut bytes: &[u8]) -> bool {
++    fn next(bytes: &mut &[u8]) -> Option<u8> {
++        let (&head, tail) = bytes.split_first()?;
++        *bytes = tail;
++        Some(head)
++    }
++    fn u32leb(bytes: &mut &[u8]) -> Option<usize> {
++        let mut result = 0u32;
++        for shift in [0, 7, 14, 21, 28] {
++            let part = next(bytes)?;
++            if shift == 28 && part > 15 { return None; }
++            result |= u32::from(part & 127) << shift;
++            if part & 128 == 0 { return usize::try_from(result).ok(); }
++        }
++        None
++    }
++    fn section<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
++        let length = u32leb(bytes)?;
++        let (head, rest) = bytes.split_at_checked(length)?;
++        *bytes = rest;
++        Some(head)
++    }
++    fn validate(bytes: &mut &[u8]) -> Option<()> {
++        *bytes = bytes.strip_prefix(b"\0asm\x01\0\0\0")?;
++        let mut imported = false;
++        let mut write = false;
++        let mut exit = false;
++        while !bytes.is_empty() {
++            let kind = next(bytes)?;
++            let mut data = section(bytes)?;
++            if kind != 2 { continue; }
++            if imported { return None; }
++            imported = true;
++            let count = u32leb(&mut data)?;
++            for _ in 0..count {
++                if section(&mut data)? != b"wasi_snapshot_preview1" { return None; }
++                match section(&mut data)? {
++                    b"fd_write" if !write => write = true,
++                    b"proc_exit" if !exit => exit = true,
++                    _ => return None,
++                }
++                if next(&mut data)? != 0 { return None; }
++                u32leb(&mut data)?;
++            }
++            if !data.is_empty() { return None; }
++        }
++        (write && exit).then_some(())
++    }
++    validate(&mut bytes).is_some()
++}
++
++fn selected_key(
++    source: &AcknowledgedSourceGeneration, site: &RootedTypedEvaluatorInput,
++    expected_profile: &str, compiler_image: NodeId, inputs: &OwnedLocalComptimeInputs,
++    observed_toolchain: Option<NodeId>,
++) -> Result<wosy_protocol::ComptimeKey> {
++    let tools = inputs.declarations().tools();
++    let (_, builder) = tools.builder();
++    let captures = site.captures.iter().cloned().map(ComptimeValue::Scalar).collect::<Vec<_>>();
++    let watches = inputs.watches().iter().map(|watch| {
++        let root = match watch.root { WatchRoot::OwningPackage => 0u8, WatchRoot::ConsumingProject => 1 };
++        Ok(ComptimeWatchIdentity {
++            input: hash("Wosy resolved comptime watch v1", &(root, &watch.path))?,
++            content: NodeId::parse_hex(&watch.revision.0)?,
++        })
++    }).collect::<Result<Vec<_>>>()?;
++    Ok(ComptimeInputs {
++        fragment_ir: site.fragment, function: site.function,
++        specialization: hash("Wosy concrete comptime specialization v1", &captures)?,
++        concrete_values: captures, target: source.selection().target.clone(), profile: expected_profile.to_owned(), compiler_image,
++        builder: hash("Wosy declared comptime builder v1", &tools.builder())?,
++        runner: hash("Wosy declared comptime runner v1", &tools.runner())?,
++        toolchain: match observed_toolchain {
++            Some(identity) => hash("Wosy known closed WASI comptime toolchain v1", &(&builder.toolchain_identity, identity))?,
++            None => hash("Wosy declared comptime toolchain v1", &builder.toolchain_identity)?,
++        },
++        params: hash("Wosy empty comptime parameters v1", &())?,
++        permissions: hash("Wosy empty comptime permissions v1", &())?, watches,
++    }.key()?)
++}
++
++pub fn selected_typed_candidate_keys(
++    source: &AcknowledgedSourceGeneration, offer: &RootedTypedEvaluatorOffer,
++    expected_profile: &str, compiler_image: NodeId, watch_limits: ComptimeWatchLimits,
++) -> Result<Vec<Option<NodeId>>> {
++    let selected = source.selection();
++    if offer.root != selected.root || offer.target != selected.target || offer.profile != expected_profile {
++        return Err("typed evaluator candidates do not match the selected input scope".into());
++    }
++    let project = Path::new(&selected.project);
++    let observe = |site: &RootedTypedEvaluatorInput| observe_owned_local_comptime_inputs(project,
++        LocalComptimeInputScope { target: &selected.target, profile: expected_profile, site: &site.site, watch_limits },
++        offer.configuration.0);
++    let first = observe(offer.sites.first().ok_or("empty typed evaluator candidate roster")?)?;
++    let Some(toolchain) = observe_closed_toolchain(project, &first) else { return Ok(Vec::new()); };
++    offer.sites.iter().map(|site| -> Result<_> {
++        let inputs = observe(site)?;
++        Ok(Some(selected_key(source, site, expected_profile, compiler_image, &inputs, Some(toolchain))?.identity()))
++    }).collect()
 +}
 +
 +pub fn execute_selected_typed_offer(
@@ -12912,8 +13312,19 @@ index 0000000..554d68e
 +    watch_limits: ComptimeWatchLimits, max_ir: usize, max_module: u64, max_stdout: usize,
 +    deadline: Option<Instant>,
 +) -> Result<TypedToolEvidence> {
++    execute_selected_typed_offer_with_candidates(state, source, offer, expected_profile, private_parent, compiler_image,
++        watch_limits, max_ir, max_module, max_stdout, deadline, Vec::new())
++}
++
++pub fn execute_selected_typed_offer_with_candidates(
++    state: &mut SqliteSourceState, source: &AcknowledgedSourceGeneration,
++    offer: RootedTypedEvaluatorOffer, expected_profile: &str,
++    private_parent: &Path, compiler_image: NodeId,
++    watch_limits: ComptimeWatchLimits, max_ir: usize, max_module: u64, max_stdout: usize,
++    deadline: Option<Instant>, candidates: Vec<Option<RetainedTypedEvaluatorCandidate>>,
++) -> Result<TypedToolEvidence> {
 +    let selected = source.selection();
-+    if offer.root != selected.root || offer.profile != expected_profile || offer.sites.is_empty() {
++    if offer.root != selected.root || offer.target != selected.target || offer.profile != expected_profile || offer.sites.is_empty() {
 +        return Err("typed evaluator offer differs from its selected client source".into());
 +    }
 +    let budget = wosy_protocol::CstExpansionBudget::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX);
@@ -12938,50 +13349,66 @@ index 0000000..554d68e
 +    let mut verified = Vec::with_capacity(offer.sites.len());
 +    let mut decoded = Vec::with_capacity(offer.sites.len());
 +    let mut watched_sites = Vec::with_capacity(offer.sites.len());
++    if !candidates.is_empty() && candidates.len() != offer.sites.len() {
++        return Err("typed tool candidates differ from their original evaluator roster".into());
++    }
++    let first_site = &offer.sites[0];
++    let first_inputs = observe_owned_local_comptime_inputs(project, LocalComptimeInputScope {
++        target: &selected.target, profile: expected_profile, site: &first_site.site, watch_limits,
++    }, offer.configuration.0)?;
++    let observed_toolchain = observe_closed_toolchain(project, &first_inputs);
++    let mut candidates = candidates.into_iter();
++    let mut reused_evaluators = 0usize;
 +    for site in offer.sites {
 +        if !still_live() { return Err("typed evaluator source was superseded before tool execution".into()); }
 +        let watch_scope = || LocalComptimeInputScope { target: &selected.target, profile: expected_profile,
 +            site: &site.site, watch_limits };
 +        let inputs = observe_owned_local_comptime_inputs(project, watch_scope(), offer.configuration.0)?;
-+        let tools = inputs.declarations().tools();
-+        let (_, builder) = tools.builder();
-+        let captures = site.captures.into_iter().map(ComptimeValue::Scalar).collect::<Vec<_>>();
-+        let watches = inputs.watches().iter().map(|watch| {
-+            let root = match watch.root { WatchRoot::OwningPackage => 0u8, WatchRoot::ConsumingProject => 1 };
-+            Ok(ComptimeWatchIdentity {
-+                input: hash("Wosy resolved comptime watch v1", &(root, &watch.path))?,
-+                content: NodeId::parse_hex(&watch.revision.0)?,
-+            })
-+        }).collect::<Result<Vec<_>>>()?;
-+        let key = ComptimeInputs {
-+            fragment_ir: site.fragment, function: site.function,
-+            specialization: hash("Wosy concrete comptime specialization v1", &captures)?,
-+            concrete_values: captures, target: selected.target.clone(), profile: expected_profile.to_owned(), compiler_image,
-+            builder: hash("Wosy declared comptime builder v1", &tools.builder())?,
-+            runner: hash("Wosy declared comptime runner v1", &tools.runner())?,
-+            toolchain: hash("Wosy declared comptime toolchain v1", &builder.toolchain_identity)?,
-+            params: hash("Wosy empty comptime parameters v1", &())?,
-+            permissions: hash("Wosy empty comptime permissions v1", &())?, watches,
-+        }.key()?;
-+        let attempt = ComptimeExecutionAttempt { root: selected.root.0, generation: source.generation(),
-+            authored_cst: authored.0, seal: PreparedComptimeExecutionSeal::fresh() };
-+        let receipt = execute_streamed_comptime_set(project, watch_scope(), offer.configuration.0, attempt,
-+            inputs.watches(), std::iter::once(site.ir.as_slice()),
-+            StreamedComptimeStageLimits { private_parent, aggregate_ir_bytes: max_ir,
-+                module_bytes: max_module, stdout_bytes: max_stdout },
-+            deadline, &|| !still_live())?;
-+        let [actual] = receipt.pairs() else { return Err("typed evaluator did not complete its one owned tool pair".into()); };
-+        if actual.ir().as_bytes() != &site.fragment.0 { return Err("typed evaluator tool receipt is from another fragment".into()); }
-+        let stdout = actual.runner().stdout();
-+        let terminal = NodeId(*blake3::hash(stdout).as_bytes());
++        let key = selected_key(source, &site, expected_profile, compiler_image, &inputs, observed_toolchain)?;
++        let candidate = candidates.next().flatten();
++        let candidate = candidate.filter(|candidate| {
++            let size_ok = u64::try_from(candidate.module.len()).is_ok_and(|len| len <= max_module);
++            observed_toolchain.is_some() && size_ok && candidate.stdout.len() <= max_stdout
++                && closed_wasi_imports(&candidate.module)
++                && key.identify_typed_stdout(site.shape, NodeId(*blake3::hash(&candidate.stdout).as_bytes()))
++                    .is_ok_and(|expected| expected.identity() == candidate.result)
++        });
++        let (stdout, module) = if let Some(candidate) = candidate {
++            reused_evaluators += 1;
++            (candidate.stdout, candidate.module)
++        } else {
++            let attempt = ComptimeExecutionAttempt { root: selected.root.0, generation: source.generation(),
++                authored_cst: authored.0, seal: PreparedComptimeExecutionSeal::fresh() };
++            let receipt = execute_streamed_comptime_set(project, watch_scope(), offer.configuration.0, attempt,
++                inputs.watches(), std::iter::once(site.ir.as_slice()),
++                StreamedComptimeStageLimits { private_parent, aggregate_ir_bytes: max_ir,
++                    module_bytes: max_module, stdout_bytes: max_stdout },
++                deadline, &|| !still_live())?;
++            let [actual] = receipt.pairs() else { return Err("typed evaluator did not complete its one owned tool pair".into()); };
++            if actual.ir().as_bytes() != &site.fragment.0 { return Err("typed evaluator tool receipt is from another fragment".into()); }
++            (actual.runner().stdout().to_vec(), actual.verified_module_bytes()?)
++        };
++        let current = observe_owned_local_comptime_inputs(project, watch_scope(), offer.configuration.0)?;
++        if current.watches() != inputs.watches() {
++            return Err("typed evaluator watched inputs changed before result delivery".into());
++        }
++        let terminal = NodeId(*blake3::hash(&stdout).as_bytes());
 +        let result = key.identify_typed_stdout(site.shape, terminal)?;
 +        decoded.push(result);
 +        verified.push(ObservedArtifactEvaluator {
 +            key: key.identity().0, result: result.identity().0, fragment_ir: site.fragment.0,
-+            module: *actual.module().as_bytes(), terminal: terminal.0, typed_result_shape: Some(site.shape.0), typed_scalar: None,
++            module: *blake3::hash(&module).as_bytes(), terminal: terminal.0, typed_result_shape: Some(site.shape.0), typed_scalar: None,
 +        });
 +        watched_sites.push(ArtifactComptimeSiteObservation { site: site.site.clone(), watches: inputs.watches().to_vec() });
-+        completed.push(RootedTypedEvaluatorTerminal { site: site.site, fragment: site.fragment, shape: site.shape, stdout: stdout.to_vec(), module: Some(actual.verified_module_bytes()?) });
++        completed.push(RootedTypedEvaluatorTerminal { site: site.site, fragment: site.fragment, shape: site.shape, stdout, module: Some(module) });
++    }
++    if let Some(expected) = observed_toolchain {
++        if observe_closed_toolchain(project, &first_inputs) != Some(expected) {
++            return Err("known closed comptime toolchain changed before result delivery".into());
++        }
++    }
++    if reused_evaluators != 0 && deadline.is_some_and(|limit| Instant::now() >= limit) {
++        return Err("typed cached evaluation expired before result delivery".into());
 +    }
 +    let result_root = ComptimeResultRoot::identify(selected.root, &selected.target, expected_profile, decoded)?;
 +    let mut iter = watched_sites.into_iter();
@@ -12999,7 +13426,7 @@ index 0000000..554d68e
 +    Ok(TypedToolEvidence {
 +        terminals: RootedTypedEvaluatorTerminals { root: selected.root, configuration: offer.configuration,
 +            authored_cst: authored, profile: expected_profile.to_owned(), sites: completed, proof: Some(observation.clone()) },
-+        observation, result_root,
++        observation, result_root, reused_evaluators,
 +    })
 +}
 +
@@ -19428,10 +19855,10 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..092e1ed 100644
+index df53c57..227b1ef 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
-@@ -27,6 +27,90 @@ pub struct BuildDiagnosticSession<'a> {
+@@ -27,6 +27,91 @@ pub struct BuildDiagnosticSession<'a> {
      lease: Arc<SourceLease>,
  }
 
@@ -19445,6 +19872,7 @@ index df53c57..092e1ed 100644
 +    pub authored_cst: NodeId,
 +    pub profile: String,
 +    pub sites: Vec<RootedTypedEvaluatorInput>,
++    pub target: String,
 +}
 +
 +#[cfg(target_os = "linux")]
@@ -19522,7 +19950,7 @@ index df53c57..092e1ed 100644
  /// Borrowed exact committed source owner. Dropping the parent session
  /// releases authority; this is neither a pending source nor a tool result.
  #[cfg(target_os = "linux")]
-@@ -536,6 +620,11 @@ impl BuildDiagnosticSession<'_> {
+@@ -536,6 +621,11 @@ impl BuildDiagnosticSession<'_> {
          self.lease.finish_current(apply)
      }
 
@@ -19534,7 +19962,7 @@ index df53c57..092e1ed 100644
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
 
-@@ -751,10 +840,493 @@ impl BuildDiagnosticSession<'_> {
+@@ -751,10 +841,508 @@ impl BuildDiagnosticSession<'_> {
      pub async fn project_named_root_artifact(
          &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
      ) -> Result<super::RootedNamedArtifactProjection> {
@@ -19680,6 +20108,21 @@ index df53c57..092e1ed 100644
 +        self.worker.spawn_reserved(slot, move |store| store.restore_typed_evaluator_candidate(
 +            &lease, &target, &profile, evaluator_key, fragment, shape, runtime, budget,
 +        )).await?
++    }
++
++    /// During a typed exchange the evaluator worker already holds its one
++    /// compiler slot. Read the bounded, leased storage projection directly
++    /// instead of recursively reserving another compiler worker.
++    #[cfg(target_os = "linux")]
++    #[doc(hidden)]
++    pub fn exchange_typed_evaluator_candidate(
++        &self, target: &str, profile: &str, evaluator_key: NodeId,
++        fragment: NodeId, shape: NodeId, budget: usize,
++    ) -> Result<Option<RetainedTypedEvaluatorCandidate>> {
++        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
++        self.worker.read_inflight_typed_evaluator(
++            &self.lease, target, profile, evaluator_key, fragment, shape, runtime, budget,
++        )
 +    }
 +
 +    #[doc(hidden)]
@@ -20029,7 +20472,7 @@ index df53c57..092e1ed 100644
          }).await?
      }
 
-@@ -798,6 +1370,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1386,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -20059,7 +20502,7 @@ index df53c57..092e1ed 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1492,117 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1508,117 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
 
@@ -20103,7 +20546,7 @@ index df53c57..092e1ed 100644
 +    }
 +    if !still_current() { return Ok(None); }
 +    if deliver.send(RootedTypedEvaluatorOffer {
-+        root: plan.source_root, configuration: plan.configuration, authored_cst: plan.authored_cst, profile: profile.to_owned(), sites: requests,
++        root: plan.source_root, configuration: plan.configuration, authored_cst: plan.authored_cst, profile: profile.to_owned(), sites: requests, target: plan.target.clone(),
 +    }).is_err() { return Ok(None); }
 +    let Ok(results) = terms.blocking_recv() else { return Ok(None); };
 +    if !still_current() { return Ok(None); }
@@ -20177,7 +20620,7 @@ index df53c57..092e1ed 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +1780,21 @@ mod tests {
+@@ -1074,6 +1796,21 @@ mod tests {
      }
  }
 
@@ -22356,6 +22799,26 @@ index 56bd171..43121af 100644
      Ok(PairDecodedResults { root, members, values, modules, observed_evaluators, evidence })
  }
 
+diff --git a/crates/wosy-daemon/src/storage_worker.rs b/crates/wosy-daemon/src/storage_worker.rs
+index ca07e31..f0073db 100644
+--- a/crates/wosy-daemon/src/storage_worker.rs
++++ b/crates/wosy-daemon/src/storage_worker.rs
+@@ -55,6 +55,15 @@ pub struct SourceStorageWorker {
+ }
+
+ impl SourceStorageWorker {
++    #[cfg(target_os = "linux")]
++    pub(super) fn read_inflight_typed_evaluator(
++        &self, lease: &super::retention_plan::SourceLease, target: &str, profile: &str,
++        key: wosy_protocol::NodeId, fragment: wosy_protocol::NodeId, shape: wosy_protocol::NodeId,
++        runtime: wosy_protocol::NodeId, budget: usize,
++    ) -> super::Result<Option<super::RetainedTypedEvaluatorCandidate>> {
++        self.store.restore_typed_evaluator_candidate(lease, target, profile, key, fragment, shape, runtime, budget)
++    }
++
+     #[cfg(target_os = "linux")]
+     pub(super) fn owned_source_store(&self) -> &SourceStore { self.store.as_ref() }
+
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
 index 1a88b66..c81d3b4 100644
 --- a/crates/wosy-project/src/lib.rs
@@ -23753,11 +24216,128 @@ index 7c4d56e..b61b2bc 100644
      let Some(DependencyDeclaration { source: DependencySource::Git(source), .. }) = dependencies.get(name) else {
          return Ok(None);
      };
+diff --git a/crates/wosy-project/src/packages/init.rs b/crates/wosy-project/src/packages/init.rs
+index 59cbd80..19f3da5 100644
+--- a/crates/wosy-project/src/packages/init.rs
++++ b/crates/wosy-project/src/packages/init.rs
+@@ -88,10 +88,18 @@ fn write_scaffold(stage: &Stage, name: &str) -> Result<(), String> {
+         ("scripts/run-native", include_str!("init_templates/run-native")),
+         ("scripts/build-wasm", include_str!("init_templates/build-wasm")),
+         ("scripts/run-wasmtime", include_str!("init_templates/run-wasmtime")),
++        ("scripts/build-comptime-wasi", include_str!("init_templates/build-comptime-wasi")),
++        ("scripts/run-comptime-wasi", include_str!("init_templates/run-comptime-wasi")),
+         ("scripts/start.ll", include_str!("init_templates/start.ll")),
+     ] {
+-        fs::write(stage.path.join(path), text)
++        let destination = stage.path.join(path);
++        fs::write(&destination, text)
+             .map_err(|error| format!("cannot stage {path}: {error}"))?;
++        if matches!(path, "scripts/build-comptime-wasi" | "scripts/run-comptime-wasi") {
++            use std::os::unix::fs::PermissionsExt;
++            fs::set_permissions(&destination, fs::Permissions::from_mode(0o755))
++                .map_err(|error| format!("cannot make {path} executable: {error}"))?;
++        }
+     }
+     Ok(())
+ }
+@@ -338,3 +346,10 @@ mod tests {
+         });
+     }
+ }
++
++/// Immutable script image used to qualify the directly installed closed
++/// evaluator. Configured script names alone do not identify these tools.
++#[doc(hidden)]
++pub fn bundled_closed_wasi_comptime_tools() -> (&'static [u8], &'static [u8]) {
++    (include_bytes!("init_templates/build-comptime-wasi"), include_bytes!("init_templates/run-comptime-wasi"))
++}
+diff --git a/crates/wosy-project/src/packages/init_templates/build-comptime-wasi b/crates/wosy-project/src/packages/init_templates/build-comptime-wasi
+new file mode 100644
+index 0000000..a455f3c
+--- /dev/null
++++ b/crates/wosy-project/src/packages/init_templates/build-comptime-wasi
+@@ -0,0 +1,38 @@
++#!/usr/bin/env -S python3 -I
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++ir, output, manifest = map(Path, sys.argv[1:])
++with manifest.open(encoding="utf-8") as file:
++    selected = json.load(file)
++module = Path(selected["executable"])
++if module.parent != output or selected["permissions"] or selected["mounts"] or selected["parameters"]:
++    raise ValueError("closed WASI evaluator requires a private output and no guest capabilities")
++
++environment = {"PATH": os.environ["PATH"], "LANG": "C", "LC_ALL": "C"}
++if "LD_LIBRARY_PATH" in os.environ:
++    environment["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
++with tempfile.TemporaryDirectory(dir=output) as temporary:
++    stage = Path(temporary)
++    start = stage / "start.ll"
++    start.write_text('''target triple = "wasm32-wasi"
++declare i32 @main()
++declare void @proc_exit(i32) #0
++define void @_start() {
++entry:
++  %status = call i32 @main()
++  call void @proc_exit(i32 %status)
++  unreachable
++}
++attributes #0 = { noreturn "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="proc_exit" }
++''', encoding="utf-8")
++    for source, obj in [(ir, stage / "evaluator.o"), (start, stage / "entry.o")]:
++        subprocess.run(["clang", "--target=wasm32-wasi", "-c", "-x", "ir", str(source), "-o", str(obj)],
++                       check=True, env=environment)
++    subprocess.run(["wasm-ld", "--no-entry", "--allow-undefined", "--export=_start",
++                    str(stage / "entry.o"), str(stage / "evaluator.o"), "-o", str(module)],
++                   check=True, env=environment)
+diff --git a/crates/wosy-project/src/packages/init_templates/project.toml b/crates/wosy-project/src/packages/init_templates/project.toml
+index 160a017..fbb1a04 100644
+--- a/crates/wosy-project/src/packages/init_templates/project.toml
++++ b/crates/wosy-project/src/packages/init_templates/project.toml
+@@ -17,6 +17,13 @@ toolchain_identity = "llvm-18.1.x"
+ command = ["python3", "scripts/build-wasm"]
+ toolchain_identity = "llvm-18.1.x"
+
++[builders.comptime_wasi]
++command = ["./scripts/build-comptime-wasi"]
++toolchain_identity = "llvm-18.1.x + wasmtime"
++
++[runners.comptime_wasi]
++command = ["./scripts/run-comptime-wasi"]
++
+ [runners.native]
+ command = ["python3", "scripts/run-native"]
+
+diff --git a/crates/wosy-project/src/packages/init_templates/run-comptime-wasi b/crates/wosy-project/src/packages/init_templates/run-comptime-wasi
+new file mode 100644
+index 0000000..95b2d7f
+--- /dev/null
++++ b/crates/wosy-project/src/packages/init_templates/run-comptime-wasi
+@@ -0,0 +1,14 @@
++#!/usr/bin/env -S python3 -I
++import json
++import os
++import subprocess
++import sys
++
++with open(sys.argv[1], encoding="utf-8") as file:
++    selected = json.load(file)
++if len(sys.argv) != 2 or selected["permissions"] or selected["mounts"] or selected["parameters"]:
++    raise ValueError("closed WASI evaluator cannot use ambient guest capabilities")
++environment = {"PATH": os.environ["PATH"], "LANG": "C", "LC_ALL": "C"}
++if "LD_LIBRARY_PATH" in os.environ:
++    environment["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
++sys.exit(subprocess.run(["wasmtime", "run", selected["executable"]], env=environment).returncode)
 diff --git a/crates/wosy-project/src/packages.rs b/crates/wosy-project/src/packages.rs
-index 4dddf29..665f491 100644
+index 4dddf29..c0a1f18 100644
 --- a/crates/wosy-project/src/packages.rs
 +++ b/crates/wosy-project/src/packages.rs
-@@ -7,6 +7,13 @@ use toml_edit::{Item, Table};
+@@ -7,10 +7,18 @@ use toml_edit::{Item, Table};
 
  mod add;
  mod anchored;
@@ -23771,7 +24351,12 @@ index 4dddf29..665f491 100644
  mod git_sync;
  mod git_wire;
  mod graph;
-@@ -19,10 +26,22 @@ pub(crate) use snapshot::ProjectSnapshot;
+ mod init;
++pub use init::bundled_closed_wasi_comptime_tools;
+ mod lifecycle;
+ mod patches;
+ mod snapshot;
+@@ -19,10 +27,22 @@ pub(crate) use snapshot::ProjectSnapshot;
 
  pub use add::add_dependency;
  pub use anchored::GitDirectory;
