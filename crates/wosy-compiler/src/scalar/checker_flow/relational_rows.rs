@@ -10,6 +10,11 @@ impl IntegerRow {
         self.order_facts.is_some()
     }
 
+    pub(super) fn order_mentions(&self,axis:usize) -> bool {
+        let axis=self.canonical_axis(axis);
+        self.joint_orders().iter().any(|edge| edge.left==axis || edge.right==axis)
+    }
+
     pub(super) fn joint_orders(&self) -> &[OrderArc] {
         self.order_facts.as_deref().map_or(&[],Vec::as_slice)
     }

@@ -836,6 +836,7 @@ fn apply_grouped_lane(row:&IntegerRow, operands:&[Atom], destinations:Option<&[u
                 ParallelScalarSource::Copy(axis) => continuation.append_alias(axis,Rc::clone(continuation.get(axis)?)),
                 ParallelScalarSource::Literal(value) => continuation.cells.push(value),
                 ParallelScalarSource::Affine(axis,transform) => {
+                    if continuation.order_mentions(axis) {return None;}
                     let plan=continuation.prepare_affine(axis,continuation.get(axis)?,&transform,work)?;
                     continuation.append_affine(plan);
                 }
@@ -856,7 +857,6 @@ fn apply_grouped_lane(row:&IntegerRow, operands:&[Atom], destinations:Option<&[u
             else { continue; };
         mapped.push(difference_bounds::Arc {left,right,limit:edge.limit-delta_left+delta_right});
     }
-    if changes.is_some() && (continuation.symbolic_order() || !mapped.is_empty()) {return None;}
     let mut transferred=continuation.normalize_orders(&mapped,work)?;
     if let Some(changes)=changes { transferred=transferred.parallel_overwrite(&changes,work)?; }
     Some(transferred)

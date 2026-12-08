@@ -11882,11 +11882,6 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
             }
             BlockItemKind::Assignment { group } => {
-                if path.0.iter().any(IntegerRow::has_joint_orders) {
-                    // A write must retain the old values before detaching
-                    // their edges. Do not broaden a joint row into a witness.
-                    return None;
-                }
                 #[cfg(feature = "internal-checker")]
                 if let Some(group) = structure.checker_integer_call_groups.get(&(group.block, group.item))
                     .filter(|group| group.assignment)
@@ -11900,6 +11895,11 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
                         call: group.call, binding: Some(first), ty,
                     }));
+                }
+                if path.0.iter().any(IntegerRow::has_joint_orders) {
+                    // A write must retain the old values before detaching
+                    // their edges. Do not broaden a joint row into a witness.
+                    return None;
                 }
                 #[cfg(feature = "internal-checker")]
                 if roots.callable_history.is_some() {
@@ -15893,6 +15893,7 @@ impl IntegerInputs {
                         // original authored columns.
                         let growth = if row.len() == row.cells.capacity() { row.len() } else { 0 };
                         charge_call_work(work, growth.saturating_add(1))?;
+                        if row.order_mentions(*source) {return None;}
                         let plan = row.prepare_affine(*source, row.get(*source)?, transform, work)?;
                         row.append_affine(plan);
                         representatives.push(None);
@@ -15934,6 +15935,20 @@ impl IntegerInputs {
             } else {
                 None
             };
+            // Relate only surviving old values, using the same recipient
+            // representatives as exact copies. The old system was closed,
+            // so dropping a slot with no surviving owner is a projection,
+            // not a promise about the new value stored there.
+            if row.symbolic_order() {
+                let axes=representatives.iter().enumerate().filter_map(|(old, &new)|
+                    new.map(|new|(old,new,BigInt::default()))).collect::<Vec<_>>();
+                let orders=row.project_orders(&axes,work)?;
+                if affine.as_deref().is_some_and(|class| orders.iter().any(
+                    |edge|class.contains(edge.left)||class.contains(edge.right))) {
+                    return None;
+                }
+                row.order_facts=(!orders.is_empty()).then(||Rc::new(orders));
+            }
             row.cells = cells;
             row.affine = affine;
             row.equal_axes = (!aliases.is_empty()).then(|| Rc::new(aliases));
