@@ -105,7 +105,22 @@ with tempfile.TemporaryDirectory(prefix="wosy-public-retained-", dir="/tmp") as 
             configuration = manifest.read_text()
             configuration = configuration.replace('command = ["python3", "builder.py"]', 'command = ["./fixture-builder"]')
             configuration = configuration.replace(f'args = ["{layout}", "alpha"]', f'args = ["{layout}", "before"]')
+            configuration += """
+[scripts.inspect]
+output_dir = "inspect_reports"
+steps = [
+    { id = "parse", command = "parse", target = "app" },
+    { id = "check", command = "check", target = "app", profile = "dev" },
+]
+"""
             manifest.write_text(configuration)
+            invoke(project, env, "references", "sync")
+            references = project / "references/wosy"
+            installed_reference = json.loads((references / "manifest.json").read_bytes())
+            assert installed_reference["compiler_version"]
+            assert len(installed_reference["language_version"]) == 64
+            assert (references / "lowering").is_dir()
+            assert (references / "manifest.json").stat().st_mode & 0o222 == 0
             invoke(project, env, "parse", "app")
             invoke(project, env, "check", "app", "--profile", "dev")
             missing = invoke(project, env, "run", "app", "--profile", "dev", expected=1)
@@ -114,6 +129,9 @@ with tempfile.TemporaryDirectory(prefix="wosy-public-retained-", dir="/tmp") as 
             invoke(project, env, "run", "app", "--profile", "dev")
             first_path, first = current(project)
             initial_binary = binary_stamp(first, layout)
+            invoke(project, env, "inspect")
+            manifest.write_text(configuration.replace('output_dir = "inspect_reports"', 'output_dir = "alternate_reports"'))
+            invoke(project, env, "inspect")
             invoke(project, env, "check", "app", "--profile", "dev")
             assert current(project) == (first_path, first)
             invoke(project, env, "build", "app", "--profile", "dev")

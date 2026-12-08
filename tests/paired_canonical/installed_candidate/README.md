@@ -444,3 +444,11 @@ terminal. Typed Check reads an acknowledged exact source while Build holds
 client write custody; changed live input is refused rather than substituted.
 A real declared WASI evaluator ran using that read-only cut, returned its
 verified value, and Check emitted the requested effect without a final Build.
+
+Build/Run artifact configuration also ignores these presentation-only edits,
+without ignoring a changed runner or workspace package/pin evidence. The
+portable IR key is the exact emitted LLVM contents; the workspace-specific
+retained partition receipt is separately required as authority. The direct
+CLI suite reports 73 passing, 1 real WASI case separately passing, and 2
+filesystem-socket tests intentionally excluded on this platform. The full
+installed release gate is not equivalent to those direct fixtures.

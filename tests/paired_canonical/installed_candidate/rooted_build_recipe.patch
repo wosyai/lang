@@ -428,7 +428,7 @@ index 8d3e53e..241c1dd 100644
          comparison: crate::local_build_daemon::ComparedOrdinaryLlvm, cut: Option<&OrdinaryCompilerCut>,
      ) -> Self {
 diff --git a/crates/wosy-cli/src/artifact_inputs.rs b/crates/wosy-cli/src/artifact_inputs.rs
-index dfe6ec2..147c630 100644
+index dfe6ec2..78b137d 100644
 --- a/crates/wosy-cli/src/artifact_inputs.rs
 +++ b/crates/wosy-cli/src/artifact_inputs.rs
 @@ -3,22 +3,73 @@ use std::{borrow::Cow, path::{Path, PathBuf}};
@@ -515,7 +515,22 @@ index dfe6ec2..147c630 100644
          builder: builder.clone(),
      })
  }
-@@ -157,6 +208,18 @@ pub fn project_configuration_identity(
+@@ -105,7 +156,13 @@ pub fn project_configuration_identity(
+     manifest: &[u8],
+     configuration: &ProjectConfiguration,
+ ) -> Result<String, String> {
+-    let manifest_identity = blake3::hash(manifest);
++    // The final Run manifest must distinguish execution inputs (including
++    // runner/mounts) but not project script scheduling or reporting. Those
++    // tables do not change membership or authority of this configuration.
++    let manifest = std::str::from_utf8(manifest).map_err(|error| error.to_string())?;
++    let manifest_identity = blake3::Hash::from_bytes(
++        wosy_project::packages::compiler_source_configuration_identity(manifest, &Default::default())?,
++    );
+     // A manifest that declared source_root used to route its own namespaces
+     // from the project root. Do not accept a pre-change artifact that observed
+     // those other files, even if they still exist with the original bytes.
+@@ -157,6 +214,18 @@ pub fn project_configuration_identity(
      Ok(identity.to_hex().to_string())
  }
  
@@ -534,7 +549,7 @@ index dfe6ec2..147c630 100644
  fn artifact_identity<'a>(
      configuration_identity: String,
      configuration: &'a ProjectConfiguration,
-@@ -216,6 +279,12 @@ pub fn checked_typed_artifact_compiler_identity(
+@@ -216,6 +285,12 @@ pub fn checked_typed_artifact_compiler_identity(
      {
          return Err("retained typed evaluator result roster is incomplete or inconsistent".into());
      }
@@ -547,7 +562,7 @@ index dfe6ec2..147c630 100644
      let mut sites = std::collections::BTreeSet::new();
      if std::iter::once(observation.site.as_str())
          .chain(observation.additional_sites.iter().map(|site| site.site.as_str()))
-@@ -265,3 +334,53 @@ pub fn compiler_identity() -> String {
+@@ -265,3 +340,53 @@ pub fn compiler_identity() -> String {
  pub fn llvm_identity() -> String {
      wosy_compiler::LLVM_ADAPTER_IDENTITY.to_owned()
  }
@@ -6497,10 +6512,10 @@ index 0000000..f9d3703
 +}
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..6e093fc
+index 0000000..8524009
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2303 @@
+@@ -0,0 +1,2317 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -7006,15 +7021,26 @@ index 0000000..6e093fc
 +            let snapshot = state.acknowledged_semantic_snapshot(&approved,"dev").unwrap().unwrap();
 +            (approved.selection().root, approved.generation(), snapshot)
 +        };
++        let artifact_identity = || {
++            let (configuration, manifest) = wosy_project::ProjectConfiguration::load_with_manifest(&root).unwrap();
++            wosy_cli::artifact_inputs::project_configuration_identity(manifest.raw().as_bytes(), &configuration).unwrap()
++        };
 +        public_check(&root, &store, &worker, &runtime, [91;32]);
 +        let before = observe();
++        let before_artifact = artifact_identity();
 +        let manifest = root.join("wosy.toml");
 +        let original = fs::read_to_string(&manifest).unwrap();
 +        let edited = original.replace("output_dir = \"start\"", "output_dir = \"launch_reports\"");
 +        assert_ne!(edited,original);
-+        fs::write(&manifest, edited).unwrap();
++        fs::write(&manifest, &edited).unwrap();
 +        public_check(&root, &store, &worker, &runtime, [91;32]);
 +        assert_eq!(observe(), before);
++        assert_eq!(artifact_identity(), before_artifact);
++        let changed_runner = edited.replace("scripts/run-native", "scripts/run-wasmtime");
++        assert_ne!(changed_runner, edited);
++        fs::write(&manifest, changed_runner).unwrap();
++        assert_ne!(artifact_identity(), before_artifact);
++        fs::write(&manifest, edited).unwrap();
 +        fs::write(root.join("src/main.w"), "%%start\ni32 value = 3;\n%%end\n").unwrap();
 +        public_check(&root, &store, &worker, &runtime, [91;32]);
 +        assert_ne!(observe().0, before.0);
@@ -8116,8 +8142,11 @@ index 0000000..6e093fc
 +            assert!(!cold_named.variants()["main"].llvm.as_ref().unwrap().is_empty());
 +            assert!(!cold_named.variants()["secondary"].llvm.as_ref().unwrap().is_empty());
 +            let cold_compiler_inputs = cold_named.observed_no_comptime_artifact_roots("main").unwrap();
++            let main = &cold_named.variants()["main"];
++            assert!(main.variant.retained_partition.is_some(), "the workspace graph must authorize portable input");
++            assert_eq!(cold_compiler_inputs.partitioned_ir, main.variant.llvm_digest.hex());
 +            assert_eq!(cold_compiler_inputs.partitioned_ir,
-+                cold_named.variants()["main"].variant.retained_partition.unwrap().hex());
++                blake3::hash(main.llvm.as_deref().unwrap()).to_hex().as_str());
 +            assert!(cold_named.observed_no_comptime_artifact_roots("unknown").is_none());
 +            // The wire's hot path is backed by persisted descriptor
 +            // reads, not by loading all partitions and discarding them.
