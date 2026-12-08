@@ -2764,7 +2764,10 @@ pub fn derive_scalar_build_declarations_from_cst(canonical: &CanonicalCstRoot) -
 #[cfg(feature = "internal-checker")]
 #[doc(hidden)]
 pub fn derive_scalar_check_declarations_from_cst(canonical: &CanonicalCstRoot) -> ScalarSourceDeclarations {
-    derive_scalar_declarations(canonical, false, false, false, None, None, true)
+    // Keep typed contextual formals pending for the original Check-owned
+    // call graph even when the source has no proof declaration. Standalone
+    // Build preparation retains its separate policy.
+    derive_scalar_declarations(canonical, true, false, false, None, None, true)
 }
 
 fn derive_scalar_declarations(

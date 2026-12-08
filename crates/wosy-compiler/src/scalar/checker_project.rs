@@ -10962,6 +10962,15 @@ pub(crate) fn derive_configured_scalar_proof_declarations_from_cst(canonical: &C
             Err(_) => ordinary_count += 1,
         }
     }
+    if contextual_proofs.is_empty() && ordinary_count == 0 {
+        let mut definitions = Vec::new();
+        let declarations = super::derive_scalar_declarations(
+            canonical, true, false, false, None, Some(&mut definitions), true,
+        );
+        return ScalarProofDeclarations {
+            declarations, definitions, contextual_proofs, configured_mixed_catalog: false, configured_contextual_root: false,
+        };
+    }
     if contextual_proofs.is_empty() || ordinary_count == 0 {
         if duplicate.is_some() {
             contextual_proofs.clear();
@@ -10991,7 +11000,7 @@ pub(crate) fn derive_configured_root_scalar_proof_declarations_from_cst(canonica
     // Retain ordinary proof syntax diagnostics. Only the B0003 boundary
     // becomes provisional, and only this loader can consume the result.
     let mut boundary = None;
-    let mut declarations = super::derive_scalar_declarations(canonical, false, false, false, Some(&mut boundary), Some(&mut definitions), true);
+    let mut declarations = super::derive_scalar_declarations(canonical, true, false, false, Some(&mut boundary), Some(&mut definitions), true);
     let mut configured_contextual_root = false;
     if let Some(boundary) = boundary {
         let supported_candidate = !declarations.contextual_places.declarations.is_empty() && (|| {
@@ -15934,6 +15943,20 @@ fn prepare_configured_ordered_check<const LOCAL_CATALOGS: bool>(
     dormant: Vec<ScalarProofDeclarations>,
 ) -> Result<PreparedConfiguredCheck, ProjectCheck> {
     let dormant = if scope == ScalarCheckerScope::CurrentPackage { dormant } else { Vec::new() };
+    // Configured loaders retain a deck for every reachable source, even
+    // when no proof was authored. Route typed pending contextual formals,
+    // not the presence of a deck or an invented theorem.
+    let has_contextual_formals = declarations.iter().any(|(source, _)| !source.contextual_places.dormant_formal_names.is_empty())
+        || proofs.iter().any(|(source, _)| !source.declarations.contextual_places.dormant_formal_names.is_empty());
+    if dormant.is_empty() && has_contextual_formals
+        && proofs.iter().all(|(source, _)| source.definitions.is_empty() && source.contextual_proofs.is_empty())
+    {
+        let mut sources = declarations;
+        sources.extend(proofs.into_iter().map(|(source, namespaces)| (source.declarations, namespaces)));
+        let (owner, effects, startup_count) =
+            prepare_contextual_check(sources, initialization_order, Vec::new(), inputs, false)?;
+        return Ok(PreparedConfiguredCheck::Contextual { owner, effects, startup_count });
+    }
     if proofs.is_empty() && dormant.is_empty() {
         let (prepared, startup_count) = prepare_checked_package_scope(
             declarations, initialization_order, Vec::new(), inputs, scope,
@@ -20758,6 +20781,12 @@ fn prepare_private_contextual_roster(
             graph.insert(parent, Vec::new());
             continue;
         }
+        // A real callee with a checked update is still a contextual leaf
+        // without a theorem. Its exact execution must supply its exit value.
+        if parent != entry && super::checker_flow::exact_contextual_summary_leaf(body) {
+            graph.insert(parent, Vec::new());
+            continue;
+        }
         if !body.boundary.parameters.is_empty() || !body.conditionals.is_empty() || body.call_occurrences.is_empty()
             || (if parent == entry {
                 body.contextual_formal().is_some() || !literal_history_directives(body)
@@ -20803,7 +20832,7 @@ fn prepare_private_contextual_roster(
         frames.extend(edges.iter().map(|&(_, child)| Visit::Enter(child)));
         graph.insert(parent, edges);
     }
-    if seen_proofs.is_empty() { return Err(ProjectCheck::Unsupported); }
+    if seen_proofs.is_empty() && !proofs.entries.is_empty() { return Err(ProjectCheck::Unsupported); }
     // Each original edge executes once per actual activation of its
     // source. Accumulate on the DAG instead of cloning every call path.
     let mut activations = HashMap::from([(entry, BigUint::from(1u8))]);
