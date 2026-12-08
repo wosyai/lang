@@ -9160,10 +9160,11 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             #[cfg(feature = "internal-checker")]
             if self.structure.checker_ordinary_booleans.get(&ordinal)
                 .is_some_and(super::checker_flow::call_free_history_boolean)
-                || (matches!(self.mode,WalkMode::Callable(_)) && marker.operation==super::checker_directive::CheckerOperation::Require
+                || (matches!(self.mode,WalkMode::Callable(_))
                     && output.state_files.is_empty() && !output.has_module_values
                     && matches!(output.code_value,super::checker_directive::CheckerCode::Literal(_))
-                    && is_candidate_retained_requirement_predicate(condition,
+                    && ((marker.operation==super::checker_directive::CheckerOperation::Require
+                        && is_candidate_retained_requirement_predicate(condition,
                         predicate.is_none()
                             || matches!(&predicate, Some(super::checker_flow::CheckerPredicate::Integer(_)))
                             // A literal Bool is still an evaluated operand. Preserve the
@@ -9178,6 +9179,13 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                             _ => (false,false),
                         }
                     }))
+                    || (marker.operation==super::checker_directive::CheckerOperation::Narrow
+                        && predicate.is_none()
+                        && is_candidate_retained_finite_float_narrow(condition,|name| {
+                            let WalkMode::Callable(callable)=&self.mode else {return false;};
+                            matches!(callable.target_resolver.plain_name(name,names),Some(PlainNameIdentity::Lexical(_)))
+                                && matches!(types.get(name),Some(ScalarType::F32|ScalarType::F64))
+                        }))))
             {
                 // The ordinary checker has already type-checked this
                 // condition. Retain its real operand occurrences only in
@@ -13664,6 +13672,37 @@ fn build_function_reference_cfg(
     (builder.cfg, errors, builder.proof_points, aggregate)
 }
 
+
+#[cfg(feature = "internal-checker")]
+fn is_candidate_retained_finite_float_narrow(root:&ScalarExpression,is_float:impl Fn(&str)->bool)->bool {
+    use super::UnaryOperator;
+    // Preserve the real operands of a call-free float Narrow. Other
+    // expressions keep their original specialized or conservative routes.
+    let mut pending=vec![root];
+    while let Some(node)=pending.pop() {
+        match node {
+            ScalarExpression::Boolean {..}=>{}
+            ScalarExpression::Unary {operator:UnaryOperator::LogicalNot,operand,..}=>pending.push(operand),
+            ScalarExpression::Binary {operator:BinaryOperator::And|BinaryOperator::Or,left,right,..}=>
+                pending.extend([left.as_ref(),right.as_ref()]),
+            ScalarExpression::Binary {operator,left,right,..}
+                if super::symbolic_integer::IntegerRelation::from_operator(operator).is_some()=>{
+                for mut operand in [left.as_ref(),right.as_ref()] {
+                    loop {
+                        match operand {
+                            ScalarExpression::Unary {operator:UnaryOperator::Negate,operand:child,..}=>operand=child,
+                            ScalarExpression::Float {..}=>break,
+                            ScalarExpression::Name {name,..} if is_float(name)=>break,
+                            _=>return false,
+                        }
+                    }
+                }
+            }
+            _=>return false,
+        }
+    }
+    true
+}
 
 #[cfg(feature = "internal-checker")]
 fn is_candidate_retained_requirement_predicate(root:&ScalarExpression,

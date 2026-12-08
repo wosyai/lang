@@ -3,7 +3,7 @@ use super::{charge_call_work, BigInt, IntegerRelation};
 use super::signed_order::TightSignedOrder;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Arc {
+pub(in crate::scalar) struct Arc {
     pub(super) left: usize,
     pub(super) right: usize,
     // Signed endpoints, e.g. x[left] - (-x[right]); strict order uses -1.
@@ -51,7 +51,7 @@ impl Arc {
             &self.limit-left_offset+right_offset)
     }
 
-    pub(super) fn holds(&self,values:&[&BigInt])->bool {
+    pub(in crate::scalar) fn holds(&self,values:&[&BigInt])->bool {
         let left=values[self.left];
         let right=values[self.right];
         let lhs=if self.left_reflected {-left} else {left.clone()};
@@ -60,14 +60,14 @@ impl Arc {
     }
 }
 
-pub(super) struct DifferenceBounds {
+pub(in crate::scalar) struct DifferenceBounds {
     greatest: Vec<Vec<BigInt>>,
     constant: usize,
     signed:Option<TightSignedOrder>,
 }
 
 impl DifferenceBounds {
-    pub(super) fn close(
+    pub(in crate::scalar) fn close(
         axes: &[(BigInt, BigInt)], constraints: &[Arc], work: &mut usize,
     ) -> Option<Option<Self>> {
         let constant = axes.len();
@@ -106,7 +106,7 @@ impl DifferenceBounds {
         Some(Some(Self { greatest, constant, signed:None }))
     }
 
-    pub(super) fn hull(&self) -> Vec<(BigInt, BigInt)> {
+    pub(in crate::scalar) fn hull(&self) -> Vec<(BigInt, BigInt)> {
         if let Some(signed)=&self.signed {return signed.hull();}
         (0..self.constant).map(|axis| (-&self.greatest[self.constant][axis], self.greatest[axis][self.constant].clone())).collect()
     }
@@ -143,7 +143,7 @@ pub(super) fn comparison_alternatives(
     signed_comparison_alternatives(left,false,right,false,offset,relation)
 }
 
-pub(super) fn signed_comparison_alternatives(
+pub(in crate::scalar) fn signed_comparison_alternatives(
     left:usize,lf:bool,right:usize,rf:bool,offset:&BigInt,relation:IntegerRelation,
 )->Vec<Vec<Arc>> {
     use std::cmp::Ordering::{Less,Equal,Greater};

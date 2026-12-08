@@ -2,18 +2,16 @@
 //! Numeric keys preserve every representable finite value; signed zeros share a key.
 use super::*;
 use super::super::{
-    checker_flow::{CallableHistoryCompletion,CallableHistoryStep,IntegerCheckFailure,charge_call_work},
+    checker_flow::{CallableHistoryCompletion,CallableHistoryStep,IntegerCheckFailure,charge_call_work,
+        difference_bounds::{Arc,DifferenceBounds,signed_comparison_alternatives}},
     control::ConditionalRegion,
     reference::{BlockOrdinal,OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity},
     symbolic_integer::IntegerRelation,
 };
-use std::cmp::Ordering;
-
-const ORDERS: [Ordering;3]=[Ordering::Less,Ordering::Equal,Ordering::Greater];
-const ALL:u8=(1<<ORDERS.len())-1;
+use std::rc::Rc;
 
 enum Item {
-    Require { site:OccurrenceOrdinal, obligation:Obligation },
+    Directive { site:OccurrenceOrdinal, obligation:Obligation, narrowing:bool },
     Branch { condition:ByteSpan, predicate:OccurrenceOrdinal, yes:BlockOrdinal, no:Option<BlockOrdinal> },
 }
 
@@ -27,105 +25,46 @@ enum Operand { Axis(usize,bool), Fixed(u64) }
 
 #[derive(Clone, Copy)]
 enum Predicate {
-    Pair(u8),
-    ReflectedPair(u8),
-    Threshold { axis: usize, key: u64, relation: IntegerRelation },
+    Literal(bool),
+    Compare(Operand,Operand,IntegerRelation),
     Not(OccurrenceOrdinal),
-    ShortCircuit { left: OccurrenceOrdinal, right: OccurrenceOrdinal, and: bool },
+    ShortCircuit { left:OccurrenceOrdinal,right:OccurrenceOrdinal,and:bool },
 }
 
-#[derive(Clone, Copy)]
-struct Range { low: u64, high: u64 }
-
-#[derive(Clone, Copy)]
-struct Cell { axes: [Range; 2], mask: u8, reflected: u8, zero: u64 }
-
-impl Range {
-    fn magnitude(self, sign: Ordering, zero: u64) -> Option<Self> {
-        match sign {
-            Ordering::Less if self.low < zero =>
-                Some(Self {low:zero-self.high.min(zero-1),high:zero-self.low}),
-            Ordering::Equal if self.low<=zero && zero<=self.high =>
-                Some(Self {low:0,high:0}),
-            Ordering::Greater if self.high>zero =>
-                Some(Self {low:self.low.max(zero+1)-zero,high:self.high-zero}),
-            _=>None,
-        }
-    }
+// Finite IEEE ranks form a contiguous ordered integer domain. The two
+// signed zero representations share their numeric rank; negation reverses
+// the ranks exactly, including subnormals. No float arithmetic is performed
+// by this representation. Every path retains one joint constraint system,
+// not unrelated per-operand minima and maxima.
+#[derive(Clone)]
+struct RankCell {
+    axes: Rc<Vec<(BigInt,BigInt)>>,
+    relations: Rc<Vec<Arc>>,
 }
 
-fn possible_order(a:Range,b:Range)->u8 {
-    u8::from(a.low<b.high)
-        | (u8::from(a.low<=b.high && b.low<=a.high)<<1)
-        | (u8::from(a.high>b.low)<<2)
-}
-
-fn signed_order(a:Ordering,b:Ordering,magnitude:Ordering)->Ordering {
-    if a!=b { a.cmp(&b) }
-    else { match a {
-        Ordering::Less=>magnitude.reverse(),
-        Ordering::Equal=>Ordering::Equal,
-        Ordering::Greater=>magnitude,
-    }}
-}
-
-fn order_mask(order:Ordering)->u8 {
-    match order {Ordering::Less=>1,Ordering::Equal=>2,Ordering::Greater=>4}
-}
-
-impl Cell {
-    fn retain(mut self, mask: u8) -> Option<Self> {
-        let [a,b]=self.axes;
-        self.mask&=mask & possible_order(a,b);
-        (self.mask!=0 && self.reflected!=0 && (self.reflected==ALL || self.reflected_feasible(a,b))).then_some(self)
-    }
-
-    fn reflected_feasible(self,a:Range,b:Range)->bool {
-        for a_sign in ORDERS {
-            let Some(ma)=a.magnitude(a_sign,self.zero) else {continue;};
-            for b_sign in ORDERS {
-                let Some(mb)=b.magnitude(b_sign,self.zero) else {continue;};
-                let magnitudes=possible_order(ma,mb);
-                for magnitude in ORDERS {
-                    if magnitudes&order_mask(magnitude)==0 {continue;}
-                    let normal=signed_order(a_sign,b_sign,magnitude);
-                    let reflected=signed_order(a_sign,b_sign.reverse(),magnitude);
-                    if self.mask&order_mask(normal)!=0 && self.reflected&order_mask(reflected)!=0 {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn threshold(self, axis: usize, key: u64, relation: IntegerRelation, yes:&mut Vec<Self>, no:&mut Vec<Self>) {
-        let Range {low,high}=self.axes[axis];
-        if high<key || low>key {
-            if relation.accepts(low.cmp(&key)) {yes.push(self);} else {no.push(self);}
-            return;
-        }
-        let mut runs=[None::<(bool,Range)>;3];
-        let mut count=0usize;
-        let mut push=|accept,low,high| {
-            if let Some((_,range))=count.checked_sub(1).and_then(|index|runs[index].as_mut())
-                .filter(|(previous,_)| *previous==accept) {
-                range.high=high;
-            } else {
-                runs[count]=Some((accept,Range {low,high}));
-                count+=1;
-            }
+impl RankCell {
+    fn cut(&self,left:Operand,right:Operand,relation:IntegerRelation,arity:usize,zero:u64,
+           work:&mut usize)->Option<Vec<Self>> {
+        let coordinate=|operand|match operand {
+            Operand::Axis(axis,negated)=>(axis,negated,BigInt::default()),
+            Operand::Fixed(key)=>(arity,false,BigInt::from(key)-BigInt::from(zero)),
         };
-        if low<key {push(relation.accepts(Ordering::Less),low,key-1);}
-        push(relation.accepts(Ordering::Equal),key,key);
-        if key<high {push(relation.accepts(Ordering::Greater),key+1,high);}
-        for (accept,range) in runs.into_iter().flatten() {
-            let mut cell=self;
-            cell.axes[axis]=range;
-            if let Some(cell)=cell.retain(ALL) {
-                if accept {yes.push(cell);} else {no.push(cell);}
+        let (left,lf,lo)=coordinate(left);
+        let (right,rf,ro)=coordinate(right);
+        let mut out=Vec::new();
+        for additional in signed_comparison_alternatives(left,lf,right,rf,&(ro-lo),relation) {
+            if additional.is_empty() {
+                out.push(self.clone());
+                continue;
+            }
+            charge_call_work(work,self.relations.len().checked_add(additional.len())?)?;
+            let mut relations=self.relations.as_ref().clone();
+            relations.extend(additional);
+            if let Some(proof)=DifferenceBounds::close(&self.axes,&relations,work)? {
+                out.push(Self {axes:Rc::new(proof.hull()),relations:Rc::new(relations)});
             }
         }
+        Some(out)
     }
 }
 
@@ -133,9 +72,9 @@ pub(super) struct Plan {
     root:BlockOrdinal,
     blocks:Vec<Vec<Item>>,
     predicates:HashMap<OccurrenceOrdinal,Predicate>,
-    extent:Range,
+    largest:u64,
     zero:u64,
-    paired:bool,
+    arity:usize,
 }
 
 fn pure_unary_return(helper:&FunctionCallSites,ty:&ScalarType)->Option<bool> {
@@ -206,14 +145,11 @@ fn original_unary_calls(
 
 impl Plan {
     pub(super) fn new(project:&ScalarProject,calls:&ProjectCallSiteResults,body:&FunctionCallSites)->Option<Self> {
-        let (left,rest)=body.boundary.parameters.split_first()?;
-        let (first,ids)=body.boundary.checker_parameter_bindings.as_deref()?.split_first()?;
-        let second=match (rest,ids) {
-            ([],[])=>None,
-            ([right],[id]) if right.ty==left.ty=>Some(id),
-            _=>return None,
-        };
-        let ty=&left.ty;
+        let parameters=&body.boundary.parameters;
+        let identities=body.boundary.checker_parameter_bindings.as_deref()?;
+        let ty=&parameters.first()?.ty;
+        if parameters.len()!=identities.len() || parameters.iter().any(|formal|&formal.ty!=ty) {return None;}
+        let inputs=identities.iter().enumerate().map(|(axis,id)|(id,axis)).collect::<HashMap<_,_>>();
         let [result]=body.boundary.results.as_slice() else {return None;};
         let result=&result.ty;
         let st=&body.structure;
@@ -226,7 +162,6 @@ impl Plan {
         let (sign,largest)=if *ty==ScalarType::F32 {
             (1u64<<31,0x7f7f_ffff)
         } else {(1u64<<63,0x7fef_ffff_ffff_ffff)};
-        let extent=Range {low:sign-largest,high:sign+largest};
         let unary_calls=original_unary_calls(project,calls,body,ty)?;
         let identities=if *ty==ScalarType::F32 {&st.projected_f32_locals} else {&st.observed_f64_locals};
         let mut locals=HashMap::new();
@@ -267,8 +202,7 @@ impl Plan {
                     continue;
                 }
                 if let Some(PlainNameIdentity::Lexical(id))=body.prepared_plain_name(at) {
-                    if id==first { break Operand::Axis(0,false); }
-                    if Some(id)==second { break Operand::Axis(1,false); }
+                    if let Some(&axis)=inputs.get(id) {break Operand::Axis(axis,false);}
                     let &initializer=locals.get(id)?;
                     trail.push((at,false));
                     at=initializer;
@@ -305,31 +239,16 @@ impl Plan {
         }
         let mut atom=|at| {
             use Operand::{Axis,Fixed};
-            if let Some(&known)=st.observed_bool_literals.get(&at) {
-                return Some(Predicate::Pair(if known {ALL} else {0}));
-            }
+            use std::cmp::Ordering;
+            if let Some(&known)=st.observed_bool_literals.get(&at) {return Some(Predicate::Literal(known));}
             let (left,operator,right)=if *ty==ScalarType::F32 {
                 st.projected_f32_comparisons.get(&at)?
             } else {st.observed_f64_binary.get(&at)?};
             let relation=IntegerRelation::from_operator(operator)?;
-            let constant=|order| Predicate::Pair(if relation.accepts(order) {ALL} else {0});
-            let reflected_key=|key:u64| if key<sign {sign+(sign-key)} else {sign-(key-sign)};
-            let axis_fixed=|axis,negated,key,relation:IntegerRelation| if negated {
-                Predicate::Threshold {axis,key:reflected_key(key),relation:relation.reversed()}
-            } else {Predicate::Threshold {axis,key,relation}};
             Some(match (operand(*left)?,operand(*right)?) {
-                (Axis(a,an),Axis(b,bn)) if a==b && an==bn => constant(Ordering::Equal),
-                (Axis(a,an),Axis(b,_)) if a==b => axis_fixed(a,an,sign,relation),
-                (Axis(a,an),Axis(_,bn)) => {
-                    let (an,bn,relation)=if a==0 {(an,bn,relation)} else {(bn,an,relation.reversed())};
-                    let relation=if an {relation.reversed()} else {relation};
-                    let mask=ORDERS.into_iter().enumerate().fold(0,|mask,(index,order)|
-                        if relation.accepts(order) {mask | (1<<index)} else {mask});
-                    if an==bn {Predicate::Pair(mask)} else {Predicate::ReflectedPair(mask)}
-                }
-                (Fixed(a),Fixed(b)) => constant(a.cmp(&b)),
-                (Axis(axis,negated),Fixed(key)) => axis_fixed(axis,negated,key,relation),
-                (Fixed(key),Axis(axis,negated)) => axis_fixed(axis,negated,key,relation.reversed()),
+                (Axis(a,an),Axis(b,bn)) if a==b && an==bn => Predicate::Literal(relation.accepts(Ordering::Equal)),
+                (Fixed(a),Fixed(b)) => Predicate::Literal(relation.accepts(a.cmp(&b))),
+                (left,right)=>Predicate::Compare(left,right,relation),
             })
         };
         let mut predicates=HashMap::new();
@@ -369,7 +288,7 @@ impl Plan {
                     _=>return None,
                 };
                 if let Some(directive)=st.checker_directives.get(&at) {
-                    if directive.operation!=CheckerOperation::Require || directive.output.has_module_values
+                    if directive.output.has_module_values
                         || !directive.output.state_files.is_empty()
                         || !matches!(directive.output.code_value,CheckerCode::Literal(_)) {return None;}
                     let obligation=if let Some(CheckerPredicate::Boolean(value))=&directive.predicate {
@@ -384,7 +303,7 @@ impl Plan {
                         Obligation::Predicate(prepare_predicate(test)?)
                     };
                     collected=collected.checked_add(1)?;
-                    planned.push(Item::Require {site:at,obligation});
+                    planned.push(Item::Directive {site:at,obligation,narrowing:directive.operation==CheckerOperation::Narrow});
                 } else {
                     if st.checked_types.expressions.get(&at)!=Some(expected) {return None;}
                     let (test,yes,no)=match body.conditionals.get(&at)? {
@@ -399,15 +318,15 @@ impl Plan {
             }
             Some(planned)
         }).collect::<Option<Vec<_>>>()?;
-        (collected==st.checker_directives.len()).then_some(Self {root:st.root,blocks,predicates,extent,zero:sign,paired:second.is_some()})
+        (collected==st.checker_directives.len()).then_some(Self {root:st.root,blocks,predicates,largest,zero:sign,arity:parameters.len()})
     }
 
-    fn split(&self, root:OccurrenceOrdinal, cells:Vec<Cell>)->Option<(Vec<Cell>,Vec<Cell>)> {
+    fn split(&self,root:OccurrenceOrdinal,cells:Vec<RankCell>,work:&mut usize)->Option<(Vec<RankCell>,Vec<RankCell>)> {
         enum Eval {
             Visit(OccurrenceOrdinal),
             Negate,
             Right { operand:OccurrenceOrdinal, and:bool },
-            Merge { skipped:Vec<Cell>, and:bool },
+            Merge { skipped:Vec<RankCell>, and:bool },
         }
         let mut stack=vec![Eval::Visit(root)];
         let (mut yes,mut no)=(cells,Vec::new());
@@ -417,21 +336,14 @@ impl Plan {
                     if yes.is_empty() {continue;}
                     let input=std::mem::take(&mut yes);
                     match *self.predicates.get(&at)? {
-                        Predicate::Pair(accepted)=>{
-                            yes.reserve(input.len());
-                            for cell in input {
-                                yes.extend(cell.retain(accepted));
-                                no.extend(cell.retain(ALL^accepted));
-                            }
+                        Predicate::Literal(accepted)=>{
+                            if accepted {yes=input;} else {no=input;}
                         }
-                        Predicate::ReflectedPair(accepted)=>{
+                        Predicate::Compare(left,right,relation)=>{
                             for cell in input {
-                                yes.extend(Cell {reflected:cell.reflected&accepted,..cell}.retain(ALL));
-                                no.extend(Cell {reflected:cell.reflected&(ALL^accepted),..cell}.retain(ALL));
+                                yes.extend(cell.cut(left,right,relation,self.arity,self.zero,work)?);
+                                no.extend(cell.cut(left,right,relation.complement(),self.arity,self.zero,work)?);
                             }
-                        }
-                        Predicate::Threshold {axis,key,relation}=>{
-                            for cell in input {cell.threshold(axis,key,relation,&mut yes,&mut no);}
                         }
                         Predicate::Not(operand)=>{
                             yes=input;
@@ -463,10 +375,12 @@ impl Plan {
         struct Path {
             frames:Vec<(BlockOrdinal,usize)>,
             history:Vec<CallableHistoryStep>,
-            cells:Vec<Cell>,
+            cells:Vec<RankCell>,
         }
-        let other=if self.paired {self.extent} else {Range {low:self.zero,high:self.zero}};
-        let cell=Cell {axes:[self.extent,other],mask:ALL,reflected:ALL,zero:self.zero};
+        let edge=BigInt::from(self.largest);
+        let mut axes=vec![(-&edge,edge.clone());self.arity];
+        axes.push((BigInt::default(),BigInt::default())); // Zero coordinate for typed literals.
+        let cell=RankCell {axes:Rc::new(axes),relations:Rc::new(Vec::new())};
         let mut pending=vec![Path {frames:vec![(self.root,0)],history:Vec::new(),cells:vec![cell]}];
         let mut work=0;
         let mut active=false;
@@ -479,26 +393,31 @@ impl Plan {
                 };
                 *index=index.checked_add(1)?;
                 match *item {
-                    Item::Require {site,ref obligation}=>{
+                    Item::Directive {site,ref obligation,narrowing}=>{
                         active=true;
-                        let cells=std::mem::take(&mut path.cells);
+                        // A failed require observes a path; only Narrow
+                        // changes the active domain. A partial Narrow is
+                        // silent, while an empty structural path is reported.
                         let (passing,rejecting)=match *obligation {
-                            Obligation::Literal(true)=>(cells,Vec::new()),
-                            Obligation::Literal(false)=>(Vec::new(),cells),
-                            Obligation::Predicate(predicate)=>self.split(predicate,cells)?,
+                            Obligation::Literal(true)=>(path.cells.clone(),Vec::new()),
+                            Obligation::Literal(false)=>(Vec::new(),path.cells.clone()),
+                            Obligation::Predicate(predicate)=>self.split(predicate,path.cells.clone(),&mut work)?,
                         };
-                        if !rejecting.is_empty() {
+                        let report=if narrowing {passing.is_empty()} else {!rejecting.is_empty()};
+                        if report {
                             charge_call_work(&mut work,path.history.len().saturating_add(1))?;
                             if record(IntegerCheckFailure {directive:site,state:IntegerInputs::closed(),axes:Vec::new(),
                                 equal_axes:Vec::new()},path.history.clone())? {
                                 return Some(CallableHistoryCompletion::LimitReached);
                             }
                         }
-                        if passing.is_empty() {break;}
-                        path.cells=passing;
+                        if narrowing {
+                            if passing.is_empty() {break;}
+                            path.cells=passing;
+                        }
                     }
                     Item::Branch {condition,predicate,yes,no}=>{
-                        let (passing,rejecting)=self.split(predicate,std::mem::take(&mut path.cells))?;
+                        let (passing,rejecting)=self.split(predicate,std::mem::take(&mut path.cells),&mut work)?;
                         if !rejecting.is_empty() {
                             if !passing.is_empty() {
                                 charge_call_work(&mut work,path.history.len().checked_add(path.frames.len())?)?;
@@ -530,92 +449,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reflection_masks_match_exhaustive_small_ordered_domains() {
-        for lo_a in 0..=6 {
-            for hi_a in lo_a..=6 {
-                for lo_b in 0..=6 {
-                    for hi_b in lo_b..=6 {
-                        let axes=[Range {low:lo_a,high:hi_a},Range {low:lo_b,high:hi_b}];
-                        for mask in 1..=ALL {
-                            for reflected in 1..=ALL {
-                                let cell=Cell {axes,mask,reflected,zero:3};
-                                let exists=(lo_a..=hi_a).any(|a| (lo_b..=hi_b).any(|b|
-                                    mask&order_mask(a.cmp(&b))!=0 && reflected&order_mask(a.cmp(&(6-b)))!=0));
-                                assert_eq!(cell.retain(ALL).is_some(),exists);
-                                if let Some(cell)=cell.retain(ALL) {
-                                    for relation in [IntegerRelation::from_operator(&BinaryOperator::Less).unwrap(),
-                                        IntegerRelation::from_operator(&BinaryOperator::Equal).unwrap()]
-                                    {
-                                        for axis in [0,1] {
-                                            let mut yes=Vec::new();
-                                            let mut no=Vec::new();
-                                            cell.threshold(axis,3,relation,&mut yes,&mut no);
-                                            let expected=(lo_a..=hi_a).any(|a| (lo_b..=hi_b).any(|b|
-                                                mask&order_mask(a.cmp(&b))!=0 && reflected&order_mask(a.cmp(&(6-b)))!=0
-                                                && relation.accepts([a,b][axis].cmp(&3))));
-                                            assert_eq!(!yes.is_empty(),expected);
-                                            assert!(yes.iter().chain(&no).all(|part| part.retain(ALL).is_some()));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn finite_threshold_cells_match_exhaustive_small_ordered_domains() {
-        fn enumerated(cell:Cell)->u64 {
-            let [left,right]=cell.axes;
-            let mut bits=0u64;
-            for a in left.low..=left.high {
-                for b in right.low..=right.high {
-                    let order=ORDERS.iter().position(|&order|order==a.cmp(&b)).unwrap();
-                    if cell.mask&(1<<order)!=0 {bits|=1<<(a*6+b);}
-                }
-            }
-            bits
-        }
-        fn disjoint_union(cells:&[Cell])->u64 {
-            let mut seen=0;
-            for cell in cells {
-                let current=enumerated(*cell);
-                assert_ne!(current,0);
-                assert_eq!(seen&current,0);
-                seen|=current;
-            }
-            seen
-        }
-        let mut ranges=Vec::new();
-        for low in 0..6 {
-            for high in low..6 {ranges.push(Range {low,high});}
-        }
-        for &a in &ranges {
-            for &b in &ranges {
-                for mask in 1..=ALL {
-                    let cell=Cell {axes:[a,b],mask,reflected:ALL,zero:3};
-                    let all=enumerated(cell);
-                    let Some(cell)=cell.retain(ALL) else {assert_eq!(all,0); continue;};
-                    for axis in [0,1] {
-                        for key in 0..6 {
-                            for op in [BinaryOperator::Equal,BinaryOperator::NotEqual,BinaryOperator::Less,
-                                BinaryOperator::LessEqual,BinaryOperator::Greater,BinaryOperator::GreaterEqual]
-                            {
-                                let relation=IntegerRelation::from_operator(&op).unwrap();
-                                let (mut yes,mut no)=(Vec::new(),Vec::new());
-                                cell.threshold(axis,key,relation,&mut yes,&mut no);
-                                let expected=all & (0..36).filter(|i| {
-                                    let value=if axis==0 {i/6} else {i%6};
-                                    relation.accepts(value.cmp(&key))
-                                }).fold(0,|mask,index|mask|(1<<index));
-                                assert_eq!(disjoint_union(&yes),expected);
-                                assert_eq!(disjoint_union(&no),all^expected);
-                            }
-                        }
-                    }
+    fn finite_rank_partitions_are_disjoint_and_exact_over_three_axes() {
+        let source=RankCell {axes:Rc::new(vec![((-2).into(),2.into()),((-2).into(),2.into()),
+            ((-2).into(),2.into()),(0.into(),0.into())]),relations:Rc::new(Vec::new())};
+        let order=IntegerRelation::from_operator(&BinaryOperator::Less).unwrap();
+        let equal=IntegerRelation::from_operator(&BinaryOperator::Equal).unwrap();
+        let mut work=0;
+        let ranges=source.cut(Operand::Axis(0,false),Operand::Axis(1,true),order,3,3,&mut work).unwrap();
+        let selected=ranges.iter().flat_map(|cell| cell.cut(Operand::Axis(1,false),Operand::Axis(2,false),
+            equal,3,3,&mut work).unwrap()).collect::<Vec<_>>();
+        for x in -2..=2 {
+            for y in -2..=2 {
+                for z in -2..=2 {
+                    let point=[BigInt::from(x),BigInt::from(y),BigInt::from(z),BigInt::default()];
+                    let values=point.iter().collect::<Vec<_>>();
+                    let count=selected.iter().filter(|cell|cell.axes.iter().zip(&point)
+                        .all(|((lo,hi),value)|lo<=value && value<=hi)
+                        && cell.relations.iter().all(|relation|relation.holds(&values))).count();
+                    assert_eq!(count,usize::from(x < -y && y==z));
                 }
             }
         }

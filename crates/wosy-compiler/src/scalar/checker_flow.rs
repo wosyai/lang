@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashMap, rc::Rc};
 #[cfg(feature = "internal-checker")]
 pub(super) mod ordinary_scalar_arithmetic;
 #[cfg(feature = "internal-checker")]
-mod difference_bounds;
+pub(super) mod difference_bounds;
 #[cfg(feature = "internal-checker")]
 mod signed_order;
 #[cfg(feature = "internal-checker")]
