@@ -222,9 +222,14 @@ fn emit_expression_inner<'ctx, 'module>(
             left,
             right,
             ..
-        } => match super::ownership::guarded_scalar_condition(state, expression)? {
-            Some(value) => Ok(value),
-            None => emit_binary(context, state, operator, left, right),
+        } => {
+            if let Some(probe) = super::automatic_presence::direct(state, expression) {
+                return super::automatic_presence::emit(context, state, probe, None);
+            }
+            match super::ownership::guarded_scalar_condition(state, expression)? {
+                Some(value) => Ok(value),
+                None => emit_binary(context, state, operator, left, right),
+            }
         },
         ScalarExpression::Call {
             receiver,
@@ -732,6 +737,9 @@ fn emit_project_expression_inner<'ctx, 'module>(
             right,
             ..
         } => {
+            if let Some(probe) = super::automatic_presence::direct(state, expression) {
+                return super::automatic_presence::emit(context, state, probe, Some((module, modules)));
+            }
             if let Some(value) = super::ownership::guarded_scalar_condition(state, expression)? {
                 return Ok(value);
             }

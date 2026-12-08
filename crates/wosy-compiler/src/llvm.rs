@@ -2886,6 +2886,7 @@ fn legacy_definition_function_type<'ctx>(
 }
 
 mod aggregate_transfer;
+mod automatic_presence;
 mod checked_retirement;
 mod local_callable;
 pub(crate) use local_callable::closed_scalar_target;
@@ -4961,6 +4962,7 @@ fn emit_block_at_with_final<'ctx, 'module>(
     emission: BlockEmission<'_>,
     final_value: Option<&mut FinalBlockExpression<'_, 'ctx, 'module>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    let presence = final_value.is_none().then(|| automatic_presence::named(state, block)).flatten();
     let storage_scope = state.storage.enter_scope();
     let values = state.values.clone();
     let runtime_array_owners = state.runtime_array_owners.clone();
@@ -4971,9 +4973,12 @@ fn emit_block_at_with_final<'ctx, 'module>(
     let checked_owner_flags = state.checked_owner_flags.clone();
     let final_start = block.items.len() - block.final_output_values.len();
     for item in &block.items[..final_start] {
+        if presence.is_some() { break; }
         emit_block_item(context, state, item)?;
     }
-    let result = if let Some(emit_final) = final_value {
+    let result = if let Some(probe) = presence {
+        automatic_presence::emit(context, state, probe, None)?
+    } else if let Some(emit_final) = final_value {
         let [ScalarBlockItem::Expression(expression)] = &block.items[final_start..]
         else { return Err("guarded nominal arm must have one checked result".into()); };
         emit_final(state, expression)?
@@ -5060,6 +5065,7 @@ fn emit_project_block_at_with_final<'ctx, 'module>(
     emission: BlockEmission<'_>,
     final_value: Option<&mut FinalBlockExpression<'_, 'ctx, 'module>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    let presence = final_value.is_none().then(|| automatic_presence::named(state, block)).flatten();
     let storage_scope = state.storage.enter_scope();
     let values = state.values.clone();
     let runtime_array_owners = state.runtime_array_owners.clone();
@@ -5070,6 +5076,7 @@ fn emit_project_block_at_with_final<'ctx, 'module>(
     let checked_owner_flags = state.checked_owner_flags.clone();
     let final_start = block.items.len() - block.final_output_values.len();
     for item in &block.items[..final_start] {
+        if presence.is_some() { break; }
         match item {
             ScalarBlockItem::LocalBinding(binding) if binding.fallible_assignment.is_some() => {
                 emit_project_block_item(context, state, item, module, modules)?;
@@ -5094,7 +5101,9 @@ fn emit_project_block_at_with_final<'ctx, 'module>(
             }
         }
     }
-    let result = if let Some(emit_final) = final_value {
+    let result = if let Some(probe) = presence {
+        automatic_presence::emit(context, state, probe, Some((module, modules)))?
+    } else if let Some(emit_final) = final_value {
         let [ScalarBlockItem::Expression(expression)] = &block.items[final_start..]
         else { return Err("guarded nominal arm must have one checked result".into()); };
         emit_final(state, expression)?

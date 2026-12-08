@@ -299,6 +299,24 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         self.prepared_render && (self.initializer_nodes.is_some() || self.body_call_nodes.is_some())
     }
 
+    pub(super) fn direct_automatic_presence_polarity(&self, call: &ScalarExpression) -> Option<bool> {
+        if !self.prepared_render { return None; }
+        let (source, span) = if let Some(nodes) = self.body_call_nodes {
+            let ResolvedCallTarget::ModuleCallable {
+                source, declaration_span, concrete: ConcreteCallSelection::Declaration,
+            } = nodes.target(call).ok()? else { return None; };
+            (source, *declaration_span)
+        } else {
+            let ModuleInitializationCallTarget::Direct {
+                declaration, concrete: ConcreteCallSelection::Declaration,
+            } = self.initializer_nodes?.target(call).ok()? else { return None; };
+            (&declaration.source, declaration.range)
+        };
+        let entry = self.symbols().functions.get(source)?.get(&span)?;
+        let (function, _) = entry.ordinary_body?;
+        super::automatic_presence::automatic_presence_polarity(function)
+    }
+
     pub(super) fn prepared_call(
         &self,
         expression: &ScalarExpression,

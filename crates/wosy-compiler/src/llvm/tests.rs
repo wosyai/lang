@@ -24443,3 +24443,47 @@ if (unused_scalar() != 17 || unused_pair() != 17 || observed() != 7) { core.syst
         }
     }
 }
+
+#[test]
+fn pure_automatic_nullable_result_needs_only_presence_at_proved_calls() {
+    let program = r#"%%start
+struct copy Cell { u8 value; }
+*Cell(bool) maybe = fn(flag) {
+    Cell item = { .value = 7; };
+    if (flag) { &item } else { null }
+};
+bool(bool) named = fn(flag) { *Cell answer = maybe(flag); answer != null };
+bool(bool) direct = fn(flag) { null == maybe(flag) };
+u8(bool) read = fn(flag) { *Cell answer = maybe(flag); if (answer == null) { 0 } else { (*answer).value } };
+if (!named(true) || named(false) || direct(true) || !direct(false) || read(true) != 7 || read(false) != 0) {
+    core.system_panic();
+};
+%%end"#;
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(program, layout);
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        for (project, artifact) in [
+            (false, emit_scalar_build_single_module_llvm(&checked)),
+            (true, emit_scalar_build_project_llvm(&checked)),
+        ] {
+            let llvm = artifact.unwrap().to_text();
+            let name = |local: &str| if project {
+                project_function_name(&prepared.project().modules[0].source, local)
+            } else { local.into() };
+            let body = |local: &str| {
+                let marker = format!("@{}(", name(local));
+                let line = llvm.lines().find(|line| line.starts_with("define") && line.contains(&marker)).unwrap();
+                llvm.split_once(line).unwrap().1.split_once("\n}").unwrap().0
+            };
+            let maybe = format!("@{}(", name("maybe"));
+            for local in ["named", "direct"] {
+                let body = body(local);
+                assert!(!body.contains(&maybe), "{body}");
+                assert!(!body.contains("@__wosy_core_alloc"), "{body}");
+            }
+            assert!(body("read").contains(&maybe), "{llvm}");
+            assert!(body("maybe").contains("@__wosy_core_alloc"), "{llvm}");
+        }
+    }
+}
