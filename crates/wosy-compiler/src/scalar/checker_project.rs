@@ -2524,8 +2524,15 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                 COLLECT && actual.permits_authored_startup_scalars(),
             )?;
             #[cfg(feature = "internal-checker")]
+            let fixed_cell_read = match (passive_receiver, &binding.value) {
+                (Some(receiver), ScalarExpression::IndexedRead { place: super::ScalarPlace::Index { index, .. }, .. })
+                    if COLLECT && actual.can_initialize_fixed_arrays() && is_integer_type(&receiver.ty) =>
+                    initialized_fixed_array_cell(topology, storage, outputs.primary, index, &receiver.ty, frame.passive_generation),
+                _ => None,
+            };
+            #[cfg(feature = "internal-checker")]
             if boolean_called || (!prepared_selected_value && !passive_literal && !passive_scalar && observed_f64_return.is_none()
-                && passive_return.is_none() && passive_import.is_none()) {
+                && passive_return.is_none() && passive_import.is_none() && fixed_cell_read.is_none()) {
                 frame.passive_generation = generation + 1;
                 // Namespace completion alone does not guarantee a value is
                 // unchanged across a later executable initializer.
@@ -2733,13 +2740,9 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     InitializerValue::FixedArray { ty, cells }
                 }
                 #[cfg(feature = "internal-checker")]
-                (ty, ScalarExpression::IndexedRead { place: super::ScalarPlace::Index { index, .. }, .. })
-                    if COLLECT && is_integer_type(ty) && actual.can_initialize_fixed_arrays() =>
-                {
-                    let value = initialized_fixed_array_cell(topology, storage, outputs.primary, index, ty)
-                        .ok_or(ProjectCheck::Unsupported)?;
-                    InitializerValue::Integer { ty, value: Cow::Owned(value.clone()) }
-                }
+                (ty, ScalarExpression::IndexedRead { place: super::ScalarPlace::Index { .. }, .. })
+                    if fixed_cell_read.is_some() =>
+                    InitializerValue::Integer { ty, value: Cow::Owned(fixed_cell_read.ok_or(ProjectCheck::Unsupported)?.clone()) },
                 #[cfg(feature = "internal-checker")]
                 (_, _) if passive_callable.is_some() =>
                     InitializerValue::Callable(passive_callable.ok_or(ProjectCheck::Unsupported)?),
@@ -5687,7 +5690,7 @@ fn initialized_proof_atom(ty: &ScalarType, value: BigInt) -> Option<InitializerV
 #[cfg(feature = "internal-checker")]
 fn initialized_fixed_array_cell<'a>(
     topology: &ModuleInitializationTopology, storage: &'a HashMap<ByteSpan, InitializerValue<'_>>,
-    expression: OccurrenceOrdinal, index_expression: &ScalarExpression, expected: &ScalarType,
+    expression: OccurrenceOrdinal, index_expression: &ScalarExpression, expected: &ScalarType, generation: usize,
 ) -> Option<&'a BigInt> {
     use super::reference::{OccurrenceEdge, OccurrenceNode, OccurrenceParent};
     let structure = &topology.structure;
@@ -5701,6 +5704,7 @@ fn initialized_fixed_array_cell<'a>(
     let array = storage.get(binding)?;
     let ty = match array {
         InitializerValue::FixedArray { ty, .. } | InitializerValue::PatchedIntegerArray { ty, .. } => *ty,
+        InitializerValue::PassiveAggregate { ty, generation: at, .. } if *at == generation => *ty,
         _ => return None,
     };
     let ScalarType::Array { element, length, .. } = ty else { return None; };
@@ -5727,8 +5731,11 @@ fn initialized_fixed_array_cell<'a>(
     if u64::try_from(index).ok()? >= *length { return None; }
     match array {
         InitializerValue::FixedArray { cells, .. } if u64::try_from(cells.len()).ok()? == *length => cells.get(index),
-        InitializerValue::PatchedIntegerArray { original, updates, .. } => {
-            if let Some(value) = updates.get(&index) { return Some(value); }
+        InitializerValue::PassiveAggregate { value: original, .. }
+        | InitializerValue::PatchedIntegerArray { original, .. } => {
+            if let InitializerValue::PatchedIntegerArray { updates, .. } = array {
+                if let Some(value) = updates.get(&index) { return Some(value); }
+            }
             let mut original = original.as_ref();
             while let PassiveLiteral::Copy(next) = original { original = next; }
             let PassiveLiteral::Array(cells) = original else { return None; };
@@ -9135,6 +9142,19 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             && collection.is_some_and(|(caller,ordered)| caller==&owner.source
                 || completed_namespace_owner(caller,&owner.source,target.0,ordered.visits));
         #[cfg(feature = "internal-checker")]
+        let admitted_ordinary_array = self.can_initialize_ordinary_fixed_arrays()
+            && matches!(expected, ScalarType::Array { .. })
+            && signature.parameters.iter().all(is_integer_type)
+            && collection.is_some_and(|(caller, ordered)| {
+                (caller == &owner.source
+                    || (ordered.visits.and_then(|order| order.get(target.0)) == Some(&InitializationVisit::Completed)
+                        && self.calls.initialization_region(target.0).is_some_and(|region| region.source == owner.source)))
+                    && ordered.startup_site_source == Some(caller)
+                    && ordered.startup_site.is_some_and(|site| std::ptr::eq(&site.topology.structure, structure)
+                        && site.occurrence == call)
+            })
+            && ordinary_fixed_array::has_no_callable_obligations(self.project, self.calls, target).is_some();
+        #[cfg(feature = "internal-checker")]
         let (startup_named, startup_plain_scalar, startup_ranked, startup_cited, startup_wide_rank, plain_unit_root) = if let Some((caller, ordered)) = collection.filter(|(_, ordered)| ordered.failures.borrow().startup_search.is_some()) {
             let effects = ordered.failures.borrow();
             let mut search = effects.startup_search.as_ref().ok_or(ProjectCheck::Unsupported)?.borrow_mut();
@@ -9144,10 +9164,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && matches!(expected, ScalarType::Array { .. })
                 && self.observer.watches_fixed_array(target) && proof_site.is_some()
                 && body.checker_pure_calling_frame();
-            let matches_ordinary_array = pending.is_none() && caller == &owner.source
-                && search.proof_free_scalar_initializers && self.can_initialize_ordinary_fixed_arrays()
-                && matches!(expected, ScalarType::Array { .. })
-                && ordinary_fixed_array::has_no_callable_obligations(self.project, self.calls, target).is_some();
+            let matches_ordinary_array = pending.is_none() && search.proof_free_scalar_initializers && admitted_ordinary_array;
             let qualified_rectangle = caller != &owner.source && search.multi_scalar_bare.contains(&target)
                 && search.allows_qualified_scalar_proof(caller, call, target)
                 && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, expected);
@@ -9280,7 +9297,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 ordinary_qualified && self.completed_namespace_call(caller, owner, target.0, body, signature, expected, ordered.visits)
             };
             if !ACTUAL_STARTUP || (*expected != ScalarType::Unit && !matches_named && !matches_plain_scalar && !matches_ranked && !matches_aggregate && !matches_cited && !matches_ordinary_array)
-                || (caller != &owner.source && !cross_authorized)
+                || (caller != &owner.source && !cross_authorized && !matches_ordinary_array)
                 || ordered.startup_site_source != Some(caller)
                 || !ordered.startup_site.is_some_and(|site|
                     std::ptr::eq(&site.topology.structure, structure) && site.occurrence == call)
@@ -9375,11 +9392,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         let qualified_integer = named_watch.filter(|watch| watch.qualified_leaf
             && watch.literal_leaf.is_none() && !watch.result_pair);
         #[cfg(feature = "internal-checker")]
-        let ordinary_fixed_array = matches!(expected, ScalarType::Array { .. })
-            && self.can_initialize_ordinary_fixed_arrays()
-            && collection.is_some_and(|(caller, ordered)| caller == &owner.source
-                && ordered.startup_site.is_some_and(|site| std::ptr::eq(&site.topology.structure, structure)
-                    && site.occurrence == call));
+        let ordinary_fixed_array = admitted_ordinary_array;
         #[cfg(feature = "internal-checker")]
         let fixed_array = if matches!(expected, ScalarType::Array { .. }) {
             if !self.can_initialize_fixed_arrays()
@@ -9448,7 +9461,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         // Both enrolled scalar proof roles have already checked the
         // exact caller site and completed provider above. The ordinary
         // namespace predicate below deliberately excludes recursive bodies.
-        let capped_scalar_proof_initializer = startup_named || startup_ranked || ordinary_result_vector;
+        let capped_scalar_proof_initializer = startup_named || startup_ranked || ordinary_result_vector || ordinary_fixed_array;
         #[cfg(not(feature = "internal-checker"))]
         let capped_scalar_proof_initializer = false;
         let collection = if let Some((caller_source, collection)) = collection {

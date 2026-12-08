@@ -107,12 +107,7 @@ pub(super) fn has_no_callable_obligations(
             || !body.structure.module_storage_uses.is_empty() || body.structure.blocks.iter().any(|b| b.unsafe_context)
         { return None; }
         if body.call_occurrences.is_empty() {
-            use super::super::reference::CheckerArrayReturn;
-            let [block] = body.structure.blocks.as_slice() else { return None; };
-            let [BlockItem { kind: BlockItemKind::FinalOutput(slot), .. }] = block.items.as_slice()
-                else { return None; };
-            return (slot.output == 0 && matches!(body.structure.checker_array_returns.get(&slot.expression),
-                Some(CheckerArrayReturn::Constructor(_)))).then_some(());
+            return closed_array_leaf(body);
         }
         let site = forwarding_call(body, &out.ty)?;
         let checked = body.checked_call_signatures.get(&site)?;
@@ -120,4 +115,45 @@ pub(super) fn has_no_callable_obligations(
         if child.0 != target.0 { return None; }
         target = child;
     }
+}
+
+
+/// All branches and constructor bindings have typed pure array semantics.
+/// This classifies independently callable roots; actual startup still
+/// executes its selected branch and observes the resulting cells.
+fn closed_array_leaf(body: &FunctionCallSites) -> Option<()> {
+    use super::super::reference::CheckerArrayReturn;
+    let structure = &body.structure;
+    let mut pending = vec![structure.root];
+    let mut seen = HashSet::new();
+    while let Some(block) = pending.pop() {
+        if !seen.insert(block) { return None; }
+        let region = structure.blocks.get(block.0)?;
+        let (last, prefix) = region.items.split_last()?;
+        for item in prefix {
+            let BlockItemKind::Binding(binding) = &item.kind else { return None; };
+            let ([receiver], BindingInitialization::Outputs(outputs)) =
+                (binding.receivers(), &binding.initialization) else { return None; };
+            if receiver.contextual_storage.is_some() || !outputs.secondary.is_empty()
+                || !matches!(receiver.ty, ScalarType::Array { ref element, .. } if is_integer_type(element))
+                || !structure.checker_snapshot_locals.contains_key(&(block, item.position))
+            { return None; }
+        }
+        let BlockItemKind::FinalOutput(slot) = &last.kind else { return None; };
+        if slot.output != 0 { return None; }
+        match structure.checker_array_returns.get(&slot.expression) {
+            Some(CheckerArrayReturn::Constructor(_)) => (),
+            Some(CheckerArrayReturn::Local { constructor }) if structure.checker_snapshot_locals.contains_key(constructor) => (),
+            Some(_) => return None,
+            None => {
+                let ConditionalRegion::Value { condition, then_block, else_block, .. } =
+                    body.conditionals.get(&slot.expression)? else { return None; };
+                if !matches!(structure.checker_branches.get(condition),
+                    Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
+                { return None; }
+                pending.extend([*then_block, *else_block]);
+            }
+        }
+    }
+    (seen.len() == structure.blocks.len()).then_some(())
 }
