@@ -128,6 +128,9 @@ pub(super) fn emit_automatic_return_result<'ctx, 'module>(
     aggregate_type: &ScalarType,
     output: Option<usize>,
 ) -> Result<BasicValueEnum<'ctx>, String> {
+    if state.scalar_value_entry {
+        return Ok(value);
+    }
     let address = value.into_pointer_value();
     if let Some((output, (object, live))) = output.zip(state.storage.named_object_owners.get(&address).copied()) {
         let receipt = state.return_owner_slots.get(&output).copied()
@@ -229,6 +232,29 @@ pub(super) fn emit_return<'ctx, 'module>(
     value: EmitValue<'ctx>,
     outputs: &crate::ScalarOutputSequence,
 ) -> Result<(), String> {
+    if state.scalar_value_entry {
+        let [crate::ScalarOutput { ty: ScalarType::CheckedReference { inner, .. }, .. }] = outputs.outputs.as_slice()
+            else { return Err("private value entry lost its declared scalar result".into()); };
+        let pointer = take_basic(value)?.into_pointer_value();
+        let ty = storage_type(context, inner, state.layouts, state.target_layout)?;
+        let origin = state.builder.get_insert_block().ok_or("missing private scalar result block")?;
+        let function = origin.get_parent().ok_or("missing private scalar result callable")?;
+        let read = context.append_basic_block(function, "scalar_value_read");
+        let collected = context.append_basic_block(function, "scalar_value_collected");
+        let valid = state.builder.build_is_not_null(pointer, "scalar_value_valid").map_err(builder_error)?;
+        state.builder.build_conditional_branch(valid, read, collected).map_err(builder_error)?;
+        state.builder.position_at_end(read);
+        let scalar = state.builder.build_load(ty, pointer, "scalar_value_read").map_err(builder_error)?;
+        state.builder.build_unconditional_branch(collected).map_err(builder_error)?;
+        state.builder.position_at_end(collected);
+        let result = state.builder.build_phi(ty, "scalar_value").map_err(builder_error)?;
+        result.add_incoming(&[(&ty.const_zero(), origin), (&scalar, read)]);
+        let output = function.get_type().get_return_type().ok_or("missing private value return type")?.into_struct_type();
+        let result = state.builder.build_insert_value(output.get_undef(), result.as_basic_value(), 0, "scalar_value_output").map_err(builder_error)?;
+        let result = state.builder.build_insert_value(result, valid, 1, "scalar_value_validity").map_err(builder_error)?;
+        state.builder.build_return(Some(&result)).map_err(builder_error)?;
+        return Ok(());
+    }
     let value = materialize_fresh_return_outputs(context, state, value, outputs)?;
     for (output, slot) in &state.return_owner_slots {
         let owned = state

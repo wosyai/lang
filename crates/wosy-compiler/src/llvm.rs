@@ -298,6 +298,10 @@ struct EmitState<'ctx, 'module> {
     initializer_aggregate: Option<aggregate_transfer::InitializerEmitter<'ctx, 'module>>,
     initializer_nodes: Option<&'module InitializerCallNodes<'module>>,
     body_call_nodes: Option<&'module CallableBodyCallNodes<'module>>,
+    scalar_value_entry: bool,
+    scalar_value_forward: Option<(usize, FunctionValue<'ctx>)>,
+    scalar_value_startup: Option<&'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>>,
+    scalar_value_initializer: Option<&'module BTreeMap<usize, FunctionValue<'ctx>>>,
     lexical_entries: Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>,
     capture_lifetimes: Option<closure_lifetimes::CaptureLifetimes<'ctx, 'module>>,
 
@@ -1600,6 +1604,32 @@ fn emit_project_llvm<'a>(
         "main".into(),
         module.add_function("main", context.i32_type().fn_type(&[], false), None),
     );
+    let mut value_entries = BTreeMap::new();
+    for (ordinal, function, name, item, arm) in definitions.iter().map(|(ordinal, _, function, _, name, item, arm)| {
+        (*ordinal, *function, name, *item, *arm)
+    }).chain(project_specializations.iter().chain(&project_overloads).map(|(ordinal, _, function, _, name, item, arm)| {
+        (*ordinal, function.as_ref(), name, *item, *arm)
+    })) {
+        let key = (ordinal, item, arm);
+        if !aggregates.scalar_values.bodies.contains_key(&key) || value_entries.contains_key(&key) {
+            continue;
+        }
+        let ScalarType::Callable { parameters, outputs } = &function.signature else { unreachable!() };
+        let [crate::ScalarOutput { ty: ScalarType::CheckedReference { inner, .. }, .. }] = outputs.outputs.as_slice()
+            else { return Err("proved value entry lost its scalar return".into()); };
+        let scalar = basic_type(&context, inner, target_layout)?;
+        let ty = context.struct_type(&[scalar, context.bool_type().into()], false);
+        let operands = parameters.iter().map(|parameter| authored_parameter_type(&context, parameter, target_layout, &layouts).map(Into::into))
+            .collect::<Result<Vec<BasicMetadataTypeEnum>, String>>()?;
+        let entry = module.add_function(&format!("{name}__scalar_value"), ty.fn_type(&operands, false), Some(Linkage::Internal));
+        value_entries.insert(key, entry);
+    }
+    let startup_scalar_values = aggregates.scalar_values.startup_calls.iter().map(|(source, calls)| {
+        let entries = calls.iter().map(|(call, key)| value_entries.get(key).copied()
+            .map(|entry| (*call, entry)).ok_or("proved initializer call has no private value entry"))
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        Ok((source.clone(), entries))
+    }).collect::<Result<HashMap<_, _>, &'static str>>()?;
     let mut runtime_array_results = BTreeMap::new();
     let mut dynamic_owner_outputs = BTreeMap::new();
     for (_, _, function, cfg, name, _, _) in &definitions {
@@ -1684,6 +1714,7 @@ fn emit_project_llvm<'a>(
         emit_project_function(
             prepared_render,
             aggregates.body(ordinal, item, arm),
+            None,
             &context,
             &builder,
             &functions,
@@ -1712,11 +1743,25 @@ fn emit_project_llvm<'a>(
             &layouts,
             target_layout,
         )?;
+        if let Some(&entry) = value_entries.get(&(ordinal, item, arm)) {
+            let plan = &aggregates.scalar_values.bodies[&(ordinal, item, arm)];
+            let forwarding = plan.forward.map(|(call, key)| (call, value_entries[&key]));
+            emit_project_function(
+                prepared_render, None, Some((entry, forwarding)),
+                &context, &builder, &functions, &call_targets, &signatures,
+                &runtime_array_results, &dynamic_owner_outputs, function.into(),
+                substitutions_by_symbol.get(name), cfg, nodes.as_ref(),
+                None, None, None, &initializer_symbols, source_module, &modules,
+                &globals, &names, &names.scopes[ordered_positions[ordinal]], name,
+                &module, &all_structs, &layouts, target_layout,
+            )?;
+        }
         if let Some(prepared) = lexical {
             for child in &prepared.bodies {
                 let child_name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
                 emit_project_function(
                     prepared_render,
+                    None,
                     None,
                     &context,
                     &builder,
@@ -1770,7 +1815,7 @@ fn emit_project_llvm<'a>(
         for child in &prepared.bodies {
             let name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             emit_project_function(
-                prepared_render, None, &context, &builder, &functions, &call_targets,
+                prepared_render, None, None, &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(&child.input),
                 Some(&child.entries),
@@ -1786,6 +1831,7 @@ fn emit_project_llvm<'a>(
         !exports.is_empty(),
         uses_owned_capture_runtime.then(|| (&startup_promotions, &modules[0].source)),
         &startup_entries,
+        &startup_scalar_values,
         &aggregates,
         &context,
         &builder,
@@ -3373,6 +3419,10 @@ fn emit_function<'ctx, 'module>(
         initializer_nodes: None,
         body_call_nodes,
         lexical_entries,
+        scalar_value_entry: false,
+        scalar_value_forward: None,
+        scalar_value_startup: None,
+        scalar_value_initializer: None,
         capture_lifetimes,
 
         initializer_symbols: Some(initializer_symbols),
@@ -3607,6 +3657,10 @@ fn emit_main<'ctx, 'module>(
         initializer_nodes,
         body_call_nodes: None,
         lexical_entries,
+        scalar_value_entry: false,
+        scalar_value_forward: None,
+        scalar_value_startup: None,
+        scalar_value_initializer: None,
         capture_lifetimes,
 
         initializer_symbols: Some(initializer_symbols),
@@ -3742,6 +3796,7 @@ fn emit_main<'ctx, 'module>(
 fn emit_project_function<'ctx, 'module>(
     prepared_render: bool,
     aggregate_plan: Option<&'module crate::scalar::ClosedBody>,
+    value_entry: Option<(FunctionValue<'ctx>, Option<(usize, FunctionValue<'ctx>)>)>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
     functions: &'ctx BTreeMap<String, FunctionValue<'ctx>>,
@@ -3774,10 +3829,10 @@ fn emit_project_function<'ctx, 'module>(
         Cow::Borrowed(function.signature)
     };
     let function = EmissionBody { signature: &emitted_signature, ..function };
-    let value = match lexical_frame {
+    let value = if let Some((entry, _)) = value_entry { entry } else { match lexical_frame {
         Some(frame) => frame.entry,
         None => *functions.get(name).ok_or_else(|| format!("unknown LLVM function {name}"))?,
-    };
+    }};
     let entry = context.append_basic_block(value, "entry");
     builder.position_at_end(entry);
     let (fresh_return_outputs, branch_return_outputs) =
@@ -3801,6 +3856,10 @@ fn emit_project_function<'ctx, 'module>(
         initializer_nodes: None,
         body_call_nodes,
         lexical_entries,
+        scalar_value_entry: value_entry.is_some(),
+        scalar_value_forward: value_entry.and_then(|(_, forward)| forward),
+        scalar_value_startup: None,
+        scalar_value_initializer: None,
         capture_lifetimes,
 
         initializer_symbols: Some(initializer_symbols),
@@ -3877,7 +3936,7 @@ fn emit_project_function<'ctx, 'module>(
         if aggregate_plan.is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
             owner_outputs.insert(0);
         }
-        for (position, output) in owner_outputs.into_iter().enumerate() {
+        for (position, output) in owner_outputs.into_iter().filter(|_| value_entry.is_none()).enumerate() {
             let slot = value
                 .get_nth_param((parameters.len() + position) as u32)
                 .ok_or_else(|| format!("missing mixed-return owner slot {output}"))?
@@ -4018,6 +4077,7 @@ fn emit_project_main<'ctx, 'module>(
     keep_exported_globals: bool,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
+    scalar_value_startup: &'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>,
     aggregates: &'module crate::scalar::ClosedAggregates,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
@@ -4061,6 +4121,10 @@ fn emit_project_main<'ctx, 'module>(
         initializer_nodes: None,
         body_call_nodes: None,
         lexical_entries: None,
+        scalar_value_entry: false,
+        scalar_value_forward: None,
+        scalar_value_startup: Some(scalar_value_startup),
+        scalar_value_initializer: None,
         capture_lifetimes,
 
         initializer_symbols: Some(initializer_symbols),
@@ -4226,6 +4290,8 @@ fn initialize_project_module<'ctx, 'module>(
     let previous_aggregate = std::mem::replace(&mut state.initializer_aggregate,
         aggregates.initializer(&module.source).map(aggregate_transfer::InitializerEmitter::new));
     let previous_nodes = state.initializer_nodes;
+    let previous_scalar_values = state.scalar_value_initializer;
+    state.scalar_value_initializer = state.scalar_value_startup.and_then(|rules| rules.get(&module.source));
     state.initializer_nodes = initializer_nodes.map(|nodes| &nodes[position]);
     let previous_entries = std::mem::replace(&mut state.lexical_entries, startup_entries[position]);
     let previous_declaring = state.capture_lifetimes.as_mut()
@@ -4341,6 +4407,7 @@ fn initialize_project_module<'ctx, 'module>(
     aggregate_transfer::finish_initializer(state)?;
     state.initializer_aggregate = previous_aggregate;
     state.initializer_nodes = previous_nodes;
+    state.scalar_value_initializer = previous_scalar_values;
     state.lexical_entries = previous_entries;
     if let (Some(previous), Some(lifetime)) = (previous_declaring, state.capture_lifetimes.as_mut()) {
         lifetime.restore_initializer(previous);

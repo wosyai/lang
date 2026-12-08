@@ -969,3 +969,59 @@ fn literal_left_float_comparison_uses_typed_operand_in_unit_condition() {
         }
     }
 }
+
+#[test]
+fn closed_scalar_startup_produces_value_and_validity_but_keeps_addressable_calls() {
+    let user = source("workbench", "src/parse_result.w");
+    let library = source("parsekit", "src/library.w");
+    let code = r#"%%start
+*u8(bool) make = fn(present) {
+    u8 value = 7;
+    *u8 result = null;
+    if (present) { result = &value; };
+    result
+};
+*u8(bool) forward = fn(present) { make(present) };
+unit(*u8) inspect_address = fn(value) { value; };
+%%end"#;
+    let startup = r#"%%start
+parsekit = namespace parsekit "library.w";
+*u8 read_only = parsekit.forward(true);
+bool exists = read_only != null;
+u8 observed = if (read_only != null) { *read_only } else { 0 };
+*u8 addressable = parsekit.forward(true);
+parsekit.inspect_address(addressable);
+%%end"#;
+    for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_scalar_project(
+            vec![
+                (declarations(&user, startup), vec![namespace("parsekit", &library)]),
+                (declarations(&library, code), Vec::new()),
+            ],
+            vec![user.clone(), library.clone()],
+            ScalarPreparationInputs { target_layout },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        let ir = emit_scalar_build_project_llvm(&build).unwrap().to_text();
+        let ctx = Context::create();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "nullable-scalar");
+        let module = ctx.create_module_from_ir(buffer).unwrap();
+        module.verify().unwrap();
+        let producer = function_with_suffix(&module, "make");
+        let forwarder = function_with_suffix(&module, "forward");
+        let producer_value = format!("{producer}__scalar_value");
+        let forwarder_value = format!("{forwarder}__scalar_value");
+        for name in [&producer_value, &forwarder_value] {
+            let entry = module.get_function(name).unwrap_or_else(|| panic!("missing private value entry {name}"));
+            assert_eq!(entry.get_linkage(), inkwell::module::Linkage::Internal);
+            assert_eq!(entry.get_type().get_return_type().unwrap().into_struct_type().count_fields(), 2);
+            assert!(!call_targets(&module, name).iter().flatten().any(|target| target == "__wosy_core_alloc"), "{ir}");
+        }
+        assert!(direct_calls(&module, &forwarder_value).contains(&producer_value));
+        let calls = direct_calls(&module, "main");
+        assert_eq!(calls.iter().filter(|callee| *callee == &forwarder_value).count(), 1);
+        assert_eq!(calls.iter().filter(|callee| *callee == &forwarder).count(), 1);
+        assert!(direct_calls(&module, &producer).iter().any(|target| target == "__wosy_core_alloc"));
+    }
+}

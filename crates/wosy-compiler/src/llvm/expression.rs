@@ -301,6 +301,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
                         context,
                         state,
                         target,
+                        expression,
                         *span,
                         receiver.as_deref(),
                         name,
@@ -763,6 +764,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                         context,
                         state,
                         target,
+                        expression,
                         *span,
                         receiver.as_deref(),
                         name,
@@ -1084,6 +1086,7 @@ fn emit_prepared_call<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     selected: &PreparedCall<'_>,
+    expression: &ScalarExpression,
     span: wosy_syntax::ByteSpan,
     receiver: Option<&str>,
     name: &str,
@@ -1133,7 +1136,18 @@ fn emit_prepared_call<'ctx, 'module>(
         return Err(state.missing_prepared_signature(target));
     };
     let values = emit_contextual_arguments(context, state, arguments, parameters, project)?;
-    let result = emit_call_values(context, state, target, values.values)?;
+    let specialized = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
+        .and_then(|ordinal| state.scalar_value_forward.filter(|(call, _)| *call == ordinal).map(|(_, entry)| entry))
+        .or_else(|| {
+            let allowed = state.scalar_value_initializer?;
+            let (ordinal, _) = state.initializer_nodes?.bound_call(expression).ok()?;
+            allowed.get(&ordinal).copied()
+        });
+    let result = if let Some(entry) = specialized {
+        emit_private_scalar_value_call(context, state, target, entry, values.values)?
+    } else {
+        emit_call_values(context, state, target, values.values)?
+    };
     release_argument_frame_roots(state, values.roots)?;
     Ok(result)
 }
@@ -2967,6 +2981,40 @@ fn float_conversion_source_type(
     };
     ty.filter(|ty| integer_width(ty).is_some() || is_float_type(ty))
         .ok_or_else(|| "core float conversion has an unknown source type".to_owned())
+}
+
+fn emit_private_scalar_value_call<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    target: &str,
+    entry: inkwell::values::FunctionValue<'ctx>,
+    values: Vec<EmitValue<'ctx>>,
+) -> Result<EmitValue<'ctx>, String> {
+    let Some(ScalarType::Callable { outputs, .. }) = state.signatures.get(target) else {
+        return Err("missing checked scalar call contract".into());
+    };
+    let [crate::ScalarOutput { ty: ScalarType::CheckedReference { inner, .. }, .. }] = outputs.outputs.as_slice()
+        else { return Err("proved private result lost its checked scalar type".into()); };
+    let arguments = values.into_iter().map(|value| match value {
+        EmitValue::Basic(value) => Ok(BasicMetadataValueEnum::from(value)),
+        _ => Err("invalid private scalar call argument".to_owned()),
+    }).collect::<Result<Vec<_>, _>>()?;
+    let returned = state.builder.build_call(entry, &arguments, "scalar_value_call")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("private scalar call returned no value")?.into_struct_value();
+    let scalar = state.builder.build_extract_value(returned, 0, "scalar_value").map_err(builder_error)?;
+    let valid = state.builder.build_extract_value(returned, 1, "scalar_value_valid").map_err(builder_error)?.into_int_value();
+    // Bridge the existing pointer-typed emitter using caller stack storage.
+    // The occurrence proof excludes everything other than a read or null test.
+    let slot = entry_storage_alloca(context, state, inner, "scalar_value_storage")?;
+    state.builder.build_store(slot, scalar).map_err(builder_error)?;
+    let pointer = state.builder.build_select(valid, slot, slot.get_type().const_null(), "scalar_value_reference")
+        .map_err(builder_error)?;
+    state.call_owner_flags.clear();
+    state.call_release_receipts.clear();
+    // A private value result never owns dynamically allocated storage in the caller.
+    state.call_owner_flags.insert(0, context.bool_type().const_zero());
+    Ok(EmitValue::Basic(pointer))
 }
 
 fn emit_call_values<'ctx, 'module>(

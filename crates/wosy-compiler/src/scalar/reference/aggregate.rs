@@ -1402,10 +1402,22 @@ pub(crate) struct ClosedInitializer {
     pub(crate) inputs: HashMap<usize, ClosedInitializerInput>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ScalarValueEntry {
+    pub(crate) forward: Option<(usize, BodyKey)>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ScalarValueEntries {
+    pub(crate) bodies: BTreeMap<BodyKey, ScalarValueEntry>,
+    pub(crate) startup_calls: HashMap<SourceIdentity, BTreeMap<usize, BodyKey>>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ClosedAggregates {
     bodies: BTreeMap<BodyKey, ClosedBody>,
     initializers: HashMap<SourceIdentity, ClosedInitializer>,
+    pub(crate) scalar_values: ScalarValueEntries,
 }
 
 impl ClosedAggregates {
@@ -2478,6 +2490,113 @@ impl OrdinaryCohorts {
         }
     }
 }
+
+// Admit private value entries only from exact, identity-blind startup uses.
+// The normal reference-ABI entries remain available for all other calls.
+fn index_callable_storage<'a>(sites: &'a FunctionCallSites, storage: &mut HashSet<&'a SourceSpan>) {
+    storage.extend(sites.structure.module_checked_scalar_uses.keys());
+    for nested in sites.closure_bodies.values() {
+        index_callable_storage(nested, storage);
+    }
+}
+
+fn scalar_value_entries<'a>(
+    result: &mut ClosedAggregates,
+    reservations: &AggregateReservations,
+    module_at: &impl Fn(usize) -> Option<ModuleInput<'a>>,
+    declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
+    bodies: &BTreeMap<BodyKey, Body<'a>>,
+    mut escaped_storage: HashSet<&'a SourceSpan>,
+    initializers: impl Iterator<Item = &'a ModuleInitializationRegion> + Clone,
+) {
+    fn entry(
+        root: BodyKey,
+        bodies: &BTreeMap<BodyKey, Body<'_>>,
+        declarations: &HashMap<(&SourceIdentity, ByteSpan), (usize, usize)>,
+        plans: &BTreeMap<BodyKey, ClosedBody>,
+    ) -> Option<Vec<(BodyKey, ScalarValueEntry)>> {
+        let mut current = root;
+        let mut path = Vec::new();
+        let mut seen = BTreeSet::new();
+        loop {
+            if !seen.insert(current) || plans.contains_key(&current) { return None; }
+            let body = bodies.get(&current)?;
+            if !body.is_monomorphic || !body.sites.closure_bodies.is_empty()
+                || !checked_scalar_output(&body.sites.boundary.root_outputs)
+                || !body.cfg.regional_return_pairs.is_empty()
+                || !body.cfg.regional_borrowed_returns.is_empty()
+            { return None; }
+            if body.facts.is_some_and(|facts| facts.independent_checked_result) {
+                if !body.cfg.nominal_qualified_owners.is_empty() { return None; }
+                path.push((current, ScalarValueEntry { forward: None }));
+                return Some(path);
+            }
+            let mut returns = body.cfg.points.iter().filter_map(|point| match point.kind {
+                CfgPointKind::ReturnOutput { output: 0, checked: true, value_point } => Some(value_point),
+                _ => None,
+            });
+            let value = returns.next()?;
+            if returns.next().is_some() { return None; }
+            let point = body.cfg.points.get(value.0)?;
+            let callee = target_body(declarations, body.cfg, value)?;
+            if bodies.get(&callee)?.sites.boundary.root_outputs != body.sites.boundary.root_outputs {
+                return None;
+            }
+            let mut occurrences = body.sites.call_occurrences.iter().filter(|call| {
+                body.sites.occurrences[call.ordinal.0].span == point.source_span.range
+            });
+            let call = occurrences.next()?.ordinal.0;
+            if occurrences.next().is_some() { return None; }
+            path.push((current, ScalarValueEntry { forward: Some((call, callee)) }));
+            current = callee;
+        }
+    }
+
+    // A startup-only representation is not allowed if even one other execution
+    // context can observe the binding. Index those uses once for the project.
+    for region in initializers.clone() {
+        let ModuleInitializationDetail::Occurrences(topology) = &region.detail else { return; };
+        escaped_storage.extend(topology.structure.module_checked_scalar_uses.keys()
+            .filter(|key| key.source != region.source));
+        for sites in topology.lexical_calls.values() {
+            index_callable_storage(sites, &mut escaped_storage);
+        }
+    }
+    let mut known_roots = BTreeMap::new();
+    for region in initializers {
+        let ModuleInitializationDetail::Occurrences(topology) = &region.detail else { continue; };
+        let Some(module) = reservations.modules.iter().filter_map(|&index| module_at(index))
+            .find(|module| module.source == &region.source) else { continue; };
+        for step in &region.steps {
+            let Some(ScalarItem::Binding(binding)) = module.items.get(step.item) else { continue; };
+            let [receiver] = binding.receivers.as_slice() else { continue; };
+            if binding.is_allocation || receiver.allocator.is_some()
+                || !matches!(&receiver.ty, ScalarType::CheckedReference {
+                    mutability: ScalarReferenceMutability::Shared, inner
+                } if ordinary_value(inner))
+            { continue; }
+            let storage = SourceSpan::new(region.source.clone(), receiver.name_span);
+            let Some(uses) = topology.structure.module_checked_scalar_uses.get(&storage) else { continue; };
+            if uses.is_empty() || uses.iter().any(|(ordinal, role)| *role != ModuleStorageRole::Read
+                || !topology.structure.checked_scalar_value_observations.contains(ordinal))
+                || escaped_storage.contains(&storage)
+            { continue; }
+            let Some(OccurrenceNode::Expression(call)) = topology.structure.edges.get(&(
+                OccurrenceParent::Block(topology.structure.root),
+                OccurrenceEdge::BindingRoot { item: step.item, output: 0 },
+            )) else { continue; };
+            let Some(target) = topology.call_targets.get(call).and_then(|target| initializer_target(declarations, target))
+            else { continue; };
+            if !*known_roots.entry(target).or_insert_with(|| {
+                let Some(path) = entry(target, bodies, declarations, &result.bodies) else { return false; };
+                result.scalar_values.bodies.extend(path);
+                true
+            }) { continue; }
+            result.scalar_values.startup_calls.entry(region.source.clone()).or_default().insert(call.0, target);
+        }
+    }
+}
+
 fn closed_aggregates<'a>(
     reservations: &AggregateReservations,
     module_at: impl Fn(usize) -> Option<ModuleInput<'a>>,
@@ -2486,6 +2605,8 @@ fn closed_aggregates<'a>(
 ) -> Result<ClosedAggregates, String> {
     let mut ordinary = OrdinaryCohorts::default();
     let mut bodies = BTreeMap::new();
+    let mut scalar_bodies = BTreeMap::new();
+    let mut scalar_callable_storage = HashSet::new();
     let mut declarations = HashMap::new();
     let mut storage_uses = HashMap::<&SourceSpan, usize>::new();
     for (&key @ (module, item, arm), &is_monomorphic) in &reservations.bodies {
@@ -2497,6 +2618,7 @@ fn closed_aggregates<'a>(
             .ok_or_else(|| format!("missing emitted aggregate callable instance {key:?}"))?;
         let sites = input.calls.function_body(item, arm)
             .ok_or_else(|| format!("missing emitted aggregate call scope {key:?}"))?;
+        index_callable_storage(sites, &mut scalar_callable_storage);
         let (facts, cfg) = result_at(key, body)
             .ok_or_else(|| format!("missing emitted aggregate result {key:?}"))?;
         declarations.insert((input.source, function.name_span), (module, item));
@@ -2505,6 +2627,12 @@ fn closed_aggregates<'a>(
         );
         for (storage, uses) in &sites.structure.module_storage_uses {
             *storage_uses.entry(storage).or_default() += uses.len();
+        }
+        if checked_scalar_output(&sites.boundary.root_outputs) {
+            scalar_bodies.insert(key, Body {
+                facts, cfg, sites, source: input.source, is_monomorphic,
+                supports_input_result: false,
+            });
         }
         if facts.is_some_and(AggregateFlowResult::has_observations)
             || !sites.callable_escapes.is_empty() {
@@ -2746,7 +2874,7 @@ fn closed_aggregates<'a>(
                 )? {
                     Some((consumer, CheckedBackingIncoming::Sink(install))) => Some((consumer, install, None)),
                     Some((wrapper, CheckedBackingIncoming::Wrapper(ordinal))) => match closed_checked_backing_consumer(
-                        reservations, &module_at, &bodies, &declarations, initializers, wrapper,
+                        reservations, &module_at, &bodies, &declarations, initializers.clone(), wrapper,
                     )? {
                         Some((consumer, CheckedBackingIncoming::Sink(install))) if consumer != producer =>
                             Some((consumer, install, Some((wrapper, ordinal)))),
@@ -2766,11 +2894,12 @@ fn closed_aggregates<'a>(
             }
         }
         ordinary.install(&module_at, &mut result);
+        scalar_value_entries(&mut result, reservations, &module_at, &declarations, &scalar_bodies, scalar_callable_storage, initializers);
         return Ok(result);
     }
     let mut initializer_uses = Vec::new();
     let mut initializer_escapes = Vec::new();
-    for region in initializers {
+    for region in initializers.clone() {
         let ModuleInitializationDetail::Occurrences(topology) = &region.detail else {
             return Err(format!("cannot close aggregate ownership across initializer in {:?}", region.source));
         };
@@ -3205,6 +3334,7 @@ fn closed_aggregates<'a>(
         result.initializers = initializer_plans;
     }
     ordinary.install(&module_at, &mut result);
+    scalar_value_entries(&mut result, reservations, &module_at, &declarations, &scalar_bodies, scalar_callable_storage, initializers);
     Ok(result)
 }
 
