@@ -18010,8 +18010,19 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
             };
             matches!(body.structure.checker_branches.get(condition),
                 Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
-                || body.structure.checker_ordinary_booleans.get(condition)
-                    .is_some_and(super::checker_flow::call_free_history_boolean)
+                || body.structure.checker_ordinary_booleans.get(condition).is_some_and(|tree| {
+                    if super::checker_flow::call_free_history_boolean(tree) { return true; }
+                    use super::reference::CheckerOrdinaryBoolean as Boolean;
+                    let mut atom = tree;
+                    while let Boolean::Not(next) = atom { atom = next; }
+                    let Boolean::Binding(binding) = atom else { return false; };
+                    // A previously received Bool is a normal typed branch input.
+                    // Execution must still install the authored group receipt
+                    // before the cursor can read this lexical identity.
+                    body.structure.checker_integer_call_groups.values().any(|group|
+                        group.bindings.iter().any(|(candidate,ty)|
+                            candidate==binding && *ty==ScalarType::Bool))
+                })
                 || (actual && (super::checker_flow::exact_startup_ordinary_atom(&body.structure, *condition)
                     || body.structure.checker_ordinary_call_guards.contains_key(condition)))
         })
