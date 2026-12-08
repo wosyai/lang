@@ -1182,5 +1182,15 @@ u8(Cell) finish = fn(item) {
     results.extend(check_source(cli, target, "imported nominal moves and explicit retirement",
                                 imported_owner_main, modules={"model.w": imported_owner_model})
                    for target in ("host", "wasi"))
+    for target in ("host", "wasi"):
+        for name, tail in (
+            ("borrow a guarded nested linear record", "*Holder view = &h; (*view).cell.value + (*view).other"),
+            ("move a guarded nested linear record", "Holder moved = h; moved.cell.value + moved.other"),
+        ):
+            source = """
+Holder h =? { .cell = { .value = 3; }; .other = 6; };
+if (&h == null) { 0 } else { TAIL }
+""".replace("TAIL", tail)
+            results.append(check(cli, target, name, source, (9, 9)))
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)

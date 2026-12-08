@@ -3480,7 +3480,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 if ordinary.is_some() && calls.structure.callful_struct_literals.contains(&ordinal)
                     && super::has_inline_aggregate_field(fields)
                 {
-                    if let Some(leaves) = self.inline_aggregate_leaves(expression, ordinal, false) {
+                    if let Some(leaves) = self.inline_aggregate_leaves(expression, ordinal, false, false) {
                         for (value, ordinal, ty) in leaves {
                             self.scalar_aggregate_member(value, scope, ordinal, Some(ty), false, &mut ordinary)?;
                         }
@@ -5759,7 +5759,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
     }
 
     fn inline_aggregate_leaves<'expr>(
-        &self, root: &'expr ScalarExpression, root_ordinal: OccurrenceOrdinal, root_must_copy: bool,
+        &self, root: &'expr ScalarExpression, root_ordinal: OccurrenceOrdinal, root_must_copy: bool, fresh_guarded: bool,
     ) -> Option<Vec<(&'expr ScalarExpression, OccurrenceOrdinal, &'a ScalarType)>> {
         let sites = self.call_sites;
         let types = &sites.structure.checked_types;
@@ -5770,7 +5770,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let parent = OccurrenceParent::Expression(ordinal);
             match (ty, value) {
                 (ScalarType::Struct(id), ScalarExpression::StructLiteral { fields, .. })
-                    if (ordinal == root_ordinal && !root_must_copy)
+                    if fresh_guarded || (ordinal == root_ordinal && !root_must_copy)
                         || sites.structure.copy_struct_literals.contains(&ordinal) =>
                 {
                     for (position, field) in fields.iter().enumerate().rev() {
@@ -5801,7 +5801,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
     fn guarded_inline_member(
         &mut self, value: &ScalarExpression, scope: ReferenceScopeId, ordinal: OccurrenceOrdinal,
     ) -> Result<(), ReferenceAnalysisError> {
-        let leaves = self.inline_aggregate_leaves(value, ordinal, true).ok_or_else(||
+        let leaves = self.inline_aggregate_leaves(value, ordinal, false, true).ok_or_else(||
             self.missing_context(expression_span(value), ReferenceAnalysisErrorReason::UnprovedFallibleCallInitializer))?;
         let mut no_ordinary = None;
         for (value, ordinal, ty) in leaves {
@@ -7808,7 +7808,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             let inline_record_literal = matches!(&receiver.ty, ScalarType::Struct(_))
                 && matches!(primary, ScalarExpression::StructLiteral { .. })
                 && calls.structure.checked_types.expressions.get(&primary_ordinal) == Some(&receiver.ty)
-                && self.inline_aggregate_leaves(primary, primary_ordinal, false).is_some();
+                && self.inline_aggregate_leaves(primary, primary_ordinal, false, false).is_some();
             self.proof_points.fallible_allocation_bindings.get_or_insert_with(HashMap::new).insert(
                 id.clone(), super::control::GuardedAllocationBinding {
                     scope, ty: receiver.ty.clone(), whole_copy,

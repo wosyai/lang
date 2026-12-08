@@ -7132,19 +7132,18 @@ fn guarded_inline_struct_literal<'a>(
     structure: &impl Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
     scope: &BTreeMap<String, ScalarType>,
 ) -> bool {
-    let mut pending = vec![(id, fields, false)];
-    while let Some((id, fields, nested)) = pending.pop() {
+    let mut pending = vec![(id, fields)];
+    while let Some((id, fields)) = pending.pop() {
         let Some(structure) = structure(id) else { return false; };
-        if fields.is_empty() || structure.fields.is_empty()
-            || (nested && structure.copy_policy != CopyPolicy::Copy)
-        { return false; }
+        // Nested literals construct fresh inline storage; they do not copy an existing owner.
+        if fields.is_empty() || structure.fields.is_empty() { return false; }
         let member_types = structure.fields.iter().map(|field| (field.name.as_str(), &field.ty))
             .collect::<BTreeMap<_, _>>();
         for field in fields {
             let Some(ty) = member_types.get(field.name.as_str()).copied() else { return false; };
             match (ty, &field.value) {
                 (ScalarType::Struct(inner), ScalarExpression::StructLiteral { fields, .. }) =>
-                    pending.push((inner, fields, true)),
+                    pending.push((inner, fields)),
                 (ScalarType::Array { element, length, .. }, ScalarExpression::ArrayLiteral { elements, .. })
                     if matches!(element.as_ref(), ScalarType::U64 | ScalarType::I32)
                         && *length != 0 && *length == elements.len() as u64 =>
