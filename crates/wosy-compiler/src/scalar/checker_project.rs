@@ -12287,12 +12287,33 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
             self.record(proof, function, source, effects.records.len(), failure, None)?;
         } else {
             let ActualCallResult::PartitionedInteger(pieces) = returned else { return Err(ProjectCheck::Unsupported); };
+            // The author's bound still applies only under its own guard.
+            // A separately verified complete boundary can expose actual
+            // returning partitions outside that guard, not the bound itself.
+            let complete = if full.is_subset_of(&domain) { None } else {
+                let mut unconstrained = OrderedFailures::default();
+                match capture_named_calling_partitions(target, body, source, &mut unconstrained,
+                    runtime, full.clone(), true)
+                {
+                    Ok((returned @ ActualCallResult::PartitionedInteger(_), false, reached))
+                        if unconstrained.records.is_empty()
+                            && reached.iter().all(|&(module, item)|
+                                runtime.calls.function_body(module,item,None).is_some_and(summary_elision_safe))
+                            && covers_all_partitioned_call_inputs(&returned,&full,&mut work)==Some(true) =>
+                    {
+                        let ActualCallResult::PartitionedInteger(pieces)=returned else {unreachable!()};
+                        Some((pieces,reached))
+                    }
+                    _=>None,
+                }
+            };
+            let (pieces,dependencies,guards)=if let Some((complete,reached))=complete {
+                (complete,reached,Vec::new())
+            } else { (pieces,dependencies,proof.guard.comparisons.clone()) };
             self.equalities.insert(VerifiedSymbolicSummary {
                 target, canonical_target: issuer.canonical_target, layout: issuer.layout, body: issuer.body,
                 result: VerifiedSymbolicResult::UnaryPartitions(pieces),
-                guards: VerifiedSymbolicGuards::Partitioned {
-                    guards: proof.guard.comparisons.clone(), _dependency_definitions: dependencies,
-                },
+                guards: VerifiedSymbolicGuards::Partitioned { guards, _dependency_definitions: dependencies },
             });
         }
         Ok(Some(true))
@@ -20841,7 +20862,7 @@ fn run_private_named_after_startup(
         }
     }
     let exact_integer_catalog = arrays.is_empty() && plans.iter().any(|plan|
-        plan.typed.body.boundary.parameters.len()==2
+        matches!(plan.typed.body.boundary.parameters.as_slice(),[_]|[_,_])
             && !plan.typed.body.structure.checker_integer_call_locals.is_empty())
         && plans.iter().all(|plan| is_integer_type(plan.typed.result_type)
             && plan.typed.body.boundary.parameters.iter().all(|parameter|is_integer_type(&parameter.ty))
@@ -50554,7 +50575,11 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         let wrong_goal = program.replace("ensures (out <= 7)", "ensures (out < 7)");
         let reached_only = program.replace("%%end", "u8 startup = producer(8); %%end");
         let effectful = program.replace("if (value < 5)", &format!("core.require(false, {OUTPUT}); if (value < 5)"));
-        for (label, closed) in [("guard", bad_guard), ("literal", bad_literal), ("false proof", wrong_goal),
+        for (label, closed) in [("wider input", bad_guard), ("literal outside the bound's guard", bad_literal)] {
+            let report = run(&closed, package).unwrap_or_else(|error|panic!("{label}: {error:?}"));
+            assert!(report.active && report.symbolic_diagnostic.is_none() && report.directives.is_empty(),"{label}");
+        }
+        for (label, closed) in [("false proof", wrong_goal),
             ("actual context cannot certify symbolic imports", reached_only), ("effectful subcall", effectful)]
         {
             assert!(matches!(run(&closed, package), Err(ProjectCheck::Unsupported)), "{label}");

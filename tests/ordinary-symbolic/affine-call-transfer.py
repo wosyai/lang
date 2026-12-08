@@ -1200,7 +1200,7 @@ cases.extend([
     ("exact-startup-finite-ordinary-zero-divisor-refused",finite_scalar_zero,2,b"unsupported analysis"),
     ("exact-startup-finite-ordinary-overflow-refused",finite_scalar_zero.replace("42 / entry","entry * 2").replace("check(0)","check(100)"),2,b"unsupported analysis"),
     ("finite-ordinary-accepts-sixty-four-atoms",finite_scalar_width,0,b""),
-    ("finite-ordinary-refuses-sixty-five-atoms",finite_scalar_width.replace("entry <= 63","entry <= 64"),2,b"unsupported analysis"),
+    ("finite-ordinary-identity-does-not-enumerate",finite_scalar_width.replace("entry <= 63","entry <= 255"),0,b""),
 ])
 conditional_binding_symbolic = f"""%%start
     unit(i8) check = fn(input) {{
@@ -2539,10 +2539,10 @@ cases.extend([
     ("ordinary-unary-bounded-summary-proved", bounded_summary_consumer, 0, b""),
     ("ordinary-unary-bounded-summary-refutes-consumer", bounded_summary_consumer.replace("observed == 3", "observed != 3"),
         54, b"REAL-DEPENDENT-RETURN"),
-    ("ordinary-unary-bounded-summary-refuses-guard", bounded_summary_consumer.replace("input <= 10", "input <= 11"),
-        2, b"unsupported analysis"),
-    ("ordinary-unary-bounded-summary-refuses-literal", bounded_summary_consumer.replace("producer(8)", "producer(11)"),
-        2, b"unsupported analysis"),
+    ("ordinary-unary-bounded-summary-proves-larger-input", bounded_summary_consumer.replace("input <= 10", "input <= 11"),
+        0, b""),
+    ("ordinary-unary-bounded-summary-proves-outside-literal", bounded_summary_consumer.replace("producer(8)", "producer(11)"),
+        0, b""),
     ("ordinary-unary-bounded-summary-refutes-proof", bounded_summary_producer.replace("out <= 7", "out < 7"),
         1, b"proof obligation failed"),
     ("exact-startup-unary-bounded-summary-refutes-proof", bounded_summary_producer.replace("out <= 7", "out < 7")
