@@ -307,6 +307,13 @@ do not assert that compaction or deletion did not run. The fixture reopens
 the store and checks that removed records are unavailable and retained
 content still authenticates.
 
+The Linux tool-facing CST publication atomically replaces
+`.wosy/cst/current.json` without truncating the previously published inode.
+Readers already holding it still see the prior complete revision; new
+readers see the replacement. Its compact format, newline, and existing
+permissions remain unchanged. The archived CST's separate format and
+failure behavior also pass their existing tests.
+
 These are in-process protocol and real toolchain qualifications. They do not
 establish the installed two-process transport or publish a release. For that
 gate, use the existing `run_global_candidate.sh` procedure above, with

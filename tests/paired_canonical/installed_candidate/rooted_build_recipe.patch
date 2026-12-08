@@ -3305,7 +3305,7 @@ index 0000000..4e4e128
 +    }
 +}
 diff --git a/crates/wosy-cli/src/canonical_loader.rs b/crates/wosy-cli/src/canonical_loader.rs
-index 648189b..ad411bf 100644
+index 648189b..d80a7e5 100644
 --- a/crates/wosy-cli/src/canonical_loader.rs
 +++ b/crates/wosy-cli/src/canonical_loader.rs
 @@ -33,12 +33,16 @@ pub(crate) enum CanonicalLoadPurpose {
@@ -3787,7 +3787,7 @@ index 648189b..ad411bf 100644
  pub(crate) fn compiler_source_identity(
      source: &ProjectSourceIdentity,
      revision: &ContentRevision,
-@@ -575,3 +824,74 @@ pub(crate) fn compiler_source_identity(
+@@ -575,3 +824,98 @@ pub(crate) fn compiler_source_identity(
          revision.0.clone(),
      )
  }
@@ -3821,14 +3821,35 @@ index 648189b..ad411bf 100644
 +    path: &std::path::Path,
 +    snapshot: &impl serde::Serialize,
 +) -> Result<(), String> {
-+    use std::{io::{BufWriter, Write}, os::unix::fs::{MetadataExt, OpenOptionsExt},
++    publish_cst_file(path, false, |writer| {
++        serde_json::to_writer_pretty(writer, snapshot).map_err(|error| error.to_string())
++    })
++}
++
++#[cfg(target_os = "linux")]
++pub(super) fn publish_current_cst_line(path: &std::path::Path, json: &str) -> Result<(), String> {
++    use std::io::Write;
++    publish_cst_file(path, true, |writer| {
++        writer.write_all(json.as_bytes()).and_then(|()| writer.write_all(b"\n"))
++            .map_err(|error| error.to_string())
++    })
++}
++
++#[cfg(target_os = "linux")]
++fn publish_cst_file(
++    path: &std::path::Path,
++    tool_projection: bool,
++    write: impl FnOnce(&mut std::io::BufWriter<fs::File>) -> Result<(), String>,
++) -> Result<(), String> {
++    use std::{io::{BufWriter, Write}, os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
 +        sync::atomic::{AtomicU64, Ordering}};
 +    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 +    let pid = std::process::id();
 +    let (temporary, file) = loop {
 +        let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
 +        let temporary = path.with_file_name(format!(".cst-{pid}-{nonce}.tmp"));
-+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary) {
++        match fs::OpenOptions::new().write(true).create_new(true)
++            .mode(if tool_projection { 0o666 } else { 0o600 }).open(&temporary) {
 +            Ok(file) => break (temporary, file),
 +            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
 +            Err(error) => return Err(error.to_string()),
@@ -3836,8 +3857,7 @@ index 648189b..ad411bf 100644
 +    };
 +    let result = (|| {
 +        let mut writer = BufWriter::new(file);
-+        serde_json::to_writer_pretty(&mut writer, snapshot)
-+            .map_err(|error| error.to_string())?;
++        write(&mut writer)?;
 +        writer.flush().map_err(|error| error.to_string())?;
 +        match fs::symlink_metadata(path) {
 +            Ok(existing) if existing.is_file() => {
@@ -3847,6 +3867,10 @@ index 648189b..ad411bf 100644
 +                let created = writer.get_ref().metadata().map_err(|error| error.to_string())?;
 +                if existing.uid() != created.uid() {
 +                    return Err("canonical CST snapshot destination has a different owner".to_owned());
++                }
++                if tool_projection {
++                    writer.get_ref().set_permissions(fs::Permissions::from_mode(existing.mode() & 0o777))
++                        .map_err(|error| error.to_string())?;
 +                }
 +            }
 +            Ok(_) => return Err("canonical CST snapshot destination is not a regular file".to_owned()),
@@ -8625,7 +8649,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..bb4ffd2 100644
+index 9974f86..601602f 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -14,8 +14,6 @@ use std::io::{BufWriter, Write};
@@ -8832,7 +8856,7 @@ index 9974f86..bb4ffd2 100644
      render_diagnostics(
          &output.result.text,
          &output.diagnostics,
-@@ -261,7 +317,42 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -261,7 +317,53 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
      Ok(output.diagnostics.is_empty())
  }
  
@@ -8843,8 +8867,19 @@ index 9974f86..bb4ffd2 100644
 +    if let Some(parent) = output_path.parent() {
 +        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
 +    }
-+    fs::write(&output_path, format!("{json}\n")).map_err(|error| error.to_string())?;
-+    Ok(())
++    #[cfg(target_os = "linux")]
++    {
++        let canonical = root.canonicalize().map_err(|error| error.to_string())?.join(".wosy/cst");
++        let directory = output_path.parent().ok_or("current CST has no project directory")?;
++        if directory.canonicalize().map_err(|error| error.to_string())? != canonical {
++            return Err("current CST directory is not owned by its workspace".into());
++        }
++        canonical_loader::publish_current_cst_line(&canonical.join("current.json"), &json)
++    }
++    #[cfg(not(target_os = "linux"))]
++    {
++        fs::write(&output_path, format!("{json}\n")).map_err(|error| error.to_string())
++    }
 +}
 +
 +#[test]
@@ -8876,7 +8911,7 @@ index 9974f86..bb4ffd2 100644
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
      let (configuration, document) = ProjectConfiguration::load_with_manifest(&root)?;
-@@ -272,68 +363,74 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
+@@ -272,68 +374,74 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
      let target_layout = artifact_profile.target_layout().map(scalar_target_layout)?;
      let configuration_identity = project_configuration_identity(document.raw().as_bytes(), &configuration)?;
      drop(document);
@@ -9006,7 +9041,7 @@ index 9974f86..bb4ffd2 100644
      Ok(())
  }
  
-@@ -365,62 +462,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
+@@ -365,62 +473,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
      Ok(writer.get_ref().identity.finalize().to_hex().to_string())
  }
  
@@ -9069,7 +9104,7 @@ index 9974f86..bb4ffd2 100644
  fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Result<u8, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
-@@ -432,11 +473,81 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -432,11 +484,81 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
      drop(document);
      let manifest_path =
          artifact_manifest_path(&root, &target_name, profile, &target_profile.main_artifact);
@@ -9153,7 +9188,7 @@ index 9974f86..bb4ffd2 100644
      let current_observations = manifest
          .source_observations
          .iter()
-@@ -473,16 +584,17 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -473,16 +595,17 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
          .runners
          .get(&artifact_profile.run_runner)
          .ok_or_else(|| format!("runner {} is missing", artifact_profile.run_runner))?;
@@ -9174,7 +9209,7 @@ index 9974f86..bb4ffd2 100644
          || identity.llvm_identity != llvm_identity()
          || identity.builder_toolchain_identity != builder.toolchain_identity
      {
-@@ -494,13 +606,27 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -494,13 +617,27 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              manifest.executable.display()
          ));
      }
@@ -9209,7 +9244,7 @@ index 9974f86..bb4ffd2 100644
  }
  
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -521,13 +647,36 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
+@@ -521,13 +658,36 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
  }
  
  mod canonical_loader;
@@ -9246,7 +9281,7 @@ index 9974f86..bb4ffd2 100644
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
  
-@@ -859,6 +1008,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +1019,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -9276,7 +9311,7 @@ index 9974f86..bb4ffd2 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +1038,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +1049,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -9289,7 +9324,7 @@ index 9974f86..bb4ffd2 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -941,75 +1117,7 @@ fn persist_fresh_cst(
+@@ -941,75 +1128,7 @@ fn persist_fresh_cst(
      root: &std::path::Path,
      fresh: &wosy_syntax::FreshParseResult,
  ) -> Result<(), String> {
@@ -9366,7 +9401,7 @@ index 9974f86..bb4ffd2 100644
  }
  
  #[cfg(test)]
-@@ -1186,11 +1294,21 @@ fn check_and_publish(
+@@ -1186,11 +1305,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -9391,7 +9426,7 @@ index 9974f86..bb4ffd2 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1318,7 @@ fn check_and_publish(
+@@ -1200,11 +1329,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -9404,7 +9439,7 @@ index 9974f86..bb4ffd2 100644
  }
  
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1217,31 +1331,7 @@ fn publish_configured_check_receipts(
+@@ -1217,31 +1342,7 @@ fn publish_configured_check_receipts(
  }
  
  #[cfg(feature = "internal-checker")]
@@ -9437,7 +9472,7 @@ index 9974f86..bb4ffd2 100644
  
  #[cfg(feature = "internal-checker")]
  fn publish_configured_check_receipts_with_limit(
-@@ -1307,378 +1397,6 @@ fn publish_configured_check_receipts_with_limit(
+@@ -1307,378 +1408,6 @@ fn publish_configured_check_receipts_with_limit(
      Ok(if authored_status != 0 { authored_status } else { u8::from(has_failure) })
  }
  
@@ -9816,7 +9851,7 @@ index 9974f86..bb4ffd2 100644
  
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1514,11 @@ mod routing_observations {
+@@ -1796,6 +1525,11 @@ mod routing_observations {
  mod tests {
      use super::*;
  
@@ -9828,7 +9863,7 @@ index 9974f86..bb4ffd2 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1612,33 @@ mod tests {
+@@ -1889,6 +1623,33 @@ mod tests {
          (project, configuration)
      }
  
@@ -9862,6 +9897,40 @@ index 9974f86..bb4ffd2 100644
      fn compile_project_text(
          root: &std::path::Path,
          project: &ProjectContext,
+@@ -6054,6 +5815,33 @@ source_root = "src"
+         fs::remove_dir_all(root).unwrap();
+     }
+ 
++    #[test]
++    #[cfg(target_os = "linux")]
++    fn current_parse_view_replaces_without_truncating_the_published_inode() {
++        use std::io::Read;
++        use std::os::unix::fs::{MetadataExt, PermissionsExt};
++        let root = snapshot_test_path("current-publication").with_extension("");
++        let revision = |code: &str, name: &str| {
++            let source = SourceIdentity::new("project".into(), "package".into(), "main.w".into(), name.into());
++            publication(&parse_source(source, code.into(), &[]))
++        };
++        let one = revision("%%start u32 answer = 1; %%end", "one");
++        let two = revision("%%start u32 answer = 2; %%end", "two");
++        publish_parse(&root, &one).unwrap();
++        let path = root.join(".wosy/cst/current.json");
++        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
++        let mut prior = fs::File::open(&path).unwrap();
++        let old_inode = prior.metadata().unwrap().ino();
++        publish_parse(&root, &two).unwrap();
++        assert_ne!(path.metadata().unwrap().ino(), old_inode);
++        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o640);
++        let mut retained = String::new();
++        prior.read_to_string(&mut retained).unwrap();
++        assert_eq!(retained, format!("{}\n", serialize_publication(&one).unwrap()));
++        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{}\n", serialize_publication(&two).unwrap()));
++        fs::remove_dir_all(root).unwrap();
++    }
++
+     #[test]
+     #[cfg(target_os = "linux")]
+     fn failed_snapshot_serialization_preserves_existing_publication() {
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
 index 17d97ab..50f2c61 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
