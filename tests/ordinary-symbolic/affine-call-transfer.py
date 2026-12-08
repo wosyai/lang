@@ -1165,8 +1165,9 @@ finite_scalar_stride = f"""%%start
         i8 product = entry * 3;
         if (product == 6) {{
             core.require(entry != 2, {state_report(246,"MULTIPLY-PREIMAGE","entry").replace("state.json","preimage.json")});
+        }} else {{
+            core.require(product < 0, {state_report(247,"EXACT-STRIDE","product")});
         }};
-        core.require(product < 0, {state_report(247,"EXACT-STRIDE","product")});
     }};
     %%end"""
 finite_scalar_signed = f"""%%start
@@ -3715,7 +3716,7 @@ authored_files = {
     )},
     "inline-finite-multiplication-refines-integer-root": {"state.json": b'{"type":{"kind":"i8"},"value":2}\n'},
     "finite-ordinary-multiplication-has-exact-stride": {
-        "state.json": b'{"type":{"kind":"i8"},"value":{"kind":"alternatives","values":[0,3,6,9]}}\n',
+        "state.json": b'{"type":{"kind":"i8"},"value":0}\n',
         "preimage.json": b'{"type":{"kind":"i8"},"value":2}\n',
     },
     "exact-startup-finite-ordinary-signed-quotient-remainder": {
@@ -3839,6 +3840,28 @@ authored_files["authored-state-repeated-binding"] = {
     **authored_files["authored-state-range-and-text"],
     "state-copy.json": authored_files["authored-state-range-and-text"]["state.json"],
 }
+# The first and exhaustive quotas have different authored output contracts.
+# Both are checked against the same original scoped program.
+first_authored={
+    "exact-startup-contextual-bool-restores-outer":(b"INNER-FALSE", ("inner.json",)),
+    "symbolic-contextual-bool-restores-outer":(b"INNER-FALSE", ("inner.json",)),
+    "exact-startup-contextual-bool-restores-symbolic-shape":(b"INNER-FALSE", ("inner.json",)),
+    "finite-ordinary-multiplication-has-exact-stride":(b"MULTIPLY-PREIMAGE", ("preimage.json",)),
+    namespace_scalar_key:(b"ROOT", ()),
+    namespace_bool_key:(b"BOOL-INIT", ()),
+    "unit-callee-failure-retains-direct-and-nested-symbolic-contexts":(b"PRUNE", ()),
+    "conditional-scalar-binding-symbolic-preimages":(b"BIND-IDENTITY", ("state.json",)),
+    "projected-conditional-local-write-keeps-input-pieces":(b"IDENTITY-INPUT", ("state.json",)),
+    "projected-empty-integer-return-keeps-sibling":(b"REACHED-NARROW", ("state.json",)),
+    "exact-startup-conditional-local-write-ignores-unreached-arm":(b"PRIOR", ()),
+    "exact-startup-integer-return-direct-local-write":(b"REVISED", ("current.json","state.json")),
+    "exact-startup-integer-return-nested-local-write":(b"REVISED", ("current.json","state.json")),
+    "exact-startup-module-typed-code-state":(b"MODULE-STATE", ("ready.json","status-copy.json","status.json","note.txt")),
+    "exact-startup-conditional-scalar-binding":(b"VALUE-ARM", ()),
+    "exact-startup-conditional-scalar-binding-empty":(b"VALUE-ARM", ()),
+    "exact-startup-bool-condition-call-else":(b"CALL", ()),
+    "exact-startup-bool-condition-call-then":(b"CALL", ()),
+}
 with tempfile.TemporaryDirectory(prefix="affine-calls-") as path:
     root=Path(path)
     (root/"src").mkdir()
@@ -3885,6 +3908,19 @@ with tempfile.TemporaryDirectory(prefix="affine-calls-") as path:
                             break
                         directory.rmdir()
                     expected_stderr = b"BEFORE-TAIL"
+                if included and name in first_authored:
+                    full=subprocess.run([cli,"check",scope,"--all-errors"],cwd=root,
+                                        capture_output=True,timeout=20)
+                    assert (full.returncode,full.stdout,full.stderr)==(code,b"",expected_stderr),full
+                    location=root/".wosy/outputs/check"
+                    present={item.name:item.read_bytes() for item in location.glob("*")}
+                    assert present==authored_files.get(name,{}),(name,present)
+                    if present:
+                        for artifact in location.iterdir(): artifact.unlink()
+                        for directory in (location,*location.parents):
+                            if directory==root: break
+                            directory.rmdir()
+                    expected_stderr,_=first_authored[name]
                 res=subprocess.run([cli,"check",scope],cwd=root,capture_output=True,timeout=20)
                 print(target,scope,name,res.returncode,res.stdout,res.stderr,flush=True)
                 assert res.returncode==code,res
@@ -4121,6 +4157,9 @@ with tempfile.TemporaryDirectory(prefix="affine-calls-") as path:
                 else:
                     assert res.stderr==expected_stderr,res
                 files = authored_files.get(name, {}) if included else {}
+                if included and name in first_authored:
+                    _,first_files=first_authored[name]
+                    files={filename:files[filename] for filename in first_files}
                 if name in ("exact-startup-real-integer-tail-transfers-result",
                             "exact-startup-real-integer-tail-propagates-empty"):
                     files = {} # The first receipt ends the default quota before the child.
