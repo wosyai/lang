@@ -1090,8 +1090,8 @@ cases.extend([
     ("exact-startup-contextual-counter-debit",contextual_counter.replace("%%end","debit(1); debit(3); %%end"),63,b"COUNTER-DEBIT"),
     ("exact-startup-contextual-counter-returning-refused",returning_contextual_counter,2,b"unsupported analysis"),
     ("ordinary-contextual-counter-underflow",contextual_counter.replace("initial == 1","initial == 0"),2,b"unsupported analysis"),
-    ("ordinary-contextual-counter-domain-cap",contextual_counter.replace("initial == 1 || initial == 3","initial <= 64").replace(
-        "remaining - 1","remaining + 1"),2,b"unsupported analysis"),
+    ("ordinary-contextual-counter-wide-affine",contextual_counter.replace("initial == 1 || initial == 3","initial <= 64").replace(
+        "remaining - 1","remaining + 1"),61,b"LOST-PREIMAGE"),
 ])
 namespace_scalar_key = "exact-startup-completed-namespace-scalar-return"
 namespace_scalar_main = f"""%%start
