@@ -5085,7 +5085,9 @@ fn emit_project_block_at_with_final<'ctx, 'module>(
                 store_binding_outputs(context, state, binding, value)?;
             }
             ScalarBlockItem::Expression(expression) => {
-                emit_project_expression(context, state, expression, module, modules)?;
+                if !ownership::omits_discarded_guarded_address(state, expression) {
+                    emit_project_expression(context, state, expression, module, modules)?;
+                }
             }
             ScalarBlockItem::Assignment(assignment) => {
                 emit_project_assignment(context, state, assignment, module, modules)?;
@@ -6947,6 +6949,9 @@ fn emit_block_item<'ctx, 'module>(
 ) -> Result<EmitValue<'ctx>, String> {
     match item {
         ScalarBlockItem::LocalBinding(binding) => {
+            if ownership::omits_unobservable_guarded_binding(state, binding) {
+                return Ok(EmitValue::Unit);
+            }
             if binding.fallible_assignment.is_some() {
                 let value = if matches!(&binding.value, ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. }) {
                     None
@@ -6966,6 +6971,8 @@ fn emit_block_item<'ctx, 'module>(
             store_binding_outputs(context, state, binding, value)?;
             Ok(EmitValue::Unit)
         }
+        ScalarBlockItem::Expression(expression) if ownership::omits_discarded_guarded_address(state, expression) =>
+            Ok(EmitValue::Unit),
         ScalarBlockItem::Expression(expression) => emit_expression(context, state, expression),
         ScalarBlockItem::Assignment(assignment) => emit_assignment(context, state, assignment),
     }
@@ -6980,6 +6987,9 @@ fn emit_project_block_item<'ctx, 'module>(
 ) -> Result<EmitValue<'ctx>, String> {
     match item {
         ScalarBlockItem::LocalBinding(binding) => {
+            if ownership::omits_unobservable_guarded_binding(state, binding) {
+                return Ok(EmitValue::Unit);
+            }
             if binding.fallible_assignment.is_some() {
                 let value = if matches!(&binding.value, ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. }) {
                     None
@@ -7089,6 +7099,8 @@ fn emit_project_block_item<'ctx, 'module>(
             store_binding_outputs(context, state, binding, value)?;
             Ok(EmitValue::Unit)
         }
+        ScalarBlockItem::Expression(expression) if ownership::omits_discarded_guarded_address(state, expression) =>
+            Ok(EmitValue::Unit),
         ScalarBlockItem::Expression(expression) => {
             emit_project_expression(context, state, expression, module, modules)
         }

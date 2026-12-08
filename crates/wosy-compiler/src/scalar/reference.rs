@@ -403,6 +403,7 @@ pub(crate) struct GuardedScalarAllocation {
     ty: ScalarType,
     runtime_literal_length: Option<u64>,
     runtime_returned: bool,
+    discard_only: bool,
     guards: Box<[GuardedScalarBranch]>,
     alias_accesses: Box<[usize]>,
     runtime_moves: Box<[GuardedRuntimeMove]>,
@@ -430,6 +431,7 @@ impl GuardedScalarAllocation {
     pub(crate) fn runtime_moves(&self) -> &[GuardedRuntimeMove] { &self.runtime_moves }
     pub(crate) fn owning_inputs(&self) -> &[GuardedOwningInput] { &self.owning_inputs }
     pub(crate) fn releases(&self) -> &[GuardedOwnerRelease] { &self.releases }
+    pub(crate) fn discard_only(&self) -> bool { self.discard_only }
     pub(crate) fn runtime_returned(&self) -> bool { self.runtime_returned }
     pub(crate) fn runtime_literal_length(&self) -> Option<u64> { self.runtime_literal_length }
     #[cfg(test)]
@@ -3913,14 +3915,21 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 // not a loan, a pointee read, or an escaping reference.
                 if matches!(read_mode, ExpressionReadMode::DiscardedExpression)
                     && *mutability == ScalarReferenceMutability::Shared
-                    && matches!(place, ScalarPlace::Name { span, .. }
-                        if matches!(self.prepared_place_root(root.ordinal, *span)?,
-                            Some(PreparedPlaceRoot::Lexical(binding))
-                                if self.proof_points.fallible_allocation_bindings.as_ref()
-                                    .is_some_and(|sites| sites.contains_key(binding))))
                 {
-                    self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
-                    return Ok(ReferenceValue::Other);
+                    if let ScalarPlace::Name { span: name_span, .. } = place {
+                        if let Some(PreparedPlaceRoot::Lexical(binding)) =
+                            self.prepared_place_root(root.ordinal, *name_span)?
+                        {
+                            if self.proof_points.fallible_allocation_bindings.as_ref()
+                                .is_some_and(|sites| sites.contains_key(binding))
+                            {
+                                let binding = binding.clone();
+                                self.proof_points.discarded_guarded_addresses.insert(place_ordinal, binding);
+                                self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                                return Ok(ReferenceValue::Other);
+                            }
+                        }
+                    }
                 }
                 let extent_only = matches!(read_mode, ExpressionReadMode::ArrayLengthArgument)
                     && *mutability == ScalarReferenceMutability::Shared && matches!(place, ScalarPlace::Name { .. });
@@ -8005,6 +8014,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         && super::typecheck::guarded_fixed_payload(&receiver.ty,
                             &|id| self.structs.iter().find(|row| &row.id == id)))),
                     runtime_literal_length, runtime_returned,
+                    discardable_literal: !binding.is_allocation
+                        && receiver.allocation_length.is_none()
+                        && !runtime_returned && runtime_literal_length.is_none()
+                        && discardable_guarded_literal(primary),
                 },
             );
             self.local_borrow = None;
@@ -23235,11 +23248,53 @@ pub(super) fn record_function_reference_origins(
     errors
 }
 
+// This is only the implicit standard-allocator backing for an initialized
+// fallible binding (base-language.md:607–612). A literal cannot contain explicit
+// allocator effects or transfer an existing owner; the proof below separately
+// rules out observation of the backing, validity, contents, and ownership.
+fn discardable_guarded_literal(value: &ScalarExpression) -> bool {
+    match value {
+        ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }
+        | ScalarExpression::Char { .. } | ScalarExpression::Float { .. } => true,
+        ScalarExpression::StructLiteral { fields, .. } =>
+            fields.iter().all(|field| discardable_guarded_literal(&field.value)),
+        ScalarExpression::ArrayLiteral { elements, .. } =>
+            elements.iter().all(discardable_guarded_literal),
+        _ => false,
+    }
+}
+
+fn discard_only_guarded_bindings<'a>(
+    points: &'a CallablePointFacts, calls: &FunctionCallSites,
+) -> HashSet<&'a ReferenceBindingId> {
+    let mut discard_only = points.discarded_guarded_addresses.values().collect::<HashSet<_>>();
+    if discard_only.is_empty() { return discard_only; }
+    let (PlainNameFacts::Prepared(names), NamedPlaceRootFacts::Prepared(places),
+        DirectDestinationFacts::Prepared(destinations)) =
+        (&calls.plain_names, &calls.named_place_roots, &calls.direct_destinations)
+    else { return HashSet::new(); };
+    for identity in names.values() {
+        if let PlainNameIdentity::Lexical(binding) = identity { discard_only.remove(binding); }
+    }
+    for (ordinal, identity) in places {
+        if let NamedPlaceRootIdentity::Lexical(binding) = identity {
+            if points.discarded_guarded_addresses.get(ordinal) != Some(binding) {
+                discard_only.remove(binding);
+            }
+        }
+    }
+    for identity in destinations.values() {
+        if let DirectDestinationIdentity::Existing(binding) = identity { discard_only.remove(binding); }
+    }
+    discard_only
+}
+
 fn seal_guarded_scalar_allocations(
-    cfg: &ScalarReferenceCfg, points: &CallablePointFacts,
+    cfg: &ScalarReferenceCfg, points: &CallablePointFacts, calls: &FunctionCallSites,
 ) -> Option<Box<[GuardedScalarAllocation]>> {
     let bindings = points.fallible_allocation_bindings.as_ref()?;
     if bindings.is_empty() { return None; }
+    let discard_only = discard_only_guarded_bindings(points, calls);
     // Index each qualified owner once; neither guards nor alias accesses
     // scan the set of live fallible allocations.
     let mut declared = bindings.keys().collect::<Vec<_>>();
@@ -23418,6 +23473,10 @@ fn seal_guarded_scalar_allocations(
         Some(GuardedScalarAllocation {
             binding: binding.clone(), ty: declared.ty.clone(), runtime_literal_length: declared.runtime_literal_length,
             runtime_returned: declared.runtime_returned,
+            discard_only: declared.discardable_literal && discard_only.contains(binding)
+                && guards.is_empty() && accesses.is_empty()
+                && !moves_by_owner.contains_key(binding) && !inputs_by_owner.contains_key(binding)
+                && !releases_by_owner.contains_key(binding),
             guards: guards.into_boxed_slice(), alias_accesses: accesses.into_boxed_slice(),
             runtime_moves: moves_by_owner.remove(binding).unwrap_or_default().into_boxed_slice(),
             owning_inputs: inputs_by_owner.remove(binding).unwrap_or_default().into_boxed_slice(),
@@ -24159,7 +24218,7 @@ fn build_function_reference_cfg(
         }
         if provisional.is_empty() {
             if errors.is_empty() {
-                builder.cfg.guarded_scalar_allocation = seal_guarded_scalar_allocations(&builder.cfg, &builder.proof_points);
+                builder.cfg.guarded_scalar_allocation = seal_guarded_scalar_allocations(&builder.cfg, &builder.proof_points, call_sites);
             }
             for &(end, _) in &builder.aggregate_facts.checked_producer_arms {
                 aggregate.checked_producer_backing.entry(end).or_insert(aggregate::CheckedProducerBacking::Unknown);
