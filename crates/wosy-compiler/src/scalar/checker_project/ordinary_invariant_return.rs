@@ -1,6 +1,6 @@
-//! Typed, effect-free tail recursion with a lexicographic unsigned rank.
-//! At each stage the active counter decreases by one, exhausted ranks
-//! stay zero. Other arguments are either retained or changed by a typed
+//! Typed, effect-free tail recursion with a lexicographic integer rank.
+//! At each stage a positive counter decreases by one; an earlier
+//! exhausted counter cannot become positive. Other arguments are either retained or changed by a typed
 //! constant increment whose complete reached range is established.
 use super::*;
 use super::super::reference::{BlockOrdinal, OccurrenceEdge, OccurrenceNode, OccurrenceParent, PlainNameIdentity};
@@ -16,6 +16,7 @@ struct Stage {
     recursive_when:bool,
     backedge:ByteSpan,
     increments:Vec<(usize,BigInt)>,
+    zero_required:bool,
 }
 
 pub(super) struct Plan {
@@ -48,7 +49,7 @@ impl Plan {
         };
         let plain=|site,slot|matches!(body.prepared_plain_name(site),
             Some(PlainNameIdentity::Lexical(id)) if ids.get(slot)==Some(id));
-        let mut stages=Vec::new();
+        let mut stages:Vec<Stage>=Vec::new();
         let mut exhausted=std::collections::HashSet::new();
         let mut slot=terminal(structure.root)?;
         while let Some(ConditionalRegion::Value {condition,then_block,else_block,..})=
@@ -58,8 +59,9 @@ impl Plan {
             let counter=ids.iter().position(|id|id==&predicate.binding)?;
             let counter_type=&body.boundary.parameters.get(counter)?.ty;
             if &predicate.ty!=counter_type || predicate.bound!=BigInt::default()
-                || exhausted.contains(&counter) || super::super::typecheck::integer_bounds(counter_type)?.0!=BigInt::default()
+                || exhausted.contains(&counter)
             {return None;}
+            let zero_required=matches!(predicate.operator,BinaryOperator::Equal|BinaryOperator::NotEqual);
             let recursive_when=match predicate.operator {
                 BinaryOperator::Greater | BinaryOperator::NotEqual=>true,
                 BinaryOperator::Equal | BinaryOperator::LessEqual=>false,
@@ -83,9 +85,17 @@ impl Plan {
                 let OccurrenceNode::Expression(operand)=*structure.edges.get(&(
                     OccurrenceParent::Expression(call),OccurrenceEdge::CallArgument(position)))? else {return None;};
                 if structure.checked_types.expressions.get(&operand)!=Some(&formal.ty) {return None;}
-                if position!=counter && (plain(operand,position) || (exhausted.contains(&position)
-                    && literal(operand).is_some_and(|value|value==&BigInt::default())))
-                {continue;}
+                if position!=counter {
+                    if plain(operand,position) {continue;}
+                    if let Some(earlier)=stages.iter_mut().find(|earlier|earlier.counter==position) {
+                        if literal(operand).is_some_and(|value|value==&BigInt::default()) {
+                            // A later zero literal is the same retained value
+                            // only for an earlier rank known to end at zero.
+                            earlier.zero_required=true;
+                            continue;
+                        }
+                    }
+                }
                 let (left,op,right)=structure.prepared_range_binary.get(&operand)
                     .or_else(||structure.prepared_machine_integer_binary.get(&operand))?;
                 if [left,right].into_iter().any(|site|structure.checked_types.expressions.get(site)!=Some(&formal.ty)) {
@@ -110,7 +120,7 @@ impl Plan {
             }
             exhausted.insert(counter);
             stages.push(Stage{counter,guard:body.occurrences.get(condition.0)?.span,
-                recursive_when,backedge:body.occurrences.get(call.0)?.span,increments});
+                recursive_when,backedge:body.occurrences.get(call.0)?.span,increments,zero_required});
             slot=residual;
         }
         if stages.is_empty() || stages.len()!=body.conditionals.len()
@@ -122,7 +132,7 @@ impl Plan {
         let outcome=if let Some(PlainNameIdentity::Lexical(id))=body.prepared_plain_name(base.expression) {
             let slot=ids.iter().position(|current| current==id)?;
             if body.boundary.parameters.get(slot)?.ty!=output.ty {return None;}
-            if exhausted.contains(&slot) {Base::Constant(BigInt::default())} else {Base::Forward(slot)}
+            Base::Forward(slot)
         } else {
             let constant=structure.prepared_range_literals.get(&base.expression)
                 .or_else(||structure.checker_integer_literals.get(&base.expression))?.clone();
@@ -136,8 +146,12 @@ impl Plan {
         if arguments.len()!=body.boundary.parameters.len() || !body.boundary.parameters.iter().zip(arguments)
             .all(|(parameter,value)|super::super::typecheck::integer_literal_fits_type(value,&parameter.ty))
         {return None;}
-        let depths=self.stages.iter().map(|stage| Some((*arguments.get(stage.counter)?).clone()))
-            .collect::<Option<Vec<_>>>()?;
+        let zero=BigInt::default();
+        let depths=self.stages.iter().map(|stage| {
+            let value=*arguments.get(stage.counter)?;
+            if stage.zero_required && value<&zero {return None;}
+            Some(value.max(&zero).clone())
+        }).collect::<Option<Vec<_>>>()?;
         let mut final_arguments=arguments.iter().map(|value|(*value).clone()).collect::<Vec<_>>();
         for (stage,depth) in self.stages.iter().zip(&depths) {
             for (slot,delta) in &stage.increments {
@@ -152,6 +166,7 @@ impl Plan {
                 }
                 *current=end;
             }
+            if depth!=&zero { *final_arguments.get_mut(stage.counter)?=BigInt::default(); }
         }
         let output=match &self.base {
             Base::Constant(value)=>value.clone(),
