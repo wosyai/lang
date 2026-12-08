@@ -142,7 +142,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
                     if let Some(closed) = &closed {
                         for pivot in 0..=hulls.len() {
                             charge_call_work(&mut work, point_work)?;
-                            let actual = closed.sample(pivot)?;
+                            let actual = closed.sample(pivot,&mut work)?;
                             let coordinates = actual.iter().collect::<Vec<_>>();
                             if let Some((value, row)) = witness(&coordinates).filter(|(value, _)| violates(value, &coordinates)) {
                                 return Some((true, Some(rejected(value, row))));
@@ -166,8 +166,7 @@ pub(in crate::scalar) fn prove_rectangle<'a>(
                 }
                 let middle: Vec<_> = hulls.iter().map(|(lo, hi)| lo + ((hi - lo) >> 1u8)).collect();
                 let coordinates = middle.iter().collect::<Vec<_>>();
-                let evaluated = arcs.iter().all(|arc|
-                    coordinates[arc.left] - coordinates[arc.right] <= arc.limit)
+                let evaluated = arcs.iter().all(|arc|arc.holds(&coordinates))
                     && if let Some((value, row)) = witness(&coordinates) {
                         if violates(&value, &coordinates) {
                             return Some((true, Some(rejected(value, row))));

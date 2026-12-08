@@ -870,19 +870,19 @@ fn apply_grouped_lane(row:&IntegerRow, operands:&[Atom], destinations:Option<&[u
             }
         }
     }
-    let actual = |index| -> Option<Option<(usize,BigInt)>> {
+    let zero=BigInt::default();
+    let actual = |index| -> Option<Option<(usize,bool,&BigInt)>> {
         match operands.get(index)? {
-            Atom::Axis(axis)=>Some(Some((*axis,BigInt::default()))),
-            Atom::Affine(axis,map) if !map.reflected=>Some(Some((*axis,map.offset.clone()))),
-            Atom::Affine(..)=>None,
+            Atom::Axis(axis)=>Some(Some((*axis,false,&zero))),
+            Atom::Affine(axis,map)=>Some(Some((*axis,map.reflected,&map.offset))),
             Atom::Literal(..)=>Some(None),
         }
     };
     let mut mapped=Vec::new();
     for edge in orders {
-        let (Some((left,delta_left)),Some((right,delta_right)))=(actual(edge.left)?,actual(edge.right)?)
-            else { continue; };
-        mapped.push(difference_bounds::Arc {left,right,limit:edge.limit-delta_left+delta_right});
+        if let (Some(left),Some(right))=(actual(edge.left)?,actual(edge.right)?) {
+            mapped.push(edge.substitute(left,right));
+        }
     }
     let mut transferred=continuation.normalize_orders(&mapped,work)?;
     if let Some(changes)=changes { transferred=transferred.parallel_overwrite(&changes,work)?; }

@@ -4,6 +4,8 @@ pub(super) mod ordinary_scalar_arithmetic;
 #[cfg(feature = "internal-checker")]
 mod difference_bounds;
 #[cfg(feature = "internal-checker")]
+mod signed_order;
+#[cfg(feature = "internal-checker")]
 mod relational_rows;
 #[cfg(feature = "internal-checker")]
 use std::collections::HashSet;
@@ -11438,7 +11440,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 for edge in piece.orders {
                                     match (operands.get(edge.left)?,operands.get(edge.right)?) {
                                         (CallableHistoryOperand::Axis(_,left),CallableHistoryOperand::Axis(_,right))=>
-                                            required.push(difference_bounds::Arc {left:*left,right:*right,limit:edge.limit}),
+                                            required.push(edge.remap(*left,*right)),
                                         // The selected domains already carry every consequence
                                         // involving an original literal.
                                         _=>{},
@@ -12950,7 +12952,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                     let mut constraints=Vec::new();
                                     for order in piece.orders {
                                         if let (Some(left),Some(right))=(axes[order.left],axes[order.right]) {
-                                            constraints.push(difference_bounds::Arc {left,right,limit:order.limit});
+                                            constraints.push(order.remap(left,right));
                                         }
                                     }
                                     let mut composed=Vec::new();

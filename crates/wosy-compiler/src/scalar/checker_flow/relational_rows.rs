@@ -1,7 +1,7 @@
 //! Exact (possibly disjoint) integer regions for primitive lexical ordering.
 //!
-//! Each stored edge is a closed difference bound over current lexical
-//! coordinates. A row keeps the joint region as well as exact unary ranges.
+//! Each stored edge is a closed difference or signed bound over current
+//! lexical coordinates. A row keeps the joint region and unary ranges.
 use super::*;
 use super::difference_bounds::{Arc as OrderArc, DifferenceBounds};
 
@@ -64,24 +64,27 @@ impl IntegerRow {
         let edges=self.joint_orders();
         let mut projected=Vec::new();
         charge_call_work(work,axes.len().checked_mul(axes.len())?
-            .checked_mul(edges.len().saturating_add(1))?)?;
+            .checked_mul(edges.len().saturating_add(1))?.checked_mul(3)?)?;
+        let zero=BigInt::default();
         for (left,slot_left,delta_left) in axes {
             let (left,left_reflected,left_offset)=self.order_coordinate(*left);
             for (right,slot_right,delta_right) in axes {
                 if slot_left==slot_right {continue;}
                 let (right,right_reflected,right_offset)=self.order_coordinate(*right);
-                if left_reflected!=right_reflected {
-                    // A difference projected through exactly one
-                    // reflection becomes a sum. Do not publish a false
-                    // linear witness in the narrower difference domain.
-                    if edges.iter().any(|edge| (edge.left,edge.right)==(left,right)
-                        || (edge.left,edge.right)==(right,left)) {return None;}
-                    continue;
-                }
-                let (from,to)=if left_reflected {(right,left)} else {(left,right)};
-                if let Some(bound)=edges.iter().find(|edge|edge.left==from && edge.right==to) {
-                    projected.push(OrderArc {left:*slot_left,right:*slot_right,
-                        limit:&bound.limit+left_offset.clone()+delta_left-right_offset-delta_right});
+                // Aliases and known affine images of the same coordinate are
+                // already projected as such by the receiving typed frame.
+                if left==right {continue;}
+                for (lf,rf) in [(false,false),(false,true),(true,false)] {
+                    if lf!=rf && slot_left>slot_right {continue;}
+                    let query=OrderArc::signed(left,lf^left_reflected,
+                        right,rf^right_reflected,zero.clone());
+                    let Some(bound)=edges.iter().find(|edge|edge.same_endpoints(&query))
+                        else {continue;};
+                    let dl=&left_offset+delta_left;
+                    let dr=&right_offset+delta_right;
+                    let dl=if lf {-dl} else {dl};
+                    let dr=if rf {-dr} else {dr};
+                    projected.push(OrderArc::signed(*slot_left,lf,*slot_right,rf,&bound.limit+dl-dr));
                 }
             }
         }
@@ -100,15 +103,14 @@ impl IntegerRow {
         for edge in self.joint_orders().iter().chain(additional) {
             let (left,left_reflected,left_offset)=self.order_coordinate(edge.left);
             let (right,right_reflected,right_offset)=self.order_coordinate(edge.right);
-            if left_reflected!=right_reflected {return None;}
-            let (left,right)=if left_reflected {(right,left)} else {(left,right)};
-            let limit=&edge.limit-left_offset+right_offset;
-            if left==right {
-                if limit<BigInt::default() {return Some(IntegerInputs::default());}
+            let transformed=edge.substitute((left,left_reflected,&left_offset),
+                (right,right_reflected,&right_offset));
+            if transformed.left==transformed.right && !transformed.is_signed() {
+                if transformed.limit<BigInt::default() {return Some(IntegerInputs::default());}
                 continue;
             }
-            axes.extend([left,right]);
-            canonical.push(OrderArc {left,right,limit});
+            axes.extend([transformed.left,transformed.right]);
+            canonical.push(transformed);
         }
         if canonical.is_empty() {
             self.order_facts=None;
@@ -116,11 +118,9 @@ impl IntegerRow {
         }
         axes.sort_unstable();
         axes.dedup();
-        let constraints=canonical.into_iter().map(|edge|Some(OrderArc {
-            left:axes.binary_search(&edge.left).ok()?,
-            right:axes.binary_search(&edge.right).ok()?,
-            limit:edge.limit,
-        })).collect::<Option<Vec<_>>>()?;
+        let constraints=canonical.into_iter().map(|edge|
+            Some(edge.remap(axes.binary_search(&edge.left).ok()?,axes.binary_search(&edge.right).ok()?))
+        ).collect::<Option<Vec<_>>>()?;
         let intervals=axes.iter().map(|&axis| {
             let values=self.get(axis)?;
             charge_call_work(work,values.interval_count())?;

@@ -1,17 +1,69 @@
 //! Exact finite feasibility for integer differences within one typed box.
 use super::{charge_call_work, BigInt, IntegerRelation};
+use super::signed_order::TightSignedOrder;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Arc {
     pub(super) left: usize,
     pub(super) right: usize,
-    // x[left] - x[right] <= limit; strict integer order uses -1.
+    // Signed endpoints, e.g. x[left] - (-x[right]); strict order uses -1.
+    left_reflected:bool,
+    right_reflected:bool,
     pub(super) limit: BigInt,
+}
+
+impl Arc {
+    pub(super) fn difference(left:usize,right:usize,limit:BigInt)->Self {
+        Self {left,right,left_reflected:false,right_reflected:false,limit}
+    }
+
+    pub(super) fn signed(left:usize,left_reflected:bool,right:usize,right_reflected:bool,limit:BigInt)->Self {
+        if left_reflected && right_reflected {return Self::difference(right,left,limit);}
+        if left_reflected!=right_reflected && left>right {
+            // A sum is commutative; use one coherent orientation.
+            return Self{left:right,right:left,left_reflected,right_reflected,limit};
+        }
+        Self {left,right,left_reflected,right_reflected,limit}
+    }
+
+    pub(super) fn is_signed(&self)->bool {self.left_reflected||self.right_reflected}
+    pub(super) fn same_endpoints(&self,other:&Self)->bool {
+        self.left==other.left && self.right==other.right
+            && self.left_reflected==other.left_reflected && self.right_reflected==other.right_reflected
+    }
+
+    pub(super) fn remap(&self,left:usize,right:usize)->Self {
+        Self::signed(left,self.left_reflected,right,self.right_reflected,self.limit.clone())
+    }
+
+    fn nodes(&self)->Option<(usize,usize)> {
+        Some((self.left.checked_mul(2)?.checked_add(usize::from(self.left_reflected))?,
+              self.right.checked_mul(2)?.checked_add(usize::from(self.right_reflected))?))
+    }
+
+    // Express the current two operands as affine functions of another pair.
+    // A reflection changes the coefficient's sign, not the chosen history.
+    pub(super) fn substitute(&self,(left,lf,lo):(usize,bool,&BigInt),
+        (right,rf,ro):(usize,bool,&BigInt))->Self {
+        let left_offset=if self.left_reflected {-lo} else {lo.clone()};
+        let right_offset=if self.right_reflected {-ro} else {ro.clone()};
+        Self::signed(left,self.left_reflected^lf,right,self.right_reflected^rf,
+            &self.limit-left_offset+right_offset)
+    }
+
+    pub(super) fn holds(&self,values:&[&BigInt])->bool {
+        let left=values[self.left];
+        let right=values[self.right];
+        let lhs=if self.left_reflected {-left} else {left.clone()};
+        let rhs=if self.right_reflected {-right} else {right.clone()};
+        lhs-rhs<=self.limit
+    }
 }
 
 pub(super) struct DifferenceBounds {
     greatest: Vec<Vec<BigInt>>,
     constant: usize,
+    signed:Option<TightSignedOrder>,
 }
 
 impl DifferenceBounds {
@@ -19,6 +71,14 @@ impl DifferenceBounds {
         axes: &[(BigInt, BigInt)], constraints: &[Arc], work: &mut usize,
     ) -> Option<Option<Self>> {
         let constant = axes.len();
+        if constraints.iter().any(Arc::is_signed) {
+            let signed=constraints.iter().map(|arc| {
+                let (left,right)=arc.nodes()?;
+                Some((left,right,arc.limit.clone()))
+            }).collect::<Option<Vec<_>>>()?;
+            let Some(signed)=TightSignedOrder::close(axes,signed,work)? else {return Some(None);};
+            return Some(Some(Self {greatest:Vec::new(),constant,signed:Some(signed)}));
+        }
         let count = constant.checked_add(1)?;
         let square = count.checked_mul(count)?;
         charge_call_work(work, square.checked_add(square.checked_mul(count)?)?
@@ -43,22 +103,27 @@ impl DifferenceBounds {
                 if greatest[from][from] < zero { return Some(None); }
             }
         }
-        Some(Some(Self { greatest, constant }))
+        Some(Some(Self { greatest, constant, signed:None }))
     }
 
     pub(super) fn hull(&self) -> Vec<(BigInt, BigInt)> {
+        if let Some(signed)=&self.signed {return signed.hull();}
         (0..self.constant).map(|axis| (-&self.greatest[self.constant][axis], self.greatest[axis][self.constant].clone())).collect()
     }
 
     pub(super) fn difference(&self, first: usize, second: usize) -> Option<(BigInt, BigInt)> {
         if first >= self.constant || second >= self.constant { return None; }
+        if let Some(signed)=&self.signed {
+            return Some((-signed.upper(second*2,first*2)?.clone(),signed.upper(first*2,second*2)?.clone()));
+        }
         Some((-self.greatest.get(second)?.get(first)?.clone(), self.greatest.get(first)?.get(second)?.clone()))
     }
 
     // Normalize one shortest-path potential vector to the fixed zero
     // coordinate. It obeys every original interval and every order edge,
     // and attains the upper differences relative to this chosen pivot.
-    pub(super) fn sample(&self, pivot: usize) -> Option<Vec<BigInt>> {
+    pub(super) fn sample(&self,pivot:usize,work:&mut usize)->Option<Vec<BigInt>> {
+        if let Some(signed)=&self.signed {return signed.sample(pivot,work);}
         let zero = self.greatest.get(self.constant)?.get(pivot)?;
         (0..self.constant).map(|axis| Some(self.greatest.get(axis)?.get(pivot)? - zero)).collect()
     }
@@ -71,8 +136,8 @@ pub(super) fn comparison_alternatives(
     left:usize,right:usize,offset:&BigInt,relation:IntegerRelation,
 ) -> Vec<Vec<Arc>> {
     use std::cmp::Ordering::{Less,Equal,Greater};
-    let forward=|strict:bool| Arc {left,right,limit:if strict {offset-1u8} else {offset.clone()}};
-    let reverse=|strict:bool| Arc {left:right,right:left,limit:if strict {-offset-1u8} else {-offset}};
+    let forward=|strict:bool| Arc::difference(left,right,if strict {offset-1u8} else {offset.clone()});
+    let reverse=|strict:bool| Arc::difference(right,left,if strict {-offset-1u8} else {-offset});
     match [relation.accepts(Less),relation.accepts(Equal),relation.accepts(Greater)] {
         [false,false,false]=>Vec::new(),
         [true,false,false]=>vec![vec![forward(true)]],
@@ -95,6 +160,29 @@ impl DifferenceBounds {
         charge_call_work(work,source.len().checked_mul(source.len())?)?;
         let hull=self.hull();
         let mut relations=Vec::new();
+        if let Some(signed)=&self.signed {
+            charge_call_work(work,source.len().checked_mul(source.len())?.checked_mul(3)?)?;
+            for &(source_left,left,left_offset) in source {
+                for &(source_right,right,right_offset) in source {
+                    if left==right {continue;}
+                    for (lf,rf) in [(false,false),(false,true),(true,false)] {
+                        // Each signed sum needs just its one coherent orientation.
+                        if lf!=rf && left>right {continue;}
+                        let upper=signed.upper(source_left*2+usize::from(lf),source_right*2+usize::from(rf))?;
+                        let a=hull.get(source_left)?;
+                        let b=hull.get(source_right)?;
+                        let individual_upper=if lf {-&a.0} else {a.1.clone()};
+                        let individual_lower=if rf {-&b.1} else {b.0.clone()};
+                        if upper<&(individual_upper-individual_lower) {
+                            let dl=if lf {-left_offset} else {left_offset.clone()};
+                            let dr=if rf {-right_offset} else {right_offset.clone()};
+                            relations.push(Arc::signed(left,lf,right,rf,upper+dl-dr));
+                        }
+                    }
+                }
+            }
+            return Some(relations);
+        }
         for &(source_left,left,left_offset) in source {
             for &(source_right,right,right_offset) in source {
                 if left==right {continue;}
@@ -102,7 +190,7 @@ impl DifferenceBounds {
                 // A bound entailed by independently projected unary ranges
                 // need not occupy storage in the returned constraint graph.
                 if upper < &hull.get(source_left)?.1 - &hull.get(source_right)?.0 {
-                    relations.push(Arc {left,right,limit:upper+left_offset-right_offset});
+                    relations.push(Arc::difference(left,right,upper+left_offset-right_offset));
                 }
             }
         }
