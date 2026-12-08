@@ -8491,7 +8491,11 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     body.call_occurrences.is_empty() && proof.explicit.is_some()
                         && body.contextual_formal() == Some((&proof.formal, &proof.ty))
                 } else {
-                    self.exact_contextual_debit_forwarder(owner, body, &signature.parameters[0], cohort).is_some()
+                    // A proof-free leaf still binds the explicit input from
+                    // this real call. The cursor must execute the typed
+                    // contextual update; there is no theorem to substitute.
+                    super::checker_flow::exact_contextual_summary_leaf(body)
+                        || self.exact_contextual_debit_forwarder(owner, body, &signature.parameters[0], cohort).is_some()
                 }
             });
         #[cfg(feature = "internal-checker")]
@@ -9163,7 +9167,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && caller == &owner.source && ordered.scalar_initializer.is_some() && signature.parameters.len() == 1
                 && is_integer_type(expected);
             let matches_context_entry = (search.contextual_roster.as_ref().is_some_and(|route|
-                target == route.entry && route.root_site == call && !route.pending.is_empty()
+                target == route.entry && route.root_site == call
+                    && (!route.pending.is_empty() || effects.contextual_proofs.entries.is_empty())
                     && (signature.parameters.is_empty() || (effects.contextual_proofs.entries.is_empty()
                         && signature.parameters.iter().all(is_integer_type))))
                 || (signature.parameters.is_empty() && search.mixed_context.as_ref().is_some_and(|route|
@@ -20797,8 +20802,11 @@ fn prepare_private_contextual_roster(
         }
         let typed_entry_inputs = parent == entry && proofs.entries.is_empty()
             && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty));
+        let closed_no_child_entry = parent == entry && proofs.entries.is_empty()
+            && body.call_occurrences.is_empty() && body.structure.checker_direct_targets.is_empty()
+            && closed_scoped_contextual_integer_frame(body);
         if (!body.boundary.parameters.is_empty() && !typed_entry_inputs)
-            || !body.conditionals.is_empty() || body.call_occurrences.is_empty()
+            || !body.conditionals.is_empty() || (body.call_occurrences.is_empty() && !closed_no_child_entry)
             || (if parent == entry {
                 body.contextual_formal().is_some() || !literal_history_directives(body)
             } else {
