@@ -4841,7 +4841,13 @@ fn finish_closed_scalar_history(
             CallableHistoryCall::ScalarPartitions(pieces, steps)
         }
         (ActualCallResult::PartitionedIntegerPair(pair), [left, right]) => {
-            if !covers_pair_inputs(&pair, [left, right], 1, &mut receipt_work)? { return None; }
+            let ordered=pair.pieces.iter().any(|piece|!piece.orders.is_empty());
+            if ordered {
+                // This destination can only be reached through the pure
+                // terminal interpreter, which closes both branches of
+                // each typed condition before publishing results.
+                if !cursor.ordinary_pair_order_complete {return None;}
+            } else if !covers_pair_inputs(&pair, [left, right], 1, &mut receipt_work)? { return None; }
             work.set(receipt_work);
             let steps = rows().zip(&pair.pieces).map(|((span, row), piece)| {
                 tracker.charge(1)?;
@@ -5380,6 +5386,8 @@ impl ProjectedIntegerPair {
 
 struct IntegerPairReturnPartition {
     #[cfg(feature = "internal-checker")]
+    orders: Vec<difference_bounds::Arc>,
+    #[cfg(feature = "internal-checker")]
     span: super::ByteSpan,
     anchor: usize,
     inputs: [Rc<IntegerSet>; 2],
@@ -5835,7 +5843,7 @@ fn named_mixed_pair_checks_complete_integer_domain_in_each_singleton_tag() {
     let integer = IntegerSet::ordinary_bool_domain();
     let full = || IntegerSet::ordinary_bool_domain();
     let piece = |tag, values| IntegerPairReturnPartition {
-        span: super::ByteSpan { start: 0, end: 0 }, anchor: 0,
+        orders:Vec::new(),span: super::ByteSpan { start: 0, end: 0 }, anchor: 0,
         inputs: [Rc::new(tag), Rc::new(values)], output: IntegerPairPartitionOutput::InputAlias(1),
     };
     let coverage = |pieces| covers_all_named_mixed_pair_inputs(
@@ -5868,7 +5876,7 @@ fn named_pair_coverage_does_not_confuse_marginals_with_rectangular_coverage() {
     let one = BigInt::from(1);
     let full = [IntegerSet::ordinary_bool_domain(), IntegerSet::ordinary_bool_domain()];
     let piece = |x, y| IntegerPairReturnPartition {
-        span: super::ByteSpan { start: 0, end: 0 }, anchor: 0,
+        orders:Vec::new(),span: super::ByteSpan { start: 0, end: 0 }, anchor: 0,
         inputs: [Rc::new(IntegerSet::singleton(x)), Rc::new(IntegerSet::singleton(y))],
         output: IntegerPairPartitionOutput::InputAlias(1),
     };
@@ -6501,6 +6509,13 @@ impl<'a> NestedIntegerArgument<'a> {
         }
         let operands = self.callable_history_operands()?;
         if operands.iter().flatten().count() != parameters.len() { return None; }
+        if let Self::Projected(projection)=self {
+            let [row]=projection.path.0.as_slice() else {return None;};
+            if parameters.len()==2 && row.symbolic_order() {
+                return ProjectedUnitHistory { operands:&operands.into_iter().flatten().collect::<Vec<_>>(),row }
+                    .entry(parameters,work);
+            }
+        }
         let mut charged = work.get();
         charge_call_work(&mut charged, parameters.len())?;
         let mut domains = Vec::with_capacity(parameters.len());
@@ -11835,6 +11850,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 ComputedIntegerReturn::Product(ProductPiece::computed(row, roots.parameters, slot.span, value, work)?)
                             } else {
                                 ComputedIntegerReturn::Pair(IntegerPairReturnPartition {
+                                    orders:row.formal_orders(2,work)?,
                                     span: slot.span,
                                     anchor: row.projected_from,
                                     inputs: [Rc::clone(&row[0]), Rc::clone(&row[1])],
@@ -12894,10 +12910,20 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                     let mut output = ScalarOutputRows::Bound(IntegerInputs::default());
                                     let affine = attach_pair_return(original, axes, types, &receiver.ty,
                                         piece.inputs, &piece.output, &mut output, &mut work)?;
-                                    tracker.work.set(work);
                                     if affine { roots.affine_work.get_or_insert(0); }
                                     let ScalarOutputRows::Bound(rows) = output else { return None; };
-                                    for mut row in rows.0 {
+                                    let mut constraints=Vec::new();
+                                    for order in piece.orders {
+                                        if let (Some(left),Some(right))=(axes[order.left],axes[order.right]) {
+                                            constraints.push(difference_bounds::Arc {left,right,limit:order.limit});
+                                        }
+                                    }
+                                    let mut composed=Vec::new();
+                                    for row in rows.0 {
+                                        composed.extend(row.normalize_orders(&constraints,&mut work)?.0);
+                                    }
+                                    tracker.work.set(work);
+                                    for mut row in composed {
                                         tracker.resume_history(&mut row, &steps)?;
                                         let returned = tracker.boundary(span, true);
                                         tracker.append(&mut row, returned);
@@ -13608,7 +13634,7 @@ fn transfer_imported_pair_returns(
         }
         let mut matched = false;
         'pieces: for piece in &pair.pieces {
-            if piece.anchor != 0 { return None; }
+            if piece.anchor != 0 || !piece.orders.is_empty() { return None; }
             let mut cells = [Rc::clone(&piece.inputs[0]), Rc::clone(&piece.inputs[1])];
             for (slot, cell) in cells.iter_mut().enumerate() {
                 let comparison = match arguments[slot] {
@@ -13789,6 +13815,8 @@ pub(super) struct ExactCallCursor<'a> {
     block: IntegerBlockCursor,
     tail: Option<&'a ScalarType>,
     #[cfg(feature = "internal-checker")]
+    ordinary_pair_order_complete: bool,
+    #[cfg(feature = "internal-checker")]
     allow_empty_scalar_return: bool,
     #[cfg(feature = "internal-checker")]
     tail_call_result: Option<ActualCallResult>,
@@ -13938,6 +13966,11 @@ impl<'a> ExactCallCursor<'a> {
             .map(|parameter| ordinary_parameter_set(&parameter.ty, true).map(Rc::new))
             .collect::<Option<IntegerRow>>()?;
         let mut cursor = Self::with_row(calls, expected, row, None)?;
+        #[cfg(feature = "internal-checker")]
+        if is_integer_type(expected) && super::checker_project::closed_pure_pair_order_scalar(calls) {
+            cursor.roots.ordinary_comparison_work=Some(0);
+            cursor.block.path.0.first_mut()?.allow_wide_order=true;
+        }
         // Check typed output on all reached paths, but an uncalled root
         // has no caller to receive its value or an issued summary.
         if *expected != ScalarType::Unit { cursor.discarded_return = Some(false); }
@@ -14101,6 +14134,8 @@ impl<'a> ExactCallCursor<'a> {
             #[cfg(feature = "internal-checker")]
             named_pure_projection_leaf: false,
             discarded_return: None, returned: Vec::new(), computed_returns: Vec::new(),
+            #[cfg(feature = "internal-checker")]
+            ordinary_pair_order_complete:false,
             #[cfg(feature = "internal-checker")]
             unary_receipt_history: Vec::new(),
             return_capture_work: 0, projected_slot, projected_pair })
@@ -14710,6 +14745,8 @@ impl<'a> ExactCallCursor<'a> {
                             IntegerPairPartitionOutput::Singleton(Rc::clone(constant.as_ref()?))
                         };
                         pieces.push(IntegerPairReturnPartition {
+                            #[cfg(feature = "internal-checker")]
+                            orders:row.formal_orders(2,&mut self.return_capture_work)?,
                             #[cfg(feature = "internal-checker")]
                             span: path.span,
                             anchor: row.projected_from,
@@ -18465,7 +18502,7 @@ fn projected_pair_sweep_matches_sparse_rectangles_and_scales_by_boundaries() {
         Rc::new(IntegerSet::union(points.iter()))
     };
     let piece = |anchor, inputs| IntegerPairReturnPartition {
-        span: super::ByteSpan { start: 0, end: 0 }, anchor, inputs,
+        orders:Vec::new(),span: super::ByteSpan { start: 0, end: 0 }, anchor, inputs,
         output: IntegerPairPartitionOutput::InputAlias(0),
     };
     let mut rng = 21u32;

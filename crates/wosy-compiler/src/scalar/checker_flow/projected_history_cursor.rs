@@ -80,6 +80,9 @@ impl<'a> Machine<'a> {
         if !body.checker_returns_unit() {
             let [result] = body.boundary.results.as_slice() else { return None; };
             let CallableHistoryEntry(mut row) = entry?;
+            let pair_order=symbolic && super::super::checker_project::closed_pure_pair_order_scalar(body);
+            if row.symbolic_order() && row.len()==2 && !pair_order {return None;}
+            if pair_order {row.allow_wide_order=true;}
             let inputs = row.cells.clone();
             let mut cursor = match inputs.as_slice() {
                 [_] => ExactCallCursor::with_row(body, &result.ty, row, Some(0))?,
@@ -90,6 +93,10 @@ impl<'a> Machine<'a> {
                 _ => return None,
             };
             cursor.roots.callable_history = Some(tracker);
+            if pair_order {
+                cursor.roots.ordinary_comparison_work=Some(0);
+                cursor.ordinary_pair_order_complete=true;
+            }
             if symbolic && super::super::checker_project::closed_projected_integer_narrow_body(body) {
                 cursor.allow_empty_projected_integer()?;
                 cursor.roots.projected_history_prunes = Some(RefCell::new(Vec::new()));
@@ -378,8 +385,9 @@ pub(in super::super) fn drive_finite_history<'p>(
             if let Some(row) = cursor.path.0.get(pending.row) {
                 if row.symbolic_order() && !matches!(pending.effect,ExactCallEffect::Unit(_))
                     && !matches!((pending.effect,signature.parameters.as_slice()),
-                        (ExactCallEffect::Scalar {binding:Some(_),ty,..},[input])
-                            if is_integer_type(ty) && is_integer_type(input))
+                        (ExactCallEffect::Scalar {binding:Some(_),ty,..},[_,..])
+                            if is_integer_type(ty) && signature.parameters.len()<=2
+                                && signature.parameters.iter().all(is_integer_type))
                 {return None;}
                 if pending.route.is_none() {
                     pending.route = Some(resolve(target,body,site,signature)?);

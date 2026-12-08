@@ -1754,8 +1754,9 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         if COLLECT && !Proof::ENABLED
             && failures.as_ref().is_some_and(|effects| effects.contextual_proofs.entries.is_empty())
         {
-            if closed_projected_integer_narrow_body(body)
-                && !body.structure.checker_integer_final_operations.is_empty()
+            if (closed_projected_integer_narrow_body(body)
+                && !body.structure.checker_integer_final_operations.is_empty())
+                || closed_pure_pair_order_scalar(body)
             {
                 // Capped and exhaustive runs prove this independently
                 // entered result with the same authored scalar cursor.
@@ -18670,13 +18671,32 @@ pub(super) fn closed_projected_integer_local_write_body(body: &FunctionCallSites
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) fn closed_pure_pair_order_scalar(body:&FunctionCallSites)->bool {
+    body.checker_pure_calling_frame() && body.contextual_formal().is_none()
+        && body.call_occurrences.is_empty() && body.callable_escapes.is_empty()
+        && body.structure.module_storage_uses.is_empty()
+        && body.structure.blocks.iter().all(|block| !block.unsafe_context)
+        && matches!(body.boundary.parameters.as_slice(),[left,right]
+            if is_integer_type(&left.ty) && is_integer_type(&right.ty))
+        && matches!(body.boundary.results.as_slice(),[slot] if is_integer_type(&slot.ty))
+        && !body.conditionals.is_empty()
+        && body.conditionals.values().all(|region| matches!(region,ConditionalRegion::Value {condition,..}
+            if matches!(body.structure.checker_branches.get(condition),Some(CheckerPredicate::Integer(_) | CheckerPredicate::Boolean(_)))
+                || body.structure.checker_ordinary_integer_comparisons.contains_key(condition)
+                || body.structure.checker_ordinary_booleans.get(condition).is_some_and(super::checker_flow::call_free_history_boolean)))
+        && !body.structure.checker_has_exact_nested_integer_local
+}
+
+#[cfg(feature = "internal-checker")]
 fn projected_scalar_history_children(
     project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable, work: &mut usize,
 ) -> Option<Vec<PreparedCallable>> {
     let body = calls.function_body(target.0, target.1, None)?;
     super::checker_flow::charge_call_work(work, body.occurrences.len())?;
     let [output] = body.boundary.results.as_slice() else { return None; };
-    if closed_projected_integer_narrow_body(body) || closed_projected_integer_local_write_body(body) {
+    if closed_projected_integer_narrow_body(body) || closed_projected_integer_local_write_body(body)
+        || closed_pure_pair_order_scalar(body)
+    {
         return Some(Vec::new());
     }
     if closed_projected_integer_requirement_body(body) {
