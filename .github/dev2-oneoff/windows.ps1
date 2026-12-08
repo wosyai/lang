@@ -157,6 +157,9 @@ switch ($Phase) {
     }
 
     'fetch' {
+        # Cargo probes rustc during fetch, through the compiler wrapper if inherited.
+        $env:RUSTC_WRAPPER = ''
+        $env:RUSTC_WORKSPACE_WRAPPER = ''
         Run-Native 'cargo.exe' @('fetch','--locked','--target','x86_64-pc-windows-msvc')
     }
 
@@ -165,6 +168,7 @@ switch ($Phase) {
         $env:LLVM_SYS_181_PREFIX = $llvm
         $env:PATH = "$llvmBin;$wasmtimeDir;$env:PATH"
         $env:RUSTC_WRAPPER = ''
+        $env:RUSTC_WORKSPACE_WRAPPER = ''
         $env:RUSTFLAGS = "-L native=$llvmLib"
         $env:CARGO_BUILD_JOBS = '2'
         Run-Native 'rustc.exe' @('--version')
