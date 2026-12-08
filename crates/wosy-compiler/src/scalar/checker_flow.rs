@@ -13418,7 +13418,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     if let Some(origin) = structure.checker_integer_call_locals.get(&(block, item.position)) {
                         let [receiver] = binding.receivers() else { return None; };
                         let identity = structure.projected_integer_locals.get(&(block, item.position))?;
-                        if selected_callable::has_frozen(calls,&path,origin.call) {
+                        if selected_callable::has_returned_closure(calls,&path,origin.call) {
                             if !roots.park_history_call(origin.call) && !SUSPEND_CALL {return None;}
                             *cursor=IntegerBlockCursor {block,next,depth,path,branches,terminal,guard,assignment_call:None};
                             return Some(IntegerControl::PendingCall(ExactCallEffect::Scalar {
@@ -15558,13 +15558,13 @@ impl<'a> ExactCallCursor<'a> {
     }
 
     #[cfg(feature = "internal-checker")]
-    pub(super) fn apply_frozen_local_result(
+    pub(super) fn apply_returned_closure_result(
         &mut self,caller:&'a FunctionCallSites,effect:ExactCallEffect<'a>,
         body_of:impl Fn((usize,usize))->Option<&'a FunctionCallSites>,
     )->Option<bool> {
         let ExactCallEffect::Scalar {call,binding:Some(slot),ty}=effect else {return Some(false);};
-        if !selected_callable::has_frozen(caller,&self.block.path,call) {return Some(false);}
-        selected_callable::use_frozen(caller,&mut self.roots,&mut self.block.path,call,slot,ty,None,body_of)?;
+        if !selected_callable::has_returned_closure(caller,&self.block.path,call) {return Some(false);}
+        selected_callable::call_returned_closure(caller,&mut self.roots,&mut self.block.path,call,slot,ty,None,body_of)?;
         Some(true)
     }
 

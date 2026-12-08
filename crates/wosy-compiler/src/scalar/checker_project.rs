@@ -7924,7 +7924,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             self.note_reached(target);
                             continue;
                         }
-                        if frame.cursor.apply_frozen_local_result(body,call,|(owner,item)|
+                        if frame.cursor.apply_returned_closure_result(body,call,|(owner,item)|
                             self.calls.function_body(owner,item,None)).ok_or(ProjectCheck::Unsupported)?
                         {continue;}
                         if body.structure.checker_returned_array_bindings.values()

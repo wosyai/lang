@@ -7,7 +7,7 @@ use crate::scalar::{ByteSpan, ResolvedCallTarget};
 pub(super) enum Value {
     Declaration(PreparedCallableValue),
     Lexical(ByteSpan),
-    Frozen {factory:(usize,usize), site:ByteSpan, owner:ReferenceBindingId, axes:Rc<[usize]>},
+    Returned {factory:(usize,usize), site:ByteSpan, owner:ReferenceBindingId, axes:Rc<[usize]>},
 }
 
 /// The lexical body itself is resolved by the typed walk. A local
@@ -77,8 +77,9 @@ pub(super) fn selection<'a>(
     row.selected_callables.as_deref()?.get(slot)
 }
 
-/// An independently returned closure carries the immutable environment of
-/// its own factory activation. Anonymous proof axes survive caller writes.
+/// An independently returned closure carries the cell identities of its
+/// own factory activation. Aliases name the same environment; another
+/// invocation gets distinct coordinates even when the argument is equal.
 pub(super) fn install_returned<'a>(
     caller:&'a FunctionCallSites,body:&'a FunctionCallSites,
     roots:&mut IntegerRoots<'a>,path:&mut IntegerInputs,
@@ -132,16 +133,16 @@ pub(super) fn install_returned<'a>(
         }
     }
     for row in &mut path.0 {
-        store(roots,row,receiver,Value::Frozen {factory,site:shape.site,owner:receiver.clone(),axes:Rc::clone(&axes)},false)?;
+        store(roots,row,receiver,Value::Returned {factory,site:shape.site,owner:receiver.clone(),axes:Rc::clone(&axes)},false)?;
     }
     Some(())
 }
 
-pub(super) fn has_frozen(body:&FunctionCallSites,path:&IntegerInputs,site:OccurrenceOrdinal)->bool {
-    path.0.iter().any(|row|matches!(selection(body,row,site),Some(Value::Frozen {..})))
+pub(super) fn has_returned_closure(body:&FunctionCallSites,path:&IntegerInputs,site:OccurrenceOrdinal)->bool {
+    path.0.iter().any(|row|matches!(selection(body,row,site),Some(Value::Returned {..})))
 }
 
-pub(super) fn use_frozen<'a>(
+pub(super) fn call_returned_closure<'a>(
     caller:&'a FunctionCallSites,roots:&mut IntegerRoots<'a>,path:&mut IntegerInputs,
     site:OccurrenceOrdinal,receiver:&'a ReferenceBindingId,ty:&'a ScalarType,
     root_module:Option<usize>,
@@ -154,7 +155,7 @@ pub(super) fn use_frozen<'a>(
     let mut output=Vec::new();
     for row in &path.0 {
         let (leaf,captures,environment)=match selection(caller,row,site)? {
-            Value::Frozen {factory,site,owner,axes}=>{
+            Value::Returned {factory,site,owner,axes}=>{
                 // A cursor leaving this binding's scope cannot reinterpret a
                 // retired environment coordinate as another typed value.
                 if axes.iter().any(|&axis|roots.axes.get(axis).is_none_or(|(id,_)|*id!=owner)) {return None;}
@@ -173,12 +174,13 @@ pub(super) fn use_frozen<'a>(
             }
             Value::Declaration(_)=>return None,
         };
-        if !closed_read_only_body(leaf)
+        let writes=closed_lexical_capture_writes(leaf,captures);
+        if (!writes && !closed_read_only_body(leaf))
             || !leaf.boundary.parameters.iter().map(|arg|&arg.ty).eq(&signature.parameters)
             || !matches!(leaf.boundary.results.as_slice(),[slot] if &slot.ty==ty)
         {return None;}
         output.extend(super::projected_closure::project_with_environment(
-            caller,leaf,captures,roots,row,site,false,environment)?.0);
+            caller,leaf,captures,roots,row,site,writes,environment)?.0);
     }
     roots.add(receiver,ty);
     path.0=output;

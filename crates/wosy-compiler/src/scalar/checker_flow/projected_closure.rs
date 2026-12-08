@@ -28,7 +28,7 @@ pub(super) fn project_with_environment<'a>(
     roots:&mut IntegerRoots<'a>,original:&IntegerRow,site:OccurrenceOrdinal,
     writable:bool,environment:Option<FactoryEnvironment<'_,'a>>,
 ) -> Option<IntegerInputs> {
-    if environment.is_some_and(|env|writable || env.axes.len()!=captures.len()) {return None;}
+    if environment.is_some_and(|env|env.axes.len()!=captures.len()) {return None;}
     let site_type = caller.checked_call_signatures.get(&site)?;
     let mut operands = Vec::with_capacity(site_type.parameters.len().checked_add(captures.len())?);
     let mut types = site_type.parameters.clone();
