@@ -130,6 +130,10 @@ impl<'a> Machine<'a> {
         let formal_write = symbolic && super::super::checker_project::closed_symbolic_unit_formal_overwrite(body);
         let local_writes = symbolic && (formal_write || super::super::checker_project::closed_bound_scalar_local_writes(body));
         let selected_callables = symbolic && super::super::checker_project::closed_selected_callable_history(body);
+        // A bound call can provide the second typed coordinate even when
+        // the enclosing Unit frame has only one explicit integer formal.
+        let bound_lexical_order=symbolic && !body.structure.checker_integer_call_locals.is_empty()
+            && has_typed_lexical_order(&body.structure);
         let mut roots = IntegerRoots { callable_history: Some(tracker), observed_float_field_read: field_read, observed_f32_array_read: array_read, observed_float_call: math_call, observed_scalar_getter: scalar_getter, observed_provider_call: provider_call, allow_snapshot_history: snapshots,
             allow_symbolic_history_locals: symbolic,
             allow_selected_callable_locals: selected_callables,
@@ -140,7 +144,7 @@ impl<'a> Machine<'a> {
             ordinary_local_work: (additive || lexical_context || local_writes).then_some(0),
             allow_projected_guard_calls: projected_guards,
             ordinary_comparison_work: (additive || formal_write || lexical_context || projected_guards || typed_boolean || snapshots || selected_callables
-                || super::super::checker_project::closed_array_extent_history(body)
+                || bound_lexical_order || super::super::checker_project::closed_array_extent_history(body)
                 || super::super::checker_project::closed_grouped_array_extent_history(body)).then_some(0),
             allow_ordinary_affine_overwrites: snapshots || local_writes,
             allow_ordinary_contextual_places: !snapshots && body.structure.has_ordinary_contextual_places(),
@@ -157,8 +161,8 @@ impl<'a> Machine<'a> {
         for row in &mut entry.0 {
         if row.symbolic_order() && !body.assignments.is_empty() {return None;}
         if additive { row.additive_parameter_count = roots.parameters; }
-        if symbolic && body.assignments.is_empty() && roots.parameters>1
-            && (additive || has_typed_lexical_order(&body.structure))
+        if symbolic && body.assignments.is_empty()
+            && ((roots.parameters>1 && (additive || has_typed_lexical_order(&body.structure))) || bound_lexical_order)
         {
             row.allow_wide_order=true;
             roots.ordinary_comparison_work.get_or_insert(0);
@@ -727,6 +731,10 @@ pub(in super::super) fn drive_finite_history<'p>(
                     cursor.advance::<true>(body, Some(&mut apply), false, tail, false, true, &mut sink)
                 } else if boolean {
                     cursor.advance::<true>(body, None, false, false, false, true, &mut sink)
+                } else if super::super::checker_project::closed_selected_callable_history(body) {
+                    // The selected descriptor may only be consumed after this
+                    // exact checked call returns its owned scalar partition.
+                    cursor.advance::<true>(body, Some(&mut apply), false, false, false, true, &mut sink)
                 } else if requirements || cursor.roots.projected_history_prunes.is_some() {
                     cursor.advance::<true>(body, None, false, computed_contract, computed_contract, false, &mut sink)
                 } else if cursor.roots.projected_scalar_local_write {

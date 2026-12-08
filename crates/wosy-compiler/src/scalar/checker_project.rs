@@ -1634,6 +1634,8 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         // state solely from an observed startup activation.
         #[cfg(feature = "internal-checker")]
         let terminal_storage_exists = completed_visits.and_then(|visits| visits.get(ordinal)) == Some(&InitializationVisit::Completed);
+        #[cfg(feature = "internal-checker")]
+        let storage_free_namespace_visits = completed_visits;
         let completed_visits = completed_visits.filter(|_| !prepared.may_enter_independently((ordinal,item)));
         let body = calls.function_body(ordinal, item, None).ok_or(ProjectCheck::MissingRootOccurrences)?;
         if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {
@@ -1651,7 +1653,8 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         }
         #[cfg(feature = "internal-checker")]
         if !Proof::ENABLED && (closed_grouped_requirements(body) || closed_selected_callable_history(body)
-            || closed_returned_array_consumer(body)) {
+            || closed_returned_array_consumer(body)
+            || closed_bound_selected_callable_consumer(calls,body)) {
             // The default quota and exhaustive quota consume the same
             // authenticated continuation; neither changes descriptor facts.
             let mut local = OrderedFailures::default();
@@ -1661,8 +1664,13 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
                 plan_finite_projected_history(project,calls,(ordinal,item),&mut closed_units,&mut spent,None)
                     .ok_or(ProjectCheck::Unsupported)?;
             }
+            let selected=closed_selected_callable_history(body) || closed_bound_selected_callable_consumer(calls,body);
+            // These closed frames read no initialized module storage. The
+            // completed import witness identifies the legitimate provider.
+            let visits=if selected { storage_free_namespace_visits } else { completed_visits };
             active |= collect_complete_finite_history::<ENTRY_EVIDENCE>(
-                project,calls,completed_visits.unwrap_or(&[]),(ordinal,item),spent,effects,None,false,false,
+                project,calls,visits.unwrap_or(&[]),(ordinal,item),spent,effects,None,
+                !body.checker_returns_unit() && selected,false,
             )?;
             if let Some(record) = local.records.into_iter().next() {
                 return Err(ordered_failure_as_legacy(record));
@@ -19272,7 +19280,10 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
         && (witness_history_directives_mode(body, true,
             typed_boolean || body.call_occurrences.iter().any(|site|has_bound_startup_bool_return(body,site.ordinal)),
             false)
-            || (body.assignments.is_empty() && body.boundary.parameters.len()>1
+            || (body.assignments.is_empty()
+                && (body.boundary.parameters.len()>1 || body.structure.checker_integer_call_locals.values().any(|origin|
+                    body.checked_call_signatures.get(&origin.call).is_some_and(|signature|
+                        matches!(signature.outputs.outputs.as_slice(),[result] if is_integer_type(&result.ty)))))
                 && body.boundary.parameters.iter().all(|formal| is_integer_type(&formal.ty))
                 && !body.structure.checker_ordinary_integer_comparisons.is_empty()
                 && witness_history_directives_projection(body,true,false,false,true))
@@ -19501,7 +19512,8 @@ fn closed_local_startup_scalar_edge(
     let reached_unit = plain_unit && closed_actual_unit_with_scalar_history_frame(parent);
     if is_integer_type(ty) {
         binding.is_some()
-            && ((reached_unit && (closed_startup_scalar_history(child) || closed_exact_integer_self_history(calls,child)))
+            && ((reached_unit && (closed_startup_scalar_history(child) || closed_exact_integer_self_history(calls,child)
+                    || (child.structure.checker_directives.is_empty() && closed_selected_callable_history(child))))
                 || (pure_integer_parent() && pure_leaf())
                 || (closed_startup_integer_chain_frame(parent, source)
                     && (closed_startup_scalar_history(child) || closed_startup_integer_chain_frame(child, source)))
@@ -20133,7 +20145,11 @@ pub(super) fn closed_selected_callable_history(body: &FunctionCallSites) -> bool
     let locals = &structure.projected_callable_locals;
     let closures=&structure.projected_lexical_closures;
     let factories=&structure.checker_returned_callable_bindings;
-    if (locals.is_empty() && closures.is_empty()) || !body.checker_returns_unit() || body.contextual_formal().is_some()
+    // A scalar returned from a local selected call travels through the same
+    // history; its private descriptor is not part of the outward ABI.
+    let has_ordinary_output=body.checker_returns_unit() || (body.assignments.is_empty()
+        && matches!(body.boundary.results.as_slice(),[result] if is_integer_type(&result.ty)));
+    if (locals.is_empty() && closures.is_empty()) || !has_ordinary_output || body.contextual_formal().is_some()
         || !body.arms.is_empty() || !body.allocation_length_calls.is_empty()
         || !structure.checker_selected_snapshots.is_empty()
         || structure.has_ordinary_contextual_places()
@@ -20401,6 +20417,14 @@ impl ClosedAuthoredHistories<'_> {
 }
 
 #[cfg(feature = "internal-checker")]
+fn closed_bound_selected_callable_consumer(calls:&ProjectCallSiteResults,body:&FunctionCallSites)->bool {
+    closed_actual_unit_with_scalar_history_frame(body) && body.structure.module_storage_uses.is_empty()
+        && body.structure.checker_integer_call_locals.values().any(|binding|
+            body.structure.checker_direct_targets.get(&binding.call).is_some_and(|&(module,item)|
+                calls.function_body(module,item,None).is_some_and(closed_selected_callable_history)))
+}
+
+#[cfg(feature = "internal-checker")]
 fn has_projected_unit_history_edge(
     calls: &ProjectCallSiteResults, target: PreparedCallable,
     callbacks: Option<&source_call_census::PreparedAuthoredIncoming>, allow_legacy: bool,
@@ -20417,6 +20441,10 @@ fn has_projected_unit_history_edge(
         for (&site, &child) in &body.structure.checker_direct_targets {
             let Some(signature) = body.checked_call_signatures.get(&site) else { continue; };
             if !matches!(signature.outputs.outputs.as_slice(), [result] if result.ty == ScalarType::Unit) {
+                if matches!(signature.outputs.outputs.as_slice(),[result] if is_integer_type(&result.ty))
+                    && body.structure.checker_integer_call_locals.values().any(|binding|binding.call==site)
+                    && calls.function_body(child.0,child.1,None).is_some_and(closed_selected_callable_history)
+                {return true;}
                 continue;
             }
             if callbacks.is_some_and(|graph| graph.callback_route(target,site).is_some()) { return true; }
