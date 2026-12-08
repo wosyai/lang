@@ -7203,10 +7203,18 @@ fn guarded_inline_leaf(ty: &ScalarType, value: &ScalarExpression, scope: &BTreeM
 // Evaluate these with normal scalar semantics. The guarded assignment only
 // suppresses allocator failure, never ordinary arithmetic behavior.
 fn guarded_plain_scalar_rhs(expression: &ScalarExpression, scope: &BTreeMap<String, ScalarType>) -> bool {
+    guarded_scalar_terms(expression, |name| scope.get(name).is_some_and(is_guarded_struct_field_type))
+}
+
+pub(super) fn guarded_scalar_without_calls(expression: &ScalarExpression) -> bool {
+    guarded_scalar_terms(expression, |_| true)
+}
+
+fn guarded_scalar_terms(expression: &ScalarExpression, lexical: impl Fn(&str) -> bool) -> bool {
     let mut pending = vec![expression];
     while let Some(value) = pending.pop() {
         match value {
-            ScalarExpression::Name { name, .. } if scope.get(name).is_some_and(is_guarded_struct_field_type) => {}
+            ScalarExpression::Name { name, .. } if lexical(name) => {}
             ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }
             | ScalarExpression::Char { .. } | ScalarExpression::Float { .. } => {}
             ScalarExpression::Unary { operand, .. } => pending.push(operand),
@@ -7246,7 +7254,8 @@ fn guarded_fixed_initializer<'a>(
             {
                 for value in elements { pending.push((element.as_ref().clone(), value)); }
             }
-            (ty, value) if guarded_inline_leaf(ty, value, scope) => {}
+            (ty, value) if guarded_inline_leaf(ty, value, scope)
+                || (is_guarded_struct_field_type(ty) && guarded_plain_scalar_rhs(value, scope)) => {}
             _ => return false,
         }
     }

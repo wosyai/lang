@@ -5772,6 +5772,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             return self.guarded_inline_member(value, scope, ordinal);
         }
         let candidate = (guarded || ordinary.is_some())
+            && !(guarded && exact_type.is_some_and(aggregate::ordinary_value)
+                && super::typecheck::guarded_scalar_without_calls(value))
             && (matches!(value, ScalarExpression::Call { .. }) || self.call_sites.candidate_fallible_composite(value, ordinal));
         let before = self.cursor;
         let previous = self.capture_call_points;
@@ -7556,6 +7558,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
             && super::typecheck::guarded_runtime_rhs(primary);
         let walk_fallible_expression = !runtime_returned && !ordinary_runtime_receive
             && (binding.fallible_assignment.is_some() || ordinary_root_binding)
+            && !(binding.fallible_assignment.is_some() && aggregate::ordinary_value(&receiver.ty)
+                && super::typecheck::guarded_scalar_without_calls(primary))
             && (calls.candidate_fallible_composite(primary, primary_ordinal)
                 || matches!(primary, ScalarExpression::Call { .. }
                     if receiver.ty == ScalarType::Bool || calls.structure.callful_arguments.contains(&primary_ordinal)));
