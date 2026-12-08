@@ -17713,7 +17713,11 @@ fn witness_history_directives_policy(body:&FunctionCallSites,compound:bool,bool_
         let CheckerOrdinaryBoolean::Binding(binding) = tree else { return false; };
         body.structure.checker_ordinary_scalar_locals.values().any(|local|
             &local.binding == binding
-                && matches!(local.kind, super::reference::CheckerOrdinaryScalarLocalKind::Conditional)
+                && (matches!(local.kind, super::reference::CheckerOrdinaryScalarLocalKind::Conditional)
+                    || (ordinary_parallel_scalar_write_shape(body)
+                        && matches!(local.kind, super::reference::CheckerOrdinaryScalarLocalKind::BoolLiteral(_)
+                            | super::reference::CheckerOrdinaryScalarLocalKind::BoolComparison(_)
+                            | super::reference::CheckerOrdinaryScalarLocalKind::Copy)))
                 && body.structure.checked_types.expressions.get(&local.source) == Some(&ScalarType::Bool))
     };
     body.structure.checker_directives.iter().all(|(site, directive)| matches!(directive.operation,
