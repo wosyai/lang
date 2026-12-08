@@ -236,6 +236,27 @@ impl GitDirectory {
     }
 
 
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+    pub(super) fn use_as_child_directory(&self, command: &mut Command) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        let held = self.file.try_clone()?;
+        // SAFETY: the captured File retains the original descriptor until
+        // the command ends. The closure performs only fchdir and, on failure,
+        // reads errno. The parent process never changes its cwd.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fchdir(held.as_raw_fd()) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn rename(&self, from: &Path, into: &Self, name: &Path) -> io::Result<()> {
         one_component(from)?;
         one_component(name)?;
@@ -490,4 +511,31 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+}
+
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod child_directory_tests {
+    use super::*;
+
+    #[test]
+    fn child_command_uses_the_held_directory_without_changing_parent_cwd() {
+        let label = format!("wosy-held-git-{}", uuid::Uuid::now_v7());
+        let fixture = std::env::temp_dir().join(&label);
+        std::fs::create_dir(&fixture).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let cleanup = Cleanup(fixture.clone());
+        std::fs::write(fixture.join("content"), b"held fixture").unwrap();
+        let parent = std::env::current_dir().unwrap();
+        let held = GitDirectory::new(File::open(&cleanup.0).unwrap()).unwrap();
+        let mut cmd = Command::new("/bin/cat");
+        held.use_as_child_directory(&mut cmd).unwrap();
+        let result = cmd.arg("content").output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"held fixture");
+        assert_eq!(std::env::current_dir().unwrap(), parent);
+    }
 }
