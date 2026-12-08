@@ -9075,7 +9075,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let follows_named_value = search.proof_free_scalar_initializers && caller == &owner.source
                 && (self.observer.named_nested_scalar_route(target)
                     || self.observer.named_exact_watch(target).is_some_and(|watch|
-                        watch.literal_leaf.is_some_and(|leaf| leaf.ty() == expected)))
+                        watch.literal_leaf.is_some_and(|leaf| leaf.ty() == expected)
+                            || watch.result_pair && pair_receivers.is_some()))
                 && body.checker_named_route_frame() && body.contextual_formal().is_none()
                 && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty();
             let matches_plain_scalar = search.proof_free_scalar_initializers
@@ -20674,8 +20675,15 @@ fn run_private_citation_catalog(
 }
 
 #[cfg(feature = "internal-checker")]
-fn run_private_boolean_catalog(
-    owner: &PreparedProofModule, scope: ScalarCheckerScope, cap: std::num::NonZeroUsize,
+fn closed_capped_value_proof(plan:&PlannedModuleProof<'_>) -> bool {
+    plan.typed.measure.is_none() && (ProofLiteralType::of(plan.typed.result_type)
+        .is_some_and(|leaf|pure_literal_proof_leaf(plan.typed.body,leaf))
+        || plan.typed.is_result_pair() && pure_result_pair_proof(plan.typed.body))
+}
+
+#[cfg(feature = "internal-checker")]
+fn run_private_typed_result_catalog(
+    owner: &PreparedProofModule, scope: ScalarCheckerScope, cap: Option<std::num::NonZeroUsize>,
     plans: &[PlannedModuleProof<'_>],
 ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ProjectCheck> {
     let (project,calls)=owner.prepared.parts();
@@ -20689,7 +20697,10 @@ fn run_private_boolean_catalog(
         observer.insert(scope,false,plan,prepare_ordered_public_observation(plan,Some(&catalog))?);
     }
     observer.finish_plans(&owner.prepared,scope)?;
-    let mut trace=failure_search::StartUpSearch::with_named_boundary_coverage(root,cap);
+    let mut trace=match cap {
+        Some(cap)=>failure_search::StartUpSearch::with_named_boundary_coverage(root,cap),
+        None=>failure_search::StartUpSearch::formal_only(root),
+    };
     trace.proof_free_scalar_initializers=true;
     let mut effects=OrderedFailures { startup_search:Some(Rc::new(RefCell::new(trace))),..OrderedFailures::default() };
     let (outcome,evidence)=walk_prepared_initialization::<_,true,true>(
@@ -20733,7 +20744,7 @@ fn run_private_boolean_catalog(
         }
         Err(error)=>return Err(error),
     };
-    if cap.get().checked_sub(trace.remaining())!=Some(effects.records.len()) {
+    if cap.map_or(0,std::num::NonZeroUsize::get).checked_sub(trace.remaining())!=Some(effects.records.len()) {
         return Err(ProjectCheck::Unsupported);
     }
     effects.finalize_selected_outputs(false)?;
@@ -20859,9 +20870,8 @@ fn run_private_named_after_startup(
         if project.modules.get(plan.target.0).map(|module| &module.source) != Some(proof_source)
             || &plan.typed.target.source != proof_source
             || !(is_integer_type(plan.typed.result_type)
-                || (cap.is_some() && !qualified && !has_dormant && expected.is_none()
-                    && *plan.typed.result_type==ScalarType::Bool
-                    && pure_literal_proof_leaf(body,ProofLiteralType::Boolean)))
+                || (!qualified && !has_dormant && expected.is_none()
+                    && closed_capped_value_proof(&plan)))
             || !body.checker_pure_calling_frame()
             || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
             || body.contextual_formal().is_some() || !plan.function.generic_parameters.is_empty()
@@ -20877,11 +20887,15 @@ fn run_private_named_after_startup(
             plans.push(plan);
         }
     }
-    if plans.iter().any(|plan|*plan.typed.result_type==ScalarType::Bool) {
-        if ranked.is_some() || !arrays.is_empty() || plans.iter().any(|plan|*plan.typed.result_type!=ScalarType::Bool) {
-            return Err(ProjectCheck::Unsupported);
-        }
-        return run_private_boolean_catalog(owner,scope,cap.ok_or(ProjectCheck::Unsupported)?,&plans);
+    if !qualified && !has_dormant && expected.is_none() && ranked.is_none() && arrays.is_empty()
+        && !plans.is_empty() && plans.iter().all(closed_capped_value_proof)
+    {
+        return run_private_typed_result_catalog(owner,scope,cap,&plans);
+    }
+    if plans.iter().any(|plan| ProofLiteralType::of(plan.typed.result_type).is_some()) {
+        // The integer/catalog continuation below cannot observe literal
+        // returns from a mixed set of proof roots.
+        return Err(ProjectCheck::Unsupported);
     }
     let mut dormant_targets = HashSet::new();
     if has_dormant {
