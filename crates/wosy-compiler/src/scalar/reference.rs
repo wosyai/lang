@@ -11186,7 +11186,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                         let boolean_binding = matches!(compound, CheckerOrdinaryBoolean::Binding(_));
                         self.structure.checker_ordinary_booleans.insert(ordinal, compound);
                         (true, boolean_binding)
-                    } else if let Some(comparison) = self.ordinary_integer_comparison(condition, names, None, marker.operation == CheckerOperation::Narrow) {
+                    } else if let Some(comparison) = self.ordinary_integer_comparison(condition, names, None,
+                        marker.operation == CheckerOperation::Narrow || self.structure.has_ordinary_contextual_places()) {
                         self.structure.checker_ordinary_integer_comparisons.insert(ordinal, comparison);
                         (true, false)
                     } else {

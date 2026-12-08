@@ -9886,7 +9886,9 @@ fn independent_uniform(
 fn prepared_comparison_axes(
     roots: &IntegerRoots<'_>, comparison: &super::reference::CheckerOrdinaryIntegerComparison,
 ) -> Option<[usize; 2]> {
-    if comparison.contextual && !roots.allow_exact_contextual_resource_guard { return None; }
+    if comparison.contextual && !(roots.allow_exact_contextual_resource_guard || roots.allow_ordinary_contextual_places) {
+        return None;
+    }
     let (left, left_ty) = roots.lookup(&comparison.operands[0])?;
     let (right, right_ty) = roots.lookup(&comparison.operands[1])?;
     (left_ty == &comparison.ty && right_ty == &comparison.ty).then_some([left, right])

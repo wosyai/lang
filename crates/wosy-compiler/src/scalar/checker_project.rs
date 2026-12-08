@@ -4809,7 +4809,7 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
             topology.structure.checker_direct_targets.get(&occurrence).is_some_and(|&(owner,item)|
                 actual.calls.function_body(owner,item,None).is_some_and(|body| {
                     if caller == &declaration.source {
-                        closed_actual_unit_with_scalar_history_frame(body) || closed_scoped_contextual_integer_counter(body)
+                        closed_actual_unit_with_scalar_history_frame(body) || closed_scoped_contextual_integer_frame(body)
                     }
                     else {
                         actual.project.modules.get(owner).is_some_and(|module|
@@ -9180,7 +9180,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     || closed_ordinary_local_snapshot_history(body) || closed_local_integer_array_cells(body));
             let scoped_context = search.proof_free_scalar_initializers && caller == &owner.source
                 && Observer::EXACT_CONTEXTUAL_BOOLEAN_UNIT
-                && (closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body));
+                && (closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_frame(body));
             // A verified terminal primitive ends one contextual lane. It is
             // not a delegated ordinary call and does not need a child frame.
             let scoped_terminal_unit = scoped_context && body.structure.checker_direct_targets.is_empty()
@@ -9471,7 +9471,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     // target have already supplied a concrete formal tuple.
                     || (ACTUAL_STARTUP && *expected == ScalarType::Unit && collection.is_some()
                         && (if passive_caller == Some(&owner.source) {
-                            closed_actual_unit_with_scalar_history_frame(body) || closed_scoped_contextual_integer_counter(body)
+                            closed_actual_unit_with_scalar_history_frame(body) || closed_scoped_contextual_integer_frame(body)
                         } else {
                             // The original caller and completed namespace
                             // were authenticated above, before matching slots.
@@ -17286,7 +17286,7 @@ fn plan_closed_authored_roots(
                     || closed_actual_unit_with_scalar_history_frame(body)
                     || closed_startup_bool_chain_frame(body, &source.source)
                     || closed_scoped_contextual_boolean_frame(body)
-                    || closed_scoped_contextual_integer_counter(body)
+                    || closed_scoped_contextual_integer_frame(body)
                     || closed_conditional_scalar_unit(body)
                     || (symbolic_initialized && closed_startup_integer_local_write_frame(body, Some(&source.source)))
                     || (!owner.may_enter_independently((module, item))
@@ -17662,7 +17662,7 @@ fn pruned_startup_independent_frame(
         || closed_ordinary_arithmetic_unit(body) || closed_local_integer_array_cells(body)
         || closed_pruned_projected_unit_guard(project, calls, root, body, &mut 0)
         || closed_independent_boolean_unit(body) || closed_conditional_scalar_unit(body)
-        || closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body)
+        || closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_frame(body)
         || closed_independent_integer_graph(project, calls, root, body, &mut 0).is_some()
         || plan_contextual_scalar_call_root(project,calls,root,body,&mut 0).is_some()
         // This planner admits only declaration-identified unary helpers
@@ -18772,7 +18772,7 @@ fn closed_scoped_contextual_boolean_frame(body: &FunctionCallSites) -> bool {
 /// Enrollment does not claim that an update is defined. The ordinary
 /// typed walker must prove the actual or symbolic preimage and its bounds.
 #[cfg(feature = "internal-checker")]
-fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
+fn closed_scoped_contextual_integer_frame(body: &FunctionCallSites) -> bool {
     use super::reference::CheckerContextualCounterOperand;
     let structure = &body.structure;
     body.checker_returns_unit() && body.contextual_formal().is_none()
@@ -18782,8 +18782,9 @@ fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
         && structure.module_storage_uses.is_empty() && structure.checker_selected_snapshots.is_empty()
         && structure.checker_ordinary_directive_calls.is_empty()
         && !structure.checker_has_bool_contextual_declaration
+        // Declaration and scope exit already change which typed place is
+        // active; additional assignments are not required to enter the lane.
         && !structure.checker_contextual_declarations.is_empty()
-        && !body.assignments.is_empty()
         && structure.blocks.iter().all(|block| !block.unsafe_context)
         && body.assignments.keys().all(|&(block, item)| {
             super::checker_flow::checked_scalar_assignment(body, super::control::BlockPosition { block, item })
@@ -18803,7 +18804,7 @@ fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
 #[cfg(feature = "internal-checker")]
 fn closed_scoped_contextual_additive_counter(body:&FunctionCallSites)->bool {
     use super::reference::CheckerOrdinaryScalarLocalKind as Local;
-    closed_scoped_contextual_integer_counter(body)
+    closed_scoped_contextual_integer_frame(body)
         && body.structure.checker_contextual_counter_updates.values().all(|update|
             matches!(update.operator,BinaryOperator::Add|BinaryOperator::Subtract))
         && (body.structure.checker_contextual_counter_updates.values().any(|update|
@@ -18818,7 +18819,7 @@ fn scoped_contextual_history_effect(body:&FunctionCallSites)->Option<super::chec
     use super::checker_flow::HistoryFrameEffects;
     if closed_scoped_contextual_additive_counter(body) {
         Some(HistoryFrameEffects::ScopedContextualAdditive)
-    } else if closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body) {
+    } else if closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_frame(body) {
         Some(HistoryFrameEffects::ScopedContextualScalar)
     } else {None}
 }
