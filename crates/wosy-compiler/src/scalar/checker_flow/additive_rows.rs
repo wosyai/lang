@@ -262,6 +262,11 @@ pub(super) fn terminal_failure(
     {
         return None;
     }
+    if form.terms.len()==2 && relation.accepts(low.cmp(&zero))
+        && relation.accepts(high.cmp(&zero)) && !relation.accepts(std::cmp::Ordering::Equal)
+    {
+        return bounded_weighted_zero(row,&form,work);
+    }
     let choose_low = if !relation.accepts(low.cmp(&zero)) { true }
         else if !relation.accepts(high.cmp(&zero)) { false }
         else {
@@ -292,6 +297,74 @@ pub(super) fn terminal_failure(
         witness.replace_domain(axis, Rc::new(IntegerSet::singleton(value)));
     }
     Some(Some(witness))
+}
+
+// Two independent integer coordinates allow the complete linear
+// solution x=x0+dx*k and y=y0+dy*k. Intersect those two ranges of k
+// for every pair of actual domain intervals, including holes, without
+// enumerating even one interval's values.
+fn bounded_weighted_zero(row:&IntegerRow,form:&AdditiveForm,work:&mut usize)
+    ->Option<Option<IntegerRow>>
+{
+    use num_bigint::Sign::Minus;
+    let mut terms=form.terms.iter();
+    let (&x,a)=terms.next()?;
+    let (&y,b)=terms.next()?;
+    if terms.next().is_some() || row.affine_class(x).is_some() || row.affine_class(y).is_some() {
+        return None;
+    }
+    let abs=|n:&BigInt| if n.sign()==Minus {-n} else {n.clone()};
+    let (mut m,mut n)=(abs(a),abs(b));
+    let (mut u,mut next_u)=(BigInt::from(1u8),BigInt::default());
+    let (mut v,mut next_v)=(BigInt::default(),BigInt::from(1u8));
+    while n.bits()!=0 {
+        charge_call_work(work,1+usize::try_from((m.bits()+n.bits())/64).ok()?)?;
+        let q=&m/&n;
+        (m,n)=(n.clone(),m-&q*&n);
+        (u,next_u)=(next_u.clone(),u-&q*&next_u);
+        (v,next_v)=(next_v.clone(),v-&q*&next_v);
+    }
+    let wanted=-&form.constant;
+    if (&wanted%&m).bits()!=0 {return Some(None);}
+    let scale=&wanted/&m;
+    let x0=(if a.sign()==Minus {-u} else {u}) * &scale;
+    let y0=(if b.sign()==Minus {-v} else {v}) * &scale;
+    let dx=b/&m;
+    let dy=-a/&m;
+    let floor=|num:BigInt,den:&BigInt| {
+        let q=&num/den;
+        if num.sign()==Minus && (num%den).bits()!=0 {q-1u8} else {q}
+    };
+    let times=|lo:&BigInt,hi:&BigInt,origin:&BigInt,delta:&BigInt| {
+        if delta.sign()==Minus {
+            let pos=-delta;
+            (-floor(hi-origin,&pos),floor(origin-lo,&pos))
+        } else {
+            (-floor(origin-lo,delta),floor(hi-origin,delta))
+        }
+    };
+    let xs=row.get(x)?;
+    let ys=row.get(y)?;
+    for (xl,xh) in xs.intervals() {
+        let (x_first,x_last)=times(xl,xh,&x0,&dx);
+        for (yl,yh) in ys.intervals() {
+            charge_call_work(work,1)?;
+            let (y_first,y_last)=times(yl,yh,&y0,&dy);
+            let k=x_first.clone().max(y_first);
+            if k>x_last || k>y_last {continue;}
+            let xv=&x0+&dx*&k;
+            let yv=&y0+&dy*&k;
+            debug_assert!(xs.contains(&xv)&&ys.contains(&yv)&&a*&xv+b*&yv==wanted);
+            charge_call_work(work,row.len().saturating_add(1))?;
+            let mut chosen=row.clone();
+            chosen.charge_affine_replacement(x,1,work)?;
+            chosen.charge_affine_replacement(y,1,work)?;
+            chosen.replace_domain(x,Rc::new(IntegerSet::singleton(&xv)));
+            chosen.replace_domain(y,Rc::new(IntegerSet::singleton(&yv)));
+            return Some(Some(chosen));
+        }
+    }
+    Some(None)
 }
 
 fn visit_form(
