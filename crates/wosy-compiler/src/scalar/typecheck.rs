@@ -6437,9 +6437,19 @@ fn is_independently_unaddressable_packed_field<'a>(
 }
 
 fn is_supported_checked_address_place(place: &ScalarPlace) -> bool {
+    fn named_storage_projection(place: &ScalarPlace) -> bool {
+        match place {
+            ScalarPlace::Name { .. } => true,
+            ScalarPlace::Field { base, .. } | ScalarPlace::Index { base, .. } =>
+                named_storage_projection(base),
+            // This change is for typed named storage, not for projecting a
+            // reborrow from an already dereferenced (possibly raw) pointer.
+            ScalarPlace::Dereference { .. } => false,
+        }
+    }
     match place {
         ScalarPlace::Name { .. } => true,
-        ScalarPlace::Field { base, .. } => matches!(base.as_ref(), ScalarPlace::Name { .. }),
+        ScalarPlace::Field { base, .. } => named_storage_projection(base),
         ScalarPlace::Dereference { raw_explicit, .. } => !*raw_explicit,
         ScalarPlace::Index { base, .. } => is_supported_checked_address_place(base),
     }

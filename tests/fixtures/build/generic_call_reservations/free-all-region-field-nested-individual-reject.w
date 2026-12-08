@@ -22,10 +22,8 @@ unit() exercise = fn {
     };
     Response inner = { .status = 200, $arena .body = [7, 11] };
     Envelope outer = { .response = inner, .extra = 45 };
-    if (outer.response.body[1] != 11) { core.system_panic(); };
     core.free(&outer.response.body);
     core.free_all(arena);
-    if (outer.response.status != 200 || outer.extra != 45) { core.system_panic(); };
 };
 exercise();
 if (allocations != 1 || releases != 1 || region_backing != null) { core.system_panic(); };

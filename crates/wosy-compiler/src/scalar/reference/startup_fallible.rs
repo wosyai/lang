@@ -15,7 +15,7 @@ pub(super) enum Path {
     Sequence(Vec<Path>),
     Alternatives(Vec<Path>),
     Attempt { binding: ReferenceBindingId, initialize: Box<Path> },
-    Assume { binding: ReferenceBindingId, succeeded: bool },
+    Assume { binding: ReferenceBindingId, succeeded: bool, imported: bool },
     Read { binding: ReferenceBindingId, site: SourceSpan },
     Terminate,
 }
@@ -49,11 +49,13 @@ fn step(path: &Path, mut states: BTreeSet<State>, findings: &mut Vec<SourceSpan>
             joined.extend(states.into_iter().map(|state| set_status(state, false)));
             joined
         }
-        Path::Assume { binding, succeeded } => states.into_iter().filter_map(|mut state| {
+        Path::Assume { binding, succeeded, imported } => states.into_iter().filter_map(|mut state| {
             if state.0.get(binding).is_some_and(|actual| actual != succeeded) { return None; }
             // A comparison of an undeclared/unseen place is not an allocation
             // receipt. It cannot fabricate a known successful attempt.
-            if let Some(actual) = state.0.get_mut(binding) { *actual = *succeeded; }
+            if *imported || state.0.contains_key(binding) {
+                state.0.insert(binding.clone(), *succeeded);
+            }
             Some(state)
         }).collect(),
         Path::Read { binding, site } => {
@@ -66,17 +68,23 @@ fn step(path: &Path, mut states: BTreeSet<State>, findings: &mut Vec<SourceSpan>
     }
 }
 
-pub(super) fn validate(
-    region: &ModuleInitializationRegion, items: &[ScalarItem],
-) -> Result<Vec<SourceSpan>, String> {
-    let attempts = region.steps.iter().filter_map(|step| {
-        let ScalarItem::Binding(binding) = &items[step.item] else { return None; };
+pub(super) fn collect(
+    source: &super::SourceIdentity, items: &[ScalarItem],
+) -> BTreeSet<ReferenceBindingId> {
+    items.iter().filter_map(|item| {
+        let ScalarItem::Binding(binding) = item else { return None; };
         binding.fallible_allocation_span?;
         let [receiver] = binding.receivers.as_slice() else { return None; };
         matches!(receiver.ty, ScalarType::RuntimeArray { .. }).then_some(module_binding(
-            &SourceSpan::new(region.source.clone(), receiver.name_span)
+            &SourceSpan::new(source.clone(), receiver.name_span)
         ))
-    }).collect::<BTreeSet<_>>();
+    }).collect()
+}
+
+pub(super) fn validate(
+    region: &ModuleInitializationRegion, items: &[ScalarItem],
+    attempts: &BTreeSet<ReferenceBindingId>,
+) -> Result<Vec<SourceSpan>, String> {
     if attempts.is_empty() { return Ok(Vec::new()); }
     let nodes = InitializerCallNodes::bind(region, items)?;
     let visitor = StartupReads { region, nodes, attempts };
@@ -91,7 +99,7 @@ pub(super) fn validate(
 struct StartupReads<'a> {
     region: &'a ModuleInitializationRegion,
     nodes: InitializerCallNodes<'a>,
-    attempts: BTreeSet<ReferenceBindingId>,
+    attempts: &'a BTreeSet<ReferenceBindingId>,
 }
 
 impl StartupReads<'_> {
@@ -155,7 +163,13 @@ impl StartupReads<'_> {
     fn place(&self, place: &ScalarPlace) -> Path {
         match place {
             ScalarPlace::Name { span, .. } => self.observe(self.nodes.module_place_value(place), self.site(*span)),
-            ScalarPlace::Field { base, .. } => self.place(base),
+            ScalarPlace::Field { base, span, .. } => {
+                if let Some(declaration) = self.nodes.module_place_value(place) {
+                    self.observe(Some(declaration), self.site(*span))
+                } else {
+                    self.place(base)
+                }
+            },
             ScalarPlace::Index { base, index, .. } => Path::Sequence(vec![self.place(base), self.expression(index)]),
             ScalarPlace::Dereference { pointer, .. } => self.expression(pointer),
         }
@@ -168,9 +182,10 @@ impl StartupReads<'_> {
             _ => return None,
         };
         for (address, null) in [(left.as_ref(), right.as_ref()), (right.as_ref(), left.as_ref())] {
-            let ScalarExpression::CheckedAddress { place: place @ ScalarPlace::Name { .. }, .. } = address else { continue; };
+            let ScalarExpression::CheckedAddress { place, .. } = address else { continue; };
             if !self.nodes.is_exact_null(null) { continue; }
-            let binding = module_binding(&self.nodes.module_place_value(place)?);
+            let Some(root) = self.nodes.module_place_value(place) else { continue; };
+            let binding = module_binding(&root);
             if self.attempts.contains(&binding) { return Some((binding, present_if_true)); }
         }
         None
@@ -192,7 +207,8 @@ impl StartupReads<'_> {
             _ => {
                 let mut order = vec![self.expression(condition)];
                 if let Some((binding, present_if_true)) = self.attempt_test(condition) {
-                    order.push(Path::Assume { binding, succeeded: selected == present_if_true });
+                    let imported = binding.source != self.region.source;
+                    order.push(Path::Assume { binding, succeeded: selected == present_if_true, imported });
                 }
                 Path::Sequence(order)
             }
@@ -223,7 +239,10 @@ impl StartupReads<'_> {
             }
             ValueField { receiver, indices, .. } => Path::Sequence(std::iter::once(self.expression(receiver))
                 .chain(indices.iter().map(|index| self.expression(index))).collect()),
-            CheckedAddress { place: ScalarPlace::Name { .. }, .. } => Path::Sequence(Vec::new()),
+            CheckedAddress { place, .. }
+                if matches!(place, ScalarPlace::Name { .. })
+                    || self.nodes.module_place_value(place).as_ref().map(module_binding)
+                        .is_some_and(|binding| self.attempts.contains(&binding)) => Path::Sequence(Vec::new()),
             RawAddress { place, .. } | CheckedAddress { place, .. } |
             Dereference { place, .. } | IndexedRead { place, .. } => self.place(place),
             GeneratedArray { factory, count, .. } => Path::Sequence(vec![self.expression(factory), self.expression(count)]),
@@ -267,11 +286,11 @@ mod tests {
         let declared = module_binding(&utterance(1));
         let some_other = module_binding(&utterance(2));
         let absent = Path::Sequence(vec![
-            Path::Assume { binding: declared.clone(), succeeded: false },
+            Path::Assume { binding: declared.clone(), succeeded: false, imported: false },
             Path::Terminate,
         ]);
         let present = Path::Sequence(vec![
-            Path::Assume { binding: declared.clone(), succeeded: true },
+            Path::Assume { binding: declared.clone(), succeeded: true, imported: false },
             Path::Read { binding: declared.clone(), site: utterance(3) },
         ]);
         let proof = Path::Sequence(vec![
@@ -281,7 +300,7 @@ mod tests {
         assert!(missing_materialization(&proof).is_empty());
         let unproved = Path::Sequence(vec![
             Path::Attempt { binding: declared.clone(), initialize: Box::new(Path::Sequence(vec![])) },
-            Path::Assume { binding: some_other, succeeded: true },
+            Path::Assume { binding: some_other, succeeded: true, imported: false },
             Path::Read { binding: declared, site: utterance(4) },
         ]);
         assert_eq!(missing_materialization(&unproved), vec![utterance(4)]);

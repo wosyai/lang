@@ -22,6 +22,7 @@ pub(crate) struct InitializerCallNodes<'a> {
     call_signatures: HashMap<*const ScalarExpression, &'a CheckedCallSignature>,
     names: HashMap<*const ScalarExpression, &'a InitializationName>,
     read_roots: HashMap<*const ScalarPlace, &'a InitializationStorage>,
+    imported_places: HashMap<*const ScalarPlace, &'a SourceSpan>,
     generated_array_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     float_types: HashMap<*const ScalarExpression, &'a ScalarType>,
     integer_mode_types: HashMap<*const ScalarExpression, &'a ScalarType>,
@@ -58,7 +59,11 @@ impl<'a> InitializerCallNodes<'a> {
     }
 
     pub(in crate::scalar) fn module_place_value(&self, place: &ScalarPlace) -> Option<SourceSpan> {
-        let InitializationStorage::Module(span) = self.read_roots.get(&std::ptr::from_ref(place)).copied()? else { return None; };
+        let token = std::ptr::from_ref(place);
+        if let Some(qualified) = self.imported_places.get(&token) {
+            return Some((*qualified).clone());
+        }
+        let InitializationStorage::Module(span) = self.read_roots.get(&token).copied()? else { return None; };
         Some(SourceSpan::new(self.source.clone(), *span))
     }
 
@@ -117,6 +122,7 @@ impl<'a> InitializerCallNodes<'a> {
             call_signatures: HashMap::new(),
             names: HashMap::new(),
             read_roots: HashMap::new(),
+            imported_places: HashMap::new(),
             float_types: HashMap::new(),
             integer_mode_types: HashMap::new(),
             value_projections: HashMap::new(),
@@ -260,6 +266,13 @@ impl<'a> InitializerCallNodes<'a> {
             proof_nodes: Some(&mut proof),
         }
         .initializer_items(region, items)?;
+        let imported = topology.structure.fallible_module_uses.iter()
+            .filter(|(site, _)| site.source != region.source)
+            .flat_map(|(site, uses)| uses.iter().map(move |ordinal| (*ordinal, site)))
+            .collect::<HashMap<_, _>>();
+        nodes.imported_places = proof.places
+            .into_iter().filter_map(|(key, occurrence)|
+                imported.get(&occurrence).map(|site| (key, *site))).collect();
         nodes.lexical_constructions = proof.lexical_constructions;
         if nodes.targets.len() != topology.calls.len() {
             return Err(format!(

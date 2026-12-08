@@ -209,7 +209,8 @@ pub(super) fn analyze_program_references(
             source: &program.source, items: &program.items, results: &mut updates,
         }]);
         validate_initializer_region_returns(&call_sites.initialization, &program.items, &program.structs, &contracts, &mut errors);
-        validate_initializer_fallible_arrays(&call_sites.initialization, &program.items, &mut errors);
+        let allocations = startup_fallible::collect(&program.source, &program.items);
+        validate_initializer_fallible_arrays(&call_sites.initialization, &program.items, &allocations, &mut errors);
         let mut roots = derive_initializer_lexical_flows(&call_sites.initialization, &program.items, &program.structs, &program.enums, &mut errors);
         for root in &mut roots { finalize_lexical_regions(root, &contracts, &mut errors); }
         roots
@@ -537,6 +538,19 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 self.call_sites.structure.fallible_module_uses.get(*site)
                     .is_some_and(|uses| uses.contains(&ordinal))))
             .map(module_binding)
+    }
+
+    fn qualified_global_place(&self, place: &ScalarPlace, ordinal: OccurrenceOrdinal) -> Option<ReferenceBindingId> {
+        let ScalarPlace::Field { .. } = place else { return None; };
+        // A qualified module member has a resolved storage occurrence of its
+        // own; the namespace spelling is not a value or a reference root.
+        let base = self.place_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceBase);
+        self.call_sites.structure.resolved_namespace_places.get(&base)?;
+        let site = self.call_sites.structure.fallible_module_uses.iter()
+            .find(|(_, uses)| uses.contains(&ordinal)).map(|(site, _)| site)
+            .or_else(|| self.call_sites.structure.module_storage_uses.iter().find(|(_, uses)|
+                uses.iter().any(|(use_site, _)| *use_site == ordinal)).map(|(site, _)| site))?;
+        Some(module_binding(site))
     }
 
     fn region_allocator_type(&self, ty: &ScalarType) -> bool {
@@ -2700,6 +2714,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             } => {
                 let place_ordinal = self.place_ordinal(parent, OccurrenceEdge::ExpressionPlace);
                 let root = self.place_root(place, place_ordinal);
+                let qualified = self.qualified_global_place(place, place_ordinal);
                 let mut reborrow = None;
                 let parents = match root.place {
                     ScalarPlace::Dereference { pointer, .. } => {
@@ -2765,7 +2780,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                 },
                                 _,
                             ) => {
-                                let binding = match &self.call_sites.named_place_roots {
+                                let binding = if let Some(qualified) = qualified.as_ref() {
+                                    qualified.clone()
+                                } else { match &self.call_sites.named_place_roots {
                                     NamedPlaceRootFacts::Prepared(roots) => match roots.get(&root.ordinal) {
                                         Some(NamedPlaceRootIdentity::ModuleValue(declaration)) => module_binding(declaration),
                                         _ => self.named_place_binding(name, *name_span, root.ordinal)?,
@@ -2774,7 +2791,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                                         Some(declaration) => module_binding(declaration),
                                         None => self.named_place_binding(name, *name_span, root.ordinal)?,
                                     },
-                                };
+                                } };
                                 (
                                     binding.clone(),
                                     binding.declaration_span,
@@ -2802,7 +2819,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             }
                         };
                     let mut projections = Vec::new();
-                    collect_reference_projections(place, parent_loan.as_ref(), &mut projections);
+                    if qualified.is_none() {
+                        collect_reference_projections(place, parent_loan.as_ref(), &mut projections);
+                    }
                     let loan = ReferenceLoanId {
                         mode: *mutability,
                         origin_place: ReferencePlaceId {
@@ -3435,6 +3454,21 @@ impl<'a> ReferenceFlowBuilder<'a> {
         scope: ReferenceScopeId,
         ordinal: OccurrenceOrdinal,
     ) -> Result<(), ReferenceAnalysisError> {
+        if let Some(binding) = self.module_fallible_place(ordinal) {
+            let span = expression_span(value);
+            let ty = self.call_sites.structure.checked_types.expressions.get(&ordinal).cloned()
+                .ok_or_else(|| self.missing_context(span, ReferenceAnalysisErrorReason::MissingResolvedBinding))?;
+            if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                let name = match value {
+                    ScalarExpression::Name { name, .. } | ScalarExpression::Member { name, .. } => name,
+                    _ => return Err(self.missing_context(span, ReferenceAnalysisErrorReason::MissingResolvedBinding)),
+                };
+                let named = ScalarPlace::Name { name: name.clone(), span };
+                let place = self.reference_place(&named, binding.clone(), None);
+                self.point(CfgPointKind::Move { place, ty, owner: binding }, span, scope, BTreeSet::new());
+                return Ok(());
+            }
+        }
         let (binding, place, ty, span) = match value {
             ScalarExpression::Name { name, span } => {
                 let binding = match self.prepared_name_identity(ordinal, *span)? {
@@ -6361,6 +6395,11 @@ fn transfer_reference_facts(
                             source_span: point.source_span.clone(),
                             origins,
                         });
+                    }
+                    if place.binding.kind == ReferenceBindingKind::ModuleStorage && place.projections.is_empty() {
+                        if let Some(materialized) = state.fallible_status.get_mut(&place.binding) {
+                            *materialized = Some(false);
+                        }
                     }
                     if !state.moved.iter().any(|(moved, _)| moved == &place) {
                         state.moved.push((place, point.source_span.clone()));
@@ -10515,10 +10554,13 @@ pub(super) fn analyze_project_references_with_call_points(
         errors.extend(specialize_reference_results(&mut views, &structs, &enums));
         if errors.is_empty() {
             let contracts = collect_region_contracts(&views);
+            let allocations = modules.iter().flat_map(|module|
+                startup_fallible::collect(&module.source, &module.items)
+            ).collect();
             for (index, module) in modules.iter().enumerate() {
                 let Some(region) = call_sites.initialization_region(index) else { continue; };
                 validate_initializer_region_returns(region, &module.items, &structs, &contracts, &mut errors);
-                validate_initializer_fallible_arrays(region, &module.items, &mut errors);
+                validate_initializer_fallible_arrays(region, &module.items, &allocations, &mut errors);
                 let mut roots = derive_initializer_lexical_flows(region, &module.items, &structs, &enums, &mut errors);
                 for root in &mut roots { finalize_lexical_regions(root, &contracts, &mut errors); }
                 if !roots.is_empty() {
@@ -10952,9 +10994,10 @@ impl From<&region_obligations::DirectRegionReturn> for RegionCallShape {
 fn validate_initializer_fallible_arrays(
     region: &ModuleInitializationRegion,
     items: &[ScalarItem],
+    allocations: &BTreeSet<ReferenceBindingId>,
     errors: &mut Vec<ReferenceAnalysisError>,
 ) {
-    match startup_fallible::validate(region, items) {
+    match startup_fallible::validate(region, items, allocations) {
         Ok(sites) => errors.extend(sites.into_iter().map(|source_span| ReferenceAnalysisError::MissingContext {
             source_span, reason: ReferenceAnalysisErrorReason::FallibleArrayRequiresMaterialization,
         })),
