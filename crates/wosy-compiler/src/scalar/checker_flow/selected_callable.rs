@@ -101,7 +101,7 @@ pub(super) fn install_returned<'a>(
         charge_call_work(work,rows.0.len().saturating_add(1))?;
         for row in &mut rows.0 {
             let old=IntegerInputs(vec![row.clone()]);
-            match super::projected_closure::argument(caller,site,index,roots,&old)? {
+            match original_typed_integer_operand(caller,site,index,roots,&old)? {
                 NestedIntegerOperand::Exact((ty,value)) if ty==&formal.ty=>
                     row.cells.push(Rc::new(IntegerSet::singleton(value))),
                 NestedIntegerOperand::Axis(ty,source) if ty==&formal.ty=>
@@ -220,7 +220,7 @@ pub(super) fn exact_lexical_result<'a>(
         let entry = IntegerInputs(vec![original.clone()]);
         let concrete = (|| {
             let arguments = signature.parameters.iter().enumerate().map(|(i, ty)| {
-                match super::projected_closure::argument(caller,site,i,roots,&entry)? {
+                match original_typed_integer_operand(caller,site,i,roots,&entry)? {
                     NestedIntegerOperand::Exact((actual, value)) if actual == ty => Some(value),
                     NestedIntegerOperand::Axis(actual, axis) if actual == ty => original.get(axis)?.singleton_value(),
                     _ => None,

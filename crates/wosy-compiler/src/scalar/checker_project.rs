@@ -19350,6 +19350,7 @@ fn closed_actual_unit_history_frame(body: &FunctionCallSites) -> bool {
 #[cfg(feature = "internal-checker")]
 fn closed_actual_unit_with_scalar_history_frame(body: &FunctionCallSites) -> bool {
     closed_actual_unit_history_shape(body,true)
+        || closed_returned_array_consumer(body)
         || ((!body.structure.projected_lexical_closures.is_empty()
             || !body.structure.checker_returned_callable_bindings.is_empty()) && closed_selected_callable_history(body))
 }

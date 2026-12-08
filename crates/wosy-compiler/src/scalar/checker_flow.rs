@@ -7199,6 +7199,20 @@ fn nested_integer_operand<'a>(
     nested_lexical_operand(ty, binding, roots, path, work)
 }
 
+#[cfg(feature = "internal-checker")]
+fn original_typed_integer_operand<'a>(
+    caller:&'a FunctionCallSites,site:OccurrenceOrdinal,slot:usize,
+    roots:&IntegerRoots<'_>,path:&'a IntegerInputs,
+)->Option<NestedIntegerOperand<'a>> {
+    let (expression,ty)=checked_scalar_call_argument_at(&caller.structure,site,slot,false,false)?;
+    if let Some(value)=caller.structure.prepared_range_literals.get(&expression)
+        .filter(|value|super::typecheck::integer_literal_fits_type(value,ty))
+    {
+        return Some(NestedIntegerOperand::Exact((ty,value)));
+    }
+    nested_integer_operand(caller,site,slot,roots,path,false,None)
+}
+
 fn nested_lexical_operand<'a>(
     ty: &'a ScalarType, binding: &ReferenceBindingId, roots: &IntegerRoots<'_>,
     path: &'a IntegerInputs, work: Option<&mut usize>,
@@ -10363,10 +10377,16 @@ impl IntegerInputs {
         let mut out=[Self::default(),Self::default()];
         charge_call_work(work,self.0.len())?;
         for (left,lanes) in resolve(&comparison.operands[0],Self(self.0.clone()),roots,&comparison.ty,work)? {
-            for (right,rows) in resolve(&comparison.operands[1],lanes,roots,&comparison.ty,work)? {
+            for (right,mut rows) in resolve(&comparison.operands[1],lanes,roots,&comparison.ty,work)? {
                 let op=comparison.relation;
                 let atom=match (left,right) {
-                    (AxisOrLiteral::Axis(a),AxisOrLiteral::Axis(b))=>OrdinaryIntegerAtom::Lexical([a,b],op),
+                    (AxisOrLiteral::Axis(a),AxisOrLiteral::Axis(b))=>{
+                        // Positions were already proven in the same typed
+                        // shapes. The retained values still need the real
+                        // relational comparison, not cardinality enumeration.
+                        for row in &mut rows.0 {row.allow_wide_order=true;}
+                        OrdinaryIntegerAtom::Lexical([a,b],op)
+                    },
                     (AxisOrLiteral::Axis(a),AxisOrLiteral::Literal(b))=>OrdinaryIntegerAtom::Literal(a,op,b),
                     (AxisOrLiteral::Literal(a),AxisOrLiteral::Axis(b))=>OrdinaryIntegerAtom::Literal(b,op.reversed(),a),
                     (AxisOrLiteral::Literal(_),AxisOrLiteral::Literal(_))=>return None,
@@ -11144,6 +11164,8 @@ fn has_typed_lexical_order(structure:&OccurrenceStructure) -> bool {
     while let Some(node)=pending.pop() {
         match node {
             Boolean::Lexical(_)=>return true,
+            Boolean::ReturnedCell(comparison) if comparison.operands.iter().all(|value|!matches!(
+                value,super::reference::CheckerReturnedCellOperand::Literal(_)))=>return true,
             Boolean::Not(child)=>pending.push(child),
             Boolean::And(children)|Boolean::Or(children)=>pending.extend(children.iter()),
             _=>{},

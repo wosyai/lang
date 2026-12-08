@@ -103,7 +103,7 @@ pub(super) fn apply_direct_closed_array<'a>(
     for original in original.0 {
         let row = IntegerInputs(vec![original.clone()]);
         let operands = signature.parameters.iter().enumerate().map(|(axis, ty)| {
-            Some(match nested_integer_operand(caller, call, axis, roots, &row, false, None)? {
+            Some(match original_typed_integer_operand(caller,call,axis,roots,&row)? {
                 NestedIntegerOperand::Exact((actual, value)) if actual == ty => Atom::Literal(value.clone()),
                 NestedIntegerOperand::Axis(actual, axis) if actual == ty => Atom::Axis(axis),
                 _ => return None,
