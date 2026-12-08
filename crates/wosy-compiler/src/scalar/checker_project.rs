@@ -3418,7 +3418,8 @@ fn try_closed_float_startup_arguments(
     let mut dispatch = stateful_provider::Dispatch::default();
     let can_cut = effects.startup_search.as_ref().is_some_and(|search| {
         let search = search.borrow();
-        search.remaining() == 1 && !search.proof_only_continuation() && !search.pending_named_startup_observation()
+        !search.is_unbounded() && search.remaining() == 1
+            && !search.proof_only_continuation() && !search.pending_named_startup_observation()
     });
     if !can_cut { dispatch.collect_completed_refutations(); }
     dispatch.record_actual_entries();
@@ -6445,6 +6446,13 @@ enum PreparedExactChild<'a> {
     #[cfg(feature = "internal-checker")]
     ProvenUnitNonreturn,
     #[cfg(feature = "internal-checker")]
+    VerifiedNestedRank {
+        target:PreparedCallable,
+        parameters:Vec<ScalarType>,
+        arguments:Vec<BigInt>,
+        value:BigInt,
+    },
+    #[cfg(feature = "internal-checker")]
     ClosedOrdinaryRank {
         target:PreparedCallable,
         body_source:&'a SourceIdentity,
@@ -8212,6 +8220,28 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     let mut child = match self.prepare_exact_child::<NAMED>(frame, ancestors, call, active_collection, routed_unit)? {
                         PreparedExactChild::Enter(child) => child,
                         #[cfg(feature = "internal-checker")]
+                        PreparedExactChild::VerifiedNestedRank {target,parameters,arguments,value} => {
+                            let ordered=active_collection.ok_or(ProjectCheck::Unsupported)?;
+                            let effects=ordered.failures.borrow();
+                            let span=frame.body.occurrences.get(call.occurrence().0)
+                                .ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+                            let site=wosy_syntax::SourceSpan::new(frame.source.clone(),span);
+                            let mut trace=effects.startup_search.as_ref().ok_or(ProjectCheck::Unsupported)?.borrow_mut();
+                            let body=self.calls.function_body(target.0,target.1,None).ok_or(ProjectCheck::Unsupported)?;
+                            trace.charge_proof_frame(body).ok_or(ProjectCheck::Unsupported)?;
+                            trace.append(failure_search::PathStep::Call(site.clone())).ok_or(ProjectCheck::Unsupported)?;
+                            trace.ranked_observations.push(failure_search::StartupProofObservation {
+                                target,site:site.clone(),directive_position:effects.records.len(),
+                                parameters,arguments,returned:value.clone(),
+                            });
+                            trace.append(failure_search::PathStep::Return(site)).ok_or(ProjectCheck::Unsupported)?;
+                            drop(trace);
+                            drop(effects);
+                            self.note_reached(target);
+                            frame.cursor.resume(call,None,ActualCallResult::Integer(value)).ok_or(ProjectCheck::Unsupported)?;
+                            continue;
+                        }
+                        #[cfg(feature = "internal-checker")]
                         PreparedExactChild::ClosedOrdinaryRank {target,body_source,plan,depths,value} => {
                             if let Some(trace) = active_collection.and_then(|ordered|ordered.failures.borrow().startup_search.clone()) {
                                 use failure_search::PathStep;
@@ -8934,6 +8964,18 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             return Err(ProjectCheck::Unsupported);
         }
         #[cfg(feature = "internal-checker")]
+        let verified_nested_rank = if ACTUAL_STARTUP && !NAMED && !Observer::ENABLED
+            && matches!(effect,ExactCallEffect::Scalar {binding:Some(_),ty,..} if is_integer_type(ty))
+            && parent.source==&owner.source && !self.active.contains(&target)
+        {
+            collection.and_then(|ordered|ordered.failures.borrow().startup_search.clone()).and_then(|trace| {
+                let span=caller.occurrences.get(call.0)?.span;
+                let trace=trace.borrow();
+                let recipe=trace.binary_ranked_value.as_ref()?;
+                (recipe.target==target && recipe.nested_edges.contains(&span)).then(||recipe.value.clone())
+            })
+        } else {None};
+        #[cfg(feature = "internal-checker")]
         let ordinary_rank = if ACTUAL_STARTUP && !NAMED && !Observer::ENABLED
             && matches!(effect,ExactCallEffect::Scalar {binding:Some(_),ty,..} if is_integer_type(ty))
             && parent.source==&owner.source && !self.active.contains(&target)
@@ -8982,7 +9024,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 wosy_syntax::SourceSpan::new(parent.source.clone(), outer_range),
                 wosy_syntax::SourceSpan::new(parent.source.clone(), inner_range), values.clone()));
             Some(values)
-        } else if ordinary_rank.is_some() || (ACTUAL_STARTUP && !NAMED && parent.source==&owner.source
+        } else if ordinary_rank.is_some() || verified_nested_rank.is_some() || (ACTUAL_STARTUP && !NAMED && parent.source==&owner.source
             && matches!(effect,ExactCallEffect::Scalar{binding:Some(_),ty,..} if is_integer_type(ty))
             && closed_wide_selected_scalar(body))
         {
@@ -9140,6 +9182,17 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }
             _ => return Err(ProjectCheck::Unsupported),
         } };
+        #[cfg(feature = "internal-checker")]
+        if let Some(value)=verified_nested_rank {
+            let trace=collection.and_then(|ordered|ordered.failures.borrow().startup_search.clone())
+                .ok_or(ProjectCheck::Unsupported)?;
+            let accepts=trace.borrow().binary_ranked_value.as_ref()
+                .is_some_and(|recipe|recipe.admits(target,exact));
+            if !accepts || !integer_literal_fits_type(&value,expected) {return Err(ProjectCheck::Unsupported);}
+            return Ok(PreparedExactChild::VerifiedNestedRank {
+                target,parameters:signature.parameters.clone(),arguments:exact.iter().map(|value|(*value).clone()).collect(),value,
+            });
+        }
         #[cfg(feature = "internal-checker")]
         if let Some(plan)=ordinary_rank {
             if let Some((depths,value))=plan.evaluate(body,exact) {
@@ -16509,6 +16562,18 @@ fn run_named_configured_check_with_checkpoint<const LOCAL_CATALOGS: bool>(
         return catalog_composition::run(&prepared, scope, startup_count, (), cohort.as_ref());
     };
     if first_plan.typed.measure.is_some() || plans.iter().any(|plan| plan.typed.measure.is_some()) {
+        // Use the same typed authored walk as the bounded query once an
+        // actual nested ranked edge has been authenticated. Select the
+        // walk before executing it; do not retry a rejected analysis.
+        if plans.is_empty() && cohort.is_none() && startup_count==1 && project.modules.len()==1
+            && first_plan.typed.body.boundary.parameters.len()==2 && first_plan.typed.measure.is_some()
+            && !nested_exact_rank_edges(project,prepared.prepared.parts().1,&prepared.source,
+                &[&prepared.source],first_plan.target)?.is_empty()
+        {
+            let (receipt,completion)=run_private_named_after_startup_in_mode(prepared,scope,None,None,true)?;
+            if completion!=StartupAuthoredCompletion::Exhausted {return Err(ProjectCheck::Unsupported);}
+            return Ok(receipt);
+        }
         return run_closed_ranked_checks::<LOCAL_CATALOGS>(&prepared, scope, startup_count, &first_plan, &plans, cohort.as_ref());
     }
     let citations = LOCAL_CATALOGS.then(|| PublicProofCatalog {
@@ -20954,7 +21019,12 @@ fn capture_startup_authored_path<'owner>(
     source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])], binary_ranked_value: Option<BinaryRankedValue>,
 ) -> Result<CapturedAuthoredStartup<'owner>, ProjectCheck> {
     let (project, _) = owner.parts();
-    let count = if proof_free_scalars.is_some() || qualified { project.initialization_order.len() }
+    let checked_nested_rank = binary_ranked_value.as_ref().is_some_and(|recipe|
+        !recipe.nested_edges.is_empty() && !qualified
+            && ranked.is_some_and(|(target,_)|recipe.target==target));
+    let all_authored = checked_nested_rank && binary_ranked_value.as_ref().is_some_and(|recipe|recipe.all_authored);
+    if all_authored && cap.is_some() {return Err(ProjectCheck::Unsupported);}
+    let count = if proof_free_scalars.is_some() || qualified || checked_nested_rank { project.initialization_order.len() }
         else { 1 };
     let has_bare_calls = !named.is_empty() || !source_named.is_empty();
     if wide_rank.as_ref().is_some_and(|recipe| has_bare_calls || (qualified && count != 2)
@@ -20962,20 +21032,24 @@ fn capture_startup_authored_path<'owner>(
         || (has_bare_calls && project.modules.len() != count && !allow_dormant)
         || named.iter().any(|(_, sites)| sites.is_empty())
         || source_named.iter().any(|(_, sites)| sites.is_empty())
-        || ranked.is_some_and(|(_, sites)| sites.is_empty() || named.len() + source_named.len() > 1 || (qualified && has_bare_calls))
+        || ranked.is_some_and(|(_, sites)| (sites.is_empty() && !checked_nested_rank)
+            || named.len() + source_named.len() > 1 || (qualified && has_bare_calls))
     {
         return Err(ProjectCheck::Unsupported);
     }
     let startup = project.modules.get(..count).ok_or(ProjectCheck::Unsupported)?;
     let (root, ordinals) = package_startup_order(project, startup)?;
-    if cap.is_none() && (proof_free_scalars.is_some() || !callable_roots.is_empty()) {
+    if cap.is_none() && !all_authored && (proof_free_scalars.is_some() || !callable_roots.is_empty()) {
         return Err(ProjectCheck::Unsupported);
     }
     let mut search = match cap {
         Some(cap) => failure_search::StartUpSearch::new(root, cap),
+        None if all_authored => failure_search::StartUpSearch::all_authored(root),
         None => failure_search::StartUpSearch::formal_only(root),
     };
-    search.proof_free_scalar_initializers = proof_free_scalars.is_some();
+    // Same checked cursor for ordinary Unit frames interleaved with the
+    // pre-verified rank; the recipe itself remains separate named evidence.
+    search.proof_free_scalar_initializers = proof_free_scalars.is_some() || checked_nested_rank;
     search.named_cross_source = qualified;
     search.ranked_target = ranked.map(|(target, _)| target);
     search.binary_ranked_value = binary_ranked_value;
@@ -21023,7 +21097,7 @@ impl CapturedAuthoredStartup<'_> {
             || search.pending_wide_forward.is_some()
         { return Err(ProjectCheck::Unsupported); }
         let (completion, active) = match outcome {
-            Ok(initialization) if cap.is_none() =>
+            Ok(initialization) if cap.is_none() && !search.is_unbounded() =>
                 (StartupAuthoredCompletion::LimitReached, initialization.had_obligations),
             Ok(initialization) if search.remaining() > 0 => {
                 if proof_free_scalars.is_some_and(|required| required.iter().any(|target| !initialization.reached.contains(target))) {
@@ -21036,9 +21110,9 @@ impl CapturedAuthoredStartup<'_> {
             Err(error) => return Err(error),
             _ => return Err(ProjectCheck::Unsupported),
         };
-        if cap.map_or(0, std::num::NonZeroUsize::get).checked_sub(search.remaining()) != Some(effects.records.len()) {
-            return Err(ProjectCheck::Unsupported);
-        }
+        let selected_count=if search.is_unbounded() {Some(search.selected_count())}
+            else {cap.map_or(0, std::num::NonZeroUsize::get).checked_sub(search.remaining())};
+        if selected_count!=Some(effects.records.len()) {return Err(ProjectCheck::Unsupported);}
         if proof_free_scalars.is_some() || !callable_roots.is_empty() {
             // Only admitted records reach the incumbent renderer. A projection
             // refusal invalidates the complete transaction.
@@ -22090,6 +22164,14 @@ fn obligation_free_typed_startup(owner:&PreparedCheckerProject, root:&SourceIden
 fn run_private_named_after_startup(
     owner: &PreparedProofModule, scope: ScalarCheckerScope, cap: Option<std::num::NonZeroUsize>, expected: Option<StartupNamedMode>,
 ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ProjectCheck> {
+    run_private_named_after_startup_in_mode(owner,scope,cap,expected,false)
+}
+
+#[cfg(feature = "internal-checker")]
+fn run_private_named_after_startup_in_mode(
+    owner: &PreparedProofModule, scope: ScalarCheckerScope, cap: Option<std::num::NonZeroUsize>, expected: Option<StartupNamedMode>,
+    all_authored:bool,
+) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ProjectCheck> {
     let (project, calls) = owner.prepared.parts();
     let startup_count = project.initialization_order.len();
     let qualified = startup_count > 1;
@@ -22510,6 +22592,13 @@ fn run_private_named_after_startup(
     // This pure typed call authorizes its exact initialized owner in the
     // startup census, not an independent theorem under main-flow-only.
     qualified_imports.extend(initialized_arithmetic_providers);
+    let nested_rank_edges=if !qualified && plans.is_empty() && expected.is_none() && !has_dormant && arrays.is_empty() {
+        if let Some(plan)=ranked.as_ref().filter(|plan|plan.typed.body.boundary.parameters.len()==2) {
+            nested_exact_rank_edges(project,calls,root,&sources,plan.target)?
+        } else {Vec::new()}
+    } else {Vec::new()};
+    if all_authored && (cap.is_some() || nested_rank_edges.is_empty()) {return Err(ProjectCheck::Unsupported);}
+    symbolic_forwarders.extend(nested_rank_edges.iter().map(|&(item,call,_)|(root,item,call)));
     let incoming = calls.owned_startup_callable_uses_by_source(root, &sources,
         plans.iter().chain(ranked.iter())
             .map(|plan| (plan.proof_source, plan.function.name_span))
@@ -22542,7 +22631,7 @@ fn run_private_named_after_startup(
         Ok(site)
     }).collect::<Result<Vec<_>, _>>()?;
     let ranked_sites = ranked_sites.as_slice();
-    let reached_rank = !ranked_sites.is_empty();
+    let reached_rank = !ranked_sites.is_empty() || !nested_rank_edges.is_empty();
     if reached_rank && ranked_requires_equality { return Err(ProjectCheck::Unsupported); }
     let mut invoked = Vec::new();
     let mut enrolled = HashSet::new();
@@ -22609,9 +22698,12 @@ fn run_private_named_after_startup(
     // admitted above. All other uses of the named targets were refused
     // by the incoming-edge census, so an independent proof diagnostic
     // never becomes an ordinary authored path.
-    let (callable_roots, _, _) =
-        plan_closed_authored_roots(&owner.prepared, root, startup_count, &ordinals, authored_roots, false)?;
-    let authored = if cap.is_some() { callable_roots.as_slice() } else { &[] };
+    let (callable_roots, required_ordinary_starts, proven_joins) =
+        plan_closed_authored_roots(&owner.prepared, root, startup_count, &ordinals, authored_roots, !nested_rank_edges.is_empty())?;
+    if !proven_joins.is_empty() || (cap.is_none() && !all_authored && !required_ordinary_starts.is_empty()) {
+        return Err(ProjectCheck::Unsupported);
+    }
+    let authored = if cap.is_some() || all_authored { callable_roots.as_slice() } else { &[] };
     // Legacy dormant observers walk declaration order, not proof clause
     // order. Preserve it even when typed goals were authored in reverse.
     let owner_order = project.initialization_order.iter().chain(dormant.iter().map(|module| &module.source)).enumerate()
@@ -22641,7 +22733,8 @@ fn run_private_named_after_startup(
             let mut work=0;
             let domain=verified.where_guard.integer_rectangle(plan.typed.body,&mut work)
                 .ok_or(ProjectCheck::Unsupported)?;
-            let recipe=BinaryRankedValue {target:plan.target, domain, value:verified.value.clone()};
+            let recipe=BinaryRankedValue {target:plan.target, domain, value:verified.value.clone(),
+                nested_edges:nested_rank_edges.iter().map(|&(_,_,span)|span).collect(),all_authored};
             (Some(verified),None,Some(recipe))
         } else { (Some(prepare_capped_ranked_receipts(plan)?), None, None) }
     } else { (None, None, None) };
@@ -22651,7 +22744,7 @@ fn run_private_named_after_startup(
     let stop_after_qualified_authored_limit = expected.is_none() && cap.is_some()
         && mode == StartupNamedMode::Qualified;
     let (records, mut end, mut trace, mut active) = run_startup_authored_path_with_binary(&owner.prepared, cap, &[], qualified,
-        authored, None, verified_rank.as_ref().map(|rank| (rank.target, ranked_sites)), reached_scalar_relation, wide_rank, &multi_scalar_bare, &forwarding_bare, has_dormant,
+        authored, ((cap.is_some() || all_authored) && !nested_rank_edges.is_empty()).then_some(required_ordinary_starts.as_slice()), verified_rank.as_ref().map(|rank| (rank.target, ranked_sites)), reached_scalar_relation, wide_rank, &multi_scalar_bare, &forwarding_bare, has_dormant,
         stop_after_qualified_authored_limit, &invoked, binary_ranked_value)?;
     let selected_qualified_prefix = stop_after_qualified_authored_limit
         && end == StartupAuthoredCompletion::LimitReached;
@@ -22669,10 +22762,18 @@ fn run_private_named_after_startup(
                 { return Err(ProjectCheck::Unsupported); }
             }
         } else {
-            if trace.ranked_observations.len() != ranked_sites.len() || !trace.wide_rank_observations.is_empty() {
+            let original_startup_count=trace.ranked_observations.iter().filter(|observed|
+                !trace.binary_ranked_value.as_ref().is_some_and(|recipe|recipe.nested_edges.contains(&observed.site.range))).count();
+            if original_startup_count != ranked_sites.len() || !trace.wide_rank_observations.is_empty() {
                 return Err(ProjectCheck::Unsupported);
             }
-            check_capped_ranked_receipts(rank, &mut trace, &owner.source)?;
+            // A completed authored cutoff cannot invent a later child
+            // activation. The named proof was already authenticated above.
+            let capped_before_any_nested_call = !nested_rank_edges.is_empty() && ranked_sites.is_empty()
+                && trace.ranked_observations.is_empty() && trace.remaining()==0
+                && end==StartupAuthoredCompletion::LimitReached
+                && cap.is_some_and(|cap|cap.get()==records.len());
+            if !capped_before_any_nested_call {check_capped_ranked_receipts(rank, &mut trace, &owner.source)?;}
         }
         active = true;
     }
@@ -22796,6 +22897,8 @@ struct BinaryRankedValue {
     target: PreparedCallable,
     domain: Vec<IntegerSet>,
     value: BigInt,
+    nested_edges:HashSet<ByteSpan>,
+    all_authored:bool,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -22804,6 +22907,46 @@ impl BinaryRankedValue {
         self.target==target && actual.len()==self.domain.len()
             && self.domain.iter().zip(actual).all(|(axis,value)|axis.contains(value))
     }
+}
+
+#[cfg(feature = "internal-checker")]
+fn nested_exact_rank_edges(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,root:&SourceIdentity,sources:&[&SourceIdentity], target:PreparedCallable,
+)->Result<Vec<(usize,OccurrenceOrdinal,ByteSpan)>,ProjectCheck> {
+    if sources!=[root] {return Ok(Vec::new());}
+    let initial=calls.initialization_region(target.0).ok_or(ProjectCheck::Unsupported)?;
+    if &initial.source!=root {return Ok(Vec::new());}
+    let ModuleInitializationDetail::Occurrences(entry)=&initial.detail else {return Ok(Vec::new());};
+    let mut entered=HashSet::new();
+    let mut stack=entry.call_targets.values().filter_map(|call| {
+        let ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration}=call else {return None;};
+        if &declaration.source!=root {return None;}
+        let owner=project.modules.get(target.0)?;
+        let item=owner.items.iter().position(|item|matches!(item,ScalarItem::Function(function)
+            if function.name_span==declaration.range))?;
+        Some((target.0,item))
+    }).collect::<Vec<_>>();
+    let mut sites=Vec::new();
+    let mut work=0;
+    while let Some((module,item))=stack.pop() {
+        if module!=target.0 || (module,item)==target || !entered.insert(item) {continue;}
+        let body=calls.function_body(module,item,None).ok_or(ProjectCheck::Unsupported)?;
+        if !body.checker_returns_unit() || !closed_actual_unit_with_scalar_history_frame(body)
+            || !body.structure.module_storage_uses.is_empty() || body.contextual_formal().is_some()
+            || body.boundary.parameters.iter().any(|slot|!is_integer_type(&slot.ty)) {continue;}
+        super::checker_flow::charge_call_work(&mut work,body.occurrences.len()).ok_or(ProjectCheck::Unsupported)?;
+        for (&site,&callee) in &body.structure.checker_direct_targets {
+            if callee==target {
+                if !body.structure.checker_integer_call_locals.values().any(|origin|origin.call==site) {
+                    return Err(ProjectCheck::Unsupported);
+                }
+                let span=body.occurrences.get(site.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+                sites.push((item,site,span));
+            } else {stack.push(callee);}
+        }
+    }
+    sites.sort_by_key(|&(item,site,_)|(item,site.0));
+    Ok(sites)
 }
 
 #[cfg(feature = "internal-checker")]

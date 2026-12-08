@@ -61,6 +61,7 @@ pub(super) enum Admission { Duplicate, Selected, SelectedAndStop }
 /// budget itself neither selects routes nor evaluates proof expressions.
 struct AuthoredPathBudget {
     remaining: usize,
+    unbounded:bool,
     selected: HashSet<FailurePath>,
     #[cfg(test)]
     selected_in_order: Vec<Vec<PathStep>>,
@@ -68,14 +69,14 @@ struct AuthoredPathBudget {
 
 impl AuthoredPathBudget {
     fn new(remaining: usize) -> Self {
-        Self { remaining, selected: HashSet::new(),
+        Self { remaining, unbounded:false, selected: HashSet::new(),
             #[cfg(test)]
             selected_in_order: Vec::new(),
         }
     }
 
     fn is_pristine(&self, cap: NonZeroUsize) -> bool {
-        self.remaining == cap.get() && self.selected.is_empty()
+        !self.unbounded && self.remaining == cap.get() && self.selected.is_empty()
     }
 
     fn admit(&mut self, path: FailurePath) -> Option<Admission> {
@@ -85,6 +86,7 @@ impl AuthoredPathBudget {
         if !self.selected.insert(path) { return Some(Admission::Duplicate); }
         #[cfg(test)]
         self.selected_in_order.push(observed);
+        if self.unbounded {return Some(Admission::Selected);}
         self.remaining -= 1;
         Some(if self.remaining == 0 { Admission::SelectedAndStop } else { Admission::Selected })
     }
@@ -193,6 +195,17 @@ impl StartUpSearch {
     pub(super) fn new(root: &SourceIdentity, cap: NonZeroUsize) -> Self {
         Self::with_budget(root, cap.get(), false)
     }
+
+    pub(super) fn all_authored(root:&SourceIdentity)->Self {
+        // The nonzero field preserves the existing continuation test;
+        // admission never decreases it in this explicitly uncapped mode.
+        let mut search=Self::with_budget(root,1,false);
+        search.budget.unbounded=true;
+        search
+    }
+
+    pub(super) fn is_unbounded(&self)->bool {self.budget.unbounded}
+    pub(super) fn selected_count(&self)->usize {self.budget.selected.len()}
 
     // The intact typed observer still needs its original reachable
     // returns after the ordinary output budget is exhausted. Those
@@ -568,6 +581,26 @@ impl StartUpSearch {
 mod tests {
     use super::*;
     use wosy_syntax::ByteSpan;
+
+    #[test]
+    fn explicitly_uncapped_paths_keep_order_without_treating_the_continuation_marker_as_a_limit() {
+        let owner = SourceIdentity::new("project".into(), "package".into(), "src/main.w".into(), "revision".into());
+        let at = |start| SourceSpan::new(owner.clone(), ByteSpan::new(start, start + 1));
+        let mut search = StartUpSearch::all_authored(&owner);
+        assert!(search.is_unbounded());
+        assert!(!search.budget.is_pristine(NonZeroUsize::MIN));
+        for i in 1..=3 {
+            let path = || FailurePath {
+                steps: vec![PathStep::Startup(owner.clone()), PathStep::Call(at(i))],
+                directive: at(10),
+            };
+            assert!(matches!(search.budget.admit(path()), Some(Admission::Selected)));
+            assert!(matches!(search.budget.admit(path()), Some(Admission::Duplicate)));
+            assert!(!search.cannot_continue());
+        }
+        assert_eq!(search.selected_count(),3);
+        assert_eq!(search.budget.selected_in_order.len(),3);
+    }
 
     #[test]
     fn authored_quota_counts_occurrences_not_repeated_observations() {
