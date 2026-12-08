@@ -1432,7 +1432,7 @@ scalar_local_write_bool = f"""%%start
 cases.extend([
     ("exact-startup-integer-return-direct-local-write",scalar_local_write_direct,188,b"REVISEDAFTER-WRITE"),
     ("exact-startup-integer-return-nested-local-write",scalar_local_write,188,b"REVISEDAFTER-WRITE"),
-    ("exact-startup-integer-return-formal-write-refused",scalar_local_write_formal,2,b"unsupported analysis"),
+    ("exact-startup-integer-return-formal-write-retains-copies",scalar_local_write_formal,188,b"NEVER-SCALAR-WRITE"),
     ("exact-startup-integer-return-bool-local-write",scalar_local_write_bool,189,b"AFTER-BOOL-WRITE"),
     ("exact-startup-integer-return-context-write-refused",scalar_local_write_context,2,b"unsupported analysis"),
 ])

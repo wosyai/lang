@@ -17412,7 +17412,12 @@ fn closed_startup_integer_local_write_frame(body: &FunctionCallSites, owner: Opt
         && witness_history_directives_mode(body, true, false, true)
         && body.assignments.keys().all(|&(block, item)| {
             super::checker_flow::exact_lexical_scalar_assignment_members(body, super::control::BlockPosition { block, item })
-                .is_some_and(|members| members.iter().all(|(binding, _, _, _)| !formals.contains(binding)))
+                .is_some_and(|members| members.iter().all(|(binding, ty, _, _)| {
+                    // The absolute startup cursor owns an exact by-value
+                    // entry cell. Projected return paths still require their
+                    // original source coordinate to remain immutable here.
+                    !formals.contains(binding) || owner.is_some() && is_integer_type(ty)
+                }))
         })
 }
 

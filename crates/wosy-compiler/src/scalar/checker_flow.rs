@@ -17219,7 +17219,12 @@ impl ExactLexicalAssignment {
         let mut members = Vec::with_capacity(authored.len());
         for (binding, expected, rhs, _) in authored {
             let (axis, ty) = roots.lookup(binding)?;
-            if axis < roots.parameters || ty != expected || std::mem::replace(distinct.get_mut(axis)?, true) { return None; }
+            // This cursor already proved a singleton, non-projected row.
+            // The formal is a local by-value cell, not the caller's place.
+            // Staging retains earlier copies and all original RHS values.
+            if (axis < roots.parameters && !is_integer_type(ty))
+                || ty != expected || std::mem::replace(distinct.get_mut(axis)?, true)
+            { return None; }
             row.get(axis)?.singleton_value()?;
             members.push((axis, rhs));
         }

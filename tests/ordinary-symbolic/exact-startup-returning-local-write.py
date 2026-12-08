@@ -204,7 +204,26 @@ parallel_call_assignment_ordered = parallel_call_assignment.replace(
     "current, previous = source_value(entry), current;",
     "current, previous = source_value(entry), source_value(current);",
 ).replace('entry != 7, { .stdout = ""; .stderr = "CALL"', 'false, { .stdout = ""; .stderr = "CALL"')
+parameter_write = nested.replace("i8 current = 2;", "i8 current = entry;").replace(
+    "        current = entry;", "        entry = entry + 2; core.require(current == 7, "+report(190,"PRIOR-CHANGED")+");",
+).replace("previous != 2","previous != 7").replace(".state = current;",".state = entry;").replace(
+    "        current\n", "        entry\n",
+).replace("saved != 7","saved != 9")
+parameter_parallel = parameter_write.replace("entry = entry + 2;", "current, entry = entry + 2, current + 3;").replace(
+    "current == 7","current == 9",
+).replace("saved != 9","saved != 10")
+parameter_files = {
+    "previous.json": b'{"type":{"kind":"i8"},"value":7}\n',
+    "current.json": b'{"type":{"kind":"i8"},"value":9}\n',
+}
+parameter_parallel_files = dict(parameter_files, **{
+    "current.json": b'{"type":{"kind":"i8"},"value":10}\n',
+})
 cases = (
+    ("by-value-formal-write-retains-previous", parameter_write,
+        (188,b"REVISED",parameter_files),(188,b"REVISEDAFTER-WRITE",parameter_files)),
+    ("parallel-formal-write-reads-both-old-values", parameter_parallel,
+        (188,b"REVISED",parameter_parallel_files),(188,b"REVISEDAFTER-WRITE",parameter_parallel_files)),
     ("ordered-direct-returns-not-replayed", parallel_call_assignment_ordered, (181,b"CALL",{}), (181,b"CALLCALLNEWPRIORRETURN",{})),
     ("pruned-direct-return-skips-group", parallel_call_assignment_pruned, (181,b"CALL",{}), (181,b"CALL",{})),
     ("parallel-call-assignment", parallel_call_assignment, (181,b"CALL",{}), (181,b"CALLNEWPRIORRETURN",{})),
