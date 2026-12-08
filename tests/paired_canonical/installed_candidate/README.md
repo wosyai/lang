@@ -273,6 +273,14 @@ The qualification fixtures cover:
 - Both production binaries type-check with the installed retained-owner and
   trusted signature-verifier features, without the fixture feature.
 
+The project-owned Check/Build activation now also calls the existing local
+SQLite source collector when a retired generation remains. An unchanged
+request avoids the full mark pass. The transaction retains every selected,
+pending, and pinned source, verifies exact content, and removes only
+unreferenced local CST rows. The configured Check fixture observes the old
+row gone and the new Check graph live on both layouts. This does not run
+VACUUM, remove project files, or promise a reduction in physical file size.
+
 The real three-module compiler fixture emits a structured receipt for cold
 publication/queries, reopened queries, and a one-file edit. It reports peak
 Linux observation-runner RSS, not daemon-only RSS. Its invariant is exactly

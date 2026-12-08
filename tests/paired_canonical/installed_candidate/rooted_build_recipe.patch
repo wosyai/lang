@@ -6138,10 +6138,10 @@ index ae9c58c..8fadf20 100644
 +the policy never deletes the filesystem executable or changes the program.
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..3e20589
+index 0000000..ea5345d
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2056 @@
+@@ -0,0 +1,2070 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -7345,8 +7345,16 @@ index 0000000..3e20589
 +                }).unwrap();
 +            let (file, source, node, delta) = observed.unwrap();
 +            runtime.block_on(store.retain_fresh_authored_file_from_bound_compiler(node, &delta, &policy)).unwrap();
++            let mut prior = None;
 +            let mut current = if retain_current {
 +                let mut state = SqliteSourceState::open(&root, ClientSourceLimits { nodes: 25_000, encoded_bytes: 16 << 20 }).unwrap();
++                fs::write(root.join("src/main.w"), text.replace("3 + 6", "1 + 2")).unwrap();
++                let old = state.stage("app").unwrap();
++                let proposal = state.replay("app", ReplaySource::Pending).unwrap().unwrap();
++                runtime.block_on(store.publish(old.root, &proposal.source.delta)).unwrap();
++                assert!(state.acknowledge("app", old.pending.unwrap()).unwrap());
++                prior = Some(old.root);
++                fs::write(root.join("src/main.w"), text).unwrap();
 +                let stage = state.stage("app").unwrap();
 +                let proposal = state.replay("app", ReplaySource::Pending).unwrap().unwrap();
 +                runtime.block_on(store.publish(stage.root, &proposal.source.delta)).unwrap();
@@ -7384,6 +7392,12 @@ index 0000000..3e20589
 +            assert!(!root.join(".wosy/outputs/check").exists());
 +            assert!(!root.join(".wosy/artifacts").exists(), "Check never materializes a Build");
 +            if let Some(state) = current.as_mut() {
++                let content = rusqlite::Connection::open_with_flags(root.join(".wosy/cst/nodes.sqlite"),
++                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
++                let old_root = prior.expect("a previous local generation was acknowledged");
++                let present: bool = content.query_row("SELECT EXISTS(SELECT 1 FROM nodes WHERE digest=?1)",
++                    [old_root.0], |row| row.get(0)).unwrap();
++                assert!(!present, "production Check retires an unreferenced local CST generation");
 +                let (source, profile, snapshot) = state.capture_current_semantic_selection().unwrap()
 +                    .expect("real configured Check updated the selected semantic root");
 +                let files = store.installed_check_authored_files(source.selection(), &profile, snapshot).unwrap().unwrap();
@@ -14038,7 +14052,7 @@ index a5174dc..c6c714c 100644
      fn identities_and_tombstones_remain_separate_under_aba_and_failed_selection() {
          let mut db = Connection::open_in_memory().unwrap();
 diff --git a/crates/wosy-cli/src/source_state/semantic_selection.rs b/crates/wosy-cli/src/source_state/semantic_selection.rs
-index 27f148b..6d63476 100644
+index 27f148b..2d3df32 100644
 --- a/crates/wosy-cli/src/source_state/semantic_selection.rs
 +++ b/crates/wosy-cli/src/source_state/semantic_selection.rs
 @@ -4,6 +4,32 @@ use super::{read_selection, AcknowledgedSourceGeneration, Result, SqliteSourceSt
@@ -14082,7 +14096,7 @@ index 27f148b..6d63476 100644
          tx.execute(
              "INSERT INTO selected_semantic_snapshots(target, profile, source, generation, snapshot)
               VALUES (?1, ?2, ?3, ?4, ?5)
-@@ -33,6 +60,46 @@ impl SqliteSourceState {
+@@ -33,6 +60,56 @@ impl SqliteSourceState {
          authorize(tx)
      }
  
@@ -14123,13 +14137,23 @@ index 27f148b..6d63476 100644
 +                retired += 1;
 +            }
 +        }
++        // Local CST storage is independent of the SurrealKV GC. The
++        // production project owner still holds custody here; no borrowed
++        // local selection can disappear between the query and the mark.
++        // A stored orphan usage row also makes an interrupted sweep
++        // retryable even if the daemon already retired its former root.
++        if tokio::time::Instant::now() < deadline
++            && (retired != 0 || self.has_unreferenced_local_source()?)
++        {
++            self.retire_unreferenced_local_source(&[owner.selection().root])?;
++        }
 +        Ok(retired)
 +    }
 +
      /// The row is a local reference only. It is meaningful for this exact
      /// acknowledgement, not a claim that external files have not changed or
      /// that the remote store still holds the referenced historical graph.
-@@ -52,3 +119,42 @@ impl SqliteSourceState {
+@@ -52,3 +129,42 @@ impl SqliteSourceState {
          Ok(row.map(|id| SemanticSnapshotRoot::from_identity(NodeId(id))))
      }
  }
@@ -14172,6 +14196,63 @@ index 27f148b..6d63476 100644
 +        assert_eq!(kept, vec![4,5,8]);
 +    }
 +}
+diff --git a/crates/wosy-cli/src/source_state/source_retirement.rs b/crates/wosy-cli/src/source_state/source_retirement.rs
+index 2c5e11b..52a51d5 100644
+--- a/crates/wosy-cli/src/source_state/source_retirement.rs
++++ b/crates/wosy-cli/src/source_state/source_retirement.rs
+@@ -4,6 +4,14 @@ use super::{Result, SqliteSourceState};
+ use rusqlite::{params, TransactionBehavior};
+ use wosy_protocol::{Node, NodeId};
+ 
++// Use exactly the same protected-root authority for the cheap collection
++// decision and the transaction that authenticates and marks the closure.
++const LOCAL_SOURCE_ROOTS: &str = "
++    SELECT selected FROM source_targets WHERE selected IS NOT NULL
++    UNION ALL SELECT pending FROM source_targets WHERE pending IS NOT NULL
++    UNION ALL SELECT root FROM source_pins WHERE root IS NOT NULL
++    UNION ALL SELECT source FROM semantic_pin_intents WHERE retained=1";
++
+ #[derive(Debug, Eq, PartialEq)]
+ pub struct LocalSourceRetirement {
+     pub retained_roots: usize,
+@@ -13,6 +21,16 @@ pub struct LocalSourceRetirement {
+ }
+ 
+ impl SqliteSourceState {
++    /// A normal recheck of the same selection must not walk the whole
++    /// graph merely to learn that no authored generation was retired.
++    #[cfg(target_os = "linux")]
++    pub(super) fn has_unreferenced_local_source(&self) -> Result<bool> {
++        let found = self.db.query_row(&format!(
++            "SELECT EXISTS (SELECT 1 FROM source_root_usage WHERE root NOT IN ({LOCAL_SOURCE_ROOTS}))"),
++            [], |row| row.get::<_, bool>(0))?;
++        Ok(found)
++    }
++
+     /// Run only in the project owner. Additional roots are borrowed owners'
+     /// exact selected cuts, e.g. the last delivered and the active request.
+     /// Selected/pending generations for all targets and live source or semantic pins
+@@ -21,17 +39,14 @@ impl SqliteSourceState {
+         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+         // The transactional table is the visited set as well as the final
+         // keep index. Do not mirror the entire retained graph in a Rust set.
+-        tx.execute_batch(
++        tx.execute_batch(&format!(
+             "CREATE TEMP TABLE source_retained_nodes (
+                  digest BLOB PRIMARY KEY,
+                  root INTEGER NOT NULL
+              ) WITHOUT ROWID;
+              INSERT OR IGNORE INTO temp.source_retained_nodes (digest, root)
+-                 SELECT selected, 1 FROM source_targets WHERE selected IS NOT NULL
+-                 UNION ALL SELECT pending, 1 FROM source_targets WHERE pending IS NOT NULL
+-                 UNION ALL SELECT root, 1 FROM source_pins WHERE root IS NOT NULL
+-                 UNION ALL SELECT source, 1 FROM semantic_pin_intents WHERE retained=1;",
+-        )?;
++                 SELECT selected, 1 FROM ({LOCAL_SOURCE_ROOTS}) AS protected;"
++        ))?;
+         {
+             let mut mark_root = tx.prepare("INSERT OR IGNORE INTO temp.source_retained_nodes VALUES (?1, 1)")?;
+             for id in keep {
 diff --git a/crates/wosy-cli/src/source_state.rs b/crates/wosy-cli/src/source_state.rs
 index fff169d..d9054cd 100644
 --- a/crates/wosy-cli/src/source_state.rs
