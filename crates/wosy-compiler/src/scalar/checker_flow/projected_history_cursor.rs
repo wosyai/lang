@@ -136,7 +136,7 @@ impl<'a> Machine<'a> {
             allow_extended_scalar_locals: additive || lexical_context || typed_boolean || snapshots || projected_guards,
             ordinary_local_work: (additive || lexical_context || local_writes).then_some(0),
             allow_projected_guard_calls: projected_guards,
-            ordinary_comparison_work: (additive || formal_write || lexical_context || projected_guards || typed_boolean || snapshots
+            ordinary_comparison_work: (additive || formal_write || lexical_context || projected_guards || typed_boolean || snapshots || selected_callables
                 || super::super::checker_project::closed_array_extent_history(body)
                 || super::super::checker_project::closed_grouped_array_extent_history(body)).then_some(0),
             allow_ordinary_affine_overwrites: snapshots || local_writes,

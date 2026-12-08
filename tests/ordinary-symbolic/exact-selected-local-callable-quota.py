@@ -28,6 +28,10 @@ cases = (
     selected = replacement;
     i8 previous = prior(input);
     if (input == 7) { core.require(previous == 7,{.stdout="";.stderr="COPY-CHANGED";.code=65;.files=[];}); };""", ""),
+    ("copied-slot-relational", """i8(i8) prior = selected;
+    selected = replacement;
+    i8 previous = prior(input);
+    core.require(previous == input,{.stdout="";.stderr="COPY-CHANGED";.code=65;.files=[];});""", ""),
     ("joined", "if (input == 7) { selected = replacement; };",
      'if (input == 6) { core.require(result == 6,{.stdout="";.stderr="NOT-SELECTED";.code=68;.files=[];}); };'),
 )
