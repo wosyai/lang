@@ -15012,7 +15012,7 @@ index da71c3e..dcba417 100644
 +    assert any(record["comptime"]["observed_evaluators"][0]["terminal"])
      subprocess.run(["wasmtime", "run", "-C", "cache=n", "--invoke", "observe_fixture", record["executable"]], check=True)
 diff --git a/crates/wosy-cli/tests/main_flow_input.rs b/crates/wosy-cli/tests/main_flow_input.rs
-index 31ce44b..dfe3ef1 100644
+index 31ce44b..5abf3d6 100644
 --- a/crates/wosy-cli/tests/main_flow_input.rs
 +++ b/crates/wosy-cli/tests/main_flow_input.rs
 @@ -1305,12 +1305,9 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
@@ -15023,7 +15023,7 @@ index 31ce44b..dfe3ef1 100644
 -    let missing_release = cli("unpin",Some("absent"));
 -    assert!(!missing_release.status.success()
 -        && String::from_utf8_lossy(&missing_release.stderr).contains("no named semantic pin"));
-+        && String::from_utf8_lossy(&missing_pin.stderr).contains("requires the installed compiler daemon"));
++        && String::from_utf8_lossy(&missing_pin.stderr).contains("requires the installed retained compiler daemon"));
      assert!(!root.join(".wosy").exists(),"cache misses must not initialize a fresh project");
 -    let path = root.join(".wosy/incremental-daemon");
 +    let path = root.join("test-global-owner-graph");
