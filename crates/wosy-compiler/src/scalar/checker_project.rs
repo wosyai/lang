@@ -20803,6 +20803,43 @@ fn run_private_typed_result_catalog(
     catalog_composition::run_capped_typed(owner, scope, cap, NamedOrderedEvidence { observed:observer }, plans, arrays)
 }
 
+// A proof declared in the package root may target a private namespace
+// callable reached by that namespace's original initialization. Formal-only
+// traversal can service a bounded request only if no startup call can emit
+// an authored diagnostic. Authenticate every direct typed edge, rather than
+// inferring completeness from an empty report after the walk.
+#[cfg(feature = "internal-checker")]
+fn obligation_free_qualified_startup(owner:&PreparedCheckerProject, root:&SourceIdentity, startup_count:usize)->bool {
+    let (project,calls)=owner.parts();
+    if owner.has_opaque_artifact_dispatch() || project.modules.len()!=startup_count {return false;}
+    let mut bodies=HashSet::new();
+    for (module,source) in project.modules.iter().enumerate() {
+        if (source.source.project!=root.project || source.source.package!=root.package)
+            || is_linked_access_source(&source.source) {return false;}
+        for (item,declaration) in source.items.iter().enumerate() {
+            let ScalarItem::Function(function)=declaration else {continue;};
+            let Some(body)=calls.function_body(module,item,None) else {return false;};
+            if !body.checker_pure_calling_frame() || !body.structure.module_storage_uses.is_empty()
+                || !body.callable_escapes.is_empty() || body.contextual_formal().is_some()
+                || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+                || !matches!(body.boundary.results.as_slice(),[output] if is_integer_type(&output.ty))
+                || !body.boundary.parameters.iter().all(|parameter|is_integer_type(&parameter.ty))
+                || body.structure.checker_direct_targets.len()!=body.call_occurrences.len()
+                || body.call_occurrences.iter().any(|call|
+                    !body.structure.checker_direct_targets.contains_key(&call.ordinal)
+                    || !matches!(body.resolved_call_site(call.ordinal).map(|site|&site.target),
+                        Some(ResolvedCallTarget::ModuleCallable{concrete:ConcreteCallSelection::Declaration,..})))
+            {return false;}
+            bodies.insert((&source.source,function.name_span));
+        }
+    }
+    (0..startup_count).all(|module| calls.initialization_region(module).is_some_and(|region|
+        matches!(&region.detail,ModuleInitializationDetail::Occurrences(topology)
+            if topology.callable_escapes.is_empty() && topology.call_targets.values().all(|target|matches!(
+                target,ModuleInitializationCallTarget::Direct{declaration,concrete:ConcreteCallSelection::Declaration}
+                    if bodies.contains(&(&declaration.source,declaration.range)))))))
+}
+
 #[cfg(feature = "internal-checker")]
 fn run_private_named_after_startup(
     owner: &PreparedProofModule, scope: ScalarCheckerScope, cap: Option<std::num::NonZeroUsize>, expected: Option<StartupNamedMode>,
@@ -20865,13 +20902,15 @@ fn run_private_named_after_startup(
     }
     if expected.is_none() && !has_dormant && (foreign_catalog || local_product || cap.is_some())
         && !package_obligation_roots(&owner.prepared, scope, startup_count, root)?.0
-        && (0..startup_count).all(|ordinal| {
+        && ((0..startup_count).all(|ordinal| {
             calls.initialization_region(ordinal).is_some_and(|region|
                 matches!(&region.detail, ModuleInitializationDetail::Occurrences(topology) if topology.call_targets.is_empty()))
-        })
+        }) || (qualified && !foreign_catalog
+            && named_definitions.iter().all(|(source, ..)| *source == root)
+            && obligation_free_qualified_startup(&owner.prepared,root,startup_count)))
     {
         // A closed census found no authored path that could consume
-        // this quota, and initialization has no typed calls. Verify the
+        // this quota, and any initialization calls are proven silent. Verify the
         // original typed theorem obligations in either mode. No authored
         // failure is collected and then truncated.
         let report = run_named_configured_check::<true>(owner, scope, startup_count)?;
