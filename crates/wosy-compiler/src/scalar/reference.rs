@@ -10498,6 +10498,38 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     }
 
     #[cfg(feature = "internal-checker")]
+    fn checked_inline_array_compound(
+        &mut self, expression:&ScalarExpression,names:&BTreeMap<String,WalkBinding>,
+    )->Option<CheckerOrdinaryBoolean> {
+        use CheckerOrdinaryBoolean as Boolean;
+        if !matches!(expression,
+            ScalarExpression::Binary {operator:BinaryOperator::And|BinaryOperator::Or,..} |
+            ScalarExpression::Unary {operator:super::UnaryOperator::LogicalNot,..})
+        {return None;}
+        let mut cells=HashMap::new();
+        let mut pending=vec![expression];
+        while let Some(expression)=pending.pop() {
+            match expression {
+                ScalarExpression::Binary {operator:BinaryOperator::And|BinaryOperator::Or,left,right,..}
+                    =>pending.extend([right.as_ref(),left.as_ref()]),
+                ScalarExpression::Unary {operator:super::UnaryOperator::LogicalNot,operand,..}
+                    =>pending.push(operand.as_ref()),
+                _=>{
+                    if let Some(predicate)=self.checked_inline_array_predicate(expression,names)
+                        .map(Boolean::Integer).or_else(||self.checked_inline_array_comparison(expression,names).map(Boolean::Lexical))
+                    {
+                        if cells.insert(expression_span(expression),predicate).is_some() {return None;}
+                    }
+                }
+            }
+        }
+        if cells.is_empty() {return None;}
+        let leaf=|expr:&ScalarExpression|cells.get(&expression_span(expr)).cloned();
+        let tree=self.prepare_ordinary_boolean_with(expression,names,None,Some(&leaf))?;
+        super::checker_flow::call_free_history_boolean(&tree).then_some(tree)
+    }
+
+    #[cfg(feature = "internal-checker")]
     fn checked_inline_array_comparison(
         &mut self, expression:&ScalarExpression, names:&BTreeMap<String,WalkBinding>,
     )->Option<CheckerOrdinaryIntegerComparison> {
@@ -10831,6 +10863,15 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         &self, expression: &ScalarExpression, names: &BTreeMap<String, WalkBinding>,
         occurrence: Option<OccurrenceOrdinal>,
     ) -> Option<CheckerOrdinaryBoolean> {
+        self.prepare_ordinary_boolean_with(expression,names,occurrence,None)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    fn prepare_ordinary_boolean_with(
+        &self, expression:&ScalarExpression,names:&BTreeMap<String,WalkBinding>,
+        occurrence:Option<OccurrenceOrdinal>,
+        inline_leaf:Option<&dyn Fn(&ScalarExpression)->Option<CheckerOrdinaryBoolean>>,
+    )->Option<CheckerOrdinaryBoolean> {
         use CheckerOrdinaryBoolean as Boolean;
         enum Work<'a> {
             Visit(&'a ScalarExpression, Option<OccurrenceOrdinal>),
@@ -10864,7 +10905,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                         continue;
                     }
                     _ => {
-                        if let Some(binding) = self.ordinary_contextual_bool(expression, occurrence) {
+                        if let Some(atom)=inline_leaf.and_then(|resolve|resolve(expression)) {
+                            atom
+                        } else if let Some(binding) = self.ordinary_contextual_bool(expression, occurrence) {
                             Boolean::ContextualBinding(binding)
                         } else if let Some(binding) = self.ordinary_bool_binding(expression, names, occurrence) {
                             Boolean::Binding(binding)
@@ -11297,7 +11340,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             let (ordinary_predicate, exact_narrow_predicate) = {
                 use super::{checker_directive::CheckerOperation, checker_flow::CheckerPredicate};
                 let (ordinary, boolean_binding) = if predicate.is_none() {
-                    if let Some(compound) = self.ordinary_compound(condition, names, None) {
+                    if let Some(compound) = self.checked_inline_array_compound(condition,names)
+                        .or_else(||self.ordinary_compound(condition, names, None)) {
                         let boolean_binding = matches!(compound, CheckerOrdinaryBoolean::Binding(_));
                         self.structure.checker_ordinary_booleans.insert(ordinal, compound);
                         (true, boolean_binding)
@@ -11514,7 +11558,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         {
             // This branch is still evaluated in its original ordered frame.
             // These typed cell facts do not create a replacement runtime access.
-            if let Some(predicate)=self.checked_inline_array_predicate(expression,names) {
+            if let Some(compound)=self.checked_inline_array_compound(expression,names) {
+                self.structure.checker_ordinary_booleans.insert(ordinal,compound);
+            } else if let Some(predicate)=self.checked_inline_array_predicate(expression,names) {
                 self.structure.checker_branches.insert(ordinal,super::checker_flow::CheckerPredicate::Integer(predicate));
             } else if let Some(comparison)=self.checked_inline_array_comparison(expression,names) {
                 self.structure.checker_ordinary_integer_comparisons.insert(ordinal,comparison);
@@ -11959,12 +12005,14 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         }
         #[cfg(feature = "internal-checker")]
         if checker_enabled && matches!(edge, OccurrenceEdge::Condition) {
-            if let Some(compound) = self.ordinary_compound(expression, names, Some(ordinal)) {
-                let (has_call, nodes) = compound.call_guard_shape();
-                if has_call { self.structure.checker_ordinary_call_guards.insert(ordinal, nodes); }
-                self.structure.checker_ordinary_booleans.insert(ordinal, compound);
-            } else if let Some(comparison) = self.ordinary_integer_comparison(expression, names, Some(ordinal), false) {
-                self.structure.checker_ordinary_integer_comparisons.insert(ordinal, comparison);
+            if !self.structure.checker_ordinary_booleans.contains_key(&ordinal) {
+                if let Some(compound) = self.ordinary_compound(expression, names, Some(ordinal)) {
+                    let (has_call, nodes) = compound.call_guard_shape();
+                    if has_call { self.structure.checker_ordinary_call_guards.insert(ordinal, nodes); }
+                    self.structure.checker_ordinary_booleans.insert(ordinal, compound);
+                } else if let Some(comparison) = self.ordinary_integer_comparison(expression, names, Some(ordinal), false) {
+                    self.structure.checker_ordinary_integer_comparisons.insert(ordinal, comparison);
+                }
             }
             if self.structure.has_ordinary_contextual_places() {
                 if let Some(comparison) = self.prepared_difference_comparison(expression, ordinal, true) {
