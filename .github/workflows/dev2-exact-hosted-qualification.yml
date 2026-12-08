@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   windows:
-    name: Windows x64 / exact standalone
+    name: Windows x64 / scaffold correction
     runs-on: windows-2022
     timeout-minutes: 80
     steps:
@@ -16,7 +16,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 4138996a8e4359f3e6d0613aab32824f191a049b
+          ref: 0ed3cce4893fe0c5e2ce88ce360c699d31c30261
           path: exact
           persist-credentials: false
       - name: Verify source and hosted runner
@@ -51,7 +51,7 @@ jobs:
         timeout-minutes: 6
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" fetch'
-      - name: Build the exact CLI offline
+      - name: Build the exact CLI offline and test native scaffold publication
         timeout-minutes: 15
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" build'
