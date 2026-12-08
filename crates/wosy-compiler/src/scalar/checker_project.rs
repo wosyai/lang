@@ -18505,10 +18505,12 @@ fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
             super::checker_flow::checked_scalar_assignment(body, super::control::BlockPosition { block, item })
                 .is_some_and(|(_, ty, rhs, destination)| is_integer_type(ty)
                     && structure.checker_contextual_occurrences.contains(&destination)
-                    && structure.checker_contextual_counter_updates.get(&(block, item)).is_some_and(|update|
-                        update.rhs == rhs && (matches!(update.amount, CheckerContextualCounterOperand::Literal(_))
-                            || (matches!(update.amount,CheckerContextualCounterOperand::Lexical(_))
-                                && matches!(update.operator,BinaryOperator::Add|BinaryOperator::Subtract)))))
+                    && (structure.checker_integer_literals.get(&rhs)
+                        .is_some_and(|value| integer_literal_fits_type(value,ty))
+                        || structure.checker_contextual_counter_updates.get(&(block, item)).is_some_and(|update|
+                            update.rhs == rhs && (matches!(update.amount, CheckerContextualCounterOperand::Literal(_))
+                                || (matches!(update.amount,CheckerContextualCounterOperand::Lexical(_))
+                                    && matches!(update.operator,BinaryOperator::Add|BinaryOperator::Subtract))))))
         })
         && (witness_history_directives(body, true)
             || witness_history_directives_projection(body,true,false,false,true))
