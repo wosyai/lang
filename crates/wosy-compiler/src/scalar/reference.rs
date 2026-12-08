@@ -22929,18 +22929,19 @@ fn derive_function_specialized_copy_policies<'a>(
             continue;
         }
         let substitutions = match concrete {
-            ConcreteCallSelection::Overload(selection) => selection.substitutions.clone(),
+            ConcreteCallSelection::Overload(selection) =>
+                std::borrow::Cow::Borrowed(&selection.substitutions),
             ConcreteCallSelection::Declaration => {
                 if type_arguments.len() != template.generic_parameters.len() {
                     errors.push(error());
                     continue;
                 }
-                template
+                std::borrow::Cow::Owned(template
                     .generic_parameters
                     .iter()
                     .zip(type_arguments)
                     .map(|(parameter, argument)| (parameter.name.clone(), argument.ty.clone()))
-                    .collect()
+                    .collect())
             }
         };
         if template
