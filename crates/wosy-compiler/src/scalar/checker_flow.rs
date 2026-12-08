@@ -387,6 +387,14 @@ impl CallableHistories<'_> {
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) fn checked_terminal_system_panic(calls: &FunctionCallSites, site: OccurrenceOrdinal) -> bool {
+    matches!(calls.resolved_call_site(site).map(|call| &call.target),
+        Some(super::ResolvedCallTarget::Core(super::CoreOperationId::SystemPanic)))
+        && calls.checked_call_signatures.get(&site).is_some_and(|signature|
+            signature.parameters.is_empty() && signature.outputs.outputs.is_empty())
+}
+
+#[cfg(feature = "internal-checker")]
 #[derive(Clone, Copy)]
 pub(super) enum HistoryFrameEffects<'a> { None, ClosedBooleanRoot, ScopedContextualScalar, ScopedContextualAdditive, ClosedConditionalScalar, ClosedRadixUnit, ClosedAdditiveUnit, Snapshot, LexicalContext, ClosedFloatRoot(&'a ClosedFloatPlan), MixedFloatGuards(&'a MixedGuardPlan) }
 
@@ -11326,13 +11334,12 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
         }
         next += 1;
         #[cfg(feature = "internal-checker")]
-        if roots.linked_access_body {
+        if roots.linked_access_body || roots.allow_ordinary_contextual_places || roots.allow_symbolic_contextual_bool {
             if let BlockItemKind::Evaluation { expression } = item.kind {
-                if matches!(calls.resolved_call_site(expression).map(|call| &call.target),
-                    Some(super::ResolvedCallTarget::Core(super::CoreOperationId::SystemPanic)))
-                {
-                    // A reached trap ends this actual Check row. Never
-                    // invoke runtime/host code or return permission to read.
+                if checked_terminal_system_panic(calls, expression) {
+                    // The exact typed primitive terminates this explored
+                    // row. Other branches retain their original rows.
+                    // No runtime or host operation is invoked by Check.
                     path = IntegerInputs::default();
                     continue;
                 }

@@ -9174,6 +9174,11 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let scoped_context = search.proof_free_scalar_initializers && caller == &owner.source
                 && Observer::EXACT_CONTEXTUAL_BOOLEAN_UNIT
                 && (closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body));
+            // A verified terminal primitive ends one contextual lane. It is
+            // not a delegated ordinary call and does not need a child frame.
+            let scoped_terminal_unit = scoped_context && body.structure.checker_direct_targets.is_empty()
+                && body.call_occurrences.iter().all(|site|
+                    super::checker_flow::checked_terminal_system_panic(body, site.ordinal));
             let conditional_scalar_tree = caller == &owner.source && Observer::REAL_EXTENDED_SCALAR_LOCALS
                 && closed_conditional_scalar_unit(body);
             // A qualified Unit leaf still receives the actual typed tuple.
@@ -9222,6 +9227,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     std::ptr::eq(&site.topology.structure, structure) && site.occurrence == call)
                 || (!matches_plain_scalar && !matches_plain_snapshot && !matches_context_entry && !matches_pointee_entry
                     && !plain_unit_tree && !scoped_context && !closed_array_extent_history(body) && !body.checker_named_route_frame()) || (!matches_ranked && !matches_cited && !matches_context_entry && !matches_pointee_entry && !matches_plain_scalar && !plain_scalar_wrapper && !plain_unit_tree
+                    && !scoped_terminal_unit
                     && forwarded_arithmetic.is_none()
                     && !(matches_named && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, expected))
                     && (!body.call_occurrences.is_empty()
@@ -18701,7 +18707,7 @@ fn closed_scoped_contextual_boolean_frame(body: &FunctionCallSites) -> bool {
         && structure.checker_has_bool_contextual_declaration
         && structure.checker_contextual_declarations.is_empty()
         && body.boundary.parameters.iter().all(|parameter| parameter.ty == ScalarType::Bool)
-        && body.call_occurrences.is_empty() && body.callable_escapes.is_empty()
+        && body.call_occurrences.iter().all(|site| super::checker_flow::checked_terminal_system_panic(body, site.ordinal)) && body.callable_escapes.is_empty()
         && body.arms.is_empty() && body.allocation_length_calls.is_empty()
         && structure.module_storage_uses.is_empty()
         && structure.checker_selected_snapshots.is_empty()
@@ -18729,7 +18735,7 @@ fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
     let structure = &body.structure;
     body.checker_returns_unit() && body.contextual_formal().is_none()
         && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
-        && body.call_occurrences.is_empty() && structure.checker_direct_targets.is_empty()
+        && body.call_occurrences.iter().all(|site| super::checker_flow::checked_terminal_system_panic(body, site.ordinal)) && structure.checker_direct_targets.is_empty()
         && body.callable_escapes.is_empty() && body.arms.is_empty() && body.allocation_length_calls.is_empty()
         && structure.module_storage_uses.is_empty() && structure.checker_selected_snapshots.is_empty()
         && structure.checker_ordinary_directive_calls.is_empty()
