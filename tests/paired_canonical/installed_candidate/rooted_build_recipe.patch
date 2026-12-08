@@ -10658,10 +10658,10 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/current_view.rs b/crates/wosy-cli/src/source_state/current_view.rs
-index dbdd1a0..b81a226 100644
+index dbdd1a0..9187044 100644
 --- a/crates/wosy-cli/src/source_state/current_view.rs
 +++ b/crates/wosy-cli/src/source_state/current_view.rs
-@@ -49,6 +49,46 @@ impl AcknowledgedSourceGeneration {
+@@ -49,6 +49,79 @@ impl AcknowledgedSourceGeneration {
      pub fn entry_cst_current_json(
          &self, local: &mut SqliteSourceState, budget: CstExpansionBudget, json_bytes: usize,
      ) -> Result<Option<Vec<u8>>> {
@@ -10688,18 +10688,51 @@ index dbdd1a0..b81a226 100644
 +        &self, local: &mut SqliteSourceState, budget: CstExpansionBudget,
 +    ) -> Result<Option<(NodeId, Vec<(String, NodeId)>)>> {
 +        use wosy_syntax::ComptimeCst;
-+        let Some(entry) = self.load_current_entry(local, budget, usize::MAX)? else { return Ok(None); };
++        let selected = self.selection();
++        if local.project.to_str() != Some(selected.project.as_str()) { return Ok(None); }
++        let tx = local.db.transaction_with_behavior(TransactionBehavior::Deferred)?;
++        if !self.matches(read_selection(&tx, &selected.target)?) { return Ok(None); }
++        let mut budget = budget;
++        if let Some(usage) = load_usage(&tx, selected.root)? { usage.admit(local.limits)?; }
++        let mut read = StoredNodes::new(&tx)?;
++        let (config, files, kind_encoding) = SqliteSourceState::read_source_header(&local.project, &selected.target,
++            selected.root, SourceHeaderRead::Active, |id| read.charged_record(id, false, |bytes| budget.read(bytes)))?;
++        if files.len() > local.limits.nodes { return Err("typed site census exceeds the file budget".into()); }
++        let policy = config.parser.id();
++        let mut ordered = Vec::with_capacity(files.len());
++        let mut file_keys = std::collections::BTreeSet::new();
++        for id in files {
++            let record = read.charged_record(id, false, |bytes| budget.read(bytes))?;
++            let file = FileEntry::from_node(id, record)?;
++            let key = checked_file_key(&config, policy, &file)?;
++            if !file_keys.insert(key.clone()) { return Err("typed site census repeats an authored file".into()); }
++            ordered.push((key, file));
++        }
++        ordered.sort_by(|(left, _), (right, _)| (left != &config.entry, left).cmp(&(right != &config.entry, right)));
++        let (_, entry) = ordered.first().filter(|(key, _)| key == &config.entry).ok_or("typed target is missing its authored entry")?;
++        let entry = entry.authored;
 +        let mut names = std::collections::BTreeSet::new();
 +        let mut sites = Vec::new();
-+        for occurrence in entry.tree.descendants().filter_map(|node| ComptimeCst::from_node(&node)) {
-+            let name = occurrence.id.text().to_owned();
-+            if name.is_empty() || !names.insert(name.clone()) {
-+                return Err("selected typed site identifier is empty or repeated".into());
++        for (key, file) in ordered {
++            let path = file.metadata.source.path.as_path().to_str().ok_or("source path is not UTF-8")?;
++            let source = SourceIdentity::new(file.metadata.source.project.clone(), key.package.clone(),
++                path.to_owned(), file.metadata.revision.hex());
++            let (tree, _) = read_authored_entry(&mut read, &mut budget, &file,
++                &config.parser.categories, kind_encoding, usize::MAX)?;
++            for occurrence in tree.descendants().filter_map(|node| ComptimeCst::from_node(&node)) {
++                let name = occurrence.id.text();
++                let qualified = if key.package == config.entry.package { name.to_owned() }
++                    else { format!("{}:{name}", key.package) };
++                if name.is_empty() || !names.insert(qualified.clone()) {
++                    return Err("selected typed site identifier is empty or repeated in the package".into());
++                }
++                let identity = wosy_protocol::authored_comptime_function(&source, name)?;
++                sites.push((qualified, identity));
 +            }
-+            let identity = wosy_protocol::authored_comptime_function(&entry.source, &name)?;
-+            sites.push((name, identity));
 +        }
-+        Ok(self.is_current(local)?.then_some((entry.authored, sites)))
++        drop(read);
++        tx.commit()?;
++        Ok(self.is_current(local)?.then_some((entry, sites)))
 +    }
 +
 +    fn load_current_entry(
@@ -10708,7 +10741,7 @@ index dbdd1a0..b81a226 100644
          let selected = self.selection();
          if local.project.to_str() != Some(selected.project.as_str()) { return Ok(None); }
          let tx = local.db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-@@ -56,20 +96,22 @@ impl AcknowledgedSourceGeneration {
+@@ -56,20 +129,22 @@ impl AcknowledgedSourceGeneration {
          let entry = load_entry(&tx, &local.project, &selected.target, selected.root,
              SourceHeaderRead::Active, local.limits, budget, json_bytes)?;
          tx.commit()?;
@@ -10735,7 +10768,7 @@ index dbdd1a0..b81a226 100644
          let mut encoded = BoundedJson { bytes: Vec::new(), limit: json_bytes };
          serde_json::to_writer_pretty(&mut encoded, &projected)?;
          encoded.write_all(b"\n")?;
-@@ -97,14 +139,13 @@ fn load_entry(
+@@ -97,14 +172,13 @@ fn load_entry(
      }
      let entry = entry.ok_or("persisted entry file is missing")?;
      let path = entry.metadata.source.path.as_path().to_str().ok_or("source path is not UTF-8")?;
@@ -10754,7 +10787,7 @@ index dbdd1a0..b81a226 100644
  }
 
  fn read_authored_entry(
-@@ -187,3 +228,184 @@ impl Write for BoundedJson {
+@@ -187,3 +261,184 @@ impl Write for BoundedJson {
 
      fn flush(&mut self) -> io::Result<()> { Ok(()) }
  }
@@ -11488,10 +11521,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..475b7e5
+index 0000000..707d05a
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,576 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -11810,7 +11843,23 @@ index 0000000..475b7e5
 +        }
 +        let _clean = Clean(root.clone());
 +        std::fs::create_dir_all(root.join("src"))?;
-+        std::fs::write(root.join("src/main.w"), "%%start\nu32 value = comptime first {\n7\n};\n%%end\n")?;
++        std::fs::write(root.join("src/main.w"), r#"%%start
++helper = namespace helper "helper.w";
++u32 value = comptime first { 7 };
++u32 imported = helper.value;
++%%end
++"#)?;
++        std::fs::create_dir_all(root.join("helper/src"))?;
++        std::fs::write(root.join("helper/src/helper.w"), "%%start\nu32 value = comptime second { 9 };\n%%end\n")?;
++        std::fs::write(root.join("helper/wosy.toml"), r#"
++[package]
++name = "helper"
++source_root = "src"
++[comptime.second]
++watch = ["library-input.txt"]
++"#)?;
++        std::fs::write(root.join("helper/library-input.txt"), "owning input")?;
++        std::fs::write(root.join("consumer-input.txt"), "consuming input")?;
 +        std::fs::write(root.join("wosy.toml"), r#"
 +[package]
 +name = "app"
@@ -11833,8 +11882,26 @@ index 0000000..475b7e5
 +run_runner = "fixture"
 +[targets.app.profiles.dev]
 +main_artifact = "main"
++comptime_builder = "fixture"
++comptime_runner = "fixture"
++[dependencies.helper]
++path = "./helper"
++[comptime."helper:second"]
++watch_add = ["consumer-input.txt"]
 +"#)?;
 +        let prepared = crate::source_preparation::prepare(&root, Some("app"), None)?;
++        let (project, manifest) = wosy_project::ProjectConfiguration::load_with_manifest(&root)?;
++        let config = crate::source_preparation::source_configuration_inputs(manifest.raw(), &project.resolved_packages)?;
++        let (_, watches) = wosy_project::packages::observe_owned_local_comptime_watch_batch(
++            &root, "app", "dev", &["first", "helper:second"], Default::default(), config.0,
++        )?;
++        assert!(watches[0].is_empty());
++        use wosy_project::packages::WatchRoot;
++        assert!(watches[1].iter().any(|watch| watch.root == WatchRoot::OwningPackage
++            && watch.path.as_path() == std::path::Path::new("library-input.txt")));
++        assert!(watches[1].iter().any(|watch| watch.root == WatchRoot::ConsumingProject
++            && watch.path.as_path() == std::path::Path::new("consumer-input.txt")));
++        assert_eq!(watches[1].len(), 2);
 +        let store = Arc::new(wosy_daemon::SourceStore::open(&root.join("graph"), 1 << 20)?);
 +        store.publish(prepared.root, &prepared.delta).await?;
 +        let one = NonZeroUsize::MIN;
@@ -11855,36 +11922,46 @@ index 0000000..475b7e5
 +            let serve = async move { serve_typed(&mut server, &owner, scope.clone(), limits, 256 << 10, true).await };
 +            let client_scope = Scope { root: prepared.root, profile: "dev".into(), sequence };
 +            let read = receive_typed(&mut client, client_scope, 256 << 10, |offer| async move {
-+                assert_eq!(offer.sites.len(), 1);
-+                let input = offer.sites.into_iter().next().unwrap();
-+                assert_eq!(input.site, "first");
-+                assert_eq!(input.fragment.0, *blake3::hash(&input.ir).as_bytes());
++                assert_eq!(offer.sites.iter().map(|input| input.site.as_str()).collect::<Vec<_>>(), ["first", "helper:second"]);
 +                use wosy_protocol::{ComptimeInputs, ComptimeResultRoot, ComptimeValue};
 +                let id = |byte| NodeId([byte; 32]);
-+                let stdout = if change { b"7x\n".to_vec() } else { b"7\n".to_vec() };
-+                let terminal = NodeId(*blake3::hash(&stdout).as_bytes());
-+                let key = ComptimeInputs {
-+                    fragment_ir: input.fragment, function: input.function, specialization: id(3),
-+                    concrete_values: input.captures.into_iter().map(ComptimeValue::Scalar).collect(),
-+                    target: "app".into(), profile: "dev".into(), compiler_image: id(4), builder: id(5), runner: id(6),
-+                    toolchain: id(7), params: id(8), permissions: id(9), watches: Vec::new(),
-+                }.key()?;
-+                let value = key.identify_typed_stdout(input.shape, terminal)?;
-+                let root = ComptimeResultRoot::identify(offer.root, "app", "dev", [value])?;
-+                let proof = wosy_project::ArtifactComptimeObservation {
-+                    source_root: offer.root.0, result_root: root.identity().0, configuration_inputs: offer.configuration.0,
-+                    site: input.site.clone(), watches: Vec::new(), additional_sites: Vec::new(),
-+                    observed_evaluators: vec![wosy_project::ObservedArtifactEvaluator {
++                let mut decoded = Vec::new();
++                let mut evaluations = Vec::new();
++                let mut sites = Vec::new();
++                for (index, input) in offer.sites.into_iter().enumerate() {
++                    assert_eq!(input.fragment.0, *blake3::hash(&input.ir).as_bytes());
++                    let stdout = match (index, change) {
++                        (0, true) => b"7x\n".to_vec(),
++                        (0, false) => b"7\n".to_vec(),
++                        _ => b"9\n".to_vec(),
++                    };
++                    let terminal = NodeId(*blake3::hash(&stdout).as_bytes());
++                    let key = ComptimeInputs {
++                        fragment_ir: input.fragment, function: input.function, specialization: id(3),
++                        concrete_values: input.captures.into_iter().map(ComptimeValue::Scalar).collect(),
++                        target: "app".into(), profile: "dev".into(), compiler_image: id(4), builder: id(5), runner: id(6),
++                        toolchain: id(7), params: id(8), permissions: id(9), watches: Vec::new(),
++                    }.key()?;
++                    let value = key.identify_typed_stdout(input.shape, terminal)?;
++                    evaluations.push(wosy_project::ObservedArtifactEvaluator {
 +                        key: key.identity().0, result: value.identity().0, fragment_ir: input.fragment.0, module: id(10).0,
 +                        terminal: terminal.0, typed_result_shape: Some(input.shape.0), typed_scalar: None,
-+                    }],
++                    });
++                    decoded.push(value);
++                    sites.push(RootedTypedEvaluatorTerminal {
++                        site: input.site, shape: input.shape, fragment: input.fragment, stdout,
++                    });
++                }
++                let root = ComptimeResultRoot::identify(offer.root, "app", "dev", decoded)?;
++                let proof = wosy_project::ArtifactComptimeObservation {
++                    source_root: offer.root.0, result_root: root.identity().0, configuration_inputs: offer.configuration.0,
++                    site: "first".into(), watches: Vec::new(),
++                    additional_sites: vec![wosy_project::ArtifactComptimeSiteObservation { site: "helper:second".into(), watches: Vec::new() }],
++                    observed_evaluators: evaluations,
 +                };
 +                Ok(RootedTypedEvaluatorTerminals {
 +                    root: offer.root, profile: offer.profile, configuration: offer.configuration, authored_cst: offer.authored_cst,
-+                    sites: vec![RootedTypedEvaluatorTerminal {
-+                        site: input.site, shape: input.shape, fragment: input.fragment, stdout,
-+                    }],
-+                    proof: Some(proof),
++                    sites, proof: Some(proof),
 +                })
 +            });
 +            let (served, received) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
@@ -11901,11 +11978,128 @@ index 0000000..475b7e5
 +            assert_eq!(out.digest.0, *blake3::hash(&out.llvm).as_bytes());
 +            assert_eq!(out.graph_restored, warm);
 +            assert_eq!(out.members[0].2.0, *blake3::hash(b"7\n").as_bytes());
++            assert_eq!(out.members[1].2.0, *blake3::hash(b"9\n").as_bytes());
 +        }
 +        drop(worker);
 +        Arc::into_inner(store).ok_or("fixture retained a compiler owner")?.close().await?;
 +        Ok(())
 +    }
++
++    #[tokio::test]
++    #[ignore = "compiles and runs the declared WASI evaluator; use the shared Linux Build lease"]
++    async fn selected_typed_wire_runs_the_configured_wasi_tools_and_reuses_compiler_llvm() -> Result<()> {
++        use std::{num::NonZeroUsize, sync::Arc, time::Duration};
++        use crate::{source_recovery::ClientSourceLimits, source_state::{ReplaySource, SqliteSourceState}};
++        use crate::typed_comptime_execution::execute_selected_typed_offer;
++        use wosy_project::packages::ComptimeWatchLimits;
++
++        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
++        let root = std::env::temp_dir().join(format!("wosy-live-typed-wire-{}-{nonce}", std::process::id()));
++        struct Clean(std::path::PathBuf);
++        impl Drop for Clean {
++            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++        }
++        use std::os::unix::fs::DirBuilderExt;
++        std::fs::DirBuilder::new().mode(0o700).create(&root)?;
++        let _cleanup = Clean(root.clone());
++        std::fs::create_dir(root.join("src"))?;
++        std::fs::write(root.join("src/main.w"), "%%start\nu32 value = comptime first {\n7\n};\n%%end\n")?;
++        std::fs::write(root.join("evaluator.py"), include_str!("../tests/fixtures/ordinary_wasip1_pair.py"))?;
++        std::fs::write(root.join("final.py"), include_str!("../tests/fixtures/ordinary_typed_final.py"))?;
++        std::fs::write(root.join("audit-compiler-reuse"), "count")?;
++        let manifest = r#"
++[package]
++name = "app"
++default_target = "app"
++[comments]
++categories = []
++[builders.evaluator]
++command = ["python3", "evaluator.py", "build"]
++toolchain_identity = "deep-evaluator-fixture"
++[builders.ordinary]
++command = ["python3", "final.py", "build"]
++toolchain_identity = "deep-ordinary-fixture"
++[runners.evaluator]
++command = ["python3", "evaluator.py", "run"]
++[runners.ordinary]
++command = ["python3", "final.py", "run"]
++[targets.app]
++root = "src/main.w"
++[targets.app.artifacts.main]
++artifact = "Main"
++[targets.app.artifacts.main.profiles.dev]
++backend = "llvm"
++output = "wasm-wasip1"
++builder = "ordinary"
++run_runner = "ordinary"
++[targets.app.profiles.dev]
++main_artifact = "main"
++comptime_builder = "evaluator"
++comptime_runner = "evaluator"
++"#;
++        let store = Arc::new(wosy_daemon::SourceStore::open(&root.join("graph"), 1 << 20)?);
++        let mut client_state = SqliteSourceState::open(&root, ClientSourceLimits { nodes: 100_000, encoded_bytes: 8 << 20 })?;
++        let choose = |client: &mut SqliteSourceState, manifest: &str| {
++            std::fs::write(root.join("wosy.toml"), manifest)?;
++            client.stage_local_proposal_with_authored_reader("app", store.as_ref())
++        };
++        let limits = wosy_daemon::BaseCstAdmissionLimits {
++            records: 100_000, record_bytes: 8 << 20, graph_edges: 100_000,
++            expanded_record_bytes: 8 << 20, cst_occurrences: 100_000, cst_depth: 512, authored_bytes: 1 << 20,
++        };
++        let alias = manifest.replace("run_runner = \"ordinary\"", "run_runner = \"ordinary_alias\"")
++            .replace("comptime_runner = \"evaluator\"", "comptime_runner = \"evaluator_alias\"")
++            + "\n[runners.ordinary_alias]\ncommand = [\"python3\", \"final.py\", \"run\"]\n[runners.evaluator_alias]\ncommand = [\"python3\", \"evaluator.py\", \"run\"]\n";
++        let mut first = None;
++        for (sequence, config, warm) in [(1, manifest, false), (2, manifest, true), (3, &alias, true)] {
++            let stage = choose(&mut client_state, config)?;
++            if let Some(pending) = stage.pending {
++                let replay = client_state.replay("app", ReplaySource::Pending)?.ok_or("missing current sample delta")?;
++                store.publish(stage.root, &replay.source.delta).await?;
++                assert!(client_state.acknowledge("app", pending)?);
++            }
++            let selection = client_state.capture_acknowledged_source("app")?.ok_or("missing selected test project")?;
++            let one = NonZeroUsize::MIN;
++            let worker = wosy_daemon::SourceStorageWorker::new(store.clone(), tokio::runtime::Handle::current(), one, one, one)?;
++            let owner = worker.open_build_diagnostics(selection.selection().clone(), Duration::from_secs(30)).await?
++                .ok_or("fixture could not open current source")?;
++            let scope = Scope { root: stage.root, profile: "dev".into(), sequence };
++            let (mut server, mut client) = tokio::io::duplex(1024);
++            let server_scope = scope.clone();
++            let serve = async move { serve_typed(&mut server, &owner, server_scope, limits, 1 << 20, true).await };
++            let state = &mut client_state;
++            let selection = &selection;
++            let parent = root.as_path();
++            let read = async move { receive_typed(&mut client, scope, 1 << 20, |offer| async move {
++                let obtained = execute_selected_typed_offer(
++                    state, selection, offer, "dev", parent, NodeId([14; 32]),
++                    ComptimeWatchLimits { entries: 32, files: 32, content_bytes: 1 << 20 },
++                    1 << 20, 1 << 20, 1 << 20,
++                    Some(std::time::Instant::now() + Duration::from_secs(20)),
++                )?;
++                assert_eq!(obtained.terminals.sites[0].stdout, b"7\n");
++                Ok(obtained.terminals)
++            }).await };
++            let (served, received) = tokio::time::timeout(Duration::from_secs(32), async {
++                tokio::join!(serve, read)
++            }).await?;
++            let Output::Compiled(out) = received.map_err(|error| format!("actual evaluator / receiving compiler: {error}"))? else {
++                return Err("actual evaluator did not produce selected LLVM".into());
++            };
++            served.map_err(|error| format!("selected retained compiler: {error}"))?;
++            assert_eq!(out.output().graph_restored, warm);
++            assert_eq!(out.output().root, stage.root);
++            if let Some((digest, bytes)) = &first {
++                assert_eq!((&out.output().digest, &out.output().llvm), (digest, bytes));
++            } else {
++                first = Some((out.output().digest, out.output().llvm.clone()));
++            }
++        }
++        assert_eq!(std::fs::read_to_string(root.join("evaluator-builds"))?, "build\nbuild\nbuild\n");
++        Arc::into_inner(store).ok_or("fixture retained an evaluator owner")?.close().await?;
++        Ok(())
++    }
++
 +}
 diff --git a/crates/wosy-cli/src/typed_comptime_execution.rs b/crates/wosy-cli/src/typed_comptime_execution.rs
 new file mode 100644
@@ -12278,7 +12472,7 @@ index 88ad9c6..b4661d6 100644
 
  [dev-dependencies]
 diff --git a/crates/wosy-compiler/src/lib.rs b/crates/wosy-compiler/src/lib.rs
-index e18d592..873709f 100644
+index e18d592..7f3a728 100644
 --- a/crates/wosy-compiler/src/lib.rs
 +++ b/crates/wosy-compiler/src/lib.rs
 @@ -9,6 +9,9 @@ mod scalar;
@@ -12308,6 +12502,15 @@ index e18d592..873709f 100644
      ScalarExpression, ScalarExtern, ScalarExternFunction, ScalarFunction, ScalarInitializationNode,
      ScalarItem, ScalarLayout, ScalarModule, ScalarNamespaceBinding, ScalarOutput,
      ScalarOutputReceiver, ScalarOutputSequence, ScalarPlace, ScalarPreparationInputs,
+@@ -35,7 +39,7 @@ pub use scalar::{
+ };
+ pub use scalar::{
+     prepare_comptime_stdout, prepare_comptime_stdout_evaluator, prepare_comptime_wasip1_stdout_evaluator,
+-    prepare_wasip1_comptime_continuation, ComptimeCapturedScalar, ComptimeStdoutError,
++    prepare_wasip1_comptime_continuation, prepare_wasip1_comptime_continuation_at, ComptimeCapturedScalar, ComptimeStdoutError,
+     PreparedComptimeStdout, PreparedComptimeStdoutEvaluator, PreparedWasip1ComptimeContinuation,
+ };
+ pub use scalar::{prepare_ordered_closed_wasip1, OrderedClosedWasip1, OrderedClosedWasip1Site};
 @@ -56,9 +60,16 @@ pub use scalar::{
      PairStartupHopInput, PairStartupOccurrence, PairStartupSelector, StartupArgumentOrigin,
  };
@@ -14989,7 +15192,7 @@ index ec8f8ca..9f05632 100644
          let mut body = derive_block(&site.block);
          if supported_type(&result_type) {
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..d7eadd4 100644
+index 2666134..f96b4d4 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -15000,7 +15203,102 @@ index 2666134..d7eadd4 100644
      derive_block, prepare_scalar_project, root_receiver_and_initializer, single_binding_type, span_of,
      BoundedStartupWasip1Evaluator, ClosedComptimeFragment, ClosedComptimeRejection, RootInitializer,
      ScalarBlockItem, ScalarExpression,
-@@ -308,9 +308,7 @@ fn prepare(
+@@ -131,7 +131,15 @@ impl PreparedWasip1ComptimeContinuation {
+     pub fn prepare_peer(&self, id: &str, max_authored_source_bytes: usize, max_stdout: usize)
+         -> Result<Self, ClosedComptimeRejection>
+     {
+-        assemble_wasip1_continuation(self.sources.clone(), self.order.clone(),
++        self.prepare_peer_at(&self.sources[0].0.result().source, id, max_authored_source_bytes, max_stdout)
++    }
++
++    /// Prepare a peer at its owning source rather than at the executable entry.
++    /// The authored order of the final program remains unchanged.
++    pub fn prepare_peer_at(&self, source: &SourceIdentity, id: &str, max_authored_source_bytes: usize, max_stdout: usize)
++        -> Result<Self, ClosedComptimeRejection>
++    {
++        assemble_wasip1_continuation(self.sources.clone(), self.order.clone(), Some(source),
+             id, max_authored_source_bytes, max_stdout)
+     }
+
+@@ -175,25 +183,29 @@ impl PreparedWasip1ComptimeContinuation {
+             {
+                 return Err(Error::Emitter("typed terminals belong to different authored source graphs".into()));
+             }
+-            let site = basis.sources[0].0.result().root.descendants().find(|node| {
++            let source = &owner.evaluator.output().site().source;
++            let (index, (fresh, _)) = basis.sources.iter().enumerate().find(|(_, (fresh, _))|
++                &fresh.result().source == source
++            ).ok_or(Error::SiteNotFound)?;
++            let site = fresh.result().root.descendants().find(|node| {
+                 node.kind() == SyntaxKind::ComptimeExpr && wosy_syntax::byte_span(node) == owner.occurrence_span()
+             }).ok_or(Error::SiteNotFound)?;
+-            if !seen.insert(site.text_range().start()) {
++            if !seen.insert((index, site.text_range().start())) {
+                 return Err(Error::Emitter("duplicate typed terminal for one occurrence".into()));
+             }
+             let initializer = root_receiver_and_initializer(&site).ok_or(Error::InvalidParse)?.initializer;
+             let value = owner.evaluator.output.parse_stdout(stdout, *max_stdout)
+                 .map_err(|error| Error::Emitter(error.to_string()))?;
+-            bound.push((site, initializer, value));
++            bound.push((index, site, initializer, value));
++        }
++        let mut embeddings = std::collections::BTreeMap::<_, Vec<_>>::new();
++        for (index, site, expression, value) in &bound {
++            embeddings.entry(*index).or_default().push(EmbeddedComptimeExpression { site, expression, value });
+         }
+-        let embeddings: Vec<_> = bound.iter().map(|(site, expression, value)| {
+-            EmbeddedComptimeExpression { site, expression, value }
+-        }).collect();
+         let declarations = basis.sources.iter().enumerate().map(|(index, (fresh, namespaces))| {
+-            let declarations = if index == 0 {
+-                derive_scalar_declarations_with_embeddings(fresh.result().canonical_cst(), &embeddings)
+-            } else {
+-                derive_scalar_declarations_from_cst(fresh.result().canonical_cst())
++            let declarations = match embeddings.get(&index) {
++                Some(selected) => derive_scalar_declarations_with_embeddings(fresh.result().canonical_cst(), selected),
++                None => derive_scalar_declarations_from_cst(fresh.result().canonical_cst()),
+             };
+             (declarations, namespaces.clone())
+         }).collect();
+@@ -222,17 +234,35 @@ pub fn prepare_wasip1_comptime_continuation(
+     max_authored_source_bytes: usize,
+     max_stdout: usize,
+ ) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
+-    assemble_wasip1_continuation(sources.into(), order.into(), id, max_authored_source_bytes, max_stdout)
++    assemble_wasip1_continuation(sources.into(), order.into(), None, id, max_authored_source_bytes, max_stdout)
++}
++
++/// Prepare a closed comptime expression owned by an explicit source.
++pub fn prepare_wasip1_comptime_continuation_at(
++    sources: Vec<(FreshParseResult, Vec<ScalarNamespaceBinding>)>,
++    order: Vec<SourceIdentity>,
++    source: &SourceIdentity,
++    id: &str,
++    max_authored_source_bytes: usize,
++    max_stdout: usize,
++) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
++    assemble_wasip1_continuation(sources.into(), order.into(), Some(source), id, max_authored_source_bytes, max_stdout)
+ }
+
+ fn assemble_wasip1_continuation(
+     sources: std::rc::Rc<[(FreshParseResult, Vec<ScalarNamespaceBinding>)]>,
+     order: std::rc::Rc<[SourceIdentity]>,
++    selected: Option<&SourceIdentity>,
+     id: &str,
+     max_authored_source_bytes: usize,
+     max_stdout: usize,
+ ) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
+-    let borrowed = sources.iter().map(|(source, namespaces)| (source, namespaces.clone())).collect();
++    let mut borrowed = sources.iter().map(|(source, namespaces)| (source, namespaces.clone())).collect::<Vec<_>>();
++    if let Some(selected) = selected {
++        let owner = borrowed.iter().position(|(source, _)| &source.result().source == selected)
++            .ok_or(ClosedComptimeRejection::SiteNotFound)?;
++        borrowed[..=owner].rotate_right(1);
++    }
+     let layout = ScalarTargetLayout::WASM32;
+     let (output, llvm, occurrence) = prepare(borrowed, order.to_vec(), id, layout,
+         Delivery::Wasip1 { max_authored_source_bytes, max_stdout }, true)?;
+@@ -308,9 +338,7 @@ fn prepare(
              _ => {}
          }
      }
@@ -15011,7 +15309,7 @@ index 2666134..d7eadd4 100644
      if !diagnostics.is_empty() { return Err(Error::OrdinaryDiagnostics(diagnostics)); }
      let block = derive_block(&site.block);
      if block.final_expressions().count() != 1 || !matches!(block.items.last(), Some(ScalarBlockItem::Expression(_))) {
-@@ -382,7 +380,7 @@ fn prepare(
+@@ -382,7 +410,7 @@ fn prepare(
                          },
                      },
                      parameters: Vec::new(), parameter_spans: Vec::new(), generic_parameters: Vec::new(),
@@ -15021,7 +15319,7 @@ index 2666134..d7eadd4 100644
              }
          }
 diff --git a/crates/wosy-compiler/src/scalar/comptime.rs b/crates/wosy-compiler/src/scalar/comptime.rs
-index db278ae..e3bb18f 100644
+index db278ae..99549f8 100644
 --- a/crates/wosy-compiler/src/scalar/comptime.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime.rs
 @@ -1,6 +1,6 @@
@@ -15032,6 +15330,15 @@ index db278ae..e3bb18f 100644
      typecheck::integer_literal_fits_type, BinaryOperator, ScalarBlock, ScalarBlockItem, ScalarExpression,
      ScalarFunction, ScalarItem, ScalarOutput, ScalarOutputSequence, ScalarPreparationInputs, ScalarReferenceCfg,
      ScalarSourceDeclarations, ScalarTargetLayout, ScalarType, UnaryOperator,
+@@ -18,7 +18,7 @@ pub use ordered::{prepare_ordered_closed_wasip1, OrderedClosedWasip1, OrderedClo
+ mod stdout;
+ pub use stdout::{
+     prepare_comptime_stdout, prepare_comptime_stdout_evaluator, prepare_comptime_wasip1_stdout_evaluator,
+-    prepare_wasip1_comptime_continuation, ComptimeCapturedScalar, ComptimeStdoutError,
++    prepare_wasip1_comptime_continuation, prepare_wasip1_comptime_continuation_at, ComptimeCapturedScalar, ComptimeStdoutError,
+     PreparedComptimeStdout, PreparedComptimeStdoutEvaluator, PreparedWasip1ComptimeContinuation,
+ };
+ pub use direct::{prepare_exported_pair_wasip1, ExportedPairWasip1};
 @@ -190,7 +190,7 @@ fn with_closed_comptime_occurrence<R>(
          }
      }
@@ -16650,7 +16957,7 @@ index be83bc4..413ca15 100644
          ScalarExpression::Name { name, .. } => is_null_literal_name(name),
          ScalarExpression::If {
 diff --git a/crates/wosy-compiler/src/scalar.rs b/crates/wosy-compiler/src/scalar.rs
-index c0f6e99..13c131b 100644
+index c0f6e99..7e3ab4b 100644
 --- a/crates/wosy-compiler/src/scalar.rs
 +++ b/crates/wosy-compiler/src/scalar.rs
 @@ -1,6 +1,6 @@
@@ -17077,7 +17384,7 @@ index c0f6e99..13c131b 100644
 +pub use comptime::{prepare_ordered_closed_wasip1, OrderedClosedWasip1, OrderedClosedWasip1Site};
 +pub use comptime::{
 +    prepare_comptime_stdout, prepare_comptime_stdout_evaluator, prepare_comptime_wasip1_stdout_evaluator,
-+    prepare_wasip1_comptime_continuation, ComptimeCapturedScalar, ComptimeStdoutError,
++    prepare_wasip1_comptime_continuation, prepare_wasip1_comptime_continuation_at, ComptimeCapturedScalar, ComptimeStdoutError,
 +    PreparedComptimeStdout, PreparedComptimeStdoutEvaluator, PreparedWasip1ComptimeContinuation,
 +};
 +pub use comptime::{derive_closed_comptime_fragment, derive_first_source_initializer_comptime, ClosedComptimeFragment,
@@ -17826,7 +18133,7 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..dd289aa 100644
+index df53c57..67068b8 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -27,6 +27,65 @@ pub struct BuildDiagnosticSession<'a> {
@@ -17895,7 +18202,7 @@ index df53c57..dd289aa 100644
  /// Borrowed exact committed source owner. Dropping the parent session
  /// releases authority; this is neither a pending source nor a tool result.
  #[cfg(target_os = "linux")]
-@@ -751,10 +810,301 @@ impl BuildDiagnosticSession<'_> {
+@@ -751,10 +810,302 @@ impl BuildDiagnosticSession<'_> {
      pub async fn project_named_root_artifact(
          &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
      ) -> Result<super::RootedNamedArtifactProjection> {
@@ -18045,7 +18352,8 @@ index df53c57..dd289aa 100644
 +                let shape = NodeId(*hash.finalize().as_bytes());
 +                identity.push((site, fragment, shape));
 +                let output = continuation.evaluator().output();
-+                let function = wosy_protocol::authored_comptime_function(&output.site().source, site)?;
++                let local = site.split_once(':').map_or(site.as_str(), |(_, local)| local);
++                let function = wosy_protocol::authored_comptime_function(&output.site().source, local)?;
 +                let captures = output.captured_scalars().iter().map(|value| {
 +                    use wosy_compiler::ComptimeCapturedScalar as Capture;
 +                    use wosy_protocol::ComptimeScalarValue as Scalar;
@@ -18198,7 +18506,7 @@ index df53c57..dd289aa 100644
          }).await?
      }
 
-@@ -798,6 +1148,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1149,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -18228,7 +18536,7 @@ index df53c57..dd289aa 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -1074,6 +1447,21 @@ mod tests {
+@@ -1074,6 +1448,21 @@ mod tests {
      }
  }
 
@@ -19037,10 +19345,10 @@ index 5c3b482..e9ff5cd 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-daemon/src/rooted_comptime.rs b/crates/wosy-daemon/src/rooted_comptime.rs
-index 0193c85..6b5e859 100644
+index 0193c85..e72160b 100644
 --- a/crates/wosy-daemon/src/rooted_comptime.rs
 +++ b/crates/wosy-daemon/src/rooted_comptime.rs
-@@ -18,6 +18,89 @@ use wosy_compiler::{
+@@ -18,6 +18,91 @@ use wosy_compiler::{
  use wosy_protocol::{source_preparation_parts, CstKindEncoding, FileKey, NodeId};
  use wosy_syntax::{FreshParseResult, SourceSpan};
 
@@ -19095,13 +19403,12 @@ index 0193c85..6b5e859 100644
 +            let (fresh, present) = verified_authored_parse(&input.file, &config.parser.categories, &checked)?
 +                .ok_or("typed source grammar differs from its admitted tree")?;
 +            if present {
-+                if input.key != config.entry {
-+                    return Err("typed continuation does not yet select comptime outside the target entry".into());
-+                }
 +                for item in fresh.result().root.descendants().filter_map(|node| ComptimeCst::from_node(&node)) {
-+                    let site = item.id.text().to_owned();
-+                    if !unique.insert(site.clone()) { return Err("typed source contains an ambiguous comptime site".into()); }
-+                    sites.push(site);
++                    let local = item.id.text().to_owned();
++                    let qualified = if input.key.package == config.entry.package { local.clone() }
++                        else { format!("{}:{local}", input.key.package) };
++                    if !unique.insert(qualified.clone()) { return Err("typed source contains an ambiguous comptime site".into()); }
++                    sites.push((input.key.clone(), fresh.result().source.clone(), local, qualified));
 +                }
 +            }
 +            let bindings = input.file.metadata.imports.iter().zip(input.imports).map(|(import, target)|
@@ -19110,17 +19417,20 @@ index 0193c85..6b5e859 100644
 +            ).collect();
 +            source_inputs.push((fresh, bindings));
 +        }
-+        let Some((first, rest)) = sites.split_first() else { return Ok(None); };
-+        let first_plan = wosy_compiler::prepare_wasip1_comptime_continuation(
-+            source_inputs, init, first, limits.authored_bytes, max_stdout,
-+        ).map_err(|error| format!("rooted typed comptime site {first}: {error:?}"))?;
++        // Stable whole-roster order from authored file identity and canonical
++        // occurrence order, not from module graph traversal or tool completion.
++        sites.sort_by(|(left, _, _, _), (right, _, _, _)| (left != &config.entry, left).cmp(&(right != &config.entry, right)));
++        let Some(((first_key, first_source, first, qualified), rest)) = sites.split_first() else { return Ok(None); };
++        let first_plan = wosy_compiler::prepare_wasip1_comptime_continuation_at(
++            source_inputs, init, first_source, first, limits.authored_bytes, max_stdout,
++        ).map_err(|error| format!("rooted typed comptime site {}:{first}: {error:?}", first_key.path.as_path().display()))?;
 +        let mut plans = Vec::with_capacity(sites.len());
-+        for site in rest {
-+            let plan = first_plan.prepare_peer(site, limits.authored_bytes, max_stdout)
-+                .map_err(|error| format!("rooted typed comptime site {site}: {error:?}"))?;
-+            plans.push((site.clone(), plan));
++        for (key, source, site, qualified) in rest {
++            let plan = first_plan.prepare_peer_at(source, site, limits.authored_bytes, max_stdout)
++                .map_err(|error| format!("rooted typed comptime site {}:{site}: {error:?}", key.path.as_path().display()))?;
++            plans.push((qualified.clone(), plan));
 +        }
-+        plans.insert(0, (first.clone(), first_plan));
++        plans.insert(0, (qualified.clone(), first_plan));
 +        Ok(lease.finish_current(|| RootedTypedComptimePlan {
 +            source_root: grant.root, configuration: config.inputs, authored_cst, target: config.target, exports: selected.exports.clone(), sites: plans,
 +        }))
@@ -21296,6 +21606,39 @@ index 7f7dada..02efa1e 100644
          }
      }
 
+diff --git a/crates/wosy-project/src/packages/comptime_watches.rs b/crates/wosy-project/src/packages/comptime_watches.rs
+index ba3c3c6..cb10c7c 100644
+--- a/crates/wosy-project/src/packages/comptime_watches.rs
++++ b/crates/wosy-project/src/packages/comptime_watches.rs
+@@ -228,6 +228,28 @@ mod linux {
+         )?;
+         let mut results = Vec::with_capacity(sites.len());
+         for site in sites {
++            if let Some((owner, local)) = site.split_once(':') {
++                if expected.is_none() || owner.is_empty() || local.is_empty() || local.contains(':') {
++                    return Err("invalid qualified site in observed compiler inputs".into());
++                }
++                let consumer = document.get("package").and_then(|table| table.get("name"))
++                    .and_then(toml_edit::Item::as_str).ok_or("watch consumer package is missing its name")?;
++                if consumer == owner { return Err("consumer site must use its own unqualified identifier".into()); }
++                let watches = observe_comptime_watches(root, consumer, &configuration, &document, owner, local, limits)?;
++                let may_watch_scratch = if let Some(relative) = scratch_relative {
++                    // Consumer additions may name paths below this host scratch.
++                    // For a dependency local root below the same consumer,
++                    // conservatively reject writable scratch in its subtree.
++                    let additional = declarations(&document, site, "watch_add")?;
++                    let (patterns, states) = Patterns::compile(&additional);
++                    let local_overlap = configuration.resolved_packages.get(owner)
++                        .and_then(|package| package.local_root_identity.as_ref())
++                        .is_some_and(|package| root.join(relative).starts_with(package));
++                    patterns.may_enter(&states, relative) || local_overlap
++                } else { false };
++                results.push((watches, may_watch_scratch));
++                continue;
++            }
+             let globs = declarations(&document, site, "watch")?;
+             let mut watches = Vec::new();
+             let mut may_watch_scratch = false;
 diff --git a/crates/wosy-project/src/packages/git_sync.rs b/crates/wosy-project/src/packages/git_sync.rs
 index 7c4d56e..b61b2bc 100644
 --- a/crates/wosy-project/src/packages/git_sync.rs
