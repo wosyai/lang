@@ -109,7 +109,13 @@ pub(super) fn prepare_promoted<'a>(
         let begin=roots.axes.len();
         for &parameter in &shape.parameters {
             let formal=provider.boundary.parameters.get(parameter)?;
-            let domain=ordinary_parameter_set(&formal.ty,false)?;
+            // This slot is only reserved. No source descriptor names it
+            // until install_returned inserts an actual provider result.
+            // A dormant reservation must not add an artificial symbolic
+            // operand to an otherwise concrete authored startup row.
+            let vacant=BigInt::default();
+            if !crate::scalar::typecheck::integer_literal_fits_type(&vacant,&formal.ty) {return None;}
+            let domain=IntegerSet::singleton(&vacant);
             charge_call_work(roots.ordinary_local_work.get_or_insert(0), block.path.0.len().saturating_add(1))?;
             roots.axes.push((receiver,&formal.ty));
             block.path.append_local(domain);
