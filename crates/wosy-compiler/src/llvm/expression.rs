@@ -1,5 +1,5 @@
 use inkwell::values::BasicValue;
-use super::memory::{load_place_value, resolved_field_pointer};
+use super::memory::{load_place_value, pointer_integer_type, resolved_field_pointer};
 use super::*;
 use crate::scalar::control::{BoundInitializerMember, InitializationMember, InitializationStorage};
 
@@ -3101,6 +3101,11 @@ pub(super) fn emit_contextual_numeric<'ctx, 'module>(
 ) -> Result<EmitValue<'ctx>, String> {
     let float = matches!(expected, ScalarType::F32 | ScalarType::F64);
     let integer = !float && integer_width(expected).is_some();
+    if let ScalarExpression::Binary { operator, left, right, .. } = expression {
+        if let Some(value) = emit_raw_pointer_binary(context, state, operator, left, right, path)? {
+            return Ok(value);
+        }
+    }
     match expression {
         ScalarExpression::Integer { value, .. } if integer => {
             Ok(EmitValue::Basic(integer_constant(context, expected, value)?.into()))
@@ -3145,6 +3150,54 @@ pub(super) fn emit_contextual_numeric<'ctx, 'module>(
     }
 }
 
+fn emit_raw_pointer_binary<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    operator: &BinaryOperator,
+    left: &ScalarExpression,
+    right: &ScalarExpression,
+    path: ExpressionPath<'_>,
+) -> Result<Option<EmitValue<'ctx>>, String> {
+    if matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract) {
+        let project = match path {
+            ExpressionPath::Single => None,
+            ExpressionPath::Project { module, modules } => Some(ProjectCallScope { module, modules }),
+        };
+        if let Some(element) = pointer_target_type(state, left, project) {
+            let element = storage_type(context, &element, state.layouts, state.target_layout)?;
+            let left = take_basic(path.emit(context, state, left)?)?.into_pointer_value();
+            let offset_signed = match path {
+                ExpressionPath::Single => !expression_is_unsigned(state, right),
+                ExpressionPath::Project { module, .. } => !project_expression_is_unsigned(state, right, module),
+            };
+            let right = take_basic(path.emit(context, state, right)?)?;
+            let value = match right {
+                BasicValueEnum::PointerValue(rhs) if matches!(operator, BinaryOperator::Subtract) => {
+                    let difference = state.builder.build_ptr_diff(element, left, rhs, "pointer_distance").map_err(builder_error)?;
+                    difference.into()
+                }
+                BasicValueEnum::IntValue(offset) => {
+                    let offset = state.builder.build_int_cast_sign_flag(
+                        offset, pointer_integer_type(context, state.target_layout), offset_signed, "pointer_offset",
+                    ).map_err(builder_error)?;
+                    let offset = if matches!(operator, BinaryOperator::Subtract) {
+                        state.builder.build_int_neg(offset, "pointer_offset_neg").map_err(builder_error)?
+                    } else {
+                        offset
+                    };
+                    // The source unsafe block owns the address-domain contract.
+                    // Do not add an inbounds assertion or a runtime check.
+                    unsafe { state.builder.build_gep(element, left, &[offset], "pointer_offset_address") }
+                        .map_err(builder_error)?.into()
+                }
+                _ => return Err("checked raw pointer arithmetic lost its compatible operand".into()),
+            };
+            return Ok(Some(EmitValue::Basic(value)));
+        }
+    }
+    Ok(None)
+}
+
 fn emit_binary_expression<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -3165,6 +3218,9 @@ fn emit_binary_expression<'ctx, 'module>(
             let left = EmitValue::Basic(float_constant(context, &ty, *value)?.into());
             return emit_binary_values(state, operator, left, EmitValue::Basic(right.into()), false);
         }
+    }
+    if let Some(value) = emit_raw_pointer_binary(context, state, operator, left, right, path)? {
+        return Ok(value);
     }
     let ordered_integer_unsigned = if state.prepared_render
         && matches!(operator, BinaryOperator::Less | BinaryOperator::LessEqual

@@ -3914,6 +3914,34 @@ fn integer_mode_result(left: ScalarType, right: ScalarType, mismatch: impl FnOnc
     }
 }
 
+fn raw_pointer_binary_result(
+    operator: &BinaryOperator,
+    left: &ScalarType,
+    right: &ScalarType,
+    unsafe_context: bool,
+    mut diagnose: impl FnMut(&str, &str),
+) -> Option<ScalarType> {
+    let left_raw = matches!(left, ScalarType::RawPointer(_));
+    let right_raw = matches!(right, ScalarType::RawPointer(_));
+    if !(left_raw || right_raw) || !matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract) {
+        return None;
+    }
+    if !unsafe_context {
+        diagnose("B0012", "raw pointer arithmetic requires an unsafe block");
+        return Some(ScalarType::Error);
+    }
+    match operator {
+        BinaryOperator::Add | BinaryOperator::Subtract if left_raw && is_integer_type(right) => {
+            Some(left.clone())
+        }
+        BinaryOperator::Subtract if left_raw && right_raw && scalar_type_equal(left, right) => Some(ScalarType::I64),
+        _ => {
+            diagnose("B0003", "raw pointer arithmetic requires a pointer and an integer, or subtraction of matching raw pointers");
+            Some(ScalarType::Error)
+        }
+    }
+}
+
 fn infer_integer_operands(
     left: &ScalarExpression,
     right: &ScalarExpression,
@@ -4772,6 +4800,13 @@ fn check_expression_type_in_module(
             };
             if is_error_type(&left_type) || is_error_type(&right_type) {
                 return ScalarType::Error;
+            }
+            if let Some(result) = raw_pointer_binary_result(
+                operator, &left_type, &right_type, unsafe_context, |code, message| {
+                    diagnostics.push(module_diagnostic(module, code, message, *span));
+                },
+            ) {
+                return result;
             }
             let comparison = matches!(
                 operator,
@@ -6089,6 +6124,13 @@ fn check_expression_type_in_module_expected(
         }
         if is_error_type(&left_type) || is_error_type(&right_type) {
             return ScalarType::Error;
+        }
+        if let Some(result) = raw_pointer_binary_result(
+            operator, &left_type, &right_type, unsafe_context, |code, message| {
+                diagnostics.push(module_diagnostic(module, code, message, *span));
+            },
+        ) {
+            return result;
         }
         if comparison {
             expect_module_type(module, &left_type, &right_type, *span, diagnostics);
@@ -9846,6 +9888,13 @@ fn check_expression_type(
             if is_error_type(&left_type) || is_error_type(&right_type) {
                 return ScalarType::Error;
             }
+            if let Some(result) = raw_pointer_binary_result(
+                operator, &left_type, &right_type, unsafe_context, |code, message| {
+                    diagnostics.push(diagnostic(program, code, message, *span));
+                },
+            ) {
+                return result;
+            }
             let comparison = matches!(
                 operator,
                 BinaryOperator::Equal
@@ -11204,6 +11253,13 @@ fn check_expression_type_expected(
             }
             if is_error_type(&left_type) || is_error_type(&right_type) {
                 return ScalarType::Error;
+            }
+            if let Some(result) = raw_pointer_binary_result(
+                operator, &left_type, &right_type, unsafe_context, |code, message| {
+                    diagnostics.push(diagnostic(program, code, message, *span));
+                },
+            ) {
+                return result;
             }
             if comparison {
                 expect_type(program, &left_type, &right_type, *span, diagnostics);

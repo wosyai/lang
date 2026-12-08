@@ -6090,6 +6090,11 @@ fn pointer_target_type<'ctx, 'module>(
     expression: &ScalarExpression,
     project: Option<ProjectCallScope<'_>>,
 ) -> Option<ScalarType> {
+    let checked = state.body_call_nodes
+        .and_then(|nodes| nodes.checked_expression_type(expression));
+    if let Some(ScalarType::RawPointer(inner) | ScalarType::CheckedReference { inner, .. }) = checked {
+        return Some(inner.as_ref().clone());
+    }
     match expression {
         ScalarExpression::Name { name, .. } => state
             .storage
@@ -6102,6 +6107,23 @@ fn pointer_target_type<'ctx, 'module>(
                 }
                 _ => None,
             }),
+        ScalarExpression::Binary { operator: BinaryOperator::Add, left, .. } => {
+            pointer_target_type(state, left, project)
+        }
+        ScalarExpression::Binary { operator: BinaryOperator::Subtract, left, right, .. } => {
+            if pointer_target_type(state, right, project).is_some() {
+                None
+            } else {
+                pointer_target_type(state, left, project)
+            }
+        }
+        ScalarExpression::Member { receiver, name, .. } => {
+            let place = struct_member_place(state, receiver, name).ok().flatten()?;
+            match memory::qualified_projected_place_type(state, &place, project).ok().flatten()? {
+                ScalarType::RawPointer(inner) | ScalarType::CheckedReference { inner, .. } => Some(*inner),
+                _ => None,
+            }
+        }
         ScalarExpression::RawAddress { place, .. } | ScalarExpression::CheckedAddress { place, .. } => assignment_place_type(state, place),
         ScalarExpression::Call { .. } if state.has_prepared_calls() => {
             match state.prepared_call_output(expression).ok().flatten()? {
