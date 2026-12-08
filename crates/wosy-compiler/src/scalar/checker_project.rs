@@ -17148,6 +17148,11 @@ fn plan_closed_authored_roots(
             callable_roots.push((module, item));
             continue;
         }
+        if allow_startup_scalars && closed_independent_snapshot_output(body) {
+            super::checker_flow::charge_call_work(&mut history_work,body.occurrences.len()).ok_or(ProjectCheck::Unsupported)?;
+            callable_roots.push((module,item));
+            continue;
+        }
         if owns_independent_linked_read(project, body) {
             // Route planning certifies identity and shape only. Both output
             // policies still execute the same typed activation.
@@ -17687,6 +17692,12 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
 #[cfg(feature = "internal-checker")]
 fn witness_history_directives_projection(body:&FunctionCallSites,compound:bool,bool_formal:bool,
     conditional_local:bool,lexical_narrow:bool) -> bool {
+    witness_history_directives_policy(body,compound,bool_formal,conditional_local,lexical_narrow,false)
+}
+
+#[cfg(feature = "internal-checker")]
+fn witness_history_directives_policy(body:&FunctionCallSites,compound:bool,bool_formal:bool,
+    conditional_local:bool,lexical_narrow:bool,snapshots:bool) -> bool {
     use super::checker_directive::{CheckerStateSelection, CheckerStateType};
     use super::reference::CheckerOrdinaryBoolean;
     let authenticated_boolean_formal = |mut tree: &CheckerOrdinaryBoolean| {
@@ -17721,14 +17732,28 @@ fn witness_history_directives_projection(body:&FunctionCallSites,compound:bool,b
                 || ((directive.operation == CheckerOperation::Require || lexical_narrow)
                     && body.structure.checker_ordinary_integer_comparisons.contains_key(site)))))
         && !directive.output.has_module_values
-        && matches!(directive.output.code_value, CheckerCode::Literal(_) | CheckerCode::Binding(..))
+        && (matches!(directive.output.code_value, CheckerCode::Literal(_) | CheckerCode::Binding(..))
+            || (snapshots && matches!(directive.output.code_value,
+                CheckerCode::Projection(CheckerStateSelection::AggregateLeaf {..},..))))
         && directive.output.state_files.iter().all(|file|
-            matches!((&file.selection, &file.ty), (CheckerStateSelection::Binding(_), CheckerStateType::Scalar(_)))))
+            matches!((&file.selection, &file.ty), (CheckerStateSelection::Binding(_), CheckerStateType::Scalar(_)))
+                || (snapshots && matches!((&file.selection,&file.ty),
+                    (CheckerStateSelection::Aggregate(_), CheckerStateType::Nominal(_) | CheckerStateType::FixedArray)
+                    | (CheckerStateSelection::AggregateLeaf {..}, CheckerStateType::Scalar(_))))))
 }
 
 #[cfg(feature = "internal-checker")]
 fn closed_affine_snapshot_history(body: &FunctionCallSites) -> bool {
     closed_snapshot_history(body, false) || closed_ordinary_local_snapshot_history(body)
+}
+
+/// The isolated snapshot witness route does not resolve dynamically
+/// indexed lexical reads. Those retain their original grouped cursor.
+#[cfg(feature = "internal-checker")]
+fn closed_independent_snapshot_output(body:&FunctionCallSites)->bool {
+    closed_snapshot_history(body,false)
+        || (body.structure.checker_ordinary_scalar_locals.is_empty()
+            && closed_ordinary_local_snapshot_history(body))
 }
 
 #[cfg(feature = "internal-checker")]
@@ -17769,7 +17794,7 @@ fn closed_ordinary_local_snapshot_history(body:&FunctionCallSites)->bool {
                 || structure.checker_ordinary_integer_comparisons.contains_key(condition)
                 || structure.checker_ordinary_booleans.get(condition).is_some_and(super::checker_flow::call_free_history_boolean)
         })
-        && witness_history_directives(body,true)
+        && witness_history_directives_policy(body,true,false,false,false,true)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -20061,6 +20086,13 @@ fn collect_unreached_authored_paths(
                 &work,None,false,effect,None,
                 |failure, steps| record((ordinal,item), failure, &[], steps))
                 .map(|(completion, _)| completion)
+        } else if proof_free_ranks && closed_independent_snapshot_output(body) {
+            // Observe the source-authored snapshot at each selected original
+            // failing path. No projections are read from a later continuation.
+            super::checker_flow::search_callable_history_frame(body,IntegerRequirementEntry::Arbitrary,
+                &work,None,false,super::checker_flow::HistoryFrameEffects::Snapshot,None,
+                |failure,steps|record((ordinal,item),failure,&[],steps))
+                .map(|(completion,_)|completion)
         } else if closed_ordinary_arithmetic_unit(body) {
             search_ordinary_arithmetic_unit(body, &work, |failure, steps|
                 record((ordinal, item), failure, &[], steps))

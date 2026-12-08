@@ -4817,7 +4817,7 @@ pub(super) fn search_callable_history_frame(
         { return None; }
         collect_integer_requirement_failures_in_scope(calls, entry, None, false, false,
             &mut sink, TrackCallableHistory::<true>(&histories, frame_effects))
-    } else if matches!(frame_effects, HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ScopedContextualAdditive | HistoryFrameEffects::ClosedConditionalScalar | HistoryFrameEffects::ClosedRadixUnit | HistoryFrameEffects::ClosedAdditiveUnit) {
+    } else if matches!(frame_effects, HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ScopedContextualAdditive | HistoryFrameEffects::ClosedConditionalScalar | HistoryFrameEffects::ClosedRadixUnit | HistoryFrameEffects::ClosedAdditiveUnit | HistoryFrameEffects::Snapshot) {
         if allow_calls || capture_unit || !calls.checker_returns_unit() { return None; }
         collect_integer_requirement_failures_in_scope(calls, entry, None, false, false,
             &mut sink, TrackCallableHistory::<true>(&histories, frame_effects))
@@ -10673,6 +10673,17 @@ fn project_callable_compound_directive<'a>(
             if original.is_empty() { Vec::new() } else { vec![original] }
         } else {
             tracker.borrow().charge(passing.0.len())?;
+            if tree.is_none() {
+                // This prepared disjunction is a pure pair of comparisons
+                // on the same scalar coordinate. Its two satisfying domains
+                // enter the same checked gate; they are not different later
+                // execution paths. Keep the ranges separate inside that
+                // one accepted history so authored states retain all facts.
+                let incoming=before.0.first()?.callable_history;
+                for row in &mut passing.0 {row.callable_history=incoming;}
+                let condition=calls.structure.checker_directives.get(&site)?.condition;
+                tracker.borrow_mut().append_rows(&mut passing,condition,true)?;
+            }
             survivors.0.extend(passing.0);
             Vec::new()
         };
