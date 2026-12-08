@@ -377,6 +377,7 @@ pub(super) struct ReferenceFlowBuilder<'a> {
     pub(super) dereference_points: HashMap<OccurrenceOrdinal, CfgPointId>,
     projected_expression_outputs: HashMap<OccurrenceOrdinal, Vec<CfgPointId>>,
     checked_literal_fields: HashMap<OccurrenceOrdinal, Vec<(ScalarStructFieldId, CfgPointId)>>,
+    regional_literal_fields: HashMap<OccurrenceOrdinal, Vec<(Vec<ScalarStructFieldId>, ReferenceBindingId)>>,
     origin_index: ReferenceOriginIndex,
     region_plan: region_obligations::RegionPlan,
     pub(super) cfg: ScalarReferenceCfg,
@@ -489,6 +490,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
             dereference_points: HashMap::new(),
             projected_expression_outputs: HashMap::new(),
             checked_literal_fields: HashMap::new(),
+            regional_literal_fields: HashMap::new(),
             origin_index: ReferenceOriginIndex::default(),
             region_plan: region_obligations::RegionPlan::default(),
             cfg: ScalarReferenceCfg {
@@ -2271,6 +2273,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let mut inputs = Vec::new();
                 let mut checked_inputs = Vec::new();
                 let mut checked_fields = Vec::new();
+                let mut regional_fields = Vec::new();
                 let structure_id = match calls.structure.checked_types.expressions.get(&ordinal) {
                     Some(ScalarType::Struct(id)) => Some(id),
                     _ => None,
@@ -2282,14 +2285,42 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let mut nullable = structure_id.is_some() && self.aggregate_facts.local_array_copy_allocation.is_some();
                 let mut nullable_read = None;
                 for (position, field) in fields.iter().enumerate() {
-                    if let Some(allocator) = &field.allocator {
-                        self.expression_child(allocator, scope, parent, OccurrenceEdge::AggregateFieldAllocator(position))?;
-                    }
+                    let region = if let Some(allocator) = &field.allocator {
+                        let selected = self.expression_ordinal(parent, OccurrenceEdge::AggregateFieldAllocator(position));
+                        self.expression(allocator, scope, selected)?;
+                        self.exact_local_region(allocator, selected)?
+                    } else { None };
                     let ordinal =
                         self.expression_ordinal(parent, OccurrenceEdge::AggregateField(position));
                     let before = self.cursor;
                     self.expression(&field.value, scope, ordinal)?;
                     let member = calls.structure.literal_fields.get(&ordinal);
+                    if let Some(member) = member {
+                        let qualified = region.is_some();
+                        if let Some(owner) = region {
+                            regional_fields.push((vec![member.clone()], owner));
+                        }
+                        let mut children = self.regional_literal_fields.remove(&ordinal).unwrap_or_default();
+                        if let ScalarExpression::Name { name, span } = &field.value {
+                            let source = match self.prepared_name_identity(ordinal, *span)? {
+                                Some(PlainNameIdentity::Lexical(source)) => Some(source),
+                                None => self.names.get(name),
+                                _ => None,
+                            };
+                            if let Some(allocation) = source {
+                                if let Some(owner) = self.region_plan.members.get(allocation).filter(|_| !qualified) {
+                                    regional_fields.push((vec![member.clone()], owner.clone()));
+                                }
+                                if let Some(fields) = self.region_plan.member_fields.get(allocation) {
+                                    children.extend(fields.iter().cloned());
+                                }
+                            }
+                        }
+                        regional_fields.extend(children.into_iter().map(|(mut path, owner)| {
+                            path.insert(0, member.clone());
+                            (path, owner)
+                        }));
+                    }
                     let member_type = calls.structure.checked_types.expressions.get(&ordinal);
                     if carrier {
                         carrier = member.is_some_and(|field| Some(&field.structure) == structure_id)
@@ -2361,6 +2392,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 );
                 if !checked_inputs.is_empty() {
                     self.aggregate_facts.receipt_loan_sinks.insert(literal, checked_inputs);
+                }
+                if !regional_fields.is_empty() {
+                    self.regional_literal_fields.insert(ordinal, regional_fields);
                 }
                 if !checked_fields.is_empty() {
                     self.checked_literal_fields.insert(ordinal, checked_fields);
@@ -4103,6 +4137,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             };
                             if let Some(owner) = source.and_then(|source| self.region_plan.members.get(source)).cloned() {
                                 self.region_plan.members.insert(id.clone(), owner);
+                            }
+                        }
+                    }
+                    if let Some(fields) = self.regional_literal_fields.remove(&primary_ordinal) {
+                        self.region_plan.member_fields.insert(id.clone(), fields);
+                    } else if matches!(receiver.ty, ScalarType::Struct(_)) {
+                        if let ScalarExpression::Name { name, span } = primary {
+                            let source = match self.prepared_name_identity(primary_ordinal, *span)? {
+                                Some(PlainNameIdentity::Lexical(source)) => Some(source),
+                                None => self.names.get(name),
+                                _ => None,
+                            };
+                            if let Some(fields) = source.and_then(|source| self.region_plan.member_fields.get(source)).cloned() {
+                                self.region_plan.member_fields.insert(id.clone(), fields);
                             }
                         }
                     }
@@ -10831,7 +10879,8 @@ fn validate_initializer_region_returns(
         }
         for member in &shape.members {
             if let (Some(allocation), Some(owner)) = (receiver(member.member_output), receiver(member.owner_output)) {
-                let action = bindings.materialize(bound(allocation.span), bound(owner.span), source(allocation.span));
+                let action = bindings.materialize_field(bound(allocation.span), bound(owner.span),
+                    member.projection.clone(), source(allocation.span));
                 actions.bindings.entry((scope, item.position)).or_default().push(action);
             }
         }
@@ -10882,6 +10931,12 @@ fn validate_initializer_region_returns(
             actions.values.entry(point).or_default().push(action);
         }
     }
+    for (point, member) in &topology.identities.members {
+        let InitializationMember::Field { receiver: InitializationStorage::Module(declaration), field, .. } = member else { continue; };
+        if let Some(action) = bindings.use_projection(&bound(*declaration), std::slice::from_ref(field), source(topology.occurrences[point.0].span)) {
+            actions.values.entry(*point).or_default().push(action);
+        }
+    }
     if !actions.bindings.is_empty() {
         let graph = bindings.finish(StartupRegionLowering::new(topology, actions).lower());
         errors.extend(startup_region_flow::analyze(graph).into_iter().map(|(source_span, error)| {
@@ -10904,7 +10959,7 @@ fn attach_received_regions(
     cfg: &ScalarReferenceCfg,
     plan: &mut region_obligations::RegionPlan,
     contracts: &HashMap<RegionCallableKey, RegionCallShape>,
-) -> (Vec<(ByteSpan, usize, usize)>, Vec<ReferenceAnalysisError>) {
+) -> (Vec<(ByteSpan, usize, usize, Vec<ScalarStructFieldId>)>, Vec<ReferenceAnalysisError>) {
     if contracts.is_empty() { return (Vec::new(), Vec::new()); }
     let mut receipts = Vec::new();
     let mut errors = Vec::new();
@@ -10937,8 +10992,12 @@ fn attach_received_regions(
         }
         for relation in &shape.members {
             if let (Some(owner), Some(member)) = (owner_for(relation.owner_output), owner_for(relation.member_output)) {
-                plan.members.insert(member.clone(), owner.clone());
-                receipts.push((point.source_span.range, relation.owner_output, relation.member_output));
+                if relation.projection.is_empty() {
+                    plan.members.insert(member.clone(), owner.clone());
+                } else {
+                    plan.member_fields.entry(member.clone()).or_default().push((relation.projection.clone(), owner.clone()));
+                }
+                receipts.push((point.source_span.range, relation.owner_output, relation.member_output, relation.projection.clone()));
             }
         }
     }
@@ -10956,7 +11015,7 @@ fn finalized_region_validation(
     let mut returned = Vec::new();
     match plan.direct_return_proof(cfg) {
         Ok(Some(proof)) => {
-            returned.extend(proof.members.iter().map(|item| (item.owner_output, item.member_output)));
+            returned.extend(proof.members.iter().map(|item| (item.owner_output, item.member_output, item.projection.clone())));
             plan.transfers.insert(proof.terminal, proof.owners.into_iter().map(|(_, owner)| owner).collect());
         }
         Ok(None) => {},

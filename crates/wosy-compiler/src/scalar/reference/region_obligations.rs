@@ -2,7 +2,8 @@
 //! does not infer alias identity from spelling, address equality or struct type.
 //! Its inputs are already-resolved region-owner occurrence identities.
 use super::{CfgPointId, CfgPointKind, CoreOperationId, ReferenceBindingId,
-    ReferenceOrigin, ReferenceScopeId, ReleaseTarget, ResolvedCallTarget, ScalarReferenceCfg};
+    ReferenceOrigin, ReferencePlaceId, ReferencePlaceProjection, ReferenceScopeId, ReleaseTarget,
+    ResolvedCallTarget, ScalarFieldReference, ScalarReferenceCfg, ScalarStructFieldId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Debug)]
@@ -40,6 +41,7 @@ pub(super) enum Error {
 pub(crate) struct RegionPlan {
     pub(super) local_owners: BTreeMap<ReferenceBindingId, ReferenceScopeId>,
     pub(super) members: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
+    pub(super) member_fields: BTreeMap<ReferenceBindingId, Vec<(Vec<ScalarStructFieldId>, ReferenceBindingId)>>,
     pub(super) retire: BTreeMap<CfgPointId, ReferenceBindingId>,
     pub(super) call_receivers: BTreeMap<CfgPointId, BTreeMap<usize, ReferenceBindingId>>,
     pub(super) transfers: BTreeMap<CfgPointId, BTreeSet<ReferenceBindingId>>,
@@ -54,6 +56,7 @@ pub(crate) struct RegionPlan {
 pub(super) struct RegionalOutput {
     pub(super) member_output: usize,
     pub(super) owner_output: usize,
+    pub(super) projection: Vec<ScalarStructFieldId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71,8 +74,26 @@ pub(super) struct DirectRegionReturn {
 
 impl RegionPlan {
     pub(super) fn has_facts(&self) -> bool {
-        !(self.local_owners.is_empty() && self.members.is_empty()
+        !(self.local_owners.is_empty() && self.members.is_empty() && self.member_fields.is_empty()
             && self.call_receivers.is_empty() && self.retire.is_empty())
+    }
+
+    pub(super) fn owners_touching_place(&self, place: &ReferencePlaceId) -> BTreeSet<ReferenceBindingId> {
+        let mut path = Vec::new();
+        for step in &place.projections {
+            let ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field)) = step else { break; };
+            path.push(field.clone());
+        }
+        let mut owners = self.members.get(&place.binding).cloned().into_iter().collect::<BTreeSet<_>>();
+        if let Some(fields) = self.member_fields.get(&place.binding) {
+            owners.extend(fields.iter().filter_map(|(field, owner)| {
+                // Either we read the entire component, or this use touches
+                // an inner part of the affected allocation. Independent
+                // siblings never acquire the same regional obligation.
+                (path.starts_with(field) || field.starts_with(&path)).then(|| owner.clone())
+            }));
+        }
+        owners
     }
 
     pub(super) fn record_call_receiver(
@@ -101,7 +122,14 @@ impl RegionPlan {
             if let Some(owner) = self.members.get(binding) {
                 let owner_output = *owners.get(owner)
                     .ok_or_else(|| UntransferableRegion::MissingOwnerOutput(owner.clone()))?;
-                members.push(RegionalOutput { member_output: *member_output, owner_output });
+                members.push(RegionalOutput { member_output: *member_output, owner_output, projection: Vec::new() });
+            }
+            if let Some(fields) = self.member_fields.get(binding) {
+                for (projection, owner) in fields {
+                    let owner_output = *owners.get(owner)
+                        .ok_or_else(|| UntransferableRegion::MissingOwnerOutput(owner.clone()))?;
+                    members.push(RegionalOutput { member_output: *member_output, owner_output, projection: projection.clone() });
+                }
             }
         }
         Ok((owners.into_keys().collect(), members))
@@ -169,6 +197,9 @@ impl RegionPlan {
                     if let Some(owner) = self.members.get(binding) {
                         row.push(Event::Materialize(owner.clone()));
                     }
+                    if let Some(fields) = self.member_fields.get(binding) {
+                        row.extend(fields.iter().map(|(_, owner)| Event::Materialize(owner.clone())));
+                    }
                 }
                 CfgPointKind::ScopeExit => {
                     row.extend(self.local_owners.iter().filter_map(|(owner, scope)| {
@@ -178,43 +209,38 @@ impl RegionPlan {
                 CfgPointKind::Read { binding } => {
                     if let Some(owner) = self.members.get(binding) {
                         row.push(Event::Use(owner.clone()));
-                    } else if let Some(origins) = &point.possible_origins {
-                        let mut owners = origins.iter().map(|origin| match &cfg.facts[origin.0] {
-                            ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::ModuleStorage { loan }
-                            | ReferenceOrigin::BorrowedFrom { loan, .. } => self.members.get(&loan.origin_place.binding),
-                            _ => None,
-                        });
-                        if let Some(Some(owner)) = owners.next() {
-                            if owners.all(|other| other == Some(owner)) {
-                                row.push(Event::Use(owner.clone()));
+                    }
+                    if let Some(fields) = self.member_fields.get(binding) {
+                        row.extend(fields.iter().map(|(_, owner)| Event::Use(owner.clone())));
+                    }
+                    if let Some(origins) = &point.possible_origins {
+                        for origin in origins {
+                            let place = match &cfg.facts[origin.0] {
+                                ReferenceOrigin::Fresh { loan, .. } | ReferenceOrigin::ModuleStorage { loan }
+                                | ReferenceOrigin::BorrowedFrom { loan, .. } => Some(&loan.origin_place),
+                                _ => None,
+                            };
+                            if let Some(place) = place {
+                                row.extend(self.owners_touching_place(place).into_iter().map(Event::Use));
                             }
                         }
                     }
                 }
                 CfgPointKind::Assign { target, .. } if !target.projections.is_empty() => {
-                    if let Some(owner) = self.members.get(&target.binding) {
-                        row.push(Event::Use(owner.clone()));
-                    }
+                    row.extend(self.owners_touching_place(target).into_iter().map(Event::Use));
                 }
                 CfgPointKind::Borrow { place, .. }
                 | CfgPointKind::Move { place, .. }
                 | CfgPointKind::DeferredMove { place, .. } => {
-                    if let Some(owner) = self.members.get(&place.binding) {
-                        row.push(Event::Use(owner.clone()));
-                    }
+                    row.extend(self.owners_touching_place(place).into_iter().map(Event::Use));
                 }
                 CfgPointKind::ReadPlace { candidates, .. } => {
-                    let mut roots = candidates.iter().map(|candidate| self.members.get(&candidate.binding));
-                    if let Some(Some(owner)) = roots.next() {
-                        // Conditional alternatives only supply this fact when
-                        // all typed candidate places name the same region.
-                        if roots.all(|other| other == Some(owner)) {
-                            row.push(Event::Use(owner.clone()));
-                        }
-                    }
+                    let owners = candidates.iter().flat_map(|candidate| self.owners_touching_place(candidate))
+                        .collect::<BTreeSet<_>>();
+                    row.extend(owners.into_iter().map(Event::Use));
                 }
                 CfgPointKind::Release { target: ReleaseTarget::Checked { candidates, .. } }
-                    if candidates.iter().any(|candidate| self.members.contains_key(&candidate.place.binding)) =>
+                    if candidates.iter().any(|candidate| !self.owners_touching_place(&candidate.place).is_empty()) =>
                 {
                     row.push(Event::RetireMember);
                 }
@@ -373,7 +399,7 @@ mod tests {
         );
         assert_eq!(
             plan.output_relations(&[(0, a.clone()), (1, member)]),
-            Ok((vec![a], vec![RegionalOutput { member_output: 1, owner_output: 0 }])),
+            Ok((vec![a], vec![RegionalOutput { member_output: 1, owner_output: 0, projection: Vec::new() }])),
         );
     }
 

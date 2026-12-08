@@ -258,7 +258,7 @@ pub(super) enum CallableOutputOwner {
 
 #[derive(Default)]
 pub(super) struct CallableReturnOwners {
-    pub(super) regional_pairs: Vec<(usize, usize)>,
+    pub(super) regional_pairs: Vec<(usize, usize, Vec<crate::scalar::ScalarStructFieldId>)>,
     pub(super) dynamic: BTreeSet<usize>,
     // Nothing is inferred from a lack of hidden parameters. Static
     // flags need the same explicit proof of the checked return's origin.
@@ -1232,6 +1232,12 @@ pub(super) struct ArrayAllocatorSelection<'ctx> {
     initializer_root: bool,
 }
 
+impl<'ctx> ArrayAllocatorSelection<'ctx> {
+    pub(super) fn region_owner(self) -> Option<PointerValue<'ctx>> {
+        self.region_only.then_some(self.slot)
+    }
+}
+
 pub(super) fn select_array_allocator<'ctx>(
     state: &EmitState<'ctx, '_>,
     qualifier: Option<&ScalarExpression>,
@@ -1291,6 +1297,12 @@ pub(super) fn finish_region_members<'ctx, 'module>(
         } else {
             runtime_array::drop_inline_owners(context, state, slot, &ty)?;
         }
+    }
+    let subplaces = state.storage.region_subplaces.iter().rev()
+        .filter(|(_, _, region, _)| *region == owner).cloned().collect::<Vec<_>>();
+    for (root, offset, _, ty) in subplaces {
+        let field = memory::byte_layout_field_pointer(context, state, root, offset, "region_member_field")?;
+        runtime_array::drop_inline_owners(context, state, field, &ty)?;
     }
     Ok(())
 }

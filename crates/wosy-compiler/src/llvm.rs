@@ -130,6 +130,9 @@ struct StorageBindings<'ctx> {
     fallible_slots: HashSet<PointerValue<'ctx>>,
     named_object_owners: HashMap<PointerValue<'ctx>, (ownership::NamedObjectStorage<'ctx>, PointerValue<'ctx>)>,
     region_members: Vec<(PointerValue<'ctx>, PointerValue<'ctx>, ScalarType)>,
+    // Root storage + checked byte offset. A whole-record move changes the
+    // root, a nested construction rebases the offset, not the region identity.
+    region_subplaces: Vec<(PointerValue<'ctx>, u64, PointerValue<'ctx>, ScalarType)>,
     undo: Vec<(String, Option<StorageBinding<'ctx>>, Option<wosy_syntax::ByteSpan>)>,
     scoped: bool,
 }
@@ -208,11 +211,24 @@ impl<'ctx> StorageBindings<'ctx> {
         }).collect()
     }
 
+    fn rebase_region_subplaces(
+        &mut self, previous: PointerValue<'ctx>, new_root: PointerValue<'ctx>, offset: u64,
+    ) -> Result<(), String> {
+        for (root, member_offset, _, _) in &mut self.region_subplaces {
+            if *root == previous {
+                *root = new_root;
+                *member_offset = member_offset.checked_add(offset).ok_or("region field offset overflow")?;
+            }
+        }
+        Ok(())
+    }
+
     fn leave_scope(&mut self, scope: StorageScope) {
-        if !self.region_members.is_empty() {
+        if !self.region_members.is_empty() || !self.region_subplaces.is_empty() {
             let local = self.introduced_in(&scope).into_iter()
                 .map(|(_, (slot, _))| slot).collect::<HashSet<_>>();
             self.region_members.retain(|(slot, _, _)| !local.contains(slot));
+            self.region_subplaces.retain(|(root, _, _, _)| !local.contains(root));
         }
         while self.undo.len() > scope.undo_start {
             let (name, previous, previous_token) = self.undo.pop().expect("pending storage change");
@@ -267,7 +283,7 @@ struct EmitState<'ctx, 'module> {
     // A constructed aggregate's extractvalue is not the original pointer
     // SSA instruction. Keep exact producer places for allocator provenance.
     selected_return_places: HashMap<(StructValue<'ctx>, usize), PointerValue<'ctx>>,
-    regional_receiving_pairs: Vec<(wosy_syntax::ByteSpan, usize, usize)>,
+    regional_receiving_pairs: Vec<(wosy_syntax::ByteSpan, usize, usize, Vec<crate::scalar::ScalarStructFieldId>)>,
     runtime_array_owners: BTreeMap<String, bool>,
     assignment_array_receipts: HashMap<(u32, u32, usize), bool>,
     assignment_checked_receipts: HashMap<(u32, u32, usize), Option<inkwell::values::IntValue<'ctx>>>,
@@ -2621,8 +2637,8 @@ fn store_binding_outputs<'ctx, 'module>(
         return Ok(());
     }
     if let ScalarExpression::Call { span, .. } = &binding.value {
-        let receiver_tokens = state.regional_receiving_pairs.iter().filter(|(call, _, _)| call == span)
-            .flat_map(|(_, owner, member)| [*owner, *member])
+        let receiver_tokens = state.regional_receiving_pairs.iter().filter(|(call, _, _, _)| call == span)
+            .flat_map(|(_, owner, member, _)| [*owner, *member])
             .map(|position| binding.receivers.get(position).map(|receiver| receiver.name_span)
                 .ok_or("typed region result has no matched receiver declaration"))
             .collect::<Result<Vec<_>, _>>()?;
@@ -2689,6 +2705,33 @@ fn store_binding_outputs<'ctx, 'module>(
     Ok(())
 }
 
+fn register_region_projection<'ctx>(
+    state: &mut EmitState<'ctx, '_>, member: PointerValue<'ctx>, root_type: ScalarType,
+    owner: PointerValue<'ctx>, fields: &[crate::scalar::ScalarStructFieldId],
+) -> Result<(), String> {
+    if fields.is_empty() {
+        state.storage.region_members.push((member, owner, root_type));
+        return Ok(());
+    }
+    let mut ty = root_type;
+    let mut offset = 0u64;
+    for selected in fields {
+        let ScalarType::Struct(id) = &ty else {
+            return Err("regional return field does not belong to a record".into());
+        };
+        if id != &selected.structure { return Err("regional return field changed its declared record".into()); }
+        let record = structure(state.structs, id.clone())?;
+        let field = record.fields.get(selected.index).filter(|field| &field.id == selected)
+            .ok_or("regional return field has no checked layout identity")?;
+        let addition = state.layouts.field(selected).and_then(|layout| layout.offset)
+            .ok_or("regional return field has no checked byte offset")?;
+        offset = offset.checked_add(addition).ok_or("regional return field offset overflow")?;
+        ty = field.ty.clone();
+    }
+    state.storage.region_subplaces.push((member, offset, owner, ty));
+    Ok(())
+}
+
 fn register_startup_region_receivers<'ctx>(
     state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
 ) -> Result<(), String> {
@@ -2703,7 +2746,7 @@ fn register_startup_region_receivers<'ctx>(
     };
     let selected = state.direct_aggregate_symbol(&binding.value, Some(target))?;
     let Some(proven) = state.dynamic_owner_outputs.get(selected) else { return Ok(()); };
-    for &(owner, member) in &proven.regional_pairs {
+    for (owner, member, fields) in proven.regional_pairs.clone() {
         let slot = |position| -> Result<_, String> {
             let receiver: &crate::ScalarOutputReceiver = binding.receivers.get(position)
                 .ok_or("received startup region has no typed receiver")?;
@@ -2713,7 +2756,7 @@ fn register_startup_region_receivers<'ctx>(
         };
         let (owner, _) = slot(owner)?;
         let (member, ty) = slot(member)?;
-        state.storage.region_members.push((member, owner, ty));
+        register_region_projection(state, member, ty, owner, &fields)?;
     }
     Ok(())
 }
@@ -2725,7 +2768,8 @@ fn register_received_region_bindings<'ctx>(
     if binding.output_origin != ScalarBindingOutputOrigin::SingleExpression {
         return Ok(());
     }
-    for &(_, owner, member) in state.regional_receiving_pairs.iter().filter(|(call, _, _)| call == span) {
+    let rows = state.regional_receiving_pairs.iter().filter(|(call, _, _, _)| call == span).cloned().collect::<Vec<_>>();
+    for (_, owner, member, fields) in rows {
         let slot = |position| -> Result<_, String> {
             let receiver: &crate::ScalarOutputReceiver = binding.receivers.get(position)
                 .ok_or("received region has no authored receiver")?;
@@ -2737,7 +2781,7 @@ fn register_received_region_bindings<'ctx>(
         };
         let (owner, _) = slot(owner)?;
         let (member, ty) = slot(member)?;
-        state.storage.region_members.push((member, owner, ty));
+        register_region_projection(state, member, ty, owner, &fields)?;
     }
     Ok(())
 }

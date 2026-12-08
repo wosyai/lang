@@ -1,0 +1,29 @@
+%%start
+struct Arena { *?u8(u64, u64) alloc; unit() free_all; }
+struct Response { u32 status; u8[] body; }
+struct Envelope { Response response; u32 extra; }
+*?u8 region_backing = null;
+u64 allocations = 0;
+u64 releases = 0;
+unit() exercise = fn {
+    Arena arena = {
+        .alloc = fn(size, align) {
+            allocations += 1;
+            unsafe {
+                region_backing = core.alloc(size, align, core.global_region());
+                region_backing
+            }
+        },
+        .free_all = fn {
+            releases += 1;
+            unsafe { core.free(region_backing, core.global_region()); };
+            region_backing = null;
+        },
+    };
+    Response inner = { .status = 200, $arena .body = [7, 11] };
+    core.free(&inner.body);
+    core.free_all(arena);
+};
+exercise();
+if (allocations != 1 || releases != 1 || region_backing != null) { core.system_panic(); };
+%%end

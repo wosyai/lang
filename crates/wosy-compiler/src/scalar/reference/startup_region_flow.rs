@@ -3,7 +3,7 @@
 use super::{
     BindingInitialization, BindingOutput, BlockItemKind, BlockOrdinal, CfgPointId, ConditionalRegion,
     CoreOperationId, ModuleInitializationCallTarget, OccurrenceEdge, OccurrenceNode, OccurrenceOrdinal,
-    OccurrenceParent, SourceSpan,
+    OccurrenceParent, ScalarStructFieldId, SourceSpan,
 };
 use super::super::control::ModuleInitializationTopology;
 use super::region_obligations::{analyze_control, Error, Event};
@@ -161,6 +161,7 @@ impl<'a> StartupRegionLowering<'a> {
 pub(super) struct StartupRegionBindings {
     owners: BTreeMap<super::ReferenceBindingId, SourceSpan>,
     members: BTreeMap<super::ReferenceBindingId, super::ReferenceBindingId>,
+    projected: BTreeMap<super::ReferenceBindingId, Vec<(Vec<ScalarStructFieldId>, super::ReferenceBindingId)>>,
 }
 
 impl StartupRegionBindings {
@@ -176,16 +177,36 @@ impl StartupRegionBindings {
         self.members.insert(member, owner.clone());
         OrderedRegionFlow::Action { site, event: Event::Materialize(owner) }
     }
+    pub(super) fn materialize_field(
+        &mut self, member: super::ReferenceBindingId, owner: super::ReferenceBindingId,
+        projection: Vec<ScalarStructFieldId>, site: SourceSpan,
+    ) -> OrderedRegionFlow {
+        if projection.is_empty() { return self.materialize(member, owner, site); }
+        self.projected.entry(member).or_default().push((projection, owner.clone()));
+        OrderedRegionFlow::Action { site, event: Event::Materialize(owner) }
+    }
     pub(super) fn use_value(
         &self, operand: &super::ReferenceBindingId, site: SourceSpan,
     ) -> Option<OrderedRegionFlow> {
-        let owner = self.members.get(operand)?;
-        Some(OrderedRegionFlow::Action { site, event: Event::Use(owner.clone()) })
+        self.use_projection(operand, &[], site)
+    }
+    pub(super) fn use_projection(
+        &self, operand: &super::ReferenceBindingId, access: &[ScalarStructFieldId], site: SourceSpan,
+    ) -> Option<OrderedRegionFlow> {
+        let mut owners = self.members.get(operand).cloned().into_iter().collect::<std::collections::BTreeSet<_>>();
+        if let Some(fields) = self.projected.get(operand) {
+            owners.extend(fields.iter().filter_map(|(field, owner)| {
+                (access.starts_with(field) || field.starts_with(access)).then(|| owner.clone())
+            }));
+        }
+        (!owners.is_empty()).then(|| OrderedRegionFlow::Sequence(owners.into_iter().map(|owner| {
+            OrderedRegionFlow::Action { site: site.clone(), event: Event::Use(owner) }
+        }).collect()))
     }
     pub(super) fn retire_member(
         &self, member: &super::ReferenceBindingId, site: SourceSpan,
     ) -> Option<OrderedRegionFlow> {
-        self.members.contains_key(member).then(|| OrderedRegionFlow::Action {
+        (self.members.contains_key(member) || self.projected.contains_key(member)).then(|| OrderedRegionFlow::Action {
             site, event: Event::RetireMember,
         })
     }

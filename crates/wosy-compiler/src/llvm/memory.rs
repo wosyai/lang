@@ -908,6 +908,7 @@ pub(super) fn emit_struct_literal_at<'ctx, 'module>(
         state.builder.build_store(destination, zero).map_err(builder_error)?;
     }
     let mut values = BTreeMap::new();
+    let mut region_fields = BTreeMap::new();
     for field in &structure.fields {
         values.entry(field.name.as_str()).or_insert((&field.ty, None));
     }
@@ -917,6 +918,9 @@ pub(super) fn emit_struct_literal_at<'ctx, 'module>(
             .expect("validated struct field");
         let member = if let Some(allocator) = &field.allocator {
             let selected = super::ownership::select_array_allocator(state, Some(allocator))?;
+            if let Some(owner) = selected.and_then(super::ownership::ArrayAllocatorSelection::region_owner) {
+                region_fields.insert(field.name.as_str(), owner);
+            }
             super::expression::emit_contextual_runtime_array_for(
                 context, state, &field.value, ty, path, selected,
             )?
@@ -940,6 +944,10 @@ pub(super) fn emit_struct_literal_at<'ctx, 'module>(
                     if matches!(source_type, ScalarType::RuntimeArray { .. })
                         && state.runtime_array_owners.get(name) == Some(&true)
                     {
+                        if let Some(index) = state.storage.region_members.iter().position(|(member, _, _)| *member == slot) {
+                            let (_, owner, _) = state.storage.region_members.remove(index);
+                            region_fields.insert(field.name.as_str(), owner);
+                        }
                         state.builder.build_store(slot, super::runtime_array::descriptor_type(context).const_zero()).map_err(builder_error)?;
                         state.runtime_array_owners.insert(name.clone(), false);
                     }
@@ -964,6 +972,10 @@ pub(super) fn emit_struct_literal_at<'ctx, 'module>(
         let pointer =
             byte_layout_field_pointer(context, state, destination, offset, field.name.as_str())?;
         store_value(context, state, pointer, &field.ty, value)?;
+        state.storage.rebase_region_subplaces(pointer, destination, offset)?;
+        if let Some(owner) = region_fields.remove(field.name.as_str()) {
+            state.storage.region_subplaces.push((destination, offset, owner, field.ty.clone()));
+        }
     }
     Ok(())
 }
@@ -1281,6 +1293,7 @@ pub(super) fn store_value<'ctx, 'module>(
         let source = take_basic(value)?.into_pointer_value();
         copy_fixed_aggregate(context, state, destination, source, ty)?;
         if destination != source {
+            state.storage.rebase_region_subplaces(source, destination, 0)?;
             runtime_array::clear_inline_owners(context, state, source, ty)?;
         }
         Ok(())

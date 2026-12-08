@@ -686,9 +686,9 @@ pub struct ScalarReferenceCfg {
     #[serde(skip)]
     pub(crate) kinded_region_plan: Option<Box<reference::region_obligations::RegionPlan>>,
     #[serde(default)]
-    pub(crate) regional_receiving_pairs: Vec<(ByteSpan, usize, usize)>,
+    pub(crate) regional_receiving_pairs: Vec<(ByteSpan, usize, usize, Vec<ScalarStructFieldId>)>,
     #[serde(default)]
-    pub(crate) regional_return_pairs: Vec<(usize, usize)>,
+    pub(crate) regional_return_pairs: Vec<(usize, usize, Vec<ScalarStructFieldId>)>,
     #[serde(default)]
     pub(crate) unwritten_raw_bindings: BTreeSet<ReferenceBindingId>,
     #[serde(default)]
