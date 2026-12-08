@@ -1754,6 +1754,22 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         if COLLECT && !Proof::ENABLED
             && failures.as_ref().is_some_and(|effects| effects.contextual_proofs.entries.is_empty())
         {
+            if closed_projected_integer_narrow_body(body)
+                && !body.structure.checker_integer_final_operations.is_empty()
+            {
+                // Capped and exhaustive runs prove this independently
+                // entered result with the same authored scalar cursor.
+                let work=std::cell::Cell::new(0);
+                let effects=failures.as_deref_mut().ok_or(ProjectCheck::Unsupported)?;
+                let result=super::checker_flow::search_independent_integer_leaf(body,&work,|failure,_| {
+                    if ENTRY_EVIDENCE {effects.capture_entry_evidence(body,function,&module.source,&failure);}
+                    effects.push_callable(body,&module.source,failure);
+                    Some(false)
+                }).ok_or(ProjectCheck::Unsupported)?;
+                let super::checker_flow::CallableHistoryCompletion::Exhausted(observed)=result else {return Err(ProjectCheck::Unsupported);};
+                active|=observed;
+                continue;
+            }
             let target = (ordinal, item);
             let mut spent = 0;
             if body.structure.checker_direct_targets.values().any(|&(namespace, _)| namespace != ordinal)
@@ -18137,7 +18153,9 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
         && body.arms.is_empty() && body.allocation_length_calls.is_empty()
         && body.structure.blocks.iter().all(|block| !block.unsafe_context);
     body.checker_returns_unit() && forwarded_float_history_frame(body)
-        && (body.checker_named_route_frame() || scoped_context || symbolic_writes || grouped_writes || (actual
+        && (body.checker_named_route_frame() || scoped_context || symbolic_writes || grouped_writes
+            || (!body.structure.checker_integer_call_groups.is_empty() && closed_startup_lexical_literal_writes(body))
+            || (actual
             && (closed_startup_lexical_literal_writes(body) || closed_startup_contextual_locals(body)
                 || (body.checker_closed_calling_frame()
                 && !body.structure.checker_ordinary_directive_calls.is_empty()))))

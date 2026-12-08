@@ -2532,6 +2532,8 @@ impl IntegerRow {
                 Some(promoted)
             }
         };
+        #[cfg(feature = "internal-checker")]
+        self.rewrite_orders_for_overwrite(axis,replacement_root);
         if self.tracks_overwrite(axis, preserve_entry) {
             self.entry = Some(Rc::new(replacement_root.map_or_else(
                 || ProjectedEntry::Detached(Rc::clone(&self.cells[axis])), ProjectedEntry::Linked)));
@@ -12035,8 +12037,27 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     }));
                 }
                 if path.0.iter().any(IntegerRow::has_joint_orders) {
-                    // A write must retain the old values before detaching
-                    // their edges. Do not broaden a joint row into a witness.
+                    #[cfg(feature = "internal-checker")]
+                    if let Some((binding,ty,rhs,destination))=checked_scalar_assignment(calls,group) {
+                        if !structure.checker_contextual_occurrences.contains(&destination)
+                            && is_integer_type(ty)
+                        {
+                            if let Some(literal)=structure.checker_integer_literals.get(&rhs) {
+                                let (axis,actual)=roots.lookup(binding)?;
+                                if actual!=ty || !super::typecheck::integer_literal_fits_type(literal,ty)
+                                    || roots.projected_entry_axis.is_some()
+                                    || path.0.iter().any(|row|
+                                        row.affine_touches(axis) && row.order_mentions(axis))
+                                {return None;}
+                                let assigned=Rc::new(IntegerSet::singleton(literal));
+                                let work=roots.ordinary_local_work.get_or_insert(0);
+                                path.overwrite_affine(axis,&assigned,false,work)?;
+                                continue;
+                            }
+                        }
+                    }
+                    // An unmodeled write must not turn the old targeted
+                    // relation into a fact about a new value in its slot.
                     return None;
                 }
                 #[cfg(feature = "internal-checker")]

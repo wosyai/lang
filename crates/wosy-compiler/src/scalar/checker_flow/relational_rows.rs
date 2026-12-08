@@ -31,6 +31,24 @@ impl IntegerRow {
         } else { (axis,false,BigInt::default()) }
     }
 
+    // The old region is closed, so removing the last name for a
+    // value projects it out. If an equal old copy survives, retain both
+    // incident edges under the promoted original coordinate.
+    pub(super) fn rewrite_orders_for_overwrite(&mut self,axis:usize,replacement:Option<usize>) {
+        let Some(facts)=&mut self.order_facts else {return;};
+        if !facts.iter().any(|edge|edge.left==axis||edge.right==axis) {return;}
+        let facts=Rc::make_mut(facts);
+        if let Some(replacement)=replacement {
+            for edge in facts {
+                if edge.left==axis {edge.left=replacement;}
+                if edge.right==axis {edge.right=replacement;}
+            }
+        } else {
+            facts.retain(|edge|edge.left!=axis && edge.right!=axis);
+            if facts.is_empty() {self.order_facts=None;}
+        }
+    }
+
     pub(super) fn formal_orders(&self, arity:usize, work:&mut usize) -> Option<Vec<OrderArc>> {
         if !self.symbolic_order() {return Some(Vec::new());}
         let axes=(0..arity).map(|axis|(axis,axis,BigInt::default())).collect::<Vec<_>>();
