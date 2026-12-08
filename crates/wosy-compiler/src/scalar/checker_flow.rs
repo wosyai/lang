@@ -191,6 +191,8 @@ trait ScopedAuthoredReturn<'a>: Copy {
     #[cfg(feature = "internal-checker")]
     fn allows_context_history(self) -> bool { false }
     #[cfg(feature = "internal-checker")]
+    fn admits_inherited_context(self) -> bool { false }
+    #[cfg(feature = "internal-checker")]
     fn allows_imported_condition_comparisons(self) -> bool { false }
     #[cfg(feature = "internal-checker")]
     fn allows_imported_boolean_entry(self) -> bool { false }
@@ -396,7 +398,7 @@ pub(super) fn checked_terminal_system_panic(calls: &FunctionCallSites, site: Occ
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Copy)]
-pub(super) enum HistoryFrameEffects<'a> { None, ClosedBooleanRoot, ScopedContextualScalar, ScopedContextualAdditive, ClosedConditionalScalar, ClosedRadixUnit, ClosedAdditiveUnit, Snapshot, LexicalContext, ClosedFloatRoot(&'a ClosedFloatPlan), MixedFloatGuards(&'a MixedGuardPlan) }
+pub(super) enum HistoryFrameEffects<'a> { None, ClosedBooleanRoot, InheritedContextRoot, ScopedContextualScalar, ScopedContextualAdditive, ClosedConditionalScalar, ClosedRadixUnit, ClosedAdditiveUnit, Snapshot, LexicalContext, ClosedFloatRoot(&'a ClosedFloatPlan), MixedFloatGuards(&'a MixedGuardPlan) }
 
 #[cfg(feature = "internal-checker")]
 #[derive(Default)]
@@ -481,11 +483,12 @@ impl<'a, const ORDINARY_LOCALS: bool> ScopedAuthoredReturn<'a> for TrackCallable
         plan.readonly_calls.get(index)
     }
     fn allows_context_history(self) -> bool {
-        matches!(self.1, HistoryFrameEffects::LexicalContext | HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ScopedContextualAdditive)
+        matches!(self.1, HistoryFrameEffects::LexicalContext | HistoryFrameEffects::InheritedContextRoot | HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ScopedContextualAdditive)
     }
     fn allows_extended_scalar_locals(self) -> bool {
-        matches!(self.1, HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ScopedContextualAdditive | HistoryFrameEffects::ClosedConditionalScalar)
+        matches!(self.1, HistoryFrameEffects::InheritedContextRoot | HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ScopedContextualAdditive | HistoryFrameEffects::ClosedConditionalScalar)
     }
+    fn admits_inherited_context(self) -> bool { matches!(self.1, HistoryFrameEffects::InheritedContextRoot) }
     fn at(self, _: &FunctionCallSites, _: BlockOrdinal, _: FinalOutputSlot, _: &ScalarType,
         _: &IntegerRoots<'_>, _: &IntegerInputs) -> Option<&'a BigInt> { None }
 }
@@ -5037,7 +5040,7 @@ pub(super) fn search_callable_history_frame(
         { return None; }
         collect_integer_requirement_failures_in_scope(calls, entry, None, false, false,
             &mut sink, TrackCallableHistory::<true>(&histories, frame_effects))
-    } else if matches!(frame_effects, HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ScopedContextualAdditive | HistoryFrameEffects::ClosedConditionalScalar | HistoryFrameEffects::ClosedRadixUnit | HistoryFrameEffects::ClosedAdditiveUnit | HistoryFrameEffects::Snapshot) {
+    } else if matches!(frame_effects, HistoryFrameEffects::InheritedContextRoot | HistoryFrameEffects::ScopedContextualScalar | HistoryFrameEffects::ScopedContextualAdditive | HistoryFrameEffects::ClosedConditionalScalar | HistoryFrameEffects::ClosedRadixUnit | HistoryFrameEffects::ClosedAdditiveUnit | HistoryFrameEffects::Snapshot) {
         if allow_calls || capture_unit || !calls.checker_returns_unit() { return None; }
         collect_integer_requirement_failures_in_scope(calls, entry, None, false, false,
             &mut sink, TrackCallableHistory::<true>(&histories, frame_effects))
@@ -9532,15 +9535,16 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
         allow_local_integer_cells: COLLECT && !USE_IMPORTED_BOUND
             && super::checker_project::closed_local_integer_array_cells(calls),
         #[cfg(feature = "internal-checker")]
-        allow_ordinary_contextual_places: (Authored::ALLOW_ORDINARY_INTEGER_LOCALS || authored_return.allows_context_history())
-            && calls.structure.has_ordinary_contextual_places(),
+        allow_ordinary_contextual_places: authored_return.admits_inherited_context()
+            || ((Authored::ALLOW_ORDINARY_INTEGER_LOCALS || authored_return.allows_context_history())
+                && calls.structure.has_ordinary_contextual_places()),
         #[cfg(feature = "internal-checker")]
         ordinary_comparison_work: ((Authored::ALLOW_ORDINARY_INTEGER_LOCALS
             || authored_return.discards_closed_float_output() || authored_return.mixed_guard_plan().is_some()
-            || authored_return.allows_imported_condition_comparisons())
+            || authored_return.allows_imported_condition_comparisons() || authored_return.admits_inherited_context())
             && calls.structure.has_ordinary_predicates()).then_some(0),
         #[cfg(feature = "internal-checker")]
-        symbolic_context_work: Authored::OBSERVE_FIXED_ARRAY.then_some(0),
+        symbolic_context_work: (Authored::OBSERVE_FIXED_ARRAY || authored_return.admits_inherited_context()).then_some(0),
         #[cfg(feature = "internal-checker")]
         callable_history: authored_return.callable_history(),
         #[cfg(feature = "internal-checker")]
@@ -9553,6 +9557,16 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
             continue;
         }
         roots.add(binding, &parameter.ty);
+    }
+    #[cfg(feature = "internal-checker")]
+    if authored_return.admits_inherited_context() {
+        // Independent root, not a concrete supply from startup: give the
+        // original typed formal its entire domain alongside explicit inputs.
+        if !COLLECT || USE_IMPORTED_BOUND || exact_arguments.is_some() || entry_filter.is_some() {
+            return None;
+        }
+        let (formal, ty) = calls.contextual_formal()?;
+        roots.add(formal, ty);
     }
     roots.parameters = roots.axes.len();
     let projected = if COLLECT { failures.as_deref_mut()?.projected.take() } else { None };

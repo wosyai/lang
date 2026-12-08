@@ -1911,6 +1911,18 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
                     active |= observed;
                     continue;
                 }
+                if closed_inherited_context_root(body) {
+                    use super::checker_flow::{CallableHistoryCompletion, HistoryFrameEffects};
+                    let work = std::cell::Cell::new(0);
+                    let (completion, _) = super::checker_flow::search_callable_history_frame(
+                        body, IntegerRequirementEntry::Arbitrary, &work, Some(ordinal), false,
+                        HistoryFrameEffects::InheritedContextRoot, None,
+                        |failure, _| { effects.push_callable(body, &module.source, failure); Some(false) },
+                    ).ok_or(ProjectCheck::Unsupported)?;
+                    let CallableHistoryCompletion::Exhausted(reached) = completion else { return Err(ProjectCheck::Unsupported); };
+                    active |= reached;
+                    continue;
+                }
             }
         }
         #[cfg(feature = "internal-checker")]
@@ -17050,7 +17062,16 @@ fn prove_typed_local_roots(
 #[cfg(feature = "internal-checker")]
 fn plan_closed_authored_roots(
     owner: &PreparedCheckerProject, root: &SourceIdentity, startup_count: usize,
+    ordinals: &HashMap<&SourceIdentity, usize>, deferred: HashMap<usize, Vec<usize>>, allow_startup_scalars: bool,
+) -> Result<(Vec<PreparedCallable>, Vec<PreparedCallable>, Vec<wosy_syntax::SourceSpan>), ProjectCheck> {
+    plan_closed_authored_roots_for_scope(owner, root, startup_count, ordinals, deferred, allow_startup_scalars, false)
+}
+
+#[cfg(feature = "internal-checker")]
+fn plan_closed_authored_roots_for_scope(
+    owner: &PreparedCheckerProject, root: &SourceIdentity, startup_count: usize,
     ordinals: &HashMap<&SourceIdentity, usize>, mut deferred: HashMap<usize, Vec<usize>>, allow_startup_scalars: bool,
+    allow_inherited_context_roots: bool,
 ) -> Result<(Vec<PreparedCallable>, Vec<PreparedCallable>, Vec<wosy_syntax::SourceSpan>), ProjectCheck> {
     let (project, calls) = owner.parts();
     let mut callable_roots = Vec::new();
@@ -17267,7 +17288,7 @@ fn plan_closed_authored_roots(
             callable_roots.push((module, item));
             continue;
         }
-        if closed_grouped_requirements(body) {
+        if closed_grouped_requirements(body) || (allow_inherited_context_roots && closed_inherited_context_root(body)) {
             callable_roots.push((module,item));
             continue;
         }
@@ -18816,6 +18837,18 @@ fn closed_scoped_contextual_boolean_frame(body: &FunctionCallSites) -> bool {
 
 /// Enrollment does not claim that an update is defined. The ordinary
 /// typed walker must prove the actual or symbolic preimage and its bounds.
+#[cfg(feature = "internal-checker")]
+fn closed_inherited_context_root(body: &FunctionCallSites) -> bool {
+    body.contextual_formal().is_some_and(|(_, ty)| is_integer_type(ty))
+        && body.checker_returns_unit() && body.boundary.parameters.iter().all(|slot| is_integer_type(&slot.ty))
+        && body.call_occurrences.is_empty() && body.allocation_length_calls.is_empty()
+        && body.callable_escapes.is_empty() && body.arms.is_empty()
+        && body.structure.module_storage_uses.is_empty()
+        && body.structure.blocks.iter().all(|block| !block.unsafe_context)
+        && !body.structure.checker_directives.is_empty()
+        && literal_history_directives(body)
+}
+
 #[cfg(feature = "internal-checker")]
 fn closed_scoped_contextual_integer_frame(body: &FunctionCallSites) -> bool {
     body.checker_returns_unit() && closed_scoped_contextual_integer_history(body)
@@ -20664,7 +20697,12 @@ fn collect_unreached_authored_paths(
                 }
             }
         }
-        let result = if let Some(effect)=proof_free_ranks.then(||scoped_contextual_history_effect(body)
+        let result = if closed_inherited_context_root(body) {
+            super::checker_flow::search_callable_history_frame(body, IntegerRequirementEntry::Arbitrary,
+                &work, Some(ordinal), false, super::checker_flow::HistoryFrameEffects::InheritedContextRoot, None,
+                |failure, steps| record((ordinal,item), failure, &[], steps))
+                .map(|(completion, _)| completion)
+        } else if let Some(effect)=proof_free_ranks.then(||scoped_contextual_history_effect(body)
             .or_else(||local_integer_array_history_effect(body))).flatten() {
             // Both quota paths use the authored symbolic history for a
             // scoped contextual entry instead of independently weakening it.
@@ -20915,7 +20953,8 @@ fn run_private_contextual_startup(
     }
     // Admission is limited to independent ordinary dormant owners; the
     // authenticated startup entry and contextual proof cohort stay separate.
-    let (callable_roots, _, _) = plan_closed_authored_roots(prepared, root, startup_count, &ordinals, roots, false)?;
+    let (callable_roots, _, _) = plan_closed_authored_roots_for_scope(prepared, root, startup_count, &ordinals, roots, false,
+        effects.contextual_proofs.entries.is_empty())?;
     if callable_roots.contains(&entry)
         || callable_roots.iter().any(|candidate| effects.contextual_proofs.entries.contains_key(candidate))
     {
