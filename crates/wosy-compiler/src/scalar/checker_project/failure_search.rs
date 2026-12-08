@@ -181,6 +181,7 @@ pub(in super::super) struct StartUpSearch {
     pub(super) mixed_context: Option<MixedContextStartup>,
     pub(super) ranked_target: Option<PreparedCallable>,
     pub(super) ranked_observations: Vec<StartupProofObservation>,
+    pub(super) binary_ranked_value: Option<super::BinaryRankedValue>,
     pub(super) wide_rank_recipe: Option<Rc<super::ranked::CappedTailRecipe>>,
     pub(super) wide_rank_observations: Vec<WideRankObservation>,
     pub(super) pending_wide_forward: Option<(SourceSpan, SourceSpan, Vec<BigInt>)>,
@@ -211,7 +212,7 @@ impl StartUpSearch {
             work: 0, invalid: false,
             #[cfg(test)]
             plain_history_frames: 0, proof_free_scalar_initializers: false, typed_named_call_stack: false, has_bare_startup: false, multi_scalar_bare: HashSet::new(), forwarding_bare: HashSet::new(), named_cross_source: false, named_observations: Vec::new(), required_sites: HashMap::new(), retain_after_cutoff: false, finish_dormant_startup, metered_frames: false, cited_routes: HashMap::new(),
-            pointee_route: None, contextual_roster: None, mixed_context: None, ranked_target: None, ranked_observations: Vec::new(), wide_rank_recipe: None, wide_rank_observations: Vec::new(), pending_wide_forward: None,
+            pointee_route: None, contextual_roster: None, mixed_context: None, ranked_target: None, binary_ranked_value: None, ranked_observations: Vec::new(), wide_rank_recipe: None, wide_rank_observations: Vec::new(), pending_wide_forward: None,
             #[cfg(test)]
             ranked_entries: Vec::new(),
         }
@@ -361,7 +362,7 @@ impl StartUpSearch {
             has_bare_startup, multi_scalar_bare, forwarding_bare, named_cross_source, named_observations,
             required_sites, retain_after_cutoff, finish_dormant_startup, metered_frames,
             cited_routes, pointee_route, contextual_roster, mixed_context, ranked_target,
-            ranked_observations, wide_rank_recipe, wide_rank_observations, pending_wide_forward,
+            ranked_observations, binary_ranked_value, wide_rank_recipe, wide_rank_observations, pending_wide_forward,
             #[cfg(test)] plain_history_frames: _,
             #[cfg(test)] ranked_entries: _,
         } = self;
@@ -372,7 +373,7 @@ impl StartUpSearch {
             && !retain_after_cutoff && !finish_dormant_startup && !metered_frames
             && cited_routes.is_empty() && pointee_route.is_none() && contextual_roster.is_none()
             && mixed_context.is_none() && ranked_target.is_none() && ranked_observations.is_empty()
-            && wide_rank_recipe.is_none() && wide_rank_observations.is_empty()
+            && binary_ranked_value.is_none() && wide_rank_recipe.is_none() && wide_rank_observations.is_empty()
             && pending_wide_forward.is_none()).then_some(*work)
     }
 

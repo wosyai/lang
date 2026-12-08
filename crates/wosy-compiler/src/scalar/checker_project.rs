@@ -9104,7 +9104,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && signature.parameters.len() >= 3;
             let matches_ranked = pending == Some(&(target, Ranked))
                 && (caller == &owner.source || search.allows_qualified_scalar_proof(caller, call, target))
-                && ordered.scalar_initializer.is_some() && (signature.parameters.len() == 1 || matches_wide_rank) && is_integer_type(expected);
+                && ordered.scalar_initializer.is_some() && (signature.parameters.len() == 1 || matches_wide_rank
+                    || (signature.parameters.len()==2 && search.binary_ranked_value.as_ref()
+                        .is_some_and(|value|value.target==target)))
+                && is_integer_type(expected);
             let matches_cited = pending == Some(&(target, Cited)) && search.cited_routes.contains_key(&target)
                 && caller == &owner.source && ordered.scalar_initializer.is_some() && signature.parameters.len() == 1
                 && is_integer_type(expected);
@@ -9595,6 +9598,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             let ordered = collection.ok_or(ProjectCheck::Unsupported)?;
             let site = ordered.scalar_initializer.ok_or(ProjectCheck::Unsupported)?;
             let at = site.topology.occurrences.get(site.occurrence.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
+            let mut binary_value=None;
             if startup_named || startup_ranked {
                 let effects = ordered.failures.borrow();
                 let mut trace = effects.startup_search.as_ref().ok_or(ProjectCheck::Unsupported)?.borrow_mut();
@@ -9604,9 +9608,14 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     trace.charge_formal_replay(1, recipe.work().ok_or(ProjectCheck::Unsupported)?)
                         .ok_or(ProjectCheck::Unsupported)?;
                     if !recipe.accepts(exact) { return Err(ProjectCheck::Unsupported); }
+                } else if let Some(value)=trace.binary_ranked_value.as_ref().filter(|_|startup_ranked) {
+                    if !value.admits(target,exact) {return Err(ProjectCheck::Unsupported);}
+                    binary_value=Some(value.value.clone());
                 }
             }
-            let result = if let Some(leaf) = forwarded_arithmetic {
+            let result = if let Some(value)=binary_value {
+                ActualCallResult::Integer(value)
+            } else if let Some(leaf) = forwarded_arithmetic {
                 super::checker_flow::ordinary_scalar_arithmetic::exact_return_at_entry(leaf, expected, exact)
                     .map(|(value, _)| ActualCallResult::Integer(value)).ok_or(ProjectCheck::Unsupported)?
             } else if startup_cited {
@@ -9652,7 +9661,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 return Ok(ActualCallResult::Integer(value));
             }
             let typed_arity = signature.parameters.len() == exact.len()
-                && (exact.len() == 1 || (exact.len() > 1 && role == Bare && trace.multi_scalar_bare.contains(&target)));
+                && (exact.len() == 1 || (exact.len() > 1 && role == Bare && trace.multi_scalar_bare.contains(&target))
+                    || (exact.len()==2 && role==Ranked && trace.binary_ranked_value.as_ref()
+                        .is_some_and(|value|value.admits(target,exact))));
             if !typed_arity { return Err(ProjectCheck::Unsupported); }
             let observation = failure_search::StartupProofObservation {
                 target, site: caller_site,
@@ -19528,7 +19539,7 @@ impl PreparedStartupAuthoredCheck {
             Some(root) => AuthoredContinuationState::NoObligations(failure_search::StartUpSearch::new(root, cap)),
             None => AuthoredContinuationState::AfterStartup(capture_startup_authored_path(
                 &self.owner, Some(cap), &[], false, &self.callable_roots, Some(&self.mandatory_startup_scalars),
-                None, false, None, &[], &[], false, false, &[],
+                None, false, None, &[], &[], false, false, &[], None,
             )?),
         };
         Ok(StartupAuthoredContinuation { state, proven_join: !self.proven_joins.is_empty() })
@@ -19732,17 +19743,17 @@ fn run_startup_authored_path(
     owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>,
 ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
     run_startup_authored_path_with_binary(owner, cap, named, qualified, callable_roots, proof_free_scalars,
-        ranked, retain_single_bare, wide_rank, &[], &[], false, false, &[])
+        ranked, retain_single_bare, wide_rank, &[], &[], false, false, &[], None)
 }
 
 #[cfg(feature = "internal-checker")]
 fn run_startup_authored_path_with_binary(
     owner: &PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &[PreparedCallable], proof_free_scalars: Option<&[PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, multi_scalar_bare: &[PreparedCallable], forwarding_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
-    source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])],
+    source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])], binary_ranked_value: Option<BinaryRankedValue>,
 ) -> Result<(Vec<ScalarOrderedCheckerFailure>, StartupAuthoredCompletion, failure_search::StartUpSearch, bool), ProjectCheck> {
     capture_startup_authored_path(owner, cap, named, qualified, callable_roots, proof_free_scalars, ranked,
         retain_single_bare, wide_rank, multi_scalar_bare, forwarding_bare, allow_dormant, stop_after_qualified_authored_limit,
-        source_named)?.finish()
+        source_named, binary_ranked_value)?.finish()
 }
 
 // Captured *after* the real module walk. Neither preparation nor that walk is
@@ -19764,7 +19775,7 @@ struct CapturedAuthoredStartup<'owner> {
 #[cfg(feature = "internal-checker")]
 fn capture_startup_authored_path<'owner>(
     owner: &'owner PreparedCheckerProject, cap: Option<std::num::NonZeroUsize>, named: &[(PreparedCallable, &[OccurrenceOrdinal])], qualified: bool, callable_roots: &'owner [PreparedCallable], proof_free_scalars: Option<&'owner [PreparedCallable]>, ranked: Option<(PreparedCallable, &[OccurrenceOrdinal])>, retain_single_bare: bool, wide_rank: Option<Rc<ranked::CappedTailRecipe>>, multi_scalar_bare: &[PreparedCallable], forwarding_bare: &[PreparedCallable], allow_dormant: bool, stop_after_qualified_authored_limit: bool,
-    source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])],
+    source_named: &[(PreparedCallable, &[(&SourceIdentity, OccurrenceOrdinal)])], binary_ranked_value: Option<BinaryRankedValue>,
 ) -> Result<CapturedAuthoredStartup<'owner>, ProjectCheck> {
     let (project, _) = owner.parts();
     let count = if proof_free_scalars.is_some() || qualified { project.initialization_order.len() }
@@ -19791,6 +19802,7 @@ fn capture_startup_authored_path<'owner>(
     search.proof_free_scalar_initializers = proof_free_scalars.is_some();
     search.named_cross_source = qualified;
     search.ranked_target = ranked.map(|(target, _)| target);
+    search.binary_ranked_value = binary_ranked_value;
     search.wide_rank_recipe = wide_rank;
     let bare_activations = named.iter().map(|(_, sites)| sites.len())
         .chain(source_named.iter().map(|(_, sites)| sites.len()))
@@ -21349,15 +21361,24 @@ fn run_private_named_after_startup(
         observer.finish_plans(&owner.prepared, scope)?;
         Some(observer)
     } else { None };
-    let (mut verified_rank, wide_rank) = if reached_rank {
+    let (mut verified_rank, wide_rank, binary_ranked_value) = if reached_rank {
         let plan = ranked.as_ref().ok_or(ProjectCheck::Unsupported)?;
         if plan.typed.body.boundary.parameters.len() > 2 {
             if !plans.is_empty() || expected.is_some() { return Err(ProjectCheck::Unsupported); }
             let (verified, mut recipe) = prepare_capped_wide_ranked_receipts(plan)?;
             recipe.forwarder = forwarder.map(|(target, _, site)| (target, site));
-            (Some(verified), Some(Rc::new(recipe)))
-        } else { (Some(prepare_capped_ranked_receipts(plan)?), None) }
-    } else { (None, None) };
+            (Some(verified), Some(Rc::new(recipe)), None)
+        } else if plan.typed.body.boundary.parameters.len()==2 {
+            if !plans.is_empty() || expected.is_some() || qualified {return Err(ProjectCheck::Unsupported);}
+            let (_,proof)=VerifiedInductionExactReturn::verify(plan,plan.typed.measure.as_ref().ok_or(ProjectCheck::Unsupported)?);
+            let verified=proof.ok_or(ProjectCheck::Unsupported)?;
+            let mut work=0;
+            let domain=verified.where_guard.integer_rectangle(plan.typed.body,&mut work)
+                .ok_or(ProjectCheck::Unsupported)?;
+            let recipe=BinaryRankedValue {target:plan.target, domain, value:verified.value.clone()};
+            (Some(verified),None,Some(recipe))
+        } else { (Some(prepare_capped_ranked_receipts(plan)?), None, None) }
+    } else { (None, None, None) };
     // Configured output prioritizes these actual authored paths. If the
     // user quota is already full, a later named activation cannot become
     // a prerequisite for reporting the complete, authenticated prefix.
@@ -21365,7 +21386,7 @@ fn run_private_named_after_startup(
         && mode == StartupNamedMode::Qualified;
     let (records, mut end, mut trace, mut active) = run_startup_authored_path_with_binary(&owner.prepared, cap, &[], qualified,
         authored, None, verified_rank.as_ref().map(|rank| (rank.target, ranked_sites)), reached_scalar_relation, wide_rank, &multi_scalar_bare, &forwarding_bare, has_dormant,
-        stop_after_qualified_authored_limit, &invoked)?;
+        stop_after_qualified_authored_limit, &invoked, binary_ranked_value)?;
     let selected_qualified_prefix = stop_after_qualified_authored_limit
         && end == StartupAuthoredCompletion::LimitReached;
     if let Some(rank) = &mut verified_rank {
@@ -21505,6 +21526,21 @@ fn run_private_named_after_startup(
 }
 
 #[cfg(feature = "internal-checker")]
+struct BinaryRankedValue {
+    target: PreparedCallable,
+    domain: Vec<IntegerSet>,
+    value: BigInt,
+}
+
+#[cfg(feature = "internal-checker")]
+impl BinaryRankedValue {
+    fn admits(&self,target:PreparedCallable,actual:&[&BigInt])->bool {
+        self.target==target && actual.len()==self.domain.len()
+            && self.domain.iter().zip(actual).all(|(axis,value)|axis.contains(value))
+    }
+}
+
+#[cfg(feature = "internal-checker")]
 fn prepare_capped_ranked_receipts<'a>(
     plan: &'a PlannedModuleProof<'_>,
 ) -> Result<VerifiedInductionExactReturn<'a>, ProjectCheck> {
@@ -21594,10 +21630,11 @@ fn check_capped_ranked_receipts(
     for reached in &trace.ranked_observations {
         // Comparison evidence only. The canonical exact cursor computed
         // the actual return on the current owned self-tail frames.
-        let ([parameter], [argument]) = (reached.parameters.as_slice(), reached.arguments.as_slice())
-            else { return Err(ProjectCheck::Unsupported); };
-        if &reached.site.source != root
-            || rank.consume(rank.target, &[argument], parameter).as_ref() != Some(&reached.returned)
+        let arguments=reached.arguments.iter().collect::<Vec<_>>();
+        if &reached.site.source != root || reached.parameters.len()!=arguments.len()
+            || reached.parameters.iter().zip(&arguments).any(|(ty,value)|!is_integer_type(ty) || !integer_literal_fits_type(value,ty))
+            || !(arguments.len()==1 || (arguments.len()==2 && trace.binary_ranked_value.is_some()))
+            || rank.consume(reached.target, &arguments, rank.result_type).as_ref() != Some(&reached.returned)
         { return Err(ProjectCheck::Unsupported); }
     }
     Ok(())
