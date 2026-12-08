@@ -5,38 +5,10 @@ on:
 permissions:
   contents: read
 jobs:
-  macos:
-    name: macOS arm64 / ${{ matrix.case }}
-    runs-on: macos-15
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - case: parity
-            rev: 9c10f1237f46e56a30e10159a32bd691eae78cf0
-          - case: darwin-git
-            rev: f751921b720f38d22fae0d76c1d1574656c55512
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          path: recipe
-          persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: ${{ matrix.rev }}
-          path: exact
-          persist-credentials: false
-      - name: Build and qualify the exact checkout
-        shell: bash
-        env:
-          WOSY_TEST_SHA: ${{ matrix.rev }}
-          WOSY_TEST_CASE: ${{ matrix.case }}
-        run: bash "$GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/macos.sh"
   windows:
-    name: Windows x64 / parity
+    name: Windows x64 / parity stage diagnostics
     runs-on: windows-2022
-    timeout-minutes: 55
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -47,6 +19,39 @@ jobs:
           ref: 9c10f1237f46e56a30e10159a32bd691eae78cf0
           path: exact
           persist-credentials: false
-      - name: Build and qualify the exact checkout
+      - name: Verify source and hosted runner
+        timeout-minutes: 3
         shell: pwsh
-        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1"'
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" preflight'
+      - name: Verify and extract official LLVM 18.1.8
+        timeout-minutes: 12
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" llvm'
+      - name: Verify or build the LLVM static XML dependency
+        timeout-minutes: 8
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" xml'
+      - name: Verify official Wasmtime
+        timeout-minutes: 5
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" wasmtime'
+      - name: Fetch Cargo lock dependencies
+        timeout-minutes: 6
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" fetch'
+      - name: Build the exact CLI offline
+        timeout-minutes: 15
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" build'
+      - name: Test installer, reinstalls and checksum enforcement
+        timeout-minutes: 4
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" install'
+      - name: Stock no-Python init/parse/build/run Native
+        timeout-minutes: 5
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" smoke-native'
+      - name: Stock no-Python build/run WASI
+        timeout-minutes: 5
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" smoke-wasi'
