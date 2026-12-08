@@ -112,7 +112,7 @@ fn projected_checked_return(independent_scalar_if: bool) -> ScalarFunction {
     let mut points = Vec::new();
     let mut point = |kind, origins: &[usize]| {
         let id = CfgPointId(points.len());
-        points.push(ReferenceFlowPoint {
+        points.push(ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
             id,
             kind,
             source_span: SourceSpan {
@@ -122,7 +122,7 @@ fn projected_checked_return(independent_scalar_if: bool) -> ScalarFunction {
             scope: ReferenceScopeId(0),
             possible_origins: Some(origins.iter().copied().map(ReferenceOriginId).collect()),
             successors: Vec::new(),
-        });
+        }));
         id
     };
     let read = || CfgPointKind::Read {

@@ -141,6 +141,20 @@ mod tests {
     }
 
     #[test]
+    fn ownership_release_has_no_second_presence_test_but_generic_free_keeps_it() {
+        for output in ["native", "wasm-wasip1", "wasm-wasip2", "wasm-web"] {
+            let runtime = core_runtime("llvm", output).unwrap();
+            let generic = runtime.split_once("define void @__wosy_core_free(ptr %pointer) {")
+                .unwrap().1.split_once("\n}").unwrap().0;
+            assert!(generic.contains("icmp eq ptr %pointer, null"));
+            assert!(generic.contains("@__wosy_release_proven_owner(ptr %pointer)"));
+            let known = runtime.split_once("define void @__wosy_release_proven_owner(ptr nonnull %pointer)")
+                .unwrap().1.split_once("\n}").unwrap().0;
+            assert!(!known.contains("icmp eq ptr %pointer, null"));
+        }
+    }
+
+    #[test]
     fn standard_allocator_checks_portable_bounds_before_backing_requests() {
         for output in ["native", "wasm-wasip1", "wasm-wasip2", "wasm-web"] {
             let runtime = core_runtime("llvm", output).unwrap();

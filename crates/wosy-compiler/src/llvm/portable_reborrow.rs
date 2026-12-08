@@ -261,7 +261,7 @@ mod tests {
             source: source.clone(), function_span: span, declaration_span: span,
             block_span: span, kind: ReferenceBindingKind::Declared,
         };
-        let point = ReferenceFlowPoint {
+        let point = ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
             id: CfgPointId(0),
             kind: CfgPointKind::Assign {
                 target: ReferencePlaceId {
@@ -275,7 +275,7 @@ mod tests {
             scope: ReferenceScopeId(0),
             possible_origins: Some(Default::default()),
             successors: Vec::new(),
-        };
+        });
         let cfg = ScalarReferenceCfg::unsealed_for_test(Vec::new(), Vec::new());
         let mut census = Census { exact: HashMap::new(), direct: HashMap::new(), holders: HashMap::new(), origins: HashMap::new(), scalar_returns: HashMap::new() };
         let mut excluded = HashSet::new();

@@ -1170,6 +1170,7 @@ struct GuardedScalarSite {
     ty: ScalarType,
     runtime_literal_length: Option<u64>,
     runtime_returned: bool,
+    discard_only: bool,
     movable: bool,
 }
 
@@ -1217,6 +1218,7 @@ impl<'ctx> GuardedScalarSites<'ctx> {
             scope: proof.binding().block_span, ty: proof.ty().clone(),
             runtime_literal_length: proof.runtime_literal_length(),
             runtime_returned: proof.runtime_returned(),
+            discard_only: proof.discard_only(),
             movable: live_sources.contains(&(proof.binding().declaration_span.start, proof.binding().declaration_span.end)),
         }).collect::<Vec<_>>();
         let mut runtime_moves = HashMap::new();
@@ -1242,7 +1244,7 @@ impl<'ctx> GuardedScalarSites<'ctx> {
                 }
                 sites.push(GuardedScalarSite { scope: receipt.target.block_span, ty: receipt.target_ty.clone(),
                     runtime_literal_length: None, runtime_returned: matches!(&receipt.target_ty, ScalarType::RuntimeArray { .. }),
-                    movable: live_sources.contains(&declaration) });
+                    discard_only: false, movable: live_sources.contains(&declaration) });
             }
         }
         for proof in proofs {
@@ -1581,6 +1583,25 @@ enum GuardedAggregateInitializer<'ctx, 'module, 'literal> {
     Inline(Vec<memory::GuardedInlineWrite<'ctx, 'literal>>),
 }
 
+pub(super) fn omits_unobservable_guarded_binding(state: &EmitState<'_, '_>, binding: &crate::ScalarBinding) -> bool {
+    if binding.fallible_assignment.is_none() { return false; }
+    let [receiver] = binding.receivers.as_slice() else { return false; };
+    let span = receiver.name_span;
+    state.guarded_scalar.as_ref().and_then(|sites|
+        sites.declarations.get(&(span.start, span.end)).map(|&index| &sites.sites[index]))
+        .is_some_and(|site| site.discard_only)
+}
+
+pub(super) fn omits_discarded_guarded_address(state: &EmitState<'_, '_>, expression: &ScalarExpression) -> bool {
+    let ScalarExpression::CheckedAddress {
+        place, mutability: crate::scalar::ScalarReferenceMutability::Shared, ..
+    } = expression else { return false; };
+    let Some(span) = state.body_call_nodes.and_then(|nodes| nodes.lexical_place_declaration(place)) else { return false; };
+    state.guarded_scalar.as_ref().and_then(|sites|
+        sites.declarations.get(&(span.start, span.end)).map(|&index| &sites.sites[index]))
+        .is_some_and(|site| site.discard_only)
+}
+
 pub(super) fn bind_guarded_scalar<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
@@ -1823,6 +1844,26 @@ pub(super) fn guarded_scalar_condition<'ctx>(
     Ok(Some(EmitValue::Basic(condition.into())))
 }
 
+// A successful guarded allocation, or its transferred owner, already has
+// a proven non-null backing on this edge. Keep the public free(null) ABI
+// intact and use its non-null entry point only for this proven owner.
+fn emit_release_proven_owner<'ctx>(
+    state: &mut EmitState<'ctx, '_>,
+    backing: PointerValue<'ctx>,
+) -> Result<(), String> {
+    const SYMBOL: &str = "__wosy_release_proven_owner";
+    let context = state.module.get_context();
+    let pointer = context.ptr_type(AddressSpace::default());
+    let signature = context.void_type().fn_type(&[pointer.into()], false);
+    let release = state.module.get_function(SYMBOL)
+        .unwrap_or_else(|| state.module.add_function(SYMBOL, signature, None));
+    if release.get_type() != signature || release.count_basic_blocks() != 0 {
+        return Err("reserved proven-owner cleanup symbol collision".into());
+    }
+    state.builder.build_call(release, &[backing.into()], "").map_err(builder_error)?;
+    Ok(())
+}
+
 pub(super) fn release_guarded_owner_at<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
@@ -1855,8 +1896,7 @@ pub(super) fn release_guarded_owner_at<'ctx>(
     // Presence and all conflicting loans were resolved on this exact edge.
     // The explicit release consumes the original owner, without a second check.
     state.builder.build_store(live, context.bool_type().const_zero()).map_err(builder_error)?;
-    consume_runtime_array_release(context, state,
-        RuntimeArrayRelease { pointer: owner.backing.into(), live: None })?;
+    emit_release_proven_owner(state, owner.backing)?;
     Ok(true)
 }
 
@@ -1886,17 +1926,15 @@ fn release_guarded_scalar_owner<'ctx>(
             .map_err(builder_error)?.into_int_value()
     } else { owner.present };
     if live.get_zero_extended_constant() == Some(1) {
-        return consume_runtime_array_release(context, state, RuntimeArrayRelease { pointer: owner.backing.into(), live: None });
+        return emit_release_proven_owner(state, owner.backing);
     }
     let parent = state.builder.get_insert_block().and_then(|block| block.get_parent())
         .ok_or_else(|| "missing guarded scalar release function".to_owned())?;
-    let release = state.module.get_function(CORE_FREE_SYMBOL)
-        .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
     let present = context.append_basic_block(parent, "fallible.release");
     let next = context.append_basic_block(parent, "fallible.released");
     state.builder.build_conditional_branch(live, present, next).map_err(builder_error)?;
     state.builder.position_at_end(present);
-    state.builder.build_call(release, &[owner.backing.into()], "").map_err(builder_error)?;
+    emit_release_proven_owner(state, owner.backing)?;
     state.builder.build_unconditional_branch(next).map_err(builder_error)?;
     state.builder.position_at_end(next);
     Ok(())

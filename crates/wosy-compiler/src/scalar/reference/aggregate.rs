@@ -305,12 +305,12 @@ impl ConditionalInputCertificate {
 fn unit_input_receipt_requires_a_dominating_producer_and_an_exact_then_path() {
     let source = SourceIdentity::new("project".into(), "package".into(), "metadata".into(), "r1".into());
     let span = ByteSpan::new(0, 1);
-    let point = |id, scope, successors: &[usize]| ReferenceFlowPoint {
+    let point = |id, scope, successors: &[usize]| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(id), kind: CfgPointKind::Join,
         source_span: SourceSpan::new(source.clone(), span),
         scope: ReferenceScopeId(scope), possible_origins: None,
         successors: successors.iter().copied().map(CfgPointId).collect(),
-    };
+    });
     let mut points = [
         point(0, 0, &[1]), point(1, 0, &[2]), point(2, 0, &[3, 7]),
         point(3, 1, &[4]), point(4, 1, &[5]), point(5, 1, &[6]),
@@ -342,12 +342,12 @@ fn unit_input_receipt_requires_a_dominating_producer_and_an_exact_then_path() {
 fn conditional_input_spine_distinguishes_arms_and_producer_epochs() {
     let source = SourceIdentity::new("project".into(), "package".into(), "metadata".into(), "r1".into());
     let span = ByteSpan::new(0, 1);
-    let point = |id, scope, successors: &[usize]| ReferenceFlowPoint {
+    let point = |id, scope, successors: &[usize]| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(id), kind: CfgPointKind::Join,
         source_span: SourceSpan::new(source.clone(), span),
         scope: ReferenceScopeId(scope), possible_origins: None,
         successors: successors.iter().copied().map(CfgPointId).collect(),
-    };
+    });
     let points = [
         point(0, 0, &[1]), point(1, 0, &[2]), point(2, 0, &[3, 4]),
         point(3, 1, &[5]), point(4, 2, &[5]), point(5, 0, &[6]),
@@ -379,12 +379,12 @@ fn conditional_input_spine_distinguishes_arms_and_producer_epochs() {
 fn nested_conditional_input_coverage_rejects_overlapping_or_opaque_arms() {
     let source = SourceIdentity::new("project".into(), "package".into(), "metadata".into(), "r1".into());
     let span = ByteSpan::new(0, 1);
-    let point = |id, scope, successors: &[usize]| ReferenceFlowPoint {
+    let point = |id, scope, successors: &[usize]| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(id), kind: CfgPointKind::Join,
         source_span: SourceSpan::new(source.clone(), span),
         scope: ReferenceScopeId(scope), possible_origins: None,
         successors: successors.iter().copied().map(CfgPointId).collect(),
-    };
+    });
     let points = [
         point(0, 0, &[1]), point(1, 0, &[2]), point(2, 0, &[3, 8]),
         point(3, 1, &[4]), point(4, 1, &[5, 6]), point(5, 3, &[7]),
@@ -420,11 +420,11 @@ fn nested_conditional_input_coverage_rejects_overlapping_or_opaque_arms() {
 fn conditional_input_merges_follow_authored_nesting_and_ignore_serial_forks() {
     let source = SourceIdentity::new("project".into(), "package".into(), "metadata".into(), "r1".into());
     let span = ByteSpan::new(0, 1);
-    let point = |id, scope| ReferenceFlowPoint {
+    let point = |id, scope| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(id), kind: CfgPointKind::Join,
         source_span: SourceSpan::new(source.clone(), span),
         scope: ReferenceScopeId(scope), possible_origins: None, successors: Vec::new(),
-    };
+    });
     let chain = |depth, serial| {
         let mut points = vec![point(0, 0), point(1, 0)];
         points[0].successors.push(CfgPointId(1));
@@ -475,11 +475,11 @@ fn conditional_input_merges_follow_authored_nesting_and_ignore_serial_forks() {
 fn lexical_receipt_proof_stops_at_its_birth_scope_and_rejects_sibling_routes() {
     let source = SourceIdentity::new("project".into(), "package".into(), "metadata".into(), "r1".into());
     let span = ByteSpan::new(0, 1);
-    let point = |id, scope, kind, successors: &[usize]| ReferenceFlowPoint {
+    let point = |id, scope, kind, successors: &[usize]| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(id), kind, source_span: SourceSpan::new(source.clone(), span),
         scope: ReferenceScopeId(scope), possible_origins: None,
         successors: successors.iter().copied().map(CfgPointId).collect(),
-    };
+    });
     use CfgPointKind::{Join, ScopeEnter, ScopeExit};
     let points = [
         point(0, 0, ScopeEnter, &[1]), point(1, 0, Join, &[2]),
@@ -1091,7 +1091,7 @@ struct LocalArrayLife {
 impl AggregateEdgeState {
     fn holds_receipt(&self, points: &[ReferenceFlowPoint], call: CfgPointId, root: CfgPointId) -> bool {
         let owner = OwnerSource::Call(call);
-        let Some(ReferenceFlowPoint { kind: CfgPointKind::Borrow { place, .. }, .. }) = points.get(root.0) else {
+        let Some(crate::scalar::ReferenceFlowPointFixed { kind: CfgPointKind::Borrow { place, .. }, .. }) = points.get(root.0).map(ReferenceFlowPoint::fields) else {
             return false;
         };
         !self.moved.contains(&owner)
@@ -9034,9 +9034,9 @@ fn exact_borrowed_extent_forward(body: &Body<'_>, point: CfgPointId, call: Occur
     {
         return false;
     }
-    let Some(ReferenceFlowPoint { kind: CfgPointKind::Call { output: 0, target: ResolvedCallTarget::ModuleCallable {
+    let Some(crate::scalar::ReferenceFlowPointFixed { kind: CfgPointKind::Call { output: 0, target: ResolvedCallTarget::ModuleCallable {
         concrete: ConcreteCallSelection::Declaration, ..
-    }, argument_points, .. }, successors, .. }) = points.get(point.0) else { return false };
+    }, argument_points, .. }, successors, .. }) = points.get(point.0).map(ReferenceFlowPoint::fields) else { return false };
     let ([read], [output]) = (argument_points.as_slice(), successors.as_slice()) else { return false };
     let CfgPointKind::Read { binding } = &points[read.0].kind else { return false };
     binding.declaration_span == formal.span && points[read.0].successors.as_slice() == [point]
@@ -15758,7 +15758,7 @@ mod tests {
     fn retained_owner_scalar_projection_is_the_same_authenticated_dispatch() {
         let source = SourceIdentity::new("project".into(), "package".into(), "flow".into(), "r1".into());
         let span = ByteSpan::new(0, 0);
-        let point = |id, output, argument| ReferenceFlowPoint {
+        let point = |id, output, argument| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
             id: CfgPointId(id),
             kind: CfgPointKind::Call {
                 expression: ScalarExpression::Boolean { value: true, span },
@@ -15769,7 +15769,7 @@ mod tests {
             scope: ReferenceScopeId(0),
             possible_origins: None,
             successors: Vec::new(),
-        };
+        });
         let primary = CfgPointId(0);
         let result = CfgPointId(2);
         let actual = [point(0, 0, 8), point(1, 0, 9), point(2, 1, 8)];
@@ -15785,14 +15785,14 @@ mod tests {
     #[test]
     fn retained_failure_endpoint_requires_original_allocation_on_every_path() {
         let source = SourceIdentity::new("project".into(), "package".into(), "flow".into(), "r1".into());
-        let graph = |next: &[&[usize]]| next.iter().enumerate().map(|(id, successors)| ReferenceFlowPoint {
+        let graph = |next: &[&[usize]]| next.iter().enumerate().map(|(id, successors)| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
             id: CfgPointId(id),
             kind: CfgPointKind::Join,
             source_span: SourceSpan::new(source.clone(), ByteSpan::new(0, 0)),
             scope: ReferenceScopeId(0),
             possible_origins: None,
             successors: successors.iter().copied().map(CfgPointId).collect(),
-        }).collect::<Vec<_>>();
+        })).collect::<Vec<_>>();
         let actual = graph(&[&[1], &[2, 3], &[], &[4], &[]]);
         assert_eq!(retained_failure_cone(&actual, CfgPointId(1), CfgPointId(4)),
             Some(vec![true, true, false, true, true]));
@@ -15840,10 +15840,10 @@ mod tests {
             (sibling.clone(), GroupedRootWindow::default()),
         ]);
         let mut opaque = None;
-        let point = |id, kind| ReferenceFlowPoint {
+        let point = |id, kind| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
             id: CfgPointId(id), kind, scope: ReferenceScopeId(0), source_span: address_span.clone(),
             successors: Default::default(), possible_origins: None,
-        };
+        });
         let release = |candidates| CfgPointKind::Release { target: ReleaseTarget::Checked {
             address_point: CfgPointId(0), candidates, address_span: address_span.clone(),
         }};
@@ -16698,11 +16698,11 @@ Parcel(Parcel) relay = fn(input) {{ input }};
             ..AggregateFlowFacts::default()
         };
         let boolean = || ScalarExpression::Boolean { value: false, span };
-        let point = |id, scope, kind, successors: &[usize]| ReferenceFlowPoint {
+        let point = |id, scope, kind, successors: &[usize]| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
             id: CfgPointId(id), kind, source_span: SourceSpan::new(source.clone(), span),
             scope: ReferenceScopeId(scope), possible_origins: None,
             successors: successors.iter().copied().map(CfgPointId).collect(),
-        };
+        });
         // These are compiler nodes only; no parser or emitter participates.
         let points = [
             point(0, 0, CfgPointKind::Entry, &[1]),

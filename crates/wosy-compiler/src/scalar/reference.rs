@@ -403,6 +403,7 @@ pub(crate) struct GuardedScalarAllocation {
     ty: ScalarType,
     runtime_literal_length: Option<u64>,
     runtime_returned: bool,
+    discard_only: bool,
     guards: Box<[GuardedScalarBranch]>,
     alias_accesses: Box<[usize]>,
     runtime_moves: Box<[GuardedRuntimeMove]>,
@@ -430,6 +431,7 @@ impl GuardedScalarAllocation {
     pub(crate) fn runtime_moves(&self) -> &[GuardedRuntimeMove] { &self.runtime_moves }
     pub(crate) fn owning_inputs(&self) -> &[GuardedOwningInput] { &self.owning_inputs }
     pub(crate) fn releases(&self) -> &[GuardedOwnerRelease] { &self.releases }
+    pub(crate) fn discard_only(&self) -> bool { self.discard_only }
     pub(crate) fn runtime_returned(&self) -> bool { self.runtime_returned }
     pub(crate) fn runtime_literal_length(&self) -> Option<u64> { self.runtime_literal_length }
     #[cfg(test)]
@@ -575,10 +577,10 @@ impl ReferenceConditionalEdges {
 fn reference_conditional_connector_preserves_then_and_unit_bypass_edges() {
     let source = SourceIdentity::new("project".into(), "package".into(), "metadata".into(), "r1".into());
     let span = ByteSpan::new(0, 1);
-    let point = |id, kind, scope, successors| ReferenceFlowPoint {
+    let point = |id, kind, scope, successors| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(id), kind, source_span: SourceSpan::new(source.clone(), span),
         scope: ReferenceScopeId(scope), possible_origins: None, successors,
-    };
+    });
     let mut points = [
         point(0, CfgPointKind::Branch { condition: ScalarExpression::Boolean { value: true, span } }, 0, vec![CfgPointId(1)]),
         point(1, CfgPointKind::ScopeEnter, 1, vec![CfgPointId(2)]),
@@ -909,14 +911,14 @@ impl<'a> ReferenceFlowBuilder<'a> {
         if let Some(previous) = self.cursor {
             self.cfg.points[previous.0].successors.push(id);
         }
-        self.cfg.points.push(ReferenceFlowPoint {
+        self.cfg.points.push(ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
             id,
             kind,
             source_span: SourceSpan::new(self.source.clone(), span),
             scope,
             possible_origins,
             successors: Vec::new(),
-        });
+        }));
         self.cursor = Some(id);
         id
     }
@@ -3913,14 +3915,21 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 // not a loan, a pointee read, or an escaping reference.
                 if matches!(read_mode, ExpressionReadMode::DiscardedExpression)
                     && *mutability == ScalarReferenceMutability::Shared
-                    && matches!(place, ScalarPlace::Name { span, .. }
-                        if matches!(self.prepared_place_root(root.ordinal, *span)?,
-                            Some(PreparedPlaceRoot::Lexical(binding))
-                                if self.proof_points.fallible_allocation_bindings.as_ref()
-                                    .is_some_and(|sites| sites.contains_key(binding))))
                 {
-                    self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
-                    return Ok(ReferenceValue::Other);
+                    if let ScalarPlace::Name { span: name_span, .. } = place {
+                        if let Some(PreparedPlaceRoot::Lexical(binding)) =
+                            self.prepared_place_root(root.ordinal, *name_span)?
+                        {
+                            if self.proof_points.fallible_allocation_bindings.as_ref()
+                                .is_some_and(|sites| sites.contains_key(binding))
+                            {
+                                let binding = binding.clone();
+                                self.proof_points.discarded_guarded_addresses.insert(place_ordinal, binding);
+                                self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                                return Ok(ReferenceValue::Other);
+                            }
+                        }
+                    }
                 }
                 let extent_only = matches!(read_mode, ExpressionReadMode::ArrayLengthArgument)
                     && *mutability == ScalarReferenceMutability::Shared && matches!(place, ScalarPlace::Name { .. });
@@ -8005,6 +8014,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         && super::typecheck::guarded_fixed_payload(&receiver.ty,
                             &|id| self.structs.iter().find(|row| &row.id == id)))),
                     runtime_literal_length, runtime_returned,
+                    discardable_literal: !runtime_returned && runtime_literal_length.is_none()
+                        && discardable_guarded_literal(primary),
                 },
             );
             self.local_borrow = None;
@@ -9743,10 +9754,10 @@ fn prepared_scope_expiry_uses_exact_declared_and_introduced_bindings() {
     let outer = binding(10);
     let inner = binding(20);
     let introduced = binding(30);
-    let point = |id, scope| ReferenceFlowPoint {
+    let point = |id, scope| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(id), kind: CfgPointKind::ScopeExit, source_span: SourceSpan::new(source.clone(), span),
         scope: ReferenceScopeId(scope), possible_origins: None, successors: Vec::new(),
-    };
+    });
     let inner_exit = point(1, 1);
     let outer_exit = point(2, 0);
     let cohort = |bindings: &[&ReferenceBindingId]| {
@@ -9821,10 +9832,10 @@ fn prepared_loan_read_reachability_stops_only_at_the_exact_binding_exit() {
     };
     let outer = binding(1);
     let inner = binding(2);
-    let point = |id, scope, kind, successors| ReferenceFlowPoint {
+    let point = |id, scope, kind, successors| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(id), kind, source_span: SourceSpan::new(source.clone(), span),
         scope: ReferenceScopeId(scope), possible_origins: None, successors,
-    };
+    });
     let points = [
         point(0, 1, CfgPointKind::ScopeEnter, vec![CfgPointId(1)]),
         point(1, 1, CfgPointKind::ScopeExit, vec![CfgPointId(2)]),
@@ -10597,11 +10608,11 @@ fn projected_literal_carriers_run_precise_search_only_for_conservative_candidate
     let first = literal(0);
     let second = literal(1);
     let unknown = carrier(ScalarExpression::Name { name: "selector".into(), span });
-    let make = |id, kind, successors: Vec<_>| ReferenceFlowPoint {
+    let make = |id, kind, successors: Vec<_>| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(id), kind, scope: ReferenceScopeId(0),
         source_span: SourceSpan::new(source.clone(), span), possible_origins: None,
         successors: successors.into_iter().map(CfgPointId).collect(),
-    };
+    });
     let read = |place: &ReferencePlaceId| CfgPointKind::ReadPlace {
         place: place.place.clone(), pointer_point: None, candidates: vec![place.clone()], reads_origin: true,
     };
@@ -10698,11 +10709,11 @@ fn forward_conflict_liveness_memoizes_exact_holder_cutoffs() {
     };
     let holder = binding(1);
     let other = binding(2);
-    let make = |index, kind, successors: &[usize]| ReferenceFlowPoint {
+    let make = |index, kind, successors: &[usize]| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(index), kind, source_span: SourceSpan::new(source.clone(), block),
         scope: ReferenceScopeId(0), possible_origins: None,
         successors: successors.iter().map(|&next| CfgPointId(next)).collect(),
-    };
+    });
     let points = [
         make(0, CfgPointKind::Entry, &[1, 2]),
         make(1, CfgPointKind::ScopeExit, &[3]),
@@ -10739,7 +10750,7 @@ fn forward_conflict_liveness_retains_only_a_linear_budget_across_holders() {
         source: source.clone(), function_span: block, block_span: block,
         declaration_span: ByteSpan::new(index, index + 1), kind: ReferenceBindingKind::Declared,
     }).collect();
-    let points: Vec<_> = (0usize..16).map(|id| ReferenceFlowPoint {
+    let points: Vec<_> = (0usize..16).map(|id| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(id),
         kind: match id {
             5 => CfgPointKind::Read { binding: holders[4].clone() },
@@ -10755,7 +10766,7 @@ fn forward_conflict_liveness_retains_only_a_linear_budget_across_holders() {
             15 => Vec::new(),
             id => vec![CfgPointId(id + 1)],
         },
-    }).collect();
+    })).collect();
     let liveness = ConflictLiveness::new(&points, None, true, true);
     let cache = liveness.lexical.as_ref().unwrap();
     for binding in &holders {
@@ -11076,10 +11087,10 @@ fn release_uses_the_exact_allocation_loan_cohort() {
         }
     };
     let facts = [origin(&first, 0, 10), origin(&first, 1, 11), origin(&second, 1, 12)];
-    let point = |id, kind, successors| ReferenceFlowPoint {
+    let point = |id, kind, successors| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(id), kind, source_span: SourceSpan::new(source.clone(), block),
         scope: ReferenceScopeId(0), possible_origins: None, successors,
-    };
+    });
     let points = [
         point(0, CfgPointKind::Entry, vec![CfgPointId(1)]),
         point(1, CfgPointKind::Read { binding: retained.clone() }, vec![CfgPointId(2)]),
@@ -11208,11 +11219,11 @@ fn selected_holder_keeps_projected_only_shared_loan_live_until_replaced() {
     holder.write(&mut state, &slot, &BTreeSet::from([ReferenceOriginId(1)]), &facts);
     assert!(conflicts(&state, &referent, LoanAccess::Direct).is_empty());
     assert_eq!(conflicts(&state, &unrelated, LoanAccess::Direct).len(), 1);
-    let exit = ReferenceFlowPoint {
+    let exit = ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(0), kind: CfgPointKind::ScopeExit,
         source_span: SourceSpan::new(referent.source.clone(), span),
         scope: ReferenceScopeId(0), possible_origins: None, successors: vec![],
-    };
+    });
     let mut cohort = super::control::ScopeExitBindings::default();
     cohort.insert(slot.binding.clone());
     state.expire_scope(&exit, Some(&HashMap::from([(exit.id, cohort)])), &facts);
@@ -12521,15 +12532,15 @@ fn prepared_deferred_reborrow_requires_the_exact_read_edge() {
         declaration_span: ByteSpan::new(1, 2), kind: ReferenceBindingKind::Declared,
     };
     let substitute = ReferenceBindingId { declaration_span: ByteSpan::new(2, 3), ..binding.clone() };
-    let borrow = ReferenceFlowPoint {
+    let borrow = ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(2), kind: CfgPointKind::Evaluate(ScalarExpression::Boolean { value: true, span }),
         source_span: SourceSpan::new(source, span), scope: ReferenceScopeId(1),
         possible_origins: None, successors: Vec::new(),
-    };
-    let mut read = ReferenceFlowPoint {
-        id: CfgPointId(1), kind: CfgPointKind::Read { binding: binding.clone() },
-        successors: vec![borrow.id], ..borrow.clone()
-    };
+    });
+    let mut read = borrow.clone();
+    read.id = CfgPointId(1);
+    read.kind = CfgPointKind::Read { binding: binding.clone() };
+    read.successors = vec![borrow.id];
     assert!(exact_pending_reborrow_read(&read, &borrow, &binding));
     assert!(!exact_pending_reborrow_read(&read, &borrow, &substitute));
     read.scope = ReferenceScopeId(2);
@@ -13498,10 +13509,10 @@ fn grouped_assignment_installs(
 fn grouped_install_inventory_preserves_detached_and_canonical_capture() {
     let source = SourceIdentity::new("project".into(), "package".into(), "metadata".into(), "r1".into());
     let span = ByteSpan::new(0, 10);
-    let point = |kind| ReferenceFlowPoint {
+    let point = |kind| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(0), kind, source_span: SourceSpan::new(source.clone(), span),
         scope: ReferenceScopeId(0), possible_origins: None, successors: Vec::new(),
-    };
+    });
     let empty = [point(CfgPointKind::Entry)];
     assert!(grouped_assignment_installs(&empty, Some(false)).is_empty());
     let points = [point(CfgPointKind::CaptureAssignmentPrevious {
@@ -13908,8 +13919,8 @@ fn transfer_reference_facts(
                         });
                     let holder = original_points.get(next.0);
                     if let (Some(parent),
-                        Some(ReferenceFlowPoint { kind: CfgPointKind::Bind { binding }, scope, .. }))
-                        = (parent, holder)
+                        Some(crate::scalar::ReferenceFlowPointFixed { kind: CfgPointKind::Bind { binding }, scope, .. }))
+                        = (parent, holder.map(ReferenceFlowPoint::fields))
                     {
                         let owner = &loan.origin_place.binding;
                         let (unknown, exposed) = projected_exposures.get_or_insert_with(|| {
@@ -14719,13 +14730,10 @@ fn transfer_reference_facts(
             if isolated_call_output && point.possible_origins.as_ref().is_some_and(BTreeSet::is_empty) {
                 point.possible_origins = None;
             }
-            if let CfgPointKind::ReadPlace {
-                place,
-                candidates,
-                reads_origin,
-                ..
-            } = &mut point.kind
-            {
+            if matches!(&point.kind, CfgPointKind::ReadPlace { .. }) {
+                let (step, possible_origins) = point.fields_and_origins_mut();
+                let CfgPointKind::ReadPlace { place, candidates, reads_origin, .. } =
+                    &mut step.kind else { unreachable!() };
                 let site = cfg.runtime_array_read_sites.as_deref_mut().and_then(|sites| sites.get_mut(&id));
                 let mut common = None::<(ReferenceOriginId, &ReferenceBindingId, bool)>;
                 let mut compatible = site.is_some() && !*reads_origin;
@@ -14733,7 +14741,7 @@ fn transfer_reference_facts(
                 if let Some(origins) = place_read_pointer {
                     if let Some(origins) = origins.filter(|origins| !origins.is_empty()) {
                         if !*reads_origin {
-                            point.possible_origins = Some(origins.clone());
+                            *possible_origins = Some(origins.clone());
                         }
                         let checked_pointee = cfg.checked_pointee_reads.binary_search(&id).is_ok();
                         reached = true;
@@ -14787,7 +14795,7 @@ fn transfer_reference_facts(
                                         );
                                         if !origins.is_empty() {
                                             errors.push(ReferenceAnalysisError::ConflictingPlace {
-                                                source_span: point.source_span.clone(),
+                                                source_span: step.source_span.clone(),
                                                 origins,
                                             });
                                         }
@@ -14797,7 +14805,7 @@ fn transfer_reference_facts(
                                 ReferenceOrigin::Null { .. } | ReferenceOrigin::Invalid { .. } => {
                                     if *reads_origin {
                                         errors.push(ReferenceAnalysisError::MissingContext {
-                                            source_span: point.source_span.clone(),
+                                            source_span: step.source_span.clone(),
                                             reason: ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
                                         });
                                     }
@@ -14806,7 +14814,7 @@ fn transfer_reference_facts(
                         }
                     } else {
                         errors.push(ReferenceAnalysisError::MissingContext {
-                            source_span: point.source_span.clone(),
+                            source_span: step.source_span.clone(),
                             reason: ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
                         });
                     }
@@ -14844,6 +14852,7 @@ fn transfer_reference_facts(
                 cfg.projected_result_scalar_writes.and_then(|stores| stores.get(&id)).copied(), contracts));
             if let Some(origins) = assignment_pointer {
                 if let Some(origins) = origins.filter(|origins| !origins.is_empty()) {
+                    let diagnostic_span = point.source_span.clone();
                     let CfgPointKind::AssignThrough {
                         place, candidates, ..
                     } = &mut point.kind
@@ -14857,7 +14866,7 @@ fn transfer_reference_facts(
                             // The typed checked consumer retains the linked
                             // checked null trap before its ordinary scalar store.
                             errors.push(ReferenceAnalysisError::MissingContext {
-                                source_span: point.source_span.clone(),
+                                source_span: diagnostic_span.clone(),
                                 reason:
                                     ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
                             });
@@ -16264,98 +16273,106 @@ fn transfer_reference_facts(
                         .get_or_insert_with(BTreeSet::new)
                         .extend(origins);
                 }
-                match (&mut previous.kind, &point.kind) {
-                    (
-                        CfgPointKind::Release {
-                            target:
-                                ReleaseTarget::Checked {
-                                    candidates: known, ..
-                                },
-                        },
-                        CfgPointKind::Release {
-                            target: ReleaseTarget::Checked { candidates, .. },
-                        },
-                    )
-                    | (
-                        CfgPointKind::Invalidate {
-                            candidates: known, ..
-                        },
-                        CfgPointKind::Invalidate { candidates, .. },
-                    )
-                    | (
+                if matches!(&point.kind, CfgPointKind::Release { target: ReleaseTarget::Checked { .. } }
+                    | CfgPointKind::Invalidate { .. } | CfgPointKind::AssignThrough { .. }
+                    | CfgPointKind::MoveThrough { .. } | CfgPointKind::DeferredMoveThrough { .. }
+                    | CfgPointKind::ReadPlace { .. } | CfgPointKind::Assign { .. })
+                {
+                    match (&mut previous.kind, &point.kind) {
+                        (
+                            CfgPointKind::Release {
+                                target:
+                                    ReleaseTarget::Checked {
+                                        candidates: known, ..
+                                    },
+                            },
+                            CfgPointKind::Release {
+                                target: ReleaseTarget::Checked { candidates, .. },
+                            },
+                        )
+                        | (
+                            CfgPointKind::Invalidate {
+                                candidates: known, ..
+                            },
+                            CfgPointKind::Invalidate { candidates, .. },
+                        )
+                        | (
+                            CfgPointKind::AssignThrough {
+                                candidates: known, ..
+                            },
+                            CfgPointKind::AssignThrough { candidates, .. },
+                        )
+                        | (
+                            CfgPointKind::MoveThrough {
+                                candidates: known, ..
+                            },
+                            CfgPointKind::MoveThrough { candidates, .. },
+                        )
+                        | (
+                            CfgPointKind::DeferredMoveThrough {
+                                candidates: known, ..
+                            },
+                            CfgPointKind::DeferredMoveThrough { candidates, .. },
+                        ) => {
+                            for candidate in candidates {
+                                if !known.contains(candidate) {
+                                    known.push(candidate.clone());
+                                }
+                            }
+                        }
+                        (
+                            CfgPointKind::ReadPlace {
+                                candidates: known, ..
+                            },
+                            CfgPointKind::ReadPlace { candidates, .. },
+                        ) => {
+                            for candidate in candidates {
+                                if !known.contains(candidate) {
+                                    known.push(candidate.clone());
+                                }
+                            }
+                        }
+                        (
+                            CfgPointKind::Assign {
+                                previous_origins: known,
+                                previous_loans: loans,
+                                ..
+                            },
+                            CfgPointKind::Assign {
+                                previous_origins,
+                                previous_loans,
+                                ..
+                            },
+                        ) => {
+                            known.extend(previous_origins);
+                            for loan in previous_loans {
+                                if !loans.contains(loan) {
+                                    loans.push(loan.clone());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if matches!(&point.kind, CfgPointKind::AssignThrough { .. }) {
+                    if let (
                         CfgPointKind::AssignThrough {
-                            candidates: known, ..
-                        },
-                        CfgPointKind::AssignThrough { candidates, .. },
-                    )
-                    | (
-                        CfgPointKind::MoveThrough {
-                            candidates: known, ..
-                        },
-                        CfgPointKind::MoveThrough { candidates, .. },
-                    )
-                    | (
-                        CfgPointKind::DeferredMoveThrough {
-                            candidates: known, ..
-                        },
-                        CfgPointKind::DeferredMoveThrough { candidates, .. },
-                    ) => {
-                        for candidate in candidates {
-                            if !known.contains(candidate) {
-                                known.push(candidate.clone());
-                            }
-                        }
-                    }
-                    (
-                        CfgPointKind::ReadPlace {
-                            candidates: known, ..
-                        },
-                        CfgPointKind::ReadPlace { candidates, .. },
-                    ) => {
-                        for candidate in candidates {
-                            if !known.contains(candidate) {
-                                known.push(candidate.clone());
-                            }
-                        }
-                    }
-                    (
-                        CfgPointKind::Assign {
                             previous_origins: known,
                             previous_loans: loans,
                             ..
                         },
-                        CfgPointKind::Assign {
+                        CfgPointKind::AssignThrough {
                             previous_origins,
                             previous_loans,
                             ..
                         },
-                    ) => {
+                    ) = (&mut previous.kind, &point.kind)
+                    {
                         known.extend(previous_origins);
                         for loan in previous_loans {
                             if !loans.contains(loan) {
                                 loans.push(loan.clone());
                             }
-                        }
-                    }
-                    _ => {}
-                }
-                if let (
-                    CfgPointKind::AssignThrough {
-                        previous_origins: known,
-                        previous_loans: loans,
-                        ..
-                    },
-                    CfgPointKind::AssignThrough {
-                        previous_origins,
-                        previous_loans,
-                        ..
-                    },
-                ) = (&mut previous.kind, &point.kind)
-                {
-                    known.extend(previous_origins);
-                    for loan in previous_loans {
-                        if !loans.contains(loan) {
-                            loans.push(loan.clone());
                         }
                     }
                 }
@@ -16455,25 +16472,24 @@ fn transfer_reference_facts(
     drop(incoming);
     for (point, observed) in cfg.points.iter_mut().zip(observed.into_iter().flatten()) {
         let Some(mut observed) = observed else { continue };
-        observed.kind = match observed.kind {
-            CfgPointKind::MoveThrough { place, ty, mut candidates, .. }
-                if !matches!(place, ScalarPlace::Dereference { .. })
-                    && candidates.len() == 1
-                    && fallback.as_ref().map_or_else(
-                        || forward_single_observation.as_ref().is_some_and(|single| single[observed.id.0]),
-                        |(visited, _, _)| visited[observed.id.0].len() == 1,
-                    )
-                    && observed.possible_origins.as_ref().is_some_and(|origins| origins.len() == 1) =>
-            {
-                let candidate = candidates.pop().unwrap();
-                CfgPointKind::Move {
-                    owner: candidate.place.binding.clone(),
-                    place: candidate.place,
-                    ty,
-                }
-            }
-            kind => kind,
-        };
+        let canonical_move = matches!(&observed.kind, CfgPointKind::MoveThrough { place, candidates, .. }
+            if !matches!(place, ScalarPlace::Dereference { .. }) && candidates.len() == 1)
+            && fallback.as_ref().map_or_else(
+                || forward_single_observation.as_ref().is_some_and(|single| single[observed.id.0]),
+                |(visited, _, _)| visited[observed.id.0].len() == 1,
+            )
+            && observed.possible_origins.as_ref().is_some_and(|origins| origins.len() == 1);
+        if canonical_move {
+            let CfgPointKind::MoveThrough { ty, mut candidates, .. } =
+                std::mem::replace(&mut observed.kind, CfgPointKind::Entry)
+            else { unreachable!() };
+            let candidate = candidates.pop().unwrap();
+            observed.kind = CfgPointKind::Move {
+                owner: candidate.place.binding.clone(),
+                place: candidate.place,
+                ty,
+            };
+        }
         *point = observed;
     }
     if let Some(changes) = runtime_child_changes {
@@ -22443,10 +22459,10 @@ fn reset_contract_replay_points(
 fn contract_replay_reset_borrows_only_immutable_point_structure() {
     let source = SourceIdentity::new("project".into(), "package".into(), "metadata".into(), "r1".into());
     let span = ByteSpan::new(0, 10);
-    let point = |kind| ReferenceFlowPoint {
+    let point = |kind| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
         id: CfgPointId(0), kind, source_span: SourceSpan::new(source.clone(), span),
         scope: ReferenceScopeId(0), possible_origins: None, successors: vec![CfgPointId(1)],
-    };
+    });
     let branch = point(CfgPointKind::Branch { condition: ScalarExpression::Boolean { value: true, span } });
     assert!(keep_forward_point_in_place(&branch.kind, true, 1));
     assert!(!keep_forward_point_in_place(&branch.kind, false, 1));
@@ -23227,11 +23243,51 @@ pub(super) fn record_function_reference_origins(
     errors
 }
 
+// Only fresh literals are currently eligible: removing their storage cannot
+// erase a call, a transfer of another owner's obligation or a user effect.
+fn discardable_guarded_literal(value: &ScalarExpression) -> bool {
+    match value {
+        ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. }
+        | ScalarExpression::Char { .. } | ScalarExpression::Float { .. } => true,
+        ScalarExpression::StructLiteral { fields, .. } =>
+            fields.iter().all(|field| discardable_guarded_literal(&field.value)),
+        ScalarExpression::ArrayLiteral { elements, .. } =>
+            elements.iter().all(discardable_guarded_literal),
+        _ => false,
+    }
+}
+
+fn discard_only_guarded_bindings<'a>(
+    points: &'a CallablePointFacts, calls: &FunctionCallSites,
+) -> HashSet<&'a ReferenceBindingId> {
+    let mut discard_only = points.discarded_guarded_addresses.values().collect::<HashSet<_>>();
+    if discard_only.is_empty() { return discard_only; }
+    let (PlainNameFacts::Prepared(names), NamedPlaceRootFacts::Prepared(places),
+        DirectDestinationFacts::Prepared(destinations)) =
+        (&calls.plain_names, &calls.named_place_roots, &calls.direct_destinations)
+    else { return HashSet::new(); };
+    for identity in names.values() {
+        if let PlainNameIdentity::Lexical(binding) = identity { discard_only.remove(binding); }
+    }
+    for (ordinal, identity) in places {
+        if let NamedPlaceRootIdentity::Lexical(binding) = identity {
+            if points.discarded_guarded_addresses.get(ordinal) != Some(binding) {
+                discard_only.remove(binding);
+            }
+        }
+    }
+    for identity in destinations.values() {
+        if let DirectDestinationIdentity::Existing(binding) = identity { discard_only.remove(binding); }
+    }
+    discard_only
+}
+
 fn seal_guarded_scalar_allocations(
-    cfg: &ScalarReferenceCfg, points: &CallablePointFacts,
+    cfg: &ScalarReferenceCfg, points: &CallablePointFacts, calls: &FunctionCallSites,
 ) -> Option<Box<[GuardedScalarAllocation]>> {
     let bindings = points.fallible_allocation_bindings.as_ref()?;
     if bindings.is_empty() { return None; }
+    let discard_only = discard_only_guarded_bindings(points, calls);
     // Index each qualified owner once; neither guards nor alias accesses
     // scan the set of live fallible allocations.
     let mut declared = bindings.keys().collect::<Vec<_>>();
@@ -23410,6 +23466,10 @@ fn seal_guarded_scalar_allocations(
         Some(GuardedScalarAllocation {
             binding: binding.clone(), ty: declared.ty.clone(), runtime_literal_length: declared.runtime_literal_length,
             runtime_returned: declared.runtime_returned,
+            discard_only: declared.discardable_literal && discard_only.contains(binding)
+                && guards.is_empty() && accesses.is_empty()
+                && !moves_by_owner.contains_key(binding) && !inputs_by_owner.contains_key(binding)
+                && !releases_by_owner.contains_key(binding),
             guards: guards.into_boxed_slice(), alias_accesses: accesses.into_boxed_slice(),
             runtime_moves: moves_by_owner.remove(binding).unwrap_or_default().into_boxed_slice(),
             owning_inputs: inputs_by_owner.remove(binding).unwrap_or_default().into_boxed_slice(),
@@ -24151,7 +24211,7 @@ fn build_function_reference_cfg(
         }
         if provisional.is_empty() {
             if errors.is_empty() {
-                builder.cfg.guarded_scalar_allocation = seal_guarded_scalar_allocations(&builder.cfg, &builder.proof_points);
+                builder.cfg.guarded_scalar_allocation = seal_guarded_scalar_allocations(&builder.cfg, &builder.proof_points, call_sites);
             }
             for &(end, _) in &builder.aggregate_facts.checked_producer_arms {
                 aggregate.checked_producer_backing.entry(end).or_insert(aggregate::CheckedProducerBacking::Unknown);
@@ -24337,10 +24397,10 @@ u64(u64,u64) inspect = fn(first, second) {
             projections: field.into_iter().cloned()
                 .map(|field| ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(field))).collect(),
         };
-        let point = |id, kind, successors: &[usize]| ReferenceFlowPoint {
+        let point = |id, kind, successors: &[usize]| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
             id: CfgPointId(id), kind, source_span: at.clone(), scope: ReferenceScopeId(0),
             possible_origins: None, successors: successors.iter().copied().map(CfgPointId).collect(),
-        };
+        });
         let init = |binding: &ReferenceBindingId| K::Bind { binding: binding.clone() };
         let assign = |field: &ScalarStructFieldId| K::Assign {
             target: place(&local, Some(field)), rhs_point: CfgPointId(9), previous_origins: BTreeSet::new(),

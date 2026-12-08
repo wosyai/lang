@@ -70,6 +70,16 @@ entry:
   br i1 %is_null, label %complete, label %release
 
 release:
+  tail call void @__wosy_release_proven_owner(ptr %pointer)
+  br label %complete
+
+complete:
+  ret void
+}
+
+; Compiler-generated ownership cleanup only, after a proof of presence.
+define void @__wosy_release_proven_owner(ptr nonnull %pointer) alwaysinline {
+entry:
   %header = getelementptr i8, ptr %pointer, i64 -8
   %allocation = load ptr, ptr %header, align 8
   call void @free(ptr %allocation)

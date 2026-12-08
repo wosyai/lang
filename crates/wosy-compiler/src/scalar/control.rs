@@ -51,6 +51,7 @@ pub(super) struct GuardedAllocationBinding {
     pub(super) move_record_backing: bool,
     pub(super) runtime_literal_length: Option<u64>,
     pub(super) runtime_returned: bool,
+    pub(super) discardable_literal: bool,
 }
 
 impl GuardedAllocationBinding {
@@ -136,6 +137,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) fallible_aliases: HashMap<super::ReferenceBindingId, super::ReferenceBindingId>,
     pub(super) fallible_projected_aliases: HashSet<super::ReferenceBindingId>,
     pub(super) fallible_alias_accesses: Vec<(OccurrenceOrdinal, super::ReferenceBindingId)>,
+    pub(super) discarded_guarded_addresses: HashMap<OccurrenceOrdinal, super::ReferenceBindingId>,
     pub(super) fallible_present_borrows: HashSet<super::CfgPointId>,
     pub(super) guarded_indexed_stores: HashSet<super::CfgPointId>,
     pub(super) guarded_scalar_field_stores: HashSet<super::CfgPointId>,

@@ -142,6 +142,7 @@ fn prepared_projected_assignment_roots_are_authoritative_on_both_routes_and_layo
                 for points in [&mut expected.points, &mut expected.initial_points] {
                     let mut mutations = 0;
                     for point in points {
+                        let point_range = point.source_span.range;
                         match &mut point.kind {
                             CfgPointKind::Assign { target, .. } if item == 1 => {
                                 assert_eq!(target.binding, binding);
@@ -151,7 +152,7 @@ fn prepared_projected_assignment_roots_are_authoritative_on_both_routes_and_layo
                             CfgPointKind::Evaluate(ScalarExpression::Name { name, span })
                                 if item == 2 && *span == root_span =>
                             {
-                                assert_eq!(point.source_span.range, destination.target_span);
+                                assert_eq!(point_range, destination.target_span);
                                 *name = spelling.to_owned();
                                 mutations += 1;
                             }
@@ -556,7 +557,7 @@ fn grouped_projected_writes_consume_saved_previous_origins_including_empty_sets(
             let mut points = Vec::new();
             let mut add = |kind, possible_origins| {
                 let index = points.len();
-                points.push(ReferenceFlowPoint {
+                points.push(ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
                     id: CfgPointId(index),
                     kind,
                     source_span: SourceSpan::new(
@@ -570,7 +571,7 @@ fn grouped_projected_writes_consume_saved_previous_origins_including_empty_sets(
                     } else {
                         Vec::new()
                     },
-                });
+                }));
             };
             add(CfgPointKind::Entry, Some(BTreeSet::new()));
             add(

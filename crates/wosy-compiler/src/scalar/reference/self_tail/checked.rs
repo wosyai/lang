@@ -276,7 +276,7 @@ fn check_graph(
         _ => false,
     };
     if !corridor
-        || !matches!(points.get(bind.0), Some(ReferenceFlowPoint { kind: CfgPointKind::Bind { binding }, .. }) if binding == formal)
+        || !matches!(points.get(bind.0).map(ReferenceFlowPoint::fields), Some(crate::scalar::ReferenceFlowPointFixed { kind: CfgPointKind::Bind { binding }, .. }) if binding == formal)
         || !matches!(points[0].kind, CfgPointKind::Entry)
         || ![self_read, step_read]
             .into_iter()

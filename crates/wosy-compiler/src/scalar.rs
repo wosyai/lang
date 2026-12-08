@@ -398,14 +398,106 @@ pub enum ReferenceOrigin {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+// Both graph views share instruction identity, source, and edges. The
+// transfer solver usually updates only its origin facts, which are kept
+// outside the shared point so such an update cannot copy an instruction.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReferenceFlowPoint {
+    fixed: std::sync::Arc<ReferenceFlowPointFixed>,
+    pub possible_origins: Option<BTreeSet<ReferenceOriginId>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferenceFlowPointFixed {
+    pub id: CfgPointId,
+    pub kind: CfgPointKind,
+    pub source_span: SourceSpan,
+    pub scope: ReferenceScopeId,
+    pub successors: Vec<CfgPointId>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReferenceFlowPointWire {
     pub id: CfgPointId,
     pub kind: CfgPointKind,
     pub source_span: SourceSpan,
     pub scope: ReferenceScopeId,
     pub possible_origins: Option<BTreeSet<ReferenceOriginId>>,
     pub successors: Vec<CfgPointId>,
+}
+
+impl ReferenceFlowPoint {
+    pub(super) fn from_fields(point: ReferenceFlowPointWire) -> Self {
+        Self {
+            fixed: std::sync::Arc::new(ReferenceFlowPointFixed {
+                id: point.id, kind: point.kind, source_span: point.source_span,
+                scope: point.scope, successors: point.successors,
+            }),
+            possible_origins: point.possible_origins,
+        }
+    }
+
+    pub(super) fn fields(&self) -> &ReferenceFlowPointFixed {
+        &self.fixed
+    }
+    pub(super) fn fields_and_origins_mut(&mut self)
+        -> (&mut ReferenceFlowPointFixed, &mut Option<BTreeSet<ReferenceOriginId>>)
+    {
+        (std::sync::Arc::make_mut(&mut self.fixed), &mut self.possible_origins)
+    }
+
+}
+
+impl std::ops::Deref for ReferenceFlowPoint {
+    type Target = ReferenceFlowPointFixed;
+
+    fn deref(&self) -> &Self::Target { &self.fixed }
+}
+
+impl std::ops::DerefMut for ReferenceFlowPoint {
+    fn deref_mut(&mut self) -> &mut Self::Target { std::sync::Arc::make_mut(&mut self.fixed) }
+}
+
+impl Serialize for ReferenceFlowPoint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("ReferenceFlowPoint", 6)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("kind", &self.kind)?;
+        state.serialize_field("source_span", &self.source_span)?;
+        state.serialize_field("scope", &self.scope)?;
+        state.serialize_field("possible_origins", &self.possible_origins)?;
+        state.serialize_field("successors", &self.successors)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ReferenceFlowPoint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        ReferenceFlowPointWire::deserialize(deserializer).map(Self::from_fields)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reference_graph_shares_stable_instructions_without_sharing_transfer_writes() {
+    let source = SourceIdentity::new("p".into(), "pkg".into(), "path".into(), "r1".into());
+    let initial = ReferenceFlowPoint::from_fields(ReferenceFlowPointWire {
+        id: CfgPointId(0), kind: CfgPointKind::Entry,
+        source_span: SourceSpan::new(source, ByteSpan::new(0, 1)), scope: ReferenceScopeId(0),
+        possible_origins: None, successors: vec![CfgPointId(1)],
+    });
+    let mut working = initial.clone();
+    working.possible_origins = Some([ReferenceOriginId(1)].into_iter().collect());
+    assert!(std::sync::Arc::ptr_eq(&initial.fixed, &working.fixed));
+    working.successors.push(CfgPointId(2));
+    assert!(!std::sync::Arc::ptr_eq(&initial.fixed, &working.fixed));
+    assert_eq!(initial.successors, [CfgPointId(1)]);
+    assert!(initial.possible_origins.is_none());
+    let wire = serde_json::to_value(&working).unwrap();
+    assert_eq!(wire.as_object().unwrap().len(), 6);
+    assert_eq!(wire["source_span"]["source"]["path"], "path");
+    assert_eq!(serde_json::from_value::<ReferenceFlowPoint>(wire).unwrap(), working);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]

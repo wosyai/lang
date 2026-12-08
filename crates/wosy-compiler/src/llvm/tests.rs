@@ -24390,3 +24390,37 @@ if (inspect(true) != 7 || inspect(false) != 9) { core.system_panic(); };
             "{layout:?}: {:?}", rejected.diagnostics());
     }
 }
+
+#[test]
+fn guarded_discard_omits_only_unobserved_automatic_storage() {
+    let program = r#"%%start
+struct Pair { u8 left; u8 right; }
+u8() unused_scalar = fn() {
+    u8 value =? 1;
+    &value;
+    17
+};
+u8() unused_pair = fn() {
+    Pair value =? { .left = 1; .right = 2; };
+    &value;
+    17
+};
+u8() observed = fn() {
+    u8 value =? 7;
+    &value;
+    if (&value == null) { 0 } else { value }
+};
+if (unused_scalar() != 17 || unused_pair() != 17 || observed() != 7) { core.system_panic(); };
+%%end"#;
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(program, layout);
+        let checked = analyze_scalar_build(&prepared);
+        assert!(checked.diagnostics().is_empty(), "{:?}", checked.diagnostics());
+        for artifact in [emit_scalar_build_single_module_llvm(&checked),
+            emit_scalar_build_project_llvm(&checked)] {
+            let llvm = artifact.unwrap().to_text();
+            assert_eq!(llvm.matches("call ptr @__wosy_core_alloc(").count(), 1, "{llvm}");
+            assert_eq!(llvm.matches("call void @__wosy_release_proven_owner(").count(), 1, "{llvm}");
+        }
+    }
+}

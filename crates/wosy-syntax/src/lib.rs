@@ -382,22 +382,31 @@ pub fn byte_span(node: &CstNode) -> ByteSpan {
     ByteSpan::new(u32::from(range.start()), u32::from(range.end()))
 }
 
+// Multiple typed occurrences and ownership CFG snapshots refer to the same
+// immutable source. Share its strings without changing serialized identity.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub struct SourceIdentity {
+#[serde(transparent)]
+pub struct SourceIdentity(std::sync::Arc<SourceIdentityFields>);
+
+#[derive(Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct SourceIdentityFields {
     pub project: String,
     pub package: String,
     pub path: String,
     pub revision: String,
 }
 
+impl std::ops::Deref for SourceIdentity {
+    type Target = SourceIdentityFields;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl SourceIdentity {
     pub fn new(project: String, package: String, path: String, revision: String) -> Self {
-        Self {
-            project,
-            package,
-            path,
-            revision,
-        }
+        Self(std::sync::Arc::new(SourceIdentityFields { project, package, path, revision }))
     }
 }
 

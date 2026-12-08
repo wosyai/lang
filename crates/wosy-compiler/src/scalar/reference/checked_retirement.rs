@@ -678,6 +678,16 @@ pub(super) fn prepare_project_retirement(
 ) -> BTreeMap<(usize, usize), std::sync::Arc<PreparedRetirement>> {
     #[cfg(test)]
     BUILT_PLANS.with(|count| count.set(count.get() + 1));
+    // Only an authored, typed release of an incoming formal can seed
+    // the retirement relation. Don't construct alias tables at all when
+    // there is no checked release to seed it. Other release operations
+    // continue to be handled by the ordinary ownership transfer.
+    if !preparation.modules.iter().filter_map(|module| module.as_ref().ok())
+        .flat_map(|module| module.functions.values())
+        .any(|calls| calls.call_occurrences.iter().any(|&call| exact_safe_release(calls, call)))
+    {
+        return BTreeMap::new();
+    }
     let mut declarations = HashMap::new();
     let mut bodies = Vec::new();
     let mut roots = Vec::new();

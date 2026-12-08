@@ -21,7 +21,7 @@ inkwell = { version = "0.10.0", features = ["llvm18-1-force-static"] }
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 num-bigint = { version = "0.5", features = ["serde"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }
 rowan = "0.16"
 toml_edit = "0.22"
