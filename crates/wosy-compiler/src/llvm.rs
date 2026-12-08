@@ -157,6 +157,8 @@ struct StorageBindings<'ctx> {
     fallible_slots: HashSet<PointerValue<'ctx>>,
     named_object_owners: HashMap<PointerValue<'ctx>, (ownership::NamedObjectStorage<'ctx>, PointerValue<'ctx>)>,
     region_members: Vec<(PointerValue<'ctx>, PointerValue<'ctx>, ScalarType)>,
+    // The canonical instance survives physical slot changes on exact moves.
+    region_owner_origins: HashMap<PointerValue<'ctx>, PointerValue<'ctx>>,
     // Root storage + checked byte offset. A whole-record move changes the
     // root, a nested construction rebases the offset, not the region identity.
     region_subplaces: Vec<(PointerValue<'ctx>, u64, PointerValue<'ctx>, ScalarType)>,
@@ -250,12 +252,28 @@ impl<'ctx> StorageBindings<'ctx> {
         Ok(())
     }
 
+    fn region_origin(&self, owner: PointerValue<'ctx>) -> PointerValue<'ctx> {
+        self.region_owner_origins.get(&owner).copied().unwrap_or(owner)
+    }
+
+    fn bind_region_storage(&mut self, previous: PointerValue<'ctx>, destination: PointerValue<'ctx>) {
+        let origin = self.region_origin(previous);
+        if destination == origin {
+            self.region_owner_origins.remove(&destination);
+        } else {
+            self.region_owner_origins.insert(destination, origin);
+        }
+    }
+
     fn leave_scope(&mut self, scope: StorageScope) {
-        if !self.region_members.is_empty() || !self.region_subplaces.is_empty() {
+        if !self.region_members.is_empty() || !self.region_subplaces.is_empty()
+            || !self.region_owner_origins.is_empty()
+        {
             let local = self.introduced_in(&scope).into_iter()
                 .map(|(_, (slot, _))| slot).collect::<HashSet<_>>();
             self.region_members.retain(|(slot, _, _)| !local.contains(slot));
             self.region_subplaces.retain(|(root, _, _, _)| !local.contains(root));
+            self.region_owner_origins.retain(|slot, _| !local.contains(slot));
         }
         while self.undo.len() > scope.undo_start {
             let (name, previous, previous_token) = self.undo.pop().expect("pending storage change");

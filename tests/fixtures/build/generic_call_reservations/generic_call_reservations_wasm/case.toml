@@ -900,3 +900,33 @@ exit = 0
 source = "../free-all-region-owner-rebind-return.w"
 command = ["wosy", "run", "app"]
 exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-subplace.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-subplace.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-subplace.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-finalizes.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-finalizes.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-finalizes.w"
+command = ["wosy", "run", "app"]
+exit = 0

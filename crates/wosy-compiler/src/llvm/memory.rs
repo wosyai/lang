@@ -1301,6 +1301,13 @@ pub(super) fn store_value<'ctx, 'module>(
         copy_fixed_aggregate(context, state, destination, source, ty)?;
         if destination != source {
             state.storage.rebase_region_subplaces(source, destination, 0)?;
+            if let ScalarType::Struct(id) = ty {
+                if crate::scalar::allocator_protocol(structure(state.structs, id.clone())?)
+                    .is_some_and(|protocol| matches!(protocol.release, crate::scalar::AllocatorReleaseMode::Region(_)))
+                {
+                    state.storage.bind_region_storage(source, destination);
+                }
+            }
             runtime_array::clear_inline_owners(context, state, source, ty)?;
         }
         Ok(())

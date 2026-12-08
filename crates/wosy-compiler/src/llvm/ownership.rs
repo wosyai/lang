@@ -1300,8 +1300,9 @@ pub(super) fn finish_region_members<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     owner: PointerValue<'ctx>,
 ) -> Result<(), String> {
+    let origin = state.storage.region_origin(owner);
     let members = state.storage.region_members.iter().rev()
-        .filter(|(_, region, _)| *region == owner).cloned().collect::<Vec<_>>();
+        .filter(|(_, region, _)| state.storage.region_origin(*region) == origin).cloned().collect::<Vec<_>>();
     for (slot, _, ty) in members {
         if let Some((allocation, live)) = state.storage.named_object_owners.get(&slot).copied() {
             allocation.finish(context, state, live, &ty)?;
@@ -1310,7 +1311,7 @@ pub(super) fn finish_region_members<'ctx, 'module>(
         }
     }
     let subplaces = state.storage.region_subplaces.iter().rev()
-        .filter(|(_, _, region, _)| *region == owner).cloned().collect::<Vec<_>>();
+        .filter(|(_, _, region, _)| state.storage.region_origin(*region) == origin).cloned().collect::<Vec<_>>();
     for (root, offset, _, ty) in subplaces {
         let field = memory::byte_layout_field_pointer(context, state, root, offset, "region_member_field")?;
         runtime_array::drop_inline_owners(context, state, field, &ty)?;
