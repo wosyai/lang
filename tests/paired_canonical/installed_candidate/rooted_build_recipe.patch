@@ -2565,7 +2565,7 @@ index 0000000..0a1c974
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..27d4348
+index 0000000..d22b376
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
 @@ -0,0 +1,457 @@
@@ -2582,11 +2582,11 @@ index 0000000..27d4348
 +};
 +use wosy_protocol::{canonical_check_snapshot::visit_canonical_check_modules, NodeId};
 +pub(super) type Result<T>=std::result::Result<T,Box<dyn std::error::Error+Send+Sync>>;
-+pub(super) fn send(w:&mut impl Write,x:&impl Serialize)->Result<()> {serde_json::to_writer(&mut *w,x)?;w.write_all(b"\n")?;w.flush()?;Ok(())}
-+pub(super) fn read<T:serde::de::DeserializeOwned>(r:&mut impl BufRead)->Result<T> {
-+    let mut frame=Vec::new();
-+    if r.read_until(b'\n',&mut frame)?==0 || frame.last()!=Some(&b'\n'){return Err("truncated canonical Check exchange".into())}
-+    Ok(serde_json::from_slice(&frame)?)
++pub(super) fn send(w: &mut impl Write, x: &impl Serialize) -> Result<()> {
++    Ok(wosy_protocol::installed_owner_wire::write_payload(w, x)?)
++}
++pub(super) fn read<T: serde::de::DeserializeOwned>(r: &mut impl BufRead) -> Result<T> {
++    Ok(wosy_protocol::installed_owner_wire::read_payload(r)?)
 +}
 +#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
 +#[serde(deny_unknown_fields)]
@@ -4772,16 +4772,17 @@ index 0000000..95d3812
 +
 diff --git b/crates/wosy-cli/src/configured_check_delivery_wire.rs b/crates/wosy-cli/src/configured_check_delivery_wire.rs
 new file mode 100644
-index 0000000..1a24e5f
+index 0000000..151a9c1
 --- /dev/null
 +++ b/crates/wosy-cli/src/configured_check_delivery_wire.rs
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,48 @@
 +//! An owned Check delivery is inert until all frames and the terminal digest
 +//! have been received. Framing bounds transport memory, not WOSY reports.
 +use std::io::{self, Read, Write};
 +use serde::{Deserialize, Serialize};
 +use super::configured_check_delivery::CheckDelivery;
 +
++#[cfg(test)]
 +const CHUNK: usize = wosy_protocol::main_flow_check::MAIN_FLOW_CHECK_CHUNK_BYTES;
 +
 +#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -4792,82 +4793,11 @@ index 0000000..1a24e5f
 +}
 +
 +pub(super) fn send(wire: &mut impl Write, message: &CheckDeliveryMessage) -> io::Result<()> {
-+    let mut framed = ChunkWriter { wire, digest: blake3::Hasher::new(), bytes: Vec::with_capacity(CHUNK) };
-+    serde_json::to_writer(&mut framed, message)?;
-+    framed.flush_chunk()?;
-+    framed.wire.write_all(&0u32.to_be_bytes())?;
-+    framed.wire.write_all(framed.digest.finalize().as_bytes())?;
-+    framed.wire.flush()
++    wosy_protocol::installed_owner_wire::write_payload(wire, message)
 +}
 +
 +pub(super) fn read(wire: &mut impl Read) -> io::Result<CheckDeliveryMessage> {
-+    let mut framed = ChunkReader { wire, remaining: 0, digest: blake3::Hasher::new(), sealed: false };
-+    let delivery = serde_json::from_reader(&mut framed)?;
-+    if !framed.sealed { return Err(io::Error::other("Check report was not sealed")); }
-+    Ok(delivery)
-+}
-+
-+struct ChunkWriter<'a, W> {
-+    wire: &'a mut W,
-+    digest: blake3::Hasher,
-+    bytes: Vec<u8>,
-+}
-+
-+impl<W: Write> ChunkWriter<'_, W> {
-+    fn flush_chunk(&mut self) -> io::Result<()> {
-+        if self.bytes.is_empty() { return Ok(()); }
-+        self.wire.write_all(&(self.bytes.len() as u32).to_be_bytes())?;
-+        self.wire.write_all(&self.bytes)?;
-+        self.digest.update(&self.bytes);
-+        self.bytes.clear();
-+        Ok(())
-+    }
-+}
-+
-+impl<W: Write> Write for ChunkWriter<'_, W> {
-+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-+        let used = input.len().min(CHUNK - self.bytes.len());
-+        self.bytes.extend_from_slice(&input[..used]);
-+        if self.bytes.len() == CHUNK { self.flush_chunk()?; }
-+        Ok(used)
-+    }
-+
-+    fn flush(&mut self) -> io::Result<()> { self.flush_chunk() }
-+}
-+
-+struct ChunkReader<'a, R> {
-+    wire: &'a mut R,
-+    remaining: usize,
-+    digest: blake3::Hasher,
-+    sealed: bool,
-+}
-+
-+impl<R: Read> Read for ChunkReader<'_, R> {
-+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-+        if output.is_empty() || self.sealed { return Ok(0); }
-+        if self.remaining == 0 {
-+            let mut count = [0; 4];
-+            self.wire.read_exact(&mut count)?;
-+            self.remaining = u32::from_be_bytes(count) as usize;
-+            if self.remaining > CHUNK {
-+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Check report chunk length"));
-+            }
-+            if self.remaining == 0 {
-+                let mut expected = [0; 32];
-+                self.wire.read_exact(&mut expected)?;
-+                if self.digest.finalize().as_bytes() != &expected {
-+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Check report digest mismatch"));
-+                }
-+                self.sealed = true;
-+                return Ok(0);
-+            }
-+        }
-+        let take = self.remaining.min(output.len());
-+        self.wire.read_exact(&mut output[..take])?;
-+        self.digest.update(&output[..take]);
-+        self.remaining -= take;
-+        Ok(take)
-+    }
++    wosy_protocol::installed_owner_wire::read_payload(wire)
 +}
 +
 +#[cfg(test)]
@@ -6162,10 +6092,10 @@ index ae9c58c..8fadf20 100644
 +the policy never deletes the filesystem executable or changes the program.
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..ea5345d
+index 0000000..8f8e962
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2070 @@
+@@ -0,0 +1,2061 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6262,7 +6192,7 @@ index 0000000..ea5345d
 +
 +    #[derive(serde::Serialize)]
 +    struct SelectedCheck<'a> {
-+        version: u16,
++        version: u8,
 +        root: &'a Path,
 +        target: Option<&'a str>,
 +        profile: &'a str,
@@ -6320,9 +6250,6 @@ index 0000000..ea5345d
 +            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(prepared)
 +        }).map_err(|e| error(&e.to_string()))?;
 +    }
-+    let mut payload = serde_json::to_vec(&SelectedCheck { version: 10, root: &root, target, profile, demand, provider_blake3 })
-+        .map_err(|e| error(&e.to_string()))?;
-+    payload.push(b'\n');
 +    let (mut channel, mut child) = if retained_owner_selected() {
 +        #[cfg(any(feature = "installed-retained-owner", feature = "installed-cache-fixture"))]
 +        {
@@ -6339,45 +6266,41 @@ index 0000000..ea5345d
 +            .spawn().map_err(|e| error(&e.to_string()))?;
 +        (channel, Some(child))
 +    };
++    let mut inbox = std::io::BufReader::new(channel.try_clone().map_err(|e| error(&e.to_string()))?);
 +    let mut waiting_for_selection=false;
 +    let handshake=(|| -> Result<u8,String> {
-+        channel.write_all(&payload).map_err(|e| error(&e.to_string()))?;
-+        canonical_exchange(&root,target,profile,demand,&mut channel,&mut waiting_for_selection,typed)
++        wosy_protocol::installed_owner_wire::write_control(&mut channel, &SelectedCheck { version: wosy_protocol::installed_owner_wire::VERSION, root: &root, target, profile, demand, provider_blake3 }).map_err(|e| error(&e.to_string()))?;
++        canonical_exchange(&root,target,profile,demand,&mut channel,&mut inbox,&mut waiting_for_selection,typed)
 +    })();
 +    if handshake.is_err() {
-+        if waiting_for_selection { let _=channel.write_all(b"\"cancel\"\n"); }
-+        drop(channel);
++        if waiting_for_selection { let _=wosy_protocol::installed_owner_wire::write_payload(&mut channel, &"cancel"); }
++        drop((channel, inbox));
 +        if let Some(child) = &mut child { let _ = child.wait(); }
 +        return handshake;
 +    }
 +    if let Some(child) = &mut child {
-+        drop(channel);
++        drop((channel, inbox));
 +        let status = child.wait().map_err(|e| error(&e.to_string()))?;
 +        if !status.success(){return Err(error("companion did not finish the canonical exchange"));}
 +    } else {
-+        use std::io::BufRead;
-+        let mut receipt = String::new();
-+        std::io::BufReader::new(channel).read_line(&mut receipt).map_err(|e| error(&e.to_string()))?;
-+        if receipt != "\"finished\"\n" { return Err(error("retained daemon did not finish the canonical exchange")); }
++        let receipt: String = wosy_protocol::installed_owner_wire::read_payload(&mut inbox)
++            .map_err(|e| error(&e.to_string()))?;
++        if receipt != "finished" { return Err(error("retained daemon did not finish the canonical exchange")); }
 +    }
 +    handshake
 +}
 +
 +
 +#[cfg(target_os="linux")]
-+fn canonical_exchange(root:&std::path::Path,target:Option<&str>,profile:&str,demand:CheckDemand,channel:&mut std::os::unix::net::UnixStream,waiting_for_selection:&mut bool, mut typed: Vec<wosy_protocol::TypedCheckInputAuthority>)->Result<u8,String> {
++fn canonical_exchange(root:&std::path::Path,target:Option<&str>,profile:&str,demand:CheckDemand,channel:&mut std::os::unix::net::UnixStream,mut inbox:&mut std::io::BufReader<std::os::unix::net::UnixStream>,waiting_for_selection:&mut bool, mut typed: Vec<wosy_protocol::TypedCheckInputAuthority>)->Result<u8,String> {
 +    use std::io::{BufRead,Write};
 +    use crate::{configured_check as cfg,ProjectConfiguration};
-+    fn send(w:&mut impl Write,v:&impl serde::Serialize)->Result<(),String>{
-+        serde_json::to_writer(&mut *w,v).map_err(|e|e.to_string())?;
-+        w.write_all(b"\n").and_then(|_|w.flush()).map_err(|e|e.to_string())
++    fn send(w: &mut impl Write, v: &impl serde::Serialize) -> Result<(), String> {
++        wosy_protocol::installed_owner_wire::write_payload(w, v).map_err(|e|e.to_string())
 +    }
-+    fn read<T:serde::de::DeserializeOwned>(r:&mut impl BufRead)->Result<T,String>{
-+        let mut buf=Vec::new();
-+        if r.read_until(b'\n',&mut buf).map_err(|e|e.to_string())?==0{return Err("installed Check owner closed the exchange".into())}
-+        serde_json::from_slice(&buf).map_err(|e|e.to_string())
++    fn read<T: serde::de::DeserializeOwned>(r: &mut impl BufRead) -> Result<T, String> {
++        wosy_protocol::installed_owner_wire::read_payload(r).map_err(|e|e.to_string())
 +    }
-+    let mut inbox=std::io::BufReader::new(channel.try_clone().map_err(|e|e.to_string())?);
 +    if read::<String>(&mut inbox)?!="ready"{return Err("Check owner failed to acquire custody".into())}
 +    *waiting_for_selection=true;
 +    let (config, manifest, dependencies) = if demand.dependencies {
@@ -6573,7 +6496,7 @@ index 0000000..ea5345d
 +                comments: &fresh.comments,
 +            }).unwrap();
 +            assert_eq!(read::<serde_json::Value>(&mut reader).unwrap()["op"], "retained");
-+            client.write_all(b"{\"op\":\"commit\"}\n").unwrap();
++            send(&mut client, &serde_json::json!({"op": "commit"})).unwrap();
 +            assert_eq!(read::<serde_json::Value>(&mut reader).unwrap()["op"], "committed");
 +            task.join().unwrap();
 +        });
@@ -6590,7 +6513,8 @@ index 0000000..ea5345d
 +                    demand, image, store, worker, &mut reader, &mut server)).unwrap();
 +            });
 +            let demand = CheckDemand { main_flow_only: false, limit: None, dependencies: false };
-+            assert_eq!(canonical_exchange(project, Some("app"), "dev", demand, &mut client, &mut false, Vec::new()),Ok(0));
++            let mut inbox = BufReader::new(client.try_clone().unwrap());
++            assert_eq!(canonical_exchange(project, Some("app"), "dev", demand, &mut client, &mut inbox, &mut false, Vec::new()),Ok(0));
 +            task.join().unwrap();
 +        });
 +    }
@@ -8199,13 +8123,13 @@ index 0000000..ea5345d
 +#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +fn semantic_channel(operation: &str, root: &std::path::Path, target: Option<&str>, profile: &str)
 +    -> Result<(std::os::unix::net::UnixStream, std::time::Duration), Box<dyn std::error::Error + Send + Sync>> {
-+    use std::{fs::File, io::{BufRead, BufReader, Read, Write}, path::Path, time::Duration};
++    use std::{fs::File, io::BufReader, path::Path, time::Duration};
 +    use serde::Serialize;
 +    if !retained_owner_selected() { return Err("cache pinning requires the installed retained compiler daemon".into()); }
 +    #[derive(Serialize)]
 +    struct Begin<'a> {
 +        operation: &'a str,
-+        version: u16,
++        version: u8,
 +        root: &'a Path,
 +        target: Option<&'a str>,
 +        profile: &'a str,
@@ -8219,17 +8143,14 @@ index 0000000..ea5345d
 +    wire.set_read_timeout(Some(lifetime))?;
 +    wire.set_write_timeout(Some(lifetime))?;
 +    let provider = blake3::Hasher::new().update_reader(&mut File::open("/proc/self/exe")?)?.finalize();
-+    serde_json::to_writer(&mut wire, &Begin {
-+        operation, version: 9, root, target, profile,
++    wosy_protocol::installed_owner_wire::write_control(&mut wire, &Begin {
++        operation, version: wosy_protocol::installed_owner_wire::VERSION, root, target, profile,
 +        demand: CheckDemand { main_flow_only: false, limit: None, dependencies: false },
 +        provider_blake3: provider.to_hex().to_string(),
 +    })?;
-+    wire.write_all(b"\n")?;
-+    wire.flush()?;
 +    let mut reader = BufReader::new(wire.try_clone()?);
-+    let mut ready = Vec::new();
-+    (&mut reader).take(128).read_until(b'\n', &mut ready)?;
-+    if serde_json::from_slice::<String>(&ready)? != "ready" || !reader.buffer().is_empty() {
++    let ready: String = wosy_protocol::installed_owner_wire::read_payload(&mut reader)?;
++    if ready != "ready" || !reader.buffer().is_empty() {
 +        return Err("installed compiler daemon refused semantic pin activation".into());
 +    }
 +    drop(reader);
@@ -9932,7 +9853,7 @@ index 9974f86..601602f 100644
      #[cfg(target_os = "linux")]
      fn failed_snapshot_serialization_preserves_existing_publication() {
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..50f2c61 100644
+index 17d97ab..92ca4d5 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,69 @@
@@ -9974,7 +9895,8 @@ index 17d97ab..50f2c61 100644
  #[cfg(target_os = "linux")]
  mod linux {
      use serde::Deserialize;
-     use std::{fs::File, io::{self, Read}, os::unix::{fs::MetadataExt, net::UnixStream},
+-    use std::{fs::File, io::{self, Read}, os::unix::{fs::MetadataExt, net::UnixStream},
++    use std::{fs::File, io, os::unix::{fs::MetadataExt, net::UnixStream},
          path::PathBuf, process::ExitCode, time::Duration};
 +    #[derive(Clone, Copy, Default, Deserialize)]
 +    #[serde(rename_all = "snake_case")]
@@ -10012,17 +9934,21 @@ index 17d97ab..50f2c61 100644
          }
          let own = std::env::current_exe()?;
          let libexec = own.parent().ok_or("missing Check owner installation directory")?;
-@@ -51,7 +84,8 @@ mod linux {
-         std::io::BufRead::read_until(&mut (&mut reader).take(32769),b'\n',&mut bytes)?;
-         if bytes.len() > 32768 { return Err("oversized Check owner request".into()); }
-         let request: Request = serde_json::from_slice(&bytes)?;
+@@ -47,11 +80,8 @@ mod linux {
+         }
+         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+         let mut reader=std::io::BufReader::new(socket.try_clone()?);
+-        let mut bytes=Vec::new();
+-        std::io::BufRead::read_until(&mut (&mut reader).take(32769),b'\n',&mut bytes)?;
+-        if bytes.len() > 32768 { return Err("oversized Check owner request".into()); }
+-        let request: Request = serde_json::from_slice(&bytes)?;
 -        if request.version != 4 || (!request.demand.main_flow_only && request.demand.limit.is_none())
-+        let version = if matches!(request.operation, Operation::Check) { 10 } else { 9 };
-+        if request.version != version
++        let request: Request = wosy_protocol::installed_owner_wire::read_control(&mut reader)?;
++        if request.version != wosy_protocol::installed_owner_wire::VERSION
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +97,242 @@ mod linux {
+@@ -63,10 +93,242 @@ mod linux {
          let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
@@ -11066,13 +10992,13 @@ index 0000000..bc4b17b
 +}
 diff --git b/crates/wosy-cli/src/retained_authored_client.rs b/crates/wosy-cli/src/retained_authored_client.rs
 new file mode 100644
-index 0000000..0c55802
+index 0000000..2d49359
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_authored_client.rs
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,149 @@
 +use std::{
 +    fs::File,
-+    io::{BufRead, BufReader, Write},
++    io::{BufRead, BufReader},
 +    os::unix::net::UnixStream,
 +    path::{Path, PathBuf},
 +};
@@ -11118,15 +11044,10 @@ index 0000000..0c55802
 +}
 +
 +fn write(out: &mut UnixStream, value: &impl Serialize) -> Result<(), String> {
-+    serde_json::to_writer(&mut *out, value).map_err(|e|e.to_string())?;
-+    out.write_all(b"\n").and_then(|_|out.flush()).map_err(|e|e.to_string())
++    wosy_protocol::installed_owner_wire::write_payload(out, value).map_err(|e|e.to_string())
 +}
 +fn read<T: serde::de::DeserializeOwned>(input: &mut impl BufRead) -> Result<T, String> {
-+    let mut frame = Vec::new();
-+    if input.read_until(b'\n', &mut frame).map_err(|e|e.to_string())? == 0 {
-+        return Err("retained daemon closed the authored exchange".into());
-+    }
-+    serde_json::from_slice(&frame).map_err(|e|e.to_string())
++    wosy_protocol::installed_owner_wire::read_payload(input).map_err(|e|e.to_string())
 +}
 +
 +type Wire = (UnixStream, BufReader<UnixStream>);
@@ -11135,7 +11056,7 @@ index 0000000..0c55802
 +    #[derive(Serialize)]
 +    struct Begin<'a> {
 +        operation: &'static str,
-+        version: u16,
++        version: u8,
 +        root: &'a Path,
 +        target: Option<&'a str>,
 +        profile: &'a str,
@@ -11148,11 +11069,11 @@ index 0000000..0c55802
 +    let mut input = BufReader::new(channel.try_clone().map_err(|e|e.to_string())?);
 +    let mut current = File::open("/proc/self/exe").map_err(|e|e.to_string())?;
 +    let image = blake3::Hasher::new().update_reader(&mut current).map_err(|e|e.to_string())?.finalize();
-+    write(&mut channel, &Begin {
-+        operation, version: 9, root, target, profile: "",
++    wosy_protocol::installed_owner_wire::write_control(&mut channel, &Begin {
++        operation, version: wosy_protocol::installed_owner_wire::VERSION, root, target, profile: "",
 +        demand: super::CheckDemand { main_flow_only: false, limit: None, dependencies: false },
 +        provider_blake3: image.to_hex().to_string(),
-+    })?;
++    }).map_err(|e|e.to_string())?;
 +    if read::<String>(&mut input)? != "ready" { return Err("retained daemon is not ready for authored access".into()); }
 +    Ok((channel, input))
 +}
@@ -11583,10 +11504,10 @@ index 0000000..3d7a8ce
 +}
 diff --git b/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..1bffa29
+index 0000000..98d6ea7
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,583 @@
+@@ -0,0 +1,580 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -11649,7 +11570,7 @@ index 0000000..1bffa29
 +    operation_sequence: u64, mode: BuildCommand<'_>,
 +) -> Result<tokio::net::UnixStream> {
 +    use serde::Serialize;
-+    use std::io::{BufRead, BufReader, Write};
++    use std::io::BufReader;
 +    #[derive(Serialize)]
 +    struct Activation<'a> {
 +        source_root: wosy_protocol::NodeId,
@@ -11663,7 +11584,7 @@ index 0000000..1bffa29
 +    #[derive(Serialize)]
 +    struct Begin<'a> {
 +        operation: &'static str,
-+        version: u16,
++        version: u8,
 +        root: &'a str,
 +        target: Option<&'a str>,
 +        profile: &'a str,
@@ -11676,7 +11597,7 @@ index 0000000..1bffa29
 +    channel.set_write_timeout(Some(lifetime))?;
 +    let mut image = File::open("/proc/self/exe")?;
 +    let provider_blake3 = blake3::Hasher::new().update_reader(&mut image)?.finalize().to_hex().to_string();
-+    serde_json::to_writer(&mut channel, &Begin {
++    wosy_protocol::installed_owner_wire::write_control(&mut channel, &Begin {
 +        operation: match mode {
 +            BuildCommand::PrepareDelta => "prepare_build_delta",
 +            BuildCommand::Replay => "replay_build_source",
@@ -11686,7 +11607,7 @@ index 0000000..1bffa29
 +            BuildCommand::TypedInputs { .. } => "typed_comptime_inputs",
 +            BuildCommand::TypedCheckPreparation { .. } => "typed_check_preparation",
 +        },
-+        version: 9, root: &selected.project, target: Some(&selected.target), profile,
++        version: wosy_protocol::installed_owner_wire::VERSION, root: &selected.project, target: Some(&selected.target), profile,
 +        demand: super::CheckDemand { main_flow_only: false, limit: None, dependencies: false },
 +        provider_blake3,
 +        selected_build: Activation {
@@ -11702,12 +11623,9 @@ index 0000000..1bffa29
 +            },
 +        },
 +    })?;
-+    channel.write_all(b"\n")?;
-+    channel.flush()?;
 +    let mut reader = BufReader::new(&channel);
-+    let mut ready = String::new();
-+    reader.read_line(&mut ready)?;
-+    if ready != "\"ready\"\n" || !reader.buffer().is_empty() {
++    let ready: String = wosy_protocol::installed_owner_wire::read_payload(&mut reader)?;
++    if ready != "ready" || !reader.buffer().is_empty() {
 +        return Err("retained daemon did not admit the selected Build activation".into());
 +    }
 +    drop(reader);
@@ -34369,8 +34287,169 @@ index a7c2a89..ee68525 100644
 +        }
 +    }
 +}
+diff --git b/crates/wosy-protocol/src/installed_owner_wire.rs b/crates/wosy-protocol/src/installed_owner_wire.rs
+new file mode 100644
+index 0000000..81ed551
+--- /dev/null
++++ b/crates/wosy-protocol/src/installed_owner_wire.rs
+@@ -0,0 +1,155 @@
++//! Stable framing shared by the pinned installed compiler and its owner.
++//! Control commands are bounded independently from potentially large
++//! typed payloads. A payload consists of bounded length-prefixed chunks
++//! followed by a terminal digest, not a whole-line transport buffer.
++use serde::{de::DeserializeOwned, Serialize};
++use std::io::{self, Read, Write};
++
++const CHUNK: usize = super::main_flow_check::MAIN_FLOW_CHECK_CHUNK_BYTES;
++const CONTROL_BYTES: usize = 32768;
++pub const VERSION: u8 = 11;
++
++/// The small control envelope has the same admission limit as the prior
++/// owner request. Large authored packets do not use this function.
++pub fn write_control<W: Write, T: Serialize + ?Sized>(wire: &mut W, message: &T) -> io::Result<()> {
++    let bytes = serde_json::to_vec(message)?;
++    if bytes.len() > CONTROL_BYTES {
++        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized installed owner control frame"));
++    }
++    wire.write_all(&(bytes.len() as u32).to_be_bytes())?;
++    wire.write_all(&bytes)?;
++    wire.flush()
++}
++
++pub fn read_control<T: DeserializeOwned, R: Read>(wire: &mut R) -> io::Result<T> {
++    let mut count = [0; 4];
++    wire.read_exact(&mut count)?;
++    let len = u32::from_be_bytes(count) as usize;
++    if len == 0 || len > CONTROL_BYTES {
++        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid installed owner control length"));
++    }
++    let mut bytes = vec![0; len];
++    wire.read_exact(&mut bytes)?;
++    serde_json::from_slice(&bytes).map_err(Into::into)
++}
++
++pub fn write_payload<W: Write, T: Serialize + ?Sized>(wire: &mut W, message: &T) -> io::Result<()> {
++    let mut framed = ChunkWriter { wire, digest: blake3::Hasher::new(), bytes: Vec::new() };
++    serde_json::to_writer(&mut framed, message)?;
++    framed.flush_chunk()?;
++    framed.wire.write_all(&0u32.to_be_bytes())?;
++    framed.wire.write_all(framed.digest.finalize().as_bytes())?;
++    framed.wire.flush()
++}
++
++pub fn read_payload<T: DeserializeOwned, R: Read>(wire: &mut R) -> io::Result<T> {
++    let mut framed = ChunkReader { wire, remaining: 0, digest: blake3::Hasher::new(), sealed: false };
++    let message = serde_json::from_reader(&mut framed)?;
++    if !framed.sealed { return Err(io::Error::other("installed owner payload was not sealed")); }
++    Ok(message)
++}
++
++struct ChunkWriter<'a, W> {
++    wire: &'a mut W,
++    digest: blake3::Hasher,
++    bytes: Vec<u8>,
++}
++
++impl<W: Write> ChunkWriter<'_, W> {
++    fn flush_chunk(&mut self) -> io::Result<()> {
++        if self.bytes.is_empty() { return Ok(()); }
++        self.wire.write_all(&(self.bytes.len() as u32).to_be_bytes())?;
++        self.wire.write_all(&self.bytes)?;
++        self.digest.update(&self.bytes);
++        self.bytes.clear();
++        Ok(())
++    }
++}
++
++impl<W: Write> Write for ChunkWriter<'_, W> {
++    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
++        let used = input.len().min(CHUNK - self.bytes.len());
++        self.bytes.extend_from_slice(&input[..used]);
++        if self.bytes.len() == CHUNK { self.flush_chunk()?; }
++        Ok(used)
++    }
++
++    fn flush(&mut self) -> io::Result<()> { self.flush_chunk() }
++}
++
++struct ChunkReader<'a, R> {
++    wire: &'a mut R,
++    remaining: usize,
++    digest: blake3::Hasher,
++    sealed: bool,
++}
++
++impl<R: Read> Read for ChunkReader<'_, R> {
++    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
++        if output.is_empty() || self.sealed { return Ok(0); }
++        if self.remaining == 0 {
++            let mut count = [0; 4];
++            self.wire.read_exact(&mut count)?;
++            self.remaining = u32::from_be_bytes(count) as usize;
++            if self.remaining > CHUNK {
++                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid installed owner payload chunk length"));
++            }
++            if self.remaining == 0 {
++                let mut expected = [0; 32];
++                self.wire.read_exact(&mut expected)?;
++                if self.digest.finalize().as_bytes() != &expected {
++                    return Err(io::Error::new(io::ErrorKind::InvalidData, "installed owner payload digest mismatch"));
++                }
++                self.sealed = true;
++                return Ok(0);
++            }
++        }
++        let take = self.remaining.min(output.len());
++        self.wire.read_exact(&mut output[..take])?;
++        self.digest.update(&output[..take]);
++        self.remaining -= take;
++        Ok(take)
++    }
++}
++
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn control_framing_rejects_oversized_before_reading_and_does_not_steal_payload() {
++        let mut wire = Vec::new();
++        write_control(&mut wire, &["version", "11"]).unwrap();
++        write_control(&mut wire, "ready").unwrap();
++        wire.extend(b"not control");
++        let mut bytes = wire.as_slice();
++        assert_eq!(read_control::<Vec<String>, _>(&mut bytes).unwrap(), ["version", "11"]);
++        assert_eq!(read_control::<String, _>(&mut bytes).unwrap(), "ready");
++        assert_eq!(bytes, b"not control");
++        assert!(write_control(&mut Vec::new(), &"x".repeat(CONTROL_BYTES)).is_err());
++        let too_large = ((CONTROL_BYTES + 1) as u32).to_be_bytes();
++        let mut bytes = too_large.as_slice();
++        let error = read_control::<String, _>(&mut bytes).unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
++    }
++
++    #[test]
++    fn large_installed_payload_streams_and_requires_its_terminal_digest() {
++        let payload = vec!["content".repeat(CHUNK / 5), "separate".into()];
++        let mut wire = Vec::new();
++        write_payload(&mut wire, &payload).unwrap();
++        assert!(wire.len() > CHUNK);
++        let mut extra = wire.clone();
++        write_control(&mut extra, "ready").unwrap();
++        let mut bytes = extra.as_slice();
++        assert_eq!(read_payload::<Vec<String>, _>(&mut bytes).unwrap(), payload);
++        assert_eq!(read_control::<String, _>(&mut bytes).unwrap(), "ready");
++        assert!(bytes.is_empty());
++        for missing in [1, 32, CHUNK] {
++            assert!(read_payload::<Vec<String>, _>(&mut &wire[..wire.len() - missing]).is_err());
++        }
++        *wire.last_mut().unwrap() ^= 1;
++        assert!(read_payload::<Vec<String>, _>(&mut wire.as_slice()).is_err());
++    }
++}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..d7d6222 100644
+index acc34ef..8cb1593 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
 @@ -7,7 +7,8 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
@@ -34587,7 +34666,13 @@ index acc34ef..d7d6222 100644
  }
  
  /// A per-file provenance record; the canonical node IDs stay context-free.
-@@ -629,3 +722,18 @@ pub mod main_flow_check;
+@@ -624,8 +717,24 @@ impl FileEntry {
+     }
+ }
+ 
++pub mod installed_owner_wire;
+ pub mod main_flow_check;
+ 
  pub mod canonical_check_snapshot;
  
  pub mod canonical_check_value;
