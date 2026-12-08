@@ -421,3 +421,12 @@ Check completes without pretending it selected a new workspace snapshot. A
 later unopposed request can select the reusable result. The public-client
 fixture verifies both cases and proves that the competing Check did not
 create a writable project catalogue.
+
+Project scripts resolve built-in names first, then an explicit nested
+`[scripts]` declaration. They launch the ordinary CLI commands without a
+shell, with configured profiles, argument bindings and compile-time overrides.
+Independent steps launch together; a dependent waits for every prerequisite
+to succeed. Fixtures cover graph rejection, subcommands, failure propagation
+and Check reports anchored under the script's configured output directory.
+The base-language scaffold includes `wosy start`, not the later replay or
+high-language renderer workflows.

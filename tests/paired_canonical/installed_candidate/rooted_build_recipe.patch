@@ -4082,6 +4082,67 @@ index 648189b..d80a7e5 100644
 +    result
 +}
 +
+diff --git a/crates/wosy-cli/src/check_file_publication.rs b/crates/wosy-cli/src/check_file_publication.rs
+index cf8647d..7382c1a 100644
+--- a/crates/wosy-cli/src/check_file_publication.rs
++++ b/crates/wosy-cli/src/check_file_publication.rs
+@@ -36,6 +36,16 @@ fn open_directory(parent: impl AsFd, name: &str, create: bool) -> io::Result<Own
+ 
+ impl PreparedFiles {
+     pub(super) fn new(root: &Path, requests: &[(&Path, &[u8])]) -> io::Result<Self> {
++        let output = std::env::var_os(wosy_cli::SCRIPT_OUTPUT_DIR)
++            .map(std::path::PathBuf::from).unwrap_or_else(|| "check".into());
++        Self::new_in(root, &output, requests)
++    }
++
++    fn new_in(root: &Path, output_path: &Path, requests: &[(&Path, &[u8])]) -> io::Result<Self> {
++        if output_path.as_os_str().is_empty()
++            || !output_path.components().all(|component| matches!(component, std::path::Component::Normal(_))) {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Check output must stay inside the project output directory"));
++        }
+         let project = fs::openat2(fs::CWD, root, directory_flags(), Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
+         let proc_root = fs::openat2(fs::CWD, "/proc", directory_flags(), Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
+         if fs::fstatfs(&proc_root)?.f_type != fs::PROC_SUPER_MAGIC {
+@@ -45,7 +55,12 @@ impl PreparedFiles {
+         let process_fds = open_directory(&process, "fd", false)?;
+         let state = open_directory(&project, ".wosy", true)?;
+         let output = open_directory(&state, "outputs", true)?;
+-        let destination = open_directory(&output, "check", true)?;
++        let mut destination = output;
++        for component in output_path.components() {
++            let std::path::Component::Normal(name) = component else { unreachable!("validated output path") };
++            let name = name.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Check output path must be UTF-8"))?;
++            destination = open_directory(&destination, name, true)?;
++        }
+         for (name, _) in requests {
+             match fs::statat(&destination, *name, AtFlags::SYMLINK_NOFOLLOW) {
+                 Err(Errno::NOENT) => {}
+@@ -72,3 +87,25 @@ impl PreparedFiles {
+         ).map_err(|error| io::Error::new(io::Error::from(error).kind(), format!("{}: {}", request.display(), io::Error::from(error))))
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn script_check_output_stays_in_its_declared_report_directory() {
++    let scratch = std::env::temp_dir().join(format!("wosy-script-output-{}-{}", std::process::id(),
++        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
++    std::fs::create_dir(&scratch).unwrap();
++    let root = scratch.as_path();
++    let relative = Path::new("types/captures");
++    let name = Path::new("state.json");
++    let requests = [(name, b"{}" as &[u8])];
++    let files = PreparedFiles::new_in(root, relative, &requests).unwrap();
++    files.publish(&files.payloads[0], name).unwrap();
++    assert_eq!(std::fs::read(root.join(".wosy/outputs").join(relative).join(name)).unwrap(), b"{}");
++    assert!(!root.join(".wosy/outputs/check").exists());
++    assert!(PreparedFiles::new_in(root, Path::new("../escape"), &requests).is_err());
++    std::os::unix::fs::symlink(root, root.join(".wosy/outputs/redirected")).unwrap();
++    assert!(PreparedFiles::new_in(root, Path::new("redirected/unrelated"), &requests).is_err());
++    assert!(!root.join("unrelated").exists());
++    drop(files);
++    std::fs::remove_dir_all(root).unwrap();
++}
 diff --git a/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs b/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs
 index f3583a2..91bd971 100644
 --- a/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs
@@ -8798,7 +8859,7 @@ index 0000000..fda738d
 +    }
 +}
 diff --git a/crates/wosy-cli/src/lib.rs b/crates/wosy-cli/src/lib.rs
-index d9d73f3..f600bcc 100644
+index d9d73f3..2f5f5d5 100644
 --- a/crates/wosy-cli/src/lib.rs
 +++ b/crates/wosy-cli/src/lib.rs
 @@ -1,3 +1,5 @@
@@ -8807,7 +8868,7 @@ index d9d73f3..f600bcc 100644
  pub mod artifact_inputs;
  pub mod comptime_fragment;
  pub mod diagnostic_output;
-@@ -10,3 +12,39 @@ pub mod source_state;
+@@ -10,3 +12,42 @@ pub mod source_state;
  pub mod artifact_reuse;
  
  pub mod local_build_daemon;
@@ -8847,6 +8908,9 @@ index d9d73f3..f600bcc 100644
 +#[cfg(target_os = "linux")]
 +#[doc(hidden)]
 +pub mod semantic_check_owner;
++
++#[doc(hidden)]
++pub const SCRIPT_OUTPUT_DIR: &str = "WOSY_SCRIPT_OUTPUT_DIR";
 diff --git a/crates/wosy-cli/src/local_build_daemon/owned_child.rs b/crates/wosy-cli/src/local_build_daemon/owned_child.rs
 index 9983f23..a2ef748 100644
 --- a/crates/wosy-cli/src/local_build_daemon/owned_child.rs
@@ -9081,10 +9145,16 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..c74d352 100644
+index 9974f86..79bd7c6 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
-@@ -14,8 +14,6 @@ use std::io::{BufWriter, Write};
+@@ -1,3 +1,5 @@
++#[cfg(all(target_os = "linux", feature = "internal-checker"))]
++use std::ffi::OsString;
+ use clap::{Parser, Subcommand};
+ use codespan_reporting::diagnostic::{Diagnostic as Report, Label};
+ use codespan_reporting::files::SimpleFiles;
+@@ -14,8 +16,6 @@ use std::io::{BufWriter, Write};
  #[cfg(target_os = "linux")]
  use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
  use std::process::ExitCode;
@@ -9093,7 +9163,7 @@ index 9974f86..c74d352 100644
  use wosy_compiler::{
      analyze_scalar_build, emit_scalar_build_project_artifact_llvm,
      emit_scalar_build_single_module_artifact_llvm, emit_scalar_build_wasm_root_exports_artifact_llvm,
-@@ -24,9 +22,11 @@ use wosy_compiler::{
+@@ -24,9 +24,11 @@ use wosy_compiler::{
  };
  #[cfg(feature = "internal-checker")]
  use wosy_compiler::{ScalarCheckerScope, ScalarNamespaceBinding};
@@ -9106,7 +9176,7 @@ index 9974f86..c74d352 100644
      ProjectConfiguration, ProjectContext, SourceIdentity as ProjectSourceIdentity,
      SourceObservation,
  };
-@@ -34,6 +34,17 @@ use wosy_project::{
+@@ -34,6 +36,17 @@ use wosy_project::{
  use wosy_compiler::parse_source;
  use wosy_syntax::SourceIdentity;
  
@@ -9124,7 +9194,7 @@ index 9974f86..c74d352 100644
  #[derive(Parser)]
  #[command(name = "wosy")]
  struct Arguments {
-@@ -45,11 +56,19 @@ struct Arguments {
+@@ -45,11 +58,19 @@ struct Arguments {
  enum Command {
      /// Create a base-language project in the current directory
      Init,
@@ -9144,7 +9214,7 @@ index 9974f86..c74d352 100644
      Parse {
          target: Option<String>,
      },
-@@ -57,6 +76,8 @@ enum Command {
+@@ -57,6 +78,8 @@ enum Command {
          target: Option<String>,
          #[arg(long, default_value = "dev")]
          profile: String,
@@ -9153,7 +9223,7 @@ index 9974f86..c74d352 100644
      },
      /// Check the selected target and unused functions in the current package
      #[cfg(feature = "internal-checker")]
-@@ -65,6 +86,8 @@ enum Command {
+@@ -65,6 +88,8 @@ enum Command {
          target: Option<String>,
          #[arg(long, default_value = "dev")]
          profile: String,
@@ -9162,10 +9232,15 @@ index 9974f86..c74d352 100644
          #[arg(long, help = "Check only the selected target's main flow")]
          main_flow_only: bool,
          #[arg(long, help = "Check the current package (the default scope)")]
-@@ -88,6 +111,31 @@ enum Command {
+@@ -86,6 +111,34 @@ enum Command {
+         #[arg(trailing_var_arg = true)]
+         arguments: Vec<String>,
      },
- }
- 
++    #[cfg(all(target_os = "linux", feature = "internal-checker"))]
++    #[command(external_subcommand)]
++    Script(Vec<OsString>),
++}
++
 +#[cfg(target_os = "linux")]
 +#[derive(Subcommand)]
 +enum CacheCommand {
@@ -9189,12 +9264,10 @@ index 9974f86..c74d352 100644
 +        language_version: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()).hex(),
 +        lowering_rules: &[],
 +    }
-+}
-+
+ }
+ 
  #[derive(Subcommand)]
- enum DepCommand {
-     /// Add a local package or resolve and lock a Git package
-@@ -105,11 +153,15 @@ enum DepCommand {
+@@ -105,11 +158,15 @@ enum DepCommand {
  }
  
  fn main() -> ExitCode {
@@ -9211,7 +9284,7 @@ index 9974f86..c74d352 100644
          {
              Ok(()) => ExitCode::SUCCESS,
              Err(error) => {
-@@ -117,6 +169,14 @@ fn main() -> ExitCode {
+@@ -117,6 +174,14 @@ fn main() -> ExitCode {
                  ExitCode::from(1)
              }
          },
@@ -9226,7 +9299,7 @@ index 9974f86..c74d352 100644
          Command::Dep { command } => {
              let result = match command {
                  DepCommand::Add { source, path } => dep_command(|root| {
-@@ -134,6 +194,14 @@ fn main() -> ExitCode {
+@@ -134,6 +199,14 @@ fn main() -> ExitCode {
                  }
              }
          }
@@ -9241,7 +9314,7 @@ index 9974f86..c74d352 100644
          Command::Parse { target } => match parse_command(target.as_deref()) {
              Ok(valid) => {
                  if valid {
-@@ -147,7 +215,8 @@ fn main() -> ExitCode {
+@@ -147,7 +220,8 @@ fn main() -> ExitCode {
                  ExitCode::from(1)
              }
          },
@@ -9251,7 +9324,7 @@ index 9974f86..c74d352 100644
              Ok(()) => ExitCode::SUCCESS,
              Err(error) => {
                  eprintln!("wosy: {error}");
-@@ -157,7 +226,7 @@ fn main() -> ExitCode {
+@@ -157,7 +231,7 @@ fn main() -> ExitCode {
          #[cfg(feature = "internal-checker")]
          Command::Check {
              target, profile, main_flow_only, dependencies,
@@ -9260,7 +9333,7 @@ index 9974f86..c74d352 100644
              ..
          } => {
              // Clap rejects both scope flags. An omitted scope is exactly the explicit package scope.
-@@ -166,15 +235,21 @@ fn main() -> ExitCode {
+@@ -166,15 +240,21 @@ fn main() -> ExitCode {
              } else {
                  ScalarCheckerScope::CurrentPackage
              };
@@ -9287,7 +9360,19 @@ index 9974f86..c74d352 100644
                  check_and_publish(scope, dependencies, Some(limit), |root| {
                      let load = if dependencies {
                          configured_check::check_targets_with_private_authored_limit
-@@ -220,7 +295,7 @@ fn dep_command(action: impl FnOnce(&std::path::Path) -> Result<(), String>) -> R
+@@ -208,6 +288,11 @@ fn main() -> ExitCode {
+                 ExitCode::from(1)
+             }
+         },
++        #[cfg(all(target_os = "linux", feature = "internal-checker"))]
++        Command::Script(arguments) => match project_scripts::run(arguments) {
++            Ok(code) => ExitCode::from(code),
++            Err(error) => { eprintln!("wosy: {error}"); ExitCode::from(2) }
++        },
+     }
+ }
+ 
+@@ -220,7 +305,7 @@ fn dep_command(action: impl FnOnce(&std::path::Path) -> Result<(), String>) -> R
  fn parse_command(target: Option<&str>) -> Result<bool, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
@@ -9296,7 +9381,7 @@ index 9974f86..c74d352 100644
      let source_path = project.source_path();
      let text = fs::read_to_string(&source_path)
          .map_err(|error| format!("failed to read {}: {error}", source_path.display()))?;
-@@ -236,7 +311,24 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -236,7 +321,24 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
          relative,
          revision,
      );
@@ -9321,7 +9406,7 @@ index 9974f86..c74d352 100644
      persist_cst(
          &root,
          &fresh.result().source.revision,
-@@ -246,13 +338,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -246,13 +348,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
          result: fresh.into_result(),
          diagnostics,
      };
@@ -9336,7 +9421,7 @@ index 9974f86..c74d352 100644
      render_diagnostics(
          &output.result.text,
          &output.diagnostics,
-@@ -261,7 +347,122 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -261,7 +357,122 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
      Ok(output.diagnostics.is_empty())
  }
  
@@ -9460,7 +9545,7 @@ index 9974f86..c74d352 100644
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
      let (configuration, document) = ProjectConfiguration::load_with_manifest(&root)?;
-@@ -272,68 +473,74 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
+@@ -272,68 +483,74 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
      let target_layout = artifact_profile.target_layout().map(scalar_target_layout)?;
      let configuration_identity = project_configuration_identity(document.raw().as_bytes(), &configuration)?;
      drop(document);
@@ -9590,7 +9675,7 @@ index 9974f86..c74d352 100644
      Ok(())
  }
  
-@@ -365,62 +572,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
+@@ -365,62 +582,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
      Ok(writer.get_ref().identity.finalize().to_hex().to_string())
  }
  
@@ -9653,7 +9738,7 @@ index 9974f86..c74d352 100644
  fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Result<u8, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
-@@ -432,11 +583,81 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -432,11 +593,81 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
      drop(document);
      let manifest_path =
          artifact_manifest_path(&root, &target_name, profile, &target_profile.main_artifact);
@@ -9737,7 +9822,7 @@ index 9974f86..c74d352 100644
      let current_observations = manifest
          .source_observations
          .iter()
-@@ -473,16 +694,17 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -473,16 +704,17 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
          .runners
          .get(&artifact_profile.run_runner)
          .ok_or_else(|| format!("runner {} is missing", artifact_profile.run_runner))?;
@@ -9758,7 +9843,7 @@ index 9974f86..c74d352 100644
          || identity.llvm_identity != llvm_identity()
          || identity.builder_toolchain_identity != builder.toolchain_identity
      {
-@@ -494,13 +716,27 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -494,13 +726,27 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              manifest.executable.display()
          ));
      }
@@ -9793,7 +9878,7 @@ index 9974f86..c74d352 100644
  }
  
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -521,13 +757,36 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
+@@ -521,13 +767,38 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
  }
  
  mod canonical_loader;
@@ -9803,11 +9888,13 @@ index 9974f86..c74d352 100644
  #[cfg(feature = "internal-checker")]
  #[allow(dead_code)]
  mod configured_check;
- #[cfg(feature = "internal-checker")]
++#[cfg(all(target_os = "linux", feature = "internal-checker"))]
++mod project_scripts;
++#[cfg(feature = "internal-checker")]
 +mod configured_check_delivery;
 +#[cfg(all(target_os = "linux", feature = "internal-checker"))]
 +mod configured_check_delivery_wire;
-+#[cfg(feature = "internal-checker")]
+ #[cfg(feature = "internal-checker")]
  mod main_flow_provider;
  #[cfg(feature = "internal-checker")]
  mod installed_main_flow;
@@ -9830,7 +9917,7 @@ index 9974f86..c74d352 100644
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
  
-@@ -859,6 +1118,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +1130,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -9860,7 +9947,7 @@ index 9974f86..c74d352 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +1148,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +1160,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -9873,7 +9960,7 @@ index 9974f86..c74d352 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -941,75 +1227,7 @@ fn persist_fresh_cst(
+@@ -941,75 +1239,7 @@ fn persist_fresh_cst(
      root: &std::path::Path,
      fresh: &wosy_syntax::FreshParseResult,
  ) -> Result<(), String> {
@@ -9950,7 +10037,7 @@ index 9974f86..c74d352 100644
  }
  
  #[cfg(test)]
-@@ -1186,11 +1404,21 @@ fn check_and_publish(
+@@ -1186,11 +1416,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -9975,7 +10062,7 @@ index 9974f86..c74d352 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1428,7 @@ fn check_and_publish(
+@@ -1200,11 +1440,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -9988,7 +10075,7 @@ index 9974f86..c74d352 100644
  }
  
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1217,31 +1441,7 @@ fn publish_configured_check_receipts(
+@@ -1217,31 +1453,7 @@ fn publish_configured_check_receipts(
  }
  
  #[cfg(feature = "internal-checker")]
@@ -10021,7 +10108,7 @@ index 9974f86..c74d352 100644
  
  #[cfg(feature = "internal-checker")]
  fn publish_configured_check_receipts_with_limit(
-@@ -1307,378 +1507,6 @@ fn publish_configured_check_receipts_with_limit(
+@@ -1307,378 +1519,6 @@ fn publish_configured_check_receipts_with_limit(
      Ok(if authored_status != 0 { authored_status } else { u8::from(has_failure) })
  }
  
@@ -10400,7 +10487,7 @@ index 9974f86..c74d352 100644
  
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1624,11 @@ mod routing_observations {
+@@ -1796,6 +1636,11 @@ mod routing_observations {
  mod tests {
      use super::*;
  
@@ -10412,7 +10499,7 @@ index 9974f86..c74d352 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1722,33 @@ mod tests {
+@@ -1889,6 +1734,33 @@ mod tests {
          (project, configuration)
      }
  
@@ -10446,7 +10533,7 @@ index 9974f86..c74d352 100644
      fn compile_project_text(
          root: &std::path::Path,
          project: &ProjectContext,
-@@ -6054,6 +5914,33 @@ source_root = "src"
+@@ -6054,6 +5926,33 @@ source_root = "src"
          fs::remove_dir_all(root).unwrap();
      }
  
@@ -11523,6 +11610,420 @@ index df9c9fd..091f432 100644
          Ok(Some(SelectedOrdinarySource { state, acknowledged: source, cut: None,
              verified: Some(VerifiedCompilerPartition::from_comparison(compared, cut.as_ref())) }))
      })
+diff --git b/crates/wosy-cli/src/project_scripts.rs b/crates/wosy-cli/src/project_scripts.rs
+new file mode 100644
+index 0000000..1081ecc
+--- /dev/null
++++ b/crates/wosy-cli/src/project_scripts.rs
+@@ -0,0 +1,408 @@
++//! Project scripts schedule the existing compiler commands, not a second pipeline.
++use std::{
++    collections::{BTreeMap, BTreeSet},
++    ffi::OsString,
++    path::{Component, Path, PathBuf},
++    process::{Child, Command},
++};
++use toml_edit::{DocumentMut, Item, TableLike, Value};
++
++type Result<T> = std::result::Result<T, String>;
++const RESERVED: &[&str] = &["build", "cache", "check", "dep", "fmt", "help", "init",
++    "main-flow-provider", "parse", "references", "repl", "run"];
++
++#[derive(Debug)]
++struct Script {
++    output: PathBuf,
++    steps: Vec<Step>,
++    show_summary: bool,
++    show_diff: bool,
++    save_diff: bool,
++}
++
++#[derive(Debug)]
++struct Step {
++    id: String,
++    argv: Vec<String>,
++    after: Vec<usize>,
++}
++
++fn scalar(table: &dyn TableLike, key: &str) -> Result<Option<String>> {
++    table.get(key).map(|item| item.as_str().map(str::to_owned)
++        .ok_or_else(|| format!("{key} must be a string"))).transpose()
++}
++
++fn boolean(table: &dyn TableLike, key: &str) -> Result<Option<bool>> {
++    table.get(key).map(|item| item.as_bool()
++        .ok_or_else(|| format!("{key} must be a Boolean"))).transpose()
++}
++
++fn literal(value: &Value, name: &str) -> Result<String> {
++    if let Some(s) = value.as_str() { return Ok(s.to_owned()); }
++    if let Some(n) = value.as_integer() { return Ok(n.to_string()); }
++    if let Some(n) = value.as_float() { return Ok(n.to_string()); }
++    if let Some(b) = value.as_bool() { return Ok(b.to_string()); }
++    Err(format!("script compile-time parameter {name} must be a scalar"))
++}
++
++fn list(table: &dyn TableLike, key: &str) -> Result<Vec<String>> {
++    let Some(item) = table.get(key) else { return Ok(Vec::new()); };
++    item.as_array().ok_or_else(|| format!("step {key} must be an array"))?.iter()
++        .map(|value| value.as_str().map(str::to_owned).ok_or_else(|| format!("step {key} requires strings")))
++        .collect()
++}
++
++fn output_directory(raw: &str) -> Result<PathBuf> {
++    let path = Path::new(raw);
++    if raw.is_empty() || raw.as_bytes().contains(&0)
++        || !path.components().all(|part| matches!(part, Component::Normal(_))) {
++        return Err("script output_dir must stay inside .wosy/outputs".into());
++    }
++    Ok(path.to_path_buf())
++}
++
++fn expand(value: String, args: &BTreeMap<String, String>) -> Result<String> {
++    if let Some(name) = value.strip_prefix("$args.") {
++        return args.get(name).cloned().ok_or_else(|| format!("unknown script argument {name}"));
++    }
++    Ok(value)
++}
++
++fn table(item: &Item) -> Result<&dyn TableLike> {
++    item.as_table_like().ok_or_else(|| "project script configuration must be a table".into())
++}
++
++fn configure_script(text: &str, name: &str, argv: &[String], default_target: &str) -> Result<Script> {
++    let doc = text.parse::<DocumentMut>().map_err(|error| error.to_string())?;
++    let scripts = table(doc.get("scripts").ok_or("project declares no scripts")?)?;
++    if let Some((conflict, _)) = scripts.iter().find(|(name, _)| RESERVED.contains(name)) {
++        return Err(format!("script {conflict} conflicts with a built-in command"));
++    }
++    let mut selected = table(scripts.get(name).ok_or_else(|| format!("unknown command or project script {name}"))?)?;
++    let mut names = vec![name.to_owned()];
++    let mut rest = argv;
++    while let Some((next, following)) = rest.split_first() {
++        if next.starts_with('-') || matches!(next.as_str(), "default" | "steps" | "arguments") {
++            break;
++        }
++        let Some(child) = selected.get(next).and_then(Item::as_table_like) else { break; };
++        selected = child;
++        names.push(next.to_owned());
++        rest = following;
++    }
++    let body = selected.get("default").map(table).transpose()?.unwrap_or(selected);
++    let defaults = doc.get("outputs").map(table).transpose()?;
++    let choose = |key, fallback| -> Result<bool> {
++        if let Some(value) = boolean(selected, key)? { return Ok(value); }
++        Ok(defaults.map(|table| boolean(table, key)).transpose()?.flatten().unwrap_or(fallback))
++    };
++    let mut show_diff = choose("show_diff", false)?;
++    let mut save_diff = choose("save_diff", true)?;
++    let show_summary = choose("show_summary", true)?;
++    let argument_table = selected.get("arguments").map(table).transpose()?;
++    let mut declarations = Vec::new();
++    if let Some(arguments) = argument_table {
++        for (key, item) in arguments.iter() {
++            let argument = table(item)?;
++            if matches!(key, "show-diff" | "no-save-diff") || key.is_empty() || key.starts_with('-') {
++                return Err(format!("invalid script argument {key}"));
++            }
++            declarations.push((key, scalar(argument, "default")?, boolean(argument, "required")?.unwrap_or(false)));
++        }
++    }
++    let mut args = BTreeMap::new();
++    let mut end_options = false;
++    let mut iter = rest.iter();
++    while let Some(token) = iter.next() {
++        if !end_options && token == "--" { end_options = true; continue; }
++        if !end_options && token == "--show-diff" { show_diff = true; continue; }
++        if !end_options && token == "--no-save-diff" { save_diff = false; continue; }
++        let (key, value) = if !end_options && token.starts_with("--") {
++            let option = &token[2..];
++            let (key, value) = option.split_once('=').map_or((option, None), |(key, value)| (key, Some(value)));
++            if !declarations.iter().any(|(name, _, _)| *name == key) { return Err(format!("unknown script argument --{key}")); }
++            (key, value.or_else(|| iter.next().map(String::as_str)).ok_or_else(|| format!("missing value for --{key}"))?)
++        } else {
++            let key = declarations.iter().find(|(name, _, _)| !args.contains_key(*name))
++                .map(|(name, _, _)| *name).ok_or_else(|| format!("unexpected script argument {token}"))?;
++            (key, token.as_str())
++        };
++        if args.insert(key.to_owned(), value.to_owned()).is_some() { return Err(format!("script argument {key} was supplied twice")); }
++    }
++    for (key, default, required) in declarations {
++        if let Some(default) = default { args.entry(key.to_owned()).or_insert(default); }
++        if required && !args.contains_key(key) { return Err(format!("required script argument {key} is missing")); }
++    }
++    let raw_output = scalar(selected, "output_dir")?.unwrap_or_else(|| names.join("_"));
++    let output = output_directory(&raw_output)?;
++    let mut positions = BTreeMap::new();
++    let mut raw = Vec::new();
++    let items = body.get("steps").ok_or("project script has no steps")?
++        .as_array().ok_or("script steps must be an array of inline tables")?;
++    if items.is_empty() { return Err("project script has no steps".into()); }
++    for item in items.iter() {
++        let entry = item.as_inline_table().ok_or("script step must be an inline table")?;
++        let id = scalar(entry, "id")?.filter(|id| !id.is_empty()).ok_or("script step id is missing")?;
++        if let Some((unexpected, _)) = entry.iter().find(|(key, _)| !["id","command","profile","target","params","args","after"].contains(key)) {
++            return Err(format!("script step {id} has unknown field {unexpected}"));
++        }
++        if positions.insert(id.clone(), raw.len()).is_some() { return Err(format!("duplicate script step {id}")); }
++        let command = scalar(entry, "command")?.ok_or("script step command is missing")?;
++        let profile = scalar(entry, "profile")?.map(|v|expand(v,&args)).transpose()?;
++        let target = scalar(entry, "target")?.map(|v|expand(v,&args)).transpose()?;
++        let mut argv = vec![command.clone()];
++        let parameters = entry.get("params").map(|item| item.as_inline_table()
++            .ok_or("script step params must be an inline table")).transpose()?;
++        let arguments = list(entry, "args")?.into_iter().map(|v|expand(v,&args)).collect::<Result<Vec<_>>>()?;
++        match command.as_str() {
++            "build" | "check" | "run" | "parse" => {
++                if let Some(name) = target.or_else(|| (command=="run").then(|| default_target.into())) {
++                    if name.is_empty() || name.starts_with('-') { return Err(format!("step {id} has an invalid target")); }
++                    argv.push(name);
++                }
++                if let Some(profile) = profile {
++                    if command=="parse" { return Err(format!("step {id}: parse does not select a profile")); }
++                    argv.push(format!("--profile={profile}"));
++                }
++                if let Some(params) = parameters {
++                    if !matches!(command.as_str(), "build" | "check") { return Err(format!("step {id}: {command} does not accept compile-time parameters")); }
++                    for (name, value) in params.iter() {
++                        let value = expand(literal(value,name)?,&args)?;
++                        argv.push(format!("--param={name}={value}"));
++                    }
++                }
++                if command=="run" && !arguments.is_empty() { argv.push("--".into()); }
++                argv.extend(arguments);
++            }
++            "fmt" => {
++                if profile.is_some() || target.is_some() || parameters.is_some() { return Err(format!("step {id}: fmt takes only paths")); }
++                argv.extend(arguments);
++            }
++            _ => return Err(format!("unsupported compiler command {command} in step {id}")),
++        }
++        raw.push((id, argv, list(entry, "after")?));
++    }
++    let steps = raw.into_iter().map(|(id, argv, after)| {
++        let mut dependencies = BTreeSet::new();
++        for prerequisite in after {
++            let index = *positions.get(&prerequisite).ok_or_else(|| format!("step {id} depends on unknown step {prerequisite}"))?;
++            if !dependencies.insert(index) { return Err(format!("step {id} repeats prerequisite {prerequisite}")); }
++        }
++        Ok(Step { id, argv, after: dependencies.into_iter().collect() })
++    }).collect::<Result<Vec<_>>>()?;
++    let mut done = BTreeSet::new();
++    while done.len() < steps.len() {
++        let ready = steps.iter().enumerate().filter(|(index, step)| !done.contains(index)
++            && step.after.iter().all(|prerequisite| done.contains(prerequisite)))
++            .map(|(index,_)|index).collect::<Vec<_>>();
++        if ready.is_empty() { return Err("project script dependencies contain a cycle".into()); }
++        done.extend(ready);
++    }
++    Ok(Script { output, steps, show_summary, show_diff, save_diff })
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum State { Pending, Succeeded, Failed, Skipped }
++
++trait Job {
++    fn poll(&mut self) -> std::io::Result<Option<bool>>;
++}
++impl Job for Child {
++    fn poll(&mut self) -> std::io::Result<Option<bool>> {
++        match self.try_wait() {
++            Ok(status) => Ok(status.map(|value| value.success())),
++            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => Ok(None),
++            Err(error) => {
++                let _ = self.kill();
++                let _ = self.wait();
++                Err(error)
++            }
++        }
++    }
++}
++
++fn execute<J: Job>(script: &Script, mut launch: impl FnMut(&Step) -> Result<J>) -> Vec<(State, Option<String>)> {
++    let mut statuses = vec![(State::Pending, None); script.steps.len()];
++    let mut jobs: Vec<Option<J>> = (0..script.steps.len()).map(|_|None).collect();
++    while statuses.iter().any(|(status, _)| *status == State::Pending) {
++        for (index, step) in script.steps.iter().enumerate() {
++            if statuses[index].0 != State::Pending || jobs[index].is_some() { continue; }
++            if step.after.iter().any(|dep| matches!(statuses[*dep].0, State::Failed | State::Skipped)) {
++                statuses[index] = (State::Skipped, None);
++            } else if step.after.iter().all(|dep| statuses[*dep].0==State::Succeeded) {
++                match launch(step) {
++                    Ok(job)=> jobs[index]=Some(job),
++                    Err(error)=>statuses[index]=(State::Failed,Some(error)),
++                }
++            }
++        }
++        for (index, job) in jobs.iter_mut().enumerate() {
++            let Some(running) = job.as_mut() else { continue; };
++            statuses[index] = match running.poll() {
++                Ok(None) => continue,
++                Ok(Some(true))=> (State::Succeeded,None),
++                Ok(Some(false))=> (State::Failed,Some("compiler command failed".into())),
++                Err(error)=> (State::Failed,Some(error.to_string())),
++            };
++            job.take();
++        }
++        if jobs.iter().any(Option::is_some) { std::thread::sleep(std::time::Duration::from_millis(10)); }
++    }
++    statuses
++}
++
++fn emitted(root: &Path, relative: &Path) -> Result<BTreeMap<PathBuf, (u64, u64, i64, u64)>> {
++    use rustix::{fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags}, io::Errno};
++    use std::os::unix::ffi::OsStrExt;
++    let below = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
++    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
++    let project = fs::openat2(fs::CWD, root, directory, Mode::empty(), ResolveFlags::NO_SYMLINKS)
++        .map_err(|error| error.to_string())?;
++    let destination = Path::new(".wosy/outputs").join(relative);
++    let destination = match fs::openat2(&project, destination, directory, Mode::empty(), below) {
++        Ok(fd) => fd,
++        Err(Errno::NOENT) => return Ok(BTreeMap::new()),
++        Err(error) => return Err(format!("script output path cannot be inspected: {error}")),
++    };
++    let mut results = BTreeMap::new();
++    let mut folders = vec![(destination, PathBuf::new())];
++    while let Some((parent, path)) = folders.pop() {
++        let entries = Dir::read_from(&parent).map_err(|error| error.to_string())?;
++        for entry in entries {
++            let entry = entry.map_err(|error| error.to_string())?;
++            let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
++            if name == "." || name == ".." { continue; }
++            let opened = fs::openat2(&parent, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
++                Mode::empty(), below);
++            let entry = match opened {
++                Ok(entry) => entry,
++                Err(Errno::NOENT | Errno::LOOP | Errno::XDEV) => continue,
++                Err(error) => return Err(error.to_string()),
++            };
++            let info = fs::fstat(&entry).map_err(|error| error.to_string())?;
++            let kind = FileType::from_raw_mode(info.st_mode);
++            if kind == FileType::RegularFile && info.st_nlink == 1 {
++                results.insert(path.join(name), (info.st_dev, info.st_ino, info.st_ctime, info.st_ctime_nsec));
++            } else if kind == FileType::Directory {
++                let next = fs::openat2(&entry, ".", directory, Mode::empty(), below).map_err(|error|error.to_string())?;
++                folders.push((next,path.join(name)));
++            }
++        }
++    }
++    Ok(results)
++}
++
++pub(super) fn run(argv: Vec<OsString>) -> Result<u8> {
++    let args = argv.into_iter().map(|arg|arg.into_string().map_err(|_|"script arguments must be UTF-8".to_owned()))
++        .collect::<Result<Vec<_>>>()?;
++    let (name, rest) = args.split_first().ok_or("script name is missing")?;
++    let current = std::env::current_dir().map_err(|error|error.to_string())?;
++    let root = wosy_project::discover_root(&current)?;
++    let (project, manifest) = wosy_project::ProjectConfiguration::load_with_manifest(&root)?;
++    let default_target = project.resolve_target(None)?;
++    let script = configure_script(manifest.raw(), name, rest, &default_target)?;
++    let executable = std::env::current_exe().map_err(|error|error.to_string())?;
++    let before = emitted(&root, &script.output)?;
++    let outcomes = execute(&script, |step| {
++        Command::new(&executable).args(&step.argv).current_dir(&root)
++            .env(wosy_cli::SCRIPT_OUTPUT_DIR, &script.output)
++            .env("WOSY_SCRIPT_SHOW_DIFF", if script.show_diff { "1" } else { "0" })
++            .env("WOSY_SCRIPT_SAVE_DIFF", if script.save_diff { "1" } else { "0" })
++            .spawn().map_err(|error| error.to_string())
++    });
++    let after = emitted(&root, &script.output)?;
++    let mut files = 0;
++    for (path, hash) in after {
++        if before.get(&path) != Some(&hash) {
++            files += 1;
++            println!("{}", root.join(".wosy/outputs").join(&script.output).join(path).display());
++        }
++    }
++    let mut failed = false;
++    for (step, (state, why)) in script.steps.iter().zip(outcomes) {
++        if let Some(why) = why {
++            eprintln!("wosy: script step {}: {why}", step.id);
++        }
++        failed |= state == State::Failed;
++    }
++    if script.show_summary { println!("{files} file(s) emitted by {name}"); }
++    Ok(u8::from(failed))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use clap::Parser;
++    use std::{cell::RefCell, rc::Rc};
++
++    #[test]
++    fn nested_script_routes_arguments_and_effect_options() {
++        let text = r#"
++[scripts.start]
++output_dir = "fixtures/start"
++steps = [
++    { id = "build", command = "build", target = "app", profile = "$args.profile", params = { "std.test.mode" = "off", retries = 3 } },
++    { id = "run", command = "run", profile = "$args.profile", after = ["build"], args = ["--app", "$args.value"] },
++]
++[scripts.start.arguments.profile]
++default = "dev"
++[scripts.start.arguments.value]
++required = true
++[scripts.replay.read]
++output_dir = "recording"
++[scripts.replay.read.arguments.path]
++required = true
++[scripts.replay.read.default]
++steps = [{id = "run", command = "run", args = ["replay", "$args.path"]}]
++"#;
++        assert!(matches!(crate::Arguments::try_parse_from(["wosy", "replay", "read", "my recording.json"]).unwrap().command,
++            crate::Command::Script(tokens) if tokens == ["replay", "read", "my recording.json"]));
++        let args = ["--profile", "release", "--show-diff", "--no-save-diff", "--", "--argv"]
++            .map(str::to_owned);
++        let start = configure_script(text, "start", &args, "defaultapp").unwrap();
++        assert_eq!(start.output, Path::new("fixtures/start"));
++        assert!(start.show_diff && !start.save_diff);
++        assert_eq!(start.steps[0].argv,
++            ["build", "app", "--profile=release", "--param=std.test.mode=off", "--param=retries=3"]);
++        assert_eq!(start.steps[1].argv, ["run", "defaultapp", "--profile=release", "--", "--app", "--argv"]);
++        let path = ["read", "my recording.json"].map(str::to_owned);
++        let replay = configure_script(text, "replay", &path, "defaultapp").unwrap();
++        assert_eq!(replay.steps[0].argv, ["run", "defaultapp", "--", "replay", "my recording.json"]);
++        assert!(configure_script(&text.replace("fixtures/start", "../outside"), "start", &args, "app").is_err());
++        assert!(configure_script(&text.replace("[scripts.start]", "[scripts.build]"), "start", &args, "app").is_err());
++        assert!(configure_script(&text.replace("after = [\"build\"]", "after = [\"run\"]"), "start", &args, "app").is_err());
++    }
++
++    struct FakeJob {
++        name: String,
++        events: Rc<RefCell<Vec<String>>>,
++    }
++    impl Job for FakeJob {
++        fn poll(&mut self) -> std::io::Result<Option<bool>> {
++            self.events.borrow_mut().push(format!("done:{}",self.name));
++            Ok(Some(self.name != "failing"))
++        }
++    }
++
++    #[test]
++    fn script_starts_independent_steps_before_waiting_and_skips_only_failed_dependents() {
++        let txt = r#"
++[scripts.plan]
++steps = [
++ { id="build", command="build" }, { id="failing", command="check" },
++ { id="dependent", command="run", after=["failing"] },
++ { id="successful", command="run", after=["build"] },
++]
++"#;
++        let plan = configure_script(txt, "plan", &[], "app").unwrap();
++        let events = Rc::new(RefCell::new(Vec::new()));
++        let result = execute(&plan, |step| {
++            events.borrow_mut().push(format!("start:{}",step.id));
++            Ok(FakeJob { name: step.id.clone(), events: events.clone() })
++        });
++        assert_eq!(&*events.borrow(),
++            &["start:build","start:failing","done:build","done:failing","start:successful","done:successful"]);
++        assert_eq!(result.iter().map(|entry|entry.0).collect::<Vec<_>>(),
++            [State::Succeeded,State::Failed,State::Skipped,State::Succeeded]);
++    }
++}
 diff --git b/crates/wosy-cli/src/published_build_semantics.rs b/crates/wosy-cli/src/published_build_semantics.rs
 new file mode 100644
 index 0000000..bc4b17b
@@ -35169,7 +35670,7 @@ index 0000000..3adc092
 +                    str(stage / "entry.o"), str(stage / "evaluator.o"), "-o", str(module)],
 +                   check=True, env=environment)
 diff --git a/crates/wosy-project/src/packages/init_templates/project.toml b/crates/wosy-project/src/packages/init_templates/project.toml
-index 160a017..fbb1a04 100644
+index 160a017..bda5ca7 100644
 --- a/crates/wosy-project/src/packages/init_templates/project.toml
 +++ b/crates/wosy-project/src/packages/init_templates/project.toml
 @@ -17,6 +17,13 @@ toolchain_identity = "llvm-18.1.x"
@@ -35186,6 +35687,26 @@ index 160a017..fbb1a04 100644
  [runners.native]
  command = ["python3", "scripts/run-native"]
  
+@@ -47,3 +54,19 @@ main_artifact = "main"
+ 
+ [targets.app.profiles.wasm]
+ main_artifact = "main"
++
++[outputs]
++dir = ".wosy/outputs"
++show_summary = true
++show_diff = false
++save_diff = true
++
++[scripts.start]
++output_dir = "start"
++steps = [
++    { id = "build", command = "build", target = "app", profile = "$args.profile" },
++    { id = "run", command = "run", target = "app", profile = "$args.profile", after = ["build"] },
++]
++
++[scripts.start.arguments.profile]
++default = "dev"
 diff --git b/crates/wosy-project/src/packages/init_templates/run-comptime-wasi b/crates/wosy-project/src/packages/init_templates/run-comptime-wasi
 new file mode 100644
 index 0000000..7cc6492
