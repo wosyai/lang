@@ -1192,5 +1192,38 @@ Holder h =? { .cell = { .value = 3; }; .other = 6; };
 if (&h == null) { 0 } else { TAIL }
 """.replace("TAIL", tail)
             results.append(check(cli, target, name, source, (9, 9)))
+    composed_nominal = """
+Cell(Cell) keep_owner = fn(item) { item };
+Cell(u8, Cell) adjust_owner = fn(amount, item) {
+    item.value = item.value + amount;
+    item
+};
+"""
+    for target in ("host", "wasi"):
+        for name, expression, expected in (
+            ("nested nominal calls thread the same guarded owner", "adjust_owner(2, adjust_owner(1, h))", (10, 10)),
+            ("mutually exclusive nominal calls thread the same guarded owner", "if (flag) { adjust_owner(1, h) } else { adjust_owner(2, h) }", (8, 9)),
+            ("nested and selected nominal calls compose", "keep_owner(if (flag) { adjust_owner(1, h) } else { adjust_owner(2, h) })", (8, 9)),
+            ("a conditional arm can transfer its named owner directly", "if (flag) { h } else { adjust_owner(2, h) }", (7, 9)),
+        ):
+            source = """
+Cell h =? { .value = 7; };
+if (&h == null) { 0 } else {
+    Cell returned = PIPELINE;
+    u8 result = returned.value;
+    core.free(&returned);
+    result
+}
+""".replace("PIPELINE", expression)
+            results.append(check(cli, target, name, source, expected, composed_nominal))
+        branched_read = """
+Cell h =? { .value = 7; };
+if (&h == null) { 0 } else {
+    Cell returned = if (flag) { keep_owner(h) } else { h };
+    returned.value + h.value
+}
+"""
+        results.append(check(cli, target, "both arms consume the original guarded owner",
+                             branched_read, None, composed_nominal))
     print(f"{sum(results)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)

@@ -10514,6 +10514,36 @@ fn closed_aggregates<'a>(
 
     for (&key, body) in &bodies {
         for receipt in body.cfg.guarded_scalar_allocations().iter().flat_map(|site| site.runtime_moves()) {
+            if let Some(tree) = &receipt.nominal_tree {
+                for &(ordinal, slot, call, operand) in &tree.calls {
+                    let checked = (|| {
+                        let point = body.cfg.points.get(call.0)?;
+                        let CfgPointKind::Call { argument_points, .. } = &point.kind else { return None; };
+                        let signature = body.sites.checked_call_signatures.get(&ordinal)?;
+                        (nominal_return_formal_slot(&signature.parameters, &receipt.target_ty) == Some(slot)
+                            && signature.parameters.len() == argument_points.len()
+                            && argument_points.get(slot) == Some(&operand)
+                            && exact_direct_call(point, argument_points.as_slice())
+                            && matches!(signature.outputs.outputs.as_slice(), [output] if output.ty == receipt.target_ty)
+                            && body.is_monomorphic && key.2.is_none()
+                            && !body.sites.declared_unsafe_calls.contains(&ordinal.0))
+                            .then_some(target_body(&declarations, body.cfg, call)?)
+                    })().ok_or("guarded nominal composition lost its exact checked call")?;
+                    let executing = if identity_relays.get(&checked) == Some(&slot) {
+                        false
+                    } else if bodies.get(&checked).is_some_and(|callee| callee.exact_executing_nominal_return() == Some(slot)) {
+                        result.bodies.entry(checked).or_default().guarded_nominal_result_body = true;
+                        true
+                    } else {
+                        return Err("guarded nominal composition requires a proved same-owner relay".into());
+                    };
+                    let caller = result.bodies.entry(key).or_default();
+                    let new = if executing { caller.guarded_nominal_executing_relays.insert(ordinal.0) }
+                        else { caller.guarded_nominal_relays.insert(ordinal.0) };
+                    if !new { return Err("ambiguous guarded nominal composition".into()); }
+                }
+                continue;
+            }
             let Some((call, slot)) = receipt.relay else { continue; };
             let checked = (|| {
                 let point = body.cfg.points.get(call.0)?;

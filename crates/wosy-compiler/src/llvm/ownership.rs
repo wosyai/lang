@@ -1178,7 +1178,7 @@ pub(super) struct GuardedScalarSites<'ctx> {
     declarations: HashMap<(u32, u32), usize>,
     conditions: HashMap<usize, (usize, bool)>,
     aliases: HashMap<usize, usize>,
-    runtime_moves: HashMap<(u32, u32), (usize, usize, usize, Option<usize>)>,
+    runtime_moves: HashMap<(u32, u32), (usize, usize, usize, Option<usize>, bool)>,
     runtime_replacements: HashMap<usize, (usize, usize, usize)>,
     releases: HashMap<(u32, u32), (usize, Option<ByteSpan>)>,
     active: Vec<Option<GuardedScalarOwner<'ctx>>>,
@@ -1227,7 +1227,7 @@ impl<'ctx> GuardedScalarSites<'ctx> {
                 let declaration = (span.start, span.end);
                 let target = sites.len();
                 if declarations.insert(declaration, target).is_some()
-                    || runtime_moves.insert(declaration, (source, target, receipt.rhs, receipt.relay.map(|(_, slot)| slot))).is_some()
+                    || runtime_moves.insert(declaration, (source, target, receipt.rhs, receipt.relay.map(|(_, slot)| slot), receipt.nominal_tree.is_some())).is_some()
                 { return None; }
                 sites.push(GuardedScalarSite { scope: receipt.target.block_span, ty: receipt.target_ty.clone(),
                     runtime_literal_length: None, runtime_returned: matches!(&receipt.target_ty, ScalarType::RuntimeArray { .. }),
@@ -1296,8 +1296,21 @@ pub(super) fn move_guarded_runtime_owner<'ctx>(
     let Some(sites) = state.guarded_scalar.as_ref().filter(|sites| !sites.runtime_moves.is_empty()) else { return Ok(false); };
     let [receiver] = binding.receivers.as_slice() else { return Ok(false); };
     let span = receiver.name_span;
-    let Some(&(source, target, rhs, relay)) = sites.runtime_moves.get(&(span.start, span.end)) else { return Ok(false); };
+    let Some(&(source, target, rhs, relay, tree)) = sites.runtime_moves.get(&(span.start, span.end)) else { return Ok(false); };
     let nodes = state.body_call_nodes.ok_or("guarded move lacks exact prepared binding")?;
+    if tree {
+        let owner = sites.active[source].ok_or("guarded composition has no source receipt")?;
+        let source_ty = sites.sites[source].ty.clone();
+        let source_decl = sites.declarations.iter().find_map(|(&span, &site)| (site == source).then_some(span))
+            .ok_or("guarded composition lost its source declaration")?;
+        if nodes.expression_ordinal(&binding.value) != Some(rhs)
+            || nodes.binding_position(binding).is_none() || sites.active[target].is_some()
+            || receiver.ty != sites.sites[target].ty
+        { return Err("guarded composition differs from its checked receiver".into()); }
+        emit_guarded_nominal_tree(context, state, &binding.value, path, owner.backing, &source_ty, source_decl)?;
+        transfer_guarded_runtime_owner(context, state, source, target, &receiver.name, false)?;
+        return Ok(true);
+    }
     let executing = relay.is_some() && state.aggregate.as_ref()
         .is_some_and(|frame| frame.plan().guarded_nominal_executing_relays.contains(&rhs));
     let operand = if let Some(slot) = relay {
@@ -1365,6 +1378,87 @@ pub(super) fn move_guarded_runtime_owner<'ctx>(
     }
     transfer_guarded_runtime_owner(context, state, source, target, &receiver.name, false)?;
     Ok(true)
+}
+
+// A checked composition carries the same existing address through every
+// selected operation. Companions and conditions still execute in source order.
+fn emit_guarded_nominal_tree<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    value: &ScalarExpression,
+    path: super::expression::ExpressionPath<'_>,
+    backing: PointerValue<'ctx>,
+    ty: &ScalarType,
+    declaration: (u32, u32),
+) -> Result<PointerValue<'ctx>, String> {
+    let nodes = state.body_call_nodes.ok_or("guarded composition lacks prepared expressions")?;
+    let ordinal = nodes.expression_ordinal(value).ok_or("guarded composition lost its expression")?;
+    let ordinary = |state: &mut EmitState<'ctx, '_>, expression: &ScalarExpression, ty: &ScalarType| {
+        take_basic(match path {
+            super::expression::ExpressionPath::Single => emit_typed_expression(context, state, expression, ty)?,
+            super::expression::ExpressionPath::Project { module, modules } =>
+                emit_project_typed_expression(context, state, expression, ty, module, modules)?,
+        })
+    };
+    match value {
+        ScalarExpression::Name { name, .. } => {
+            if nodes.lexical_expression_declaration(value).map(|span| (span.start, span.end)) != Some(declaration)
+                || !matches!(state.storage.get(name), Some((pointer, actual)) if *pointer == backing && actual == ty)
+            { return Err("guarded composition lost its exact lexical owner".into()); }
+            Ok(backing)
+        }
+        ScalarExpression::Call { arguments, .. } => {
+            let executing = state.aggregate.as_ref()
+                .is_some_and(|frame| frame.plan().guarded_nominal_executing_relays.contains(&ordinal));
+            if !executing && !state.aggregate.as_ref()
+                .is_some_and(|frame| frame.plan().guarded_nominal_relays.contains(&ordinal))
+            { return Err("guarded composition call has no sealed body".into()); }
+            let original = state.direct_aggregate_symbol(value, None)?;
+            let signature = state.signatures.get(original).ok_or("guarded composition lost its signature")?;
+            let slot = super::guarded_nominal_abi_slot(signature).ok_or("guarded composition lost its owning formal")?;
+            let definition = if executing {
+                let symbol = super::guarded_nominal_return_symbol(original);
+                let function = *state.functions.get(&symbol).ok_or("guarded composition lost its executing body")?;
+                if !matches!(function.get_type().get_return_type(), Some(inkwell::types::BasicTypeEnum::PointerType(_)))
+                    || arguments.len() != function.count_params() as usize
+                { return Err("guarded composition changed its exact pointer ABI".into()); }
+                Some(function)
+            } else { None };
+            let ScalarType::Callable { parameters, .. } = signature else { unreachable!("proved callable"); };
+            let parameters = parameters.clone();
+            if parameters.len() != arguments.len() { return Err("guarded composition changed arity".into()); }
+            let mut operands = Vec::<BasicMetadataValueEnum<'ctx>>::with_capacity(arguments.len());
+            let mut owner = None;
+            for (index, (argument, parameter)) in arguments.iter().zip(&parameters).enumerate() {
+                let value: BasicValueEnum<'ctx> = if index == slot {
+                    let pointer = emit_guarded_nominal_tree(context, state, argument, path, backing, ty, declaration)?;
+                    owner = Some(pointer);
+                    pointer.into()
+                } else { ordinary(state, argument, parameter)? };
+                operands.push(value.into());
+            }
+            if let Some(definition) = definition {
+                state.builder.build_call(definition, &operands, "guarded_nominal_composed")
+                    .map_err(builder_error)?;
+            }
+            owner.ok_or_else(|| "guarded composition did not pass its owner".into())
+        }
+        ScalarExpression::If { condition, then_branch, else_branch, .. } => {
+            let condition = ordinary(state, condition, &ScalarType::Bool)?.into_int_value();
+            // The exact typed receipt licenses only the returned owner; the
+            // ordinary conditional emitter maintains its branch-local facts.
+            let result = super::expression::emit_if_value(context, state, condition, then_branch, else_branch,
+                value, |state, arm| {
+                    let [crate::ScalarBlockItem::Expression(result)] = arm.items.as_slice()
+                    else { return Err("guarded composition changed its checked conditional arm".into()); };
+                    emit_guarded_nominal_tree(context, state, result, path, backing, ty, declaration)?;
+                    Ok(EmitValue::Unit)
+                })?;
+            if !matches!(result, EmitValue::Unit) { return Err("guarded composition returned a different value".into()); }
+            Ok(backing)
+        }
+        _ => Err("guarded composition changed its checked expression".into()),
+    }
 }
 
 pub(super) fn transfer_guarded_call_argument<'ctx>(
