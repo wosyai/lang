@@ -125,10 +125,10 @@ impl<'a> Machine<'a> {
             allow_symbolic_history_locals: symbolic,
             closed_additive_guards: additive,
             allow_ordinary_integer_locals: additive,
-            allow_extended_scalar_locals: additive || typed_boolean,
+            allow_extended_scalar_locals: additive || typed_boolean || snapshots,
             ordinary_local_work: additive.then_some(0),
             allow_projected_guard_calls: projected_guards,
-            ordinary_comparison_work: (additive || projected_guards || typed_boolean
+            ordinary_comparison_work: (additive || projected_guards || typed_boolean || snapshots
                 || super::super::checker_project::closed_array_extent_history(body)
                 || super::super::checker_project::closed_grouped_array_extent_history(body)).then_some(0),
             allow_ordinary_affine_overwrites: snapshots,

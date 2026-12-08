@@ -17543,7 +17543,48 @@ fn witness_history_directives_projection(body:&FunctionCallSites,compound:bool,b
 
 #[cfg(feature = "internal-checker")]
 fn closed_affine_snapshot_history(body: &FunctionCallSites) -> bool {
-    closed_snapshot_history(body, false)
+    closed_snapshot_history(body, false) || closed_ordinary_local_snapshot_history(body)
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_ordinary_local_snapshot_history(body:&FunctionCallSites)->bool {
+    use super::checker_directive::CheckerSnapshotNode;
+    use super::reference::{CheckerOrdinaryScalarLocalKind,CheckerSnapshotReadIndex};
+    let structure=&body.structure;
+    body.checker_returns_unit() && body.contextual_formal().is_none()
+        && body.boundary.parameters.iter().all(|p|is_integer_type(&p.ty))
+        && body.call_occurrences.is_empty() && structure.checker_direct_targets.is_empty()
+        && body.arms.is_empty() && body.allocation_length_calls.is_empty() && body.callable_escapes.is_empty()
+        && structure.module_storage_uses.is_empty() && !structure.has_ordinary_contextual_places()
+        && !structure.checker_has_bool_contextual_declaration && structure.checker_ordinary_directive_calls.is_empty()
+        && structure.blocks.iter().all(|block|!block.unsafe_context)
+        && !structure.checker_selected_snapshots.is_empty()
+        && structure.checker_selected_snapshots.iter().all(|binding|
+            structure.selected_snapshot_shape(*binding).is_some_and(|shape|
+                matches!(&shape.root,CheckerSnapshotNode::Nominal {..}|CheckerSnapshotNode::Array(..))
+                && shape.leaves.iter().all(|leaf|leaf.ty==ScalarType::Bool || is_integer_type(&leaf.ty))))
+        && structure.checker_ordinary_scalar_locals.values().all(|local|
+            matches!(&local.kind,CheckerOrdinaryScalarLocalKind::SnapshotRead {index:CheckerSnapshotReadIndex::Leaf(_),..})
+            || matches!(&local.kind,CheckerOrdinaryScalarLocalKind::SnapshotRead {index:CheckerSnapshotReadIndex::ArrayPath(path),..}
+                if !path.is_empty()))
+        && body.assignments.keys().all(|&(block,item)| {
+            super::checker_flow::checked_scalar_assignment(body,super::control::BlockPosition {block,item})
+                .is_some_and(|(_,ty,rhs,destination)|is_integer_type(ty)
+                    && structure.checker_integer_literals.contains_key(&rhs)
+                    && !structure.checker_contextual_occurrences.contains(&destination))
+        })
+        && body.conditionals.iter().all(|(expression,region)| {
+            let condition=match region {
+                ConditionalRegion::Unit {condition,..}=>condition,
+                ConditionalRegion::Value {condition,..}
+                    if structure.checked_types.expressions.get(expression)==Some(&ScalarType::Unit)=>condition,
+                _=>return false,
+            };
+            matches!(structure.checker_branches.get(condition),Some(CheckerPredicate::Boolean(_)|CheckerPredicate::Integer(_)))
+                || structure.checker_ordinary_integer_comparisons.contains_key(condition)
+                || structure.checker_ordinary_booleans.get(condition).is_some_and(super::checker_flow::call_free_history_boolean)
+        })
+        && witness_history_directives(body,true)
 }
 
 #[cfg(feature = "internal-checker")]

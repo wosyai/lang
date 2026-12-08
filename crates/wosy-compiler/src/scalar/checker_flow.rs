@@ -13512,7 +13512,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     && structure.checker_ordinary_scalar_locals.get(&(block, item.position)).is_some_and(|origin|
                         matches!(&origin.kind, super::reference::CheckerOrdinaryScalarLocalKind::SnapshotRead {
                             index: super::reference::CheckerSnapshotReadIndex::Leaf(_), .. })
-                        || (roots.linked_checked_reads && calls.fixed_index_read_shape(origin.source).is_some()
+                        || ((roots.allow_extended_scalar_locals
+                                || (roots.linked_checked_reads && calls.fixed_index_read_shape(origin.source).is_some()))
                             && matches!(&origin.kind, super::reference::CheckerOrdinaryScalarLocalKind::SnapshotRead {
                                 index: super::reference::CheckerSnapshotReadIndex::ArrayPath(_), .. })));
                 #[cfg(feature = "internal-checker")]

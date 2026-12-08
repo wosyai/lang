@@ -6677,14 +6677,21 @@ impl OccurrenceStructure {
     }
 
     #[cfg(feature = "internal-checker")]
+    pub(super) fn selected_snapshot_shape(
+        &self, key: (BlockOrdinal, usize),
+    ) -> Option<&std::rc::Rc<super::checker_directive::CheckerSnapshotShape>> {
+        let constructor = self.checker_snapshot_copies.get(&key).map_or(key, |copy| copy.constructor);
+        self.checker_snapshot_locals.get(&constructor)
+    }
+
+    #[cfg(feature = "internal-checker")]
     fn select_snapshot<T>(
         &mut self, mut key: (BlockOrdinal, usize),
         admit: impl FnOnce(&super::checker_directive::CheckerSnapshotShape) -> Option<T>,
     ) -> Option<(std::rc::Rc<super::checker_directive::CheckerSnapshotShape>, T)> {
         // Each new copy edge becomes demanded once. A shared ancestry need
         // not be walked again for each file/path that selects the same value.
-        let constructor = self.checker_snapshot_copies.get(&key).map_or(key, |copy| copy.constructor);
-        let shape = self.checker_snapshot_locals.get(&constructor)?;
+        let shape = self.selected_snapshot_shape(key)?;
         let selected = admit(shape)?;
         let shape = shape.clone();
         self.checker_has_extended_scalar_local |= shape.has_affine_leaf;
