@@ -934,10 +934,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..a442645
+index 0000000..1d07d4d
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,1099 @@
+@@ -0,0 +1,1118 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -1870,6 +1870,25 @@ index 0000000..a442645
 +            let worker = wosy_daemon::SourceStorageWorker::new(
 +                graph.clone(), runtime.handle().clone(), one, one, one,
 +            ).unwrap();
++            let mut observed_bases = Vec::new();
++            for own in [&mut state, &mut state_b] {
++                let capture = own.capture_acknowledged_source("app").unwrap().unwrap();
++                let limits = wosy_daemon::BaseCstAdmissionLimits {
++                    records: 100_000, record_bytes: 16 << 20, graph_edges: 100_000,
++                    expanded_record_bytes: 16 << 20, cst_occurrences: 100_000,
++                    cst_depth: 1024, authored_bytes: 1 << 20,
++                };
++                let worker = &worker;
++                let installed = capture.open_installed_git_session(own, "leaf", |selection, witnessed| async move {
++                    let lease = worker.open_build_diagnostics(selection, std::time::Duration::from_secs(10))
++                        .await?.ok_or("selected source missing")?;
++                    Ok(lease.retain_installed_package_base(&witnessed, limits).await?
++                        .ok_or("witnessed shared base missing")?)
++                }).await.unwrap().unwrap();
++                observed_bases.push(installed);
++            }
++            assert_eq!(observed_bases[0], observed_bases[1]);
++            assert_eq!(observed_bases[0].members.len(), 1);
 +            let mut emitted = Vec::new();
 +            for ((root, delta), authority) in [(first, &selected), (current, &newer), (independent, &authority_b)] {
 +                graph.publish(root, &delta).await.unwrap();
@@ -3631,10 +3650,17 @@ index 648189b..ad411bf 100644
 +}
 +
 diff --git a/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs b/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs
-index f3583a2..6b99899 100644
+index f3583a2..91bd971 100644
 --- a/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs
 +++ b/crates/wosy-cli/src/comptime_fragment/wasip1_pair.rs
-@@ -125,7 +125,7 @@ impl StagedWasip1ToolPair {
+@@ -119,13 +119,14 @@ impl StagedWasip1ToolPair {
+         let result = ComptimeResultRoot::identify(chosen.root, &watched.target, &watched.profile, [typed])?;
+         if !fresh()? { return Ok(None); }
+         let observation = wosy_project::ArtifactComptimeObservation {
++            effective_capability_identity: None,
+             source_root: chosen.root.0, result_root: result.identity().0,
+             configuration_inputs: preparation.configuration_inputs().0,
+             site: watched.id.clone(), watches: watched.files.clone(), additional_sites: Vec::new(),
              observed_evaluators: vec![wosy_project::ObservedArtifactEvaluator {
                  key: expected.key.identity().0, result: typed.identity().0,
                  fragment_ir: *evaluated.ir().as_bytes(), module: *evaluated.module().as_bytes(),
@@ -3643,7 +3669,7 @@ index f3583a2..6b99899 100644
              }],
          };
          Ok(Some(CompletedWasip1TypedBuild { source: source.clone(), result: typed, execution: executed, observation }))
-@@ -185,7 +185,9 @@ fn typed_terminal_identity(
+@@ -185,7 +186,9 @@ fn typed_terminal_identity(
      }).collect::<Vec<_>>();
      let key = ComptimeInputs {
          fragment_ir: NodeId(*fragment_ir.as_bytes()),
@@ -10949,7 +10975,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/current_view.rs b/crates/wosy-cli/src/source_state/current_view.rs
-index dbdd1a0..68297f6 100644
+index dbdd1a0..db55b54 100644
 --- a/crates/wosy-cli/src/source_state/current_view.rs
 +++ b/crates/wosy-cli/src/source_state/current_view.rs
 @@ -49,6 +49,79 @@ impl AcknowledgedSourceGeneration {
@@ -11078,7 +11104,7 @@ index dbdd1a0..68297f6 100644
  }
 
  fn read_authored_entry(
-@@ -187,3 +261,184 @@ impl Write for BoundedJson {
+@@ -187,3 +261,185 @@ impl Write for BoundedJson {
 
      fn flush(&mut self) -> io::Result<()> { Ok(()) }
  }
@@ -11160,6 +11186,7 @@ index dbdd1a0..68297f6 100644
 +            let typed = positive.identify_typed_stdout(id(66), id(67)).unwrap();
 +            let receipt = ComptimeResultRoot::identify(root, "app", name, [typed]).unwrap();
 +            wosy_project::ArtifactComptimeObservation {
++                effective_capability_identity: None,
 +                source_root: root.0, result_root: receipt.identity().0, configuration_inputs: configuration.0,
 +                site: "first".into(), watches: Vec::new(), additional_sites: Vec::new(),
 +                observed_evaluators: vec![wosy_project::ObservedArtifactEvaluator {
@@ -11264,7 +11291,7 @@ index dbdd1a0..68297f6 100644
 +    }
 +}
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..4ab61cb 100644
+index 07db628..2d489b6 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -11553,7 +11580,31 @@ index 07db628..4ab61cb 100644
      }
 
      pub async fn prepare_selected_pair_ordinary_inputs(
-@@ -1240,6 +1312,150 @@ impl SqliteSourceState {
+@@ -1087,6 +1159,7 @@ impl SqliteSourceState {
+             return Ok(None);
+         }
+         let observation = wosy_project::ArtifactComptimeObservation {
++            effective_capability_identity: None,
+             source_root: ready.source_root().0, result_root: ready.result_root().identity().0,
+             configuration_inputs: owner.configuration_inputs().0, site: plan.id().to_owned(),
+             watches: watches.watches().to_vec(), additional_sites: Vec::new(), observed_evaluators: Vec::new(),
+@@ -1136,6 +1209,7 @@ impl SqliteSourceState {
+             return Ok(None);
+         }
+         let observation = ArtifactComptimeObservation {
++            effective_capability_identity: None,
+             source_root: ready.source_root().0, result_root: ready.result_root().identity().0, configuration_inputs,
+             site: plan.id().to_owned(), watches: observed.watches().to_vec(), additional_sites: Vec::new(), observed_evaluators: Vec::new(),
+         };
+@@ -1209,6 +1283,7 @@ impl SqliteSourceState {
+         let mut watches = initial_watches.into_iter();
+         let first = watches.next().ok_or("selected comptime batch has no site")?;
+         let observation = ArtifactComptimeObservation {
++            effective_capability_identity: None,
+             source_root: ready.source_root().0, result_root: ready.result_root().identity().0, configuration_inputs,
+             site: first.site, watches: first.watches, additional_sites: watches.collect(), observed_evaluators: Vec::new(),
+         };
+@@ -1240,6 +1315,150 @@ impl SqliteSourceState {
              &selected.target, profile, artifact, config, observed.source, partition.to_owned(), output)?))
      }
 
@@ -11704,7 +11755,7 @@ index 07db628..4ab61cb 100644
      /// Reobserve exact ordinary inputs while the caller holds its artifact
      /// writer reservation. This does not exclude non-participating editors.
      pub fn revalidate_ordinary_build_inputs(
-@@ -1602,7 +1818,7 @@ main_artifact = "main"
+@@ -1602,7 +1821,7 @@ main_artifact = "main"
          fs::write(&inputs.manifest.executable, b"storage-only fixture bytes").unwrap();
          (AcknowledgedOrdinaryBuilderInputs {
              source: captured.source, project: observed.project, paths, inputs,
@@ -11824,10 +11875,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..cb34a81
+index 0000000..3d66b0b
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,1444 @@
+@@ -0,0 +1,1445 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -12916,6 +12967,7 @@ index 0000000..cb34a81
 +                let root = ComptimeResultRoot::identify(offer.root, "app", "dev", decoded)?;
 +                *check_input = Some(root.identity());
 +                let proof = wosy_project::ArtifactComptimeObservation {
++                    effective_capability_identity: None,
 +                    source_root: offer.root.0, result_root: root.identity().0, configuration_inputs: offer.configuration.0,
 +                    site: "first".into(), watches: Vec::new(),
 +                    additional_sites: vec![wosy_project::ArtifactComptimeSiteObservation { site: "helper:second".into(), watches: Vec::new() }],
@@ -13274,10 +13326,10 @@ index 0000000..cb34a81
 +}
 diff --git a/crates/wosy-cli/src/typed_comptime_execution.rs b/crates/wosy-cli/src/typed_comptime_execution.rs
 new file mode 100644
-index 0000000..fc32515
+index 0000000..e18e1c7
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_execution.rs
-@@ -0,0 +1,447 @@
+@@ -0,0 +1,448 @@
 +//! Execute the configured tool pair for each authenticated daemon evaluator.
 +//! No parser or ordinary code generator runs in this client.
 +use std::{path::Path, time::Instant};
@@ -13598,6 +13650,7 @@ index 0000000..fc32515
 +    let mut iter = watched_sites.into_iter();
 +    let first = iter.next().ok_or("typed evaluator did not observe its primary site")?;
 +    let observation = ArtifactComptimeObservation {
++        effective_capability_identity: if capabilities.is_empty() { None } else { Some(*capabilities.identity()?.as_bytes()) },
 +        source_root: selected.root.0, result_root: result_root.identity().0,
 +        configuration_inputs: offer.configuration.0, site: first.site, watches: first.watches,
 +        additional_sites: iter.collect(), observed_evaluators: verified,
@@ -20216,7 +20269,7 @@ index 1f659ed..42f7b31 100644
      let (temp, mut file) = loop {
          let serial = NONCE.fetch_add(1, Ordering::Relaxed);
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..f1e8bb0 100644
+index df53c57..2dd0dc9 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -27,6 +27,92 @@ pub struct BuildDiagnosticSession<'a> {
@@ -20312,7 +20365,24 @@ index df53c57..f1e8bb0 100644
  /// Borrowed exact committed source owner. Dropping the parent session
  /// releases authority; this is neither a pending source nor a tool result.
  #[cfg(target_os = "linux")]
-@@ -536,6 +622,11 @@ impl BuildDiagnosticSession<'_> {
+@@ -492,6 +578,16 @@ impl SourceStorageWorker {
+ }
+
+ impl BuildDiagnosticSession<'_> {
++    /// Retain only the exact Git files witnessed by the local adapter and
++    /// selected by this authenticated workspace. No hash-driven wire read.
++    #[doc(hidden)]
++    #[cfg(target_os = "linux")]
++    pub async fn retain_installed_package_base(
++        &self, base: &InstalledGitBase, limits: BaseCstAdmissionLimits,
++    ) -> Result<Option<super::InstalledGitPackageBase>> {
++        self.worker.owned_source_store().retain_installed_package_base(&self.lease, base, limits).await
++    }
++
+     /// Reserve the existing requested diagnostic projection under this
+     /// live lease. Admission is not permission to schedule from a disk
+     /// row, and does not run Build or a configured tool.
+@@ -536,6 +632,11 @@ impl BuildDiagnosticSession<'_> {
          self.lease.finish_current(apply)
      }
 
@@ -20324,7 +20394,7 @@ index df53c57..f1e8bb0 100644
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
 
-@@ -753,8 +844,517 @@ impl BuildDiagnosticSession<'_> {
+@@ -753,8 +854,517 @@ impl BuildDiagnosticSession<'_> {
      ) -> Result<super::RootedNamedArtifactProjection> {
          let slot = self.worker.try_slot()?;
          let lease = Arc::clone(&self.lease);
@@ -20843,7 +20913,7 @@ index df53c57..f1e8bb0 100644
          }).await?
      }
 
-@@ -798,6 +1398,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1408,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -20873,7 +20943,7 @@ index df53c57..f1e8bb0 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1520,117 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1530,117 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
 
@@ -20991,7 +21061,7 @@ index df53c57..f1e8bb0 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +1808,21 @@ mod tests {
+@@ -1074,6 +1818,21 @@ mod tests {
      }
  }
 
@@ -21253,8 +21323,166 @@ index dc22c3a..f3664c5 100644
                              partition: String::from_utf8(partition.bytes)?,
                          }},
                      Ok(Completed::OrdinaryLlvm(..)) => Reply::Refused { reason: Refusal::OrdinaryLlvmUnavailable },
+diff --git a/crates/wosy-daemon/src/installed_git_scope.rs b/crates/wosy-daemon/src/installed_git_scope.rs
+index bf7e977..f50ec91 100644
+--- a/crates/wosy-daemon/src/installed_git_scope.rs
++++ b/crates/wosy-daemon/src/installed_git_scope.rs
+@@ -1,9 +1,10 @@
+ //! Bind a verified installed file subset to the exact selected source lease.
+ use super::{read_verified_node_with, source_proposal::take, BaseCstAdmissionLimits, Result};
+-use std::{collections::BTreeSet, path::Path};
+-use surrealkv::Transaction;
++use std::{collections::{BTreeMap, BTreeSet}, path::Path};
++use surrealkv::{Durability, Mode, Transaction};
+ use wosy_project::packages::InstalledGitBase;
+-use wosy_protocol::{source_preparation_parts, FileEntry, Node, SourceConfig};
++use wosy_protocol::{source_preparation_parts, FileEntry, Kind, Node, NodeId, SourceConfig};
++use wosy_project::PackageRelativePath;
+
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum InstalledGitScopeRejection {
+@@ -27,6 +28,13 @@ pub(super) fn verify(
+     tx: &Transaction, top: &Node, config: &SourceConfig, base: &InstalledGitBase,
+     limits: BaseCstAdmissionLimits,
+ ) -> Result<()> {
++    admitted_members(tx, top, config, base, limits).map(|_| ())
++}
++
++fn admitted_members(
++    tx: &Transaction, top: &Node, config: &SourceConfig, base: &InstalledGitBase,
++    limits: BaseCstAdmissionLimits,
++) -> Result<Vec<FileEntry>> {
+     let namespace = config.namespaces.get(base.package()).ok_or(InstalledGitScopeRejection::Selection)?;
+     let git = namespace.git.as_ref().ok_or(InstalledGitScopeRejection::Selection)?;
+     if &git.locked != base.locked() || git.patches != base.patches()
+@@ -41,20 +49,122 @@ pub(super) fn verify(
+     let mut remaining = limits.record_bytes;
+     let parser = config.parser.id();
+     let mut matched = BTreeSet::new();
++    let mut members = Vec::new();
+     for &id in files {
+         let node = read_verified_node_with(tx, id, |bytes| {
+             take(&mut remaining, bytes, "installed Git source index exceeds the byte budget")
+         })?;
+         let file = FileEntry::from_node(id, node)?;
+-        let source = file.metadata.source;
++        let source = &file.metadata.source;
+         if source.package != base.package() { continue; }
+         if source.project != namespace.project || file.metadata.policy != parser
+             || expected.get(&source.path) != Some(&file.metadata.revision.0)
+-            || !matched.insert(source.path)
++            || !matched.insert(source.path.clone())
+         {
+             return Err(InstalledGitScopeRejection::Files.into());
+         }
++        members.push(file);
+     }
+     if matched.len() != expected.len() { return Err(InstalledGitScopeRejection::Files.into()); }
+-    Ok(())
++    Ok(members)
++}
++
++#[cfg(target_os = "linux")]
++pub(super) const INSTALLED_GIT_PACKAGE_ROOTS: u8 = 36;
++
++#[derive(serde::Serialize, serde::Deserialize)]
++#[serde(deny_unknown_fields)]
++struct MemberIdentity {
++    path: PackageRelativePath,
++    revision: NodeId,
++}
++
++/// Receipt for only the files proved by this installed-source lease.
++/// The shared package root itself grants neither file access nor a lease.
++#[derive(Clone, Debug, Eq, PartialEq)]
++pub struct InstalledGitPackageBase {
++    pub identity: NodeId,
++    pub members: BTreeMap<PackageRelativePath, NodeId>,
++}
++
++#[cfg(target_os = "linux")]
++impl super::SourceStore {
++    pub(super) async fn retain_installed_package_base(
++        &self, lease: &super::retention_plan::SourceLease, base: &InstalledGitBase, limits: BaseCstAdmissionLimits,
++    ) -> Result<Option<InstalledGitPackageBase>> {
++        use super::{CstKindEncoding, FileTree, validate_file_using};
++        use super::source_proposal::verified_authored_parse;
++        let grant = lease.grant();
++        loop {
++            let Some((mut tx, _admitted)) = self.begin_leased_source(grant, Mode::ReadWrite)? else { return Ok(None) };
++            tx.set_durability(Durability::Eventual);
++            let (top, config) = super::source_reconciliation::checked_published_source_header_with_top(&tx, grant.root)?;
++            if !config.namespaces.get(&config.entry.package).is_some_and(|owner| Path::new(&owner.project) == base.project()) {
++                return Err(InstalledGitScopeRejection::Ownership.into());
++            }
++            let incoming = admitted_members(&tx, &top, &config, base, limits)?;
++            // LockedInputId already authenticates origin, exact revision,
++            // selected package directory and source hash. Add the verified
++            // tree and parser policy; never include checkout or consumer.
++            let identity_data = serde_json::to_vec(&(base.locked(), base.tree(), config.parser.id()))?;
++            let identity = NodeId(blake3::derive_key("Wosy verified Git package base v1", &identity_data));
++            let index = super::key(INSTALLED_GIT_PACKAGE_ROOTS, identity);
++            let mut all = BTreeMap::new();
++            let mut budget = limits.record_bytes;
++            let mut previous = None;
++            if let Some(bytes) = tx.get_for_update(&index)? {
++                let id = NodeId(bytes.as_slice().try_into().map_err(|_| "invalid installed package root reference")?);
++                let record = read_verified_node_with(&tx, id, |n| take(&mut budget, n, "installed package base byte quota exceeded"))?;
++                if record.kind != Kind::PackageSourceRoot || record.data != identity_data || record.children.len() > limits.records {
++                    return Err("installed package root differs from witnessed identity or limits".into());
++                }
++                for child in record.children {
++                    let member = read_verified_node_with(&tx, child, |n| take(&mut budget, n, "installed package member byte quota exceeded"))?;
++                    if member.kind != Kind::PackageSourceMember || member.children.len() != 3 {
++                        return Err("invalid installed package member".into());
++                    }
++                    let entry: MemberIdentity = serde_json::from_slice(&member.data)?;
++                    if all.insert(entry.path, child).is_some() { return Err("duplicate package member".into()); }
++                }
++                previous = Some(id);
++            }
++            let mut members = BTreeMap::new();
++            let mut work = limits.cst_work();
++            for file in incoming {
++                let path = file.metadata.source.path.clone();
++                let data = serde_json::to_vec(&MemberIdentity { path: path.clone(), revision: file.metadata.revision })?;
++                let node = Node { kind: Kind::PackageSourceMember, data, children: vec![file.authored, file.executable, file.annotation] };
++                let id = Node::id(&node.encode());
++                if let Some(prior) = all.get(&path) {
++                    if *prior != id { return Err("two immutable projections for one verified Git source file".into()); }
++                } else {
++                    // A new checkout and a valid Git witness are not, by
++                    // themselves, proof of the compiler's canonical tree.
++                    let checked = validate_file_using(&file, &config.parser.categories, FileTree::Authored,
++                        CstKindEncoding::Current, Some(&mut work), |id, work| {
++                            read_verified_node_with(&tx, id, |len| work.expect("bounded package grammar work").read(len))
++                        })?;
++                    if verified_authored_parse(&file, &config.parser.categories, &checked)?.is_none() {
++                        return Err("Git source file differs from canonical grammar".into());
++                    }
++                    super::semantic_snapshot::intern(&mut tx, id, &node)?;
++                    all.insert(path.clone(), id);
++                }
++                members.insert(path, id);
++            }
++            if all.len() > limits.records { return Err("installed package base record quota exceeded".into()); }
++            let root = Node { kind: Kind::PackageSourceRoot, data: identity_data, children: all.into_values().collect() };
++            let root_id = Node::id(&root.encode());
++            let receipt = InstalledGitPackageBase { identity, members };
++            if previous == Some(root_id) { return Ok(lease.finish_current(|| receipt)); }
++            super::semantic_snapshot::intern(&mut tx, root_id, &root)?;
++            tx.set(&index, &root_id.0)?;
++            if lease.finish_current(|| ()).is_none() { return Ok(None); }
++            match tx.commit().await {
++                Ok(()) => return Ok(lease.finish_current(|| receipt)),
++                Err(surrealkv::Error::TransactionWriteConflict) => continue,
++                Err(error) => return Err(error.into()),
++            }
++        }
++    }
+ }
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..f41df58 100644
+index 3398902..d365646 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,7 @@ use wosy_syntax::{
@@ -21291,6 +21519,15 @@ index 3398902..f41df58 100644
  mod saved_diagnostics;
  pub use saved_diagnostics::{SavedBuildDiagnostic, SavedBuildDiagnosticView, SavedBuildPhase};
  mod source_impact;
+@@ -94,7 +102,7 @@ pub use build_session::{SelectedComptimeContinuation, SelectedComptimePreparatio
+ #[cfg(target_os = "linux")]
+ pub use rooted_comptime::{RootedExportedComptime, RootedOrderedComptime};
+ pub use framed_session::BuildSessionEnd;
+-pub use installed_git_scope::InstalledGitScopeRejection;
++pub use installed_git_scope::{InstalledGitPackageBase, InstalledGitScopeRejection};
+ pub use wosy_protocol::{encode_session_frame, SessionFrameError, SessionFrameReader, MAX_SESSION_FRAME_BYTES};
+ pub use pins::{SourcePin, SourcePinPage, SourcePinPageCursor};
+ pub use project_declarations::{
 @@ -111,7 +119,7 @@ pub use rooted_comptime::{
      RootedForwardedPairStartupComptimePlan, RootedForwardedPairStartupComptimeProjection,
      RootedPairCallGraphComptimePlan, RootedPairCallGraphComptimeProjection, RootedStartupComptimeEvaluator,
@@ -21337,7 +21574,7 @@ index 3398902..f41df58 100644
          };
          if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
      }
-@@ -404,6 +414,14 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -404,6 +414,16 @@ fn validate_shape(node: &Node) -> Result<()> {
          SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
          SemanticCheckPartial => count == 3,
          SemanticCheckModulePartial => count == 2,
@@ -21349,10 +21586,12 @@ index 3398902..f41df58 100644
 +        RetainedExecutableLlvmBody | RetainedTypedTerminalBody => count == 0 && !node.data.is_empty(),
 +        RetainedTypedCasBody => count == 0 && base_declarations::cas_digest(&node.data)?.is_some(),
 +        RetainedTypedTerminals => count >= 2 && !node.data.is_empty(),
++        PackageSourceRoot => count > 0 && !node.data.is_empty(),
++        PackageSourceMember => count == 3 && !node.data.is_empty(),
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +460,10 @@ enum Edge {
+@@ -442,6 +462,11 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -21360,10 +21599,24 @@ index 3398902..f41df58 100644
 +    CheckSelectionQueries,
 +    RetainedLlvmBody,
 +    RetainedTypedTerminalBody,
++    PackageMember,
  }
 
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -502,11 +524,20 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -454,6 +479,12 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+             1 => (Edge::Executable, Exact(Syntax)),
+             _ => (Edge::Annotation, Exact(Annotations)),
+         },
++        PackageSourceRoot => (Edge::PackageMember, Exact(PackageSourceMember)),
++        PackageSourceMember => match i {
++            0 => (Edge::Authored, Exact(Syntax)),
++            1 => (Edge::Executable, Exact(Syntax)),
++            _ => (Edge::Annotation, Exact(Annotations)),
++        },
+         ExecutableFile => (Edge::Executable, Exact(Syntax)),
+         AnnotationFile => (Edge::Annotation, Exact(Annotations)),
+         Executables => (Edge::ProjectionEntry, Exact(ExecutableFile)),
+@@ -502,11 +533,20 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
          },
          SemanticComptime | SemanticBuild | SemanticCheck =>
              (Edge::SemanticSource, Exact(SourcePreparation)),
@@ -21385,7 +21638,7 @@ index 3398902..f41df58 100644
      }
  }
 
-@@ -939,6 +970,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +979,7 @@ struct ConfiguredSourceView {
  }
 
  pub struct AuthoredFile {
@@ -21393,7 +21646,7 @@ index 3398902..f41df58 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1102,7 @@ impl SourceView {
+@@ -1070,6 +1111,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -21401,7 +21654,7 @@ index 3398902..f41df58 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1113,7 @@ mod main_flow_check_wire;
+@@ -1080,5 +1122,7 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
 
 
@@ -21744,7 +21997,7 @@ index df78df5..a89f7ac 100644
          entry: &FileKey, modules: BTreeMap<FileKey, NodeId>, mut files: BTreeMap<FileKey, FileEntry>,
          mut module_edges: BTreeMap<FileKey, Vec<NodeId>>,
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..2b54970 100644
+index 5c3b482..c03f649 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
 @@ -73,7 +73,7 @@ impl Drop for PreparedAllocation {
@@ -21794,10 +22047,26 @@ index 5c3b482..2b54970 100644
          let mut candidates = BTreeSet::new();
          for &root in &nominated {
              let candidate_owner = reader.root_owner(root)?;
-@@ -1041,11 +1056,61 @@ impl SourceStore {
+@@ -1041,11 +1056,77 @@ impl SourceStore {
              }
          }
 
++        #[cfg(target_os = "linux")]
++        rows(&tx, super::installed_git_scope::INSTALLED_GIT_PACKAGE_ROOTS, |catalog, value| {
++            if catalog.len() != 33 { return Err("invalid verified Git package index".into()); }
++            let root = decode_id(value)?;
++            let package = reader.verified(root)?;
++            Expected::Exact(Kind::PackageSourceRoot).check(package.kind)?;
++            validate_shape(&package)?;
++            if catalog[1..] != blake3::derive_key("Wosy verified Git package base v1", &package.data) {
++                return Err("verified Git package index points outside its identity".into());
++            }
++            walk(&mut reader, [(root, WalkOrigin::Graph(CstKindEncoding::Current))], image, PROTECTED, limit, &mut marks)?;
++            framed_hash(&mut epoch, catalog);
++            framed_hash(&mut epoch, value);
++            Ok(())
++        })?;
++
 +        // An independently seeded Check file has no Build-selected project
 +        // root. It is retained by this exact per-file parser index, not by
 +        // pretending that Check replaced the selected Build input.
@@ -23460,7 +23729,7 @@ index 665acd7..c2a0b96 100644
      Read,
      ReadWrite,
 diff --git a/crates/wosy-project/src/lib.rs b/crates/wosy-project/src/lib.rs
-index 1a88b66..a95c322 100644
+index 1a88b66..02da65c 100644
 --- a/crates/wosy-project/src/lib.rs
 +++ b/crates/wosy-project/src/lib.rs
 @@ -2,13 +2,21 @@ use serde::{Deserialize, Serialize};
@@ -23638,7 +23907,7 @@ index 1a88b66..a95c322 100644
          let artifact = target_config
              .artifacts
              .get(&target_profile.main_artifact)
-@@ -1218,11 +1277,138 @@ pub struct ArtifactIdentity {
+@@ -1218,11 +1277,151 @@ pub struct ArtifactIdentity {
      pub builder_toolchain_identity: String,
  }
 
@@ -23687,6 +23956,10 @@ index 1a88b66..a95c322 100644
 +
 +#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 +pub struct ArtifactComptimeObservation {
++    /// Re-observe these exact configured declarations and mounted directory
++    /// identities before publishing or resolving their resulting artifact.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub effective_capability_identity: Option<[u8; 32]>,
 +    pub source_root: [u8; 32],
 +    pub result_root: [u8; 32],
 +    pub configuration_inputs: [u8; 32],
@@ -23746,9 +24019,18 @@ index 1a88b66..a95c322 100644
 +        let (sites, expected): (Vec<_>, Vec<_>) = std::iter::once((self.site.as_str(), self.watches.as_slice()))
 +            .chain(self.additional_sites.iter().map(|site| (site.site.as_str(), site.watches.as_slice())))
 +            .unzip();
-+        packages::observe_owned_local_comptime_watch_batch(project, target, profile, &sites,
-+            packages::ComptimeWatchLimits { entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX },
-+            self.configuration_inputs,
++        let limits = packages::ComptimeWatchLimits { entries: usize::MAX, files: usize::MAX, content_bytes: u64::MAX };
++        if let Some(held) = self.effective_capability_identity {
++            return packages::observe_configured_local_comptime_watch_batch(
++                project, target, profile, &sites, limits, self.configuration_inputs,
++            ).is_ok_and(|(declarations, current)| {
++                current.iter().map(Vec::as_slice).eq(expected)
++                    && packages::observe_effective_comptime_capabilities(project, declarations.tools())
++                        .and_then(|caps| caps.identity()).is_ok_and(|actual| actual.as_bytes() == &held)
++            });
++        }
++        packages::observe_owned_local_comptime_watch_batch(
++            project, target, profile, &sites, limits, self.configuration_inputs,
 +        ).is_ok_and(|(_, current)| current.iter().map(Vec::as_slice).eq(expected))
 +    }
 +}
@@ -23777,7 +24059,7 @@ index 1a88b66..a95c322 100644
  }
 
  pub fn load_artifact_manifest(path: &Path) -> Result<ArtifactManifest, String> {
-@@ -1254,6 +1440,9 @@ pub fn publish_artifact(
+@@ -1254,6 +1453,9 @@ pub fn publish_artifact(
          identity,
          executable,
          source_observations,
@@ -23787,7 +24069,7 @@ index 1a88b66..a95c322 100644
      };
      let manifest_path = output_dir.join("artifact-manifest.json");
      let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
-@@ -1282,6 +1471,10 @@ impl ProjectContext {
+@@ -1282,6 +1484,10 @@ impl ProjectContext {
 
      /// Root-only parsing does not load package bindings or build profiles.
      pub fn load_parse_target(root: &Path, target: Option<&str>) -> Result<Self, String> {
@@ -23798,7 +24080,7 @@ index 1a88b66..a95c322 100644
          let path = root.join("wosy.toml");
          let content = fs::read_to_string(&path)
              .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-@@ -1294,7 +1487,8 @@ impl ProjectContext {
+@@ -1294,7 +1500,8 @@ impl ProjectContext {
                  scalar_string(package, "default_target")?
              }
          };
@@ -23808,13 +24090,14 @@ index 1a88b66..a95c322 100644
      }
 
      pub fn from_manifest(
-@@ -1395,6 +1589,47 @@ pub fn discover_root(start: &Path) -> Result<PathBuf, String> {
+@@ -1395,6 +1602,48 @@ pub fn discover_root(start: &Path) -> Result<PathBuf, String> {
 
  #[cfg(test)]
  mod tests {
 +    #[test]
 +    fn comptime_semantic_observation_preserves_legacy_key_encoding() {
 +        let mut observation = super::ArtifactComptimeObservation {
++            effective_capability_identity: None,
 +            source_root: [1; 32], result_root: [2; 32], configuration_inputs: [3; 32],
 +            site: "zeta".into(), watches: Vec::new(), additional_sites: Vec::new(),
 +            observed_evaluators: Vec::new(),
@@ -23856,7 +24139,7 @@ index 1a88b66..a95c322 100644
      use super::*;
      use std::path::PathBuf;
 
-@@ -1506,6 +1741,9 @@ mod tests {
+@@ -1506,6 +1755,9 @@ mod tests {
              },
              executable: PathBuf::from("main"),
              source_observations: observations,
@@ -25103,7 +25386,7 @@ index e552ed2..9b28470 100644
      }
      Ok(OwnedLocalComptimeExecution { attempt, observed: after, pairs })
 diff --git a/crates/wosy-project/src/packages/comptime_watches.rs b/crates/wosy-project/src/packages/comptime_watches.rs
-index ba3c3c6..b39f9dd 100644
+index ba3c3c6..eb28db6 100644
 --- a/crates/wosy-project/src/packages/comptime_watches.rs
 +++ b/crates/wosy-project/src/packages/comptime_watches.rs
 @@ -33,19 +33,19 @@ impl Default for ComptimeWatchLimits {
@@ -25130,7 +25413,7 @@ index ba3c3c6..b39f9dd 100644
      pub fn watches(&self) -> &[WatchedComptimeFile] { &self.watches }
  }
 
-@@ -71,6 +71,24 @@ pub fn observe_owned_local_comptime_inputs(
+@@ -71,6 +71,35 @@ pub fn observe_owned_local_comptime_inputs(
      })
  }
 
@@ -25138,6 +25421,17 @@ index ba3c3c6..b39f9dd 100644
 +
 +/// Exact typed evaluator input declarations and watched contents from the
 +/// consuming package. Capabilities are still inert inputs to its tool ABI.
++#[cfg(target_os = "linux")]
++pub fn observe_configured_local_comptime_watch_batch(
++    root: &Path, target: &str, profile: &str, sites: &[&str],
++    limits: ComptimeWatchLimits, expected: [u8; 32],
++) -> Result<(crate::ObservedConfiguredComptimeProfile, Vec<Vec<WatchedComptimeFile>>), String> {
++    let (declarations, watches) = linux::observe_local_comptime_sites_using(root, target,
++        profile, sites, limits, None, linux::LocalInputAuthority::StagedConfiguration(expected),
++        crate::ObservedConfiguredComptimeProfile::observe)?;
++    Ok((declarations, watches.into_iter().map(|(matched, _)| matched).collect()))
++}
++
 +#[cfg(target_os = "linux")]
 +pub fn observe_configured_local_comptime_inputs(
 +    root: &Path, scope: LocalComptimeInputScope<'_>, expected: [u8; 32],
@@ -25155,7 +25449,7 @@ index ba3c3c6..b39f9dd 100644
  #[cfg(not(target_os = "linux"))]
  pub fn observe_owned_local_comptime_inputs(
      _: &Path, _: LocalComptimeInputScope<'_>, _: [u8; 32],
-@@ -198,6 +216,15 @@ mod linux {
+@@ -198,6 +227,15 @@ mod linux {
          root: &Path, target: &str, profile: &str, sites: &[&str], limits: ComptimeWatchLimits,
          scratch_relative: Option<&Path>, authority: LocalInputAuthority<'_>,
      ) -> Result<(ObservedClosedComptimeProfile, ScopedWatchObservations), String> {
@@ -25171,7 +25465,7 @@ index ba3c3c6..b39f9dd 100644
          use super::super::{snapshot::MANIFEST, ProjectSnapshot, LOCKFILE};
          let (mut snapshot, directory) = ProjectSnapshot::anchored_compiler_reader(root)?;
          let bytes = observed_metadata(&directory, MANIFEST)?.ok_or("watched-project manifest is missing")?;
-@@ -223,11 +250,31 @@ mod linux {
+@@ -223,11 +261,31 @@ mod linux {
                  return Err("local comptime configuration changed after source staging".into());
              }
          }
@@ -25389,7 +25683,7 @@ index 0000000..9d2f293
 +    environment["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
 +sys.exit(subprocess.run(["wasmtime", "run", selected["executable"]], env=environment).returncode)
 diff --git a/crates/wosy-project/src/packages.rs b/crates/wosy-project/src/packages.rs
-index 4dddf29..26ee11c 100644
+index 4dddf29..bcb1f78 100644
 --- a/crates/wosy-project/src/packages.rs
 +++ b/crates/wosy-project/src/packages.rs
 @@ -7,10 +7,22 @@ use toml_edit::{Item, Table};
@@ -25430,7 +25724,7 @@ index 4dddf29..26ee11c 100644
 +pub use comptime_watches::{observe_owned_comptime_inputs_with_scratch, observe_owned_local_comptime_inputs_batch, observe_owned_local_comptime_watch_batch};
 +pub use comptime_watches::OwnedConfiguredComptimeInputs;
 +#[cfg(target_os = "linux")]
-+pub use comptime_watches::observe_configured_local_comptime_inputs;
++pub use comptime_watches::{observe_configured_local_comptime_inputs, observe_configured_local_comptime_watch_batch};
 +pub use comptime_watches::{compiler_source_configuration_identity, observe_comptime_watches, observe_local_comptime_inputs,
 +    observe_owned_local_comptime_inputs, OwnedLocalComptimeInputs, ComptimeWatchLimits,
 +    LocalComptimeInputScope, WatchedComptimeFile, WatchRoot};
@@ -25738,7 +26032,7 @@ index 0000000..f455aa1
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/comptime_result.rs b/crates/wosy-protocol/src/comptime_result.rs
-index a7c2a89..479fb23 100644
+index a7c2a89..ee68525 100644
 --- a/crates/wosy-protocol/src/comptime_result.rs
 +++ b/crates/wosy-protocol/src/comptime_result.rs
 @@ -57,6 +57,16 @@ fn identify(domain: &str, value: &impl Serialize) -> Result<NodeId, serde_json::
@@ -25815,7 +26109,7 @@ index a7c2a89..479fb23 100644
      }
 
      pub fn identity(self) -> NodeId { self.0 }
-@@ -220,6 +261,72 @@ mod tests {
+@@ -220,6 +261,74 @@ mod tests {
          }
      }
 
@@ -25825,6 +26119,7 @@ index a7c2a89..479fb23 100644
 +        let value = key.identify_typed_stdout(id(61), id(62)).unwrap();
 +        let root = ComptimeResultRoot::identify(id(63), "app", "release", [value]).unwrap();
 +        let mut observed = wosy_project::ArtifactComptimeObservation {
++            effective_capability_identity: None,
 +            source_root: id(63).0, result_root: root.identity().0, configuration_inputs: id(64).0,
 +            site: "solve".into(), watches: Vec::new(), additional_sites: Vec::new(),
 +            observed_evaluators: vec![wosy_project::ObservedArtifactEvaluator {
@@ -25870,6 +26165,7 @@ index a7c2a89..479fb23 100644
 +            fragment_ir: [0; 32], module: [0; 32], terminal: [0; 32], typed_result_shape: None, typed_scalar: None,
 +        };
 +        let mut recorded = wosy_project::ArtifactComptimeObservation {
++            effective_capability_identity: None,
 +            source_root: id(95).0, result_root: first.0.identity().0, configuration_inputs: [0; 32],
 +            site: "measure".into(), watches: Vec::new(), additional_sites: Vec::new(),
 +            observed_evaluators: vec![evaluator(b), evaluator(a)],
@@ -25888,7 +26184,7 @@ index a7c2a89..479fb23 100644
      #[test]
      fn exact_watch_and_tool_inputs_are_in_the_key() {
          let first = inputs().key().unwrap();
-@@ -246,7 +353,7 @@ mod tests {
+@@ -246,7 +355,7 @@ mod tests {
          let record = wosy_project::ObservedArtifactEvaluator {
              key: key.identity().0, result: result.identity().0, fragment_ir: id(1).0,
              module: id(19).0, terminal: id(20).0,
@@ -25897,7 +26193,7 @@ index a7c2a89..479fb23 100644
                  resolved_type: id(15).0, site: "select".into(), value: scalar.clone(),
              }),
          };
-@@ -291,3 +398,23 @@ mod tests {
+@@ -291,3 +400,23 @@ mod tests {
              Err(ComptimeIdentityError::ForeignTargetOrProfile)));
      }
  }
@@ -25922,7 +26218,7 @@ index a7c2a89..479fb23 100644
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..cef3df9 100644
+index acc34ef..56b511e 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
 @@ -7,7 +7,8 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
@@ -25990,7 +26286,7 @@ index acc34ef..cef3df9 100644
  #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
  #[repr(u8)]
  pub enum Kind {
-@@ -108,6 +148,14 @@ pub enum Kind {
+@@ -108,6 +148,16 @@ pub enum Kind {
      SemanticCheckQuery,
      SemanticCheckScalarFact,
      SemanticCheckQueryWithFact,
@@ -26002,19 +26298,22 @@ index acc34ef..cef3df9 100644
 +    RetainedTypedTerminals,
 +    RetainedTypedTerminalBody,
 +    RetainedTypedCasBody,
++    PackageSourceRoot,
++    PackageSourceMember,
  }
 
  impl Kind {
-@@ -119,6 +167,8 @@ impl Kind {
+@@ -119,6 +169,9 @@ impl Kind {
              BaseDeclarations, ModuleDeclarations, BuildDiagnosticReceipt, SavedBuildDiagnostic,
              SemanticSnapshot, SemanticComptime, SemanticBuild, SemanticCheck, SemanticCheckPartial, SemanticCheckModulePartial,
              SemanticCheckQuery, SemanticCheckScalarFact, SemanticCheckQueryWithFact,
 +            SemanticCheckSelection, CheckSelectionFiles, CheckSelectionQueries, RetainedExecutableLlvm, RetainedExecutableLlvmBody,
 +            RetainedTypedTerminals, RetainedTypedTerminalBody, RetainedTypedCasBody,
++            PackageSourceRoot, PackageSourceMember,
          ];
          tags.get(tag.checked_sub(1)? as usize).copied()
      }
-@@ -463,6 +513,11 @@ pub struct InstalledGitSelection {
+@@ -463,6 +516,11 @@ pub struct InstalledGitSelection {
  pub struct NamedSourceArtifact {
      pub identity: String,
      pub profile: ArtifactProfile,
@@ -26026,7 +26325,7 @@ index acc34ef..cef3df9 100644
  }
 
  #[derive(Deserialize, Serialize)]
-@@ -479,6 +534,8 @@ pub struct SourceConfig {
+@@ -479,6 +537,8 @@ pub struct SourceConfig {
      /// encodings and the incumbent profile routes byte-for-byte unchanged.
      #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
      pub artifact_variants: BTreeMap<String, BTreeMap<String, NamedSourceArtifact>>,
@@ -26035,7 +26334,7 @@ index acc34ef..cef3df9 100644
  }
 
  impl SourceConfig {
-@@ -512,6 +569,7 @@ mod source_envelope_tests {
+@@ -512,6 +572,7 @@ mod source_envelope_tests {
              parser: ParserPolicy { schema: NodeId(*parser), categories: vec!["WHY".into()] },
              profiles: BTreeMap::new(),
              artifact_variants: BTreeMap::new(),
@@ -26043,7 +26342,7 @@ index acc34ef..cef3df9 100644
          }
      }
 
-@@ -629,3 +687,16 @@ pub mod main_flow_check;
+@@ -629,3 +690,16 @@ pub mod main_flow_check;
  pub mod canonical_check_snapshot;
 
  pub mod canonical_check_value;
