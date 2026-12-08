@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "d344ceac7374c8c8b120245473ebd61709144e2ec4fa5b58978f206082e4ca9d",
+  "patch_sha256": "3010f47c9566a955e8760c8587c5e57d5f719fa3b13f48b2203ad5e97900e6c5",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -188,7 +188,7 @@
       "path": "crates/wosy-cli/src/artifact_inputs.rs",
       "base": "dev6",
       "base_sha256": "83888d990571ccbb06ffe1a90eecb16e6c320e233db48344a9fd5cc97b870b70",
-      "sha256": "3889f2dd144819869cda5bc8f81b277785c8504219689dfb38402a0465990092"
+      "sha256": "2354fe0b6df03b20e3a88558467e1756a47c6e1574f0453ec06904fe14027032"
     },
     {
       "path": "crates/wosy-cli/src/artifact_reuse/objects.rs",
@@ -308,7 +308,7 @@
       "path": "crates/wosy-cli/src/declared_artifact_delivery.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "f81dd6f8b4c266aaa889f6c105da70103de6a6d88cd6a1a1cd7b8bd42e24c78e"
+      "sha256": "f07ae541c1f56e52ae38f638e6d1edf8ee4dceb2cc6fbd15741862ee847cbe0e"
     },
     {
       "path": "crates/wosy-cli/src/diagnostic_output.rs",
@@ -398,7 +398,7 @@
       "path": "crates/wosy-cli/src/main.rs",
       "base": "dev3",
       "base_sha256": "c6bb8c6ecc487b217e429963ae60a298de0d9f9ed1ff8a1f593796f0147ef5f4",
-      "sha256": "698ee1355664f1ebe0de21e5c11989afe20a292b7ea3438f2488dcc78321bb5b"
+      "sha256": "aee174659fdd23822d7dc19511425f543d81d44ad48e5f21e6b79af8ef0f94e9"
     },
     {
       "path": "crates/wosy-cli/src/main_flow_owner.rs",
@@ -428,7 +428,7 @@
       "path": "crates/wosy-cli/src/ordinary_incremental.rs",
       "base": "dev6",
       "base_sha256": "c0d53831944a01555ee554c4680fbd2e716e94b5ba941d8573054d4a8f9fb187",
-      "sha256": "f1dc4766639fec0735e2df9e23057374c9eb424d904d791130b9297b2d03bf8e"
+      "sha256": "aa4bc7eb5277b2fdb87373006d3d3a487b7937fa44030d3d86f7d0618101a25d"
     },
     {
       "path": "crates/wosy-cli/src/project_sources.rs",
@@ -506,7 +506,7 @@
       "path": "crates/wosy-cli/src/source_state/diagnostic_report.rs",
       "base": "dev6",
       "base_sha256": "928e5ed3747b060c5de7de8790eab47ec252032be7eeadc0a0b8e374ce04acd4",
-      "sha256": "ffb05f0ed9e02df262b0004915799584cbd9ffcfcef86eff362d7f5a5db573d5"
+      "sha256": "fd7d041c604a3a73342de61572e09b3b0635bfb8ecebcfe67f6840978a77475d"
     },
     {
       "path": "crates/wosy-cli/src/source_state/diagnostics.rs",
@@ -1742,13 +1742,13 @@
       "path": "crates/wosy-project/src/comptime_tools.rs",
       "base": "dev6",
       "base_sha256": "c4c6209992c7ef72a1894fc33cb38cfadc2bbce90d7aad265bc7624945a78a72",
-      "sha256": "c2205477c9d900221e0e0dcdb75414e06ab17bbf14370e60028578376648f56e"
+      "sha256": "987dcc4f53d692a456b1201f5afa9d8a2239010019369a361cd4677263b74977"
     },
     {
       "path": "crates/wosy-project/src/lib.rs",
       "base": "dev3",
       "base_sha256": "a136b17374958c350d82879bb0e5a96a7ac599c2e1dbdf3961fe0906d4c19070",
-      "sha256": "c88fe7e74700fdb11eb1b10a765d5cba1745c01555a6c21f8853dd9f21e32d97"
+      "sha256": "19f25cbe934b83144225253d3536fddfa78474c7d030cd0f64ab04da6878eb6e"
     },
     {
       "path": "crates/wosy-project/src/packages/add.rs",
@@ -1766,7 +1766,7 @@
       "path": "crates/wosy-project/src/packages/artifact_generation.rs",
       "base": "dev6",
       "base_sha256": "4b4a1799fd65b5ae7fc55158707c66537a8315c548a6964a36ed452182086c1a",
-      "sha256": "af250e3ae4b574fc5c86846cc5038f8907b4c4ab582593fd5f3fb2b45a214103"
+      "sha256": "695d6ad5f805f6168c053382218d6c2891bfd965f3e0ad242c2b49492fa9f73e"
     },
     {
       "path": "crates/wosy-project/src/packages/comptime_caps.rs",
@@ -1820,7 +1820,7 @@
       "path": "crates/wosy-project/src/packages/init_templates/build-comptime-wasi",
       "base": "new",
       "base_sha256": null,
-      "sha256": "52d1353a3efc82865eb9de57d996285ab5826a5fb9be14e9103a43d30e4dbd7d"
+      "sha256": "ec089d3dea4ba6c20dc3b561db50920f08847d7b9e3a4075cb758e9314e2be58"
     },
     {
       "path": "crates/wosy-project/src/packages/init_templates/build-native",
@@ -1850,7 +1850,7 @@
       "path": "crates/wosy-project/src/packages/init_templates/run-comptime-wasi",
       "base": "new",
       "base_sha256": null,
-      "sha256": "3b50a83de5dc2ad02da60bfdcd2dc0b4d12234b26ef0aba20416a8fe57c5e889"
+      "sha256": "f4f671807cbfc9b2803d5cd29413b63f3c7d82a1e7ff99d70aa0dc71c44ed72a"
     },
     {
       "path": "crates/wosy-project/src/packages/init_templates/run-native",
@@ -1860,9 +1860,9 @@
     },
     {
       "path": "crates/wosy-project/src/packages/init_templates/run-wasmtime",
-      "base": "dev3",
-      "base_sha256": "dee9ae4598f862ecbea76da5ff99903687fe51f97233875cda3158365f3ea0c8",
-      "sha256": "dee9ae4598f862ecbea76da5ff99903687fe51f97233875cda3158365f3ea0c8"
+      "base": "new",
+      "base_sha256": null,
+      "sha256": "05ee189c9957c4c690d8ad8e93baece3f7af46090c27b2a5d55432c41f545eee"
     },
     {
       "path": "crates/wosy-project/src/packages/init_templates/start.ll",
@@ -2003,6 +2003,30 @@
       "sha256": "5240a159ed492ee9a76a63dd2cdba080a4110c93667fddf8bf4263c47f26462b"
     },
     {
+      "path": "crates/wosy-wasi-runner/Cargo.lock",
+      "base": "new",
+      "base_sha256": null,
+      "sha256": "bf5d4106a51e8d07da5a222dbfc609a2962a3a2f2ac4edbb7b0f29462dc94730"
+    },
+    {
+      "path": "crates/wosy-wasi-runner/Cargo.toml",
+      "base": "new",
+      "base_sha256": null,
+      "sha256": "25d93ed2e2df95d3839079f53e1dee32ffa5c353d5729bf1cf871f9cf0e46fb8"
+    },
+    {
+      "path": "crates/wosy-wasi-runner/README.md",
+      "base": "new",
+      "base_sha256": null,
+      "sha256": "7b8984e069fc19a3f767bc71db48a4849616b52c4f387bb367e5b8e20eae71e7"
+    },
+    {
+      "path": "crates/wosy-wasi-runner/src/main.rs",
+      "base": "new",
+      "base_sha256": null,
+      "sha256": "19221dc56ebf4e19b11e3743d35c315569f5264b69be89c9a939d0ec75a7755e"
+    },
+    {
       "path": "stdlib/.gitignore",
       "base": "dev3",
       "base_sha256": "ae9606304bfca2c14f73c45ecd51b2c05845f0186bc01fcb306223e6d0ce8ca1",
@@ -2024,7 +2048,7 @@
       "path": "stdlib/scripts/run-wasmtime",
       "base": "dev3",
       "base_sha256": "dee9ae4598f862ecbea76da5ff99903687fe51f97233875cda3158365f3ea0c8",
-      "sha256": "dee9ae4598f862ecbea76da5ff99903687fe51f97233875cda3158365f3ea0c8"
+      "sha256": "05ee189c9957c4c690d8ad8e93baece3f7af46090c27b2a5d55432c41f545eee"
     },
     {
       "path": "stdlib/scripts/start.ll",
