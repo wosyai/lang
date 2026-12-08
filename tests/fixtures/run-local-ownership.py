@@ -1268,6 +1268,10 @@ if (&left == null) { 0 } else {
         ):
             results.append(check(cli, target, name, body, None))
     guarded_inline_followup = [
+        ("unused guarded scalar needs no artificial presence test",
+         "u8 unused =? 4; 17", (17, 17), ""),
+        ("unused guarded storage with a moved field cleans up on success",
+         "Cell item = { .value = 9; }; Holder unused =? { .cell = item; .other = 4; }; 17", (17, 17), ""),
         ("guarded Bool scalar after explicit presence",
          "bool x =? true; if (&x == null) { 0 } else { if (x) { 17 } else { 0 } }", (17, 17), ""),
         ("guarded scalar lexical computation",

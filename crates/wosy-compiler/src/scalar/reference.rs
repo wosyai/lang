@@ -23214,8 +23214,15 @@ fn seal_guarded_scalar_allocations(
     if bindings.is_empty() { return None; }
     // Index each qualified owner once; neither guards nor alias accesses
     // scan the set of live fallible allocations.
-    let mut owners: Vec<(&ReferenceBindingId, Vec<GuardedScalarBranch>, Vec<usize>)> = Vec::new();
-    let mut owner_indices = HashMap::with_capacity(bindings.len());
+    let mut declared = bindings.keys().collect::<Vec<_>>();
+    declared.sort_unstable();
+    let mut owners: Vec<(&ReferenceBindingId, Vec<GuardedScalarBranch>, Vec<usize>)> = declared
+        .into_iter().map(|owner| (owner, Vec::new(), Vec::new())).collect();
+    let owner_indices = owners.iter().enumerate().map(|(index, (owner, _, _))| (*owner, index))
+        .collect::<HashMap<_, _>>();
+    // A never-read binding needs cleanup on the allocation-success path,
+    // but no authored null prove. A read that needs presence remains checked
+    // by the replay that precedes this sealing step.
     for (branch, edge) in &points.guarded_allocation_edges {
         // Only an authored null comparison is a lowering receipt. The
         // containing conditional's implication is for reference flow only.
@@ -23228,18 +23235,10 @@ fn seal_guarded_scalar_allocations(
         {
             return None;
         }
-        bindings.get(&edge.binding)?;
-        let index = *owner_indices.entry(&edge.binding).or_insert_with(|| {
-            let index = owners.len();
-            owners.push((&edge.binding, Vec::new(), Vec::new()));
-            index
-        });
+        let index = *owner_indices.get(&edge.binding)?;
         owners[index].1.push(GuardedScalarBranch {
             condition: edge.condition.0, branch: *branch, present_on_then: *then == edge.present,
         });
-    }
-    if owners.len() != bindings.len() {
-        return None;
     }
     for (ordinal, owner) in &points.fallible_alias_accesses {
         owners[*owner_indices.get(owner)?].2.push(ordinal.0);
