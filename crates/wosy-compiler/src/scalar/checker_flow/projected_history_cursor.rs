@@ -274,6 +274,13 @@ pub(in super::super) fn drive_finite_history<'p>(
         let mut cursor = ExactCallCursor::arbitrary_root(body, &result.ty)?;
         cursor.roots.callable_history = Some(&histories);
         if body.structure.checker_has_extended_scalar_local { cursor.allow_extended_scalar_locals(); }
+        if is_integer_type(&result.ty) && body.structure.blocks.get(body.structure.root.0)
+            .and_then(|block|block.items.last()).is_some_and(|item|
+                matches!(&item.kind,BlockItemKind::FinalOutput(slot) if body.structure.checker_direct_targets.contains_key(&slot.expression)))
+        {
+            cursor.allow_real_integer_tail_call();
+        }
+
         Machine::Scalar { cursor, inputs: Vec::new() }
     } else {
         Machine::enter(body, &histories, entry, actual_storage.is_none(), field_read, array_read, math_call, scalar_getter, provider_call)?
@@ -447,6 +454,11 @@ pub(in super::super) fn drive_finite_history<'p>(
                         work.set(fuel);
                         ProjectedUnitHistory { operands: &operands, row: path.0.first()? }.entry(signature.parameters.get(offset..)?, work)?
                     }
+                    ExactCallEffect::TailInteger { ty,.. } if target==root && discard_root_scalar
+                        && is_integer_type(ty) && signature.parameters.len()==1 => {
+                        actual_nested_argument(body,site,roots,&path,true,false,None)
+                            .callable_history_entry(&signature.parameters,work)?
+                    }
                     ExactCallEffect::Scalar { binding, ty, .. }
                         if binding.is_some() || (roots.allow_projected_guard_calls && *ty == ScalarType::Bool
                             && super::super::checker_project::direct_history_boolean_inputs(&signature.parameters) && cursor.guard.is_some()) => {
@@ -517,6 +529,13 @@ pub(in super::super) fn drive_finite_history<'p>(
                 continue;
             }
             if pending.row != cursor.path.0.len() || pending.receipts.len() != pending.row { return None; }
+            if matches!(pending.effect,ExactCallEffect::TailInteger {..}) {
+                if target!=root || !discard_root_scalar || pending.route.as_ref()?.scalar_offset()!=0
+                    || pending.receipts.iter().any(|receipt|
+                        !matches!(receipt,CallableHistoryCall::ScalarPartitions(parts,_) if !parts.is_empty()))
+                {return None;}
+                return Some(CallableHistoryCompletion::Exhausted(observed.get() || roots.reached_obligation));
+            }
             if let ExactCallEffect::Scalar { binding, ty, .. } = pending.effect {
                 if *ty == ScalarType::Bool {
                     if !roots.allow_projected_guard_calls || !pending.computed.is_empty()
@@ -651,7 +670,8 @@ pub(in super::super) fn drive_finite_history<'p>(
                 let progress = if independent {
                     // The shared history already suspends unresolved bound
                     // calls. A ready receipt must not re-enter exact suspension.
-                    cursor.advance::<true>(body, Some(&mut apply), false, false, false, true, &mut sink)
+                    let tail=cursor.roots.allow_real_integer_tail_call;
+                    cursor.advance::<true>(body, Some(&mut apply), false, tail, false, true, &mut sink)
                 } else if boolean {
                     cursor.advance::<true>(body, None, false, false, false, true, &mut sink)
                 } else if requirements || cursor.roots.projected_history_prunes.is_some() {

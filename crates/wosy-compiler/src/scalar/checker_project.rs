@@ -17155,6 +17155,10 @@ fn plan_closed_authored_roots(
             callable_roots.push((module, item));
             continue;
         }
+        if allow_startup_scalars && plan_symbolic_integer_tail_root(project,calls,(module,item),body,&mut history_work).is_some() {
+            callable_roots.push((module,item));
+            continue;
+        }
         if allow_startup_scalars && plan_symbolic_directive_predicates(project,calls,(module,item),body,&mut history_work).is_some() {
             callable_roots.push((module,item));
             continue;
@@ -19342,6 +19346,40 @@ fn closed_independent_integer_graph(
     Some(())
 }
 
+/// Authorize the outer unused integer result, not a summary visible to
+/// another call. The tail itself still enters the exact verified source.
+#[cfg(feature = "internal-checker")]
+fn plan_symbolic_integer_tail_root(project:&ScalarProject,calls:&ProjectCallSiteResults,
+    root:PreparedCallable,body:&FunctionCallSites,work:&mut usize)->Option<()> {
+    use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity};
+    let [caller_output]=body.boundary.results.as_slice() else {return None;};
+    if !is_integer_type(&caller_output.ty) || !body.checker_closed_calling_frame()
+        || body.contextual_formal().is_some() || body.structure.has_ordinary_contextual_places()
+        || !body.assignments.is_empty() || !body.structure.checker_selected_snapshots.is_empty()
+        || !body.structure.checker_ordinary_directive_calls.is_empty()
+        || !witness_history_directives_mode(body,true,false,false) {return None;}
+    let [call]=body.call_occurrences.as_slice() else {return None;};
+    let site=call.ordinal;
+    let BlockItemKind::FinalOutput(slot)=&body.structure.blocks.get(body.structure.root.0)?.items.last()?.kind
+        else {return None;};
+    if slot.expression!=site || slot.output!=0 {return None;}
+    let signature=body.checked_call_signatures.get(&site)?;
+    let [argument_ty]=signature.parameters.as_slice() else {return None;};
+    let OccurrenceNode::Expression(argument)=body.structure.edges.get(&(
+        OccurrenceParent::Expression(site),OccurrenceEdge::CallArgument(0),
+    ))? else {return None;};
+    if !is_integer_type(argument_ty) || body.structure.checked_types.expressions.get(argument)!=Some(argument_ty)
+        || !matches!(body.prepared_plain_name(*argument),Some(PlainNameIdentity::Lexical(_)))
+        || !matches!(signature.outputs.outputs.as_slice(),[output] if output.ty==caller_output.ty) {return None;}
+    let child=authenticate_prepared_direct_edge(project,calls,root.0,body,site,signature)?;
+    if child==root || child.0!=root.0 {return None;}
+    let leaf=calls.function_body(child.0,child.1,None)?;
+    if !leaf.structure.checker_directives.is_empty() || !closed_startup_scalar_history(leaf)
+        || !leaf.call_occurrences.is_empty() || !leaf.assignments.is_empty() {return None;}
+    super::checker_flow::charge_call_work(work,body.occurrences.len().saturating_add(leaf.occurrences.len()))?;
+    Some(())
+}
+
 /// Qualified Boolean predicate bodies may be entered without a stored
 /// namespace frame only through the already authenticated finite typed plan.
 #[cfg(feature = "internal-checker")]
@@ -20199,6 +20237,13 @@ fn collect_unreached_authored_paths(
             planned
         } {
             graph.visit_with_qualified_scalars((ordinal, item), true, true)
+        } else if proof_free_ranks && {
+            let mut spent=work.get();
+            let planned=plan_symbolic_integer_tail_root(project,calls,(ordinal,item),body,&mut spent).is_some();
+            if planned {work.set(spent);}
+            planned
+        } {
+            graph.visit_with_qualified_scalars((ordinal,item),true,false)
         } else if proof_free_ranks && (closed_independent_boolean_root(body) || closed_independent_boolean_unit(body)) {
             // This declaration has no receiving call, but its return paths
             // and obligations must still be traced from unrestricted arguments.
