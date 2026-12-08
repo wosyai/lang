@@ -2671,7 +2671,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     if matches!(calls.structure.checked_types.expressions.get(&ordinal),
                         Some(ScalarType::RawPointer(_)))
                     {
-                        self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                        let point = self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                        // Raw null remains outside checked-reference origins, but
+                        // an exact typed null comparison only observes an address.
+                        if canonical_null && self.aggregate_facts.tracks_read_sources() {
+                            self.aggregate_facts.raw_nulls.insert(point);
+                        }
                         return Ok(ReferenceValue::Other);
                     }
                     let id = self.intern(ReferenceOrigin::Null { span });
