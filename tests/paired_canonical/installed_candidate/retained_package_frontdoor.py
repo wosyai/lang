@@ -1,4 +1,5 @@
 """Exercise the retained package with no instrumented runtime selection."""
+import hashlib
 import json
 import os
 import socket
@@ -8,30 +9,31 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from shared_cst_witness import cli, configure
+from shared_cst_witness import cli, configure, tools
 
 
-BUILDER = """#!/bin/sh
-set -eu
-test -s "$1"
-test -s "$3"
-test -s "$4"
-printf 'built\\n' >> builder-count
-printf '#!/bin/sh\\nexit 0\\n' > "$2/main"
-chmod 700 "$2/main"
-"""
-RUNNER = """
-import json
-from pathlib import Path
-import subprocess
-import sys
+def binary_stamp(artifact, layout):
+    executable = Path(artifact["executable"])
+    identity = executable.stat()
+    body = executable.read_bytes()
+    assert body.startswith(b"\x7fELF" if layout == "native" else b"\0asm")
+    return identity.st_dev, identity.st_ino, identity.st_mtime_ns, hashlib.sha256(body).hexdigest()
 
-mode, path = sys.argv[1:]
-manifest = json.loads(Path(path).read_bytes())
-assert json.loads(manifest["identity"]["runner_identity"])["args"] == [mode]
-assert subprocess.run([manifest["executable"]], check=True).returncode == 0
-Path("runner-count").open("a").write(mode + "\\n")
-"""
+
+def count_builds(project):
+    return len((project / "build-ledger").read_text().splitlines())
+
+
+def selected_named_pin(project, env):
+    prefix = b"named retained-before-restart app dev "
+    lines = [line for line in invoke(project, env, "cache", "list").stdout.splitlines()
+             if line.startswith(prefix)]
+    if not lines:
+        return None
+    assert len(lines) == 1
+    identity = lines[0][len(prefix):]
+    assert len(identity) == 64 and bytes.fromhex(identity.decode())
+    return identity
 
 
 def invoke(project, env, *args, expected=0):
@@ -97,35 +99,39 @@ with tempfile.TemporaryDirectory(prefix="wosy-public-retained-", dir="/tmp") as 
             project = isolated / layout
             configure(project, layout, output)
             build = project / "fixture-builder"
-            build.write_text(BUILDER)
+            build.write_text("#!/usr/bin/env -S python3 -I\n" + tools["BUILD_RECIPE"])
             build.chmod(0o700)
-            (project / "runner.py").write_text(RUNNER)
             manifest = project / "wosy.toml"
             configuration = manifest.read_text()
             configuration = configuration.replace('command = ["python3", "builder.py"]', 'command = ["./fixture-builder"]')
-            configuration = configuration.replace(f'args = ["{layout}", "-O0"]', 'args = []')
-            configuration = configuration.replace(f'args = ["{layout}", "alpha"]', 'args = ["before"]')
+            configuration = configuration.replace(f'args = ["{layout}", "alpha"]', f'args = ["{layout}", "before"]')
             manifest.write_text(configuration)
             invoke(project, env, "parse", "app")
             invoke(project, env, "check", "app", "--profile", "dev")
             missing = invoke(project, env, "run", "app", "--profile", "dev", expected=1)
-            assert b"no selected build artifact" in missing.stderr and not (project / "runner-count").exists()
+            assert b"no selected build artifact" in missing.stderr and not (project / "run-ledger").exists()
             invoke(project, env, "build", "app", "--profile", "dev")
             invoke(project, env, "run", "app", "--profile", "dev")
             first_path, first = current(project)
+            initial_binary = binary_stamp(first, layout)
             invoke(project, env, "check", "app", "--profile", "dev")
             assert current(project) == (first_path, first)
             invoke(project, env, "build", "app", "--profile", "dev")
             assert current(project) == (first_path, first)
-            assert (project / "builder-count").read_text() == "built\n"
-            manifest.write_text(configuration.replace('args = ["before"]', 'args = ["after"]'))
+            assert count_builds(project) == 1
+            assert binary_stamp(current(project)[1], layout) == initial_binary
+            manifest.write_text(configuration.replace(f'args = ["{layout}", "before"]', f'args = ["{layout}", "after"]'))
             invoke(project, env, "build", "app", "--profile", "dev")
             next_path, selected = current(project)
             assert first_path != next_path and first["executable"] == selected["executable"]
             assert first["identity"]["runner_identity"] != selected["identity"]["runner_identity"]
-            assert (project / "builder-count").read_text() == "built\n"
+            assert count_builds(project) == 1
+            assert binary_stamp(current(project)[1], layout) == initial_binary
             invoke(project, env, "run", "app", "--profile", "dev")
-            assert (project / "runner-count").read_text() == "before\nafter\n"
+            assert tools["read_ledger"](project, "run-ledger") == [["runner-v1", "before"], ["runner-v1", "after"]]
+            invoke(project, env, "cache", "pin", "retained-before-restart")
+            pinned = selected_named_pin(project, env)
+            assert pinned is not None
 
             # Installed Linux CLI processes now exercise a fresh daemon PID
             # against the same durable graph and client catalogue. Neither
@@ -134,13 +140,18 @@ with tempfile.TemporaryDirectory(prefix="wosy-public-retained-", dir="/tmp") as 
             stop_owner(manager)
             manager = start_owned_daemon(owner, env, endpoint)
             assert manager.pid != prior_pid
+            assert selected_named_pin(project, env) == pinned
             invoke(project, env, "parse", "app")
             invoke(project, env, "check", "app", "--profile", "dev")
             invoke(project, env, "build", "app", "--profile", "dev")
             assert current(project) == (next_path, selected)
-            assert (project / "builder-count").read_text() == "built\n"
+            assert count_builds(project) == 1
+            assert binary_stamp(current(project)[1], layout) == initial_binary
             invoke(project, env, "run", "app", "--profile", "dev")
-            assert (project / "runner-count").read_text() == "before\nafter\nafter\n"
+            assert tools["read_ledger"](project, "run-ledger") == [["runner-v1", "before"], ["runner-v1", "after"], ["runner-v1", "after"]]
+            assert selected_named_pin(project, env) == pinned
+            invoke(project, env, "cache", "unpin", "retained-before-restart")
+            assert selected_named_pin(project, env) is None
             assert not (project / ".wosy/incremental-daemon").exists()
             assert (isolated / "cache/wosy/daemon-v1/graph").is_dir() and manager.poll() is None
             print(layout, "packaged Parse/Build/Check/Run selected its retained owner with no fixture switch")
