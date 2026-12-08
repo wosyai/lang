@@ -6138,10 +6138,10 @@ index ae9c58c..8fadf20 100644
 +the policy never deletes the filesystem executable or changes the program.
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..eefd5a1
+index 0000000..3e20589
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1920 @@
+@@ -0,0 +1,2056 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -7016,6 +7016,142 @@ index 0000000..eefd5a1
 +    #[test]
 +    fn configured_package_check_cap_does_not_depend_on_build() {
 +        configured_wire_check(true, false, Some(NonZeroUsize::MIN));
++    }
++
++    #[test]
++    fn configured_dependency_batch_keeps_roster_order_and_one_diagnostic_cap() {
++        use crate::canonical_check_owner::{read, send, run_retained, CheckDemand};
++        use crate::configured_check_delivery::{CheckDelivery, CheckEffect};
++        use crate::configured_check_delivery_wire::{self as delivery_wire, CheckDeliveryMessage};
++        use std::io::{BufReader, Cursor};
++        use wosy_project::{ProjectConfiguration, ProjectContext, TargetLayout};
++
++        let scratch = super::local_daemon_socket::TestScratch::new().unwrap();
++        let root = scratch.path().canonicalize().unwrap();
++        let manifest = |package: &str, target: &str, profile: &str, output: &str| format!(r#"
++[package]
++name = "{package}"
++default_target = "{target}"
++source_root = "src"
++[comments]
++categories = []
++[builders]
++[runners]
++[targets.{target}]
++root = "src/main.w"
++default_profile = "{profile}"
++[targets.{target}.artifacts.main]
++artifact = "RuntimeStdio"
++[targets.{target}.artifacts.main.profiles.{profile}]
++backend = "llvm"
++output = "{output}"
++builder = "never"
++run_runner = "never"
++[targets.{target}.profiles.{profile}]
++main_artifact = "main"
++"#);
++        let projects = [
++            (root.clone(), manifest("app", "app", "dev", "native") + "\n[dependencies.dep]\npath = \"dep\"\n", "app", 0),
++            (root.join("dep"), manifest("dep", "owned", "checked", "wasm-wasip1"), "dep", 41),
++        ];
++        for (dir, manifest, message, status) in projects {
++            fs::create_dir_all(dir.join("src")).unwrap();
++            fs::write(dir.join("wosy.toml"), manifest).unwrap();
++            fs::write(dir.join("src/main.w"), format!(r#"%%start
++core.require(false, {{ .stdout = "{message}"; .stderr = ""; .code = {status}; .files = []; }});
++%%end
++"#)).unwrap();
++        }
++
++        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
++        let graph_dir = root.join("graph");
++        let (configuration, primary_manifest, dependencies) =
++            ProjectConfiguration::load_with_dependency_check_targets(&root).unwrap();
++        let [dependency] = dependencies.as_slice() else { panic!("expected the declared dependency owner"); };
++        let primary = ProjectContext::from_manifest(&root, "app", primary_manifest.as_table()).unwrap();
++        assert_eq!((&*dependency.target, &*dependency.profile), ("owned", "checked"));
++        assert!(dependency.git_checkout.is_none());
++        let native = configuration.artifact_profile("app", "dev").unwrap().2.target_layout().unwrap();
++        assert_ne!(native, dependency.layout);
++
++        let request = |store: &SourceStore, cap: usize, replace_dependency_layout: bool, seed_authored: bool| {
++            let mut data = Vec::new();
++            send(&mut data, &"begin").unwrap();
++            let mut append = |project: &ProjectContext, config: &ProjectConfiguration, target: &str, profile: &str,
++                              layout: TargetLayout, manifest: &wosy_project::ParsedProjectManifest, main_flow_only: bool| {
++                let policy = ParserPolicy { schema: NodeId(*wosy_syntax::base_cst_schema()), categories: vec![] };
++                let declared = (!main_flow_only).then(|| {
++                    let directory = ProjectContext::declared_package_source_root(manifest.as_table()).unwrap();
++                    crate::canonical_loader::declared_package_proof_paths(&project.root, project, config,
++                        &directory, None).unwrap().into_iter().collect()
++                });
++                let mut observed = Vec::new();
++                let graph = crate::canonical_loader::observe_check_graph(&project.root, project, config, declared,
++                    None, |_, _| Ok(None), |file, fresh| {
++                        let parse = fresh.result();
++                        let (node, delta) = wosy_cli::source_preparation::pack_authenticated_authored_file(
++                            file, &policy, parse.canonical_cst(), &parse.comments,
++                        ).map_err(|error| error.to_string())?;
++                        observed.push((file.clone(), parse.source.clone(), node, delta));
++                        Ok(())
++                    }).unwrap();
++                assert_eq!(observed.len(), 1);
++                for (file, source, node, delta) in observed {
++                    if seed_authored {
++                        runtime.block_on(store.retain_fresh_authored_file_from_bound_compiler(node, &delta, &policy)).unwrap();
++                    } else {
++                        assert!(store.independently_retained_authored_file(&file, &source, &policy).unwrap().is_some());
++                    }
++                    send(&mut data, &serde_json::json!({"target": target, "policy": policy, "file": file, "source": source})).unwrap();
++                }
++                send(&mut data, &"select").unwrap();
++                send(&mut data, &serde_json::json!({
++                    "target": target, "profile": profile, "layout": layout, "categories": [],
++                    "opaque_artifact": false, "exports": null,
++                    "demand": {"main_flow_only": main_flow_only, "limit": cap, "dependencies": true},
++                    "manifest_digest": *blake3::hash(manifest.raw().as_bytes()).as_bytes(), "graph": graph,
++                })).unwrap();
++            };
++            append(&primary, &configuration, "app", "dev", native, &primary_manifest, true);
++            append(&dependency.project, &dependency.configuration, &dependency.target, &dependency.profile,
++                if replace_dependency_layout { native } else { dependency.layout }, &dependency.manifest, false);
++            send(&mut data, &"published").unwrap();
++            data
++        };
++        let run = |store: Arc<SourceStore>, cap: usize, wrong_layout: bool, seed_authored: bool| -> Result<CheckDelivery, String> {
++            let two = NonZeroUsize::new(2).unwrap();
++            let worker = SourceStorageWorker::new(store.clone(), runtime.handle().clone(), two, two, two).unwrap();
++            let demand = CheckDemand { main_flow_only: true, limit: NonZeroUsize::new(cap), dependencies: true };
++            let input = request(&store, cap, wrong_layout, seed_authored);
++            let mut response = Vec::new();
++            runtime.block_on(run_retained(&root, Some("app"), "dev", demand, [9;32], &store, &worker,
++                &mut BufReader::new(Cursor::new(input)), &mut response)).map_err(|error| error.to_string())?;
++            let mut output = BufReader::new(Cursor::new(response));
++            assert_eq!(read::<String>(&mut output).unwrap(), "ready");
++            for _ in 0..2 {
++                assert!(read::<serde_json::Value>(&mut output).unwrap()["cst"].is_array());
++                assert_eq!(read::<String>(&mut output).unwrap(), "selected");
++            }
++            let CheckDeliveryMessage::Complete { delivery } = delivery_wire::read(&mut output).unwrap()
++                else { panic!("dependency Check must yield one sealed result"); };
++            Ok(delivery)
++        };
++
++        let store = Arc::new(runtime.block_on(async { SourceStore::open(&graph_dir, 8 << 20).unwrap() }));
++        assert_eq!(run(store.clone(), 2, true, true).unwrap_err(), "Check dependency selection differs from its resolved owner");
++        let one = run(store.clone(), 1, false, false).unwrap();
++        assert_eq!(one.status, 0);
++        assert_eq!(one.effects, [CheckEffect::Stdout { bytes: b"app".to_vec() }]);
++        let two = run(store.clone(), 2, false, false).unwrap();
++        assert_eq!(two.status, 41);
++        assert_eq!(two.effects, [CheckEffect::Stdout { bytes: b"app".to_vec() },
++            CheckEffect::Stdout { bytes: b"dep".to_vec() }]);
++        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
++        let store = Arc::new(runtime.block_on(async { SourceStore::open(&graph_dir, 8 << 20).unwrap() }));
++        assert_eq!(run(store.clone(), 2, false, false).unwrap(), two);
++        assert!(!root.join(".wosy/artifacts").exists());
++        assert!(!root.join("dep/.wosy").exists());
++        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
 +    }
 +
 +    #[test]

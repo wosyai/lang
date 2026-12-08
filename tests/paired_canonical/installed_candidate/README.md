@@ -248,6 +248,10 @@ The qualification fixtures cover:
   executable. Separately, the ordinary capped package request and the
   all-errors MainFlow request exercise the same configured owner, with exact
   authored effects, both layouts, and Check/Build projection independence.
+- A Native64 primary and a WASI dependency keep their exact target/profile
+  ownership and ordered effects under a single global diagnostic cap. The
+  configured owner rejects a mismatched dependency layout. The same result
+  and retained authored packets survive reopening without a Build.
 - A native artifact built by Clang activates the acknowledged source generation
   and its dirty-worktree pin. The typed WASI roster restores independently
   verified LLVM and binary bytes. A wrong terminal cannot attach its Check
