@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::GitDirectory;
 use super::{GitProject, LockedPackage, PackageLock, LOCKFILE};
 use super::graph::GitRequirement;
@@ -172,17 +172,17 @@ impl ProjectSnapshot {
     }
 
     pub(super) fn git_project(&self) -> Result<GitProject, String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let file = self.directory_lock.as_ref().expect("Linux directory lock").try_clone()
+            let file = self.directory_lock.as_ref().expect("held project directory lock").try_clone()
                 .map_err(|error| format!("cannot clone project directory handle: {error}"))?;
             Ok(GitProject { root: self.root.clone(), directory: GitDirectory::new(file)? })
         }
         #[cfg(windows)]
         { windows::native_git_backend::read_project(&self.windows, &self.root) }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            Err("Git dependency sync and loading are currently supported only on Linux".to_owned())
+            Err("Git dependency sync and loading are unavailable on this host".to_owned())
         }
     }
 

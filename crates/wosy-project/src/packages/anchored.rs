@@ -184,7 +184,7 @@ impl GitDirectory {
         platform::mkdir(&self.file, name, 0o777)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
     pub(super) fn create_private_file(&self, name: &Path) -> io::Result<File> {
         use std::ffi::CString;
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -195,7 +195,10 @@ impl GitDirectory {
         // SAFETY: the held directory and C basename are live; an initial file
         // must be created exclusively, never reopened or followed.
         // Darwin mode_t is u16 and is promoted to C int for openat varargs.
+        #[cfg(target_os = "macos")]
         let mode = 0o666 as libc::c_int;
+        #[cfg(target_os = "linux")]
+        let mode = 0o666 as libc::mode_t;
         let fd = unsafe {
             libc::openat(self.file.as_raw_fd(), name.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
@@ -235,6 +238,61 @@ impl GitDirectory {
         platform::inherit_in(&self.file, command)
     }
 
+
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+    pub(super) fn ensure_subdirectories(&self, path: &Path) -> Result<Self, String> {
+        if path.as_os_str().is_empty() { return Ok(self.clone()); }
+        crate::PackageRelativePath::new(path.to_path_buf())?;
+        let mut parent = self.clone();
+        for component in path.components() {
+            let Component::Normal(name) = component else { continue };
+            let name = Path::new(name);
+            // The stage itself is owner-only. Preserve normal umask on
+            // package directories that will later be published from it.
+            match parent.mkdir(name) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(describe(name, error)),
+            }
+            parent = parent.directory(name)?
+                .ok_or_else(|| format!("new staging directory {} disappeared", name.display()))?;
+        }
+        Ok(parent)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn require_private_stage(&self) -> io::Result<()> {
+        platform::require_private_stage(&self.file)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn empty_private_tree(&self) -> Result<(), String> {
+        for name in self.entries().map_err(|e| e.to_string())? {
+            let name = Path::new(&name);
+            // Never traverse a link. Only generated, held directories are
+            // recursed. A changed or unfamiliar object is left for recovery.
+            let Some(file) = self.open(name)? else { continue };
+            let metadata = file.metadata().map_err(|error| describe(name, error))?;
+            if metadata.is_dir() {
+                let child = self.with_opened_child(file)?;
+                child.empty_private_tree()?;
+                if self.directory(name)?.as_ref() != Some(&child) {
+                    return Err(format!("private stage entry {} changed", name.display()));
+                }
+                self.remove_empty_directory(name).map_err(|error| describe(name, error))?;
+            } else if metadata.is_file() {
+                let identity = platform::identity(&file).map_err(|error| describe(name, error))?;
+                let current = self.source(name)?.ok_or_else(|| format!("staged file {} disappeared", name.display()))?;
+                if platform::identity(&current).map_err(|error| describe(name, error))? != identity {
+                    return Err(format!("private staged file {} changed", name.display()));
+                }
+                platform::remove_file(&self.file, name).map_err(|error| describe(name, error))?;
+            } else {
+                return Err(format!("unexpected object in held stage: {}", name.display()));
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
     pub(super) fn use_as_child_directory(&self, command: &mut Command) -> io::Result<()> {

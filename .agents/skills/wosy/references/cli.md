@@ -26,7 +26,7 @@ Advances Git pins by fast-forward and reapplies patches. Conflicts or unsnapshot
 
 - Linux: requires kernel 5.6+, `/proc`, and Git.
 - Windows x64: the earlier parity candidate passed native `dep add` and `dep sync` for a project-relative Git origin such as `./upstream`. Anonymous HTTPS transitive graphs are not qualified.
-- macOS: Git dependency operations are disabled in the public CLI. A private local test does not enable them.
+- macOS: the Darwin backend handles `wosy dep add` and `wosy dep sync` with Git available on `PATH`. It supports HTTP(S), SSH (including `host:path`), Git URLs, and ordinary or bare local repositories supplied by path. The local object store must be independent; Git worktree indirections and alternate stores are not accepted by this backend. Use a volume that supports atomic rename/exchange and a project that allows a private stage. The current port still needs a native macOS qualification run.
 
 ## `wosy parse [TARGET]`
 

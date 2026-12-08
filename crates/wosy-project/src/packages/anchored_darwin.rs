@@ -186,6 +186,46 @@ pub(super) fn remove_directory(dir: &File, name: &Path) -> io::Result<()> {
     result(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) })
 }
 
+pub(super) fn require_private_stage(file: &File) -> io::Result<()> {
+    // Darwin's ACL can grant access beyond POSIX mode bits. Reject a stage
+    // with an inherited ACL before writing any user material there. Checking
+    // by descriptor never changes the enclosing project's permissions.
+    unsafe extern "C" {
+        fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+        fn acl_get_entry(acl: *mut libc::c_void, id: libc::c_int, entry: *mut *mut libc::c_void) -> libc::c_int;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+    }
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid takes no parameters and does not modify the process.
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::other("staging directory must be owned and private"));
+    }
+    // SAFETY: file is live. A non-null ACL belongs to this call.
+    let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) { return Ok(()); }
+        return Err(error);
+    }
+    let mut entry = std::ptr::null_mut();
+    // SAFETY: acl and the output pointer are live. ACL_FIRST_ENTRY is 0
+    // in Darwin's sys/acl.h. Preserve errno before releasing the ACL.
+    let status = unsafe { acl_get_entry(acl, 0, &mut entry) };
+    let error = io::Error::last_os_error();
+    unsafe { acl_free(acl); }
+    if status == 0 {
+        return Err(io::Error::other("private Git staging does not accept inherited ACL entries"));
+    }
+    if error.raw_os_error() == Some(libc::EINVAL) { Ok(()) } else { Err(error) }
+}
+
+pub(super) fn remove_file(dir: &File, name: &Path) -> io::Result<()> {
+    let name = component(name)?;
+    // SAFETY: this is a basename relative to a held directory. unlinkat
+    // removes the name itself and never traverses it.
+    result(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) })
+}
+
 pub(super) fn rename(
     from: &File, path: &Path, into: &File, name: &Path, exchange: bool,
 ) -> io::Result<()> {

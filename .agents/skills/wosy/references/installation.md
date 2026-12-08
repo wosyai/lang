@@ -27,7 +27,7 @@ If the Windows executable reports a missing MSVC runtime DLL, install the [Micro
 | Task | Install only if needed |
 | --- | --- |
 | Parse without Git dependencies | No compiler toolchain beyond Wosy and its host runtime |
-| Fetch or sync Git dependencies | Git on a supported host; see [Git dependencies by host](cli.md#git-dependencies-by-host) |
+| Fetch or sync Git dependencies | Git on `PATH` only if using Git dependencies; see [Git dependencies by host](cli.md#git-dependencies-by-host) |
 | Build native programs | Clang, system linker and development SDK |
 | Build WASM | Clang and `wasm-ld` |
 | Run WASI locally | Wasmtime |

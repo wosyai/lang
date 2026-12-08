@@ -3,12 +3,21 @@ use super::patches::{GitOverlay, PatchStack, PatchStackId};
 use crate::{dependency_diagnostic, project_dependencies, scalar_string, DependencyDeclaration, DependencySource, GitSource};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
+#[cfg(not(target_os = "macos"))]
+use std::fs;
+#[cfg(not(target_os = "macos"))]
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+#[cfg(not(target_os = "macos"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use toml_edit::Item;
+
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[path = "git_darwin.rs"]
+mod darwin;
 
 pub(super) const PINS: &str = ".wosy-pins";
 
@@ -213,16 +222,13 @@ impl Staging {
     ) -> Result<FrozenTree, String> {
         let stage = self.workspace(git)?;
         let slot = Path::new("snapshots").join(name);
-        let frozen = stage.path.join(&slot);
-        fs::create_dir_all(&frozen).map_err(|error| format!("cannot stage snapshot for {name}: {error}"))?;
+        stage.make_tree(&slot).map_err(|error| format!("cannot stage snapshot for {name}: {error}"))?;
         let mut files = BTreeMap::new();
         collect_tree_files(live, |path, contents, executable| {
-            let destination = frozen.join(path);
-            let snapshot = (|| -> std::io::Result<blake3::Hash> {
-                fs::create_dir_all(destination.parent().expect("snapshot file parent"))?;
-                let output = OpenOptions::new().write(true).create_new(true).open(destination)?;
-                copy_hashed(contents, output)
-            })().map_err(|error| format!("cannot capture {name} file {path}: {error}"))?;
+            let output = stage.stage_file(&slot.join(path))
+                .map_err(|error| format!("cannot stage {name} file {path}: {error}"))?;
+            let snapshot = copy_hashed(contents, output)
+                .map_err(|error| format!("cannot capture {name} file {path}: {error}"))?;
             files.insert(path.to_owned(), (snapshot, executable));
             Ok(())
         })?;
@@ -271,11 +277,9 @@ impl Staging {
         receipt_only: bool,
     ) -> Result<(), String> {
         let staging = self.workspace(git)?;
-        let receipt = staging.path.join(DEPS).join(PINS).join(name);
-        fs::create_dir_all(receipt.parent().expect("receipt staging parent"))
-            .map_err(|error| format!("cannot create provenance staging directory: {error}"))?;
+        let receipt = Path::new(DEPS).join(PINS).join(name);
         let expected_receipt = overlay_receipt(&git.directory, &checkout, name, pin, stack.identity(), working, routes)?;
-        fs::write(&receipt, &expected_receipt)
+        staging.write_file(&receipt, expected_receipt.as_bytes())
             .map_err(|error| format!("cannot stage provenance for {name}: {error}"))?;
         self.pending.push(PendingInstall {
             name: name.to_owned(),
@@ -330,6 +334,10 @@ impl Staging {
         let destination = staging.path.join(DEPS).join(slot);
         // The pristine objects and digest remain available in the private
         // repository; only the effective source tree needs to stay on disk.
+        #[cfg(target_os = "macos")]
+        staging.checkout(slot)?.empty_private_tree()
+            .map_err(|error| format!("cannot clear private pristine stage for {slot}: {error}"))?;
+        #[cfg(not(target_os = "macos"))]
         fs::remove_dir_all(&destination)
             .map_err(|error| format!("cannot replace private pristine stage for {slot}: {error}"))?;
         let identity = overlay.materialize(&applied, &destination)?;
@@ -364,8 +372,10 @@ impl Staging {
             } else {
                 fetch_exact(&git.directory, &stage, &unused_repository, source, revision)?;
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             fetch_exact(&git.directory, &stage, &unused_repository, source, revision)?;
+            #[cfg(target_os = "macos")]
+            darwin::fetch(git, &stage, &unused_repository, source, Some(revision), false)?;
             self.exact.insert(key, unused_repository.clone());
             unused_repository
         };
@@ -416,6 +426,7 @@ impl Staging {
         let (repository, revision) = if let Some(existing) = self.tips.get(&source.origin) {
             existing.clone()
         } else {
+            #[cfg(not(target_os = "macos"))]
             let clone = || -> Result<GitOid, String> {
                 let mut command = git_command(&git.directory, &stage, None)?;
                 command.args(["clone", "--quiet", "--bare", "--single-branch", "--no-tags", "--no-local", "--template="]);
@@ -447,8 +458,10 @@ impl Staging {
             } else {
                 clone()?
             };
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             let revision = clone()?;
+            #[cfg(target_os = "macos")]
+            let revision = darwin::fetch(git, &stage, &unused_repository, source, None, history)?;
             let resolved = (unused_repository, revision);
             self.exact.insert((source.origin.clone(), resolved.1.clone()), resolved.0.clone());
             self.tips.insert(source.origin.clone(), resolved.clone());
@@ -1126,12 +1139,36 @@ pub(super) struct Stage {
 }
 
 impl Stage {
+    fn make_tree(&self, relative: &Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        return self.handle.ensure_subdirectories(relative).map(|_| ());
+        #[cfg(not(target_os = "macos"))]
+        fs::create_dir_all(self.path.join(relative)).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn stage_file(&self, relative: &Path) -> Result<File, String> {
+        self.make_tree(relative.parent().expect("stage file parent"))?;
+        #[cfg(target_os = "macos")]
+        return self.handle.ensure_subdirectories(relative.parent().expect("stage file parent"))?
+            .create_private_file(Path::new(relative.file_name().ok_or("missing staging file name")?))
+            .map_err(|e| e.to_string());
+        #[cfg(not(target_os = "macos"))]
+        OpenOptions::new().write(true).create_new(true).open(self.path.join(relative))
+            .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn write_file(&self, relative: &Path, contents: &[u8]) -> Result<File, String> {
+        let mut file = self.stage_file(relative)?;
+        file.write_all(contents).map_err(|e| e.to_string())?;
+        Ok(file)
+    }
+
     fn git_paths(&self, slot: &str) -> Result<(PathBuf, PathBuf), String> {
         #[cfg(windows)]
         validate_windows_blob_path(Path::new(slot))?;
         let checkout = self.path.join(DEPS).join(slot);
         let repository = self.path.join("repositories").join(slot);
-        fs::create_dir_all(repository.parent().expect("stage repository parent"))
+        self.make_tree(Path::new("repositories"))
             .map_err(|error| format!("cannot create Git staging directory: {error}"))?;
         Ok((checkout, repository))
     }
@@ -1188,6 +1225,9 @@ impl Drop for Stage {
         }
         // Recursive deletion is confined to the originally opened private
         // stage even if the project path has been moved or reused.
+        #[cfg(target_os = "macos")]
+        if self.handle.empty_private_tree().is_err() { return; }
+        #[cfg(not(target_os = "macos"))]
         if let Ok(entries) = self.handle.entries() {
             for entry in entries {
                 let path = self.path.join(entry);
@@ -1209,6 +1249,7 @@ fn get_stage<'a>(
     root: &Path,
     project: &GitDirectory,
 ) -> Result<&'a Stage, String> {
+    #[cfg(not(target_os = "macos"))]
     static NEXT: AtomicU64 = AtomicU64::new(0);
     #[cfg(windows)]
     if stage.is_none() && project.is_detached_windows() {
@@ -1222,12 +1263,26 @@ fn get_stage<'a>(
     }
     if stage.is_none() {
         loop {
+            #[cfg(not(target_os = "macos"))]
             let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            #[cfg(target_os = "macos")]
+            let name = PathBuf::from(format!(".wosy-dep-sync-{}", uuid::Uuid::now_v7()));
+            #[cfg(not(target_os = "macos"))]
             let name = PathBuf::from(format!(".wosy-dep-sync-{}-{serial}", std::process::id()));
             match project.mkdir_private(&name) {
                 Ok(()) => {
                     let handle = project.directory(&name)?
                         .ok_or_else(|| "dep sync staging directory disappeared".to_owned())?;
+                    #[cfg(target_os = "macos")]
+                    if let Err(error) = handle.require_private_stage() {
+                        if project.directory(&name).ok().flatten().as_ref() == Some(&handle) {
+                            let _ = project.remove_empty_directory(&name);
+                        }
+                        return Err(format!("cannot establish private Git stage: {error}"));
+                    }
+                    #[cfg(target_os = "macos")]
+                    let path = PathBuf::from(".");
+                    #[cfg(not(target_os = "macos"))]
                     let path = handle.descriptor_path()
                         .map_err(|error| format!("cannot access dep sync staging descriptor: {error}"))?;
                     *stage = Some(Stage {
@@ -1252,8 +1307,21 @@ fn get_stage<'a>(
 
 pub(super) fn git_command(project: &GitDirectory, stage: &GitDirectory, repository: Option<&Path>) -> Result<Command, String> {
     let mut command = Command::new("git");
+    #[cfg(not(target_os = "macos"))]
     let cwd = project.descriptor_path()
         .map_err(|error| format!("cannot access Git project descriptor: {error}"))?;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = project;
+        let directory = match repository {
+            Some(repository) => stage.directory(repository)?
+                .ok_or("held Git receiver disappeared")?,
+            None => stage.clone(),
+        };
+        directory.use_as_child_directory(&mut command)
+            .map_err(|error| format!("cannot establish held Git working directory: {error}"))?;
+        if repository.is_some() { command.args(["--git-dir", "."]); }
+    }
     #[cfg(windows)]
     if stage.is_detached_windows() {
         let held = stage.descriptor_path()
@@ -1263,10 +1331,13 @@ pub(super) fn git_command(project: &GitDirectory, stage: &GitDirectory, reposito
         }
         command.args(["-c", "core.longpaths=true"]);
     }
-    stage.inherit_in(&mut command)
-        .map_err(|error| format!("cannot pass Git staging descriptor: {error}"))?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        stage.inherit_in(&mut command)
+            .map_err(|error| format!("cannot pass Git staging descriptor: {error}"))?;
+        command.current_dir(cwd);
+    }
     command
-        .current_dir(cwd)
         .env("GIT_ALLOW_PROTOCOL", "file:https:http:ssh:git")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
@@ -1279,6 +1350,7 @@ pub(super) fn git_command(project: &GitDirectory, stage: &GitDirectory, reposito
     ] {
         command.env_remove(key);
     }
+    #[cfg(not(target_os = "macos"))]
     if let Some(repository) = repository {
         // Git for Windows' index-pack limits an explicit GIT_DIR even
         // with longpaths enabled. Anchor cwd first, then keep GIT_DIR relative.
@@ -1370,6 +1442,7 @@ fn fetch_windows_local(
 }
 
 
+#[cfg(not(target_os = "macos"))]
 fn fetch_exact(
     project: &GitDirectory,
     stage: &GitDirectory,
@@ -1407,6 +1480,10 @@ pub(super) fn materialize_tree(
     let mut command = git_command(project, stage, Some(repository))?;
     command.args(["ls-tree", "-r", "-z", "--full-tree"]).arg(tree.as_str()).arg("--");
     let indexed = checked_output(&mut command, "ls-tree")?;
+    #[cfg(target_os = "macos")]
+    let output_root = stage.ensure_subdirectories(checkout)
+        .map_err(|error| format!("cannot create package staging directory: {error}"))?;
+    #[cfg(not(target_os = "macos"))]
     fs::create_dir_all(checkout)
         .map_err(|error| format!("cannot create package staging directory: {error}"))?;
     let mut digests = BTreeMap::new();
@@ -1417,16 +1494,24 @@ pub(super) fn materialize_tree(
         let path = entry.path.as_path();
         #[cfg(windows)]
         validate_windows_blob_path(path)?;
-        let destination = checkout.join(path);
-        fs::create_dir_all(destination.parent().expect("checkout file parent"))
-            .map_err(|error| format!("cannot create parent for {}: {error}", path.display()))?;
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&destination)
+        #[cfg(target_os = "macos")]
+        let mut file = output_root.ensure_subdirectories(path.parent().expect("checkout file parent"))?
+            .create_private_file(Path::new(path.file_name().ok_or("missing checkout filename")?))
             .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+        #[cfg(not(target_os = "macos"))]
+        let mut file = {
+            let destination = checkout.join(path);
+            fs::create_dir_all(destination.parent().expect("checkout file parent"))
+                .map_err(|error| format!("cannot create parent for {}: {error}", path.display()))?;
+            let file = OpenOptions::new().write(true).create_new(true).open(&destination)
+                .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+            file
+        };
         let mut command = git_command(project, stage, Some(repository))?;
         command.args(["cat-file", "blob", entry.oid.as_str()]);
         let contents = stream_blob(command, &mut file)
             .map_err(|error| format!("cannot extract {}: {error}", path.display()))?;
-        restore_mode(&destination, entry.executable)
+        restore_mode(&file, entry.executable)
             .map_err(|error| format!("cannot set permissions for {}: {error}", path.display()))?;
         let path = super::git_path_text(path)?;
         digests.insert(path, (contents, entry.executable));
@@ -1489,19 +1574,19 @@ fn stream_blob(mut command: Command, file: &mut File) -> Result<blake3::Hash, St
 }
 
 #[cfg(unix)]
-fn restore_mode(path: &Path, executable: bool) -> std::io::Result<()> {
+fn restore_mode(file: &File, executable: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if executable {
-        let mut permissions = fs::metadata(path)?.permissions();
+        let mut permissions = file.metadata()?.permissions();
         let bits = permissions.mode();
         permissions.set_mode(bits | ((bits >> 2) & 0o111));
-        fs::set_permissions(path, permissions)?;
+        file.set_permissions(permissions)?;
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn restore_mode(_path: &Path, _executable: bool) -> std::io::Result<()> {
+fn restore_mode(_file: &File, _executable: bool) -> std::io::Result<()> {
     Ok(())
 }
 
