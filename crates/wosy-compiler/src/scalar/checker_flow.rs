@@ -2894,9 +2894,19 @@ fn select_observed_integer_cells(
         } else {
             let extent=row.runtime_array_extents.as_ref()?.get(&cell.owner)?;
             let limit=extent.values(&row)?;
-            if let Some((minimum,_))=limit.extremes() {
-                index.every_at_extremes(less,minimum)
-            } else {return None;}
+            let (minimum,_)=limit.extremes()?;
+            charge_call_work(work,limit.interval_count().saturating_add(index.interval_count()))?;
+            if index.every_at_extremes(less,minimum) {
+                true
+            } else if let (Some(index),RuntimeArrayExtent::ImmutableAxis(bound))=(lexical,extent) {
+                // Marginals overlap when, for example, source proves i < n
+                // while both i and n vary. Ask the retained typed relation
+                // about the original extent and admit only an empty violation.
+                let relation=IntegerInputs(vec![row.clone()]);
+                let [outside,_]=relation.ordinary_atom(OrdinaryIntegerAtom::Lexical([index,*bound],less),
+                    [true,false],work)?;
+                outside.is_unreachable()
+            } else {false}
         };
         if !within {return None;}
         let entries=row.observed_array_cells.as_ref().and_then(|arrays|arrays.get(&cell.owner)).cloned().unwrap_or_default();
