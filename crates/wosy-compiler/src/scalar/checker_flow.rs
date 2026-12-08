@@ -2244,6 +2244,10 @@ struct IntegerRow {
     #[cfg(feature = "internal-checker")]
     additive_forms: Option<Rc<std::collections::BTreeMap<usize, additive_rows::AdditiveForm>>>,
     #[cfg(feature = "internal-checker")]
+    additive_sum_facts: Option<Rc<Vec<additive_rows::SumFact>>>,
+    #[cfg(feature = "internal-checker")]
+    additive_parameter_count: usize,
+    #[cfg(feature = "internal-checker")]
     runtime_array_extents: Option<Rc<HashMap<ReferenceBindingId, RuntimeArrayExtent>>>,
     #[cfg(feature = "internal-checker")]
     order_facts: Option<Rc<Vec<difference_bounds::Arc>>>,
@@ -2267,6 +2271,10 @@ impl IntegerRow {
         closed_radix: None,
         #[cfg(feature = "internal-checker")]
         additive_forms: None,
+        #[cfg(feature = "internal-checker")]
+        additive_sum_facts: None,
+        #[cfg(feature = "internal-checker")]
+        additive_parameter_count: 0,
         #[cfg(feature = "internal-checker")]
         runtime_array_extents: None,
     } }
@@ -2735,6 +2743,15 @@ impl IntegerRow {
             if forms.last_key_value().is_some_and(|(&axis, _)| axis >= depth) {
                 Rc::make_mut(forms).retain(|axis, _| *axis < depth);
                 if forms.is_empty() { self.additive_forms = None; }
+            }
+        }
+        #[cfg(feature = "internal-checker")]
+        if let Some(facts) = &mut self.additive_sum_facts {
+            // Only original independently typed entry axes participate in
+            // these facts. Finishing the frame retires their whole relation.
+            if facts.iter().any(|fact| fact.basis.iter().any(|&(axis, _)| axis >= depth)) {
+                debug_assert!(facts.iter().all(|fact| fact.basis.iter().all(|&(axis, _)| axis >= depth)));
+                self.additive_sum_facts = None;
             }
         }
         self.cells.truncate(depth);
@@ -9209,6 +9226,7 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
             // A precondition can constrain the original typed arguments
             // even before the first additive local is defined.
             row.allow_wide_order = roots.parameters > 1;
+            row.additive_parameter_count = roots.parameters;
         }
         for filter in entry_filter.into_iter().flatten() {
             match filter {

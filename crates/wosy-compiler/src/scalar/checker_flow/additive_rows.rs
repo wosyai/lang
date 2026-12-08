@@ -6,6 +6,8 @@
 //! not the independent bounding cells of computed locals.
 use super::*;
 use std::collections::BTreeMap;
+mod sum_factors;
+pub(super) use sum_factors::Fact as SumFact;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AdditiveForm {
@@ -156,6 +158,14 @@ pub(super) fn terminal_failure(
     if relation.accepts_closed(&low, &high, &zero) {
         return Some(None);
     }
+    if sum_factors::overlaps(row, &form) {
+        let mut first = None;
+        visit_form(row, form, relation, [true, false], work, &mut |witness, _, _| {
+            first = Some(witness.into_owned());
+            Some(true)
+        })?;
+        return Some(first);
+    }
     let normalized = form.terms.len() < 2
         || (form.terms.len() == 2 && {
             let mut coefficients = form.terms.values();
@@ -226,6 +236,10 @@ fn visit_form(
     if let Some(value) = uniform {
         return if selected[value as usize] { accept(Cow::Borrowed(row), value as usize, work) } else { Some(false) };
     }
+    if let Some(stopped) = sum_factors::visit(row, &form, relation, selected, work, accept)? {
+        return Some(stopped);
+    }
+    let shares_sum_term = sum_factors::overlaps(row, &form);
     let terms = form.terms.into_iter().collect::<Vec<_>>();
     let offset = -form.constant;
     let absolute = |value: &BigInt| {
@@ -245,9 +259,19 @@ fn visit_form(
             let (relation, bound) = if coefficient.sign() == num_bigint::Sign::Minus {
                 (relation.reversed(), -offset)
             } else { (relation, offset) };
-            IntegerInputs::visit_ordinary_bound(row, *axis, relation, &bound, None, selected, work, accept)
+            if !shares_sum_term {
+                return IntegerInputs::visit_ordinary_bound(row, *axis, relation, &bound, None, selected, work, accept);
+            }
+            IntegerInputs::visit_ordinary_bound(row, *axis, relation, &bound, None, selected, work,
+                &mut |piece, lane, work| match piece {
+                    Cow::Borrowed(_) => accept(piece, lane, work),
+                    Cow::Owned(piece) => match sum_factors::close(piece, work)? {
+                        Some(piece) => accept(Cow::Owned(piece), lane, work),
+                        None => Some(false),
+                    },
+                })
         }
-        [(left, lc), (right, rc)] => {
+        [(left, lc), (right, rc)] if !shares_sum_term => {
             let lf = lc.sign() == num_bigint::Sign::Minus;
             let rf = rc.sign() != num_bigint::Sign::Minus;
             for (lane, enabled) in selected.into_iter().enumerate() {
@@ -287,7 +311,8 @@ fn scaled_cut(bound: BigInt, factor: &BigInt, relation: IntegerRelation) -> Opti
 
 pub(super) fn realize_rows(rows: Vec<IntegerRow>, work: &mut usize) -> Option<Vec<IntegerRow>> {
     let mut result = Vec::with_capacity(rows.len());
-    for mut row in rows {
+    for row in rows {
+        let Some(mut row) = sum_factors::realize(row, work)? else { continue; };
         let Some(forms) = row.additive_forms.take() else {
             result.push(row);
             continue;

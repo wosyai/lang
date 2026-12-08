@@ -133,6 +133,7 @@ impl<'a> Machine<'a> {
             None => roots.axes.iter().map(|(_, ty)| ordinary_parameter_set(ty, body.checker_has_authored_match_history()).map(Rc::new)).collect::<Option<IntegerRow>>()?,
         };
         if row.symbolic_order() && !body.assignments.is_empty() {return None;}
+        if additive { row.additive_parameter_count = roots.parameters; }
         if symbolic && body.assignments.is_empty() && roots.parameters>1
             && (additive || has_typed_lexical_order(&body.structure))
         {
@@ -283,6 +284,7 @@ pub(in super::super) fn drive_finite_history<'p>(
     }
     let mut stack = vec![Frame { target: root, machine, pending: None }];
     loop {
+        let nested_frame = stack.len() > 1;
         let frame = stack.last_mut()?;
         let target = frame.target;
         let body = body_of(target)?;
@@ -550,6 +552,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                         observed.set(observed.get() || roots.reached_obligation);
                         let mut pieces = Vec::with_capacity(path.0.len());
                         for row in path.0 {
+                            if nested_frame && row.additive_sum_facts.is_some() { return None; }
                             let domains = row.cells.get(..roots.parameters)?;
                             histories.borrow().charge(domains.iter().map(|d| 1+d.interval_count()).sum())?;
                             let mut fuel=work.get();
