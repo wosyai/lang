@@ -2108,10 +2108,9 @@ fn substitute_body_types(
     }
     for item in &mut body.items {
         match item {
-            ScalarBlockItem::LocalFunction(function) => {
-                function.signature = substitute_type(&function.signature, substitutions);
-                substitute_projected_body_types(&mut function.body, substitutions);
-            }
+            // A detached lexical definition binds against its authored
+            // receipt. Its own reservation applies the concrete types.
+            ScalarBlockItem::LocalFunction(_) => {},
             ScalarBlockItem::LocalBinding(binding) => {
                 let passive_allocation = binding.is_allocation
                     && matches!(binding.receivers.as_slice(), [receiver]

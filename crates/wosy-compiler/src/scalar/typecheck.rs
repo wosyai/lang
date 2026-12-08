@@ -8733,6 +8733,10 @@ fn pending_fallible_operator<'a>(
     structure: &impl Fn(&ScalarStructId) -> Option<&'a ScalarStruct>,
     scope: &BTreeMap<String, ScalarType>,
 ) -> Option<ByteSpan> {
+    // The Dev2 typed allocator route validates its receiver and initializer
+    // in binding_primary_type. Dev4's guarded-value specialization is not
+    // an additional source-language restriction on declared allocators.
+    if binding.fallible_allocation_span.is_some() { return None; }
     let operator = binding.fallible_assignment?;
     let [receiver] = binding.receivers.as_slice() else { return Some(operator) };
     let array_element = |element: &ScalarType, value: &ScalarExpression| match value {

@@ -99,7 +99,7 @@ struct GlobalNames<'ctx, 'module>(
 fn has_module_nominal_storage(binding: &crate::ScalarBinding) -> bool {
     matches!(binding.receivers.as_slice(), [receiver]
         if matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-            && (binding.fallible_assignment.is_some() || receiver.allocator.is_some()))
+            && (binding.fallible_assignment.is_some() || binding.fallible_allocation_span.is_some() || receiver.allocator.is_some()))
 }
 
 fn global_object_address<'ctx>(
@@ -115,7 +115,7 @@ fn global_object_address<'ctx>(
 }
 
 fn is_fallible_global_runtime_array(binding: &crate::ScalarBinding) -> bool {
-    binding.fallible_assignment.is_some() &&
+    (binding.fallible_assignment.is_some() || binding.fallible_allocation_span.is_some()) &&
         matches!(binding.declared_type, ScalarType::RuntimeArray { .. })
 }
 
@@ -3516,7 +3516,7 @@ fn emit_binding_value<'ctx, 'module>(
     if let Some(value) = local_callable::binding_value(context, state, binding, None)? {
         return Ok(value);
     }
-    if binding.fallible_assignment.is_some() {
+    if binding.fallible_assignment.is_some() || binding.fallible_allocation_span.is_some() {
         if state.body_call_nodes.is_none() && state.initializer_nodes.is_none() {
             return Err("fallible destination has no bound ownership proof".into());
         }
@@ -4903,7 +4903,7 @@ fn emit_project_binding_value<'ctx, 'module>(
     if let Some(value) = local_callable::binding_value(context, state, binding, Some(ProjectCallScope { module, modules }))? {
         return Ok(value);
     }
-    if binding.fallible_assignment.is_some() {
+    if binding.fallible_assignment.is_some() || binding.fallible_allocation_span.is_some() {
         if state.body_call_nodes.is_none() && state.initializer_nodes.is_none() {
             return Err("fallible destination has no bound ownership proof".into());
         }

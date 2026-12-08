@@ -4448,6 +4448,13 @@ fn derive_binding(node: &CstNode) -> ScalarBinding {
             .as_ref()
             .map_or_else(|| wosy_syntax::byte_span(node), wosy_syntax::byte_span),
     };
+    let fallible_assignment = direct_token(node, SyntaxKind::FallibleAssignmentOperator)
+        .as_ref().map(token_span);
+    let fallible_allocation_span = direct_token(node, SyntaxKind::FallibleAllocationOperator)
+        .as_ref().map(token_span).or_else(|| match receivers.as_slice() {
+            [receiver] if receiver.allocator.is_some() => fallible_assignment,
+            _ => None,
+        });
     ScalarBinding {
         name,
         name_span: receivers[0].name_span,
@@ -4459,10 +4466,8 @@ fn derive_binding(node: &CstNode) -> ScalarBinding {
         secondary_initializers,
         output_origin,
         is_allocation,
-        fallible_assignment: direct_token(node, SyntaxKind::FallibleAssignmentOperator)
-            .as_ref().map(token_span),
-        fallible_allocation_span: direct_token(&node, SyntaxKind::FallibleAllocationOperator)
-            .map(|operator| token_span(&operator)),
+        fallible_assignment,
+        fallible_allocation_span,
         span: wosy_syntax::byte_span(node),
     }
 }

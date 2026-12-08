@@ -672,13 +672,33 @@ pub(super) fn place_pointer<'ctx, 'module>(
             } else {
                 None
             };
+            // The baseline Dev2 layout carries data and count in a single
+            // typed descriptor. A failed attempt to nominate a faster paired
+            // path does not erase the authored descriptor or its bounds check.
+            let ordinary_descriptor_slot = match base.as_ref() {
+                ScalarPlace::Name { name, .. } =>
+                    state.storage.get(name).is_some_and(|(slot, ty)| {
+                        *slot == base_pointer && matches!(ty, ScalarType::RuntimeArray { .. })
+                            && state.runtime_array_allocations.get(name) == Some(&false)
+                    }) || state.globals.get(name).is_some_and(|(global, ty)| {
+                        global.as_pointer_value() == base_pointer && matches!(ty, ScalarType::RuntimeArray { .. })
+                            && global.get_value_type().is_struct_type()
+                            && global.get_value_type().into_struct_type() == super::runtime_array::descriptor_type(context)
+                    }),
+                ScalarPlace::Field { .. } => namespace_place_storage(state, base, project)
+                    .and_then(Result::ok).and_then(|(global, ty)| global.zip(Some(ty)))
+                    .is_some_and(|(global, ty)| global.as_pointer_value() == base_pointer
+                        && matches!(ty, ScalarType::RuntimeArray { .. }) && global.get_value_type().is_struct_type()
+                        && global.get_value_type().into_struct_type() == super::runtime_array::descriptor_type(context)),
+                _ => false,
+            };
             // All typed runtime indexed actions use this address path. In
             // release mode only an exact reachable extent, or the explicitly
             // unsafe raw-pointer corridor, can permit address formation.
             if state.require_release_checked_access
                 && matches!(base_type, ScalarType::RuntimeArray { .. })
                 && guarded_extent.is_none() && runtime_extent.is_none()
-                && !index_has_raw_root(state, base)
+                && !ordinary_descriptor_slot && !index_has_raw_root(state, base)
             {
                 return Err("runtime array indexing requires its authenticated backing extent".into());
             }

@@ -237,7 +237,7 @@ fn emit_expression_inner<'ctx, 'module>(
             let ty = state.body_call_nodes.and_then(|nodes| nodes.checked_expression_type(expression))
                 .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_generated_array_type(expression)))
                 .ok_or("generated array is missing its checked type")?;
-            memory::emit_generated_array(context, state, ty, factory, count, *span, ExpressionPath::Single, None)
+            memory::emit_generated_array_attempt(context, state, ty, factory, count, *span, ExpressionPath::Single, None, false)
         }
         ScalarExpression::IndexedCall { place, arguments, span } =>
             emit_indexed_callable(context, state, place, arguments, *span, ExpressionPath::Single),
@@ -564,7 +564,7 @@ pub(super) fn emit_contextual_runtime_array_for<'ctx, 'module>(
         ScalarExpression::If { .. } | ScalarExpression::Block(_) =>
             return emit_contextual_aggregate(context, state, expression, expected, path),
         ScalarExpression::GeneratedArray { factory, count, span } =>
-            return memory::emit_generated_array(context, state, expected, factory, count, *span, path, allocator),
+            return memory::emit_generated_array_attempt(context, state, expected, factory, count, *span, path, allocator, false),
         ScalarExpression::ArrayLiteral { elements, .. } =>
             return memory::emit_array_literal_for(context, state, expected, elements, path, allocator),
         ScalarExpression::Name { name, .. } => memory::named_fixed_array_type(state, name),
@@ -790,7 +790,7 @@ fn emit_project_expression_inner<'ctx, 'module>(
             let ty = state.body_call_nodes.and_then(|nodes| nodes.checked_expression_type(expression))
                 .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_generated_array_type(expression)))
                 .ok_or("generated array is missing its checked type")?;
-            memory::emit_generated_array(context, state, ty, factory, count, *span, ExpressionPath::Project { module, modules }, None)
+            memory::emit_generated_array_attempt(context, state, ty, factory, count, *span, ExpressionPath::Project { module, modules }, None, false)
         }
         ScalarExpression::IndexedCall { place, arguments, span } =>
             emit_indexed_callable(context, state, place, arguments, *span, ExpressionPath::Project { module, modules }),
