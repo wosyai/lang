@@ -1677,6 +1677,7 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
         }
         #[cfg(feature = "internal-checker")]
         if let Some(effect)=(!Proof::ENABLED).then(||scoped_contextual_history_effect(body)
+            .or_else(||local_integer_array_history_effect(body))
             .or_else(||ordinary_unit_arithmetic_effect(body,false))).flatten()
         {
             let mut spent=0;
@@ -7476,6 +7477,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         #[allow(unused_mut)]
         let mut cursor = ExactCallCursor::new(body, exact, expected).ok_or(ProjectCheck::Unsupported)?;
         #[cfg(feature = "internal-checker")]
+        if ACTUAL_STARTUP && !NAMED && collection.is_some() && *expected==ScalarType::Unit
+            && closed_local_integer_array_cells(body)
+        {
+            // The same typed array walk is mandatory even when the caller
+            // requests every report and no bounded startup search exists.
+            cursor.allow_snapshot_history();
+            cursor.allow_local_integer_cells(body);
+        }
+        #[cfg(feature = "internal-checker")]
         if self.project.modules.iter().any(|module| is_linked_access_source(&module.source)) {
             cursor.use_linked_checked_reads();
         }
@@ -9141,12 +9151,13 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && !(matches_named || matches_ranked || matches_aggregate || matches_context_entry || matches_cited)
             { return Err(ProjectCheck::Unsupported); }
             let snapshot_candidate = search.proof_free_scalar_initializers && caller == &owner.source
-                && *expected == ScalarType::Unit && !body.structure.checker_selected_snapshots.is_empty();
+                && *expected == ScalarType::Unit && (!body.structure.checker_selected_snapshots.is_empty()
+                    || closed_local_integer_array_cells(body));
             let linked_fixed_snapshot = self.project.modules.last()
                 .is_some_and(|module| is_linked_access_source(&module.source)) && has_prepared_fixed_read_contract(body);
             let matches_plain_snapshot = snapshot_candidate
                 && (closed_snapshot_history(body, linked_fixed_snapshot)
-                    || closed_ordinary_local_snapshot_history(body));
+                    || closed_ordinary_local_snapshot_history(body) || closed_local_integer_array_cells(body));
             let scoped_context = search.proof_free_scalar_initializers && caller == &owner.source
                 && Observer::EXACT_CONTEXTUAL_BOOLEAN_UNIT
                 && (closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body));
@@ -17190,6 +17201,7 @@ fn plan_closed_authored_roots(
             continue;
         }
         if allow_startup_scalars && (closed_ordinary_arithmetic_unit(body)
+            || closed_local_integer_array_cells(body)
             || finite_float_pairs::Plan::new(project,calls,body).is_some()
             || mixed_guard_plan(project, calls, (module, item), body, symbolic_initialized).is_some()
             // Only terminal read identities, dimensions and types enter this
@@ -17585,7 +17597,7 @@ fn pruned_startup_independent_frame(
     project: &ScalarProject, calls: &ProjectCallSiteResults, root: PreparedCallable, body: &FunctionCallSites,
 ) -> bool {
     closed_independent_integer_leaf(body) || closed_independent_boolean_root(body)
-        || closed_ordinary_arithmetic_unit(body)
+        || closed_ordinary_arithmetic_unit(body) || closed_local_integer_array_cells(body)
         || closed_pruned_projected_unit_guard(project, calls, root, body, &mut 0)
         || closed_independent_boolean_unit(body) || closed_conditional_scalar_unit(body)
         || closed_scoped_contextual_boolean_frame(body) || closed_scoped_contextual_integer_counter(body)
@@ -17847,6 +17859,52 @@ fn witness_history_directives_policy(body:&FunctionCallSites,compound:bool,bool_
                 || (snapshots && matches!((&file.selection,&file.ty),
                     (CheckerStateSelection::Aggregate(_), CheckerStateType::Nominal(_) | CheckerStateType::FixedArray)
                     | (CheckerStateSelection::AggregateLeaf {..}, CheckerStateType::Scalar(_))))))
+}
+
+/// Local integer array value facts do not grant access authority. The
+/// original typed Check cursor must still visit the entire region; no
+/// address, external effect or unknown write is admitted here.
+#[cfg(feature = "internal-checker")]
+pub(super) fn closed_local_integer_array_cells(body:&FunctionCallSites)->bool {
+    use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity};
+    let structure=&body.structure;
+    let admitted=body.checker_returns_unit() && body.contextual_formal().is_none()
+        && (!structure.checker_local_integer_array_reads.is_empty() || !structure.checker_local_integer_array_writes.is_empty())
+        && (structure.checker_local_integer_arrays.values().any(|array|array.initializer.is_none())
+            || !structure.checker_local_integer_array_writes.is_empty())
+        && body.boundary.parameters.iter().all(|p|is_integer_type(&p.ty))
+        && body.arms.is_empty() && body.call_occurrences.is_empty() && body.callable_escapes.is_empty()
+        && body.allocation_length_calls.is_empty() && structure.module_storage_uses.is_empty()
+        && !structure.has_ordinary_contextual_places() && !structure.checker_has_bool_contextual_declaration
+        && structure.checker_snapshot_copies.is_empty() && structure.checker_ordinary_directive_calls.is_empty()
+        && structure.blocks.iter().all(|block|!block.unsafe_context)
+        && structure.checker_local_integer_arrays.values().all(|array|array.initializer.is_none_or(|origin| {
+            let Some(ScalarType::Array {element,length,..})=structure.checked_types.expressions.get(&origin) else {return false;};
+            if **element!=array.element || *length!=array.extent {return false;}
+            let Ok(width)=usize::try_from(*length) else {return false;};
+            (0..width).all(|slot| {
+                let Some(OccurrenceNode::Expression(at))=structure.edges.get(&(
+                    OccurrenceParent::Expression(origin),OccurrenceEdge::AggregateElement(slot),
+                )) else {return false;};
+                structure.checked_types.expressions.get(at)==Some(&array.element)
+                    && (structure.prepared_range_literals.get(at).is_some_and(|value|integer_literal_fits_type(value,&array.element))
+                        || matches!(body.prepared_plain_name(*at),Some(PlainNameIdentity::Lexical(_))))
+            })
+        }))
+        && body.assignments.keys().all(|slot|structure.checker_local_integer_array_writes.contains_key(slot))
+        && structure.checker_local_integer_array_writes.values().all(|(cell,rhs)|
+            structure.checker_integer_literals.get(rhs).is_some_and(|value|
+                structure.checker_local_integer_arrays.get(&cell.owner).is_some_and(|array|integer_literal_fits_type(value,&array.element)))
+            || matches!(body.prepared_plain_name(*rhs),Some(PlainNameIdentity::Lexical(_))))
+        && body.conditionals.iter().all(|(site,region)|matches!(region,ConditionalRegion::Unit {..})
+            || structure.checked_types.expressions.get(site)==Some(&ScalarType::Unit))
+        && witness_history_directives_mode(body,true,false,false);
+    admitted
+}
+
+#[cfg(feature = "internal-checker")]
+fn local_integer_array_history_effect(body:&FunctionCallSites)->Option<super::checker_flow::HistoryFrameEffects<'static>> {
+    closed_local_integer_array_cells(body).then_some(super::checker_flow::HistoryFrameEffects::Snapshot)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -20411,7 +20469,8 @@ fn collect_unreached_authored_paths(
                 }
             }
         }
-        let result = if let Some(effect)=proof_free_ranks.then(||scoped_contextual_history_effect(body)).flatten() {
+        let result = if let Some(effect)=proof_free_ranks.then(||scoped_contextual_history_effect(body)
+            .or_else(||local_integer_array_history_effect(body))).flatten() {
             // Both quota paths use the authored symbolic history for a
             // scoped contextual entry instead of independently weakening it.
             super::checker_flow::search_callable_history_frame(body,IntegerRequirementEntry::Arbitrary,

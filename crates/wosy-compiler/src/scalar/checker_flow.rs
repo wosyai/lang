@@ -2785,6 +2785,49 @@ impl FromIterator<Rc<IntegerSet>> for IntegerRow {
     }
 }
 
+#[cfg(feature = "internal-checker")]
+fn array_cell_axis<'a>(
+    calls: &'a FunctionCallSites, roots: &IntegerRoots<'a>, cell: &super::reference::CheckerLocalIntegerCellUse,
+) -> Option<usize> {
+    let owner=calls.structure.checker_local_integer_arrays.get(&cell.owner)?;
+    let (axis,ty)=roots.lookup(owner.cells.get(&cell.index)?)?;
+    (ty==&owner.element).then_some(axis)
+}
+
+#[cfg(feature = "internal-checker")]
+fn install_local_integer_cells<'a>(
+    calls: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, path: &mut IntegerInputs,
+    array: &'a super::reference::CheckerLocalIntegerArray,
+) -> Option<()> {
+    let (min,max)=super::typecheck::integer_bounds(&array.element)?;
+    let arbitrary=Rc::new(IntegerSet::closed_interval(min,max)?);
+    for (&slot,identity) in &array.cells {
+        let work=roots.ordinary_local_work.get_or_insert(0);
+        charge_call_work(work,path.0.len().saturating_add(1))?;
+        if let Some(origin)=array.initializer {
+            let Some(OccurrenceNode::Expression(atom))=calls.structure.edges.get(&(
+                OccurrenceParent::Expression(origin),OccurrenceEdge::AggregateElement(slot),
+            )) else {return None;};
+            if calls.structure.checked_types.expressions.get(atom)?!=&array.element {return None;}
+            if let Some(literal)=calls.structure.prepared_range_literals.get(atom) {
+                if !super::typecheck::integer_literal_fits_type(literal,&array.element) {return None;}
+                path.append_local(IntegerSet::singleton(literal));
+            } else {
+                let PlainNameIdentity::Lexical(source)=calls.prepared_plain_name(*atom)? else {return None;};
+                let (axis,ty)=roots.lookup(source)?;
+                if ty!=&array.element {return None;}
+                path.append_ordinary_copy(axis,roots)?;
+            }
+        } else {
+            // Each untouched cell receives its own independent coordinate.
+            // Subsequent reads copy that coordinate, never a fresh marginal.
+            path.append_shared_local(&arbitrary);
+        }
+        roots.add(identity,&array.element);
+    }
+    Some(())
+}
+
 #[derive(Default)]
 struct IntegerRoots<'a> {
     #[cfg(feature = "internal-checker")]
@@ -2863,6 +2906,8 @@ struct IntegerRoots<'a> {
     mixed_guard_plan: Option<&'a MixedGuardPlan>,
     #[cfg(feature = "internal-checker")]
     allow_snapshot_history: bool,
+    #[cfg(feature = "internal-checker")]
+    allow_local_integer_cells: bool,
     #[cfg(feature = "internal-checker")]
     ordinary_local_work: Option<usize>,
     #[cfg(feature = "internal-checker")]
@@ -9309,6 +9354,9 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
         #[cfg(feature = "internal-checker")]
         allow_snapshot_history: authored_return.allows_snapshot_history(),
         #[cfg(feature = "internal-checker")]
+        allow_local_integer_cells: COLLECT && !USE_IMPORTED_BOUND
+            && super::checker_project::closed_local_integer_array_cells(calls),
+        #[cfg(feature = "internal-checker")]
         allow_ordinary_contextual_places: (Authored::ALLOW_ORDINARY_INTEGER_LOCALS || authored_return.allows_context_history())
             && calls.structure.has_ordinary_contextual_places(),
         #[cfg(feature = "internal-checker")]
@@ -11468,7 +11516,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             && path.0[0].iter().all(|domain| domain.singleton_value().is_some());
                         let ordinary = roots.ordinary_comparison_work.is_some()
                             && trace.borrow().admits_typed_ordinary_startup()
-                            && (exact_row || (directive.operation == CheckerOperation::Require && roots.linked_access_body))
+                            && (exact_row || roots.allow_local_integer_cells
+                                || (directive.operation == CheckerOperation::Require && roots.linked_access_body))
                             && (exact_startup_ordinary_atom(structure, expression)
                                 || (roots.allow_exact_contextual_bool && exact_row
                                     && exact_startup_contextual_boolean_atom(structure, expression)));
@@ -12504,6 +12553,27 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
             }
             BlockItemKind::Assignment { group } => {
                 #[cfg(feature = "internal-checker")]
+                if roots.allow_local_integer_cells {
+                    if let Some((cell,rhs))=structure.checker_local_integer_array_writes.get(&(group.block,group.item)) {
+                        let axis=array_cell_axis(calls,roots,cell)?;
+                        let ty=&structure.checker_local_integer_arrays.get(&cell.owner)?.element;
+                        let work=roots.ordinary_local_work.get_or_insert(0);
+                        if let Some(value)=structure.checker_integer_literals.get(rhs) {
+                            if !super::typecheck::integer_literal_fits_type(value,ty) {return None;}
+                            path.overwrite_affine(axis,&Rc::new(IntegerSet::singleton(value)),false,work)?;
+                        } else {
+                            let PlainNameIdentity::Lexical(source)=calls.prepared_plain_name(*rhs)? else {return None;};
+                            let source=*roots.by_binding.get(source)?;
+                            if roots.axes.get(source)?.1!=ty {return None;}
+                            charge_call_work(work,roots.axes.len().saturating_add(1))?;
+                            let mut changes=vec![None;roots.axes.len()];
+                            changes[axis]=Some(ParallelScalarSource::Copy(source));
+                            path=path.parallel_overwrite(&changes,work)?;
+                        }
+                        continue;
+                    }
+                }
+                #[cfg(feature = "internal-checker")]
                 if let Some(group) = structure.checker_integer_call_groups.get(&(group.block, group.item))
                     .filter(|group| group.assignment)
                 {
@@ -12894,6 +12964,23 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 path = path.overwrite(axis, value, preserve_entry);
             }
             BlockItemKind::Binding(ref binding) => {
+                #[cfg(feature = "internal-checker")]
+                if roots.allow_local_integer_cells {
+                    if let Some(owner)=structure.checker_local_integer_array_roots.get(&(block,item.position)) {
+                        let array=structure.checker_local_integer_arrays.get(owner)?;
+                        install_local_integer_cells(calls,roots,&mut path,array)?;
+                        continue;
+                    }
+                    if let Some(cell)=structure.checker_local_integer_array_reads.get(&(block,item.position)) {
+                        let axis=array_cell_axis(calls,roots,cell)?;
+                        let identity=structure.projected_integer_locals.get(&(block,item.position))?;
+                        let [receiver]=binding.receivers() else {return None;};
+                        if &receiver.ty!=roots.axes.get(axis)?.1 {return None;}
+                        path.append_ordinary_copy(axis,roots)?;
+                        roots.add(identity,&receiver.ty);
+                        continue;
+                    }
+                }
                 #[cfg(feature = "internal-checker")]
                 if let Some((owner, length)) = structure.checker_runtime_array_lengths.get(&(block, item.position)) {
                     use super::reference::PlainNameIdentity;
@@ -14384,6 +14471,16 @@ impl<'a> ExactCallCursor<'a> {
     #[cfg(feature = "internal-checker")]
     pub(super) fn allow_snapshot_history(&mut self) {
         self.roots.allow_snapshot_history = true;
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn allow_local_integer_cells(&mut self, calls:&FunctionCallSites) {
+        self.roots.allow_local_integer_cells=super::checker_project::closed_local_integer_array_cells(calls);
+        if self.roots.allow_local_integer_cells && calls.structure.has_ordinary_predicates() {
+            // The source activation is real, but its unwritten cells are
+            // fresh typed symbolic coordinates, not concrete arguments.
+            self.roots.ordinary_comparison_work.get_or_insert(0);
+        }
     }
 
     #[cfg(feature = "internal-checker")]

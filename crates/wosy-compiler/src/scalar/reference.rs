@@ -6288,6 +6288,23 @@ pub(super) enum CheckerIntegerCallArgument {
 }
 
 #[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CheckerLocalIntegerArray {
+    pub(super) element: ScalarType,
+    pub(super) extent: u64,
+    pub(super) initializer: Option<OccurrenceOrdinal>,
+    pub(super) cells: BTreeMap<usize, ReferenceBindingId>,
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CheckerLocalIntegerCellUse {
+    pub(super) owner: ReferenceBindingId,
+    pub(super) index: usize,
+    pub(super) use_site: OccurrenceOrdinal,
+}
+
+#[cfg(feature = "internal-checker")]
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct CheckerOrdinaryScalarLocal {
     pub(super) binding: ReferenceBindingId,
@@ -6536,6 +6553,14 @@ pub(super) struct OccurrenceStructure {
     checker_snapshot_bindings: HashMap<(ByteSpan, ByteSpan), (BlockOrdinal, usize)>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_snapshot_copies: HashMap<(BlockOrdinal, usize), CheckerSnapshotCopy>,
+    #[cfg(feature = "internal-checker")]
+    pub(super) checker_local_integer_arrays: HashMap<ReferenceBindingId, CheckerLocalIntegerArray>,
+    #[cfg(feature = "internal-checker")]
+    pub(super) checker_local_integer_array_roots: HashMap<(BlockOrdinal,usize), ReferenceBindingId>,
+    #[cfg(feature = "internal-checker")]
+    pub(super) checker_local_integer_array_reads: HashMap<(BlockOrdinal,usize), CheckerLocalIntegerCellUse>,
+    #[cfg(feature = "internal-checker")]
+    pub(super) checker_local_integer_array_writes: HashMap<(BlockOrdinal,usize), (CheckerLocalIntegerCellUse, OccurrenceOrdinal)>,
     #[cfg(feature = "internal-checker")]
     pub(super) checker_array_returns: HashMap<OccurrenceOrdinal, CheckerArrayReturn>,
     #[cfg(feature = "internal-checker")]
@@ -6799,6 +6824,14 @@ impl OccurrenceStructure {
             checker_snapshot_bindings: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_snapshot_copies: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_local_integer_arrays: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_local_integer_array_roots: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_local_integer_array_reads: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            checker_local_integer_array_writes: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             checker_array_returns: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -11210,6 +11243,21 @@ impl StructuralWalker<'_, '_> {
             }
         }
         #[cfg(feature = "internal-checker")]
+        if let (BindingInitialization::Outputs(outputs), [receiver])=(&initialization,binding.receivers.as_slice()) {
+            if self.occurrence_typing.checker_directives_enabled() && matches!(self.mode, WalkMode::Callable(_))
+                && outputs.secondary.is_empty() && receiver.contextual_storage.is_none() && is_integer_type(&receiver.ty)
+                && self.structure.checked_types.expressions.get(&outputs.primary)==Some(&receiver.ty)
+                && matches!(binding.output_source(0), ScalarBindingOutput::Evaluate(ScalarExpression::IndexedRead { .. }))
+            {
+                let place=self.structure.edges.get(&(OccurrenceParent::Expression(outputs.primary),OccurrenceEdge::ExpressionPlace)).copied();
+                if let Some(OccurrenceNode::Place(site))=place {
+                    if let Some(cell)=self.local_integer_array_cell(site) {
+                        self.structure.checker_local_integer_array_reads.insert((position.block,position.item),cell);
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "internal-checker")]
         let mut ordinary_local = match (&initialization, &self.mode, &self.plain_names, binding.receivers.as_slice()) {
             (BindingInitialization::Outputs(outputs), WalkMode::Callable(callable), PlainNameFacts::Prepared(names), [receiver])
                 if self.occurrence_typing.checker_directives_enabled() && outputs.secondary.is_empty()
@@ -11332,6 +11380,37 @@ impl StructuralWalker<'_, '_> {
                     introduced_by_assignment: false,
                 };
                 #[cfg(feature = "internal-checker")]
+                if self.occurrence_typing.checker_directives_enabled() && binding.receivers.len() == 1 {
+                    if let WalkMode::Callable(callable)=&self.mode {
+                        // Allocation spelling with an extent expression lowers to a
+                        // runtime-sized array even when that expression is constant.
+                        let shape=match (&receiver.ty,&initialization) {
+                            (ScalarType::RuntimeArray {element,..},BindingInitialization::Allocation {lengths}) =>
+                                match lengths.as_slice() {
+                                    [slot] if slot.position==0 && slot.ty==ScalarType::U64 =>
+                                        self.structure.prepared_range_literals.get(&slot.expression)
+                                            .and_then(|value|u64::try_from(value).ok())
+                                            .map(|extent|(element.as_ref(),extent,None)),
+                                    _=>None,
+                                },
+                            (ScalarType::Array {element,length,..},BindingInitialization::Allocation { lengths })
+                                if lengths.is_empty()=>Some((element.as_ref(),*length,None)),
+                            (ScalarType::Array {element,length,..},BindingInitialization::Outputs(outputs))
+                                if outputs.secondary.is_empty() && matches!(&binding.value,ScalarExpression::ArrayLiteral { .. }) =>
+                                    Some((element.as_ref(),*length,Some(outputs.primary))),
+                            _=>None,
+                        };
+                        if let Some((element,extent,initializer))=shape.filter(|(element,_,_)|is_integer_type(element)) {
+                            let resolver=callable.target_resolver;
+                            let owner=lexical.reference_id(resolver.source,resolver.function_span);
+                            self.structure.checker_local_integer_array_roots.insert((position.block,position.item),owner.clone());
+                            self.structure.checker_local_integer_arrays.insert(owner,CheckerLocalIntegerArray {
+                                element:element.clone(),extent,initializer,cells:BTreeMap::new(),
+                            });
+                        }
+                    }
+                }
+                #[cfg(feature = "internal-checker")]
                 if let (WalkMode::Callable(callable), BindingInitialization::Allocation { lengths })
                     = (&self.mode, &initialization)
                 {
@@ -11431,6 +11510,33 @@ impl StructuralWalker<'_, '_> {
             }
         }
         Ok(BindingRegion::new(initialization, binding))
+    }
+
+    #[cfg(feature = "internal-checker")]
+    fn local_integer_array_cell(&mut self, site: OccurrenceOrdinal) -> Option<CheckerLocalIntegerCellUse> {
+        let OccurrenceNode::Place(base) = *self.structure.edges.get(&(
+            OccurrenceParent::Place(site), OccurrenceEdge::PlaceBase,
+        ))? else { return None; };
+        let OccurrenceNode::Expression(at) = *self.structure.edges.get(&(
+            OccurrenceParent::Place(site), OccurrenceEdge::PlaceIndex,
+        ))? else { return None; };
+        let NamedPlaceRootFacts::Prepared(owners) = &self.named_place_roots else { return None; };
+        let NamedPlaceRootIdentity::Lexical(owner) = owners.get(&base)? else { return None; };
+        let roster = self.structure.checker_local_integer_arrays.get_mut(owner)?;
+        let element=match self.structure.checked_types.places.get(&base)? {
+            ScalarType::Array { element, length, .. } if *length==roster.extent=>element,
+            ScalarType::RuntimeArray { element, .. } if roster.initializer.is_none()=>element,
+            _=>return None,
+        };
+        if element.as_ref() != &roster.element || self.structure.checked_types.places.get(&site)? != &roster.element
+            || self.structure.checked_types.expressions.get(&at)? != &ScalarType::U64
+        { return None; }
+        let index = usize::try_from(self.structure.checker_integer_literals.get(&at)?).ok()?;
+        if u64::try_from(index).ok()? >= roster.extent { return None; }
+        roster.cells.entry(index).or_insert_with(|| ReferenceBindingId {
+            kind: ReferenceBindingKind::CheckerSnapshotField(index), ..owner.clone()
+        });
+        Some(CheckerLocalIntegerCellUse { owner: owner.clone(), index, use_site: site })
     }
 
     #[cfg(feature = "internal-checker")]
@@ -11986,6 +12092,23 @@ impl StructuralWalker<'_, '_> {
                         self.initialization_identities
                             .destinations
                             .insert(slot.destination, identity);
+                    }
+                }
+                #[cfg(feature = "internal-checker")]
+                if self.occurrence_typing.checker_directives_enabled()
+                    && matches!(self.mode,WalkMode::Callable(_)) && projections.is_empty()
+                {
+                    if let ([source],[target]) = (evaluations.as_slice(),slots.as_slice()) {
+                        if let Some(cell)=self.local_integer_array_cell(target.destination) {
+                            if let (Some(array),AssignmentReplacement::Resolved(ty)) =
+                                (self.structure.checker_local_integer_arrays.get(&cell.owner),&target.replacement)
+                            {
+                                if &array.element==ty && self.structure.checked_types.expressions.get(&source.expression)==Some(ty) {
+                                    self.structure.checker_local_integer_array_writes.insert(
+                                        (ordinal,item_index),(cell,source.expression));
+                                }
+                            }
+                        }
                     }
                 }
                 assert!(self
