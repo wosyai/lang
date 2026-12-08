@@ -2259,10 +2259,10 @@ index 0000000..cf97800
 +}
 diff --git a/crates/wosy-cli/src/canonical_check_capture.rs b/crates/wosy-cli/src/canonical_check_capture.rs
 new file mode 100644
-index 0000000..6880609
+index 0000000..0a1c974
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_capture.rs
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,67 @@
 +//! The selected compiler worker consumes only its captured authored roots.
 +//! This module does not publish output or run a project entry.
 +use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
@@ -2284,6 +2284,7 @@ index 0000000..6880609
 +    pub(super) dormant: Vec<SourceIdentity>,
 +    pub(super) graph: SourceGraph,
 +    pub(super) files: BTreeMap<SourceIdentity, RetainedCstInput>,
++    pub(super) comptime: Option<wosy_compiler::CheckComptimeEmbeddings>,
 +}
 +
 +impl CapturedCheck {
@@ -2291,9 +2292,9 @@ index 0000000..6880609
 +        let scope = self.demanded_scope;
 +        let root: PathBuf = self.project.root.clone();
 +        let files = self.files.into_iter().map(|(id, cst)| (id, cst.materialize())).collect();
-+        let input = canonical_loader::load_captured_configured_check(
++        let input = canonical_loader::load_captured_configured_check_with_comptime(
 +            &self.project, &self.configuration, self.graph, files,
-+            scope == ScalarCheckerScope::CurrentPackage, &self.dormant,
++            scope == ScalarCheckerScope::CurrentPackage, &self.dormant, self.comptime,
 +        ).map_err(|_| "could not derive canonical Check from the selected authored graph")?;
 +        Ok(check::prepare_configured_check_captured(&root, input, Vec::new(), self.layout,
 +            scope, self.opaque_artifact, self.exports.as_ref()))
@@ -2331,7 +2332,7 @@ index 0000000..6880609
 +}
 diff --git a/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..ed48fe7
+index 0000000..3fe444b
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
 @@ -0,0 +1,384 @@
@@ -2655,7 +2656,7 @@ index 0000000..ed48fe7
 +        let AcceptedCheck { selection, files, graph, captured } = accepted;
 +        Ok((OwnerQueries::new(selection, files), CapturedCheck {
 +            project, configuration, layout, opaque_artifact, exports, demanded_scope, dormant,
-+            graph, files: captured,
++            graph, files: captured, comptime: None,
 +        }))
 +    }
 +
@@ -2992,7 +2993,7 @@ index 0000000..28b3dc8
 +    }
 +}
 diff --git a/crates/wosy-cli/src/canonical_loader.rs b/crates/wosy-cli/src/canonical_loader.rs
-index 648189b..fc02d4b 100644
+index 648189b..ad411bf 100644
 --- a/crates/wosy-cli/src/canonical_loader.rs
 +++ b/crates/wosy-cli/src/canonical_loader.rs
 @@ -33,12 +33,16 @@ pub(crate) enum CanonicalLoadPurpose {
@@ -3373,7 +3374,7 @@ index 648189b..fc02d4b 100644
          }
      }
      if !derivation_diagnostics.is_empty() {
-@@ -564,6 +719,76 @@ pub(crate) fn load_canonical_project_inputs(
+@@ -564,6 +719,100 @@ pub(crate) fn load_canonical_project_inputs(
      })
  }
 
@@ -3384,8 +3385,19 @@ index 648189b..fc02d4b 100644
 +pub(crate) fn load_captured_configured_check(
 +    project: &ProjectContext, configuration: &ProjectConfiguration,
 +    graph: wosy_project::SourceGraph,
++    files: BTreeMap<ProjectSourceIdentity, wosy_syntax::CanonicalCstRoot>,
++    declared_package: bool, dormant_roots: &[ProjectSourceIdentity],
++) -> Result<CanonicalProjectInputs, CanonicalLoadFailure> {
++    load_captured_configured_check_with_comptime(project, configuration, graph, files, declared_package, dormant_roots, None)
++}
++
++#[cfg(feature = "internal-checker")]
++pub(crate) fn load_captured_configured_check_with_comptime(
++    project: &ProjectContext, configuration: &ProjectConfiguration,
++    graph: wosy_project::SourceGraph,
 +    mut files: BTreeMap<ProjectSourceIdentity, wosy_syntax::CanonicalCstRoot>,
 +    declared_package: bool, dormant_roots: &[ProjectSourceIdentity],
++    mut comptime: Option<wosy_compiler::CheckComptimeEmbeddings>,
 +) -> Result<CanonicalProjectInputs, CanonicalLoadFailure> {
 +    use wosy_project::{ContentRevision, NamespaceEdgeInput, SourceNodeInput, SourceSpan};
 +    let root = graph.nodes.first().ok_or("captured Check graph has no startup root".to_owned())?;
@@ -3406,11 +3418,21 @@ index 648189b..fc02d4b 100644
 +        if cst.source != compiler_source_identity(&item.source, &item.content_revision) {
 +            return Err("captured Check graph changed the authored source identity".to_owned().into());
 +        }
-+        // Identical role conditions as the configured loaders above.
-+        let declarations = if declared_package || item.source.package == project.package {
-+            CanonicalSourceDeclarations::Proof(wosy_compiler::derive_configured_proofs_from_authored_cst(&cst, position == 0))
-+        } else {
-+            CanonicalSourceDeclarations::Ordinary(wosy_compiler::derive_scalar_check_declarations_from_cst(&cst))
++        // Both paths use the same Check roles; typed candidates only add
++        // compiler-authorized values at exact matched authored occurrences.
++        let catalog = declared_package || item.source.package == project.package;
++        let projected = match comptime.as_mut() {
++            Some(values) => values.apply(&cst, position == 0, catalog)
++                .map_err(|e| format!("unmatched typed Check input: {e:?}"))?,
++            None => None,
++        };
++        use wosy_compiler::CheckComptimeDeclarations;
++        let declarations = match projected {
++            Some(CheckComptimeDeclarations::Proof(proof)) => CanonicalSourceDeclarations::Proof(proof),
++            Some(CheckComptimeDeclarations::Ordinary(ordinary)) => CanonicalSourceDeclarations::Ordinary(ordinary),
++            None if catalog => CanonicalSourceDeclarations::Proof(
++                wosy_compiler::derive_configured_proofs_from_authored_cst(&cst, position == 0)),
++            None => CanonicalSourceDeclarations::Ordinary(wosy_compiler::derive_scalar_check_declarations_from_cst(&cst)),
 +        };
 +        let edges = declarations.declarations().namespaces().map(|ns| {
 +            let path = serde_json::from_str::<String>(&ns.path).map_err(|error| error.to_string())?;
@@ -3428,6 +3450,9 @@ index 648189b..fc02d4b 100644
 +    }
 +    if !files.is_empty() {
 +        return Err("captured Check roster contains unauthorized extra sources".to_owned().into());
++    }
++    if comptime.as_ref().is_some_and(|values| !values.is_empty()) {
++        return Err("captured Check did not consume every typed authored value".to_owned().into());
 +    }
 +    let main = nodes.remove(0);
 +    let packages = NamespacePackages {
@@ -3450,7 +3475,7 @@ index 648189b..fc02d4b 100644
  pub(crate) fn compiler_source_identity(
      source: &ProjectSourceIdentity,
      revision: &ContentRevision,
-@@ -575,3 +800,74 @@ pub(crate) fn compiler_source_identity(
+@@ -575,3 +824,74 @@ pub(crate) fn compiler_source_identity(
          revision.0.clone(),
      )
  }
@@ -5560,10 +5585,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git a/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..85c287a
+index 0000000..58f2e6a
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1585 @@
+@@ -0,0 +1,1610 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6228,7 +6253,7 @@ index 0000000..85c287a
 +        let path = PackageRelativePath::new("src/main.w".into()).unwrap();
 +        let policy = ParserPolicy { schema: NodeId(*wosy_syntax::base_cst_schema()), categories: vec![] };
 +
-+        for (label, output) in [("native","native"), ("wasm","wasm-wasip1")] {
++        for (label, output) in [("native","native"), ("wasm","wasm-wasip1"), ("wasm-typed","wasm-wasip1")] {
 +            let root = temp.path().canonicalize().unwrap().join(label);
 +            fs::create_dir_all(root.join("src")).unwrap();
 +            fs::write(root.join("wosy.toml"),format!(r#"
@@ -6253,27 +6278,30 @@ index 0000000..85c287a
 +[targets.app.profiles.dev]
 +main_artifact = "main"
 +"#)).unwrap();
-+            let text = r#"%%start
++            let text = if label == "wasm-typed" { r#"%%start
++i32 value = comptime selected { 5 + 7 };
++core.require(value == 11, { .stdout = "received"; .stderr = ""; .code = 1; .files = []; });
++%%end
++"# } else { r#"%%start
 +i32 value = 5 + 7;
 +core.require(value == 11, { .stdout = "received"; .stderr = ""; .code = 1; .files = []; });
 +%%end
-+"#;
++"# };
 +            fs::write(root.join("src/main.w"),text).unwrap();
 +            let (config, manifest) = ProjectConfiguration::load_with_manifest(&root).unwrap();
 +            let project = ProjectContext::from_manifest(&root, "app", manifest.as_table()).unwrap();
 +            let layout = config.artifact_profile("app", "dev").unwrap().2.target_layout().unwrap();
 +            let scope = wosy_compiler::ScalarCheckerScope::MainFlowOnly;
 +            let mut fresh_file = None;
-+            let staged = check::prepare_target_from_manifest_with_cst(&root, &config, &manifest,
-+                Some("app"), "dev", scope, Some(Vec::new()), |_, _| Ok(None), |id, parse| {
++            let graph = crate::canonical_loader::observe_check_graph(&root, &project, &config,
++                None, None, |_, _| Ok(None), |id, parse| {
 +                    let result = parse.result();
 +                    let cst = result.canonical_cst();
 +                    let (file, data) = wosy_cli::source_preparation::pack_authenticated_authored_file(
 +                        id, &policy, cst, &result.comments).map_err(|error| error.to_string())?;
 +                    assert!(fresh_file.replace((id.clone(), cst.clone(), file, data)).is_none());
 +                    Ok(())
-+                }).map_err(|error| crate::format_configured_check_error(error, None)).unwrap();
-+            let graph = staged.graph;
++                }).unwrap();
 +            let (identity, cst, file, data) = fresh_file.unwrap();
 +            assert_eq!(identity.path, path);
 +            runtime.block_on(store.retain_fresh_authored_file_from_bound_compiler(file, &data, &policy)).unwrap();
@@ -6284,44 +6312,66 @@ index 0000000..85c287a
 +                configuration: NodeId(*blake3::hash(manifest.raw().as_bytes()).as_bytes()),
 +                epoch: NodeId(*blake3::hash(label.as_bytes()).as_bytes()),
 +            };
++            let (comptime, changed) = if label == "wasm-typed" {
++                let source = cst.source.clone();
++                let parsed = wosy_syntax::parse_with_snapshot(source.clone(), text.to_owned(), &[]);
++                let plan = wosy_compiler::prepare_wasip1_comptime_continuation_at(
++                    vec![(parsed, Vec::new())], vec![source.clone()], &source, "selected", 1 << 20, 256,
++                ).unwrap();
++                let observed = |bytes: &[u8]| Some(
++                    wosy_compiler::PreparedWasip1ComptimeContinuation::admit_check_comptime_embeddings(
++                        &[(&plan, bytes, 256)],
++                    ).unwrap());
++                (observed(b"12\n"), observed(b"11\n"))
++            } else { (None, None) };
 +            // From this point the evaluation gets only the accepted graph and
 +            // CST. No source file is available to reopen.
 +            fs::remove_file(root.join("src/main.w")).unwrap();
-+            let call = || {
++            let call = |comptime: Option<wosy_compiler::CheckComptimeEmbeddings>, fails: bool| {
 +                let owners = vec![OwnerQueries::new(selection.clone(), vec![file])];
 +                let (root, config, project, graph, identity, cst) =
 +                    (root.clone(), config.clone(), project.clone(), graph.clone(), identity.clone(),
 +                    crate::authored_cst_wire::RetainedCstInput::capture(cst.clone()));
 +                runtime.block_on(evaluate_canonical_locally(&worker, owners, move |mut stores| {
-+                    let inputs = crate::canonical_loader::load_captured_configured_check(
-+                        &project, &config, graph, BTreeMap::from([(identity,cst.materialize())]), false, &[])
++                    let inputs = crate::canonical_loader::load_captured_configured_check_with_comptime(
++                        &project, &config, graph, BTreeMap::from([(identity,cst.materialize())]), false, &[], comptime)
 +                        .map_err(|error| format!("cannot derive admitted Check: {error:?}"))?;
 +                    use crate::configured_check_delivery::{CheckDelivery, CheckEffect, select_check_delivery};
 +                    let prepared = check::prepare_configured_check_captured(&root, inputs, Vec::new(), layout,
 +                        scope, false, None);
 +                    let (outcome, reuse) = prepared.check.map_err(|error| format!("{error:?}"))?
 +                        .run_ordered_with_queries(stores.remove(0));
-+                    assert_eq!(outcome.as_ref().map_err(|error| format!("{error:?}"))?.directives.len(), 1);
++                    assert_eq!(outcome.as_ref().map_err(|error| format!("{error:?}"))?.directives.len(), usize::from(fails));
 +                    let receipt = check::ConfiguredCheckReceipt { root, outcome, texts: prepared.texts };
 +                    let delivery = select_check_delivery(&[receipt], scope, None)?;
-+                    assert_eq!(delivery.status, 1);
-+                    assert_eq!(delivery.effects, [CheckEffect::Stdout { bytes: b"received".to_vec() }]);
++                    assert_eq!(delivery.status, u8::from(fails));
++                    if fails {
++                        assert_eq!(delivery.effects, [CheckEffect::Stdout { bytes: b"received".to_vec() }]);
++                    } else {
++                        assert!(delivery.effects.is_empty());
++                    }
 +                    let encoded = serde_json::to_vec(&delivery)?;
 +                    assert_eq!(serde_json::from_slice::<CheckDelivery>(&encoded)?, delivery);
 +                    Ok((reuse, delivery))
 +                })).unwrap()
 +            };
-+            let (cold, cold_delivery) = call();
++            let (cold, cold_delivery) = call(comptime.clone(), true);
 +            assert!(cold.evaluated > 0);
 +            assert_eq!(cold.restored, 0);
-+            let (warm, warm_delivery) = call();
++            let (warm, warm_delivery) = call(comptime.clone(), true);
 +            assert_eq!(warm.restored, cold.evaluated);
 +            assert_eq!(cold_delivery, warm_delivery);
 +            assert_eq!(warm.evaluated, 0);
++            if changed.is_some() {
++                let (changed, changed_delivery) = call(changed, false);
++                assert!(changed.evaluated > 0, "different typed value reused stale proofs");
++                assert_ne!(changed_delivery, warm_delivery);
++            }
 +            let capture = crate::canonical_check_capture::CapturedCheck {
 +                project, configuration: config, layout, opaque_artifact: false, exports: None,
 +                demanded_scope: scope, dormant: Vec::new(), graph,
 +                files: BTreeMap::from([(identity, crate::authored_cst_wire::RetainedCstInput::capture(cst))]),
++                comptime,
 +            };
 +            let demand = crate::canonical_check_owner::CheckDemand {
 +                main_flow_only: true, limit: None, dependencies: false,
@@ -12961,7 +13011,7 @@ index 88ad9c6..b4661d6 100644
 
  [dev-dependencies]
 diff --git a/crates/wosy-compiler/src/lib.rs b/crates/wosy-compiler/src/lib.rs
-index e18d592..7f3a728 100644
+index e18d592..063a493 100644
 --- a/crates/wosy-compiler/src/lib.rs
 +++ b/crates/wosy-compiler/src/lib.rs
 @@ -9,6 +9,9 @@ mod scalar;
@@ -12991,8 +13041,13 @@ index e18d592..7f3a728 100644
      ScalarExpression, ScalarExtern, ScalarExternFunction, ScalarFunction, ScalarInitializationNode,
      ScalarItem, ScalarLayout, ScalarModule, ScalarNamespaceBinding, ScalarOutput,
      ScalarOutputReceiver, ScalarOutputSequence, ScalarPlace, ScalarPreparationInputs,
-@@ -35,7 +39,7 @@ pub use scalar::{
+@@ -33,9 +37,12 @@ pub use scalar::{
+     ScalarStructLiteral, ScalarStructLiteralField, ScalarTargetLayout, ScalarType,
+     ScalarValidation, UnaryOperator, BASE_DECLARATION_ABI,
  };
++#[cfg(feature = "internal-checker")]
++#[doc(hidden)]
++pub use scalar::{CheckComptimeDeclarations, CheckComptimeEmbeddings};
  pub use scalar::{
      prepare_comptime_stdout, prepare_comptime_stdout_evaluator, prepare_comptime_wasip1_stdout_evaluator,
 -    prepare_wasip1_comptime_continuation, ComptimeCapturedScalar, ComptimeStdoutError,
@@ -13000,7 +13055,7 @@ index e18d592..7f3a728 100644
      PreparedComptimeStdout, PreparedComptimeStdoutEvaluator, PreparedWasip1ComptimeContinuation,
  };
  pub use scalar::{prepare_ordered_closed_wasip1, OrderedClosedWasip1, OrderedClosedWasip1Site};
-@@ -56,9 +60,16 @@ pub use scalar::{
+@@ -56,9 +63,16 @@ pub use scalar::{
      PairStartupHopInput, PairStartupOccurrence, PairStartupSelector, StartupArgumentOrigin,
  };
 
@@ -13018,7 +13073,7 @@ index e18d592..7f3a728 100644
  pub const LLVM_ADAPTER_IDENTITY: &str = "inkwell-0.10.0+llvm-sys-181.3.0+stable-symbols-v1";
 
  pub fn linked_llvm_version() -> (u32, u32, u32) { inkwell::support::get_llvm_version() }
-@@ -432,14 +443,76 @@ pub fn parse_source(
+@@ -432,14 +446,76 @@ pub fn parse_source(
      text: String,
      configured_comments: &[String],
  ) -> ParseOutput {
@@ -15760,7 +15815,7 @@ index ec8f8ca..9f05632 100644
          let mut body = derive_block(&site.block);
          if supported_type(&result_type) {
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..5476f07 100644
+index 2666134..ae17b1a 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -15771,7 +15826,67 @@ index 2666134..5476f07 100644
      derive_block, prepare_scalar_project, root_receiver_and_initializer, single_binding_type, span_of,
      BoundedStartupWasip1Evaluator, ClosedComptimeFragment, ClosedComptimeRejection, RootInitializer,
      ScalarBlockItem, ScalarExpression,
-@@ -131,7 +131,15 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -126,12 +126,75 @@ struct OrdinaryOccurrence {
+     initializer: CstNode,
+ }
+
++/// Only constructed by the compiler from validated typed stdout and a
++/// selected occurrence. Green trees travel without a thread-local cursor.
++#[cfg(feature = "internal-checker")]
++#[derive(Clone)]
++pub struct CheckComptimeEmbeddings(
++    HashMap<SourceIdentity, (rowan::GreenNode, Vec<(ByteSpan, Vec<u8>)>)>,
++);
++
++#[cfg(feature = "internal-checker")]
++pub enum CheckComptimeDeclarations {
++    Proof(crate::ScalarProofDeclarations),
++    Ordinary(crate::ScalarSourceDeclarations),
++}
++
++#[cfg(feature = "internal-checker")]
++impl CheckComptimeEmbeddings {
++    pub fn is_empty(&self) -> bool { self.0.is_empty() }
++
++    pub fn apply(
++        &mut self, cst: &CanonicalCstRoot, root: bool, catalog: bool,
++    ) -> Result<Option<CheckComptimeDeclarations>, ClosedComptimeRejection> {
++        use super::super::checker_project::{
++            derive_configured_root_scalar_proof_declarations_with_embeddings,
++            derive_configured_scalar_proof_declarations_with_embeddings,
++        };
++        use ClosedComptimeRejection as Error;
++        let Some((authored, values)) = self.0.remove(&cst.source) else { return Ok(None); };
++        if &*authored != cst.root.green().as_ref() {
++            return Err(Error::Emitter("typed Check values belong to another authored tree".into()));
++        }
++        let mut placed = Vec::new();
++        for (span, value) in values {
++            let site = cst.root.descendants().find(|n| n.kind() == SyntaxKind::ComptimeExpr
++                && wosy_syntax::byte_span(n) == span).ok_or(Error::SiteNotFound)?;
++            let expr = root_receiver_and_initializer(&site).ok_or(Error::InvalidParse)?.initializer;
++            let value = serde_json::from_slice::<ScalarExpression>(&value)
++                .map_err(|error| Error::Emitter(error.to_string()))?;
++            placed.push((site, expr, value));
++        }
++        let embeddings = placed.iter().map(|(site, expression, value)| EmbeddedComptimeExpression {
++            site, expression, value,
++        }).collect::<Vec<_>>();
++        Ok(Some(if root {
++            CheckComptimeDeclarations::Proof(
++                derive_configured_root_scalar_proof_declarations_with_embeddings(cst, &embeddings))
++        } else if catalog {
++            CheckComptimeDeclarations::Proof(
++                derive_configured_scalar_proof_declarations_with_embeddings(cst, &embeddings))
++        } else {
++            CheckComptimeDeclarations::Ordinary(super::super::derive_scalar_declarations_with_projections(
++                cst, false, false, false, None, None, true, &embeddings))
++        }))
++    }
++}
++
+ impl PreparedWasip1ComptimeContinuation {
+     /// Select a separate evaluator from the same exact immutable authored graph.
      pub fn prepare_peer(&self, id: &str, max_authored_source_bytes: usize, max_stdout: usize)
          -> Result<Self, ClosedComptimeRejection>
      {
@@ -15788,7 +15903,7 @@ index 2666134..5476f07 100644
              id, max_authored_source_bytes, max_stdout)
      }
 
-@@ -159,6 +167,90 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -159,6 +222,114 @@ impl PreparedWasip1ComptimeContinuation {
          terminals: &[(&Self, &[u8], usize)],
          exports: Option<&std::collections::BTreeMap<String, String>>,
      ) -> Result<LlvmPartition, ClosedComptimeRejection> {
@@ -15872,6 +15987,30 @@ index 2666134..5476f07 100644
 +        Ok((ordinary, catalogs, order, root))
 +    }
 +
++    #[cfg(feature = "internal-checker")]
++    #[doc(hidden)]
++    pub fn admit_check_comptime_embeddings(
++        terminals: &[(&Self, &[u8], usize)],
++    ) -> Result<CheckComptimeEmbeddings, ClosedComptimeRejection> {
++        let (files, _, _) = Self::bind_typed_stdout_using(terminals, |_, _, cst, embeddings| {
++            if embeddings.is_empty() { return Ok(None); }
++            let values = embeddings.iter().map(|item| Ok((
++                wosy_syntax::byte_span(item.site),
++                serde_json::to_vec(item.value).map_err(|e| ClosedComptimeRejection::Emitter(e.to_string()))?,
++            ))).collect::<Result<Vec<_>, ClosedComptimeRejection>>()?;
++            Ok(Some((cst.source.clone(), (cst.root.green().into_owned(), values))))
++        })?;
++        let mut admitted = HashMap::new();
++        for (file, _) in files {
++            if let Some((source, entry)) = file? {
++                if admitted.insert(source, entry).is_some() {
++                    return Err(ClosedComptimeRejection::Emitter("duplicate typed Check source".into()));
++                }
++            }
++        }
++        Ok(CheckComptimeEmbeddings(admitted))
++    }
++
 +    fn bind_typed_stdout_using<T>(
 +        terminals: &[(&Self, &[u8], usize)],
 +        mut lower: impl FnMut(usize, &SourceIdentity, &CanonicalCstRoot, &[EmbeddedComptimeExpression<'_>]) -> T,
@@ -15879,7 +16018,7 @@ index 2666134..5476f07 100644
          use ClosedComptimeRejection as Error;
          let Some((basis, _, _)) = terminals.first() else { return Err(Error::InvalidParse); };
          let (entry, _) = basis.sources.first().ok_or(Error::InvalidParse)?;
-@@ -175,42 +267,33 @@ impl PreparedWasip1ComptimeContinuation {
+@@ -175,42 +346,33 @@ impl PreparedWasip1ComptimeContinuation {
              {
                  return Err(Error::Emitter("typed terminals belong to different authored source graphs".into()));
              }
@@ -15937,7 +16076,7 @@ index 2666134..5476f07 100644
  }
 
  /// Keep the exact selected CST handles used by the ordinary evaluator.
-@@ -222,17 +305,35 @@ pub fn prepare_wasip1_comptime_continuation(
+@@ -222,17 +384,35 @@ pub fn prepare_wasip1_comptime_continuation(
      max_authored_source_bytes: usize,
      max_stdout: usize,
  ) -> Result<PreparedWasip1ComptimeContinuation, ClosedComptimeRejection> {
@@ -15975,7 +16114,7 @@ index 2666134..5476f07 100644
      let layout = ScalarTargetLayout::WASM32;
      let (output, llvm, occurrence) = prepare(borrowed, order.to_vec(), id, layout,
          Delivery::Wasip1 { max_authored_source_bytes, max_stdout }, true)?;
-@@ -308,9 +409,7 @@ fn prepare(
+@@ -308,9 +488,7 @@ fn prepare(
              _ => {}
          }
      }
@@ -15986,7 +16125,7 @@ index 2666134..5476f07 100644
      if !diagnostics.is_empty() { return Err(Error::OrdinaryDiagnostics(diagnostics)); }
      let block = derive_block(&site.block);
      if block.final_expressions().count() != 1 || !matches!(block.items.last(), Some(ScalarBlockItem::Expression(_))) {
-@@ -324,17 +423,22 @@ fn prepare(
+@@ -324,17 +502,22 @@ fn prepare(
      let value = ScalarExpression::Block(block);
      let mut modules = sources.into_iter().enumerate().map(|(index, (fresh, namespaces))| {
          let source = fresh.result().canonical_cst();
@@ -16013,7 +16152,7 @@ index 2666134..5476f07 100644
              embeddings.extend(siblings.iter().map(|(site, expression, value)| EmbeddedComptimeExpression { site, expression, value }));
              derive_scalar_declarations_with_embeddings(source, &embeddings)
          } else {
-@@ -382,7 +486,7 @@ fn prepare(
+@@ -382,7 +565,7 @@ fn prepare(
                          },
                      },
                      parameters: Vec::new(), parameter_spans: Vec::new(), generic_parameters: Vec::new(),
@@ -16022,7 +16161,7 @@ index 2666134..5476f07 100644
                  }));
              }
          }
-@@ -509,10 +613,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+@@ -509,10 +692,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
  #[derive(Debug)]
  struct ShapePlan {
      nodes: Vec<Shape>,
@@ -16052,7 +16191,7 @@ index 2666134..5476f07 100644
  impl ShapePlan {
      fn scalar(shape: Shape) -> Self {
          Self { nodes: vec![shape], nominal: vec![None], root: 0 }
-@@ -524,7 +646,7 @@ impl ShapePlan {
+@@ -524,7 +725,7 @@ impl ShapePlan {
          fn length(out: &mut impl Write, value: usize) -> io::Result<()> {
              out.write_all(&(value as u64).to_le_bytes())
          }
@@ -16061,7 +16200,7 @@ index 2666134..5476f07 100644
          length(out, self.nodes.len())?;
          length(out, self.root)?;
          for (shape, nominal) in self.nodes.iter().zip(&self.nominal) {
-@@ -604,7 +726,7 @@ fn shape_for<'a>(
+@@ -604,7 +805,7 @@ fn shape_for<'a>(
                                  if let Some(fields) = text_fields {
                                      fields.insert(id.clone(), [&data.id, &length.id]);
                                  }
@@ -16070,7 +16209,7 @@ index 2666134..5476f07 100644
                              } else {
                                  memo.insert(&structure.id, Visit::Active);
                                  tasks.push(Task::Struct(structure));
-@@ -624,12 +746,12 @@ fn shape_for<'a>(
+@@ -624,12 +825,12 @@ fn shape_for<'a>(
                  let first = results.len().checked_sub(structure.fields.len())?;
                  let fields = structure.fields.iter().zip(results.drain(first..))
                      .map(|(field, index)| (Arc::from(field.name.as_str()), index)).collect();
@@ -16087,7 +16226,7 @@ index 2666134..5476f07 100644
          results.push(index);
      }
 diff --git a/crates/wosy-compiler/src/scalar/comptime.rs b/crates/wosy-compiler/src/scalar/comptime.rs
-index db278ae..99549f8 100644
+index db278ae..5459db3 100644
 --- a/crates/wosy-compiler/src/scalar/comptime.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime.rs
 @@ -1,6 +1,6 @@
@@ -16098,8 +16237,13 @@ index db278ae..99549f8 100644
      typecheck::integer_literal_fits_type, BinaryOperator, ScalarBlock, ScalarBlockItem, ScalarExpression,
      ScalarFunction, ScalarItem, ScalarOutput, ScalarOutputSequence, ScalarPreparationInputs, ScalarReferenceCfg,
      ScalarSourceDeclarations, ScalarTargetLayout, ScalarType, UnaryOperator,
-@@ -18,7 +18,7 @@ pub use ordered::{prepare_ordered_closed_wasip1, OrderedClosedWasip1, OrderedClo
+@@ -16,9 +16,12 @@ mod direct;
+ mod ordered;
+ pub use ordered::{prepare_ordered_closed_wasip1, OrderedClosedWasip1, OrderedClosedWasip1Site};
  mod stdout;
++#[cfg(feature = "internal-checker")]
++#[doc(hidden)]
++pub use stdout::{CheckComptimeDeclarations, CheckComptimeEmbeddings};
  pub use stdout::{
      prepare_comptime_stdout, prepare_comptime_stdout_evaluator, prepare_comptime_wasip1_stdout_evaluator,
 -    prepare_wasip1_comptime_continuation, ComptimeCapturedScalar, ComptimeStdoutError,
@@ -16107,7 +16251,7 @@ index db278ae..99549f8 100644
      PreparedComptimeStdout, PreparedComptimeStdoutEvaluator, PreparedWasip1ComptimeContinuation,
  };
  pub use direct::{prepare_exported_pair_wasip1, ExportedPairWasip1};
-@@ -190,7 +190,7 @@ fn with_closed_comptime_occurrence<R>(
+@@ -190,7 +193,7 @@ fn with_closed_comptime_occurrence<R>(
          }
      }
      let block_cst = CanonicalCstRoot::new(parsed.source.clone(), site.block.clone());
@@ -16116,7 +16260,7 @@ index db278ae..99549f8 100644
      if !diagnostics.is_empty() { return Err(ClosedComptimeRejection::OrdinaryDiagnostics(diagnostics)); }
      let mut body = derive_block(&site.block);
      let parameter_uses = rewrite_body(&mut body, &result_type, &scope, &parameter)?;
-@@ -221,11 +221,12 @@ fn emit_closed_evaluator(
+@@ -221,11 +224,12 @@ fn emit_closed_evaluator(
              },
          },
          parameters: Vec::new(), parameter_spans: Vec::new(), generic_parameters: Vec::new(),
@@ -16130,7 +16274,7 @@ index db278ae..99549f8 100644
      };
      let prepared = prepare_scalar_project(
          vec![(declarations, Vec::new())], vec![site.source.clone()],
-@@ -304,7 +305,6 @@ fn rewrite_body(
+@@ -304,7 +308,6 @@ fn rewrite_body(
      }
      if let Some(observed) = rewrite_parameter(final_value, result_type, scope, parameter)? {
          output.value = final_value.clone();
@@ -17725,7 +17869,7 @@ index be83bc4..413ca15 100644
          ScalarExpression::Name { name, .. } => is_null_literal_name(name),
          ScalarExpression::If {
 diff --git a/crates/wosy-compiler/src/scalar.rs b/crates/wosy-compiler/src/scalar.rs
-index c0f6e99..7e3ab4b 100644
+index c0f6e99..5f9beef 100644
 --- a/crates/wosy-compiler/src/scalar.rs
 +++ b/crates/wosy-compiler/src/scalar.rs
 @@ -1,6 +1,6 @@
@@ -18143,13 +18287,16 @@ index c0f6e99..7e3ab4b 100644
      if let Some(plan) = executable_matches.into_values().next() {
          diagnostics.push(runtime_enum_match::diagnostic(&plan.source, plan.span, "missing runtime match callable owner"));
      }
-@@ -2733,6 +3017,30 @@ pub fn derive_scalar_program_from_cst_with_layout(
+@@ -2733,6 +3017,33 @@ pub fn derive_scalar_program_from_cst_with_layout(
 
  mod contextual;
  mod declarations;
 +mod comptime;
 +pub use comptime::{prepare_exported_pair_wasip1, ExportedPairWasip1};
 +pub use comptime::{prepare_ordered_closed_wasip1, OrderedClosedWasip1, OrderedClosedWasip1Site};
++#[cfg(feature = "internal-checker")]
++#[doc(hidden)]
++pub use comptime::{CheckComptimeDeclarations, CheckComptimeEmbeddings};
 +pub use comptime::{
 +    prepare_comptime_stdout, prepare_comptime_stdout_evaluator, prepare_comptime_wasip1_stdout_evaluator,
 +    prepare_wasip1_comptime_continuation, prepare_wasip1_comptime_continuation_at, ComptimeCapturedScalar, ComptimeStdoutError,
@@ -18174,7 +18321,7 @@ index c0f6e99..7e3ab4b 100644
  mod proof_typing;
  mod proof_match;
  mod analysis_directive;
-@@ -2790,6 +3098,15 @@ fn runtime_module_roots(module: &CstNode) -> Vec<CstNode> {
+@@ -2790,6 +3101,15 @@ fn runtime_module_roots(module: &CstNode) -> Vec<CstNode> {
  fn collect_scalar_diagnostics(
      canonical: &CanonicalCstRoot,
      roots: &[CstNode],
@@ -18190,7 +18337,7 @@ index c0f6e99..7e3ab4b 100644
      mut record_declaration: impl FnMut(CstNode),
  ) -> (Vec<Diagnostic>, bool) {
      let [mut strings, mut chars, mut integers, mut floats, mut lengths, mut projections] =
-@@ -2849,6 +3166,8 @@ fn collect_scalar_diagnostics(
+@@ -2849,6 +3169,8 @@ fn collect_scalar_diagnostics(
              NodeOrToken::Node(node) if node.kind() == SyntaxKind::FixedArrayLength => {
                  lengths.extend(fixed_array_length_diagnostic(&canonical.source, &node));
              }
@@ -18199,7 +18346,7 @@ index c0f6e99..7e3ab4b 100644
              NodeOrToken::Node(node)
                  if matches!(node.kind(), SyntaxKind::StructDecl | SyntaxKind::EnumDecl | SyntaxKind::ContextualPlace | SyntaxKind::RuntimeMatchBody | SyntaxKind::RuntimeMatchExpr) =>
                  record_declaration(node),
-@@ -2867,6 +3186,7 @@ fn collect_scalar_diagnostics(
+@@ -2867,6 +3189,7 @@ fn collect_scalar_diagnostics(
  fn invalid_projection_diagnostic(source: &SourceIdentity, node: &CstNode) -> Option<Diagnostic> {
      let message = match node.kind() {
          SyntaxKind::InvalidTemporaryPlace => "a field of a temporary is not an assignable or borrowable place",
@@ -18207,7 +18354,7 @@ index c0f6e99..7e3ab4b 100644
          SyntaxKind::ValueField if node.children().any(|child| child.kind() == SyntaxKind::IndexSuffix) =>
              "an indexed call result field is not supported",
          _ => return None,
-@@ -2889,6 +3209,41 @@ fn typecheck_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
+@@ -2889,6 +3212,41 @@ fn typecheck_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
      typecheck_scalar_project_with_occurrences(project).0
  }
 
@@ -18249,7 +18396,7 @@ index c0f6e99..7e3ab4b 100644
  fn typecheck_scalar_project_with_occurrences(
      project: ScalarProject,
  ) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
-@@ -2921,6 +3276,23 @@ fn typecheck_scalar_project_with_build_proofs(
+@@ -2921,6 +3279,23 @@ fn typecheck_scalar_project_with_build_proofs(
      project: ScalarProject, contextual_formals: PreparedContextualFormals,
      build_proofs: &HashMap<SourceIdentity, Vec<CstNode>>,
      #[cfg(any(test, feature = "internal-checker"))] checker_directives: bool,
@@ -18273,7 +18420,7 @@ index c0f6e99..7e3ab4b 100644
  ) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
      let mut project = project;
      let mut diagnostics = Vec::new();
-@@ -2961,6 +3333,24 @@ fn typecheck_scalar_project_with_build_proofs(
+@@ -2961,6 +3336,24 @@ fn typecheck_scalar_project_with_build_proofs(
      {
          enumeration.copy_policy = policy;
      }
@@ -18298,7 +18445,7 @@ index c0f6e99..7e3ab4b 100644
      let overloads = ScalarOverloadEnvironment::project(&project.modules);
      let owners = project
          .modules
-@@ -3432,7 +3822,7 @@ fn typecheck_scalar_project_with_build_proofs(
+@@ -3432,7 +3825,7 @@ fn typecheck_scalar_project_with_build_proofs(
              .collect::<Vec<_>>();
          if erase_contextual && occurrence_typing.iter().any(|module| module.runtime_contextual_locals) {
              analysis_directive::erase_unused_contextual_state(
@@ -18307,7 +18454,7 @@ index c0f6e99..7e3ab4b 100644
              );
          }
          occurrence_typing
-@@ -3484,7 +3874,10 @@ fn prepare_scalar_project_with_access_policy(
+@@ -3484,7 +3877,10 @@ fn prepare_scalar_project_with_access_policy(
      release: Option<wosy_stdlib_source::CheckedAccessComponent>,
  ) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
      let build_proofs = declarations.iter_mut().filter_map(|(module, _)| {
@@ -18319,7 +18466,7 @@ index c0f6e99..7e3ab4b 100644
      }).collect::<HashMap<_, _>>();
      let layout = inputs.target_layout;
      let project = project_from_declarations(declarations, initialization_order, inputs)?;
-@@ -3499,6 +3892,18 @@ fn prepare_scalar_project_with_access_policy(
+@@ -3499,6 +3895,18 @@ fn prepare_scalar_project_with_access_policy(
      PreparedScalarProject::from_canonical_typing_with_release(typed, release.map(|release| (release, layout)))
  }
 
@@ -18338,7 +18485,7 @@ index c0f6e99..7e3ab4b 100644
  fn project_from_declarations(
      declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
      initialization_order: Vec<SourceIdentity>,
-@@ -3654,22 +4059,15 @@ pub fn validate_scalar_project(project: ScalarProject) -> ScalarProjectValidatio
+@@ -3654,22 +4062,15 @@ pub fn validate_scalar_project(project: ScalarProject) -> ScalarProjectValidatio
  }
 
  fn derive_namespace(node: &CstNode) -> ScalarNamespace {
@@ -18369,7 +18516,7 @@ index c0f6e99..7e3ab4b 100644
      }
  }
 
-@@ -4147,14 +4545,7 @@ fn derive_function_with_runtime_match(node: &CstNode, places: &contextual::Conte
+@@ -4147,14 +4548,7 @@ fn derive_function_with_runtime_match(node: &CstNode, places: &contextual::Conte
          span: wosy_syntax::byte_span(node),
          generic_parameters: Vec::new(),
          overload_arms: Vec::new(),
@@ -18385,7 +18532,7 @@ index c0f6e99..7e3ab4b 100644
      }
  }
 
-@@ -4306,7 +4697,7 @@ mod symbolic_integer;
+@@ -4306,7 +4700,7 @@ mod symbolic_integer;
  #[cfg(feature = "internal-checker")]
  pub use checker_directive::{CheckedOutputTargets, ScalarCheckerTextFile};
  #[cfg(feature = "internal-checker")]
@@ -18394,7 +18541,7 @@ index c0f6e99..7e3ab4b 100644
  #[cfg(feature = "internal-checker")]
  pub(crate) use checker_project::derive_scalar_proof_declarations_from_cst;
  #[cfg(feature = "internal-checker")]
-@@ -4877,6 +5268,9 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
+@@ -4877,6 +5271,9 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
  }
 
  fn derive_expression_with_places(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarExpression {
@@ -18404,7 +18551,7 @@ index c0f6e99..7e3ab4b 100644
      let actual = if node.kind() == SyntaxKind::Expression {
          direct_nodes(node)[0].clone()
      } else {
-@@ -5168,7 +5562,7 @@ fn derive_expression_with_places(node: &CstNode, places: &contextual::Contextual
+@@ -5168,7 +5565,7 @@ fn derive_expression_with_places(node: &CstNode, places: &contextual::Contextual
                          .map(|child| derive_expression_with_places(&child, places))
                          .expect("field value");
                      ScalarStructLiteralField {
@@ -18413,7 +18560,7 @@ index c0f6e99..7e3ab4b 100644
                          name_span: token_span(&name),
                          value,
                          span: wosy_syntax::byte_span(&field),
-@@ -5510,3 +5904,7 @@ mod project_static_tests;
+@@ -5510,3 +5907,7 @@ mod project_static_tests;
 
  #[cfg(test)]
  mod standalone_static_tests;
@@ -18913,7 +19060,7 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..723501a 100644
+index df53c57..0342af9 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -27,6 +27,81 @@ pub struct BuildDiagnosticSession<'a> {
@@ -19010,10 +19157,12 @@ index df53c57..723501a 100644
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
 
-@@ -753,8 +833,403 @@ impl BuildDiagnosticSession<'_> {
+@@ -751,10 +831,431 @@ impl BuildDiagnosticSession<'_> {
+     pub async fn project_named_root_artifact(
+         &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
      ) -> Result<super::RootedNamedArtifactProjection> {
-         let slot = self.worker.try_slot()?;
-         let lease = Arc::clone(&self.lease);
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
 +        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
 +        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
 +            let leasing = lease.clone();
@@ -19064,6 +19213,32 @@ index df53c57..723501a 100644
 +            }).await?;
 +            if !selected { return Ok(None); }
 +            worker.store.retain_exact_typed_comptime(&lease, data).await
++        }).await?
++    }
++
++    /// Reopen the exact observed typed result for the canonical Check owner.
++    /// This returns only compiler-authenticated bindings at held CST leaves,
++    /// not a proof, LLVM, a program result, or a reusable tool authorization.
++    #[cfg(all(target_os = "linux", feature = "internal-checker"))]
++    #[doc(hidden)]
++    pub async fn check_comptime_embeddings(
++        &self, target: String, profile: String, result: NodeId,
++        limits: BaseCstAdmissionLimits, budget: usize,
++    ) -> Result<Option<wosy_compiler::CheckComptimeEmbeddings>> {
++        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
++        let slot = self.worker.try_slot()?;
++        let lease = self.lease.clone();
++        self.worker.spawn_reserved(slot, move |store| {
++            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget)?
++                else { return Ok(None); };
++            let Some(plan) = store.prepare_rooted_typed_comptime_plan(
++                &lease, &profile, limits, budget, super::rooted_comptime::TypedProjection::Check,
++            )? else { return Ok(None); };
++            if plan.target != target { return Err("typed input target differs from the Check context".into()); }
++            let inputs = selected_typed_check_inputs(&plan, &terminals, budget)?;
++            let values = wosy_compiler::PreparedWasip1ComptimeContinuation::admit_check_comptime_embeddings(&inputs)
++                .map_err(|e| format!("cannot transfer canonical Check value bindings: {e:?}"))?;
++            Ok(lease.finish_current(|| values))
 +        }).await?
 +    }
 +
@@ -19162,8 +19337,7 @@ index df53c57..723501a 100644
 +    ) -> Result<Option<(NodeId, NodeId, Vec<(String, NodeId, NodeId)>)>> {
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        self.worker.spawn_reserved(slot, move |store| {
 +            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, max_stdout, super::rooted_comptime::TypedProjection::Build)?
 +                else { return Ok(None); };
 +            let mut room = max_ir;
@@ -19384,9 +19558,10 @@ index df53c57..723501a 100644
 +    pub async fn load_inspected_declared_artifact(
 +        &self, selected: super::RetainedDeclaredArtifact,
 +    ) -> Result<Vec<u8>> {
-+        let slot = self.worker.try_slot()?;
-+        let lease = Arc::clone(&self.lease);
-+        self.worker.spawn_reserved(slot, move |store| {
+         let slot = self.worker.try_slot()?;
+         let lease = Arc::clone(&self.lease);
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            store.load_declared_body_for_lease(&lease, &selected)
 +        }).await?
 +    }
@@ -19415,7 +19590,7 @@ index df53c57..723501a 100644
          }).await?
      }
 
-@@ -798,6 +1273,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1299,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -19445,7 +19620,7 @@ index df53c57..723501a 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1395,108 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1421,117 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
 
@@ -19528,16 +19703,7 @@ index df53c57..723501a 100644
 +    scope: wosy_compiler::ScalarCheckerScope,
 +    budget: usize,
 +) -> Result<std::result::Result<wosy_compiler::MainFlowProofReceipt, wosy_compiler::ScalarOrderedCheckerOutcome>> {
-+    if terminals.len() != plan.sites.len() { return Err("typed Check terminal roster differs from its source cut".into()); }
-+    let inputs = plan.sites.iter().zip(terminals).map(|((id, plan), terminal)| {
-+        if id != &terminal.site { return Err("typed Check input belongs to another authored occurrence".into()); }
-+        let mut shape = blake3::Hasher::new();
-+        plan.evaluator().output().write_resolved_shape(&mut shape)?;
-+        if terminal.shape.0 != *shape.finalize().as_bytes() || terminal.fragment != super::rooted_llvm::bounded_partition_bytes(plan.evaluator().llvm(), budget)?.1 {
-+            return Err("typed Check input has a different compiler shape or query input".into());
-+        }
-+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((plan, terminal.stdout.as_slice(), budget))
-+    }).collect::<Result<Vec<_>>>()?;
++    let inputs = selected_typed_check_inputs(plan, terminals, budget)?;
 +    let (declarations, catalogs, order, root) = wosy_compiler::PreparedWasip1ComptimeContinuation::bind_typed_stdout_check_batch(&inputs, scope)
 +        .map_err(|error| format!("typed Check could not bind its decoded results: {error:?}"))?;
 +    let outcome = wosy_compiler::prepare_loaded_scalar_ordered_local_proof_contexts(
@@ -19551,10 +19717,28 @@ index df53c57..723501a 100644
 +    Ok(outcome)
 +}
 +
++#[cfg(all(target_os = "linux", feature = "internal-checker"))]
++fn selected_typed_check_inputs<'a>(
++    plan: &'a super::rooted_comptime::RootedTypedComptimePlan,
++    terminals: &'a [RootedTypedEvaluatorTerminal],
++    budget: usize,
++) -> Result<Vec<(&'a wosy_compiler::PreparedWasip1ComptimeContinuation, &'a [u8], usize)>> {
++    if terminals.len() != plan.sites.len() { return Err("typed Check terminal roster differs from its source cut".into()); }
++    plan.sites.iter().zip(terminals).map(|((id, plan), terminal)| {
++        if id != &terminal.site { return Err("typed Check input belongs to another authored occurrence".into()); }
++        let mut shape = blake3::Hasher::new();
++        plan.evaluator().output().write_resolved_shape(&mut shape)?;
++        if terminal.shape.0 != *shape.finalize().as_bytes() || terminal.fragment != super::rooted_llvm::bounded_partition_bytes(plan.evaluator().llvm(), budget)?.1 {
++            return Err("typed Check input has a different compiler shape or query input".into());
++        }
++        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((plan, terminal.stdout.as_slice(), budget))
++    }).collect()
++}
++ 
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +1674,21 @@ mod tests {
+@@ -1074,6 +1709,21 @@ mod tests {
      }
  }
 
