@@ -62,6 +62,14 @@ impl<'a> InitializerCallNodes<'a> {
         Some((&signature.parameters, &signature.outputs))
     }
 
+    pub(crate) fn checked_argument_types(
+        &self,
+        call: &ScalarExpression,
+    ) -> Option<&'a [ScalarType]> {
+        self.call_signatures.get(&std::ptr::from_ref(call))
+            .map(|signature| signature.parameters.as_slice())
+    }
+
     pub(crate) fn checked_branch_outputs(&self, expression: &ScalarExpression) -> Option<&'a [ScalarType]> {
         self.branch_outputs.get(&std::ptr::from_ref(expression)).copied()
     }

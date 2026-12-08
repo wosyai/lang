@@ -312,7 +312,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 return emit_core_invalidation(context, state, *span, arguments, None);
             }
             if receiver == Some("core") && name == "free_all" {
-                return emit_core_free_all(context, state, arguments, *span, ExpressionPath::Single);
+                return emit_core_free_all(context, state, expression, arguments, *span, ExpressionPath::Single);
             }
             if receiver == Some("core") && name == "global_region" {
                 return emit_core_global_region(context, state);
@@ -720,7 +720,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 );
             }
             if receiver == Some("core") && name == "free_all" {
-                return emit_core_free_all(context, state, arguments, *span, ExpressionPath::Project { module, modules });
+                return emit_core_free_all(context, state, expression, arguments, *span, ExpressionPath::Project { module, modules });
             }
             if receiver == Some("core") && name == "global_region" {
                 return emit_core_global_region(context, state);
@@ -1470,6 +1470,7 @@ fn emit_core_invalidation<'ctx, 'module>(
 fn emit_core_free_all<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
+    call: &ScalarExpression,
     arguments: &[ScalarExpression],
     span: wosy_syntax::ByteSpan,
     path: ExpressionPath<'_>,
@@ -1483,7 +1484,8 @@ fn emit_core_free_all<'ctx, 'module>(
         .and_then(|nodes| nodes.checked_expression_type(allocator)) {
         ty.clone()
     } else if let Some(ty) = state.initializer_nodes
-        .and_then(|nodes| nodes.checked_expression_type(allocator).ok()) {
+        .and_then(|nodes| nodes.checked_argument_types(call))
+        .and_then(|types| match types { [ty] => Some(ty), _ => None }) {
         ty.clone()
     } else {
         match allocator {
