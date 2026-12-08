@@ -18433,6 +18433,42 @@ pub(super) fn closed_ordinary_linear_writes(body:&FunctionCallSites)->bool {
         && body.callable_escapes.is_empty()
 }
 
+/// Keep a bound scalar's old partition when a lexical local is overwritten.
+#[cfg(feature = "internal-checker")]
+pub(super) fn closed_bound_scalar_local_writes(body:&FunctionCallSites)->bool {
+    body.checker_returns_unit() && closed_ordinary_linear_writes(body)
+        && !body.structure.checker_integer_call_locals.is_empty()
+        && body.boundary.checker_parameter_bindings.as_deref().is_some_and(|formals|
+            body.assignments.keys().all(|&(block,item)|
+                super::checker_flow::checked_scalar_assignment(body,super::control::BlockPosition {block,item})
+                    .is_some_and(|(binding,_,_,_)| !formals.contains(binding))))
+}
+
+/// A single written input must have an explicit lexical snapshot of its
+/// pre-write value. Keep the original input coordinates at the boundary.
+#[cfg(feature = "internal-checker")]
+pub(super) fn closed_symbolic_unit_formal_overwrite(body:&FunctionCallSites)->bool {
+    use super::reference::{CheckerOrdinaryScalarLocalKind,PlainNameIdentity};
+    if !body.checker_returns_unit() || !closed_ordinary_linear_writes(body)
+        || body.contextual_formal().is_some() || !body.call_occurrences.is_empty()
+        || body.boundary.parameters.len()!=1 || !witness_history_directives_mode(body,true,false,false) {
+        return false;
+    }
+    let Some([formal])=body.boundary.checker_parameter_bindings.as_deref() else {return false;};
+    let mut writes_formal=false;
+    for &(block,item) in body.assignments.keys() {
+        let Some((destination,_,_,_))=super::checker_flow::checked_scalar_assignment(body,
+            super::control::BlockPosition {block,item}) else {return false;};
+        if destination!=formal {continue;}
+        let previous=body.structure.checker_ordinary_scalar_locals.iter().any(|(&(scope,position),local)|
+            scope==block && position<item && matches!(local.kind,CheckerOrdinaryScalarLocalKind::Copy)
+            && matches!(body.prepared_plain_name(local.source),Some(PlainNameIdentity::Lexical(value)) if value==formal));
+        if !previous {return false;}
+        writes_formal=true;
+    }
+    writes_formal
+}
+
 #[cfg(feature = "internal-checker")]
 fn closed_startup_lexical_literal_writes(body: &FunctionCallSites) -> bool {
     !body.assignments.is_empty()
@@ -19485,6 +19521,7 @@ fn projected_history_children(
         .saturating_add(body.structure.checker_direct_targets.len()))?;
     if !closed_callable_history_body(body) && !closed_affine_snapshot_history(body)
         && !closed_additive_history_unit(body) && !closed_projected_unit_guard_root(body)
+        && !closed_symbolic_unit_formal_overwrite(body)
         && !(ordinary_parallel_scalar_write_shape(body) && closed_actual_unit_with_scalar_history_frame(body))
     { return None; }
     let scalar_sites = body.structure.checker_integer_call_locals.values().map(|local| local.call).collect::<HashSet<_>>();
