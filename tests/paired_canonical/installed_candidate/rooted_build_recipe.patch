@@ -2546,10 +2546,10 @@ index 0000000..7b1e085
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_capture.rs b/crates/wosy-cli/src/canonical_check_capture.rs
 new file mode 100644
-index 0000000..0a1c974
+index 0000000..772929d
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_capture.rs
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,73 @@
 +//! The selected compiler worker consumes only its captured authored roots.
 +//! This module does not publish output or run a project entry.
 +use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
@@ -2603,26 +2603,32 @@ index 0000000..0a1c974
 +        return Err("captured Check roster differs from its selected demand".into());
 +    }
 +    let scope = captured[0].demanded_scope;
-+    let prepared = captured.into_iter().map(CapturedCheck::prepare).collect::<Result<Vec<_>>>()?;
++    let gone = || stores.first().is_some_and(|store| store.consumer_gone());
++    let prepared = captured.into_iter().map(|owner| {
++        if gone() { return Err("canonical Check consumer disconnected before the next source graph".into()); }
++        owner.prepare()
++    }).collect::<Result<Vec<_>>>()?;
 +    // A session is supplied for every owner. None/re-evaluation is never
 +    // allowed to substitute for a missing selected memo namespace.
++    if gone() { return Err("canonical Check consumer disconnected before proof evaluation".into()); }
 +    let receipts = if let Some(limit) = demand.limit {
 +        check::run_private_prepared_owners_with_sessions(prepared, limit,
 +            |i| Some(stores[i].clone()))
 +    } else {
-+        prepared.into_iter().zip(stores).map(|(prepared, store)| {
++        prepared.into_iter().zip(stores.iter().cloned()).take_while(|_| !gone()).map(|(prepared, store)| {
 +            let outcome = prepared.check.and_then(|check| check.run_ordered_with_queries(store).0);
 +            check::ConfiguredCheckReceipt { root: prepared.root, outcome, texts: prepared.texts }
 +        }).collect()
 +    };
++    if gone() { return Err("canonical Check consumer disconnected before delivery".into()); }
 +    select_check_delivery(&receipts, scope, demand.limit).map_err(Into::into)
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..15c0151
+index 0000000..ddc232b
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,514 @@
 +//! Installed Check owner. The peer supplies observed authored CST only.
 +//! This owner derives and evaluates the selected compiler queries, then
 +//! releases sealed inert output only after committing confirmed query roots.
@@ -2902,7 +2908,7 @@ index 0000000..15c0151
 +    let store=Arc::new(custody.open_store()?);
 +    let one=NonZeroUsize::MIN;
 +    let storage=SourceStorageWorker::new(Arc::clone(&store),tokio::runtime::Handle::current(),one,one,one)?;
-+    let result = run_on_store(root, target, profile, demand, image, &store, &storage, true, false, &custody, r, w).await;
++    let result = run_on_store(root, target, profile, demand, image, &store, &storage, true, false, &custody, r, w, None).await;
 +    drop(storage);
 +    Arc::try_unwrap(store).map_err(|_| "canonical Check storage worker still owns the store")?.close().await?;
 +    result
@@ -2917,14 +2923,40 @@ index 0000000..15c0151
 +    r: &mut impl BufRead, w: &mut impl Write,
 +) -> Result<()> {
 +    let client = SourceStoreCustody::try_acquire(root)?.ok_or("Check client state is already reserved")?;
-+    run_on_store(root, target, profile, demand, image, store, storage, true, true, &client, r, w).await
++    run_on_store(root, target, profile, demand, image, store, storage, true, true, &client, r, w, None).await
++}
++
++/// The production retained path watches the authenticated peer only
++/// during evaluation, when the communication channel is otherwise idle.
++pub(super) async fn run_retained_with_peer(
++    root: &Path, target: Option<&str>, profile: &str, demand: CheckDemand, image: [u8; 32],
++    store: &wosy_daemon::SourceStore, storage: &SourceStorageWorker,
++    r: &mut impl BufRead, w: &mut std::os::unix::net::UnixStream,
++) -> Result<()> {
++    let client = SourceStoreCustody::try_acquire(root)?.ok_or("Check client state is already reserved")?;
++    let peer = w.try_clone()?;
++    run_on_store(root, target, profile, demand, image, store, storage, true, true, &client, r, w, Some(&peer)).await
++}
++
++#[cfg(feature = "internal-checker")]
++async fn lost_check_peer(peer: &std::os::unix::net::UnixStream) -> Result<()> {
++    use rustix::net::{recv, RecvFlags};
++    loop {
++        let mut byte = [0u8; 1];
++        match recv(peer, &mut byte[..], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
++            Ok((_, 0)) => return Ok(()),
++            Ok(_) | Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {},
++            Err(err) => return Err(err.into()),
++        }
++        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
++    }
 +}
 +
 +#[cfg(not(feature = "internal-checker"))]
 +async fn run_on_store(
 +    _: &Path, _: Option<&str>, _: &str, _: CheckDemand, _: [u8; 32],
 +    _: &wosy_daemon::SourceStore, _: &SourceStorageWorker, _: bool, _: bool, _: &SourceStoreCustody,
-+    _: &mut impl BufRead, _: &mut impl Write,
++    _: &mut impl BufRead, _: &mut impl Write, _: Option<&std::os::unix::net::UnixStream>,
 +) -> Result<()> {
 +    Err("the installed companion does not contain the configured Check compiler".into())
 +}
@@ -2933,7 +2965,7 @@ index 0000000..15c0151
 +async fn run_on_store(
 +    root: &Path, target: Option<&str>, profile: &str, demand: CheckDemand, image: [u8; 32],
 +    store: &wosy_daemon::SourceStore, storage: &SourceStorageWorker, shares_build_client: bool, retained_mode: bool, custody: &SourceStoreCustody,
-+    r: &mut impl BufRead, w: &mut impl Write,
++    r: &mut impl BufRead, w: &mut impl Write, peer: Option<&std::os::unix::net::UnixStream>,
 +) -> Result<()> {
 +    use super::{
 +        canonical_check_capture::{evaluate_captured_command, CapturedCheck},
@@ -3055,9 +3087,19 @@ index 0000000..15c0151
 +        states.push(owner);
 +        contexts.push(captured);
 +    }
-+    let checked = evaluate_canonical_locally(storage, states, move |stores| {
++    let evaluate = evaluate_canonical_locally(storage, states, move |stores| {
 +        evaluate_captured_command(contexts, stores, demand)
-+    }).await;
++    });
++    let checked = match peer {
++        Some(peer) => tokio::select! {
++            // A closed consumer cannot publish source effects or activate a
++            // Check snapshot. Dropping the evaluator driver releases pending
++            // derivation elections and does not discard committed results.
++            lost = lost_check_peer(peer) => { lost?; return Ok(()); }
++            checked = evaluate => checked,
++        },
++        None => evaluate.await,
++    };
 +    let (message, receipt) = match checked {
 +        Ok((delivery, retained_phase_roots)) => {
 +            (CheckDeliveryMessage::Complete { delivery }, retained_phase_roots.first().copied())
@@ -3080,12 +3122,33 @@ index 0000000..15c0151
 +    }
 +    Ok(())
 +}
++
++
++#[cfg(all(test, feature = "internal-checker"))]
++mod peer_tests {
++    use super::*;
++    use std::{io::Read, os::unix::net::UnixStream, time::Duration};
++
++    #[tokio::test]
++    async fn check_peer_observer_preserves_live_protocol_bytes_and_detects_disconnect() -> Result<()> {
++        let (mut owner, mut consumer) = UnixStream::pair()?;
++        consumer.write_all(b"x")?;
++        assert!(tokio::time::timeout(Duration::from_millis(5), lost_check_peer(&owner)).await.is_err());
++        let mut b = [0];
++        owner.read_exact(&mut b)?;
++        assert_eq!(b, *b"x");
++        assert!(tokio::time::timeout(Duration::from_millis(5), lost_check_peer(&owner)).await.is_err());
++        drop(consumer);
++        tokio::time::timeout(Duration::from_secs(2), lost_check_peer(&owner)).await??;
++        Ok(())
++    }
++}
 diff --git b/crates/wosy-cli/src/canonical_check_queries.rs b/crates/wosy-cli/src/canonical_check_queries.rs
 new file mode 100644
-index 0000000..d3976be
+index 0000000..9c2a3a5
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_queries.rs
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,336 @@
 +//! The daemon-owned evaluator supplies typed query identities to its
 +//! internal storage worker, never to or from the external command peer.
 +use std::collections::BTreeMap;
@@ -3281,6 +3344,8 @@ index 0000000..d3976be
 +        }
 +
 +        fn accepts_typed_scalar_inputs(&self) -> bool { true }
++
++        fn consumer_gone(&self) -> bool { self.transfer.is_closed() }
 +
 +        fn load_typed(&self, id: [u8; 32], dependencies: &[CheckMemoDependency]) -> Option<Vec<u8>> {
 +            self.load_exact(Self::typed(id, dependencies))
@@ -4057,7 +4122,7 @@ index 409d794..a749ce2 100644
      }
  }
 diff --git a/crates/wosy-cli/src/configured_check.rs b/crates/wosy-cli/src/configured_check.rs
-index dcd5e49..3037366 100644
+index dcd5e49..db2b489 100644
 --- a/crates/wosy-cli/src/configured_check.rs
 +++ b/crates/wosy-cli/src/configured_check.rs
 @@ -9,7 +9,7 @@ use wosy_compiler::{
@@ -4211,13 +4276,14 @@ index dcd5e49..3037366 100644
          let classified = check.and_then(|check| {
              if index == 0 {
                  return Ok(Owner::Primary(check));
-@@ -359,10 +420,14 @@ fn run_private_prepared_owners(
+@@ -359,10 +420,15 @@ fn run_private_prepared_owners(
      }
      let mut remaining = limit.get();
      let mut selected = Vec::new();
 -    for (root, texts, owner) in owners {
 +    for (index, (root, texts, owner)) in owners.into_iter().enumerate() {
 +        let queries = sessions(index);
++        if queries.as_ref().is_some_and(|store| store.consumer_gone()) { break; }
          let owner = match owner {
              Owner::DependencyProofOnly(check) => {
 -                let outcome = check.run().and_then(|report| {
@@ -4228,7 +4294,7 @@ index dcd5e49..3037366 100644
                      if report.directives.is_empty() { Ok(report) }
                      else { Err(ScalarOrderedCheckerOutcome::Unsupported) }
                  });
-@@ -371,7 +436,9 @@ fn run_private_prepared_owners(
+@@ -371,7 +437,9 @@ fn run_private_prepared_owners(
                  continue;
              }
              Owner::DependencyBoundedProof(check) if remaining == 0 => {
@@ -4239,7 +4305,7 @@ index dcd5e49..3037366 100644
                  if outcome.is_err() { return vec![ConfiguredCheckReceipt { root, outcome, texts }]; }
                  selected.push(ConfiguredCheckReceipt { root, outcome, texts });
                  continue;
-@@ -379,10 +446,14 @@ fn run_private_prepared_owners(
+@@ -379,10 +447,14 @@ fn run_private_prepared_owners(
              authored => authored,
          };
          let Some(cap) = std::num::NonZeroUsize::new(remaining) else { continue; };
@@ -4258,7 +4324,7 @@ index dcd5e49..3037366 100644
          } {
              Ok(report) => report,
              Err(error) => return vec![ConfiguredCheckReceipt { root, outcome: Err(error), texts }],
-@@ -418,10 +489,20 @@ pub(crate) fn check_direct_dependency_primary(
+@@ -418,10 +490,20 @@ pub(crate) fn check_direct_dependency_primary(
  
  fn prepare_resolved_dependency_primary(
      selection: &wosy_project::DirectDependencyCheckTarget,
@@ -4280,7 +4346,7 @@ index dcd5e49..3037366 100644
      )
  }
  
-@@ -431,12 +512,12 @@ fn prepare_configured_proof_scope(
+@@ -431,12 +513,12 @@ fn prepare_configured_proof_scope(
      checkout: Option<&wosy_project::packages::GitDirectory>,
      opaque_artifact: bool,
      exports: Option<&BTreeMap<String, String>>,
@@ -4296,7 +4362,7 @@ index dcd5e49..3037366 100644
      let (purpose, dormant_paths) = match selection {
          DormantSelection::Explicit(paths) => {
              if checkout.is_some() { return Err(LoadError::DormantPath); }
-@@ -455,14 +536,32 @@ fn prepare_configured_proof_scope(
+@@ -455,14 +537,32 @@ fn prepare_configured_proof_scope(
              (CanonicalLoadPurpose::PackageProofs(sources, checkout.cloned()), (paths, true))
          }
      };
@@ -4331,7 +4397,7 @@ index dcd5e49..3037366 100644
      let selected_root = loaded.graph.nodes.first().map(|entry| crate::canonical_loader::compiler_source_identity(&entry.source, &entry.content_revision));
      let check = prepare_loaded_scalar_ordered_local_proof_contexts(
          loaded.declarations, loaded.proofs.into_values().chain(loaded.reached_dependency_proofs), loaded.initialization_order,
-@@ -476,7 +575,7 @@ fn prepare_configured_proof_scope(
+@@ -476,7 +576,7 @@ fn prepare_configured_proof_scope(
          Some(_) => Ok(prepared),
          None => Err(ScalarOrderedCheckerOutcome::Unsupported),
      });
@@ -4340,7 +4406,7 @@ index dcd5e49..3037366 100644
  }
  
  #[derive(Debug, PartialEq)]
-@@ -550,6 +649,99 @@ mod tests {
+@@ -550,6 +650,99 @@ mod tests {
          }
      }
  
@@ -4440,7 +4506,7 @@ index dcd5e49..3037366 100644
      #[cfg(windows)]
      #[test]
      fn planned_output_paths_reject_drive_prefixes_in_interior_components() {
-@@ -558,3 +750,4 @@ mod tests {
+@@ -558,3 +751,4 @@ mod tests {
          }
      }
  }
@@ -10115,7 +10181,7 @@ index 9974f86..601602f 100644
      #[cfg(target_os = "linux")]
      fn failed_snapshot_serialization_preserves_existing_publication() {
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..15db4d5 100644
+index 17d97ab..ee647df 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,69 @@
@@ -10379,7 +10445,7 @@ index 17d97ab..15db4d5 100644
 +                        let Some(storage) = owner.storage.as_ref() else { break; };
 +
 +                        let finished = match request.operation {
-+                            Operation::Check => handle.block_on(super::canonical_check_owner::run_retained(
++                            Operation::Check => handle.block_on(super::canonical_check_owner::run_retained_with_peer(
 +                                &request.root, request.target.as_deref(), &request.profile, request.demand,
 +                                image, graph, storage, &mut reader, &mut socket,
 +                            )),
@@ -19292,7 +19358,7 @@ index c611291..324d1f2 100644
                  }
                  ActualCallResult::PartitionedInteger(pieces)
 diff --git a/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs b/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
-index 97f6103..3f4573f 100644
+index 97f6103..330d503 100644
 --- a/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
 +++ b/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
 @@ -4,10 +4,26 @@
@@ -19323,7 +19389,7 @@ index 97f6103..3f4573f 100644
  /// Trusted, compiler-owned cache storage. A load is an offer; only
  /// `restored` means the checker accepted and consumed it.
  pub trait ScalarCheckQueryStore {
-@@ -15,6 +31,22 @@ pub trait ScalarCheckQueryStore {
+@@ -15,6 +31,24 @@ pub trait ScalarCheckQueryStore {
      fn save(&self, query: [u8; 32], dependencies: &[[u8; 32]], bytes: &[u8]);
      fn restored(&self, _query: [u8; 32], _dependencies: &[[u8; 32]]) {}
      fn evaluated(&self, _query: [u8; 32], _dependencies: &[[u8; 32]]) {}
@@ -19339,6 +19405,8 @@ index 97f6103..3f4573f 100644
 +    fn restored_typed(&self, query: [u8; 32], deps: &[CheckMemoDependency]) {
 +        self.restored(query, &deps.iter().map(|dep| dep.producer).collect::<Vec<_>>())
 +    }
++    /// Ordinary in-process observers never cancel canonical work.
++    fn consumer_gone(&self) -> bool { false }
 +    fn abandoned_typed(&self, _query: [u8; 32], _deps: &[CheckMemoDependency]) {}
 +    fn evaluated_typed(&self, query: [u8; 32], deps: &[CheckMemoDependency]) {
 +        self.evaluated(query, &deps.iter().map(|dep| dep.producer).collect::<Vec<_>>())
@@ -19346,7 +19414,7 @@ index 97f6103..3f4573f 100644
  }
  
  #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-@@ -29,6 +61,7 @@ pub(super) struct Session {
+@@ -29,6 +63,7 @@ pub(super) struct Session {
      // Spans are used only to look up previously proven definitions in the
      // current preparation, never serialized or fed to the key.
      outputs: RefCell<HashMap<(String, String, String), HashMap<ByteSpan, ([u8;32], BigInt)>>>,
@@ -19354,7 +19422,7 @@ index 97f6103..3f4573f 100644
  }
  
  fn owner(source: &SourceIdentity) -> (String, String, String) {
-@@ -37,7 +70,7 @@ fn owner(source: &SourceIdentity) -> (String, String, String) {
+@@ -37,7 +72,7 @@ fn owner(source: &SourceIdentity) -> (String, String, String) {
  
  impl Session {
      pub(super) fn new(store: Rc<dyn ScalarCheckQueryStore>) -> Self {
@@ -19363,7 +19431,7 @@ index 97f6103..3f4573f 100644
      }
  
      pub(super) fn work(&self) -> ScalarCheckQueryWork { self.work.get() }
-@@ -50,21 +83,29 @@ impl Session {
+@@ -50,21 +85,29 @@ impl Session {
          let Some((key, dependencies)) = self.identity(source, layout, name, ty, tape, storage, reads)
              else { return evaluate(); };
          let mut work = self.work.get();
@@ -19398,7 +19466,7 @@ index 97f6103..3f4573f 100644
                  return Some(value);
              }
              value
-@@ -73,11 +114,226 @@ impl Session {
+@@ -73,11 +116,226 @@ impl Session {
          Some(value)
      }
  
@@ -19626,7 +19694,7 @@ index 97f6103..3f4573f 100644
          let mut h = blake3::Hasher::new_derive_key("wosy.check.typed-startup-integer.v1");
          hash_owner(&mut h, source);
          string(&mut h, name);
-@@ -101,7 +357,9 @@ impl Session {
+@@ -101,7 +359,9 @@ impl Session {
              let mut dependency = |source: &SourceIdentity, span, value: &BigInt| {
                  if let Some((key, _)) = outputs.get(&owner(source)).and_then(|values| values.get(&span))
                      .filter(|(_, proven)| proven == value)
@@ -19637,7 +19705,7 @@ index 97f6103..3f4573f 100644
              };
              match step {
                  Step::Operand(_, Operand::Literal(value)) => hash_value(&mut h, value),
-@@ -123,10 +381,7 @@ impl Session {
+@@ -123,10 +383,7 @@ impl Session {
                  Step::Operation(_, operator) => { h.update(&[operator_code(operator)?]); }
              }
          }
@@ -19649,7 +19717,7 @@ index 97f6103..3f4573f 100644
          Some((*h.finalize().as_bytes(), dependencies))
      }
  }
-@@ -164,6 +419,24 @@ fn integer_type(ty: &ScalarType) -> Option<u8> {
+@@ -164,6 +421,24 @@ fn integer_type(ty: &ScalarType) -> Option<u8> {
      })
  }
  
@@ -19674,7 +19742,7 @@ index 97f6103..3f4573f 100644
  fn operator_code(op: &BinaryOperator) -> Option<u8> {
      use BinaryOperator::*;
      Some(match op {
-@@ -206,3 +479,21 @@ fn restore(key: [u8; 32], ty: &ScalarType, record: &[u8]) -> Option<BigInt> {
+@@ -206,3 +481,21 @@ fn restore(key: [u8; 32], ty: &ScalarType, record: &[u8]) -> Option<BigInt> {
      let value = BigInt::from_bytes_le(sign, magnitude);
      integer_literal_fits_type(&value, ty).then_some(value)
  }

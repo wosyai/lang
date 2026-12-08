@@ -369,3 +369,9 @@ publishes, and still has to confirm that the canonical evaluator accepted
 it. A query that produces no retainable proof explicitly releases the
 election. Distinct typed inputs can proceed independently; no database
 worker is held while a compiler derives a missing result.
+
+An installed Check also observes the authenticated connection during the
+inert analysis portion without consuming protocol bytes. A disconnected
+consumer cannot publish effects or activate a selection. Pending elections
+release, completed immutable results remain reusable, and the compiler
+stops before preparing or evaluating the next independent owner.
