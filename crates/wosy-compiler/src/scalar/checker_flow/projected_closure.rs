@@ -3,6 +3,20 @@ use super::*;
 use super::projected_history_cursor::{apply_grouped_lane, project_grouped_parent, Atom};
 use std::cell::RefCell;
 
+/// Lexically resolved closures have a typed roster for every argument.
+pub(super) fn argument<'a>(
+    caller:&'a FunctionCallSites, site:OccurrenceOrdinal, slot:usize,
+    roots:&IntegerRoots<'_>, path:&'a IntegerInputs,
+) -> Option<NestedIntegerOperand<'a>> {
+    let (expression, ty)=checked_scalar_call_argument_at(&caller.structure,site,slot,false,false)?;
+    if let Some(value)=caller.structure.prepared_range_literals.get(&expression)
+        .filter(|value|super::super::typecheck::integer_literal_fits_type(value,ty))
+    {
+        return Some(NestedIntegerOperand::Exact((ty,value)));
+    }
+    nested_integer_operand(caller,site,slot,roots,path,false,None)
+}
+
 /// The return partitions are over the real original argument and capture
 /// axes. The caller keeps its other facts; the captured cells are not copies
 /// made at descriptor construction, nor guesses from a function signature.
@@ -17,7 +31,7 @@ pub(super) fn project_result<'a>(
     let mut types = site_type.parameters.clone();
     let entry = IntegerInputs(vec![original.clone()]);
     for (slot, ty) in site_type.parameters.iter().enumerate() {
-        operands.push(match nested_integer_operand(caller, site, slot, roots, &entry, false, None)? {
+        operands.push(match argument(caller,site,slot,roots,&entry)? {
             NestedIntegerOperand::Exact((actual, value)) if actual == ty => Atom::Literal(value.clone()),
             NestedIntegerOperand::Axis(actual, axis) if actual == ty => Atom::Axis(axis),
             _ => return None,

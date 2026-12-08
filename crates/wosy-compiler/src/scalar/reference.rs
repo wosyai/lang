@@ -13464,9 +13464,17 @@ impl StructuralWalker<'_, '_> {
             };
             Some((*argument, origin))
         };
+        #[cfg(feature = "internal-checker")]
+        let lexical_target = match &self.mode {
+            WalkMode::Callable(walk)=>walk.call_occurrences.binary_search_by_key(&call.0,|site|site.ordinal.0)
+                .ok().and_then(|index|walk.sites.get(walk.call_occurrences[index].site))
+                .is_some_and(|site|matches!(site.target,ResolvedCallTarget::LocalCallable(_))),
+            _=>false,
+        };
         match (arguments, signature.parameters.as_slice()) {
             #[cfg(feature = "internal-checker")]
-            ([], []) if self.structure.checker_direct_targets.contains_key(&call) => Some(CheckerIntegerCallArguments::Nullary),
+            ([], []) if self.structure.checker_direct_targets.contains_key(&call) || lexical_target =>
+                Some(CheckerIntegerCallArguments::Nullary),
             ([argument], [parameter]) => Some(CheckerIntegerCallArguments::Single(describe(0, argument, parameter)?)),
             ([first, second], [first_ty, second_ty]) => Some(CheckerIntegerCallArguments::Pair(Box::new([
                 describe(0, first, first_ty)?, describe(1, second, second_ty)?,
@@ -13480,18 +13488,21 @@ impl StructuralWalker<'_, '_> {
                 let source = walk.target_resolver.source;
                 let association = walk.call_occurrences.binary_search_by_key(&call.0, |site| site.ordinal.0).ok()?;
                 let site = walk.sites.get(walk.call_occurrences[association].site)?;
-                let ResolvedCallTarget::ModuleCallable { source: owner, declaration_span, concrete: ConcreteCallSelection::Declaration } =
-                    &site.target else { return None; };
-                let proof_targets=&walk.target_resolver.declarations.checker_proof_targets;
-                if !self.structure.checker_direct_targets.contains_key(&call)
-                    || !(grouped_receipt || proof_targets.contains(&(owner, *declaration_span))
-                        || proof_targets.contains(&(source, walk.checker_name_span)))
-                {
-                    return None;
-                }
-                // A grouped return uses a separate authenticated, ordered
-                // consumer capable of replaying the typed joint receipt.
-                // Merely recording these arguments confers no proof authority.
+                let foreign = match &site.target {
+                    ResolvedCallTarget::LocalCallable(_) => false,
+                    ResolvedCallTarget::ModuleCallable {source:owner,declaration_span,concrete:ConcreteCallSelection::Declaration}=>{
+                        let proof_targets=&walk.target_resolver.declarations.checker_proof_targets;
+                        if !self.structure.checker_direct_targets.contains_key(&call)
+                            || !(grouped_receipt || proof_targets.contains(&(owner,*declaration_span))
+                                || proof_targets.contains(&(source,walk.checker_name_span)))
+                        {return None;}
+                        owner.project!=source.project || owner.package!=source.package
+                    }
+                    _=>return None,
+                };
+                // This roster authenticates typed argument occurrences only.
+                // The current lexical descriptor or prepared direct target
+                // still decides the actual callable and its complete scope.
                 let sites = expressions.iter().zip(parameters).enumerate().map(|(i, (argument, ty))| {
                     let site = describe(i, argument, ty)?;
                     match &site.1 {
@@ -13501,7 +13512,7 @@ impl StructuralWalker<'_, '_> {
                         _ => None,
                     }
                 }).collect::<Option<Box<[_]>>>()?;
-                if owner.project != source.project || owner.package != source.package {
+                if foreign {
                     // Preserve the original lexical identity of each argument here. The
                     // caller verifies independence, coincidence, and the actual joint
                     // return relation; enrollment alone does not prove any of them.

@@ -17395,7 +17395,8 @@ fn projected_scalar_local_write(calls: &FunctionCallSites, position: BlockPositi
     }
     // Literal-only writes still use the preexisting assignment path.
     (matches!(calls.prepared_plain_name(rhs), Some(PlainNameIdentity::Lexical(_)))
-        || matches!(calls.conditionals.get(&rhs), Some(ConditionalRegion::Value { .. })))
+        || matches!(calls.conditionals.get(&rhs), Some(ConditionalRegion::Value { .. }))
+        || (is_integer_type(ty) && structure.checker_integer_assignment_operations.contains_key(&rhs)))
         .then_some(ProjectedScalarLocalWrite { destination, rhs, ty })
 }
 
@@ -17432,8 +17433,20 @@ fn apply_projected_scalar_local_write(
         path.parallel_overwrite(&changes, work)
     };
     if !matches!(calls.conditionals.get(&write.rhs), Some(ConditionalRegion::Value { .. })) {
-        let value = operand(roots, write.rhs, false)?;
-        return overwrite(roots, path, value);
+        if let Some(value)=operand(roots,write.rhs,false) {
+            return overwrite(roots,path,value);
+        }
+        if !is_integer_type(write.ty) || !structure.checker_integer_assignment_operations.contains_key(&write.rhs) {
+            return None;
+        }
+        let mut joined=IntegerInputs::default();
+        for (path,source) in ordinary_parallel_leaf(calls,roots,write.ty,write.rhs,path)? {
+            if matches!(&source,ParallelScalarSource::Affine(..)) {roots.affine_work.get_or_insert(0);}
+            let mut updated=overwrite(roots,path,source)?;
+            charge_call_work(roots.ordinary_local_work.get_or_insert(0),updated.0.len())?;
+            joined.0.append(&mut updated.0);
+        }
+        return Some(joined);
     }
 
     let lanes = ordinary_scalar_conditional_lanes(calls, roots, path, write.rhs, false)?;

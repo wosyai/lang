@@ -20132,7 +20132,8 @@ pub(super) fn closed_selected_callable_history(body: &FunctionCallSites) -> bool
                 Some(ResolvedCallTarget::LocalCallable(slot)) if known.contains(slot))
                 && structure.checker_integer_call_locals.values().any(|origin| origin.call == site)
                 && body.checked_call_signatures.get(&site).is_some_and(|signature| {
-                    matches!(signature.parameters.as_slice(), [ty] if is_integer_type(ty))
+                    (matches!(signature.parameters.as_slice(), [ty] if is_integer_type(ty))
+                        || (!closures.is_empty() && signature.parameters.iter().all(is_integer_type)))
                         && matches!(signature.outputs.outputs.as_slice(), [slot] if is_integer_type(&slot.ty))
                 })
         });

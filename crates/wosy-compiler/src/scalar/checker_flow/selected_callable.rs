@@ -111,7 +111,7 @@ pub(super) fn exact_lexical_result<'a>(
         let entry = IntegerInputs(vec![original.clone()]);
         let concrete = (|| {
             let arguments = signature.parameters.iter().enumerate().map(|(i, ty)| {
-                match nested_integer_operand(caller, site, i, roots, &entry, false, None)? {
+                match super::projected_closure::argument(caller,site,i,roots,&entry)? {
                     NestedIntegerOperand::Exact((actual, value)) if actual == ty => Some(value),
                     NestedIntegerOperand::Axis(actual, axis) if actual == ty => original.get(axis)?.singleton_value(),
                     _ => None,
