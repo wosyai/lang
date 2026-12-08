@@ -56,6 +56,8 @@ core.require(higher==7, {{.stdout="";.stderr="HIGHER";.code=249;.files=[];}});
         body=f"""
 unit({ty},{ty}) worker=fn(value, expected) {{
     bool flag=positive(value);
+    if(value>=0) {{ core.require(flag, {{.stdout="";.stderr="NONNEGATIVE";.code=246;.files=[];}}); }}
+    else {{ core.require(!flag, {{.stdout="";.stderr="NEGATIVE";.code=246;.files=[];}}); }};
     if(flag) {{ core.require(expected==7, {{.stdout="";.stderr="WRONG";.code=247;.files=[];}}); }}
     else {{ core.require(expected==4, {{.stdout="";.stderr="WRONG";.code=247;.files=[];}}); }};
 }};

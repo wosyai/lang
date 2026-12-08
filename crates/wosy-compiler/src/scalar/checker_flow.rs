@@ -11084,9 +11084,15 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
         if roots.startup_trace.as_ref().is_some_and(|(_, trace)| trace.borrow().proof_only_continuation()) {
             if let BlockItemKind::Evaluation { expression } = item.kind {
                 if let Some(directive) = structure.checker_directives.get(&expression) {
+                    if directive.operation == CheckerOperation::Require {
+                        // This read-only checked assertion cannot alter the
+                        // feasible call row. The authored prefix is complete;
+                        // no later hypothetical operand can get an output slot.
+                        continue;
+                    }
                     let predicate = directive.predicate.as_ref()?;
                     if !matches!(predicate, CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)) { return None; }
-                    if directive.operation == CheckerOperation::Narrow { path = path.split(roots, predicate)?.0; }
+                    path = path.split(roots, predicate)?.0;
                     continue;
                 }
             }
