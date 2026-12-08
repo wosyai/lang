@@ -5229,8 +5229,8 @@ fn finish_closed_scalar_history(
                 if !partitioned_history_covers(&pieces, &pruned.borrow(), entry, &mut receipt_work)? { return None; }
             } else if !unary_partitions_cover(&pieces, entry, &mut receipt_work)? { return None; }
             work.set(receipt_work);
-            if cursor.unary_receipt_history.len() != pieces.len() { return None; }
-            let steps = cursor.unary_receipt_history.iter().map(|&node| tracker.retained(node))
+            if cursor.selected_receipt_nodes.len() != pieces.len() { return None; }
+            let steps = cursor.selected_receipt_nodes.iter().map(|&node| tracker.retained(node))
                 .collect::<Option<Vec<_>>>()?;
             CallableHistoryCall::ScalarPartitions(pieces, steps)
         }
@@ -5243,13 +5243,17 @@ fn finish_closed_scalar_history(
                 if !cursor.ordinary_pair_order_complete {return None;}
             } else if !covers_pair_inputs(&pair, [left, right], 1, &mut receipt_work)? { return None; }
             work.set(receipt_work);
-            let steps = rows().zip(&pair.pieces).map(|((span, row), piece)| {
+            let steps = if !cursor.selected_receipt_nodes.is_empty() {
+                if cursor.selected_receipt_nodes.len()!=pair.pieces.len() || ordered {return None;}
+                cursor.selected_receipt_nodes.iter().map(|&node|tracker.retained(node))
+                    .collect::<Option<Vec<_>>>()?
+            } else { rows().zip(&pair.pieces).map(|((span, row), piece)| {
                 tracker.charge(1)?;
                 if span != piece.span || row.projected_from != piece.anchor
                     || !piece.inputs.iter().zip(&row.cells).all(|(input, cell)| Rc::ptr_eq(input, cell))
                 { return None; }
                 tracker.retained(row.callable_history)
-            }).collect::<Option<Vec<_>>>()?;
+            }).collect::<Option<Vec<_>>>()? };
             if steps.len() != pair.pieces.len() { return None; }
             CallableHistoryCall::ScalarPairPartitions(pair, steps)
         }
@@ -14977,7 +14981,7 @@ pub(super) struct ExactCallCursor<'a> {
     returned: Vec<IntegerReturningPath<'a>>,
     computed_returns: Vec<(usize, ComputedIntegerReturn)>,
     #[cfg(feature = "internal-checker")]
-    unary_receipt_history: Vec<usize>,
+    selected_receipt_nodes: Vec<usize>,
     return_capture_work: usize,
     projected_slot: Option<usize>,
     projected_pair: Option<[usize; 2]>,
@@ -15324,7 +15328,7 @@ impl<'a> ExactCallCursor<'a> {
             #[cfg(feature = "internal-checker")]
             ordinary_pair_order_complete:false,
             #[cfg(feature = "internal-checker")]
-            unary_receipt_history: Vec::new(),
+            selected_receipt_nodes: Vec::new(),
             return_capture_work: 0, projected_slot, projected_pair })
     }
 
@@ -15590,7 +15594,7 @@ impl<'a> ExactCallCursor<'a> {
         if !selected_callable::has_returned_closure(caller,&self.block.path,call) {return Some(false);}
         if self.tail!=Some(ty) || self.tail_call_result.is_some() || !self.returned.is_empty()
             || !self.computed_returns.is_empty() || self.block.block!=caller.structure.root
-            || self.projected_pair.is_some() || self.roots.independent_product.is_some()
+            || self.roots.independent_product.is_some()
         {return None;}
         let output=caller.structure.blocks.get(self.block.block.0)?
             .items.get(self.block.next.checked_sub(1)?)?;
@@ -15615,10 +15619,34 @@ impl<'a> ExactCallCursor<'a> {
                 } else {
                     IntegerPartitionOutput::InputAffine(row.entry_affine(slot,axis)?)
                 };
-                if self.roots.callable_history.is_some() {self.unary_receipt_history.push(row.callable_history);}
+                if self.roots.callable_history.is_some() {self.selected_receipt_nodes.push(row.callable_history);}
                 pieces.push(IntegerReturnPartition {span:output.span,input,output:result_value});
             }
             ActualCallResult::PartitionedInteger(pieces)
+        } else if let Some(caller_axes)=self.projected_pair {
+            let mut pieces=Vec::with_capacity(rows.0.len());
+            for row in rows.0 {
+                let value=row.get(axis)?;
+                let result_value=if value.singleton_value().is_some() {
+                    IntegerPairPartitionOutput::Singleton(Rc::clone(value))
+                } else if let Some(slot)=(0..2).find(|&slot|row.entry_alias(slot,axis)) {
+                    IntegerPairPartitionOutput::InputAlias(slot)
+                } else {
+                    let (slot,relation)=(0..2).find_map(|slot|row.entry_affine(slot,axis).map(|r|(slot,r)))?;
+                    IntegerPairPartitionOutput::InputAffine(slot,relation)
+                };
+                let orders=row.formal_orders(2,&mut self.return_capture_work)?;
+                // A pair without ordered lanes can use the existing exact
+                // Cartesian-coverage check. Ordered lanes require their own
+                // joint-domain coverage, not the product argument below.
+                if !orders.is_empty() {return None;}
+                if self.roots.callable_history.is_some() {self.selected_receipt_nodes.push(row.callable_history);}
+                pieces.push(IntegerPairReturnPartition {
+                    orders,span:output.span,anchor:row.projected_from,
+                    inputs:[Rc::clone(row.get(0)?),Rc::clone(row.get(1)?)],output:result_value,
+                });
+            }
+            ActualCallResult::PartitionedIntegerPair(ProjectedIntegerPair{caller_axes,pieces})
         } else {
             let [row]=rows.0.as_slice() else {return None;};
             if let Some((source,trace))=&self.roots.startup_trace {
@@ -16057,7 +16085,7 @@ impl<'a> ExactCallCursor<'a> {
                     while computed.peek().is_some_and(|(at, _)| *at == index) {
                         let ComputedIntegerReturn::Projected(piece, history) = computed.next()?.1 else { return None; };
                         #[cfg(feature = "internal-checker")]
-                        if self.roots.callable_history.is_some() { self.unary_receipt_history.push(history?); }
+                        if self.roots.callable_history.is_some() { self.selected_receipt_nodes.push(history?); }
                         #[cfg(not(feature = "internal-checker"))]
                         let _ = history;
                         pieces.push(piece);
@@ -16096,14 +16124,14 @@ impl<'a> ExactCallCursor<'a> {
                             IntegerPartitionOutput::Singleton(Rc::clone(constant.as_ref()?))
                         };
                         #[cfg(feature = "internal-checker")]
-                        if self.roots.callable_history.is_some() { self.unary_receipt_history.push(row.callable_history); }
+                        if self.roots.callable_history.is_some() { self.selected_receipt_nodes.push(row.callable_history); }
                         pieces.push(IntegerReturnPartition { span: path.span, input, output });
                     }
                 }
                 for (_, piece) in computed {
                     let ComputedIntegerReturn::Projected(piece, history) = piece else { return None; };
                     #[cfg(feature = "internal-checker")]
-                    if self.roots.callable_history.is_some() { self.unary_receipt_history.push(history?); }
+                    if self.roots.callable_history.is_some() { self.selected_receipt_nodes.push(history?); }
                     #[cfg(not(feature = "internal-checker"))]
                     let _ = history;
                     pieces.push(piece);
