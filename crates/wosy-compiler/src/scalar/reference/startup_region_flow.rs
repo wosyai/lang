@@ -165,6 +165,24 @@ pub(super) struct StartupRegionBindings {
 }
 
 impl StartupRegionBindings {
+    pub(super) fn tracks_owners(&self) -> bool { !self.owners.is_empty() }
+
+    pub(super) fn has_owner(&self, owner: &super::ReferenceBindingId) -> bool {
+        self.owners.contains_key(owner)
+    }
+
+    pub(super) fn owners_for_observation(
+        &self, place: &(super::ReferenceBindingId, Vec<ScalarStructFieldId>),
+    ) -> std::collections::BTreeSet<super::ReferenceBindingId> {
+        let (operand, fields) = place;
+        let mut owners = self.members.get(operand).cloned().into_iter().collect::<std::collections::BTreeSet<_>>();
+        if let Some(projected) = self.projected.get(operand) {
+            owners.extend(projected.iter().filter_map(|(path, owner)|
+                (path.starts_with(fields) || fields.starts_with(path)).then(|| owner.clone())));
+        }
+        owners
+    }
+
     pub(super) fn enter(
         &mut self, owner: super::ReferenceBindingId, site: SourceSpan,
     ) -> OrderedRegionFlow {

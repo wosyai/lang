@@ -26,6 +26,7 @@ mod callable_provenance;
 mod closure_placement;
 pub(crate) mod region_obligations;
 mod startup_region_flow;
+mod module_region_effects;
 mod startup_fallible;
 
 #[cfg(test)]
@@ -211,7 +212,9 @@ pub(super) fn analyze_program_references(
         }];
         let contracts = collect_region_contracts(&views);
         let module_retirements = ModuleRetirementEffects::collect(&views, &[&startup_lexical]);
-        validate_initializer_region_returns(&call_sites.initialization, &program.items, &program.structs, &contracts, &mut errors);
+        let module_region_inventory = collect_module_region_inventory(&views);
+        validate_initializer_region_returns(&call_sites.initialization, &program.items, &program.structs,
+            &contracts, &module_region_inventory, &mut errors);
         let allocations = startup_fallible::collect(&program.source, &program.items);
         validate_initializer_fallible_arrays(&call_sites.initialization, &program.items, &allocations, &module_retirements, &mut errors);
         for root in &mut startup_lexical {
@@ -1430,6 +1433,48 @@ impl<'a> ReferenceFlowBuilder<'a> {
         self.expression_with_projected_origins(expression, scope, ordinal, false)
     }
 
+    fn module_region_observation(
+        &self, expression: &ScalarExpression, ordinal: OccurrenceOrdinal,
+    ) -> Option<(ReferenceBindingId, Vec<ScalarStructFieldId>)> {
+        let calls = self.call_sites;
+        let recorded = || calls.structure.module_storage_uses.iter()
+            .find(|(_, uses)| uses.iter().any(|(site, _)| *site == ordinal)).map(|(site, _)| site);
+        match expression {
+            ScalarExpression::Name { .. } => {
+                let PlainNameFacts::Prepared(names) = &calls.plain_names else { return None; };
+                let PlainNameIdentity::ModuleValue(site) = names.get(&ordinal)? else { return None; };
+                Some((module_binding(site), Vec::new()))
+            }
+            ScalarExpression::Member { .. } => {
+                let field = calls.structure.value_fields.get(&ordinal).cloned();
+                Some((module_binding(recorded()?), field.into_iter().collect()))
+            }
+            ScalarExpression::Dereference { place, .. } | ScalarExpression::IndexedRead { place, .. }
+            | ScalarExpression::CheckedAddress { place, .. } | ScalarExpression::RawAddress { place, .. } => {
+                let place_ordinal = self.place_ordinal(OccurrenceParent::Expression(ordinal),
+                    OccurrenceEdge::ExpressionPlace);
+                let root = self.place_root(place, place_ordinal);
+                let NamedPlaceRootFacts::Prepared(roots) = &calls.named_place_roots else { return None; };
+                let NamedPlaceRootIdentity::ModuleValue(site) = roots.get(&root.ordinal)? else { return None; };
+                let mut current = place;
+                let mut fields = Vec::new();
+                loop {
+                    match current {
+                        ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } => {
+                            fields.push(field.clone());
+                            current = base;
+                        }
+                        ScalarPlace::Index { base, .. } => current = base,
+                        _ => break,
+                    }
+                }
+                fields.reverse();
+                Some((module_binding(site), fields))
+            }
+            _ => None,
+        }
+    }
+
     fn expression_with_projected_origins(
         &mut self,
         expression: &ScalarExpression,
@@ -1446,6 +1491,11 @@ impl<'a> ReferenceFlowBuilder<'a> {
             ) {
                 self.proof_points.indirect_selections.materialized_providers
                     .insert(point, provider.clone());
+            }
+        }
+        if let Some(point) = self.cursor.filter(|point| Some(*point) != before) {
+            if let Some(place) = self.module_region_observation(expression, ordinal) {
+                self.region_plan.module_observations.insert(point, place);
             }
         }
         if self.capture_call_points && self.cursor != before {
@@ -2207,9 +2257,23 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         self.exact_local_region(argument, owner_occurrence)?
                     } else { None }
                 } else { None };
+                let retire_module_region = if matches!(&call, CfgPointKind::Call {
+                    target: ResolvedCallTarget::Core(CoreOperationId::FreeAll), .. })
+                    && signature.and_then(|signature| signature.parameters.first())
+                        .is_some_and(|parameter| self.region_allocator_type(parameter))
+                {
+                    if let [argument] = arguments.as_slice() {
+                        let occurrence = self.expression_ordinal(parent, OccurrenceEdge::CallArgument(0));
+                        self.module_region_observation(argument, occurrence)
+                            .filter(|(_, fields)| fields.is_empty()).map(|(owner, _)| owner)
+                    } else { None }
+                } else { None };
                 let id = self.point_with_origins(call, span, scope, cast_origins.clone());
                 if let Some(owner) = retire_region {
                     self.region_plan.retire.insert(id, owner);
+                }
+                if let Some(owner) = retire_module_region {
+                    self.region_plan.module_retirements.insert(id, owner);
                 }
                 if let Some(receipt) = selected {
                     self.proof_points.indirect_selections.observe(id, receipt);
@@ -10654,9 +10718,11 @@ pub(super) fn analyze_project_references_with_call_points(
             let allocations = modules.iter().flat_map(|module|
                 startup_fallible::collect(&module.source, &module.items)
             ).collect();
+            let module_region_inventory = collect_module_region_inventory(&views);
             for (index, module) in modules.iter().enumerate() {
                 let Some(region) = call_sites.initialization_region(index) else { continue; };
-                validate_initializer_region_returns(region, &module.items, &structs, &contracts, &mut errors);
+                validate_initializer_region_returns(region, &module.items, &structs, &contracts,
+                    &module_region_inventory, &mut errors);
                 validate_initializer_fallible_arrays(region, &module.items, &allocations, &module_retirements, &mut errors);
                 if let Some(roots) = startup_lexical.get_mut(&index) {
                     for root in roots {
@@ -11258,11 +11324,27 @@ fn validate_initializer_fallible_arrays(
     }
 }
 
+fn collect_module_region_inventory<'a>(modules: &'a [ModuleReferenceView<'_>]) -> module_region_effects::Inventory<'a> {
+    let mut inventory = module_region_effects::Inventory::default();
+    for module in modules {
+        for (index, root) in module.results.iter() {
+            let ScalarItem::Function(function) = &module.items[*index] else { unreachable!() };
+            for (arm, body) in std::iter::once((None, root)).chain(
+                root.arms.iter().enumerate().map(|(i, arm)| (Some(i), arm)))
+            {
+                inventory.bodies.insert((module.source.clone(), function.name_span, arm), &body.cfg);
+            }
+        }
+    }
+    inventory
+}
+
 fn validate_initializer_region_returns(
     initialization: &ModuleInitializationRegion,
     items: &[ScalarItem],
     structs: &[ScalarStruct],
     contracts: &HashMap<RegionCallableKey, RegionCallShape>,
+    inventory: &module_region_effects::Inventory<'_>,
     errors: &mut Vec<ReferenceAnalysisError>,
 ) {
     use startup_region_flow::{BoundStartupRegionActions, StartupRegionBindings, StartupRegionLowering};
@@ -11357,7 +11439,17 @@ fn validate_initializer_region_returns(
         consumed_calls.insert(outputs.primary);
     }
     if actions.bindings.is_empty() && contracts.is_empty() { return; }
+    let direct_key = |call| {
+        let ModuleInitializationCallTarget::Direct { declaration, concrete } = initialization.call_target(call)? else { return None; };
+        Some(ModuleRetirementEffects::key(&declaration.source, declaration.range, concrete))
+    };
+    let module_calls = inventory.compile(topology.calls.iter().copied().filter_map(direct_key), &bindings);
     for &call in &topology.calls {
+        if let Some(effect) = direct_key(call).and_then(|key|
+            module_calls.flow(&key, source(topology.occurrences[call.0].span)))
+        {
+            actions.values.entry(call).or_default().push(effect);
+        }
         if contract_at(call).is_some() && !consumed_calls.contains(&call) {
             errors.push(report(topology.occurrences[call.0].span));
         }

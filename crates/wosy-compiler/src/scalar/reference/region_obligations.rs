@@ -44,6 +44,8 @@ pub(crate) struct RegionPlan {
     pub(super) members: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     pub(super) member_fields: BTreeMap<ReferenceBindingId, Vec<(Vec<ScalarStructFieldId>, ReferenceBindingId)>>,
     pub(super) retire: BTreeMap<CfgPointId, ReferenceBindingId>,
+    pub(super) module_retirements: BTreeMap<CfgPointId, ReferenceBindingId>,
+    pub(super) module_observations: BTreeMap<CfgPointId, (ReferenceBindingId, Vec<ScalarStructFieldId>)>,
     pub(super) call_receivers: BTreeMap<CfgPointId, BTreeMap<usize, ReferenceBindingId>>,
     pub(super) transfers: BTreeMap<CfgPointId, BTreeSet<ReferenceBindingId>>,
     pub(super) incoming_owners: BTreeMap<CfgPointId, BTreeSet<ReferenceBindingId>>,
@@ -85,7 +87,8 @@ impl RegionPlan {
     pub(super) fn has_facts(&self) -> bool {
         !(self.local_owners.is_empty() && self.borrowed_owners.is_empty()
             && self.members.is_empty() && self.member_fields.is_empty()
-            && self.call_receivers.is_empty() && self.retire.is_empty())
+            && self.call_receivers.is_empty() && self.retire.is_empty()
+            && self.module_retirements.is_empty() && self.module_observations.is_empty())
     }
 
     pub(super) fn owners_touching_place(&self, place: &ReferencePlaceId) -> BTreeSet<ReferenceBindingId> {

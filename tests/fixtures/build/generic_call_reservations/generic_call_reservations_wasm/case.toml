@@ -744,3 +744,33 @@ source = "../core-store-unsafe-reject.w"
 command = ["wosy", "build", "app"]
 exit = 1
 stderr_contains = ["core.store requires an unsafe block"]
+
+[[steps]]
+source = "../free-all-region-startup-helper.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-startup-helper.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-startup-helper.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-startup-helper-branches.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-startup-helper-branches.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-startup-helper-branches.w"
+command = ["wosy", "run", "app"]
+exit = 0
