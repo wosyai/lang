@@ -333,3 +333,14 @@ semantic operations retain their existing framed bodies. The direct fixtures
 exercise a multi-chunk exchange, corruption and truncation rejection, and
 canonical MainFlow, package, and dependency Check results. The installed
 two-process release gate is separate and still requires an eligible host.
+
+The installed owner allocates a named SurrealKV host I/O pool before opening
+the store. Set `WOSY_DAEMON_IO_WORKERS` to an explicit positive count to
+control this pool independently of background storage admission; otherwise use
+the smaller of available CPUs, configured storage slots, and the engine pool
+limit. Authored frontier point reads use SurrealKV's asynchronous API while
+both verified reads and traversal stay in one read transaction. Retained
+payload serialization uses a bounded admission buffer. The storage fixture
+can be run on real disk using `WOSY_STORAGE_FIXTURE_PARENT`; its exact test
+reports process peak RSS, publication latency, compaction I/O and observed
+engine write stalls, without assuming bytes physically shrink during one pass.

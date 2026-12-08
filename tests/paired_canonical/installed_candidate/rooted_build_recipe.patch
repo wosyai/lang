@@ -1,8 +1,16 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 28b84a1..7639997 100644
+index 28b84a1..31614e8 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1847,6 +1847,7 @@ dependencies = [
+@@ -1833,6 +1833,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+ name = "wosy-cli"
+ version = "0.1.0"
+ dependencies = [
++ "affinitypool",
+  "blake3",
+  "clap",
+  "codespan-reporting",
+@@ -1847,6 +1848,7 @@ dependencies = [
   "wosy-daemon",
   "wosy-project",
   "wosy-protocol",
@@ -10,7 +18,7 @@ index 28b84a1..7639997 100644
   "wosy-syntax",
  ]
  
-@@ -1854,6 +1855,7 @@ dependencies = [
+@@ -1854,6 +1856,7 @@ dependencies = [
  name = "wosy-compiler"
  version = "0.1.0"
  dependencies = [
@@ -18,7 +26,7 @@ index 28b84a1..7639997 100644
   "codespan-reporting",
   "inkwell",
   "num-bigint",
-@@ -1861,6 +1863,7 @@ dependencies = [
+@@ -1861,6 +1864,7 @@ dependencies = [
   "serde",
   "serde_json",
   "wosy-project",
@@ -26,7 +34,7 @@ index 28b84a1..7639997 100644
   "wosy-syntax",
  ]
  
-@@ -1874,6 +1877,7 @@ dependencies = [
+@@ -1874,6 +1878,7 @@ dependencies = [
   "serde_json",
   "surrealkv",
   "tokio",
@@ -34,7 +42,7 @@ index 28b84a1..7639997 100644
   "wosy-compiler",
   "wosy-project",
   "wosy-protocol",
-@@ -1907,6 +1911,13 @@ dependencies = [
+@@ -1907,6 +1912,13 @@ dependencies = [
   "wosy-syntax",
  ]
  
@@ -49,7 +57,7 @@ index 28b84a1..7639997 100644
  name = "wosy-syntax"
  version = "0.1.0"
 diff --git a/crates/wosy-cli/Cargo.toml b/crates/wosy-cli/Cargo.toml
-index 6a1a461..35fba06 100644
+index 6a1a461..2b66198 100644
 --- a/crates/wosy-cli/Cargo.toml
 +++ b/crates/wosy-cli/Cargo.toml
 @@ -5,12 +5,25 @@ edition.workspace = true
@@ -78,7 +86,7 @@ index 6a1a461..35fba06 100644
  [dependencies]
  wosy-daemon = { path = "../wosy-daemon" }
  rowan.workspace = true
-@@ -21,18 +34,21 @@ clap.workspace = true
+@@ -21,18 +34,22 @@ clap.workspace = true
  codespan-reporting.workspace = true
  serde.workspace = true
  serde_json.workspace = true
@@ -91,6 +99,7 @@ index 6a1a461..35fba06 100644
 +wosy-stdlib-source.workspace = true
 +
 +[target.'cfg(target_os = "linux")'.dependencies]
++affinitypool = { version = "=0.8.0", default-features = false }
 +rustix = { version = "=1.1.6", features = ["fs", "process", "net"] }
 +tokio = { version = "1", features = ["net"] }
  
@@ -2565,7 +2574,7 @@ index 0000000..0a1c974
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..d22b376
+index 0000000..0a07541
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
 @@ -0,0 +1,457 @@
@@ -2778,7 +2787,7 @@ index 0000000..d22b376
 +                    }
 +                    prepared_target = Some(query.target.clone());
 +                }
-+                let indexed = store.independently_retained_authored_file(&query.file, &query.source, &query.policy)?;
++                let indexed = store.independently_retained_authored_file_async(&query.file, &query.source, &query.policy).await?;
 +                let mut restored = if indexed.is_some() { indexed } else {
 +                    authored_view.as_ref().map(|view| {
 +                        let key = wosy_protocol::FileKey::from(&query.file);
@@ -4826,7 +4835,7 @@ index 0000000..151a9c1
 +}
 diff --git b/crates/wosy-cli/src/daemon_authored_exchange.rs b/crates/wosy-cli/src/daemon_authored_exchange.rs
 new file mode 100644
-index 0000000..4f7ca25
+index 0000000..cbe079f
 --- /dev/null
 +++ b/crates/wosy-cli/src/daemon_authored_exchange.rs
 @@ -0,0 +1,156 @@
@@ -4964,7 +4973,7 @@ index 0000000..4f7ca25
 +        match read::<AuthoredRequest>(reader)? {
 +            AuthoredRequest::Read { expected } => {
 +                verify(root, &expected, owner)?;
-+                let mut restored = store.independently_retained_authored_file(&expected.file, &expected.source, &expected.policy)?;
++                let mut restored = store.independently_retained_authored_file_async(&expected.file, &expected.source, &expected.policy).await?;
 +                if let Some(owned) = owner.filter(|_| restored.is_none()) {
 +                    restored = packages.read(root, store, &owned.configuration, &expected.file, &expected.source, &expected.policy)?;
 +                }
@@ -4988,10 +4997,10 @@ index 0000000..4f7ca25
 +}
 diff --git b/crates/wosy-cli/src/daemon_limits.rs b/crates/wosy-cli/src/daemon_limits.rs
 new file mode 100644
-index 0000000..05aeb4c
+index 0000000..88c69aa
 --- /dev/null
 +++ b/crates/wosy-cli/src/daemon_limits.rs
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,109 @@
 +//! Resource settings belong to the installed owner, not project commands.
 +//! The launcher forwards only the exact keys accepted by this parser.
 +use std::{ffi::OsString, io, num::NonZeroUsize};
@@ -5003,18 +5012,25 @@ index 0000000..05aeb4c
 +const LLVM_CACHE: &str = "WOSY_DAEMON_LLVM_CACHE_BYTES";
 +const ARCHIVE: &str = "WOSY_DAEMON_ARCHIVE_RECORDS";
 +const READERS: &str = "WOSY_DAEMON_STORAGE_SLOTS";
-+pub const ENV_KEYS: [&str; 7] = [CACHE, TABLE, BACKLOG, READERS, ARCHIVE, PREPARATION, LLVM_CACHE];
++const IO_WORKERS: &str = "WOSY_DAEMON_IO_WORKERS";
++pub const ENV_KEYS: [&str; 8] = [CACHE, TABLE, BACKLOG, READERS, ARCHIVE, PREPARATION, LLVM_CACHE, IO_WORKERS];
 +
 +pub struct DaemonLimits {
 +    pub block_cache_bytes: u64,
 +    pub memtables: Option<(NonZeroUsize, NonZeroUsize)>,
 +    pub storage_slots: NonZeroUsize,
++    pub io_workers: NonZeroUsize,
 +    pub archive_records: NonZeroUsize,
 +    pub preparation_bytes: Option<NonZeroUsize>,
 +    pub llvm_cache_bytes: Option<u64>,
 +}
 +
 +impl DaemonLimits {
++    pub fn install_storage_io_pool(&self) -> io::Result<()> {
++        affinitypool::Builder::new().worker_threads(self.io_workers.get())
++            .thread_name("wosy-storage-io").build().build_global().map_err(io::Error::other)
++    }
++
 +    pub fn load() -> io::Result<Self> {
 +        Self::read(|name| std::env::var_os(name),
 +            std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
@@ -5043,30 +5059,53 @@ index 0000000..05aeb4c
 +        if storage_slots.get() > tokio::sync::Semaphore::MAX_PERMITS {
 +            return Err(io::Error::new(io::ErrorKind::InvalidInput, "WOSY_DAEMON_STORAGE_SLOTS exceeds the worker limit"));
 +        }
++        let io_workers = integer::<NonZeroUsize>(env(IO_WORKERS), IO_WORKERS)?
++            .unwrap_or_else(|| NonZeroUsize::new(storage_slots.get().min(cpus.get()).min(affinitypool::MAX_THREADS))
++                .expect("positive installed I/O worker count"));
++        if io_workers.get() > affinitypool::MAX_THREADS {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, "WOSY_DAEMON_IO_WORKERS exceeds the engine worker limit"));
++        }
 +        let archive_records = integer(env(ARCHIVE), ARCHIVE)?
 +            .unwrap_or(NonZeroUsize::new(262_144).expect("positive default census budget"));
 +        let preparation_bytes = integer(env(PREPARATION), PREPARATION)?;
 +        let llvm_cache_bytes = integer(env(LLVM_CACHE), LLVM_CACHE)?;
-+        Ok(Self { block_cache_bytes, memtables, storage_slots, archive_records, preparation_bytes, llvm_cache_bytes })
++        Ok(Self { block_cache_bytes, memtables, storage_slots, io_workers, archive_records, preparation_bytes, llvm_cache_bytes })
 +    }
 +}
 +
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++    #[tokio::test]
++    async fn configured_storage_io_pool_executes_off_the_protocol_thread() {
++        let slots = NonZeroUsize::new(2).unwrap();
++        let limits = DaemonLimits::read(|name| (name == IO_WORKERS).then(|| "1".into()), slots).unwrap();
++        let caller = std::thread::current().id();
++        limits.install_storage_io_pool().unwrap();
++        let (worker, name) = affinitypool::spawn(|| {
++            let thread = std::thread::current();
++            (thread.id(), thread.name().map(str::to_owned))
++        }).await;
++        assert_ne!(worker, caller);
++        assert!(name.is_some_and(|name| name.starts_with("wosy-storage-io")));
++    }
++
 +    #[test]
 +    fn daemon_budgets_keep_default_and_reject_ambiguous_configuration() {
 +        let cpus = NonZeroUsize::new(8).unwrap();
 +        let default = DaemonLimits::read(|_| None, cpus).unwrap();
 +        assert_eq!(default.block_cache_bytes, 8 << 20);
 +        assert_eq!(default.storage_slots, cpus);
++        assert_eq!(default.io_workers, cpus);
 +        assert_eq!(default.memtables, None);
-+        let settings = [(CACHE, "4194304"), (TABLE, "1048576"), (BACKLOG, "2"), (READERS, "3")];
++        let settings = [(CACHE, "4194304"), (TABLE, "1048576"), (BACKLOG, "2"), (READERS, "3"), (IO_WORKERS, "2")];
 +        let selected = DaemonLimits::read(|key| settings.iter().find(|(name, _)| *name == key)
 +            .map(|(_, value)| OsString::from(value)), cpus).unwrap();
 +        assert_eq!(selected.block_cache_bytes, 4194304);
 +        assert_eq!(selected.memtables.map(|(a,b)| a.get() * b.get()), Some(2_097_152));
 +        assert_eq!(selected.storage_slots.get(), 3);
++        assert_eq!(selected.io_workers.get(), 2);
++        assert!(DaemonLimits::read(|key| (key == IO_WORKERS).then(|| (affinitypool::MAX_THREADS + 1).to_string().into()), cpus).is_err());
 +        assert!(DaemonLimits::read(|key| (key == TABLE).then(|| "99".into()), cpus).is_err());
 +        assert!(DaemonLimits::read(|key| (key == READERS).then(|| "0".into()), cpus).is_err());
 +    }
@@ -6092,7 +6131,7 @@ index ae9c58c..8fadf20 100644
 +the policy never deletes the filesystem executable or changes the program.
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..8f8e962
+index 0000000..a84705e
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
 @@ -0,0 +1,2061 @@
@@ -6186,7 +6225,7 @@ index 0000000..8f8e962
 +#[cfg(target_os = "linux")]
 +fn run_installed(digest: &str, target: Option<&str>, profile: &str, demand: CheckDemand,
 +    overrides: &wosy_project::ComptimeOverrides) -> Result<u8, String> {
-+    use std::{fs::File, io::Write,
++    use std::{fs::File,
 +        os::fd::{AsRawFd, OwnedFd}, os::unix::net::UnixStream,
 +        path::Path, process::{Command, Stdio}};
 +
@@ -9853,7 +9892,7 @@ index 9974f86..601602f 100644
      #[cfg(target_os = "linux")]
      fn failed_snapshot_serialization_preserves_existing_publication() {
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..92ca4d5 100644
+index 17d97ab..8f394ee 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,69 @@
@@ -9948,7 +9987,7 @@ index 17d97ab..92ca4d5 100644
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +93,242 @@ mod linux {
+@@ -63,10 +93,244 @@ mod linux {
          let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
@@ -9963,6 +10002,7 @@ index 17d97ab..92ca4d5 100644
 +        let args = std::env::args_os().skip(1).collect::<Vec<_>>();
 +        if args == ["local-compiler-daemon"] { return serve_local(); }
 +        if args != ["main-flow-owner"] { return Err("expected the installed Check owner launch".into()); }
++        wosy_cli::daemon_limits::DaemonLimits::load()?.install_storage_io_pool()?;
 +        let socket = UnixStream::from(rustix::io::dup(io::stdin())?);
 +        let (request, image, mut reader, mut socket) = receive(socket, true)?;
 +        if !matches!(request.operation, Operation::Check) {
@@ -10062,6 +10102,7 @@ index 17d97ab..92ca4d5 100644
 +        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
 +        let _guard = runtime.enter();
 +        let limits = wosy_cli::daemon_limits::DaemonLimits::load()?;
++        limits.install_storage_io_pool()?;
 +        let mut graph = wosy_daemon::SourceStore::open_with_memtables(
 +            daemon.store_path(), limits.block_cache_bytes, limits.memtables)?;
 +        graph.configure_retained_preparation_limit(limits.preparation_bytes)?;
@@ -24307,10 +24348,10 @@ index 0000000..80f758b
 +}
 diff --git b/crates/wosy-daemon/src/authored_file_cache.rs b/crates/wosy-daemon/src/authored_file_cache.rs
 new file mode 100644
-index 0000000..b2d5365
+index 0000000..0daa86a
 --- /dev/null
 +++ b/crates/wosy-daemon/src/authored_file_cache.rs
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,154 @@
 +//! An independent authored-file frontier. It cannot publish or replace a
 +//! selected project root: Check and Build retain distinct reachable graphs.
 +use super::*;
@@ -24343,7 +24384,25 @@ index 0000000..b2d5365
 +        // its File. That is a cache miss, not authentication of another
 +        // revision. A present but contradictory record still fails closed.
 +        let Some(value) = tx.get(&key(NODES, id))? else { return Ok(None); };
-+        let bytes: &[u8] = value.as_ref();
++        Self::verify_independent_file(&tx, id, value.as_ref(), identity, source, policy)
++    }
++
++    /// Do cold point I/O using the installed SurrealKV host pool. The
++    /// verified authored tree still comes from this exact read transaction.
++    pub async fn independently_retained_authored_file_async(
++        &self, identity: &wosy_project::SourceIdentity, source: &SourceIdentity, policy: &ParserPolicy,
++    ) -> Result<Option<AuthoredFile>> {
++        let tx = self.tree.begin()?;
++        let Some(marker) = tx.get_async(&index_key(identity, policy.id())?).await? else { return Ok(None); };
++        let id = NodeId(marker.as_slice().try_into()?);
++        let Some(value) = tx.get_async(&key(NODES, id)).await? else { return Ok(None); };
++        Self::verify_independent_file(&tx, id, value.as_ref(), identity, source, policy)
++    }
++
++    fn verify_independent_file(
++        tx: &Transaction, id: NodeId, bytes: &[u8], identity: &wosy_project::SourceIdentity,
++        source: &SourceIdentity, policy: &ParserPolicy,
++    ) -> Result<Option<AuthoredFile>> {
 +        if Node::id(bytes) != id {
 +            return Err("independent authored file bytes differ from their digest".into());
 +        }
@@ -24359,7 +24418,7 @@ index 0000000..b2d5365
 +            }
 +            return Ok(None);
 +        }
-+        let checked = validate_file(&tx, &file, &policy.categories, FileTree::Authored, None)?;
++        let checked = validate_file(tx, &file, &policy.categories, FileTree::Authored, None)?;
 +        let root = checked.authored.ok_or("missing checked authored root")?;
 +        Ok(Some(AuthoredFile { file: id, cst: CanonicalCstRoot::new(admitted, root), comments: checked.comments }))
 +    }
@@ -24438,10 +24497,12 @@ index 0000000..b2d5365
 +        tx.set(&index_key(&file, policy.id())?, &missing.0)?;
 +        tx.commit().await?;
 +        assert!(store.independently_retained_authored_file(&file, &source, &policy)?.is_none());
++        assert!(store.independently_retained_authored_file_async(&file, &source, &policy).await?.is_none());
 +        let mut tx = store.tree.begin()?;
 +        tx.set(&key(NODES, missing), b"contradictory stored File bytes")?;
 +        tx.commit().await?;
 +        assert!(store.independently_retained_authored_file(&file, &source, &policy).is_err());
++        assert!(store.independently_retained_authored_file_async(&file, &source, &policy).await.is_err());
 +        store.close().await
 +    }
 +}
@@ -30737,10 +30798,10 @@ index ee6b19f..7b71d9f 100644
      limits: BaseCstAdmissionLimits,
 diff --git b/crates/wosy-daemon/src/storage_pressure_fixture.rs b/crates/wosy-daemon/src/storage_pressure_fixture.rs
 new file mode 100644
-index 0000000..caf492a
+index 0000000..33673a0
 --- /dev/null
 +++ b/crates/wosy-daemon/src/storage_pressure_fixture.rs
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,134 @@
 +//! Opt-in physical metrics for the same SurrealKV node/retirement methods the
 +//! retained compiler uses. Run individually; never a latency threshold.
 +use super::{semantic_snapshot, Kind, NodeId, Result, SourceStore, NODES};
@@ -30791,7 +30852,12 @@ index 0000000..caf492a
 +#[ignore = "run alone: records actual engine write-stall events and isolated compaction I/O"]
 +async fn compaction_reports_io_without_losing_the_retained_node() -> Result<()> {
 +    const N: u8 = 48;
-+    let path = std::env::temp_dir().join(format!("wosy-storage-pressure-{}", std::process::id()));
++    // Choose a real scratch filesystem when measuring physical write bytes.
++    // Default remains the executor's temporary filesystem for local testing.
++    let parent = std::env::var_os("WOSY_STORAGE_FIXTURE_PARENT")
++        .map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
++        .canonicalize()?;
++    let path = parent.join(format!("wosy-storage-pressure-{}", std::process::id()));
 +    fs::create_dir(&path)?;
 +    struct Scratch(PathBuf);
 +    impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
@@ -30850,10 +30916,15 @@ index 0000000..caf492a
 +    for (id, _) in &graph { assert!(tx.get(&super::key(NODES, *id))?.is_none()); }
 +    drop(tx);
 +    store.close().await?;
++    let peak_rss_kib = fs::read_to_string("/proc/self/status").ok().and_then(|status|
++        status.lines().find_map(|line| line.strip_prefix("VmHWM:")
++            .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())));
 +    publication_ns.sort_unstable();
 +    eprintln!("canonical_storage_fixture {}", serde_json::json!({
 +        "fixture": "durable_compiler_nodes_and_tombstones",
 +        "records_published": N,
++        "fixture_uses_explicit_filesystem": std::env::var_os("WOSY_STORAGE_FIXTURE_PARENT").is_some(),
++        "fixture_process_peak_rss_kib": peak_rss_kib,
 +        "records_removed_and_verified_after_reopen": graph.len(),
 +        "publication_ns_median": publication_ns[publication_ns.len() / 2],
 +        "publication_ns_max": publication_ns.last(),
@@ -34289,10 +34360,10 @@ index a7c2a89..ee68525 100644
 +}
 diff --git b/crates/wosy-protocol/src/installed_owner_wire.rs b/crates/wosy-protocol/src/installed_owner_wire.rs
 new file mode 100644
-index 0000000..81ed551
+index 0000000..72afb9f
 --- /dev/null
 +++ b/crates/wosy-protocol/src/installed_owner_wire.rs
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,167 @@
 +//! Stable framing shared by the pinned installed compiler and its owner.
 +//! Control commands are bounded independently from potentially large
 +//! typed payloads. A payload consists of bounded length-prefixed chunks
@@ -34307,10 +34378,22 @@ index 0000000..81ed551
 +/// The small control envelope has the same admission limit as the prior
 +/// owner request. Large authored packets do not use this function.
 +pub fn write_control<W: Write, T: Serialize + ?Sized>(wire: &mut W, message: &T) -> io::Result<()> {
-+    let bytes = serde_json::to_vec(message)?;
-+    if bytes.len() > CONTROL_BYTES {
-+        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized installed owner control frame"));
++    // Bound serialization too; a large caller input must not allocate a
++    // second unbounded buffer before admission has even started.
++    struct ControlBuffer(Vec<u8>);
++    impl Write for ControlBuffer {
++        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
++            if input.len() > CONTROL_BYTES - self.0.len() {
++                return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized installed owner control frame"));
++            }
++            self.0.extend_from_slice(input);
++            Ok(input.len())
++        }
++        fn flush(&mut self) -> io::Result<()> { Ok(()) }
 +    }
++    let mut buffer = ControlBuffer(Vec::new());
++    serde_json::to_writer(&mut buffer, message)?;
++    let bytes = buffer.0;
 +    wire.write_all(&(bytes.len() as u32).to_be_bytes())?;
 +    wire.write_all(&bytes)?;
 +    wire.flush()
