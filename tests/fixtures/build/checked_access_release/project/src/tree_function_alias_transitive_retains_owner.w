@@ -1,0 +1,33 @@
+%%start
+struct Row { u64[] child; }
+Row[](u64,u64) _make = fn(count, child_count) {
+    Row[count] rows;
+    u64[child_count] child;
+    child[0] = 73;
+    rows[0].child = child;
+    rows
+};
+Row[](u64,u64) _alternate = fn(count, child_count) {
+    Row[count + 1] rows;
+    u64[child_count + 2] child;
+    child[child_count + 1] = 81;
+    u64[child_count + 3] extra;
+    extra[0] = 97;
+    rows[1].child = extra;
+    rows[0].child = child;
+    rows
+};
+Row[](u64,u64) make = _make;
+unit(bool) choose = fn(wide) {
+    if (wide) { make = _alternate; } else { make = _make; };
+};
+unit(bool) route = fn(wide) { choose(wide); };
+u64(u64,u64,u64) consume = fn(count, child_count, index) {
+    route(true);
+    Row[] rows = make(count, child_count);
+    route(false);
+    *(u64[]) child = &rows[0].child;
+    (*child)[index]
+};
+if (consume(3,5,6) != 81) { core.system_panic(); };
+%%end

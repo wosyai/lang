@@ -3,18 +3,6 @@ use super::typecheck::{
 };
 use super::*;
 
-fn secondary_binding_initializers_mut(
-    binding: &mut ScalarBinding,
-) -> impl Iterator<Item = &mut ScalarExpression> {
-    let outputs = match (binding.is_allocation, &binding.output_origin) {
-        (false, ScalarBindingOutputOrigin::IndependentExpressions) => {
-            binding.output_values.as_mut_slice()
-        }
-        _ => &mut [],
-    };
-    outputs.iter_mut().skip(1).map(|output| &mut output.value)
-}
-
 pub(super) fn resolve_program_types(
     program: &mut ScalarProgram,
     diagnostics: &mut Vec<super::Diagnostic>,
@@ -65,7 +53,7 @@ pub(super) fn resolve_program_types(
                         span: output.span,
                     })
                     .collect();
-                for initializer in secondary_binding_initializers_mut(binding) {
+                for initializer in binding.secondary_initializers_mut() {
                     resolve_expression_types(initializer, &names, &[]);
                 }
             }
@@ -110,7 +98,7 @@ fn resolve_item_types(item: &mut ScalarBlockItem, names: &BTreeMap<String, Scala
             for receiver in &mut binding.receivers {
                 receiver.ty = resolve_type(&receiver.ty, names);
             }
-            for initializer in secondary_binding_initializers_mut(binding) {
+            for initializer in binding.secondary_initializers_mut() {
                 resolve_expression_types(initializer, names, &[]);
             }
         }
@@ -146,7 +134,7 @@ fn resolve_block_types(
                     receiver.ty = resolve_scoped_type(&receiver.ty, names, generics);
                 }
                 resolve_expression_types(&mut binding.value, names, generics);
-                for initializer in secondary_binding_initializers_mut(binding) {
+                for initializer in binding.secondary_initializers_mut() {
                     resolve_expression_types(initializer, names, generics);
                 }
             }
@@ -154,15 +142,11 @@ fn resolve_block_types(
                 resolve_expression_types(expression, names, generics)
             }
             ScalarBlockItem::Assignment(assignment) => {
-                resolve_expression_types(&mut assignment.value, names, generics);
                 for value in &mut assignment.values {
                     resolve_expression_types(value, names, generics);
                 }
             }
         }
-    }
-    for output in &mut block.final_output_values {
-        resolve_expression_types(&mut output.value, names, generics);
     }
 }
 
@@ -243,9 +227,6 @@ fn resolve_expression_type_operands(
             }
             for value in &mut assignment.values {
                 resolve(value);
-            }
-            if let Some(value) = assignment.values.first() {
-                assignment.value = value.clone();
             }
         }
         ScalarExpression::Binary { left, right, .. } => {
@@ -408,7 +389,7 @@ pub(super) fn resolve_program_places(
                     overloads,
                     owners,
                 );
-                for initializer in secondary_binding_initializers_mut(binding) {
+                for initializer in binding.secondary_initializers_mut() {
                     resolve_expression_places(
                         initializer,
                         &declarations,
@@ -500,7 +481,7 @@ fn resolve_item_places(
                 overloads,
                 owners,
             );
-            for initializer in secondary_binding_initializers_mut(binding) {
+            for initializer in binding.secondary_initializers_mut() {
                 resolve_expression_places(
                     initializer,
                     scope,
@@ -536,15 +517,6 @@ fn resolve_item_places(
                     owners,
                 );
             }
-            resolve_expression_places(
-                &mut assignment.value,
-                scope,
-                program,
-                names,
-                unsafe_context,
-                overloads,
-                owners,
-            );
             for value in &mut assignment.values {
                 resolve_expression_places(
                     value,
@@ -580,17 +552,6 @@ fn resolve_block_places(
     for item in &mut block.items {
         resolve_item_places(
             item,
-            scope,
-            program,
-            names,
-            unsafe_context,
-            overloads,
-            owners,
-        );
-    }
-    for output in &mut block.final_output_values {
-        resolve_expression_places(
-            &mut output.value,
             scope,
             program,
             names,
@@ -643,15 +604,6 @@ fn resolve_expression_places(
                     owners,
                 );
             }
-            resolve_expression_places(
-                &mut assignment.value,
-                scope,
-                program,
-                names,
-                unsafe_context,
-                overloads,
-                owners,
-            );
             for value in &mut assignment.values {
                 resolve_expression_places(
                     value,
@@ -664,6 +616,11 @@ fn resolve_expression_places(
                 );
             }
         },
+        ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
+            resolve_expression_places(selected, scope, program, names, unsafe_context, overloads, owners);
+            for argument in arguments { resolve_expression_places(argument, scope, program, names, unsafe_context, overloads, owners); }
+        }
+        ScalarExpression::AnonymousCallable { .. } => {}
         ScalarExpression::RawAddress { place, .. }
         | ScalarExpression::CheckedAddress { place, .. }
         | ScalarExpression::Dereference { place, .. } => resolve_place(
@@ -1098,15 +1055,8 @@ fn resolve_binding_types_project(
         output.ty = resolve_scoped_type_in_project(&output.ty, declarations, current_module, generics);
     }
     resolve_expression_types_project(&mut binding.value, declarations, current_module, generics);
-    if binding.output_origin == ScalarBindingOutputOrigin::IndependentExpressions {
-        for output in &mut binding.output_values {
-            resolve_expression_types_project(
-                &mut output.value,
-                declarations,
-                current_module,
-                generics,
-            );
-        }
+    for initializer in binding.secondary_initializers_mut() {
+        resolve_expression_types_project(initializer, declarations, current_module, generics);
     }
 }
 
@@ -1140,12 +1090,6 @@ fn resolve_item_types_project(
             for value in &mut assignment.values {
                 resolve_expression_types_project(value, declarations, current_module, generics);
             }
-            resolve_expression_types_project(
-                &mut assignment.value,
-                declarations,
-                current_module,
-                generics,
-            );
         }
     }
 }
@@ -1158,9 +1102,6 @@ fn resolve_block_types_project(
 ) {
     for item in &mut block.items {
         resolve_item_types_project(item, declarations, current_module, generics);
-    }
-    for output in &mut block.final_output_values {
-        resolve_expression_types_project(&mut output.value, declarations, current_module, generics);
     }
 }
 
@@ -1393,7 +1334,7 @@ pub(super) fn resolve_module_item_places(
                 &mut binding.value, scope, module, modules, names, false,
                 declarations, current_module, overloads, owners,
             );
-            for initializer in secondary_binding_initializers_mut(binding) {
+            for initializer in binding.secondary_initializers_mut() {
                 resolve_expression_module_places(
                     initializer, scope, module, modules, names, false,
                     declarations, current_module, overloads, owners,
@@ -1463,7 +1404,7 @@ fn resolve_item_module_places(
                 overloads,
                 owners,
             );
-            for initializer in secondary_binding_initializers_mut(binding) {
+            for initializer in binding.secondary_initializers_mut() {
                 resolve_expression_module_places(
                     initializer,
                     scope,
@@ -1505,18 +1446,6 @@ fn resolve_item_module_places(
                     owners,
                 );
             }
-            resolve_expression_module_places(
-                &mut assignment.value,
-                scope,
-                module,
-                modules,
-                names,
-                unsafe_context,
-                declarations,
-                current_module,
-                overloads,
-                owners,
-            );
             for value in &mut assignment.values {
                 resolve_expression_module_places(
                     value,
@@ -1580,20 +1509,6 @@ fn resolve_block_module_places(
             _ => {}
         }
     }
-    for output in &mut block.final_output_values {
-        resolve_expression_module_places(
-            &mut output.value,
-            scope,
-            module,
-            modules,
-            names,
-            unsafe_context,
-            declarations,
-            current_module,
-            overloads,
-            owners,
-        );
-    }
 }
 
 fn resolve_expression_module_places(
@@ -1644,18 +1559,6 @@ fn resolve_expression_module_places(
                     owners,
                 );
             }
-            resolve_expression_module_places(
-                &mut assignment.value,
-                scope,
-                module,
-                modules,
-                names,
-                unsafe_context,
-                declarations,
-                current_module,
-                overloads,
-                owners,
-            );
             for value in &mut assignment.values {
                 resolve_expression_module_places(
                     value,
@@ -1671,6 +1574,11 @@ fn resolve_expression_module_places(
                 );
             }
         },
+        ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
+            resolve_expression_module_places(selected, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners);
+            for argument in arguments { resolve_expression_module_places(argument, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners); }
+        }
+        ScalarExpression::AnonymousCallable { .. } => {}
         ScalarExpression::RawAddress { place, .. }
         | ScalarExpression::CheckedAddress { place, .. }
         | ScalarExpression::Dereference { place, .. } => resolve_module_place(
@@ -2063,6 +1971,12 @@ fn resolve_module_place(
                         _ => ScalarType::Error,
                     }
                 }
+                ScalarPlace::Index { base: owner, .. } if matches!(owner.as_ref(), ScalarPlace::Dereference { .. }) => {
+                    let mut scratch = ScalarInferenceBuilder::new(owners);
+                    super::typecheck::indexed_read_prefix_type_in_module(
+                        base, scope, module, modules, unsafe_context, overloads, &mut scratch,
+                    )
+                }
                 ScalarPlace::Name { .. }
                 | ScalarPlace::Field { .. }
                 | ScalarPlace::Index { .. } => {
@@ -2127,5 +2041,105 @@ fn resolve_module_place(
                 owners,
             );
         }
+    }
+}
+
+// Keep the authored shape and spans while instantiating every type annotation
+// in this separately checked definition. Never change a shared template.
+pub(super) fn substitute_projected_body_types(
+    body: &mut ScalarBlock, substitutions: &BTreeMap<String, ScalarType>,
+) {
+    substitute_body_types(body, substitutions, true)
+}
+
+pub(crate) fn substitute_passive_array_allocation_types(
+    body: &mut ScalarBlock, substitutions: &BTreeMap<String, ScalarType>,
+) {
+    substitute_body_types(body, substitutions, false)
+}
+
+fn substitute_body_types(
+    body: &mut ScalarBlock, substitutions: &BTreeMap<String, ScalarType>, recheck: bool,
+) {
+    fn place(p: &mut ScalarPlace, types: &BTreeMap<String, ScalarType>, recheck: bool) {
+        match p {
+            ScalarPlace::Name { .. } => {}
+            ScalarPlace::Field { base, .. } => place(base, types, recheck),
+            ScalarPlace::Dereference { pointer, .. } => expression(pointer, types, recheck),
+            ScalarPlace::Index { base, index, .. } => {
+                place(base, types, recheck); expression(index, types, recheck);
+            }
+        }
+    }
+    fn expression(e: &mut ScalarExpression, types: &BTreeMap<String, ScalarType>, recheck: bool) {
+        match e {
+            ScalarExpression::Call { type_arguments, arguments, overload_selection, .. } => {
+                if recheck {
+                    for arg in type_arguments { arg.ty = substitute_type(&arg.ty, types); }
+                    // The concrete checker must select the call independently.
+                    *overload_selection = None;
+                }
+                for arg in arguments { expression(arg, types, recheck); }
+            }
+            ScalarExpression::Block(body) => substitute_body_types(body, types, recheck),
+            ScalarExpression::AnonymousCallable { body, .. } => substitute_body_types(body, types, recheck),
+            ScalarExpression::If { condition, then_branch, else_branch, .. } => {
+                expression(condition, types, recheck);
+                substitute_body_types(then_branch, types, recheck);
+                substitute_body_types(else_branch, types, recheck);
+            }
+            ScalarExpression::UnitIf { condition, then_branch, .. } => {
+                expression(condition, types, recheck);
+                substitute_body_types(then_branch, types, recheck);
+            }
+            ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
+                expression(selected, types, recheck);
+                for arg in arguments { expression(arg, types, recheck); }
+            }
+            ScalarExpression::GeneratedArray { factory, count, .. } => {
+                expression(factory, types, recheck); expression(count, types, recheck);
+            }
+            ScalarExpression::Dereference { place: p, .. } |
+            ScalarExpression::IndexedRead { place: p, .. } |
+            ScalarExpression::RawAddress { place: p, .. } |
+            ScalarExpression::CheckedAddress { place: p, .. } => place(p, types, recheck),
+            _ => resolve_expression_type_operands(e, &mut |operand| expression(operand, types, recheck)),
+        }
+    }
+    for item in &mut body.items {
+        match item {
+            ScalarBlockItem::LocalFunction(function) => {
+                function.signature = substitute_type(&function.signature, substitutions);
+                substitute_projected_body_types(&mut function.body, substitutions);
+            }
+            ScalarBlockItem::LocalBinding(binding) => {
+                let passive_allocation = binding.is_allocation
+                    && matches!(binding.receivers.as_slice(), [receiver]
+                        if matches!(&receiver.ty, ScalarType::RuntimeArray { element, .. }
+                            if matches!(element.as_ref(), ScalarType::Named { name, .. }
+                                if substitutions.get(name).is_some_and(super::reference::aggregate::ordinary_value))));
+                if recheck || passive_allocation {
+                    binding.declared_type = substitute_type(&binding.declared_type, substitutions);
+                    for receiver in &mut binding.receivers {
+                        receiver.ty = substitute_type(&receiver.ty, substitutions);
+                    }
+                    for output in &mut binding.output_sequence.outputs { output.ty = substitute_type(&output.ty, substitutions); }
+                    for output in &mut binding.output_values { output.ty = substitute_type(&output.ty, substitutions); }
+                }
+                for receiver in &mut binding.receivers {
+                    if let Some(count) = &mut receiver.allocation_length { expression(count, substitutions, recheck); }
+                }
+                expression(&mut binding.value, substitutions, recheck);
+                for value in binding.secondary_initializers_mut() { expression(value, substitutions, recheck); }
+            }
+            ScalarBlockItem::Assignment(assignment) => {
+                for target in &mut assignment.targets { place(&mut target.place, substitutions, recheck); }
+                for value in &mut assignment.values { expression(value, substitutions, recheck); }
+            }
+            ScalarBlockItem::Expression(value) => expression(value, substitutions, recheck),
+        }
+    }
+    if recheck {
+        for output in &mut body.final_output_values { output.ty = substitute_type(&output.ty, substitutions); }
     }
 }

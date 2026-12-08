@@ -508,18 +508,12 @@ mod tests {
         let base = source(0);
         let sources = vec![
             base.clone(),
-            SourceIdentity {
-                project: "other_project".into(),
-                ..base.clone()
-            },
-            SourceIdentity {
-                package: "other_package".into(),
-                ..base.clone()
-            },
-            SourceIdentity {
-                revision: "other_revision".into(),
-                ..base.clone()
-            },
+            SourceIdentity::new("other_project".into(), base.package.clone(),
+                base.path.clone(), base.revision.clone()),
+            SourceIdentity::new(base.project.clone(), "other_package".into(),
+                base.path.clone(), base.revision.clone()),
+            SourceIdentity::new(base.project.clone(), base.package.clone(),
+                base.path.clone(), "other_revision".into()),
         ];
         let mut modules = sources
             .iter()

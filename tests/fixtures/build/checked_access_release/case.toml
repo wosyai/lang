@@ -1,0 +1,2767 @@
+[[steps]]
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[steps]]
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/runtime_rebound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/runtime_rebound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/selected_values.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/selected_values.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/shared_field.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/shared_field.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/exclusive_field.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/exclusive_field.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/combined_selection.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/combined_selection.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/callable_selection.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/callable_selection.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/null_dereference.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/null_dereference.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/wide_fixed_write.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/wide_fixed_write.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/runtime_bound_read.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/runtime_bound_read.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/callable_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/callable_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/invalid_index_type.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "expression type does not match expected type", "src/main.w"]
+
+[[assert]]
+source = "project/src/invalid_index_type.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "expression type does not match expected type", "src/main.w"]
+
+[[assert]]
+source = "project/src/extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/null_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/null_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/independent_nested_absence.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/independent_nested_absence.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/overlap_after_borrow.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "origin of conflicting place or loan", "src/main.w"]
+
+[[assert]]
+source = "project/src/overlap_after_borrow.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "origin of conflicting place or loan", "src/main.w"]
+
+[[assert]]
+source = "project/src/disjoint_after_borrow.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/disjoint_after_borrow.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/live_release.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "origin of conflicting place or loan", "src/main.w"]
+
+[[assert]]
+source = "project/src/live_release.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "origin of conflicting place or loan", "src/main.w"]
+
+[[assert]]
+source = "project/src/repeated_release.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "allocation has already been released", "src/main.w"]
+
+[[assert]]
+source = "project/src/repeated_release.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "allocation has already been released", "src/main.w"]
+
+[[assert]]
+source = "project/src/release_after_last_use.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/release_after_last_use.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/index_after_release.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "read or move of unavailable place", "src/main.w"]
+
+[[assert]]
+source = "project/src/index_after_release.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "read or move of unavailable place", "src/main.w"]
+
+[[assert]]
+source = "project/src/branch_release.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/branch_release.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/discard_scalar_result.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/discard_scalar_result.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/discard_scalar_project.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/discard_scalar_project.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_runtime_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_runtime_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/imported_runtime_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/imported_runtime_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/invalid_module_extent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "requires the shared address of a named array place", "src/main.w"]
+
+[[assert]]
+source = "project/src/invalid_module_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "requires the shared address of a named array place", "src/main.w"]
+
+[[assert]]
+source = "project/src/module_extent_after_release.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["core.array_len requires a live module runtime array with a paired extent"]
+
+[[assert]]
+source = "project/src/module_extent_after_release.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["core.array_len requires a live module runtime array with a paired extent"]
+
+[[assert]]
+source = "project/src/module_runtime_extent_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_runtime_extent_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_replaced_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_replaced_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_array_swap_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_array_swap_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_array_repeat_move.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array assignment requires an available owning backing and its exact extent"]
+
+[[assert]]
+source = "project/src/module_array_repeat_move.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array assignment requires an available owning backing and its exact extent"]
+
+[[assert]]
+source = "project/src/invalid_imported_extent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "requires the shared address of a named array place", "src/main.w"]
+
+[[assert]]
+source = "project/src/invalid_imported_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "requires the shared address of a named array place", "src/main.w"]
+
+[[assert]]
+source = "project/src/module_conditional_swap_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_conditional_swap_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_conditional_move_extent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_conditional_move_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_call_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_call_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/imported_module_call_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/imported_module_call_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_rebind_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_rebind_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_rebind_null.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_rebind_null.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_joined_moves.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_joined_moves.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_joined_moved_source.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_joined_moved_source.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_computed_call_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_computed_call_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/imported_computed_call_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/imported_computed_call_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_branch_selected_backing.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_branch_selected_backing.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_forwarded_call_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_forwarded_call_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_selected_call_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_selected_call_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_invalidate_rebind_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_invalidate_rebind_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_invalidate_rebind_wrong_owner.w"
+command = ["wosy", "build", "host"]
+exit = 1
+
+[[assert]]
+source = "project/src/module_invalidate_rebind_wrong_owner.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+
+[[assert]]
+source = "project/src/module_rebind_read_before_install.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_rebind_read_before_install.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_escaped_constructor_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_escaped_constructor_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_rebind_same_backing.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_rebind_same_backing.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_reassigned_constructor_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_reassigned_constructor_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_unobserved_array_lifecycle.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_unobserved_array_lifecycle.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/imported_reassigned_constructor_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/imported_reassigned_constructor_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_initialized_constructor_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_initialized_constructor_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_saved_raw_rebind_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_saved_raw_rebind_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_rebind_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_rebind_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_replace_backing.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_replace_backing.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_replace_branches.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_replace_branches.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_replace_live_branch.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_replace_live_branch.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_replace_moved_call.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_callable_replace_moved_call.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_callable_replace_moved_relay.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_callable_replace_moved_relay.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_scalar_mutable_alias.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_scalar_mutable_alias_wrong_type.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "expression type does not match expected type"]
+
+[[assert]]
+source = "project/src/module_scalar_mutable_alias_missing.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0001", "unknown callable name"]
+
+[[assert]]
+source = "project/src/module_scalar_mutable_alias.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_scalar_mutable_alias_wrong_type.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "expression type does not match expected type"]
+
+[[assert]]
+source = "project/src/module_scalar_mutable_alias_missing.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0001", "unknown callable name"]
+
+[[assert]]
+source = "project/src/module_callable_unit_alias.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_unit_alias.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_unit_alias_live_branch.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_unit_alias_live_branch.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_unit_alias_moved.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_callable_unit_alias_moved.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_callable_unit_alias_dead_branch.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_callable_unit_alias_dead_branch.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_callable_computed_relay_branches.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_computed_relay_branches.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_computed_relay_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_callable_computed_relay_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_unit_mutable_left.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_unit_mutable_left.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_unit_mutable_right.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_unit_mutable_right.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_unit_mutable_moved.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_unit_mutable_moved.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_unit_mutable_overwritten.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_unit_mutable_overwritten.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_reassigned_constructor_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_reassigned_constructor_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_array_alias_with_effect_left.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_array_alias_with_effect_left.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_array_alias_with_effect_right.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_array_alias_with_effect_right.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_array_alias_with_effect_moved.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_array_alias_with_effect_moved.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/module_array_alias_with_effect_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_array_alias_with_effect_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/qualified_module_effect_right.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/qualified_module_effect_right.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/qualified_module_effect_moved.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/qualified_module_effect_moved.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["module array backing is unavailable after a move or release"]
+
+[[assert]]
+source = "project/src/qualified_module_effect_single.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/qualified_module_effect_single.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_moved.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "core.array_len requires an exact local array extent"]
+
+[[assert]]
+source = "project/src/owning_array_replace_moved.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "core.array_len requires an exact local array extent"]
+
+[[assert]]
+source = "project/src/owning_array_replace_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_repeat.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_repeat.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_moved.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_moved.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_live_loan.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_live_loan.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_empty_prior.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/owning_array_replace_direct_empty_prior.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_raw_float_replacement.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/module_raw_float_replacement.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/value_array_copy_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/value_array_signed_index.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "expression type does not match expected type", "src/main.w:4:12"]
+
+[[assert]]
+source = "project/src/value_array_copy_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/value_array_signed_index.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "expression type does not match expected type", "src/main.w:4:12"]
+
+[[assert]]
+source = "project/src/generic_fixed_value_array.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/generic_fixed_value_array.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/generic_callable_array_drop.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/generic_callable_array_drop.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/fixed_owning_array_move.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/fixed_owning_array_move.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/fixed_owning_array_moved_source.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003"]
+
+[[assert]]
+source = "project/src/fixed_owning_array_moved_source.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003"]
+
+[[assert]]
+source = "project/src/fixed_owning_array_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/fixed_owning_array_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/fixed_owning_array_two_children.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/fixed_owning_array_two_children.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/fixed_owning_array_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/fixed_owning_array_moved_extent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "core.array_len requires an exact local array extent"]
+
+[[assert]]
+source = "project/src/fixed_owning_array_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/fixed_owning_array_moved_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "core.array_len requires an exact local array extent"]
+
+[[assert]]
+source = "project/src/generic_array_local_drop.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/generic_array_local_drop.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/generic_array_local_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/generic_array_local_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_extent.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_long_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_short_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_extent.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_long_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_short_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_union_shared.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_union_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_union_absent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_union_shared.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_union_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_union_absent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_forward_widen.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_forward_narrow.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_forward_distinct.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_forward_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_forward_absent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_forward_widen.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_forward_narrow.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_forward_distinct.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_forward_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_selected_named_constructor_forward_absent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_branch_constructor_direct.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_branch_constructor_indirect.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_branch_constructor_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_branch_constructor_absent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_branch_constructor_direct.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_branch_constructor_indirect.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_branch_constructor_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_branch_constructor_absent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_absent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_opaque.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_absent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_opaque.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_absent.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_opaque.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_retains_owner.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_retains_owner_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_absent.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_opaque.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_retains_owner.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_mutation_helper_retains_owner_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_transitive.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_transitive_bound.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_transitive_retains_owner.w"
+command = ["wosy", "build", "host"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "host"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_transitive_opaque.w"
+command = ["wosy", "build", "host"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]
+
+[[assert]]
+source = "project/src/tree_function_alias_transitive.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_transitive_bound.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 1
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_transitive_retains_owner.w"
+command = ["wosy", "build", "wasi"]
+exit = 0
+
+[[assert]]
+command = ["wosy", "run", "wasi"]
+exit = 0
+stdout = "expected/empty"
+stderr = "expected/empty"
+exact = true
+
+[[assert]]
+source = "project/src/tree_function_alias_transitive_opaque.w"
+command = ["wosy", "build", "wasi"]
+exit = 1
+stderr_contains = ["B0003", "checked runtime array indexing requires the extent of the dereferenced backing"]

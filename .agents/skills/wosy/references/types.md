@@ -36,6 +36,8 @@ u8 item = bytes[0];
 bytes[1] = 6;
 ```
 
+A runtime allocation evaluates its length once; its static type is `u8[]`. Moving the array or an owning field carries that backing, its extent, and the obligation to release it.
+
 Array literals require a fixed-array context and an element count equal to the declared length. Index expressions are typed as `u64`. The base of an indexed place must be an array.
 
 ## Pointers and references
@@ -60,6 +62,38 @@ if (text != null) {
   content = (*text).data;
 };
 ```
+
+### Checked access
+
+Borrow an element or field with `&` for reading or `&!` for writing. Pass an
+array by checked reference when the callee needs its elements:
+
+```wosy
+struct copy Cell { u8 tag; u64 value; }
+u64(*(Cell[]),u64) _read_field = fn(view,index) {
+    *u64 child = &(*view)[index].value;
+    *child
+};
+u64(u64,u64) observe = fn(count,index) {
+    Cell[count] rows;
+    rows[index].tag = 7;
+    rows[index].value = 202;
+    _read_field(&rows,index)
+};
+```
+
+`observe(2,1)` returns `202`. Use `*!(Cell[])` with `&!rows` for a mutable
+view, and use `&!(*view)[index].value` to write through a mutable field reference.
+
+On supported checked accesses, a null dereference or an out-of-bounds index
+terminates through `core.system_panic()`. The compiler checks the full `u64`
+index against the array's actual length before computing its address. No
+explicit helper import is needed. This does not apply to raw pointer operations.
+
+`core.array_len(&array)` returns the actual element count as `u64`. A fixed
+array declared in a function or in the current module has its declared count.
+For a checked array view, use `core.array_len(&(*view))`. The view is checked
+for null before the count is observed, even when the fixed count is known.
 
 ### Foreign buffers
 

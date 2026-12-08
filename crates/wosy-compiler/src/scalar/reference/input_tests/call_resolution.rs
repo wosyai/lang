@@ -26,7 +26,7 @@ fn equal_call_spans_in_distinct_arms_keep_callable_owned_targets_without_resolut
         let ScalarItem::Function(parent) = &mut program.items[3] else {
             panic!("overload")
         };
-        let shared = expression_span(parent.overload_arms[0].body.expression_items().next().unwrap());
+        let shared = expression_span(parent.overload_arms[0].body.expressions().next().unwrap());
         let original_metadata = parent
             .overload_arms
             .iter()
@@ -36,12 +36,6 @@ fn equal_call_spans_in_distinct_arms_keep_callable_owned_targets_without_resolut
         for item in &mut second.items {
             let ScalarBlockItem::Expression(ScalarExpression::Call { span, .. }) = item else {
                 panic!("arm call item")
-            };
-            *span = shared;
-        }
-        for output in &mut second.final_output_values {
-            let ScalarExpression::Call { span, .. } = &mut output.value else {
-                panic!("arm call output")
             };
             *span = shared;
         }
@@ -87,6 +81,7 @@ fn equal_call_spans_in_distinct_arms_keep_callable_owned_targets_without_resolut
         drop(scope);
         let module = ScalarModule::from_program(program.clone(), Vec::new());
         let project_calls = ProjectCallSiteResults {
+            duplicate_sources: HashSet::new(),
             modules: vec![Ok(calls)],
         };
         let scope = layout::observations::Scope::new();

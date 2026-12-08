@@ -114,7 +114,18 @@ pub(super) fn emit_expression<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     expression: &ScalarExpression,
 ) -> Result<EmitValue<'ctx>, String> {
+    let value = emit_expression_inner(context, state, expression)?;
+    super::checked_retirement::track_selected_release_expression(context, state, expression, &value)?;
+    Ok(value)
+}
+
+fn emit_expression_inner<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::AnonymousCallable { .. } => Err("unprepared inline callable".into()),
         ScalarExpression::CallableLiteral(literal) => super::closure_cells::emit_literal(context, state, literal),
         ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
             if let Some(result) = emit_projected_branch_outputs(context, state, expression, 1, ExpressionPath::Single)? {
@@ -148,7 +159,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 ));
             }
             if let Some((global, _)) = state.globals.get(name).filter(|(global, _)|
-                state.globals.2.contains(&global.as_pointer_value()))
+                state.globals.is_nominal_indirect(&global.as_pointer_value()))
             {
                 return Ok(EmitValue::Basic(global_object_address(state, global.as_pointer_value())?.into()));
             }
@@ -221,6 +232,7 @@ pub(super) fn emit_expression<'ctx, 'module>(
         ScalarExpression::Dereference { place, .. } => emit_place_value(context, state, place),
         ScalarExpression::ValueField { receiver, .. } =>
             emit_value_field(context, state, expression, receiver, None),
+        ScalarExpression::IndexedInvoke { .. } => Err("indexed invocation requires prepared lexical callable storage".into()),
         ScalarExpression::GeneratedArray { factory, count, span } => {
             let ty = state.body_call_nodes.and_then(|nodes| nodes.checked_expression_type(expression))
                 .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_generated_array_type(expression)))
@@ -276,6 +288,12 @@ pub(super) fn emit_expression<'ctx, 'module>(
             if let BinaryOperator::IntegerMode(kind, mode) = operator {
                 return emit_checked_integer_mode(context, state, expression, (*kind, *mode), [left, right], ExpressionPath::Single);
             }
+            if let Some(probe) = super::automatic_presence::direct(state, expression) {
+                return super::automatic_presence::emit(context, state, probe, None);
+            }
+            if let Some(value) = super::ownership::guarded_scalar_condition(state, expression)? {
+                return Ok(value);
+            }
             emit_binary(context, state, operator, left, right)
         },
         ScalarExpression::Call {
@@ -311,6 +329,12 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 }
                 None => (receiver.as_deref(), name.as_str()),
             };
+            if matches!(selected, Some(PreparedCall::Core(CoreOperationId::ArrayLen))) {
+                return super::memory::emit_array_len(context, state, expression, arguments, None);
+            }
+            if emit_module_array_effect(context, state, &selected, arguments, None)? {
+                return Ok(EmitValue::Unit);
+            }
             if uses_invalidation_event(state, &selected, *span)? {
                 return emit_core_invalidation(context, state, *span, arguments, None);
             }
@@ -330,6 +354,12 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 return emit_core_free(context, state, arguments);
             }
             if receiver == Some("core") && name == "array_len" {
+                if matches!(arguments.as_slice(), [ScalarExpression::CheckedAddress { place: crate::ScalarPlace::Name { name, .. }, .. }]
+                    if state.storage.get(name).is_some_and(|(_, ty)| matches!(ty, ScalarType::Array { .. }))
+                        || state.runtime_array_lengths.contains_key(name))
+                {
+                    return emit_local_array_length(context, state, arguments);
+                }
                 return emit_core_array_len(context, state, arguments, None);
             }
             if receiver == Some("core") && name == "system_panic" {
@@ -396,12 +426,12 @@ pub(super) fn emit_expression<'ctx, 'module>(
             then_branch,
             else_branch,
             ..
-        } => emit_if(context, state, condition, then_branch, else_branch),
+        } => emit_if(context, state, expression, condition, then_branch, else_branch),
         ScalarExpression::UnitIf {
             condition,
             then_branch,
             ..
-        } => emit_unit_if(context, state, condition, then_branch),
+        } => emit_unit_if(context, state, expression, condition, then_branch),
         ScalarExpression::Block(block) => emit_block(context, state, block),
         ScalarExpression::RawAddress { place, .. }
         | ScalarExpression::CheckedAddress { place, .. } => {
@@ -411,9 +441,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
             let slot = place_pointer(context, state, place, None)?;
             let address = if matches!(expression, ScalarExpression::CheckedAddress { .. })
                 && (state.storage.fallible_slots.contains(&slot)
-                    || state.globals.1.contains(&slot)
+                    || state.globals.is_fallible_array(&slot)
                     || state.project_names.is_some_and(|names|
-                        names.scopes.iter().any(|scope| scope.globals.1.contains(&slot))))
+                        names.scopes.iter().any(|scope| scope.globals.is_fallible_array(&slot))))
             {
                 checked_fallible_array_address(context, state, slot)?
             } else { slot };
@@ -473,7 +503,7 @@ pub(super) fn emit_contextual_aggregate<'ctx, 'module>(
     match expression {
         ScalarExpression::If { condition, then_branch, else_branch, .. } => {
             let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
-            emit_if_value(context, state, condition, then_branch, else_branch, |state, block| {
+            emit_if_value(context, state, condition, then_branch, else_branch, expression, |state, block| {
                 path.emit_block(context, state, block, BlockEmission::ContextualAggregate(expected))
             })
         }
@@ -514,7 +544,7 @@ pub(super) fn emit_contextual_runtime_array_for<'ctx, 'module>(
         ScalarExpression::If { condition, then_branch, else_branch, .. } if allocator.is_some() => {
             let allocator = allocator.expect("qualified result");
             let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
-            return emit_if_value(context, state, condition, then_branch, else_branch, |state, block| {
+            return emit_if_value(context, state, condition, then_branch, else_branch, expression, |state, block| {
                 path.emit_block(context, state, block, BlockEmission::QualifiedArray(expected, allocator))
             });
         }
@@ -591,6 +621,11 @@ pub(super) fn emit_project_typed_expression<'ctx, 'module>(
     module: &ScalarModule,
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
+    if aggregate_transfer::fallible_allocation_expression_at(state, expression)
+        || aggregate_transfer::ordinary_fallible_allocation_expression_at(state, expression)
+    {
+        return emit_contextual_numeric(context, state, expression, expected, ExpressionPath::Project { module, modules });
+    }
     match expression {
         ScalarExpression::Assignment(_) => {
             let value = emit_project_expression(context, state, expression, module, modules)?;
@@ -633,11 +668,11 @@ pub(super) fn emit_project_typed_expression<'ctx, 'module>(
             expected,
             ExpressionPath::Project { module, modules },
         ),
-        ScalarExpression::StructLiteral { fields, .. } => {
-            emit_struct_literal(context, state, expected, fields, ExpressionPath::Project { module, modules })
+        ScalarExpression::StructLiteral { .. } => {
+            emit_struct_literal(context, state, expected, expression, ExpressionPath::Project { module, modules })
         }
         ScalarExpression::ArrayLiteral { elements, .. } => {
-            emit_array_literal(context, state, expected, elements)
+            emit_array_literal(context, state, expected, elements, ExpressionPath::Project { module, modules })
         }
         _ => emit_project_expression(context, state, expression, module, modules),
     }
@@ -650,7 +685,27 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
     module: &ScalarModule,
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
+    let value = emit_project_expression_inner(context, state, expression, module, modules)?;
+    super::checked_retirement::track_selected_release_expression(context, state, expression, &value)?;
+    Ok(value)
+}
+
+fn emit_project_expression_inner<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
+    module: &ScalarModule,
+    modules: &[&ScalarModule],
+) -> Result<EmitValue<'ctx>, String> {
+    if matches!(expression, ScalarExpression::Name { .. }) {
+        super::aggregate_transfer::publish_checked_forwarded_absence(context, state, expression)?;
+    }
     match expression {
+        ScalarExpression::Name { name, .. } if name == "null" => {
+            super::projected_owner::capture_indexed_null(context, state, expression)?;
+            Ok(EmitValue::Basic(context.ptr_type(AddressSpace::default()).const_null().into()))
+        }
+        ScalarExpression::AnonymousCallable { .. } => Err("unprepared inline callable".into()),
         ScalarExpression::CallableLiteral(literal) => super::closure_cells::emit_literal(context, state, literal),
         ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
             if let Some(result) = emit_projected_branch_outputs(context, state, expression, 1, ExpressionPath::Project { module, modules })? {
@@ -723,6 +778,14 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
         ),
         ScalarExpression::ValueField { receiver, .. } =>
             emit_value_field(context, state, expression, receiver, Some((module, modules))),
+        ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
+            if let Some(value) = super::aggregate_transfer::try_emit_indexed_checked_backing(
+                context, state, expression, arguments, (module, modules),
+            )? {
+                return Ok(value);
+            }
+            super::local_callable::invoke_indexed(context, state, selected, arguments, ProjectCallScope { module, modules })
+        }
         ScalarExpression::GeneratedArray { factory, count, span } => {
             let ty = state.body_call_nodes.and_then(|nodes| nodes.checked_expression_type(expression))
                 .or_else(|| state.initializer_nodes.and_then(|nodes| nodes.checked_generated_array_type(expression)))
@@ -774,6 +837,19 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 }
                 None => (receiver.as_deref(), name.as_str()),
             };
+            if matches!(selected, Some(PreparedCall::Core(CoreOperationId::ArrayLen))) {
+                return super::memory::emit_array_len(context, state, expression, arguments,
+                    Some(ProjectCallScope { module, modules }));
+            }
+            if emit_module_array_effect(context, state, &selected, arguments,
+                Some(ProjectCallScope { module, modules }))?
+            {
+                return Ok(EmitValue::Unit);
+            }
+            if super::projected_owner::release_indexed_root(context, state, expression)?
+                || super::projected_owner::release_indexed_child(context, state, expression)? {
+                return Ok(EmitValue::Unit);
+            }
             if uses_invalidation_event(state, &selected, *span)? {
                 return emit_core_invalidation(
                     context,
@@ -799,6 +875,12 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 return emit_core_free_project(context, state, arguments, module, modules);
             }
             if receiver == Some("core") && name == "array_len" {
+                if matches!(arguments.as_slice(), [ScalarExpression::CheckedAddress { place: crate::ScalarPlace::Name { name, .. }, .. }]
+                    if state.storage.get(name).is_some_and(|(_, ty)| matches!(ty, ScalarType::Array { .. }))
+                        || state.runtime_array_lengths.contains_key(name))
+                {
+                    return emit_local_array_length(context, state, arguments);
+                }
                 return emit_core_array_len(context, state, arguments, Some(ProjectCallScope { module, modules }));
             }
             if receiver == Some("core") && name == "system_panic" {
@@ -988,6 +1070,12 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             if let BinaryOperator::IntegerMode(kind, mode) = operator {
                 return emit_checked_integer_mode(context, state, expression, (*kind, *mode), [left, right], path);
             }
+            if let Some(probe) = super::automatic_presence::direct(state, expression) {
+                return super::automatic_presence::emit(context, state, probe, Some((module, modules)));
+            }
+            if let Some(value) = super::ownership::guarded_scalar_condition(state, expression)? {
+                return Ok(value);
+            }
             emit_binary_expression(context, state, operator, left, right, path)
         }
         ScalarExpression::If {
@@ -1000,6 +1088,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             emit_project_if(
                 context,
                 state,
+                expression,
                 condition,
                 then_branch,
                 else_branch,
@@ -1013,7 +1102,7 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             ..
         } => {
             let condition = emit_project_expression(context, state, condition, module, modules)?;
-            emit_project_unit_if(context, state, condition, then_branch, module, modules)
+            emit_project_unit_if(context, state, expression, condition, then_branch, module, modules)
         }
         ScalarExpression::Block(block) => {
             emit_project_block(context, state, block, module, modules)
@@ -1023,12 +1112,15 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             if packed_bits::PackedField::of_place(state, place).is_some() {
                 return Err("a packed field has no independent address; borrow the backing value instead".into());
             }
-            let slot = place_pointer(context, state, place, Some(ProjectCallScope { module, modules }))?;
+            let slot = match super::projected_owner::capture_indexed_address(context, state, expression)? {
+                Some(address) => address,
+                None => place_pointer(context, state, place, Some(ProjectCallScope { module, modules }))?,
+            };
             let address = if matches!(expression, ScalarExpression::CheckedAddress { .. })
                 && (state.storage.fallible_slots.contains(&slot)
-                    || state.globals.1.contains(&slot)
+                    || state.globals.is_fallible_array(&slot)
                     || state.project_names.is_some_and(|names|
-                        names.scopes.iter().any(|scope| scope.globals.1.contains(&slot))))
+                        names.scopes.iter().any(|scope| scope.globals.is_fallible_array(&slot))))
             {
                 checked_fallible_array_address(context, state, slot)?
             } else { slot };
@@ -1046,11 +1138,11 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
 fn initializer_core_name(operation: CoreOperationId) -> &'static str {
     use CoreOperationId::*;
     match operation {
-        ArrayLen => "array_len",
         Alloc => "alloc",
         Free => "free",
         Invalidate => "invalidate",
         Rebind => "rebind",
+        ArrayLen => "array_len",
         SystemPanic => "system_panic",
         ThisArtifactId => "this_artifact_id",
         DeclareArtifact => "declare_artifact",
@@ -1082,6 +1174,190 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
     }
 }
 
+pub(super) fn emit_module_array_initializer<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    binding: &crate::ScalarBinding,
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<Option<EmitValue<'ctx>>, String> {
+    let Some((global, _)) = state.globals.get(&binding.name) else { return Ok(None); };
+    if let Some(nodes) = state.initializer_nodes {
+        let alias = wosy_syntax::SourceSpan::new(nodes.source().clone(), binding.name_span);
+        if let Some(target) = state.module_scalar_alias_target(&alias) {
+            if nodes.module_callable_value(&binding.value) != Some(target) {
+                return Err("module scalar alias lost its prepared function value".into());
+            }
+            let symbol = state.module_array_constructor_symbol(target)?;
+            let function = state.functions[symbol];
+            state.module_callable_selections.insert(alias, HashMap::from([(target.clone(), BTreeSet::new())]));
+            return Ok(Some(EmitValue::Basic(function.as_global_value().as_pointer_value().into())));
+        }
+    }
+    if let Some(declaration) = state.globals.4.get(&global.as_pointer_value()) {
+        let target = state.module_array_constructor_symbol(declaration)?;
+        let function = state.functions.get(target)
+            .filter(|_| state.globals.returned_extent(target).is_some())
+            .ok_or("module array alias lost its counted constructor")?;
+        let nodes = state.initializer_nodes.ok_or("module array alias lacks prepared initialization")?;
+        if nodes.module_callable_value(&binding.value) != Some(declaration) {
+            return Err("module array alias lost its prepared function value".into());
+        }
+        let alias = wosy_syntax::SourceSpan::new(nodes.source().clone(), binding.name_span);
+        state.module_callable_selections.insert(alias, HashMap::from([(declaration.clone(), BTreeSet::new())]));
+        return Ok(Some(EmitValue::Basic(function.as_global_value().as_pointer_value().into())));
+    }
+    let Some(origin) = state.globals.2.get(&global.as_pointer_value()).cloned() else {
+        return Ok(None);
+    };
+    let count = state.globals.runtime_extent(*global).ok_or("missing module call extent slot")?;
+    let ScalarExpression::Call { arguments, .. } = &binding.value else {
+        return Err("module array initializer lost its checked call".into());
+    };
+    let selected = state.prepared_call(&binding.value)?;
+    let target = match &origin {
+        crate::scalar::ModuleArrayExtentSource::Alias { binding: alias, routes } => {
+            let nodes = state.initializer_nodes.ok_or("module array alias lacks prepared initialization")?;
+            if !matches!(nodes.target(&binding.value)?, crate::scalar::control::ModuleInitializationCallTarget::CallableBinding(declaration)
+                if declaration == alias)
+            {
+                return Err("module array alias changed its prepared declaration".into());
+            }
+            let (constructor, _) = routes.first().ok_or("module array alias lost its constructor")?;
+            state.module_array_constructor_symbol(constructor)?
+        }
+        _ => selected.as_ref().and_then(PreparedCall::symbol)
+            .ok_or("module array initializer lost its prepared target")?,
+    };
+    let Some(ScalarType::Callable { parameters, .. }) = state.signatures.get(target) else {
+        return Err(state.missing_prepared_signature(target));
+    };
+    let alias_callee = if let crate::scalar::ModuleArrayExtentSource::Alias { binding: alias, routes } = &origin {
+        let ScalarExpression::Call { receiver, name, .. } = &binding.value else {
+            return Err("module array alias call is outside its prepared module".into());
+        };
+        let globals = if receiver.is_some() {
+            let project = state.project_names.ok_or("qualified module array alias lacks project scope")?;
+            let position = *project.positions.get(&alias.source).ok_or("unknown module array alias scope")?;
+            &project.scopes[position].globals
+        } else {
+            state.globals
+        };
+        let (storage, _) = globals.get(name).ok_or("missing module array callable alias storage")?;
+        if globals.4.get(&storage.as_pointer_value()) != routes.first().map(|(target, _)| target) {
+            return Err("module array callable alias changed its prepared storage".into());
+        }
+        Some(state.builder.build_load(context.ptr_type(AddressSpace::default()),
+            storage.as_pointer_value(), "module_array_constructor").map_err(builder_error)?.into_pointer_value())
+    } else {
+        None
+    };
+    let ArgumentsWithFrameRoots { values, roots } = emit_contextual_arguments(context, state, arguments, parameters, project)?;
+    let result = match origin {
+        crate::scalar::ModuleArrayExtentSource::Argument(argument) => {
+            let Some(EmitValue::Basic(BasicValueEnum::IntValue(extent))) = values.get(argument) else {
+                return Err("module array initializer lost its evaluated extent argument".into());
+            };
+            let extent = *extent;
+            let result = emit_call_values(context, state, target, values)?;
+            state.builder.build_store(count.as_pointer_value(), extent).map_err(builder_error)?;
+            result
+        }
+        crate::scalar::ModuleArrayExtentSource::Returned(routes)
+            if routes.first().is_some_and(|(_, site)| state.globals.returned_extent(target) == Some(site)) =>
+        {
+            emit_call_values_with_extent(context, state, target, values, Some(count.as_pointer_value()))?
+        }
+        crate::scalar::ModuleArrayExtentSource::Alias { binding: alias, routes }
+            if routes.first().is_some_and(|(_, site)| state.globals.returned_extent(target) == Some(site)) =>
+        {
+            state.require_selected_module_owners(&alias, arguments)?;
+            let callee = alias_callee.ok_or("missing loaded module array constructor")?;
+            let mut inputs = values.into_iter().map(|value| take_basic(value).map(BasicMetadataValueEnum::from))
+                .collect::<Result<Vec<_>, _>>()?;
+            inputs.push(count.as_pointer_value().into());
+            let call = state.builder.build_indirect_call(state.functions[target].get_type(), callee,
+                &inputs, "module_array_constructor_call").map_err(builder_error)?;
+            let ValueKind::Basic(result) = call.try_as_basic_value() else {
+                return Err("module array callable alias changed its owning result".into());
+            };
+            EmitValue::Basic(result)
+        }
+        _ => return Err("module array initializer lost its exact extent route".into()),
+    };
+    release_argument_frame_roots(state, roots)?;
+    if !matches!(result, EmitValue::Basic(BasicValueEnum::PointerValue(_))) {
+        return Err("module array initializer lost its ordinary owning result".into());
+    }
+    Ok(Some(result))
+}
+
+pub(super) fn emit_module_array_alias_assignment<'ctx>(
+    state: &mut EmitState<'ctx, '_>, assignment: &crate::scalar::ScalarAssignment,
+) -> Result<bool, String> {
+    let ([destination], [value]) = (assignment.targets.as_slice(), assignment.values.as_slice()) else {
+        return Ok(false);
+    };
+    let crate::ScalarPlace::Name { name, .. } = &destination.place else { return Ok(false); };
+    if state.storage.get(name).is_some() { return Ok(false); }
+    let Some((slot, _)) = state.globals.get(name) else { return Ok(false); };
+    if let Some(nodes) = state.body_call_nodes {
+        if let Some(alias) = nodes.module_direct_destination(&destination.place)
+        {
+            if let Some(targets) = state.module_scalar_alias_targets(alias) {
+                let replacement = nodes.callable_value_declaration(value)
+                    .filter(|replacement| targets.contains(replacement))
+                    .ok_or("module callable write lost its exact constructor")?;
+                let initial = state.module_array_constructor_symbol(&targets[0])?;
+                let target = state.module_array_constructor_symbol(replacement)?;
+                let function = state.functions.get(target).filter(|function|
+                    function.get_type() == state.functions[initial].get_type())
+                    .ok_or("module callable write changed its receipt ABI")?;
+                state.builder.build_store(slot.as_pointer_value(), function.as_global_value().as_pointer_value())
+                    .map_err(builder_error)?;
+                return Ok(true);
+            }
+        }
+    }
+    if let Some((nodes, alias)) = state.initializer_nodes.and_then(|nodes|
+        Some((nodes, nodes.module_destination(&destination.place)?))) {
+        if let Some(targets) = state.module_scalar_alias_targets(alias) {
+            let replacement = nodes.module_callable_value(value)
+                .filter(|replacement| targets.contains(replacement))
+                .ok_or("module scalar alias write lost its prepared target")?;
+            if !state.module_callable_selections.contains_key(alias) {
+                return Err("module scalar alias write requires its initialized slot".into());
+            }
+            let target = state.module_array_constructor_symbol(replacement)?;
+            let initial = state.module_array_constructor_symbol(&targets[0])?;
+            let function = state.functions.get(target).filter(|function|
+                function.get_type() == state.functions[initial].get_type())
+                .ok_or("module scalar alias replacement changed its LLVM signature")?;
+            state.builder.build_store(slot.as_pointer_value(), function.as_global_value().as_pointer_value())
+                .map_err(builder_error)?;
+            state.module_callable_selections.insert(alias.clone(), HashMap::from([(replacement.clone(), BTreeSet::new())]));
+            return Ok(true);
+        }
+    }
+    let Some(initial) = state.globals.4.get(&slot.as_pointer_value()) else { return Ok(false); };
+    let nodes = state.initializer_nodes.ok_or("module array callable write lacks prepared initialization")?;
+    let alias = nodes.module_destination(&destination.place)
+        .ok_or("module array callable write lost its prepared storage")?;
+    if !state.module_callable_selections.contains_key(alias) {
+        return Err("module array callable write requires its initialized slot".into());
+    }
+    let replacement = nodes.module_callable_value(value)
+        .ok_or("module array callable write lost its prepared target")?;
+    let target = state.module_array_constructor_symbol(replacement)?;
+    let initial = state.module_array_constructor_symbol(initial)?;
+    let function = state.functions.get(target).filter(|function|
+        state.globals.returned_extent(target).is_some() && function.get_type() == state.functions[initial].get_type())
+        .ok_or("module array callable replacement changed its counted result ABI")?;
+    state.builder.build_store(slot.as_pointer_value(), function.as_global_value().as_pointer_value())
+        .map_err(builder_error)?;
+    state.module_callable_selections.insert(alias.clone(), HashMap::from([(replacement.clone(), BTreeSet::new())]));
+    Ok(true)
+}
+
 fn emit_prepared_call<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -1093,6 +1369,75 @@ fn emit_prepared_call<'ctx, 'module>(
     arguments: &[ScalarExpression],
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    if matches!(selected, PreparedCall::Indirect(_)) {
+        if let Some(nodes) = state.initializer_nodes {
+            if let crate::scalar::control::ModuleInitializationCallTarget::CallableBinding(alias) =
+                nodes.target(expression)?
+            {
+                if let Some(declaration) = state.module_scalar_alias_target(alias) {
+                    let ScalarExpression::Call { span, .. } = expression else { unreachable!("prepared call"); };
+                    if receiver.is_some() || &alias.source != nodes.source() || span.start <= alias.range.end {
+                        return Err("module scalar alias call requires its initialized local module slot".into());
+                    }
+                    let (storage, ScalarType::Callable { parameters, outputs }) =
+                        state.globals.get(name).ok_or("missing module scalar alias storage")?
+                    else { return Err("invalid module scalar alias storage".into()); };
+                    let symbol = state.module_array_constructor_symbol(declaration)?;
+                    let abi = state.functions[symbol].get_type();
+                    if abi != function_type(context, &ScalarType::Callable { outputs: outputs.clone(), parameters: parameters.clone() }, state.target_layout)? {
+                        return Err("module scalar alias has an incompatible LLVM signature".into());
+                    }
+                    let callee = state.builder.build_load(context.ptr_type(AddressSpace::default()),
+                        storage.as_pointer_value(), "module_unit_target").map_err(builder_error)?.into_pointer_value();
+                    let ArgumentsWithFrameRoots { values, roots } =
+                        emit_contextual_arguments(context, state, arguments, parameters, project)?;
+                    let values = values.into_iter().map(|value| take_basic(value).map(Into::into))
+                        .collect::<Result<Vec<BasicMetadataValueEnum<'ctx>>, _>>()?;
+                    state.require_selected_module_owners(alias, arguments)?;
+                    let call = state.builder.build_indirect_call(abi, callee, &values, "")
+                        .map_err(builder_error)?;
+                    release_argument_frame_roots(state, roots)?;
+                    return ordinary_call_result(call.try_as_basic_value(), outputs);
+                }
+            }
+        }
+    }
+    if matches!(selected, PreparedCall::Indirect(_)) {
+        if let Some(nodes) = state.body_call_nodes {
+            if let ResolvedCallTarget::ModuleCallable { source, declaration_span, .. } = nodes.target(expression)? {
+                let alias = wosy_syntax::SourceSpan::new(source.clone(), *declaration_span);
+                if let Some(symbol) = state.closed_module_scalar_alias(&alias) {
+                    if receiver.is_some() || project.is_some_and(|scope| &scope.module.source != source) {
+                        return Err("scalar callable alias requires its local module slot".into());
+                    }
+                    let (storage, signature @ ScalarType::Callable { parameters, outputs }) =
+                        state.globals.get(name).ok_or("missing scalar callable alias storage")?
+                    else { return Err("invalid scalar callable alias storage".into()); };
+                    let abi = function_type(context, signature, state.target_layout)?;
+                    if state.functions[symbol].get_type() != abi {
+                        return Err("scalar callable alias has an incompatible LLVM signature".into());
+                    }
+                    let ArgumentsWithFrameRoots { values, roots } =
+                        emit_contextual_arguments(context, state, arguments, parameters, project)?;
+                    let values = values.into_iter().map(|value| take_basic(value).map(Into::into))
+                        .collect::<Result<Vec<BasicMetadataValueEnum<'ctx>>, _>>()?;
+                    let callee = state.builder.build_load(context.ptr_type(AddressSpace::default()),
+                        storage.as_pointer_value(), "module_scalar_target").map_err(builder_error)?.into_pointer_value();
+                    let absent = state.builder.build_is_null(callee, "module_scalar_target_uninitialized")
+                        .map_err(builder_error)?;
+                    super::emit_checked_place_guard(context, state, absent,
+                        "module_scalar_call_panic", "module_scalar_call_continue")?;
+                    let call = state.builder.build_indirect_call(abi, callee, &values, "module_scalar_call")
+                        .map_err(builder_error)?;
+                    release_argument_frame_roots(state, roots)?;
+                    return ordinary_call_result(call.try_as_basic_value(), outputs);
+                }
+            }
+        }
+    }
+    if let PreparedCall::Local(key) = selected {
+        return super::local_callable::invoke(context, state, *key, arguments, project);
+    }
     if let PreparedCall::Indirect(call) = selected {
         if let (Some((address, actual @ ScalarType::Callable { .. })), Some((parameters, outputs))) =
             (state.indirect_storage(context, call, receiver, name)?, call.signature())
@@ -1135,7 +1480,159 @@ fn emit_prepared_call<'ctx, 'module>(
     let Some(ScalarType::Callable { parameters, .. }) = state.signatures.get(target) else {
         return Err(state.missing_prepared_signature(target));
     };
-    let values = emit_contextual_arguments(context, state, arguments, parameters, project)?;
+    if let (ScalarExpression::Call { span, .. }, Some(function)) =
+        (expression, state.builder.get_insert_block().and_then(|block| block.get_parent()))
+    {
+        if matches!(function.get_name().to_str().ok().and_then(|symbol| state.globals.returned_extent(symbol)),
+            Some(crate::scalar::ModuleArrayReturnSite::Forward(spans)) if spans.contains(span))
+        {
+            let Some(BasicValueEnum::PointerValue(destination)) = function.get_last_param() else {
+                return Err("module array forwarding call lost its extent destination".into());
+            };
+            let values = emit_contextual_arguments(context, state, arguments, parameters, project)?;
+            let result = emit_call_values_with_extent(context, state, target, values.values, Some(destination))?;
+            release_argument_frame_roots(state, values.roots)?;
+            return Ok(result);
+        }
+    }
+    if let Some(value) = aggregate_transfer::emit_private_runtime_access_call(
+        context, state, expression, target, arguments, parameters, project,
+    )? {
+        return Ok(value);
+    }
+    if let Some(value) = aggregate_transfer::emit_borrowed_extent_call(
+        context, state, expression, target, arguments, parameters, project,
+    )? {
+        return Ok(value);
+    }
+    let backing_route = state.aggregate.as_ref().and_then(|frame| {
+        let ordinal = state.body_call_nodes?.expression_ordinal(expression)?;
+        let plan = frame.plan();
+        if matches!(plan.fixed_view_backing, Some(crate::scalar::FixedViewBacking::Forward { call }) if call == ordinal) {
+            Some(None)
+        } else {
+            plan.fixed_view_sinks.get(&ordinal).map(|array| Some(array.clone()))
+        }
+    });
+    if let Some(backing) = backing_route {
+        if arguments.len() != parameters.len() || !matches!(parameters.as_slice(), [] | [ScalarType::U8]) {
+            return Err("closed fixed view call changed its scalar inputs".into());
+        }
+        let ScalarType::Callable { outputs, .. } = &state.signatures[target] else {
+            return Err("fixed view callable lost ordinary signature".into());
+        };
+        let [output] = outputs.outputs.as_slice() else {
+            return Err("fixed view callable changed ordinary result arity".into());
+        };
+        if !matches!(output.ty, ScalarType::Struct(_)) {
+            return Err("fixed view callable changed its ordinary result type".into());
+        }
+        let (record, bytes) = match backing {
+            Some(array) => (
+                entry_storage_alloca(context, state, &output.ty, "fixed_view.result")?,
+                entry_storage_alloca(context, state, &array, "fixed_view.backing")?,
+            ),
+            None => (
+                aggregate_transfer::fixed_view_result_destination(state)?,
+                super::fixed_view_backing_parameter(state)?,
+            ),
+        };
+        let callee = state.functions[target];
+        let kind = callee.get_type();
+        if callee.get_linkage() != Linkage::Internal || kind.get_return_type().is_some()
+            || kind.get_param_types().len() != parameters.len() + 2
+            || !kind.get_param_types()[parameters.len()..].iter().all(|slot| slot.is_pointer_type())
+        {
+            return Err("closed fixed view callable changed its destination lanes".into());
+        }
+        let ArgumentsWithFrameRoots { values, roots } = emit_contextual_arguments(context, state, arguments, parameters, project)?;
+        let mut operands = values.into_iter().map(|value| take_basic(value).map(BasicMetadataValueEnum::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        operands.push(record.into());
+        operands.push(bytes.into());
+        state.builder.build_call(callee, &operands, "").map_err(builder_error)?;
+        release_argument_frame_roots(state, roots)?;
+        return Ok(EmitValue::Basic(record.into()));
+    }
+    let ArgumentsWithFrameRoots { values, roots } = emit_contextual_arguments(context, state, arguments, parameters, project)?;
+    if let ScalarExpression::Call { span, .. } = expression {
+        if let Some(slots) = state.checked_retirement.as_ref()
+            .and_then(|frame| frame.outgoing.get(&(span.start, span.end))).cloned()
+        {
+            let result = emit_prepared_retirement_call(context, state, target, values, slots)?;
+            release_argument_frame_roots(state, roots)?;
+            return Ok(result);
+        }
+    }
+    let ordinary_fallible = aggregate_transfer::ordinary_fallible_allocation_call_at(state, expression);
+    if ordinary_fallible || aggregate_transfer::fallible_allocation_call_at(state, expression) {
+        let result = emit_sealed_allocation_call_values(context, state, target, &values)?;
+        release_argument_frame_roots(state, roots)?;
+        if !ordinary_fallible {
+            return Ok(EmitValue::Basic(result.into()));
+        }
+        let parent = state.builder.get_insert_block().and_then(|block| block.get_parent())
+            .ok_or("missing sealed ordinary allocation caller")?;
+        let present = context.append_basic_block(parent, "ordinary.allocation_present");
+        let absent = context.append_basic_block(parent, "ordinary.allocation_absent");
+        let succeeded = state.builder.build_extract_value(result, 0, "ordinary.allocation_succeeded")
+            .map_err(builder_error)?.into_int_value();
+        state.builder.build_conditional_branch(succeeded, present, absent).map_err(builder_error)?;
+        state.builder.position_at_end(absent);
+        emit_terminal_system_panic(context, state)?;
+        state.builder.position_at_end(present);
+        let payload = state.builder.build_extract_value(result, 1, "ordinary.allocation_payload")
+            .map_err(builder_error)?;
+        return Ok(EmitValue::Basic(payload));
+    }
+    if let Some(value) = aggregate_transfer::emit_array_descriptor_call(context, state, expression, target, arguments, &values)? {
+        release_argument_frame_roots(state, roots)?;
+        return Ok(value);
+    }
+    let grouped = state.aggregate.as_ref().and_then(|aggregate| {
+        let ordinal = state.body_call_nodes?.expression_ordinal(expression)?;
+        aggregate.plan().grouped_owning_extent_calls.get(&ordinal).copied()
+    });
+    if let Some(declaration) = grouped {
+        let [argument @ ScalarExpression::Name { name, .. }, ..] = arguments else {
+            return Err("grouped owning extent requires a whole lexical owner".into());
+        };
+        if state.body_call_nodes.and_then(|nodes| nodes.lexical_expression_declaration(argument)) != Some(declaration) {
+            return Err("grouped owning extent changed its lexical owner".into());
+        }
+        let [EmitValue::Basic(BasicValueEnum::PointerValue(backing)), tail @ ..] = values.as_slice() else {
+            return Err("grouped owning extent lost its backing argument".into());
+        };
+        let extent = memory::capture_grouped_owning_extent(context, state, name, declaration, *backing)?
+            .ok_or("grouped owning call lacks an authenticated array extent")?;
+        let pair = context.struct_type(&[context.ptr_type(AddressSpace::default()).into(),
+            context.i64_type().into()], false);
+        let value = state.builder.build_insert_value(pair.get_undef(), *backing, 0, "grouped_array_backing")
+            .map_err(builder_error)?.into_struct_value();
+        let value = state.builder.build_insert_value(value, extent, 1, "grouped_array_argument")
+            .map_err(builder_error)?;
+        let mut args = vec![BasicMetadataValueEnum::from(value.into_struct_value())];
+        for value in tail {
+            let EmitValue::Basic(value) = value else {
+                return Err("grouped owning transfer lost a scalar input lane".into());
+            };
+            args.push((*value).into());
+        }
+        let function = state.functions[target];
+        let Some(ScalarType::Callable { outputs, .. }) = state.signatures.get(target) else {
+            return Err("missing grouped owning transfer output signature".into());
+        };
+        if function.get_linkage() != Linkage::Internal || function.count_params() as usize != args.len()
+            || function.get_type().get_param_types().first() != Some(&pair.into())
+        {
+            return Err("grouped owning transfer changed its private formal ABI".into());
+        }
+        let call = state.builder.build_call(function, &args, "grouped_array_result").map_err(builder_error)?;
+        release_argument_frame_roots(state, roots)?;
+        return ordinary_call_result(call.try_as_basic_value(), outputs);
+    }
+    reject_unpaired_fixed_copy_argument(state, arguments, parameters)?;
+    aggregate_transfer::capture_checked_array_argument_extent(state, expression, arguments, &values)?;
     let specialized = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
         .and_then(|ordinal| state.scalar_value_forward.filter(|(call, _)| *call == ordinal).map(|(_, entry)| entry))
         .or_else(|| {
@@ -1144,11 +1641,11 @@ fn emit_prepared_call<'ctx, 'module>(
             allowed.get(&ordinal).copied()
         });
     let result = if let Some(entry) = specialized {
-        emit_private_scalar_value_call(context, state, target, entry, values.values)?
+        emit_private_scalar_value_call(context, state, target, entry, values)?
     } else {
-        emit_call_values(context, state, target, values.values)?
+        emit_call_values(context, state, target, values)?
     };
-    release_argument_frame_roots(state, values.roots)?;
+    release_argument_frame_roots(state, roots)?;
     Ok(result)
 }
 
@@ -1166,6 +1663,90 @@ pub(super) fn release_argument_frame_roots<'ctx>(
         .ok_or("call operands lost their capture ownership context")?;
     for root in roots.into_iter().rev() {
         lifetime.runtime.release_selected_view(state.builder, root)?;
+    }
+    Ok(())
+}
+
+fn emit_prepared_retirement_call<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    target: &str,
+    values: Vec<EmitValue<'ctx>>,
+    mut flows: Vec<(usize, Vec<InvalidationCandidate>)>,
+) -> Result<EmitValue<'ctx>, String> {
+    let mut operands = values.iter().cloned().map(|value| take_basic(value).map(BasicMetadataValueEnum::from))
+        .collect::<Result<Vec<_>, _>>()?;
+    let function = *state.functions.get(target).ok_or("missing prepared checked-release callee")?;
+    let count = operands.len();
+    let abi = function.get_type().get_param_types();
+    let descriptor = super::checked_retirement::owner_sidecar_type(context);
+    if abi.len() != count + flows.len() || !abi[count..].iter().all(|ty| ty == &BasicMetadataTypeEnum::StructType(descriptor)) {
+        return Err("prepared checked-release callee changed its owner ABI".into());
+    }
+    flows.sort_by_key(|(formal, _)| *formal);
+    for (formal, sites) in flows {
+        let distinct: BTreeSet<_> = sites.iter().map(|site| &site.place.binding).collect();
+        let owners: BTreeSet<_> = distinct.iter().map(|binding| {
+            let span = binding.declaration_span;
+            (span.start, span.end)
+        }).collect();
+        if distinct.len() != owners.len() {
+            return Err("ambiguous checked-release binding identity".into());
+        }
+        let owner = match distinct.len() {
+            0 => return Err("missing checked-release owner".into()),
+            1 => super::checked_retirement::make_owner_sidecar(context, state.builder,
+                super::checked_retirement::original_release_owner(context, state, distinct.first().unwrap().declaration_span)?)?,
+            _ => super::checked_retirement::selected_owner_argument(
+                state, values.get(formal).ok_or("missing selected checked-release actual")?, &owners,
+            ).ok_or("unsealed multi-owner checked-release transport")?,
+        };
+        operands.push(owner.into());
+    }
+    let call = state.builder.build_call(function, &operands, "").map_err(builder_error)?;
+    let Some(ScalarType::Callable { outputs, .. }) = state.signatures.get(target) else {
+        return Err("prepared checked-release callee lost its result signature".into());
+    };
+    ordinary_call_result(call.try_as_basic_value(), outputs)
+}
+
+fn emit_sealed_allocation_call_values<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, target: &str, values: &[EmitValue<'ctx>],
+) -> Result<inkwell::values::StructValue<'ctx>, String> {
+    let [EmitValue::Basic(BasicValueEnum::IntValue(count))] = values else {
+        return Err("invalid sealed fallible allocation call argument".into());
+    };
+    let callee = state.functions.get(target).ok_or("missing sealed fallible allocation callable")?;
+    let Some(ScalarType::Callable { outputs, .. }) = state.signatures.get(target) else {
+        return Err("missing sealed fallible allocation callable signature".into());
+    };
+    let [output] = outputs.outputs.as_slice() else {
+        return Err("invalid sealed fallible allocation output signature".into());
+    };
+    let pair = aggregate_transfer::fallible_allocation_result_type(context, &output.ty)?;
+    if callee.get_linkage() != Linkage::Internal
+        || callee.get_type() != pair.fn_type(&[context.i64_type().into()], false)
+    {
+        return Err("invalid sealed fallible allocation callable ABI".into());
+    }
+    let call = state.builder.build_call(*callee, &[(*count).into()], "fallible.rhs").map_err(builder_error)?;
+    let Some(BasicValueEnum::StructValue(result)) = call.try_as_basic_value().basic() else {
+        return Err("missing sealed fallible allocation result".into());
+    };
+    Ok(result)
+}
+
+fn reject_unpaired_fixed_copy_argument(
+    state: &EmitState<'_, '_>,
+    arguments: &[ScalarExpression],
+    parameters: &[ScalarType],
+) -> Result<(), String> {
+    if let ([ScalarExpression::Name { name, .. }], [parameter @ ScalarType::RuntimeArray { .. }]) = (arguments, parameters) {
+        let ty = state.storage.get(name).map(|(_, ty)| ty)
+            .or_else(|| state.globals.get(name).map(|(_, ty)| ty));
+        if ty.is_some_and(|ty| crate::scalar::fixed_copy_to_runtime(parameter, ty).is_some()) {
+            return Err("fixed Copy owning argument requires a sealed owning receiver".into());
+        }
     }
     Ok(())
 }
@@ -1231,10 +1812,36 @@ fn emit_call<'ctx, 'module>(
             "LLVM callable {qualified} has no callable signature"
         ));
     };
+    reject_unpaired_fixed_copy_argument(state, arguments, parameters)?;
     let values = emit_contextual_arguments(context, state, arguments, parameters, None)?;
     let result = emit_call_values(context, state, &target, values.values)?;
     release_argument_frame_roots(state, values.roots)?;
     Ok(result)
+}
+
+fn emit_local_array_length<'ctx>(
+    context: &'ctx Context,
+    state: &EmitState<'ctx, '_>,
+    arguments: &[ScalarExpression],
+) -> Result<EmitValue<'ctx>, String> {
+    let [ScalarExpression::CheckedAddress { place, .. }] = arguments else {
+        return Err("array_len needs a prepared array owner for this reference".to_owned());
+    };
+    let crate::ScalarPlace::Name { name, .. } = place else {
+        return Err("array_len needs a prepared direct array owner".to_owned());
+    };
+    let (_, ty) = state.storage.get(name).ok_or_else(|| format!("array_len cannot resolve {name}"))?;
+    let value = match ty {
+        ScalarType::Array { length, .. } => context.i64_type().const_int(*length, false),
+        ScalarType::RuntimeArray { .. } => {
+            let slot = *state.runtime_array_lengths.get(name)
+                .ok_or_else(|| format!("array_len cannot resolve the extent slot of {name}"))?;
+            state.builder.build_load(context.i64_type(), slot, "observed_array_extent")
+                .map_err(builder_error)?.into_int_value()
+        }
+        _ => return Err(format!("array_len owner {name} has no array extent")),
+    };
+    Ok(EmitValue::Basic(value.into()))
 }
 
 fn allocation_root_name(place: &crate::ScalarPlace) -> Result<&str, String> {
@@ -1283,6 +1890,105 @@ fn core_effect_owners<'ctx, 'module>(
         }
     }
     Ok(owners.into_values().collect())
+}
+
+fn emit_module_array_effect<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
+    selected: &Option<PreparedCall<'_>>, arguments: &[ScalarExpression],
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<bool, String> {
+    let Some(PreparedCall::Core(operation @ (CoreOperationId::Free | CoreOperationId::Invalidate | CoreOperationId::Rebind))) = selected
+        else { return Ok(false); };
+    let [address @ ScalarExpression::CheckedAddress { place: place @ crate::ScalarPlace::Name { name, .. }, .. }, tail @ ..] = arguments
+        else { return Ok(false); };
+    let initializer = state.initializer_nodes.and_then(|nodes| nodes.module_address_declaration(address)).is_some();
+    let replacement = state.body_call_nodes.is_some_and(|nodes| nodes.is_module_array_replacement_place(place));
+    let callable = replacement || (*operation == CoreOperationId::Rebind
+        && state.body_call_nodes.and_then(|nodes| nodes.module_address_declaration(place)).is_some());
+    if !initializer && !callable {
+        return Ok(false);
+    }
+    let Some((slot, ScalarType::RuntimeArray { .. })) = state.globals.get(name) else { return Ok(false); };
+    let Some(count) = state.globals.runtime_extent(*slot) else { return Ok(false); };
+    let slot = slot.as_pointer_value();
+    if (initializer && !state.storage.get(name).is_some_and(|(current, _)| *current == slot))
+        || (callable && state.storage.get(name).is_some())
+    {
+        return Err("module array effect requires an initialized owning binding".into());
+    }
+    let pointer_type = context.ptr_type(AddressSpace::default());
+    let owned = callable || state.runtime_array_owners.get(name) == Some(&true);
+    let (backing, length) = match (operation, tail) {
+        (CoreOperationId::Free, []) if replacement => {
+            let current = state.builder.build_load(pointer_type, slot, "module_array_owner")
+                .map_err(builder_error)?.into_pointer_value();
+            let absent = state.builder.build_is_null(current, "module_array_release_absent")
+                .map_err(builder_error)?;
+            super::emit_checked_place_guard(context, state, absent,
+                "module_release_unavailable", "module_release_available")?;
+            let release = state.module.get_function(CORE_FREE_SYMBOL)
+                .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
+            state.builder.build_call(release, &[current.into()], "module_array_release")
+                .map_err(builder_error)?;
+            (pointer_type.const_null(), context.i64_type().const_zero())
+        }
+        (CoreOperationId::Free, []) if owned => {
+            state.forget_module_callable_owner(name);
+            super::ownership::release_runtime_array_owner(context, state, name)?;
+            (pointer_type.const_null(), context.i64_type().const_zero())
+        }
+        (CoreOperationId::Invalidate, []) if owned => {
+            state.forget_module_callable_owner(name);
+            state.runtime_array_owners.insert(name.clone(), false);
+            (pointer_type.const_null(), context.i64_type().const_zero())
+        }
+        (CoreOperationId::Rebind, [raw, length]) => {
+            if owned && !replacement {
+                let same_backing = matches!(raw, ScalarExpression::Call { arguments, .. }
+                    if matches!(arguments.as_slice(),
+                        [ScalarExpression::RawAddress { place: crate::ScalarPlace::Name { name: original, .. }, .. }]
+                            if original == name))
+                    && matches!(state.prepared_call(raw)?, Some(PreparedCall::Core(CoreOperationId::PointerCast)));
+                if !same_backing {
+                    return Err("module array rebind may not replace an owner before releasing its backing".into());
+                }
+            }
+            let raw = take_basic(match project {
+                Some(scope) => emit_project_expression(context, state, raw, scope.module, scope.modules)?,
+                None => emit_expression(context, state, raw)?,
+            })?.into_int_value();
+            let length = take_basic(match project {
+                Some(scope) => emit_project_typed_expression(context, state, length, &ScalarType::U64, scope.module, scope.modules)?,
+                None => emit_typed_expression(context, state, length, &ScalarType::U64)?,
+            })?.into_int_value();
+            let pointer = state.builder.build_int_to_ptr(raw, pointer_type, "module_array_rebound")
+                .map_err(builder_error)?;
+            let absent = state.builder.build_is_null(pointer, "module_array_rebind_absent")
+                .map_err(builder_error)?;
+            if replacement {
+                let current = state.builder.build_load(pointer_type, slot, "module_array_before_install")
+                    .map_err(builder_error)?.into_pointer_value();
+                let occupied = state.builder.build_is_not_null(current, "module_array_install_occupied")
+                    .map_err(builder_error)?;
+                super::emit_checked_place_guard(context, state, occupied,
+                    "module_install_occupied", "module_install_available")?;
+            }
+            if callable {
+                super::emit_checked_place_guard(context, state, absent,
+                    "module_rebind_unavailable", "module_rebind_available")?;
+            }
+            let length = state.builder.build_select(absent, context.i64_type().const_zero(), length,
+                "module_array_rebound_extent").map_err(builder_error)?.into_int_value();
+            if initializer {
+                state.runtime_array_owners.insert(name.clone(), true);
+            }
+            (pointer, length)
+        }
+        _ => return Err("module array release and rebind lost their prepared ownership order".into()),
+    };
+    state.builder.build_store(count.as_pointer_value(), length).map_err(builder_error)?;
+    state.builder.build_store(slot, backing).map_err(builder_error)?;
+    Ok(true)
 }
 
 fn finish_fallible_module_object<'ctx, 'module>(
@@ -1340,6 +2046,37 @@ fn emit_core_invalidation<'ctx, 'module>(
         .get(&(span.start, span.end))
         .cloned()
         .ok_or_else(|| "core invalidation lacks a typed CFG event".to_owned())?;
+    if operation == CoreOperationId::Free {
+        if let Some(incoming) = state.checked_retirement.as_ref().and_then(|frame| {
+            frame.release_sites.get(&(span.start, span.end)).and_then(|formal| frame.incoming.get(formal))
+        }).copied() {
+            match arguments {
+                [ScalarExpression::Name { .. }] => (),
+                [expression @ ScalarExpression::CheckedAddress { .. }] => {
+                    let address = match project {
+                        Some(scope) => emit_project_expression(context, state, expression, scope.module, scope.modules)?,
+                        None => emit_expression(context, state, expression)?,
+                    };
+                    if !matches!(address, EmitValue::Basic(BasicValueEnum::IntValue(_))) {
+                        return Err("checked projection lost its address at the formal release site".into());
+                    }
+                }
+                _ => return Err("prepared checked-release operation changed its formal occurrence".into()),
+            }
+            super::checked_retirement::retire_incoming_owner(context, state, incoming)?;
+            return Ok(EmitValue::Unit);
+        }
+    }
+    if operation == CoreOperationId::Free && super::aggregate_transfer::retire_nominal_formal(
+        context, state, span, arguments, &candidates)?
+    {
+        return Ok(EmitValue::Unit);
+    }
+    if operation == CoreOperationId::Free
+        && ownership::release_guarded_owner_at(context, state, span, arguments, &candidates)?
+    {
+        return Ok(EmitValue::Unit);
+    }
     let address = take_basic(match project {
         Some(scope) => {
             emit_project_expression(context, state, &arguments[0], scope.module, scope.modules)?
@@ -1403,6 +2140,23 @@ fn emit_core_invalidation<'ctx, 'module>(
         if !matches!(inputs, InvalidationInputs::Free) || arguments.len() != 1 {
             return Err("inconsistent checked core.free inputs".to_owned());
         }
+        let bindings: BTreeSet<_> = candidates.iter().map(|candidate| &candidate.place.binding).collect();
+        if bindings.len() > 1 && state.checked_retirement.as_ref().is_some_and(|frame|
+            frame.local_release_sites.contains(&(span.start, span.end)))
+        {
+            let owners: BTreeSet<_> = bindings.iter().map(|binding| {
+                let span = binding.declaration_span;
+                (span.start, span.end)
+            }).collect();
+            if owners.len() == bindings.len() {
+                let actual = EmitValue::Basic(address.into());
+                if let Some(receipt) = super::checked_retirement::selected_owner_argument(state, &actual, &owners) {
+                    let owner = super::checked_retirement::open_owner_sidecar(context, state.builder, receipt.into())?;
+                    super::checked_retirement::retire_incoming_owner(context, state, owner)?;
+                    return Ok(EmitValue::Unit);
+                }
+            }
+        }
         if let [ScalarExpression::Name { name, .. }] = arguments {
             if let Some(owner) = state.automatic_return_result_owners.get(name) {
                 let aggregate = owner.aggregate_type.clone();
@@ -1442,8 +2196,8 @@ fn emit_core_invalidation<'ctx, 'module>(
                 };
                 if let Some((global, ty)) = storage {
                     let anchor = global.as_pointer_value();
-                    if state.globals.2.contains(&anchor) || state.project_names.is_some_and(|names|
-                        names.scopes.iter().any(|scope| scope.globals.2.contains(&anchor)))
+                    if state.globals.is_nominal_indirect(&anchor) || state.project_names.is_some_and(|names|
+                        names.scopes.iter().any(|scope| scope.globals.is_nominal_indirect(&anchor)))
                     {
                         ownership::finish_module_nominal(context, state, global, &ty)?;
                         return Ok(EmitValue::Unit);
@@ -1469,6 +2223,11 @@ fn emit_core_invalidation<'ctx, 'module>(
             runtime_array::drop_inline_owners(context, state, address, &ty)?;
             return Ok(EmitValue::Unit);
         }
+        declare_core_runtime(context, state.module);
+        let deallocator = state
+            .module
+            .get_function(CORE_FREE_SYMBOL)
+            .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
         let owners = core_effect_owners(context, state, address, &candidates, project)?;
         let multiple = owners.len() > 1;
         for (name, selected) in owners {
@@ -1737,18 +2496,7 @@ fn emit_core_alloc_values<'ctx, 'module>(
     size: BasicValueEnum<'ctx>,
     alignment: BasicValueEnum<'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
-    let allocator = state
-        .module
-        .get_function(CORE_ALLOC_SYMBOL)
-        .ok_or_else(|| "core allocation runtime declaration is missing".to_owned())?;
-    let pointer = state
-        .builder
-        .build_call(allocator, &[size.into(), alignment.into()], "allocation")
-        .map_err(builder_error)?
-        .try_as_basic_value()
-        .basic()
-        .ok_or_else(|| "core allocation runtime returned no pointer".to_owned())?
-        .into_pointer_value();
+    let pointer = super::ownership::emit_standard_allocation_call(state, size, alignment)?;
     Ok(EmitValue::Basic(pointer.into()))
 }
 
@@ -1844,7 +2592,7 @@ fn emit_core_array_len<'ctx, 'module>(
         None => emit_expression(context, state, reference)?,
     })?.into_pointer_value();
     if !matches!(reference, ScalarExpression::CheckedAddress { .. }) {
-        emit_checked_access_call(state, CHECKED_NON_NULL, &[address.into()], &[address.get_type().into()])?;
+        emit_authored_std_guard(state, CHECKED_NON_NULL, &[address.into()], &[address.get_type().into()])?;
     }
     let extent = match target {
         ScalarType::Array { length, .. } => context.i64_type().const_int(length, false),
@@ -1877,6 +2625,14 @@ fn emit_core_system_panic<'ctx, 'module>(
         .build_call(panic, &[], "system_panic")
         .map_err(builder_error)?;
     Ok(EmitValue::Unit)
+}
+
+pub(super) fn emit_terminal_system_panic<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
+) -> Result<(), String> {
+    emit_core_system_panic(context, state, &[])?;
+    state.builder.build_unreachable().map_err(builder_error)?;
+    Ok(())
 }
 
 fn emit_int_conversion<'ctx, 'module>(
@@ -3017,18 +3773,47 @@ fn emit_private_scalar_value_call<'ctx>(
 }
 
 fn emit_call_values<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
+    name: &str, values: Vec<EmitValue<'ctx>>,
+) -> Result<EmitValue<'ctx>, String> {
+    emit_call_values_with_context(context, state, name, values, None)
+}
+
+fn emit_call_values_with_context<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     name: &str,
     values: Vec<EmitValue<'ctx>>,
+    contextual_pointer: Option<PointerValue<'ctx>>,
+) -> Result<EmitValue<'ctx>, String> {
+    emit_call_values_with_sidecars(context, state, name, values, None, contextual_pointer)
+}
+
+fn emit_call_values_with_extent<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    name: &str,
+    values: Vec<EmitValue<'ctx>>,
+    extent: Option<PointerValue<'ctx>>,
+) -> Result<EmitValue<'ctx>, String> {
+    emit_call_values_with_sidecars(context, state, name, values, extent, None)
+}
+
+fn emit_call_values_with_sidecars<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    name: &str,
+    values: Vec<EmitValue<'ctx>>,
+    extent: Option<PointerValue<'ctx>>,
+    contextual_pointer: Option<PointerValue<'ctx>>,
 ) -> Result<EmitValue<'ctx>, String> {
     let function = *state
         .functions
         .get(name)
         .ok_or_else(|| format!("unknown LLVM callable {name}"))?;
-    if function.get_linkage() == Linkage::Internal {
+    if function.get_linkage() == Linkage::Internal && contextual_pointer.is_none() {
         return Err(format!(
-            "closed aggregate callable {name} requires its bound transfer"
+            "internal callable {name} requires its bound transfer"
         ));
     }
     let mut arguments = values
@@ -3046,7 +3831,23 @@ fn emit_call_values<'ctx, 'module>(
     else {
         return Err(format!("LLVM callable {name} has no callable signature"));
     };
-    let owner_outputs = if function.count_params() as usize > parameters.len() {
+    let ordinary_extent = state.globals.returned_extent(name).is_some();
+    if ordinary_extent {
+        let destination = extent.unwrap_or_else(|| context.ptr_type(AddressSpace::default()).const_null());
+        arguments.push(destination.into());
+    } else if extent.is_some() {
+        return Err("unexpected module array extent destination".into());
+    }
+    let owner_outputs = if let Some(pointer) = contextual_pointer {
+        if ordinary_extent || function.get_linkage() != Linkage::Internal || function.count_params() as usize != parameters.len() + 1
+            || state.dynamic_owner_outputs.get(name).is_some_and(|outputs| !outputs.is_empty())
+            || !matches!(function.get_nth_param(parameters.len() as u32), Some(BasicValueEnum::PointerValue(_)))
+        {
+            return Err("contextual pointer does not match a scalar ABI".into());
+        }
+        arguments.push(pointer.into());
+        &BTreeSet::new()
+    } else if function.count_params() as usize > parameters.len() + usize::from(ordinary_extent) {
         state
             .dynamic_owner_outputs
             .get(name)
@@ -3055,6 +3856,9 @@ fn emit_call_values<'ctx, 'module>(
     } else {
         &BTreeSet::new()
     };
+    if function.count_params() as usize != arguments.len() + owner_outputs.len() {
+        return Err("call sidecar count does not match prepared arguments".into());
+    }
     let owner_slots = stage_checked_return_sidecars(context, state, owner_outputs, &mut arguments)?;
     let call = state
         .builder
@@ -3306,6 +4110,211 @@ fn checked_float_type<'a>(
         })
 }
 
+pub(super) fn emit_fallible_numeric_to<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
+    expression: &ScalarExpression, payload: &ScalarType, path: ExpressionPath<'_>,
+    failure: inkwell::basic_block::BasicBlock<'ctx>,
+) -> Result<(BasicValueEnum<'ctx>, Vec<inkwell::basic_block::BasicBlock<'ctx>>), String> {
+    use inkwell::basic_block::BasicBlock;
+    enum Step<'ctx, 'ast> {
+        Emit(&'ast ScalarExpression, &'ast ScalarType),
+        Binary(&'ast BinaryOperator, &'ast ScalarType),
+        Unary(&'ast crate::scalar::UnaryOperator),
+        Call(&'ast ScalarExpression, usize),
+        BeginShort { rhs: &'ast ScalarExpression, is_and: bool },
+        EndShort { skipped: BasicBlock<'ctx>, join: BasicBlock<'ctx>, is_and: bool },
+        BeginIf { left: &'ast ScalarExpression, right: &'ast ScalarExpression, ty: &'ast ScalarType },
+        BeginElse { value: &'ast ScalarExpression, ty: &'ast ScalarType, block: BasicBlock<'ctx>, join: BasicBlock<'ctx> },
+        EndElse { then_value: BasicValueEnum<'ctx>, then_end: BasicBlock<'ctx>, join: BasicBlock<'ctx> },
+    }
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("missing fallible expression function")?;
+    let mut absent = Vec::new();
+    let take_present = |state: &mut EmitState<'ctx, '_>, tagged: inkwell::values::StructValue<'ctx>,
+        ty: &ScalarType, absent: &mut Vec<BasicBlock<'ctx>>| -> Result<EmitValue<'ctx>, String> {
+        let pair = aggregate_transfer::fallible_allocation_result_type(context, ty)?;
+        if tagged.get_type() != pair { return Err("invalid sealed fallible numeric payload".into()); }
+        let test = state.builder.get_insert_block().ok_or("missing fallible operand test block")?;
+        let present = context.append_basic_block(function, "fallible.binary_present");
+        let succeeded = state.builder.build_extract_value(tagged, 0, "fallible.operand_succeeded")
+            .map_err(builder_error)?.into_int_value();
+        state.builder.build_conditional_branch(succeeded, present, failure).map_err(builder_error)?;
+        absent.push(test);
+        state.builder.position_at_end(present);
+        let value = state.builder.build_extract_value(tagged, 1, "fallible.operand_payload")
+            .map_err(builder_error)?;
+        Ok(EmitValue::Basic(value))
+    };
+    let mut values = Vec::new();
+    let mut stack = vec![Step::Emit(expression, payload)];
+    while let Some(step) = stack.pop() {
+        let (node, ty) = match step {
+            Step::Emit(node, ty) => (node, ty),
+            Step::Binary(operator, ty) => {
+                let right = values.pop().ok_or("missing fallible binary right operand")?;
+                let left = values.pop().ok_or("missing fallible binary left operand")?;
+                values.push(emit_binary_values(state, operator, left, right, *ty == ScalarType::U64)?);
+                continue;
+            }
+            Step::Unary(operator) => {
+                let value = take_basic(values.pop().ok_or("missing fallible unary operand")?)?;
+                values.push(emit_unary_value(state, operator, value)?);
+                continue;
+            }
+            Step::Call(call, arity) => {
+                let keep = values.len().checked_sub(arity).ok_or("missing sealed staged call arguments")?;
+                let arguments = values.split_off(keep);
+                let Some(PreparedCall::Symbol(target)) = state.prepared_call(call)? else {
+                    return Err("missing sealed direct staged call target".into());
+                };
+                if !arguments.iter().all(|argument|
+                    matches!(argument, EmitValue::Basic(BasicValueEnum::IntValue(value))
+                        if value.get_type() == context.i64_type()))
+                { return Err("invalid sealed staged call arguments".into()); }
+                let value = if aggregate_transfer::fallible_allocation_call_at(state, call) {
+                    let tagged = emit_sealed_allocation_call_values(context, state, &target, &arguments)?;
+                    take_present(state, tagged, &ScalarType::U64, &mut absent)?
+                } else {
+                    let callee = state.functions.get(target.as_ref()).ok_or("missing exact ordinary staged call")?;
+                    let types = vec![context.i64_type().into(); arity];
+                    if callee.get_type() != context.i64_type().fn_type(&types, false) {
+                        return Err("invalid sealed ordinary staged call ABI".into());
+                    }
+                    emit_call_values(context, state, &target, arguments)?
+                };
+                values.push(value);
+                continue;
+            }
+            Step::BeginShort { rhs, is_and } => {
+                let condition = take_basic(values.pop().ok_or("missing short-circuit left operand")?)?.into_int_value();
+                let skipped = state.builder.get_insert_block().ok_or("missing short-circuit left block")?;
+                let rhs_block = context.append_basic_block(function, "short_circuit.rhs");
+                let join = context.append_basic_block(function, "short_circuit.merge");
+                let (yes, no) = if is_and { (rhs_block, join) } else { (join, rhs_block) };
+                state.builder.build_conditional_branch(condition, yes, no).map_err(builder_error)?;
+                state.builder.position_at_end(rhs_block);
+                stack.push(Step::EndShort { skipped, join, is_and });
+                stack.push(Step::Emit(rhs, &ScalarType::Bool));
+                continue;
+            }
+            Step::EndShort { skipped, join, is_and } => {
+                let rhs = take_basic(values.pop().ok_or("missing short-circuit right operand")?)?.into_int_value();
+                let rhs_end = state.builder.get_insert_block().ok_or("missing short-circuit right block")?;
+                state.builder.build_unconditional_branch(join).map_err(builder_error)?;
+                state.builder.position_at_end(join);
+                let phi = state.builder.build_phi(context.bool_type(), "short_circuit.value").map_err(builder_error)?;
+                let skip_value = context.bool_type().const_int(u64::from(!is_and), false);
+                phi.add_incoming(&[(&skip_value, skipped), (&rhs, rhs_end)]);
+                values.push(EmitValue::Basic(phi.as_basic_value()));
+                continue;
+            }
+            Step::BeginIf { left, right, ty } => {
+                let condition = take_basic(values.pop().ok_or("missing fallible if predicate")?)?.into_int_value();
+                let then_block = context.append_basic_block(function, "if.then");
+                let else_block = context.append_basic_block(function, "if.else");
+                let join = context.append_basic_block(function, "if.merge");
+                state.builder.build_conditional_branch(condition, then_block, else_block).map_err(builder_error)?;
+                state.builder.position_at_end(then_block);
+                stack.push(Step::BeginElse { value: right, ty, block: else_block, join });
+                stack.push(Step::Emit(left, ty));
+                continue;
+            }
+            Step::BeginElse { value, ty, block, join } => {
+                let then_value = take_basic(values.pop().ok_or("missing fallible then value")?)?;
+                let then_end = state.builder.get_insert_block().ok_or("missing fallible then block")?;
+                state.builder.build_unconditional_branch(join).map_err(builder_error)?;
+                state.builder.position_at_end(block);
+                stack.push(Step::EndElse { then_value, then_end, join });
+                stack.push(Step::Emit(value, ty));
+                continue;
+            }
+            Step::EndElse { then_value, then_end, join } => {
+                let else_value = take_basic(values.pop().ok_or("missing fallible else value")?)?;
+                let else_end = state.builder.get_insert_block().ok_or("missing fallible else block")?;
+                state.builder.build_unconditional_branch(join).map_err(builder_error)?;
+                state.builder.position_at_end(join);
+                if then_value.get_type() != else_value.get_type() {
+                    return Err("sealed fallible conditional has divergent payload types".into());
+                }
+                let phi = state.builder.build_phi(then_value.get_type(), "fallible.selected_payload")
+                    .map_err(builder_error)?;
+                phi.add_incoming(&[(&then_value, then_end), (&else_value, else_end)]);
+                values.push(EmitValue::Basic(phi.as_basic_value()));
+                continue;
+            }
+        };
+        match node {
+            ScalarExpression::Unary { operator, operand, .. }
+                if crate::scalar::fallible_total_unary_bound(ty, operator).is_some() =>
+            {
+                stack.push(Step::Unary(operator));
+                stack.push(Step::Emit(operand, ty));
+            }
+            ScalarExpression::Binary { operator: operator @ (BinaryOperator::And | BinaryOperator::Or), left, right, .. } => {
+                stack.push(Step::BeginShort { rhs: right, is_and: *operator == BinaryOperator::And });
+                stack.push(Step::Emit(left, &ScalarType::Bool));
+            }
+            ScalarExpression::Binary { operator, left, right, .. } => {
+                stack.push(Step::Binary(operator, ty));
+                stack.push(Step::Emit(right, ty));
+                stack.push(Step::Emit(left, ty));
+            }
+            ScalarExpression::If { condition, then_branch, else_branch, .. } => {
+                let [ScalarBlockItem::Expression(then_value)] = then_branch.items.as_slice()
+                    else { return Err("missing sealed fallible then expression".into()); };
+                let [ScalarBlockItem::Expression(else_value)] = else_branch.items.as_slice()
+                    else { return Err("missing sealed fallible else expression".into()); };
+                stack.push(Step::BeginIf { left: then_value, right: else_value, ty });
+                stack.push(Step::Emit(condition, &ScalarType::Bool));
+            }
+            ScalarExpression::Call { arguments, .. } if state.body_call_nodes.is_some_and(|nodes|
+                nodes.prepared_call_has_callful_arguments(node)) => {
+                    if *ty != ScalarType::U64 { return Err("invalid sealed staged call result type".into()); }
+                    stack.push(Step::Call(node, arguments.len()));
+                    for argument in arguments.iter().rev() { stack.push(Step::Emit(argument, &ScalarType::U64)); }
+                }
+            ScalarExpression::Call { .. } if aggregate_transfer::fallible_allocation_call_at(state, node) => {
+                let BasicValueEnum::StructValue(result) = take_basic(path.emit(context, state, node)?)? else {
+                    return Err("missing sealed fallible operand result".into());
+                };
+                values.push(take_present(state, result, ty, &mut absent)?);
+            }
+            ScalarExpression::Integer { .. } | ScalarExpression::Boolean { .. } | ScalarExpression::Name { .. } | ScalarExpression::Call { .. } =>
+                values.push(emit_contextual_numeric(context, state, node, ty, path)?),
+            _ => return Err("invalid sealed fallible expression node".into()),
+        }
+    }
+    if values.len() != 1 || absent.is_empty() { return Err("invalid sealed fallible expression result".into()); }
+    Ok((take_basic(values.pop().expect("one sealed fallible expression output"))?, absent))
+}
+
+fn emit_fallible_numeric<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
+    expression: &ScalarExpression, payload: &ScalarType, path: ExpressionPath<'_>, ordinary: bool,
+) -> Result<EmitValue<'ctx>, String> {
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("missing fallible expression function")?;
+    let merge = context.append_basic_block(function,
+        if ordinary { "ordinary.allocation_absent" } else { "fallible.binary_merge" });
+    let (value, absent) = emit_fallible_numeric_to(context, state, expression, payload, path, merge)?;
+    if ordinary {
+        let success = state.builder.get_insert_block().ok_or("missing ordinary expression success block")?;
+        state.builder.position_at_end(merge);
+        emit_terminal_system_panic(context, state)?;
+        state.builder.position_at_end(success);
+        return Ok(EmitValue::Basic(value));
+    }
+    let computed = aggregate_transfer::present_fallible_allocation_result(context, state, value, payload)?;
+    let computed_end = state.builder.get_insert_block().ok_or("missing fallible expression present block")?;
+    state.builder.build_unconditional_branch(merge).map_err(builder_error)?;
+    state.builder.position_at_end(merge);
+    let phi = state.builder.build_phi(computed.get_type(), "fallible.binary_result").map_err(builder_error)?;
+    let zero = computed.get_type().const_zero();
+    for test in absent { phi.add_incoming(&[(&zero, test)]); }
+    phi.add_incoming(&[(&computed, computed_end)]);
+    Ok(EmitValue::Basic(phi.as_basic_value()))
+}
+
 fn emit_checked_integer_mode<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
@@ -3355,6 +4364,10 @@ pub(super) fn emit_contextual_numeric<'ctx, 'module>(
     expected: &ScalarType,
     path: ExpressionPath<'_>,
 ) -> Result<EmitValue<'ctx>, String> {
+    let ordinary = aggregate_transfer::ordinary_fallible_allocation_expression_at(state, expression);
+    if ordinary || aggregate_transfer::fallible_allocation_expression_at(state, expression) {
+        return emit_fallible_numeric(context, state, expression, expected, path, ordinary);
+    }
     let float = matches!(expected, ScalarType::F32 | ScalarType::F64);
     let integer = !float && integer_width(expected).is_some();
     if let ScalarExpression::Binary { operator, left, right, .. } = expression {
@@ -3384,7 +4397,7 @@ pub(super) fn emit_contextual_numeric<'ctx, 'module>(
         ScalarExpression::Binary { operator, left, right, .. }
             if (float || integer) && matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract
                 | BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Remainder)
-                || integer && matches!(operator, BinaryOperator::BitAnd | BinaryOperator::BitOr
+                || integer && matches!(operator, BinaryOperator::IntegerMode(IntegerArithmeticKind::Add, IntegerArithmeticMode::Wrapping) | BinaryOperator::BitAnd | BinaryOperator::BitOr
                     | BinaryOperator::BitXor | BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight) =>
         {
             let left = emit_contextual_numeric(context, state, left, expected, path)?;
@@ -3395,7 +4408,7 @@ pub(super) fn emit_contextual_numeric<'ctx, 'module>(
         }
         ScalarExpression::If { condition, then_branch, else_branch, .. } => {
             let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
-            emit_if_value(context, state, condition, then_branch, else_branch, |state, block| {
+            emit_if_value(context, state, condition, then_branch, else_branch, expression, |state, block| {
                 path.emit_block(context, state, block, BlockEmission::ContextualNumeric(expected))
             })
         }
@@ -3709,54 +4722,50 @@ pub(super) fn emit_binary_values<'ctx, 'module>(
     }
     let left = left.into_int_value();
     let right = right.into_int_value();
+    Ok(EmitValue::Basic(emit_integer_binary(state.builder, operator, left, right, unsigned)?.into()))
+}
+
+pub(super) fn emit_integer_binary<'ctx>(
+    builder: &Builder<'ctx>, operator: &BinaryOperator,
+    left: inkwell::values::IntValue<'ctx>, right: inkwell::values::IntValue<'ctx>, unsigned: bool,
+) -> Result<inkwell::values::IntValue<'ctx>, String> {
     let value = match operator {
-        BinaryOperator::Add => state
-            .builder
+        // LLVM integer add without no-wrap flags is arithmetic modulo
+        // the bit width. Leave the ordinary addition lowering unchanged.
+        BinaryOperator::Add | BinaryOperator::IntegerMode(IntegerArithmeticKind::Add, IntegerArithmeticMode::Wrapping) => builder
             .build_int_add(left, right, "add")
-            .map_err(builder_error)?
-            .into(),
-        BinaryOperator::Subtract => state
-            .builder
+            .map_err(builder_error)?,
+        BinaryOperator::Subtract => builder
             .build_int_sub(left, right, "sub")
-            .map_err(builder_error)?
-            .into(),
-        BinaryOperator::Multiply => state
-            .builder
+            .map_err(builder_error)?,
+        BinaryOperator::Multiply => builder
             .build_int_mul(left, right, "mul")
-            .map_err(builder_error)?
-            .into(),
+            .map_err(builder_error)?,
         BinaryOperator::Divide => if unsigned {
-            state.builder.build_int_unsigned_div(left, right, "div")
+            builder.build_int_unsigned_div(left, right, "div")
         } else {
-            state.builder.build_int_signed_div(left, right, "div")
+            builder.build_int_signed_div(left, right, "div")
         }
-        .map_err(builder_error)?
-        .into(),
+        .map_err(builder_error)?,
         BinaryOperator::IntegerMode(..) => {
             return Err("integer arithmetic mode was not lowered through std".into());
         }
         BinaryOperator::Remainder => if unsigned {
-            state.builder.build_int_unsigned_rem(left, right, "rem")
+            builder.build_int_unsigned_rem(left, right, "rem")
         } else {
-            state.builder.build_int_signed_rem(left, right, "rem")
+            builder.build_int_signed_rem(left, right, "rem")
         }
-        .map_err(builder_error)?
-        .into(),
+        .map_err(builder_error)?,
         BinaryOperator::And | BinaryOperator::Or => {
             return Err("short-circuit operators require expression lowering".to_owned())
         }
-        BinaryOperator::Equal => state
-            .builder
+        BinaryOperator::Equal => builder
             .build_int_compare(IntPredicate::EQ, left, right, "eq")
-            .map_err(builder_error)?
-            .into(),
-        BinaryOperator::NotEqual => state
-            .builder
+            .map_err(builder_error)?,
+        BinaryOperator::NotEqual => builder
             .build_int_compare(IntPredicate::NE, left, right, "ne")
-            .map_err(builder_error)?
-            .into(),
-        BinaryOperator::Less => state
-            .builder
+            .map_err(builder_error)?,
+        BinaryOperator::Less => builder
             .build_int_compare(
                 if unsigned {
                     IntPredicate::ULT
@@ -3767,10 +4776,8 @@ pub(super) fn emit_binary_values<'ctx, 'module>(
                 right,
                 "lt",
             )
-            .map_err(builder_error)?
-            .into(),
-        BinaryOperator::LessEqual => state
-            .builder
+            .map_err(builder_error)?,
+        BinaryOperator::LessEqual => builder
             .build_int_compare(
                 if unsigned {
                     IntPredicate::ULE
@@ -3781,10 +4788,8 @@ pub(super) fn emit_binary_values<'ctx, 'module>(
                 right,
                 "le",
             )
-            .map_err(builder_error)?
-            .into(),
-        BinaryOperator::Greater => state
-            .builder
+            .map_err(builder_error)?,
+        BinaryOperator::Greater => builder
             .build_int_compare(
                 if unsigned {
                     IntPredicate::UGT
@@ -3795,10 +4800,8 @@ pub(super) fn emit_binary_values<'ctx, 'module>(
                 right,
                 "gt",
             )
-            .map_err(builder_error)?
-            .into(),
-        BinaryOperator::GreaterEqual => state
-            .builder
+            .map_err(builder_error)?,
+        BinaryOperator::GreaterEqual => builder
             .build_int_compare(
                 if unsigned {
                     IntPredicate::UGE
@@ -3809,35 +4812,24 @@ pub(super) fn emit_binary_values<'ctx, 'module>(
                 right,
                 "ge",
             )
-            .map_err(builder_error)?
-            .into(),
-        BinaryOperator::BitAnd => state
-            .builder
+            .map_err(builder_error)?,
+        BinaryOperator::BitAnd => builder
             .build_and(left, right, "and")
-            .map_err(builder_error)?
-            .into(),
-        BinaryOperator::BitOr => state
-            .builder
+            .map_err(builder_error)?,
+        BinaryOperator::BitOr => builder
             .build_or(left, right, "or")
-            .map_err(builder_error)?
-            .into(),
-        BinaryOperator::BitXor => state
-            .builder
+            .map_err(builder_error)?,
+        BinaryOperator::BitXor => builder
             .build_xor(left, right, "xor")
-            .map_err(builder_error)?
-            .into(),
-        BinaryOperator::ShiftLeft => state
-            .builder
+            .map_err(builder_error)?,
+        BinaryOperator::ShiftLeft => builder
             .build_left_shift(left, right, "shl")
-            .map_err(builder_error)?
-            .into(),
-        BinaryOperator::ShiftRight => state
-            .builder
+            .map_err(builder_error)?,
+        BinaryOperator::ShiftRight => builder
             .build_right_shift(left, right, !unsigned, "shr")
-            .map_err(builder_error)?
-            .into(),
+            .map_err(builder_error)?,
     };
-    Ok(EmitValue::Basic(value))
+    Ok(value)
 }
 
 pub(super) fn emit_unary_value<'ctx, 'module>(
@@ -3882,7 +4874,7 @@ fn emit_ordered_branch<'ctx, 'module>(
 ) -> Result<EmitValue<'ctx>, String> {
     if let ScalarExpression::If { condition, then_branch, else_branch, .. } = expression {
         let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
-        return emit_if_value(context, state, condition, then_branch, else_branch, emit_arm);
+        return emit_if_value(context, state, condition, then_branch, else_branch, expression, emit_arm);
     }
     let ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } = expression else {
         unreachable!("expected an ordered match expression");
@@ -3989,7 +4981,7 @@ fn emit_match_value<'ctx, 'module>(
         .then(|| raw.into_pointer_value());
     if borrowed {
         let address = place.ok_or("borrowed match has no addressable enum")?;
-        emit_checked_access_call(state, CHECKED_NON_NULL, &[address.into()], &[address.get_type().into()])?;
+        emit_authored_std_guard(state, CHECKED_NON_NULL, &[address.into()], &[address.get_type().into()])?;
     }
     let tag = match place {
         Some(place) => state.builder.build_load(context.i32_type(), place, "match.tag")
@@ -4098,23 +5090,27 @@ fn emit_match_value<'ctx, 'module>(
 fn emit_if<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
     condition: &ScalarExpression,
     then_branch: &ScalarBlock,
     else_branch: &ScalarBlock,
 ) -> Result<EmitValue<'ctx>, String> {
     let condition = take_basic(emit_expression(context, state, condition)?)?.into_int_value();
-    emit_if_value(
+    emit_if_value_with_route(
         context,
         state,
         condition,
         then_branch,
         else_branch,
+        expression,
+        true,
         |state, block| emit_block(context, state, block),
     )
 }
 fn emit_project_if<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
     condition: EmitValue<'ctx>,
     then_branch: &ScalarBlock,
     else_branch: &ScalarBlock,
@@ -4122,12 +5118,14 @@ fn emit_project_if<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     let condition = take_basic(condition)?.into_int_value();
-    emit_if_value(
+    emit_if_value_with_route(
         context,
         state,
         condition,
         then_branch,
         else_branch,
+        expression,
+        true,
         |state, block| emit_project_block(context, state, block, module, modules),
     )
 }
@@ -4135,15 +5133,16 @@ fn emit_project_if<'ctx, 'module>(
 fn emit_unit_if<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
     condition: &ScalarExpression,
     then_branch: &ScalarBlock,
 ) -> Result<EmitValue<'ctx>, String> {
     let condition = take_basic(emit_expression(context, state, condition)?)?.into_int_value();
-    let function = state
+    let bypass = state
         .builder
         .get_insert_block()
-        .ok_or_else(|| "missing insertion block".to_owned())?
-        .get_parent()
+        .ok_or_else(|| "missing insertion block".to_owned())?;
+    let function = bypass.get_parent()
         .ok_or_else(|| "missing function".to_owned())?;
     let then_block = context.append_basic_block(function, "if.then");
     let merge = context.append_basic_block(function, "if.merge");
@@ -4152,29 +5151,59 @@ fn emit_unit_if<'ctx, 'module>(
         .build_conditional_branch(condition, then_block, merge)
         .map_err(builder_error)?;
     state.builder.position_at_end(then_block);
+    let enrolled = aggregate_transfer::begin_literal_array_unit(
+        state, expression, then_branch, None, crate::scalar::ArrayWriterSide::Then,
+    )?;
+    let bypass_module_owners = module_owners_at_join(state);
+    let bypass_unit_targets = module_callable_targets_at_join(state);
     emit_block(context, state, then_branch)?;
+    join_module_callable_targets(state, bypass_unit_targets);
+    join_module_array_owners(state, bypass_module_owners);
+    let then_end = state.builder.get_insert_block().ok_or_else(|| "missing if arm terminal".to_owned())?;
     state
         .builder
         .build_unconditional_branch(merge)
         .map_err(builder_error)?;
     state.builder.position_at_end(merge);
+    aggregate_transfer::finish_conditional_receipts(context, state, expression, then_end, bypass)?;
+    aggregate_transfer::finish_literal_array_unit(state, enrolled)?;
     Ok(EmitValue::Unit)
 }
 
 fn emit_project_unit_if<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
+    expression: &ScalarExpression,
     condition: EmitValue<'ctx>,
     then_branch: &ScalarBlock,
     module: &ScalarModule,
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     let condition = take_basic(condition)?.into_int_value();
-    let function = state
+    // The complete Unit arm is one discarded index observation. For an
+    // exactly false condition no allocation, call, selector or bounds
+    // check executes, including when its formal has no runtime descriptor.
+    // Leave prepared ownership cohorts on their ordinary receipt path.
+    let only_unreachable_index = condition.get_zero_extended_constant() == Some(0)
+        && state.projected_owner.is_none()
+        && then_branch.final_output_values.is_empty()
+        && matches!(then_branch.items.as_slice(),
+            [crate::ScalarBlockItem::Expression(ScalarExpression::IndexedRead { place, .. })]
+                if matches!(place, crate::ScalarPlace::Index { base, .. }
+                    if matches!(base.as_ref(), crate::ScalarPlace::Name { .. })))
+        && state.aggregate.as_ref().is_none_or(|aggregate| {
+            let plan = aggregate.plan();
+            plan.ordinary_indexed.is_none() && plan.terminal_indexed.is_none()
+                && plan.conditional_guard_count == 0
+                && plan.literal_array.is_none()
+                && plan.private_runtime_reads.is_empty()
+        });
+    if only_unreachable_index { return Ok(EmitValue::Unit); }
+    let bypass = state
         .builder
         .get_insert_block()
-        .ok_or_else(|| "missing insertion block".to_owned())?
-        .get_parent()
+        .ok_or_else(|| "missing insertion block".to_owned())?;
+    let function = bypass.get_parent()
         .ok_or_else(|| "missing function".to_owned())?;
     let then_block = context.append_basic_block(function, "if.then");
     let merge = context.append_basic_block(function, "if.merge");
@@ -4182,13 +5211,25 @@ fn emit_project_unit_if<'ctx, 'module>(
         .builder
         .build_conditional_branch(condition, then_block, merge)
         .map_err(builder_error)?;
+    let incoming_projected = super::projected_owner::branch_owners(state);
     state.builder.position_at_end(then_block);
+    let enrolled = aggregate_transfer::begin_literal_array_unit(
+        state, expression, then_branch, None, crate::scalar::ArrayWriterSide::Then,
+    )?;
+    let bypass_module_owners = module_owners_at_join(state);
+    let bypass_unit_targets = module_callable_targets_at_join(state);
     emit_project_block(context, state, then_branch, module, modules)?;
+    join_module_callable_targets(state, bypass_unit_targets);
+    join_module_array_owners(state, bypass_module_owners);
+    let then_end = state.builder.get_insert_block().ok_or_else(|| "missing if arm terminal".to_owned())?;
     state
         .builder
         .build_unconditional_branch(merge)
         .map_err(builder_error)?;
+    super::projected_owner::join_arms(state, expression, incoming_projected)?;
     state.builder.position_at_end(merge);
+    aggregate_transfer::finish_conditional_receipts(context, state, expression, then_end, bypass)?;
+    aggregate_transfer::finish_literal_array_unit(state, enrolled)?;
     Ok(EmitValue::Unit)
 }
 
@@ -4198,6 +5239,70 @@ pub(super) fn emit_if_value<'ctx, 'module, F>(
     condition: inkwell::values::IntValue<'ctx>,
     then_branch: &ScalarBlock,
     else_branch: &ScalarBlock,
+    expression: &ScalarExpression,
+    emit: F,
+) -> Result<EmitValue<'ctx>, String>
+where
+    F: Fn(&mut EmitState<'ctx, 'module>, &ScalarBlock) -> Result<EmitValue<'ctx>, String>,
+{
+    emit_if_value_with_route(context, state, condition, then_branch, else_branch, expression, false, emit)
+}
+
+fn module_owners_at_join<'module>(state: &EmitState<'_, 'module>) -> Vec<(&'module str, bool)> {
+    if state.initializer_nodes.is_none() || state.globals.1.is_empty() {
+        return Vec::new();
+    }
+    state.globals.0.iter().filter_map(|(&name, (slot, _))| {
+        state.globals.runtime_extent(*slot)?;
+        Some((name, *state.runtime_array_owners.get(name)?))
+    }).collect()
+}
+
+fn join_module_array_owners(state: &mut EmitState<'_, '_>, other: Vec<(&str, bool)>) {
+    for (name, owned) in other {
+        if let Some(current) = state.runtime_array_owners.get_mut(name) {
+            *current &= owned;
+        }
+    }
+}
+
+fn module_callable_targets_at_join(state: &EmitState<'_, '_>) -> ModuleCallableSelections {
+    let mut selected = state.module_callable_selections.clone();
+    let Some(nodes) = state.initializer_nodes else { return selected; };
+    let available: BTreeSet<_> = module_owners_at_join(state).into_iter()
+        .filter_map(|(name, owned)| (owned && state.module_replacement_owner_available(name))
+            .then(|| name.to_owned())).collect();
+    for (alias, targets) in &mut selected {
+        if &alias.source != nodes.source() { continue; }
+        for owners in targets.values_mut() {
+            owners.extend(available.iter().cloned());
+        }
+    }
+    selected
+}
+
+fn join_module_callable_targets(state: &mut EmitState<'_, '_>, other: ModuleCallableSelections) {
+    let mut current = module_callable_targets_at_join(state);
+    current.retain(|alias, targets| {
+        let Some(others) = other.get(alias) else { return false; };
+        for (target, available) in others {
+            targets.entry(target.clone()).and_modify(|current|
+                current.retain(|owner| available.contains(owner)))
+                .or_insert_with(|| available.clone());
+        }
+        true
+    });
+    state.module_callable_selections = current;
+}
+
+fn emit_if_value_with_route<'ctx, 'module, F>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    condition: inkwell::values::IntValue<'ctx>,
+    then_branch: &ScalarBlock,
+    else_branch: &ScalarBlock,
+    expression: &ScalarExpression,
+    literal_array_route: bool,
     emit: F,
 ) -> Result<EmitValue<'ctx>, String>
 where
@@ -4217,9 +5322,18 @@ where
         .build_conditional_branch(condition, then_block, else_block)
         .map_err(builder_error)?;
     state.builder.position_at_end(then_block);
+    let then_writer = literal_array_route && aggregate_transfer::begin_literal_array_unit(
+        state, expression, then_branch, Some(else_branch), crate::scalar::ArrayWriterSide::Then,
+    )?;
     let incoming_owners = state.return_owner_flags.clone();
     state.return_owner_flags = incoming_owners.clone();
+    let incoming_projected = super::projected_owner::branch_owners(state);
+    let incoming_module_owners = module_owners_at_join(state);
+    let incoming_unit_targets = state.module_callable_selections.clone();
     let then_value = emit(state, then_branch)?;
+    let then_projected = super::projected_owner::branch_owners(state);
+    let then_module_owners = module_owners_at_join(state);
+    let then_unit_targets = module_callable_targets_at_join(state);
     let then_owners = state.return_owner_flags.clone();
     state
         .builder
@@ -4227,8 +5341,19 @@ where
         .map_err(builder_error)?;
     let then_end = state.builder.get_insert_block().expect("then block");
     state.builder.position_at_end(else_block);
+    let else_writer = literal_array_route && aggregate_transfer::begin_literal_array_unit(
+        state, expression, then_branch, Some(else_branch), crate::scalar::ArrayWriterSide::Else,
+    )?;
     state.return_owner_flags = incoming_owners.clone();
+    for (name, owned) in incoming_module_owners {
+        state.runtime_array_owners.insert(name.to_owned(), owned);
+    }
+    state.module_callable_selections = incoming_unit_targets;
+    super::projected_owner::enter_other_arm(state, incoming_projected);
     let else_value = emit(state, else_branch)?;
+    join_module_callable_targets(state, then_unit_targets);
+    join_module_array_owners(state, then_module_owners);
+    super::projected_owner::join_arms(state, expression, then_projected)?;
     let else_owners = state.return_owner_flags.clone();
     state
         .builder
@@ -4236,6 +5361,12 @@ where
         .map_err(builder_error)?;
     let else_end = state.builder.get_insert_block().expect("else block");
     state.builder.position_at_end(merge);
+    aggregate_transfer::finish_conditional_receipts(context, state, expression, then_end, else_end)?;
+    let enrolled = then_writer || else_writer;
+    if enrolled && !matches!((&then_value, &else_value), (EmitValue::Unit, EmitValue::Unit)) {
+        return Err("checked array conditional did not have two Unit arms".into());
+    }
+    aggregate_transfer::finish_literal_array_unit(state, enrolled)?;
     state.return_owner_flags = incoming_owners;
     for output in state.return_owner_slots.keys().copied().collect::<Vec<_>>() {
         match (then_owners.get(&output), else_owners.get(&output)) {
@@ -4265,7 +5396,10 @@ where
                 .build_phi(then_value.get_type(), "if")
                 .map_err(builder_error)?;
             phi.add_incoming(&[(&then_value, then_end), (&else_value, else_end)]);
-            Ok(EmitValue::Basic(phi.as_basic_value()))
+            let result = phi.as_basic_value();
+            super::checked_retirement::join_selected_release(context, state, result,
+                then_value, then_end, else_value, else_end)?;
+            Ok(EmitValue::Basic(result))
         }
         (
             EmitValue::Aggregate {

@@ -791,6 +791,14 @@ impl Clone for ScalarReferenceCfg {
             specialized_policies: self.specialized_policies.clone(),
             primary_call_points: self.primary_call_points.clone(),
             indirect_checked_returns: self.indirect_checked_returns.clone(),
+            runtime_array_read_sites: self.runtime_array_read_sites.clone(),
+            runtime_array_child_sites: self.runtime_array_child_sites.clone(),
+            runtime_array_exclusive_sites: self.runtime_array_exclusive_sites.clone(),
+            runtime_array_field_sites: self.runtime_array_field_sites.clone(),
+            raw_indexed_array_roots: self.raw_indexed_array_roots.clone(),
+            checked_retirement: self.checked_retirement.clone(),
+            guarded_scalar_allocation: self.guarded_scalar_allocation.clone(),
+            observed_runtime_allocations: self.observed_runtime_allocations.clone(),
         }
     }
 }

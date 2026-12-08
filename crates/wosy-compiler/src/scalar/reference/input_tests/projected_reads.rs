@@ -121,13 +121,14 @@ fn prepared_projected_reads_use_frozen_roots_places_and_pointers_on_both_routes_
                     for points in [&mut expected.points, &mut expected.initial_points] {
                         let mut mutations = 0;
                         for point in points {
-                            match &mut point.kind {
+                            let point_range = point.source_span.range;
+                        match &mut point.kind {
                                 CfgPointKind::ReadPlace {
                                     place,
                                     pointer_point: Some(_),
                                     candidates,
                                     ..
-                                } if point.source_span.range == span => {
+                                } if point_range == span => {
                                     *place = ScalarPlace::Dereference {
                                         raw_explicit: false,
                                         pointer: pointer.clone(),
@@ -140,7 +141,7 @@ fn prepared_projected_reads_use_frozen_roots_places_and_pointers_on_both_routes_
                                 }
                                 CfgPointKind::MoveThrough {
                                     place, candidates, ..
-                                } if point.source_span.range == span => {
+                                } if point_range == span => {
                                     *place = ScalarPlace::Dereference {
                                         raw_explicit: false,
                                         pointer: pointer.clone(),

@@ -164,7 +164,10 @@ impl StartupReads<'_> {
             // single result expression; their receiver count never causes
             // the source call to be evaluated again.
             if binding.output_origin == crate::scalar::ScalarBindingOutputOrigin::IndependentExpressions {
-                order.extend(binding.output_values.iter().map(|output| self.expression(&output.value)));
+                order.extend((0..binding.output_values.len()).filter_map(|position| match binding.output_source(position) {
+                    crate::scalar::ScalarBindingOutput::Evaluate(value) => Some(self.expression(value)),
+                    _ => None,
+                }));
             } else {
                 order.push(self.expression(&binding.value));
             }
@@ -243,7 +246,7 @@ impl StartupReads<'_> {
         use ScalarExpression::*;
         match value {
             Integer { .. } | InvalidInteger { .. } | Float { .. } | InvalidFloat { .. }
-            | Boolean { .. } | Char { .. } | Utf8 { .. } | CallableLiteral(_) => Path::Sequence(Vec::new()),
+            | Boolean { .. } | Char { .. } | Utf8 { .. } | CallableLiteral(_) | AnonymousCallable { .. } => Path::Sequence(Vec::new()),
             Assignment(assignment) => self.assignment(assignment),
             Match { scrutinee, arms, .. } => Path::Sequence(vec![self.expression(scrutinee),
                 Path::Alternatives(arms.iter().map(|arm| self.block(&arm.body)).collect())]),
@@ -272,6 +275,8 @@ impl StartupReads<'_> {
             Dereference { place, .. } | IndexedRead { place, .. } => self.place(place),
             GeneratedArray { factory, count, .. } => Path::Sequence(vec![self.expression(factory), self.expression(count)]),
             IndexedCall { place, arguments, .. } => Path::Sequence(std::iter::once(self.place(place))
+                .chain(arguments.iter().map(|argument| self.expression(argument))).collect()),
+            IndexedInvoke { selected, arguments, .. } => Path::Sequence(std::iter::once(self.expression(selected))
                 .chain(arguments.iter().map(|argument| self.expression(argument))).collect()),
             Binary { operator: BinaryOperator::And | BinaryOperator::Or, .. } => {
                 Path::Alternatives(vec![self.condition(value, true), self.condition(value, false)])

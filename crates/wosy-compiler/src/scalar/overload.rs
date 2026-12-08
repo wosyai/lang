@@ -130,6 +130,10 @@ pub(super) struct ScalarTypingView<'a> {
 }
 
 impl ScalarTypingView<'_> {
+    pub(super) fn module_ordinal_for_source(&self, source: &SourceIdentity) -> Option<usize> {
+        self.environment.sources.get(source).copied()
+    }
+
     pub(super) fn imported(&self, source: &SourceIdentity) -> Self {
         Self {
             environment: self.environment,
@@ -140,6 +144,10 @@ impl ScalarTypingView<'_> {
                 .expect("typing source in phase environment"),
         }
     }
+    pub(super) fn module_scope(&self) -> &BTreeMap<String, ScalarType> {
+        &self.environment.modules[self.ordinal].scope
+    }
+
     pub(super) fn generics(&self, name: &str) -> Option<&[ScalarGenericParameter]> {
         self.environment.modules[self.ordinal]
             .callables
@@ -455,10 +463,16 @@ fn record_expression_overload_selection(
             for argument in arguments { record_expression_overload_selection(argument, None, scope, overloads); }
         }
         ScalarExpression::Assignment(assignment) => {
-            record_expression_overload_selection(&mut assignment.value, expected, scope, overloads);
             for (position, value) in assignment.values.iter_mut().enumerate() {
                 let expected = assignment.targets.get(position).and_then(|target| scope.get(&target.target));
                 record_expression_overload_selection(value, expected, scope, overloads);
+            }
+        }
+        ScalarExpression::AnonymousCallable { .. } => {}
+        ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
+            record_expression_overload_selection(selected, None, scope, overloads);
+            for argument in arguments {
+                record_expression_overload_selection(argument, None, scope, overloads);
             }
         }
         ScalarExpression::Call {
@@ -619,9 +633,6 @@ fn record_block_overload_selections(
     for item in &mut block.items {
         record_block_item_overload_selections(item, &mut scope, overloads);
     }
-    for output in &mut block.final_output_values {
-        record_expression_overload_selection(&mut output.value, None, &scope, overloads);
-    }
 }
 
 fn record_block_item_overload_selections(
@@ -661,12 +672,6 @@ fn record_block_item_overload_selections(
             record_expression_overload_selection(expression, None, &scope, overloads)
         }
         ScalarBlockItem::Assignment(assignment) => {
-            record_expression_overload_selection(
-                &mut assignment.value,
-                scope.get(&assignment.target),
-                &scope,
-                overloads,
-            );
             for (value, target) in assignment.values.iter_mut().zip(&assignment.targets) {
                 record_expression_overload_selection(
                     value,

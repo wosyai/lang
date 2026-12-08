@@ -2,29 +2,55 @@ use super::*;
 use crate::scalar::{ConcreteCallSelection, ScalarOutputSequence};
 use wosy_syntax::{ByteSpan, SourceIdentity, SourceSpan};
 
+struct FunctionSymbol<'input> {
+    identity: (String, String),
+    ordinary_body: Option<(&'input ScalarFunction, &'input ScalarReferenceCfg)>,
+    closed_shared_reader: bool,
+    local_purity: std::cell::Cell<Option<bool>>,
+}
+
 #[derive(Default)]
-pub(super) struct InitializerSymbols {
-    functions: HashMap<SourceIdentity, HashMap<ByteSpan, (String, String)>>,
+pub(super) struct InitializerSymbols<'input> {
+    functions: HashMap<SourceIdentity, HashMap<ByteSpan, FunctionSymbol<'input>>>,
     externs: HashMap<SourceSpan, String>,
     callable_bindings: HashMap<SourceSpan, String>,
     field_receivers: HashMap<SourceSpan, String>,
+    pub(super) module_replacement_owners: HashMap<SourceSpan, BTreeSet<(String, Vec<(usize, bool)>)>>,
+    pub(super) module_scalar_aliases: HashMap<SourceSpan, Vec<SourceSpan>>,
+    pub(super) inline_array_arms: HashMap<*const ScalarExpression, String>,
+    pub(super) generated_array_factories: HashMap<*const ScalarExpression, (String, bool)>,
 }
 
-impl InitializerSymbols {
+impl<'input> InitializerSymbols<'input> {
     pub(super) fn function(
         &mut self,
         source: &SourceIdentity,
         function: &ScalarFunction,
         symbol: String,
     ) {
+        let entry = FunctionSymbol {
+            identity: (function.name.clone(), symbol),
+            ordinary_body: None,
+            closed_shared_reader: false,
+            local_purity: std::cell::Cell::new(None),
+        };
         if let Some(functions) = self.functions.get_mut(source) {
-            functions.insert(function.name_span, (function.name.clone(), symbol));
+            functions.insert(function.name_span, entry);
         } else {
-            self.functions.insert(
-                source.clone(),
-                HashMap::from([(function.name_span, (function.name.clone(), symbol))]),
-            );
+            self.functions.insert(source.clone(), HashMap::from([(function.name_span, entry)]));
         }
+    }
+
+    pub(super) fn scalar_local_target(
+        &mut self, source: &SourceIdentity, function: &'input ScalarFunction, cfg: &'input ScalarReferenceCfg,
+        closed_shared_reader: bool,
+    ) {
+        // No CFG analysis until a prepared initializer or replacement resolves
+        // this exact declaration as a local callable value.
+        let entry = self.functions.get_mut(source).and_then(|functions| functions.get_mut(&function.name_span))
+            .expect("registered ordinary callable declaration");
+        entry.ordinary_body = Some((function, cfg));
+        entry.closed_shared_reader = closed_shared_reader;
     }
 
     pub(super) fn external(&mut self, source: &SourceIdentity, span: ByteSpan, symbol: &str) {
@@ -71,6 +97,7 @@ impl InitializerSymbols {
         self.functions
             .get(source)
             .and_then(|functions| functions.get(&range))
+            .map(|entry| &entry.identity)
             .ok_or_else(|| {
                 format!(
                     "internal error: missing LLVM initializer declaration {:?}",
@@ -82,7 +109,7 @@ impl InitializerSymbols {
 
 pub(super) fn prepared_initializer_overloads<'a>(
     regions: impl Iterator<Item = &'a ModuleInitializationRegion>,
-    symbols: &InitializerSymbols,
+    symbols: &InitializerSymbols<'_>,
 ) -> Result<HashMap<SourceIdentity, Vec<(String, ScalarOverloadSelection)>>, String> {
     let mut selections = HashMap::<_, Vec<_>>::new();
     for region in regions {
@@ -108,7 +135,7 @@ pub(super) fn collect_body_overload_reservations(
     module: usize,
     items: &[ScalarItem],
     region: &ModuleInitializationRegion,
-    symbols: &InitializerSymbols,
+    symbols: &InitializerSymbols<'_>,
     selections: &mut HashMap<SourceIdentity, Vec<(String, ScalarOverloadSelection)>>,
 ) -> Result<(), String> {
     let mut initializer = if input.prepared_render() {
@@ -195,6 +222,7 @@ impl<'a> IndirectCall<'a> {
 pub(super) enum PreparedCall<'symbols> {
     Core(CoreOperationId),
     Symbol(Cow<'symbols, str>),
+    Local((u32, u32)),
     Indirect(IndirectCall<'symbols>),
 }
 
@@ -202,7 +230,7 @@ impl PreparedCall<'_> {
     pub(super) fn symbol(&self) -> Option<&str> {
         match self {
             Self::Symbol(symbol) => Some(symbol),
-            Self::Core(_) | Self::Indirect(_) => None,
+            Self::Core(_) | Self::Local(_) | Self::Indirect(_) => None,
         }
     }
 }
@@ -327,8 +355,128 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         Some((global.as_pointer_value(), ty.clone()))
     }
 
+    pub(super) fn module_scalar_alias_target(&self, alias: &SourceSpan) -> Option<&'module SourceSpan> {
+        self.module_scalar_alias_targets(alias)?.first()
+    }
+
+    pub(super) fn module_scalar_alias_targets(&self, alias: &SourceSpan) -> Option<&'module [SourceSpan]> {
+        self.initializer_symbols?.module_scalar_aliases.get(alias).map(Vec::as_slice)
+    }
+
+    pub(super) fn closed_module_scalar_alias(&self, alias: &SourceSpan) -> Option<&'module str> {
+        let targets = self.module_scalar_alias_targets(alias)?;
+        for target in targets {
+            let entry = self.symbols().functions.get(&target.source)?.get(&target.range)?;
+            if !entry.ordinary_body.is_some_and(|(function, cfg)| {
+                super::local_callable::closed_scalar_target(function, cfg)
+            }) {
+                return None;
+            }
+        }
+        self.module_array_constructor_symbol(targets.first()?).ok()
+    }
+    pub(super) fn require_module_replacement_owners(
+        &self,
+        declaration: &SourceSpan,
+        arguments: &[ScalarExpression],
+    ) -> Result<(), String> {
+        if !self.initializer_nodes.is_some_and(|nodes| nodes.source() == &declaration.source) {
+            return Ok(());
+        }
+        self.require_module_replacement_owners_with(declaration, arguments, None)
+    }
+
+    fn require_module_replacement_owners_with(
+        &self,
+        declaration: &SourceSpan,
+        arguments: &[ScalarExpression],
+        selected: Option<&BTreeSet<String>>,
+    ) -> Result<(), String> {
+        if self.symbols().module_replacement_owners.get(declaration).is_some_and(|owners| {
+            owners.iter().any(|(owner, conditions)| {
+                !self.module_replacement_owner_available_in(&declaration.source, owner)
+                    && !selected.is_some_and(|owners| owners.contains(owner))
+                    && !conditions.iter().any(|&(index, required)| matches!(
+                        arguments.get(index), Some(ScalarExpression::Boolean { value, .. })
+                            if *value != required
+                    ))
+            })
+        }) {
+            return Err("module array backing is unavailable after a move or release".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn module_replacement_owner_available(&self, owner: &str) -> bool {
+        self.module_replacement_slot_available(self.globals, owner, owner)
+    }
+
+    fn module_replacement_owner_available_in(&self, source: &SourceIdentity, owner: &str) -> bool {
+        if self.initializer_nodes.is_some_and(|nodes| nodes.source() == source) {
+            return self.module_replacement_owner_available(owner);
+        }
+        self.project_names.is_some_and(|project| {
+            project.positions.get(source).is_some_and(|&position| {
+                let key = project_runtime_array_name(source, owner);
+                self.module_replacement_slot_available(&project.scopes[position].globals, owner, &key)
+            })
+        })
+    }
+
+    fn module_replacement_slot_available(&self, globals: &GlobalNames<'_, '_>, name: &str, key: &str) -> bool {
+        self.runtime_array_owners.get(key) == Some(&true)
+            && globals.get(name).is_some_and(|(global, _)| {
+                self.storage.get(key).is_some_and(|(slot, _)| *slot == global.as_pointer_value())
+            })
+    }
+
+    pub(super) fn forget_module_callable_owner(&mut self, owner: &str) {
+        let Some(nodes) = self.initializer_nodes else { return; };
+        for (alias, targets) in &mut self.module_callable_selections {
+            if &alias.source != nodes.source() { continue; }
+            for available in targets.values_mut() {
+                available.remove(owner);
+            }
+        }
+    }
+
+    pub(super) fn require_selected_module_owners(
+        &self,
+        alias: &SourceSpan,
+        arguments: &[ScalarExpression],
+    ) -> Result<(), String> {
+        let targets = self.module_callable_selections.get(alias)
+            .ok_or("module callable alias lacks available selected targets")?;
+        for (target, available) in targets {
+            self.require_module_replacement_owners_with(target, arguments, Some(available))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn module_array_constructor_symbol(&self, declaration: &SourceSpan) -> Result<&'module str, String> {
+        self.symbols().function_entry(declaration).map(|(_, symbol)| symbol.as_str())
+    }
+
     pub(super) fn has_prepared_calls(&self) -> bool {
         self.prepared_render && (self.initializer_nodes.is_some() || self.body_call_nodes.is_some())
+    }
+
+    pub(super) fn direct_automatic_presence_polarity(&self, call: &ScalarExpression) -> Option<bool> {
+        if !self.prepared_render { return None; }
+        let (source, span) = if let Some(nodes) = self.body_call_nodes {
+            let ResolvedCallTarget::ModuleCallable {
+                source, declaration_span, concrete: ConcreteCallSelection::Declaration,
+            } = nodes.target(call).ok()? else { return None; };
+            (source, *declaration_span)
+        } else {
+            let ModuleInitializationCallTarget::Direct {
+                declaration, concrete: ConcreteCallSelection::Declaration,
+            } = self.initializer_nodes?.target(call).ok()? else { return None; };
+            (&declaration.source, declaration.range)
+        };
+        let entry = self.symbols().functions.get(source)?.get(&span)?;
+        let (function, _) = entry.ordinary_body?;
+        super::automatic_presence::automatic_presence_polarity(function)
     }
 
     pub(super) fn prepared_call(
@@ -384,15 +532,38 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
                 } => PreparedCall::Symbol(
                     self.external_symbol(&SourceSpan::new(source.clone(), *declaration_span))?,
                 ),
-                ResolvedCallTarget::LocalCallable(_) | ResolvedCallTarget::CallableField { .. } => {
-                    PreparedCall::Indirect(IndirectCall::Body {
+                ResolvedCallTarget::LocalCallable(binding) => {
+                    let key = (binding.declaration_span.start, binding.declaration_span.end);
+                    if let Some(slot) = self.local_callable_slots.get(&key) {
+                        if slot.parameters.iter().any(|ty| matches!(ty, ScalarType::CheckedReference { .. }))
+                            && !nodes.local_shared_call_closed(expression)
+                        {
+                            return Err("local shared callable family has no closed checked-read authority".into());
+                        }
+                        PreparedCall::Local(key)
+                    } else {
+                        PreparedCall::Indirect(IndirectCall::Body {
                             target,
                             signature: nodes.indirect_signature(expression),
                         })
+                    }
                 }
+                ResolvedCallTarget::CallableField { .. } =>
+                    PreparedCall::Indirect(IndirectCall::Body {
+                        target,
+                        signature: nodes.indirect_signature(expression),
+                    }),
+
             }
         } else if let Some(nodes) = self.initializer_nodes {
-            match nodes.target(expression)? {
+            let target = nodes.target(expression)?;
+            if let ModuleInitializationCallTarget::Direct { declaration, .. } = target {
+                let ScalarExpression::Call { arguments, .. } = expression else {
+                    unreachable!("prepared initializer call");
+                };
+                self.require_module_replacement_owners(declaration, arguments)?;
+            }
+            match target {
                 ModuleInitializationCallTarget::Core(operation) => PreparedCall::Core(*operation),
                 target => match self.initializer_symbol(target)? {
                     Some(symbol) => PreparedCall::Symbol(symbol),
@@ -488,7 +659,16 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         };
         let (_, base) = self.symbols().function_entry_at(source, range)?;
         match concrete {
-            ConcreteCallSelection::Declaration => Ok(base.as_str()),
+            ConcreteCallSelection::Declaration => {
+                if let ScalarExpression::Call { type_arguments, .. } = expression {
+                    if !type_arguments.is_empty() {
+                        let key = specialization_lookup_key(base, type_arguments);
+                        return self.call_targets.get(&key).map(String::as_str)
+                            .ok_or_else(|| format!("missing closed aggregate specialization {key}"));
+                    }
+                }
+                Ok(base.as_str())
+            }
             ConcreteCallSelection::Overload(selection) => self.call_targets
                 .get(&self.concrete_overload_key(base, selection))
                 .map(String::as_str)
@@ -496,7 +676,33 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
         }
     }
 
-    fn symbols(&self) -> &'module InitializerSymbols {
+    pub(super) fn inline_array_arm_symbol(&self, expression: &ScalarExpression) -> Option<&str> {
+        self.symbols().inline_array_arms.get(&std::ptr::from_ref(expression)).map(String::as_str)
+    }
+
+    pub(super) fn closed_local_callable_symbol(&self, expression: &ScalarExpression) -> Option<&str> {
+        self.closed_local_callable_symbol_with_reader(expression, true)
+    }
+
+    pub(super) fn closed_local_scalar_callable_symbol(&self, expression: &ScalarExpression) -> Option<&str> {
+        self.closed_local_callable_symbol_with_reader(expression, false)
+    }
+
+    fn closed_local_callable_symbol_with_reader(&self, expression: &ScalarExpression, allow_reader: bool) -> Option<&str> {
+        let declaration = self.body_call_nodes?.callable_value_declaration(expression)?;
+        let entry = self.symbols().functions.get(&declaration.source)?.get(&declaration.range)?;
+        if !allow_reader && entry.closed_shared_reader { return None; }
+        let closed = entry.local_purity.get().unwrap_or_else(|| {
+            let closed = entry.closed_shared_reader || entry.ordinary_body.is_some_and(|(function, cfg)| {
+                super::local_callable::closed_scalar_target(function, cfg)
+            });
+            entry.local_purity.set(Some(closed));
+            closed
+        });
+        closed.then_some(entry.identity.1.as_str())
+    }
+
+    fn symbols(&self) -> &'module InitializerSymbols<'module> {
         self.initializer_symbols
             .expect("prepared LLVM symbol table")
     }
@@ -607,6 +813,8 @@ impl<'ctx, 'module> EmitState<'ctx, 'module> {
                 .signature()
                 .and_then(|(_, outputs)| outputs.outputs.first())
                 .map(|output| output.ty.clone())),
+            PreparedCall::Local(key) => Ok(self.local_callable_slots.get(&key)
+                .and_then(|slot| slot.outputs.outputs.first()).map(|output| output.ty.clone())),
             PreparedCall::Symbol(symbol) => {
                 let Some(ScalarType::Callable { outputs, .. }) = self.signatures.get(symbol.as_ref())
                 else {

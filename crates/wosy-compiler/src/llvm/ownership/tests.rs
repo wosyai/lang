@@ -1,5 +1,5 @@
 use super::*;
-use crate::scalar::ScalarOutputValue;
+use crate::scalar::ScalarOutputMetadata;
 use crate::scalar::{
     ReferenceBindingId, ReferenceLoanId, ReferenceOriginId, ReferencePlaceId, ReferenceScopeId,
     ReturnedAllocationId, ScalarOutput, ScalarOutputSequence, ScalarPlace,
@@ -30,13 +30,11 @@ fn projected_checked_return(independent_scalar_if: bool) -> ScalarFunction {
         terminated_items: vec![false; values.len()],
         final_output_values: values
             .iter()
-            .cloned()
             .enumerate()
-            .map(|(position, value)| ScalarOutputValue {
+            .map(|(position, _)| ScalarOutputMetadata {
                 position,
                 ty: checked.clone(),
                 span: value_span,
-                value,
             })
             .collect(),
         span: ByteSpan { start, end },
@@ -114,7 +112,7 @@ fn projected_checked_return(independent_scalar_if: bool) -> ScalarFunction {
     let mut points = Vec::new();
     let mut point = |kind, origins: &[usize]| {
         let id = CfgPointId(points.len());
-        points.push(ReferenceFlowPoint {
+        points.push(ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
             id,
             kind,
             source_span: SourceSpan {
@@ -124,7 +122,7 @@ fn projected_checked_return(independent_scalar_if: bool) -> ScalarFunction {
             scope: ReferenceScopeId(0),
             possible_origins: Some(origins.iter().copied().map(ReferenceOriginId).collect()),
             successors: Vec::new(),
-        });
+        }));
         id
     };
     let read = || CfgPointKind::Read {
@@ -179,25 +177,7 @@ fn projected_checked_return(independent_scalar_if: bool) -> ScalarFunction {
         span,
         generic_parameters: Vec::new(),
         overload_arms: Vec::new(),
-        reference_cfg: ScalarReferenceCfg {
-            primary_call_points: Default::default(),
-            indirect_checked_returns: Default::default(),
-            facts,
-            points,
-            initial_points: Vec::new(),
-            allocations: BTreeSet::new(),
-            array_receiver_release_candidates: BTreeSet::new(),
-            nominal_qualified_owners: BTreeSet::new(),
-            kinded_region_plan: None,
-            regional_receiving_pairs: Vec::new(),
-            regional_borrowed_pairs: Vec::new(),
-            regional_return_pairs: Vec::new(),
-            regional_borrowed_returns: Vec::new(),
-            unwritten_raw_bindings: BTreeSet::new(),
-            fallible_array_declarations: Vec::new(),
-            fallible_array_guards: Vec::new(),
-            specialized_policies: Vec::new(),
-        },
+        reference_cfg: ScalarReferenceCfg::unsealed_for_test(facts, points),
     }
 }
 

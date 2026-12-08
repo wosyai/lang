@@ -66,7 +66,7 @@ pub enum ScalarType {
     Error,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum ScalarReferenceMutability {
     Shared,
     Mutable,
@@ -296,6 +296,7 @@ pub enum ReferenceBindingKind {
     Declared,
     ModuleStorage,
     CallOutput { point: CfgPointId, output: usize },
+    ProjectedTreeFormalLane { formal: usize, lane: usize },
 }
 
 impl Ord for ReferenceBindingId {
@@ -351,7 +352,7 @@ pub struct ReferenceLoanId {
     pub parent: Option<Box<ReferenceLoanId>>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct ReturnedAllocationId {
     pub source: SourceIdentity,
     pub function_span: ByteSpan,
@@ -381,8 +382,26 @@ pub enum ReferenceOrigin {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+// Both graph views share instruction identity, source, and edges. The
+// transfer solver usually updates only its origin facts, which are kept
+// outside the shared point so such an update cannot copy an instruction.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReferenceFlowPoint {
+    fixed: std::sync::Arc<ReferenceFlowPointFixed>,
+    pub possible_origins: Option<BTreeSet<ReferenceOriginId>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferenceFlowPointFixed {
+    pub id: CfgPointId,
+    pub kind: CfgPointKind,
+    pub source_span: SourceSpan,
+    pub scope: ReferenceScopeId,
+    pub successors: Vec<CfgPointId>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReferenceFlowPointWire {
     pub id: CfgPointId,
     pub kind: CfgPointKind,
     pub source_span: SourceSpan,
@@ -391,7 +410,81 @@ pub struct ReferenceFlowPoint {
     pub successors: Vec<CfgPointId>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+impl ReferenceFlowPoint {
+    pub(super) fn from_fields(point: ReferenceFlowPointWire) -> Self {
+        Self {
+            fixed: std::sync::Arc::new(ReferenceFlowPointFixed {
+                id: point.id, kind: point.kind, source_span: point.source_span,
+                scope: point.scope, successors: point.successors,
+            }),
+            possible_origins: point.possible_origins,
+        }
+    }
+
+    pub(super) fn fields(&self) -> &ReferenceFlowPointFixed {
+        &self.fixed
+    }
+    pub(super) fn fields_and_origins_mut(&mut self)
+        -> (&mut ReferenceFlowPointFixed, &mut Option<BTreeSet<ReferenceOriginId>>)
+    {
+        (std::sync::Arc::make_mut(&mut self.fixed), &mut self.possible_origins)
+    }
+
+}
+
+impl std::ops::Deref for ReferenceFlowPoint {
+    type Target = ReferenceFlowPointFixed;
+
+    fn deref(&self) -> &Self::Target { &self.fixed }
+}
+
+impl std::ops::DerefMut for ReferenceFlowPoint {
+    fn deref_mut(&mut self) -> &mut Self::Target { std::sync::Arc::make_mut(&mut self.fixed) }
+}
+
+impl Serialize for ReferenceFlowPoint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("ReferenceFlowPoint", 6)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("kind", &self.kind)?;
+        state.serialize_field("source_span", &self.source_span)?;
+        state.serialize_field("scope", &self.scope)?;
+        state.serialize_field("possible_origins", &self.possible_origins)?;
+        state.serialize_field("successors", &self.successors)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ReferenceFlowPoint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        ReferenceFlowPointWire::deserialize(deserializer).map(Self::from_fields)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reference_graph_shares_stable_instructions_without_sharing_transfer_writes() {
+    let source = SourceIdentity::new("p".into(), "pkg".into(), "path".into(), "r1".into());
+    let initial = ReferenceFlowPoint::from_fields(ReferenceFlowPointWire {
+        id: CfgPointId(0), kind: CfgPointKind::Entry,
+        source_span: SourceSpan::new(source, ByteSpan::new(0, 1)), scope: ReferenceScopeId(0),
+        possible_origins: None, successors: vec![CfgPointId(1)],
+    });
+    let mut working = initial.clone();
+    working.possible_origins = Some([ReferenceOriginId(1)].into_iter().collect());
+    assert!(std::sync::Arc::ptr_eq(&initial.fixed, &working.fixed));
+    working.successors.push(CfgPointId(2));
+    assert!(!std::sync::Arc::ptr_eq(&initial.fixed, &working.fixed));
+    assert_eq!(initial.successors, [CfgPointId(1)]);
+    assert!(initial.possible_origins.is_none());
+    let wire = serde_json::to_value(&working).unwrap();
+    assert_eq!(wire.as_object().unwrap().len(), 6);
+    assert_eq!(wire["source_span"]["source"]["path"], "path");
+    assert_eq!(serde_json::from_value::<ReferenceFlowPoint>(wire).unwrap(), working);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct ReferenceOriginId(pub usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -585,6 +678,11 @@ pub enum CfgPointKind {
         place: ReferencePlaceId,
         loan: ReferenceLoanId,
     },
+    ReborrowThrough {
+        mode: ScalarReferenceMutability,
+        place: ScalarPlace,
+        pointer_point: CfgPointId,
+    },
     Bind {
         binding: ReferenceBindingId,
     },
@@ -670,9 +768,80 @@ pub enum CfgPointKind {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum RuntimeArrayReadOrigin {
+    Unseen,
+    Null,
+    Local(ReferenceOriginId),
+    Formal(ReferenceOriginId),
+    Refused,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RuntimeArrayReadSite {
+    pub(crate) occurrence: usize,
+    pub(crate) field: Option<(usize, ScalarStructFieldId)>,
+    pub(crate) handle: Option<ByteSpan>,
+    // One backing shared by every reachable non-null origin.
+    pub(super) origin: RuntimeArrayReadOrigin,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RuntimeArrayChildSite {
+    pub(super) borrow: CfgPointId,
+    pub(crate) occurrence: usize,
+    pub(crate) handle: ByteSpan,
+    pub(super) pointer: CfgPointId,
+    pub(super) parent: ReferenceOriginId,
+    pub(super) mutable_representation: bool,
+    pub(super) lexical_install: Option<RuntimeArrayChildInstall>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RuntimeArrayChildInstall {
+    pub(crate) parent_borrow: CfgPointId,
+    pub(crate) parent_bind: CfgPointId,
+    pub(crate) parent_read: CfgPointId,
+    pub(crate) child_borrow: CfgPointId,
+    pub(crate) child_bind: CfgPointId,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RuntimeArrayExclusiveSite {
+    pub(crate) occurrence: usize,
+    pub(crate) pointer: CfgPointId,
+    pub(crate) handle: ByteSpan,
+    pub(crate) origin: ReferenceOriginId,
+    pub(super) reached: bool,
+    pub(super) refused: bool,
+    pub(crate) portable_install: Option<(CfgPointId, CfgPointId)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RuntimeArrayFieldSite {
+    pub(crate) owner: ReferenceBindingId,
+    pub(crate) field: ScalarStructFieldId,
+    pub(crate) leaf: usize,
+    pub(crate) prefix: usize,
+    pub(crate) selector: usize,
+    pub(crate) borrow: Option<(ScalarReferenceMutability, ReferenceOriginId)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CheckedRetirementFlow {
+    pub(crate) local_sites: BTreeSet<CfgPointId>,
+    pub(crate) formal_sites: BTreeMap<CfgPointId, usize>,
+    pub(crate) required_inputs: BTreeSet<usize>,
+    pub(crate) call_requirements: HashMap<CfgPointId, BTreeSet<usize>>,
+    pub(crate) shared_peers: HashMap<CfgPointId, BTreeSet<(usize, usize)>>,
+    pub(crate) outgoing: BTreeMap<CfgPointId, Vec<(usize, Vec<InvalidationCandidate>)>>,
+}
+
 #[cfg_attr(not(test), derive(Clone))]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ScalarReferenceCfg {
+    #[serde(skip)]
+    pub(crate) checked_retirement: Option<Box<CheckedRetirementFlow>>,
     pub facts: Vec<ReferenceOrigin>,
     pub points: Vec<ReferenceFlowPoint>,
     pub initial_points: Vec<ReferenceFlowPoint>,
@@ -703,15 +872,30 @@ pub struct ScalarReferenceCfg {
     #[serde(skip)]
     pub specialized_policies: Vec<SpecializedCopyPolicy>,
     #[serde(skip)]
+    guarded_scalar_allocation: Option<Box<[reference::GuardedScalarAllocation]>>,
+    #[serde(skip)]
+    pub(crate) observed_runtime_allocations: Option<Box<[(u32, u32)]>>,
+    #[serde(skip)]
     pub(crate) primary_call_points: HashMap<reference::OccurrenceOrdinal, CfgPointId>,
     // Lexical call ownership is authoritative only with complete prepared providers.
     #[serde(skip)]
     pub(crate) indirect_checked_returns: BTreeSet<CfgPointId>,
+    #[serde(skip)]
+    pub(crate) runtime_array_read_sites: HashMap<CfgPointId, RuntimeArrayReadSite>,
+    #[serde(skip)]
+    pub(crate) runtime_array_child_sites: Vec<RuntimeArrayChildSite>,
+    #[serde(skip)]
+    pub(crate) runtime_array_exclusive_sites: HashMap<CfgPointId, RuntimeArrayExclusiveSite>,
+    #[serde(skip)]
+    pub(crate) runtime_array_field_sites: HashMap<CfgPointId, RuntimeArrayFieldSite>,
+    #[serde(skip)]
+    pub(crate) raw_indexed_array_roots: BTreeSet<ReferenceBindingId>,
 }
 
 impl PartialEq for ScalarReferenceCfg {
     fn eq(&self, other: &Self) -> bool {
-        self.facts == other.facts
+        self.checked_retirement == other.checked_retirement
+            && self.facts == other.facts
             && self.points == other.points
             && self.initial_points == other.initial_points
             && self.allocations == other.allocations
@@ -731,6 +915,180 @@ impl PartialEq for ScalarReferenceCfg {
 impl Eq for ScalarReferenceCfg {}
 
 impl ScalarReferenceCfg {
+    pub(crate) fn guarded_scalar_allocations(&self) -> &[reference::GuardedScalarAllocation] {
+        self.guarded_scalar_allocation.as_deref().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn guarded_scalar_allocation(&self) -> Option<&reference::GuardedScalarAllocation> {
+        match self.guarded_scalar_allocations() { [site] => Some(site), _ => None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unsealed_for_test(facts: Vec<ReferenceOrigin>, points: Vec<ReferenceFlowPoint>) -> Self {
+        Self {
+            facts,
+            points,
+            initial_points: Vec::new(),
+            allocations: BTreeSet::new(),
+            specialized_policies: Vec::new(),
+            observed_runtime_allocations: None,
+            guarded_scalar_allocation: None,
+            primary_call_points: HashMap::new(),
+            runtime_array_read_sites: HashMap::new(),
+            runtime_array_child_sites: Vec::new(),
+            runtime_array_exclusive_sites: HashMap::new(),
+            runtime_array_field_sites: HashMap::new(),
+            checked_retirement: None,
+            raw_indexed_array_roots: Default::default(),
+        }
+    }
+
+    /// A direct formal loan origin, not an extent. The private call cohort
+    /// must supply the extent before this pending read can be admitted.
+    pub(super) fn pending_runtime_array_formal(
+        &self, id: CfgPointId,
+    ) -> Option<(usize, &ReferenceBindingId)> {
+        let CfgPointKind::ReadPlace { pointer_point: Some(pointer), reads_origin: false, .. } =
+            &self.points.get(id.0)?.kind else { return None };
+        let RuntimeArrayReadOrigin::Formal(origin) = self.runtime_array_read_sites.get(&id)?.origin
+        else { return None; };
+        if !self.points.get(id.0)?.possible_origins.as_ref()?.contains(&origin) { return None; }
+        let ReferenceOrigin::BorrowedFrom { parameter, loan } = self.facts.get(origin.0)? else { return None; };
+        let CfgPointKind::Read { binding } = &self.points.get(pointer.0)?.kind else { return None; };
+        (loan.mode == ScalarReferenceMutability::Shared && loan.parent.is_none()
+            && loan.origin_place.projections.is_empty() && loan.origin_place.binding == *binding)
+            .then_some((*parameter, binding))
+    }
+
+    pub(crate) fn runtime_array_read_origin(&self, id: CfgPointId) -> Option<&ReferenceBindingId> {
+        let read = self.points.get(id.0)?;
+        let CfgPointKind::ReadPlace { pointer_point: Some(_), reads_origin: false, .. } = &read.kind
+        else { return None; };
+        let RuntimeArrayReadOrigin::Local(origin) = self.runtime_array_read_sites.get(&id)?.origin
+        else { return None; };
+        if !read.possible_origins.as_ref()?.contains(&origin) { return None; }
+        let ReferenceOrigin::Fresh { loan, .. } = self.facts.get(origin.0)? else { return None; };
+        (loan.mode == ScalarReferenceMutability::Shared && loan.parent.is_none()
+            && loan.origin_place.projections.is_empty() && self.allocations.contains(&loan.origin_place.binding))
+            .then_some(&loan.origin_place.binding)
+    }
+
+    pub(crate) fn runtime_array_field_site(
+        &self, point: CfgPointId, site: &RuntimeArrayFieldSite,
+    ) -> bool {
+        let Some(point) = self.points.get(point.0) else { return false; };
+        let place = match (&point.kind, site.borrow) {
+            (CfgPointKind::ReadPlace { pointer_point: None, candidates, reads_origin: false, .. }, None) => {
+                let [place] = candidates.as_slice() else { return false; };
+                place
+            }
+            (CfgPointKind::Assign { target, .. }, None) => target,
+            (CfgPointKind::Borrow { place, loan }, Some((mode, origin))) => {
+                let Some(ReferenceOrigin::Fresh { allocation, loan: issued }) = self.facts.get(origin.0)
+                    else { return false; };
+                if loan.mode != mode || loan.parent.is_some() || &loan.origin_place != place || issued != loan
+                    || allocation.source != point.source_span.source || allocation.function_span != place.function_span
+                    || allocation.declaration_span != site.owner.declaration_span
+                    || allocation.creation_span != loan.creation_span || loan.creation_span != point.source_span.range
+                    || !point.possible_origins.as_ref().is_some_and(|ids| ids.len() == 1 && ids.contains(&origin))
+                { return false; }
+                place
+            }
+            _ => return false,
+        };
+        if place.binding != site.owner || place.declaration_span != site.owner.declaration_span
+            || !self.allocations.contains(&site.owner)
+        { return false; }
+        let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = &place.place else { return false; };
+        let ScalarPlace::Index { base, index, .. } = base.as_ref() else { return false; };
+        field == &site.field && matches!(base.as_ref(), ScalarPlace::Name { .. })
+            && matches!(place.projections.as_slice(),
+                [ReferencePlaceProjection::Index(selected),
+                    ReferencePlaceProjection::Field(ScalarFieldReference::Resolved(actual))]
+                if selected == index.as_ref() && actual == field)
+    }
+
+    pub(crate) fn runtime_array_exclusive_origin(
+        &self, point: CfgPointId, site: &RuntimeArrayExclusiveSite,
+    ) -> Option<&ReferenceBindingId> {
+        if !site.reached || site.refused { return None; }
+        let access = self.points.get(point.0)?;
+        let pointer = self.points.get(site.pointer.0)?;
+        let CfgPointKind::Read { binding } = &pointer.kind else { return None; };
+        if binding.declaration_span != site.handle || pointer.scope != access.scope
+            || !pointer.possible_origins.as_ref().is_some_and(|ids| ids.len() == 1 && ids.contains(&site.origin))
+        { return None; }
+        let ReferenceOrigin::Fresh { loan, .. } = self.facts.get(site.origin.0)? else { return None; };
+        let owner = &loan.origin_place;
+        if loan.mode != ScalarReferenceMutability::Mutable || loan.parent.is_some()
+            || !owner.projections.is_empty() || !matches!(owner.place, ScalarPlace::Name { .. })
+            || !self.allocations.contains(&owner.binding)
+        { return None; }
+
+        let (place, candidate, read) = match &access.kind {
+            CfgPointKind::ReadPlace { place, pointer_point: Some(actual), candidates, reads_origin: false }
+                if *actual == site.pointer
+                    && access.possible_origins.as_ref().is_some_and(|ids| ids.len() == 1 && ids.contains(&site.origin)) =>
+            {
+                let [candidate] = candidates.as_slice() else { return None; };
+                (place, candidate, true)
+            }
+            CfgPointKind::AssignThrough { place, pointer_point: actual, candidates, .. }
+                if *actual == site.pointer =>
+            {
+                let [candidate] = candidates.as_slice() else { return None; };
+                if candidate.origin != site.origin || candidate.loan != *loan { return None; }
+                (place, &candidate.place, false)
+            }
+            _ => return None,
+        };
+        let ScalarPlace::Index { base, index, .. } = place else { return None; };
+        let ScalarPlace::Dereference { pointer: authored_pointer, .. } = base.as_ref() else { return None; };
+        if !matches!(authored_pointer.as_ref(), ScalarExpression::Name { span, .. } if *span == pointer.source_span.range)
+            || candidate.place != *place || candidate.binding != owner.binding
+            || candidate.source != owner.source || candidate.function_span != owner.function_span
+            || candidate.declaration_span != owner.declaration_span || candidate.block_span != owner.block_span
+        { return None; }
+        // Reads retain the exact traversed loan in their projection.
+        // Writes retain that loan on the AssignThrough candidate itself.
+        match (read, candidate.projections.as_slice()) {
+            (true, [ReferencePlaceProjection::Dereference(actual), ReferencePlaceProjection::Index(selected)])
+                if actual.as_ref() == loan && selected == index.as_ref() => Some(&owner.binding),
+            (false, [ReferencePlaceProjection::Index(selected)])
+                if selected == index.as_ref() => Some(&owner.binding),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn runtime_array_portable_child(
+        &self, site: &RuntimeArrayChildSite,
+    ) -> Option<(RuntimeArrayChildInstall, ReferenceOriginId, ReferenceOriginId, &ReferenceBindingId)> {
+        let owner = self.runtime_array_child_origin(site)?;
+        let install = site.lexical_install?;
+        let child = *self.points.get(install.child_borrow.0)?.possible_origins.as_ref()?.first()?;
+        Some((install, site.parent, child, owner))
+    }
+
+    pub(crate) fn runtime_array_child_origin(&self, site: &RuntimeArrayChildSite) -> Option<&ReferenceBindingId> {
+        if site.mutable_representation { return None; }
+        let point = self.points.get(site.borrow.0)?;
+        let CfgPointKind::Read { binding } = &self.points.get(site.pointer.0)?.kind else { return None; };
+        if binding.declaration_span != site.handle { return None; }
+        let CfgPointKind::Borrow { place, loan } = &point.kind else { return None; };
+        let origins = point.possible_origins.as_ref()?;
+        let child = *origins.first().filter(|_| origins.len() == 1)?;
+        let ReferenceOrigin::Fresh { loan: issued, allocation } = self.facts.get(child.0)? else { return None; };
+        let ReferenceOrigin::Fresh { loan: parent, allocation: original } = self.facts.get(site.parent.0)? else { return None; };
+        (loan == issued && allocation == original && loan.parent.as_deref() == Some(parent)
+            && (loan.mode == ScalarReferenceMutability::Shared || parent.mode == ScalarReferenceMutability::Mutable)
+            && parent.parent.is_none() && parent.origin_place.projections.is_empty()
+            && matches!(parent.origin_place.place, ScalarPlace::Name { .. })
+            && place.binding == parent.origin_place.binding && place == &loan.origin_place
+            && self.allocations.contains(&place.binding))
+            .then_some(&place.binding)
+    }
+
     pub(crate) fn primary_call_point(
         &self,
         ordinal: reference::OccurrenceOrdinal,
@@ -761,10 +1119,21 @@ pub struct SpecializedCopyPolicy {
 pub enum ReferenceAnalysisErrorReason {
     MissingResolvedBinding,
     MissingResolvedCallTarget,
+    UnprovedLocalSharedCallableFamily,
     MissingCheckedExpressionResult { ordinal: usize },
     MissingCheckedPlaceType { ordinal: usize },
     MissingCheckedCallSignature { ordinal: usize },
     MissingCheckedReferenceOrigin,
+    AlreadyReleasedAllocation,
+    UnavailableFallibleAllocation,
+    UnsupportedFallibleAllocationAccess,
+    UnsupportedFallibleWholeAggregateRead,
+    NonLexicalFallibleStructInitializer,
+    MissingGuardedAllocationProof,
+    UnprovedArrayLength,
+    UnprovedWidenedArrayTransfer,
+    UnprovedFallibleCallInitializer,
+    UnprovedReturnedArraySelector,
     MissingRequiredDereferenceOrigin,
     UnwrittenRawPointerRead,
     RegionReleaseMissing,
@@ -772,6 +1141,11 @@ pub enum ReferenceAnalysisErrorReason {
     RegionMemberRequiresFreeAll,
     RegionOwnerOutsideFlow,
     FallibleArrayRequiresMaterialization,
+    UnprovedCheckedArrayIndex,
+    MissingDereferencedArrayExtent,
+    MissingDereferencedArrayWriteExtent,
+    UnprovedIndexedChildRelease,
+    UnprovedIndexedRootRelease,
     MoveFromArrayElement,
     MovedPlace,
     AssignmentValueOwnershipNotImplemented,
@@ -783,10 +1157,21 @@ impl ReferenceAnalysisErrorReason {
         match self {
             Self::MissingResolvedBinding => "missing resolved binding",
             Self::MissingResolvedCallTarget => "missing resolved call target",
+            Self::UnprovedLocalSharedCallableFamily => "local shared callable family has no closed checked-read authority",
             Self::MissingCheckedExpressionResult { .. } => "missing checked expression result",
             Self::MissingCheckedPlaceType { .. } => "missing checked place type",
             Self::MissingCheckedCallSignature { .. } => "missing checked call signature",
             Self::MissingCheckedReferenceOrigin => "missing checked-reference origin",
+            Self::AlreadyReleasedAllocation => "allocation has already been released",
+            Self::UnavailableFallibleAllocation => "fallible allocation is not known to be available",
+            Self::UnsupportedFallibleAllocationAccess => "fallible allocation access is not a supported whole Copy overwrite or direct guarded read",
+            Self::UnsupportedFallibleWholeAggregateRead => "whole fallible struct read requires a proven Copy type",
+            Self::NonLexicalFallibleStructInitializer => "fallible struct initializer requires a literal or a lexical binding of the field type",
+            Self::UnprovedReturnedArraySelector => "returned array index requires an exact bounded selector",
+            Self::UnprovedArrayLength => "core.array_len requires an exact local array extent",
+            Self::UnprovedFallibleCallInitializer => "fallible call initializer requires a checked allocation-free scalar callable",
+            Self::UnprovedWidenedArrayTransfer => "widened array backing must remain in its original local binding",
+            Self::MissingGuardedAllocationProof => "fallible allocation requires an exact proven null guard for its local binding",
             Self::MissingRequiredDereferenceOrigin => "missing required dereference origin",
             Self::UnwrittenRawPointerRead => "raw pointer read before an assignment on this path",
             Self::RegionReleaseMissing => "allocator region must be retired once on this terminating path",
@@ -794,6 +1179,11 @@ impl ReferenceAnalysisErrorReason {
             Self::RegionMemberRequiresFreeAll => "this allocation must be retired by its region owner",
             Self::RegionOwnerOutsideFlow => "allocator region owner is not established for this operation",
             Self::FallibleArrayRequiresMaterialization => "fallible allocation used without proving it succeeded",
+            Self::UnprovedCheckedArrayIndex => "checked projected borrow requires a proved in-range index",
+            Self::MissingDereferencedArrayExtent => "checked runtime array indexing requires the extent of the dereferenced backing",
+            Self::MissingDereferencedArrayWriteExtent => "checked runtime array write requires the extent of the dereferenced backing",
+            Self::UnprovedIndexedChildRelease => "indexed child release must identify one live backing with no remaining borrow",
+            Self::UnprovedIndexedRootRelease => "indexed array release must identify the live containing allocation and all children",
             Self::MoveFromArrayElement => "array elements cannot be moved individually",
             Self::MovedPlace => "read or move of unavailable place",
             Self::AssignmentDestinationsOverlap => "assignment targets require a distinctness proof",
@@ -902,7 +1292,7 @@ pub struct ScalarAutomaticReturnResult {
     pub state: ScalarAutomaticReturnResultState,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct ScalarEnumId {
     pub source: SourceIdentity,
     pub index: usize,
@@ -1024,6 +1414,16 @@ pub enum ScalarPlace {
     },
 }
 
+// Shape only; callers must authenticate the prepared borrow and backing.
+pub(crate) fn immediate_shared_array_place(place: &ScalarPlace) -> Option<(&ScalarPlace, ByteSpan)> {
+    let ScalarPlace::Dereference { pointer, .. } = place else { return None; };
+    match pointer.as_ref() {
+        ScalarExpression::CheckedAddress { mutability: ScalarReferenceMutability::Shared,
+            place: source @ ScalarPlace::Name { .. }, span } => Some((source, *span)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum ScalarPlaceIdentity {
     Name(String),
@@ -1058,11 +1458,13 @@ enum ScalarExpressionIdentity {
     CheckedAddress(ScalarReferenceMutability, ScalarPlaceIdentity),
     Dereference(ScalarPlaceIdentity),
     IndexedRead(ScalarPlaceIdentity),
+    IndexedInvoke(Box<ScalarExpressionIdentity>, Vec<ScalarExpressionIdentity>),
     StructLiteral(Vec<(String, ScalarExpressionIdentity)>),
     AllocatorQualifiedStructLiteral(Vec<(String, Option<ScalarExpressionIdentity>, ScalarExpressionIdentity)>),
     ArrayLiteral(Vec<ScalarExpressionIdentity>),
     GeneratedArray(Box<ScalarExpressionIdentity>, Box<ScalarExpressionIdentity>),
     IndexedCall(ScalarPlaceIdentity, Vec<ScalarExpressionIdentity>),
+    AnonymousCallable(ByteSpan),
     Binary(
         BinaryOperator,
         Box<ScalarExpressionIdentity>,
@@ -1084,7 +1486,7 @@ enum ScalarExpressionIdentity {
     Block(ScalarBlockIdentity),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum ScalarTypeIdentity {
     Unit,
     Bool,
@@ -1118,7 +1520,7 @@ enum ScalarTypeIdentity {
 #[derive(Clone, Debug, PartialEq)]
 struct ScalarBlockIdentity {
     items: Vec<ScalarBlockItemIdentity>,
-    final_output_values: Vec<(usize, ScalarTypeIdentity, ScalarExpressionIdentity)>,
+    final_output_values: Vec<(usize, ScalarTypeIdentity)>,
     unsafe_context: bool,
 }
 
@@ -1217,19 +1619,22 @@ fn scalar_expression_identity(expression: &ScalarExpression) -> ScalarExpression
                 field.allocator.as_ref().map(scalar_expression_identity),
                 scalar_expression_identity(&field.value),
             )).collect()),
+        ScalarExpression::IndexedInvoke { selected, arguments, .. } => ScalarExpressionIdentity::IndexedInvoke(
+            Box::new(scalar_expression_identity(selected)), arguments.iter().map(scalar_expression_identity).collect(),
+        ),
         ScalarExpression::StructLiteral { fields, .. } => ScalarExpressionIdentity::StructLiteral(
             fields
                 .iter()
                 .map(|field| (field.name.clone(), scalar_expression_identity(&field.value)))
                 .collect(),
         ),
+        ScalarExpression::AnonymousCallable { span, .. } => ScalarExpressionIdentity::AnonymousCallable(*span),
+        ScalarExpression::GeneratedArray { factory, count, .. } => ScalarExpressionIdentity::GeneratedArray(
+            Box::new(scalar_expression_identity(factory)), Box::new(scalar_expression_identity(count)),
+        ),
         ScalarExpression::ArrayLiteral { elements, .. } => ScalarExpressionIdentity::ArrayLiteral(
             elements.iter().map(scalar_expression_identity).collect(),
         ),
-        ScalarExpression::GeneratedArray { factory, count, .. } =>
-            ScalarExpressionIdentity::GeneratedArray(
-                Box::new(scalar_expression_identity(factory)), Box::new(scalar_expression_identity(count)),
-            ),
         ScalarExpression::IndexedCall { place, arguments, .. } =>
             ScalarExpressionIdentity::IndexedCall(scalar_place_identity(place),
                 arguments.iter().map(scalar_expression_identity).collect()),
@@ -1381,13 +1786,7 @@ fn scalar_block_identity(block: &ScalarBlock) -> ScalarBlockIdentity {
         final_output_values: block
             .final_output_values
             .iter()
-            .map(|value| {
-                (
-                    value.position,
-                    scalar_type_identity(&value.ty),
-                    scalar_expression_identity(&value.value),
-                )
-            })
+            .map(|value| (value.position, scalar_type_identity(&value.ty)))
             .collect(),
         unsafe_context: block.unsafe_context,
     }
@@ -1477,14 +1876,6 @@ pub struct ScalarOutputReceiver {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ScalarOutputValue {
-    pub position: usize,
-    pub ty: ScalarType,
-    pub span: ByteSpan,
-    pub value: ScalarExpression,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ScalarBindingOutputOrigin {
     SingleExpression,
     IndependentExpressions,
@@ -1504,6 +1895,15 @@ pub struct ScalarStructLiteralField {
     pub allocator: Option<ScalarExpression>,
     pub value: ScalarExpression,
     pub span: ByteSpan,
+}
+
+pub(crate) fn is_inline_ordinary_scalar(ty: &ScalarType) -> bool {
+    reference::aggregate::ordinary_value(ty)
+}
+
+pub(crate) fn has_inline_aggregate_field(fields: &[ScalarStructLiteralField]) -> bool {
+    fields.iter().any(|field| matches!(&field.value,
+        ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. }))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2114,6 +2514,11 @@ pub enum ScalarExpression {
         place: ScalarPlace,
         span: ByteSpan,
     },
+    IndexedInvoke {
+        selected: Box<ScalarExpression>,
+        arguments: Vec<ScalarExpression>,
+        span: ByteSpan,
+    },
     StructLiteral {
         fields: Vec<ScalarStructLiteralField>,
         span: ByteSpan,
@@ -2130,6 +2535,11 @@ pub enum ScalarExpression {
     IndexedCall {
         place: ScalarPlace,
         arguments: Vec<ScalarExpression>,
+        span: ByteSpan,
+    },
+    AnonymousCallable {
+        parameters: Vec<(String, ByteSpan)>,
+        body: Box<ScalarBlock>,
         span: ByteSpan,
     },
     Binary {
@@ -2185,13 +2595,83 @@ pub enum ScalarExternModule {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 pub struct ScalarBlock {
     pub items: Vec<ScalarBlockItem>,
     pub terminated_items: Vec<bool>,
-    pub final_output_values: Vec<ScalarOutputValue>,
+    pub final_output_values: Vec<ScalarOutputMetadata>,
     pub span: ByteSpan,
     pub unsafe_context: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+pub struct ScalarOutputMetadata {
+    pub position: usize,
+    pub ty: ScalarType,
+    pub span: ByteSpan,
+}
+
+#[derive(Serialize)]
+struct ScalarOutputWireRef<'a> {
+    position: usize,
+    ty: &'a ScalarType,
+    span: ByteSpan,
+    value: &'a ScalarExpression,
+}
+
+impl Serialize for ScalarBlock {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        struct ExpressionProjection<'a>(&'a ScalarBlock);
+        impl Serialize for ExpressionProjection<'_> {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                serializer.collect_seq(self.0.expressions())
+            }
+        }
+
+        struct OutputProjection<'a>(&'a ScalarBlock);
+        impl Serialize for OutputProjection<'_> {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                use serde::ser::{Error, SerializeSeq};
+                let metadata = &self.0.final_output_values;
+                let start = self.0.items.len().checked_sub(metadata.len()).ok_or_else(|| {
+                    S::Error::custom("ScalarBlock final output count exceeds item count")
+                })?;
+                let mut outputs = serializer.serialize_seq(Some(metadata.len()))?;
+                for (item, metadata) in self.0.items[start..].iter().zip(metadata) {
+                    let ScalarBlockItem::Expression(value) = item else {
+                        return Err(S::Error::custom("ScalarBlock final output is not an expression item"));
+                    };
+                    outputs.serialize_element(&ScalarOutputWireRef {
+                        position: metadata.position,
+                        ty: &metadata.ty,
+                        span: metadata.span,
+                        value,
+                    })?;
+                }
+                outputs.end()
+            }
+        }
+
+        let mut block = serializer.serialize_struct("ScalarBlock", 6)?;
+        block.serialize_field("items", &self.items)?;
+        block.serialize_field("terminated_items", &self.terminated_items)?;
+        block.serialize_field("expressions", &ExpressionProjection(self))?;
+        block.serialize_field("final_output_values", &OutputProjection(self))?;
+        block.serialize_field("span", &self.span)?;
+        block.serialize_field("unsafe_context", &self.unsafe_context)?;
+        block.end()
+    }
 }
 
 struct ScalarTailConditional<'a> {
@@ -2206,13 +2686,18 @@ enum ScalarBlockItemRole<'a> {
     Ordinary,
     FinalOutput {
         output: usize,
-        metadata: &'a ScalarOutputValue,
+        metadata: &'a ScalarOutputMetadata,
     },
 }
 
 impl ScalarBlock {
     #[cfg(test)]
     fn expression_items(&self) -> impl Iterator<Item = &ScalarExpression> {
+        self.expressions()
+    }
+
+    /// The expressions in source order, borrowed from the canonical block items.
+    pub fn expressions(&self) -> impl Iterator<Item = &ScalarExpression> {
         self.items.iter().filter_map(|item| match item {
             ScalarBlockItem::Expression(expression) => Some(expression),
             _ => None,
@@ -2221,7 +2706,7 @@ impl ScalarBlock {
 
     pub(crate) fn final_expressions(
         &self,
-    ) -> impl Iterator<Item = (&ScalarExpression, &ScalarOutputValue)> {
+    ) -> impl Iterator<Item = (&ScalarExpression, &ScalarOutputMetadata)> {
         let first_output = self.items.len() - self.final_output_values.len();
         self.items[first_output..]
             .iter()
@@ -2244,6 +2729,15 @@ impl ScalarBlock {
         if self.final_output_values.len() != 1 { return None; }
         let (expression, _) = self.final_expressions().next()?;
         matches!(expression, ScalarExpression::Assignment(_)).then_some(expression)
+    }
+
+    pub(crate) fn final_expression(&self, index: usize) -> Option<(&ScalarExpression, &ScalarOutputMetadata)> {
+        let metadata = self.final_output_values.get(index)?;
+        let first_output = self.items.len() - self.final_output_values.len();
+        let ScalarBlockItem::Expression(expression) = &self.items[first_output + index] else {
+            unreachable!("canonical final output is an expression item");
+        };
+        Some((expression, metadata))
     }
 
     fn tail_conditional(&self) -> Option<ScalarTailConditional<'_>> {
@@ -2296,7 +2790,7 @@ pub enum ScalarBlockItem {
     LocalFunction(Box<ScalarFunction>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 pub struct ScalarAssignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compound: Option<ScalarAssignmentCompound>,
@@ -2305,7 +2799,6 @@ pub struct ScalarAssignment {
     pub receiver_span: Option<ByteSpan>,
     pub target_span: ByteSpan,
     pub targets: Vec<ScalarAssignmentTarget>,
-    pub value: ScalarExpression,
     pub values: Vec<ScalarExpression>,
     pub span: ByteSpan,
 }
@@ -2314,6 +2807,27 @@ pub struct ScalarAssignment {
 pub struct ScalarAssignmentCompound {
     pub operator: BinaryOperator,
     pub span: ByteSpan,
+}
+
+impl Serialize for ScalarAssignment {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeStruct};
+
+        let value = self.values.first().ok_or_else(|| {
+            S::Error::custom("ScalarAssignment has no right-hand expression")
+        })?;
+        let mut wire = serializer.serialize_struct("ScalarAssignment", 8 + usize::from(self.compound.is_some()))?;
+        if let Some(compound) = &self.compound { wire.serialize_field("compound", compound)?; }
+        wire.serialize_field("receiver", &self.receiver)?;
+        wire.serialize_field("target", &self.target)?;
+        wire.serialize_field("receiver_span", &self.receiver_span)?;
+        wire.serialize_field("target_span", &self.target_span)?;
+        wire.serialize_field("targets", &self.targets)?;
+        wire.serialize_field("value", value)?;
+        wire.serialize_field("values", &self.values)?;
+        wire.serialize_field("span", &self.span)?;
+        wire.end()
+    }
 }
 
 struct ScalarAssignmentRhs<'a> {
@@ -2354,7 +2868,8 @@ pub struct ScalarAssignmentTarget {
     pub place: ScalarPlace,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[serde(try_from = "ScalarBindingWire")]
 pub struct ScalarBinding {
     pub name: String,
     pub name_span: ByteSpan,
@@ -2362,12 +2877,137 @@ pub struct ScalarBinding {
     pub value: ScalarExpression,
     pub receivers: Vec<ScalarOutputReceiver>,
     pub output_sequence: ScalarOutputSequence,
-    pub output_values: Vec<ScalarOutputValue>,
+    pub output_values: Vec<ScalarOutputMetadata>,
+    secondary_initializers: Vec<ScalarExpression>,
     pub output_origin: ScalarBindingOutputOrigin,
     pub is_allocation: bool,
-    #[serde(default)]
     pub fallible_allocation_span: Option<ByteSpan>,
+    pub fallible_assignment: Option<ByteSpan>,
     pub span: ByteSpan,
+}
+
+#[derive(Deserialize)]
+struct ScalarBindingWire {
+    name: String,
+    name_span: ByteSpan,
+    declared_type: ScalarType,
+    value: ScalarExpression,
+    receivers: Vec<ScalarOutputReceiver>,
+    output_sequence: ScalarOutputSequence,
+    output_values: Vec<ScalarBindingOutputWire>,
+    output_origin: ScalarBindingOutputOrigin,
+    is_allocation: bool,
+    #[serde(default)]
+    fallible_assignment: Option<ByteSpan>,
+    #[serde(default)]
+    fallible_allocation_span: Option<ByteSpan>,
+    span: ByteSpan,
+}
+
+#[derive(Deserialize)]
+struct ScalarBindingOutputWire {
+    position: usize,
+    ty: ScalarType,
+    span: ByteSpan,
+    value: ScalarExpression,
+}
+
+impl TryFrom<ScalarBindingWire> for ScalarBinding {
+    type Error = &'static str;
+
+    fn try_from(wire: ScalarBindingWire) -> Result<Self, Self::Error> {
+        if wire.output_values.len() != wire.receivers.len() {
+            return Err("ScalarBinding output metadata doesn't match its receivers");
+        }
+        let independent = !wire.is_allocation
+            && wire.output_origin == ScalarBindingOutputOrigin::IndependentExpressions;
+        let mut secondary_initializers = Vec::new();
+        let output_values = wire.output_values.into_iter().enumerate().map(|(index, output)| {
+            if independent && index != 0 {
+                secondary_initializers.push(output.value);
+            }
+            ScalarOutputMetadata {
+                position: output.position,
+                ty: output.ty,
+                span: output.span,
+            }
+        }).collect();
+        Ok(Self {
+            name: wire.name,
+            name_span: wire.name_span,
+            declared_type: wire.declared_type,
+            value: wire.value,
+            receivers: wire.receivers,
+            output_sequence: wire.output_sequence,
+            output_values,
+            secondary_initializers,
+            output_origin: wire.output_origin,
+            is_allocation: wire.is_allocation,
+            fallible_assignment: wire.fallible_assignment,
+            fallible_allocation_span: wire.fallible_allocation_span,
+            span: wire.span,
+        })
+    }
+}
+
+impl Serialize for ScalarBinding {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeSeq, SerializeStruct};
+
+        struct Outputs<'a>(&'a ScalarBinding);
+        impl Serialize for Outputs<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let binding = self.0;
+                let mut values = serializer.serialize_seq(Some(binding.output_values.len()))?;
+                let projects_primary = binding.is_allocation
+                    || binding.output_origin == ScalarBindingOutputOrigin::SingleExpression;
+                for (index, metadata) in binding.output_values.iter().enumerate() {
+                    let value = if index == 0 || projects_primary {
+                        &binding.value
+                    } else {
+                        binding.secondary_initializers.get(index - 1).ok_or_else(|| {
+                            S::Error::custom("ScalarBinding has no independent expression for its output")
+                        })?
+                    };
+                    values.serialize_element(&ScalarOutputWireRef {
+                        position: metadata.position, ty: &metadata.ty, span: metadata.span, value,
+                    })?;
+                }
+                values.end()
+            }
+        }
+
+        if self.output_values.len() != self.receivers.len() {
+            return Err(S::Error::custom("ScalarBinding output metadata doesn't match its receivers"));
+        }
+        let mut wire = serializer.serialize_struct(
+            "ScalarBinding", 10 + usize::from(self.fallible_assignment.is_some()) + usize::from(self.fallible_allocation_span.is_some()),
+        )?;
+        wire.serialize_field("name", &self.name)?;
+        wire.serialize_field("name_span", &self.name_span)?;
+        wire.serialize_field("declared_type", &self.declared_type)?;
+        wire.serialize_field("value", &self.value)?;
+        wire.serialize_field("receivers", &self.receivers)?;
+        wire.serialize_field("output_sequence", &self.output_sequence)?;
+        wire.serialize_field("output_values", &Outputs(self))?;
+        wire.serialize_field("output_origin", &self.output_origin)?;
+        wire.serialize_field("is_allocation", &self.is_allocation)?;
+        if let Some(allocation_span) = self.fallible_allocation_span { wire.serialize_field("fallible_allocation_span", &allocation_span)?; }
+        if let Some(fallible_assignment) = self.fallible_assignment {
+            wire.serialize_field("fallible_assignment", &fallible_assignment)?;
+        }
+        wire.serialize_field("span", &self.span)?;
+        wire.end()
+    }
+}
+
+pub(crate) fn generated_runtime_scalar_binding(binding: &ScalarBinding) -> bool {
+    !binding.is_allocation && binding.fallible_assignment.is_none() && binding.receivers.len() == 1
+        && matches!(binding.declared_type, ScalarType::RuntimeArray { .. })
+        // Prepared typechecking and the occurrence table authenticate the
+        // extent. Its surface expression need not be an identifier or call.
+        && matches!(&binding.value, ScalarExpression::GeneratedArray { factory, .. }
+            if matches!(factory.as_ref(), ScalarExpression::Name { .. }))
 }
 
 pub(crate) enum ScalarBindingOutput<'a> {
@@ -2381,13 +3021,17 @@ impl ScalarBinding {
             && self.receivers.iter().all(|receiver| receiver.allocation_length.is_none())
     }
 
+    pub(crate) fn secondary_initializers_mut(&mut self) -> impl Iterator<Item = &mut ScalarExpression> {
+        self.secondary_initializers.iter_mut()
+    }
+
     pub(crate) fn output_source(&self, position: usize) -> ScalarBindingOutput<'_> {
-        if position == 0 {
+        if position == 0 || self.is_allocation {
             return ScalarBindingOutput::Evaluate(&self.value);
         }
         match self.output_origin {
             ScalarBindingOutputOrigin::IndependentExpressions => {
-                ScalarBindingOutput::Evaluate(&self.output_values[position].value)
+                ScalarBindingOutput::Evaluate(&self.secondary_initializers[position - 1])
             }
             ScalarBindingOutputOrigin::SingleExpression => {
                 ScalarBindingOutput::ProjectPrimary { output: position }
@@ -2823,6 +3467,7 @@ pub fn derive_scalar_program_from_cst_with_layout(
     }
 }
 
+pub(crate) mod anonymous_callable;
 mod declarations;
 use declarations::ScalarDeclarationEnvironment;
 mod inference;
@@ -2837,6 +3482,7 @@ pub(crate) mod layout;
 pub use layout::ScalarTargetLayouts;
 use layout::{resolve_program_struct_layouts, resolve_project_struct_layouts};
 mod resolution;
+pub(crate) use resolution::substitute_passive_array_allocation_types;
 use resolution::{
     enum_member_in_module, module_nominal_types, resolve_module_item_places, resolve_module_types_in_project,
     resolve_program_places, resolve_program_types,
@@ -3031,6 +3677,13 @@ fn typecheck_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
 fn typecheck_scalar_project_with_occurrences(
     project: ScalarProject,
 ) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
+    typecheck_scalar_project_with_occurrences_for(project, None)
+}
+
+fn typecheck_scalar_project_with_occurrences_for(
+    project: ScalarProject,
+    isolated_anonymous_arm: Option<ByteSpan>,
+) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
     let mut project = project;
     let mut diagnostics = Vec::new();
     for module in &mut project.modules {
@@ -3153,6 +3806,13 @@ fn typecheck_scalar_project_with_occurrences(
                         );
                     }
                     (&binding.name, binding.span, Some(&binding.declared_type))
+                }
+                ScalarItem::Function(function) if ordinal == 0 && function.name.is_empty()
+                    && isolated_anonymous_arm == Some(function.span) => {
+                    // The isolated arm has no declaration name or named scope
+                    // entry. Its signature and body use the ordinary checker.
+                    validate_module_type(&module.source, &function.signature, function.span, &mut diagnostics);
+                    continue;
                 }
                 ScalarItem::Function(function) => {
                     validate_identifier_style(
@@ -3332,6 +3992,7 @@ fn typecheck_scalar_project_with_occurrences(
                         std::slice::from_ref(function)
                     };
                     for function in bodies {
+                        inference.set_private_mutable_projection_body(function);
                         let ScalarType::Callable {
                             outputs,
                             parameters,
@@ -3564,6 +4225,17 @@ pub fn prepare_scalar_project(
     initialization_order: Vec<SourceIdentity>,
     inputs: ScalarPreparationInputs,
 ) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
+    prepare_scalar_project_with_access(declarations, initialization_order, inputs, None)
+}
+
+/// Prepare ordinary user sources once. A source supplied by the build host
+/// may satisfy the checked-access capability; it is not a user import.
+pub fn prepare_scalar_project_with_access(
+    declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
+    initialization_order: Vec<SourceIdentity>,
+    inputs: ScalarPreparationInputs,
+    checked_access: Option<wosy_stdlib_source::CheckedAccessComponent>,
+) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
     let mut modules = Vec::with_capacity(declarations.len());
     let mut diagnostics = Vec::new();
     for (declarations, namespace_bindings) in declarations {
@@ -3591,7 +4263,7 @@ pub fn prepare_scalar_project(
             },
         ));
     }
-    PreparedScalarProject::new(project)
+    PreparedScalarProject::new_with_access(project, checked_access.map(|source| (source, inputs.target_layout)))
 }
 
 pub fn validate_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
@@ -3735,40 +4407,33 @@ fn derive_binding(node: &CstNode) -> ScalarBinding {
             .map(|child| derive_expression(&child))
             .collect::<Vec<_>>()
     });
-    let value = outputs
-        .first()
-        .cloned()
-        .unwrap_or(ScalarExpression::Integer {
-            value: BigInt::from(0),
-            span: wosy_syntax::byte_span(node),
-        });
-    let name = receivers[0].name.clone();
-    let output_values = receivers
-        .iter()
-        .enumerate()
-        .map(|(position, receiver)| ScalarOutputValue {
-            position,
-            ty: receiver.ty.clone(),
-            span: if outputs.is_empty() {
-                receiver.span
-            } else {
-                span_of(if outputs.len() == 1 {
-                    &value
-                } else {
-                    &outputs[position]
-                })
-            },
-            value: if outputs.is_empty() || outputs.len() == 1 {
-                value.clone()
-            } else {
-                outputs[position].clone()
-            },
-        })
-        .collect::<Vec<_>>();
+    let is_allocation = outputs.is_empty();
     let output_origin = match outputs.len() {
         1 => ScalarBindingOutputOrigin::SingleExpression,
         _ => ScalarBindingOutputOrigin::IndependentExpressions,
     };
+    let mut outputs = outputs.into_iter();
+    let value = outputs.next().unwrap_or_else(|| ScalarExpression::Integer {
+        value: BigInt::from(0),
+        span: wosy_syntax::byte_span(node),
+    });
+    let secondary_initializers = outputs.collect::<Vec<_>>();
+    let name = receivers[0].name.clone();
+    let output_values = receivers
+        .iter()
+        .enumerate()
+        .map(|(position, receiver)| ScalarOutputMetadata {
+            position,
+            ty: receiver.ty.clone(),
+            span: if is_allocation {
+                receiver.span
+            } else if position == 0 || output_origin == ScalarBindingOutputOrigin::SingleExpression {
+                span_of(&value)
+            } else {
+                span_of(&secondary_initializers[position - 1])
+            },
+        })
+        .collect::<Vec<_>>();
     let output_sequence = ScalarOutputSequence {
         outputs: receivers
             .iter()
@@ -3790,8 +4455,11 @@ fn derive_binding(node: &CstNode) -> ScalarBinding {
         receivers,
         output_sequence,
         output_values,
+        secondary_initializers,
         output_origin,
-        is_allocation: outputs.is_empty(),
+        is_allocation,
+        fallible_assignment: direct_token(node, SyntaxKind::FallibleAssignmentOperator)
+            .as_ref().map(token_span),
         fallible_allocation_span: direct_token(&node, SyntaxKind::FallibleAllocationOperator)
             .map(|operator| token_span(&operator)),
         span: wosy_syntax::byte_span(node),
@@ -4136,6 +4804,14 @@ fn derive_function(node: &CstNode) -> ScalarFunction {
         reference_cfg: ScalarReferenceCfg {
             primary_call_points: HashMap::new(),
             indirect_checked_returns: BTreeSet::new(),
+            runtime_array_read_sites: HashMap::new(),
+            runtime_array_child_sites: Vec::new(),
+            runtime_array_exclusive_sites: HashMap::new(),
+            runtime_array_field_sites: HashMap::new(),
+            checked_retirement: None,
+            raw_indexed_array_roots: Default::default(),
+            observed_runtime_allocations: None,
+            guarded_scalar_allocation: None,
             facts: Vec::new(),
             points: Vec::new(),
             initial_points: Vec::new(),
@@ -4222,6 +4898,14 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
                 reference_cfg: ScalarReferenceCfg {
                     primary_call_points: HashMap::new(),
                     indirect_checked_returns: BTreeSet::new(),
+                    runtime_array_read_sites: HashMap::new(),
+                    runtime_array_child_sites: Vec::new(),
+                    runtime_array_exclusive_sites: HashMap::new(),
+                    runtime_array_field_sites: HashMap::new(),
+                    checked_retirement: None,
+                    raw_indexed_array_roots: Default::default(),
+                    observed_runtime_allocations: None,
+                    guarded_scalar_allocation: None,
                     facts: Vec::new(),
                     points: Vec::new(),
                     initial_points: Vec::new(),
@@ -4261,6 +4945,14 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
         reference_cfg: ScalarReferenceCfg {
             primary_call_points: HashMap::new(),
             indirect_checked_returns: BTreeSet::new(),
+            runtime_array_read_sites: HashMap::new(),
+            runtime_array_child_sites: Vec::new(),
+            runtime_array_exclusive_sites: HashMap::new(),
+            runtime_array_field_sites: HashMap::new(),
+            checked_retirement: None,
+            raw_indexed_array_roots: Default::default(),
+            observed_runtime_allocations: None,
+            guarded_scalar_allocation: None,
             facts: Vec::new(),
             points: Vec::new(),
             initial_points: Vec::new(),
@@ -4284,13 +4976,62 @@ pub(crate) mod control;
 mod occurrence_obligations;
 mod reference;
 pub(crate) use reference::PreparedCaptureCell;
+pub(crate) use reference::{ModuleArrayExtentSource, ModuleArrayReturnSite};
 mod static_calls;
-pub(crate) use reference::aggregate::{AggregateReservations, ClosedAggregates, ClosedBody, ClosedCall, ClosedInitializer, ClosedInitializerInput, ClosedInput, ClosedReturn};
+pub(crate) use reference::aggregate::{private_runtime_whole_row_signature, private_runtime_copy_return_signature as reference_copy_return_signature, exclusive_runtime_relay_signature, private_runtime_copy_child_store_signature, private_runtime_copy_read_signature, private_runtime_copy_write_signature, private_runtime_read_signature, private_runtime_write_signature, mixed_owned_struct_result, mixed_owner_result_lanes, AggregateReservations, ArrayWriterSide, ClosedAggregates, ClosedBody, ClosedCall, ClosedFreshRecommit, ClosedInitializer, ClosedInitializerInput, ClosedInput, ClosedLiteralArray, ClosedLocalArrayRelease, ClosedReturn, FixedViewBacking, FreshArrayExtent, ReceiptGate, RecommittedArrayExtent, ReplacementArrayExtent, ReturnedArrayAddress};
 pub(crate) use static_calls::{BoundLexicalCallable, PreparedProgram};
 pub use static_calls::{
     analyze_scalar_build, PreparedScalarProject, ScalarBuildValidation,
     ScalarProjectPreparationRejection,
 };
+pub(crate) fn fallible_total_unary_bound(ty: &ScalarType, op: &UnaryOperator) -> Option<u64> {
+    match (ty, op) {
+        (ScalarType::Bool, UnaryOperator::LogicalNot) => Some(1),
+        (ScalarType::I32, UnaryOperator::BitwiseNot) => Some(u64::from(u32::MAX)),
+        (ScalarType::U64, UnaryOperator::BitwiseNot) => Some(u64::MAX),
+        _ => None,
+    }
+}
+
+pub(crate) fn fallible_composite_expression(expression: &ScalarExpression) -> bool {
+    matches!(expression, ScalarExpression::Binary { .. } | ScalarExpression::If { .. }
+        | ScalarExpression::Unary { operator: UnaryOperator::LogicalNot | UnaryOperator::BitwiseNot, .. })
+}
+
+pub(crate) fn widened_local_literal(binding: &ScalarBinding) -> Option<(&ScalarType, &[ScalarExpression], ByteSpan)> {
+    let ScalarType::RuntimeArray { element, .. } = &binding.declared_type else { return None };
+    let ScalarExpression::ArrayLiteral { elements, span } = &binding.value else { return None };
+    (!binding.is_allocation && binding.fallible_assignment.is_none() && binding.receivers.len() == 1
+        && reference::aggregate::ordinary_value(element))
+        .then_some((element, elements, *span))
+}
+
+pub(crate) fn guarded_runtime_literal(binding: &ScalarBinding) -> Option<(&ScalarType, &[ScalarExpression], ByteSpan)> {
+    let ScalarType::RuntimeArray { element, .. } = &binding.declared_type else { return None; };
+    let ScalarExpression::ArrayLiteral { elements, span } = &binding.value else { return None; };
+    (!binding.is_allocation && binding.fallible_assignment.is_some() && binding.receivers.len() == 1
+        && matches!(element.as_ref(), ScalarType::U64 | ScalarType::I32) && !elements.is_empty())
+        .then_some((element, elements, *span))
+}
+
+fn fixed_copy_owning_signature(parameters: &[ScalarType], outputs: &ScalarOutputSequence) -> bool {
+    reference::aggregate::neutral_array_signature(parameters, outputs)
+}
+
+pub(crate) fn fixed_copy_to_runtime<'a>(target: &ScalarType, actual: &'a ScalarType) -> Option<(&'a ScalarType, u64)> {
+    let ScalarType::RuntimeArray { element: target, .. } = target else { return None };
+    let ScalarType::Array { element, length, .. } = actual else { return None };
+    (element == target && reference::aggregate::ordinary_value(element)).then_some((element.as_ref(), *length))
+}
+
+pub(crate) fn widened_fixed_copy<'a>(binding: &ScalarBinding, actual: &'a ScalarType) -> Option<(&'a ScalarType, u64)> {
+    if binding.is_allocation || binding.fallible_assignment.is_some()
+        || binding.receivers.len() != 1 || binding.output_origin != ScalarBindingOutputOrigin::SingleExpression
+        || !matches!(binding.value, ScalarExpression::Name { .. })
+    { return None; }
+    fixed_copy_to_runtime(&binding.declared_type, actual)
+}
+
 fn derive_type(node: &CstNode) -> ScalarType {
     let actual = if matches!(node.kind(), SyntaxKind::TypeSpec | SyntaxKind::Punctuation) {
         node.descendants()
@@ -4694,18 +5435,19 @@ fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBloc
                 .enumerate()
                 .map(|(position, child)| {
                     let value = derive_expression(&child);
-                    ScalarOutputValue {
+                    let metadata = ScalarOutputMetadata {
                         position,
                         ty: ScalarType::Error,
                         span: span_of(&value),
-                        value,
-                    }
+                    };
+                    items.push(ScalarBlockItem::Expression(value));
+                    metadata
                 })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
     if final_output_values.is_empty() {
-        if let Some((item, ScalarBlockItem::Expression(value), false)) = last_block_item
+        if let Some((item, ScalarBlockItem::Expression(_), false)) = last_block_item
             .as_ref()
             .zip(items.last())
             .zip(terminated_items.last())
@@ -4717,22 +5459,15 @@ fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBloc
                         .into_iter()
                         .any(|actual| actual.kind() == SyntaxKind::Unsafe)
             }) {
-                final_output_values.push(ScalarOutputValue {
+                final_output_values.push(ScalarOutputMetadata {
                     position: 0,
                     ty: ScalarType::Error,
                     span: wosy_syntax::byte_span(&expression),
-                    value: value.clone(),
                 });
-                items.pop();
                 terminated_items.pop();
             }
         }
     }
-    items.extend(
-        final_output_values
-            .iter()
-            .map(|output| ScalarBlockItem::Expression(output.value.clone())),
-    );
     terminated_items.extend(final_output_values.iter().map(|_| false));
     ScalarBlock {
         items,
@@ -4847,7 +5582,6 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
         .filter(|child| child.kind() == SyntaxKind::Expression)
         .map(|child| derive_expression(&child))
         .collect::<Vec<_>>();
-    let value = values[0].clone();
     ScalarAssignment {
         compound,
         receiver,
@@ -4855,7 +5589,6 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
         receiver_span,
         target_span,
         targets,
-        value,
         values,
         span: wosy_syntax::byte_span(node),
     }
@@ -4957,9 +5690,32 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 span: wosy_syntax::byte_span(actual),
             }
         }
+        SyntaxKind::GeneratedArray => {
+            let children = direct_nodes(&actual);
+            let [factory, count] = children.as_slice() else { unreachable!("authored generated array operands"); };
+            ScalarExpression::GeneratedArray {
+                factory: Box::new(derive_expression(factory)),
+                count: Box::new(derive_expression(count)),
+                span: wosy_syntax::byte_span(&actual),
+            }
+        }
+        SyntaxKind::GeneratedCallableFactory => {
+            let mut parameters = Vec::new();
+            if let Some(list) = actual.children().find(|node| node.kind() == SyntaxKind::Parameters) {
+                parameters.extend(list.children_with_tokens().filter_map(NodeOrToken::into_token)
+                    .filter(|token| token.kind() == SyntaxKind::Identifier)
+                    .map(|token| (token.text().to_owned(), token_span(&token))));
+            }
+            let body = actual.children().find(|node| node.kind() == SyntaxKind::Block)
+                .expect("authored anonymous body");
+            ScalarExpression::AnonymousCallable {
+                parameters, body: Box::new(derive_block(&body)), span: wosy_syntax::byte_span(&actual),
+            }
+        }
         SyntaxKind::ArrayLiteral => ScalarExpression::ArrayLiteral {
-            elements: actual.children()
-                .filter(|child| child.kind() == SyntaxKind::Expression)
+            elements: direct_nodes(&actual)
+                .into_iter()
+                .filter(|child| matches!(child.kind(), SyntaxKind::Expression | SyntaxKind::CallableLiteral))
                 .map(|child| derive_expression(&child))
                 .collect(),
             span: wosy_syntax::byte_span(actual),
@@ -5179,6 +5935,15 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 )
             }
         }
+        SyntaxKind::IndexedCallableInvocation => {
+            let nodes = direct_nodes(&actual);
+            let (selected, arguments) = nodes.split_first().expect("indexed callable selection");
+            ScalarExpression::IndexedInvoke {
+                selected: Box::new(derive_expression(selected)),
+                arguments: arguments.iter().map(derive_expression).collect(),
+                span: wosy_syntax::byte_span(&actual),
+            }
+        }
         SyntaxKind::IndexedPlace => ScalarExpression::IndexedRead {
             place: derive_place(actual),
             span: wosy_syntax::byte_span(actual),
@@ -5193,7 +5958,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 .find(|child| {
                     matches!(
                         child.kind(),
-                        SyntaxKind::IndexedPlace | SyntaxKind::PlaceTarget | SyntaxKind::ParenthesizedDereferencePlace
+                        SyntaxKind::PlaceTarget | SyntaxKind::ParenthesizedDereferencePlace | SyntaxKind::IndexedPlace
                     )
                 })
                 .expect("checked address target");
@@ -5540,6 +6305,7 @@ fn span_of(expression: &ScalarExpression) -> ByteSpan {
         ScalarExpression::CallableLiteral(literal) => literal.span,
         ScalarExpression::Assignment(assignment) => assignment.span,
         ScalarExpression::EnumConstructor { span, .. } | ScalarExpression::Match { span, .. } => *span,
+        ScalarExpression::AnonymousCallable { span, .. } => *span,
         ScalarExpression::Name { span, .. }
         | ScalarExpression::Member { span, .. }
         | ScalarExpression::ValueField { span, .. }
@@ -5559,6 +6325,7 @@ fn span_of(expression: &ScalarExpression) -> ByteSpan {
         | ScalarExpression::CheckedAddress { span, .. }
         | ScalarExpression::Dereference { span, .. }
         | ScalarExpression::IndexedRead { span, .. }
+        | ScalarExpression::IndexedInvoke { span, .. }
         | ScalarExpression::StructLiteral { span, .. }
         | ScalarExpression::ArrayLiteral { span, .. }
         | ScalarExpression::GeneratedArray { span, .. }
@@ -5578,3 +6345,6 @@ mod project_static_tests;
 
 #[cfg(test)]
 mod standalone_static_tests;
+
+#[cfg(test)]
+pub(crate) use static_calls::analyze_scalar_build_without_projected;

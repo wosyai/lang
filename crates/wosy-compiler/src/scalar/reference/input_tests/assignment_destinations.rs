@@ -142,6 +142,7 @@ fn prepared_projected_assignment_roots_are_authoritative_on_both_routes_and_layo
                 for points in [&mut expected.points, &mut expected.initial_points] {
                     let mut mutations = 0;
                     for point in points {
+                        let point_range = point.source_span.range;
                         match &mut point.kind {
                             CfgPointKind::Assign { target, .. } if item == 1 => {
                                 assert_eq!(target.binding, binding);
@@ -149,7 +150,7 @@ fn prepared_projected_assignment_roots_are_authoritative_on_both_routes_and_layo
                                 mutations += 1;
                             }
                             CfgPointKind::Assign { target, .. } if item == 2 => {
-                                assert_eq!(point.source_span.range, destination.target_span);
+                                assert_eq!(point_range, destination.target_span);
                                 assert_eq!(target.binding, module_binding(&SourceSpan::new(source.clone(), global.name_span)));
                                 rename_destination_root(&mut target.place, spelling);
                                 mutations += 1;
@@ -555,7 +556,7 @@ fn grouped_projected_writes_consume_saved_previous_origins_including_empty_sets(
             let mut points = Vec::new();
             let mut add = |kind, possible_origins| {
                 let index = points.len();
-                points.push(ReferenceFlowPoint {
+                points.push(ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
                     id: CfgPointId(index),
                     kind,
                     source_span: SourceSpan::new(
@@ -569,7 +570,7 @@ fn grouped_projected_writes_consume_saved_previous_origins_including_empty_sets(
                     } else {
                         Vec::new()
                     },
-                });
+                }));
             };
             add(CfgPointKind::Entry, Some(BTreeSet::new()));
             add(
@@ -666,6 +667,14 @@ fn grouped_projected_writes_consume_saved_previous_origins_including_empty_sets(
             let mut grouped = ScalarReferenceCfg {
                 primary_call_points: HashMap::new(),
                 indirect_checked_returns: BTreeSet::new(),
+                runtime_array_read_sites: HashMap::new(),
+                runtime_array_child_sites: Vec::new(),
+                runtime_array_exclusive_sites: HashMap::new(),
+                runtime_array_field_sites: HashMap::new(),
+                checked_retirement: None,
+                raw_indexed_array_roots: Default::default(),
+                observed_runtime_allocations: None,
+                guarded_scalar_allocation: None,
                 facts: facts.clone(),
                 points,
                 initial_points: Vec::new(),
@@ -685,7 +694,7 @@ fn grouped_projected_writes_consume_saved_previous_origins_including_empty_sets(
             let mut per_write = grouped.clone();
             per_write.points[6].kind = CfgPointKind::Join;
             grouped.initial_points = grouped.points.clone();
-            let errors = transfer_reference_facts((&mut grouped).into(), &BTreeMap::new(), &HashMap::new(), None, None, None);
+            let errors = transfer_reference_facts(ReferenceTransferCfg::new(&mut grouped, None), &BTreeMap::new(), &HashMap::new(), None, None, None);
             assert!(
                 errors.is_empty(),
                 "seeded={seeded} through={through}: {errors:?}"
@@ -719,7 +728,7 @@ fn grouped_projected_writes_consume_saved_previous_origins_including_empty_sets(
             );
             assert!(!previous_origins.contains(&ReferenceOriginId(1)));
             per_write.initial_points = per_write.points.clone();
-            let errors = transfer_reference_facts((&mut per_write).into(), &BTreeMap::new(), &HashMap::new(), None, None, None);
+            let errors = transfer_reference_facts(ReferenceTransferCfg::new(&mut per_write, None), &BTreeMap::new(), &HashMap::new(), None, None, None);
             assert!(errors.is_empty(), "{errors:?}");
             let (previous_origins, previous_loans) = match &per_write.points[8].kind {
                 CfgPointKind::Assign {

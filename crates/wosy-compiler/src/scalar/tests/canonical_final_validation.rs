@@ -294,7 +294,6 @@ fn canonical_final_validation_borrows_mixed_forwarded_and_conditional_roots_on_b
                     metadata,
                     &function.body.final_output_values[position]
                 ));
-                assert!(!std::ptr::eq(expression, &metadata.value));
             }
         }
         let single = typecheck_scalar_program(declarations, target);
@@ -399,7 +398,18 @@ fn dynamic_second_destination_index_is_used_even_when_distinctness_is_rejected()
     let parsed = parse_source(root.clone(), text.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let cst = parsed.result.canonical_cst();
+    let disjoint = "%%start\nu8[2] values = [1, 1];\nunit(u64, u8, u8) set = fn(index, first, second) { u8[2] local = [1, 1]; local[0], values[index] = first, second; };\n%%end";
+    let separate = parse_source(root.clone(), disjoint.into(), &[]);
+    assert!(separate.diagnostics.is_empty(), "{:?}", separate.diagnostics);
+
     for target_layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let progress = derive_scalar_program_from_cst_with_layout(separate.result.canonical_cst(), target_layout);
+        assert!(progress.diagnostics.is_empty(), "different allocation roots are already distinct: {:?}", progress.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(separate.result.canonical_cst()), Vec::new())],
+            vec![root.clone()], ScalarPreparationInputs { target_layout },
+        ).unwrap_or_else(|failure| panic!("disjoint owners were refused: {:?}", failure.diagnostics));
+        assert!(analyze_scalar_build(&prepared).diagnostics().is_empty());
         let single = derive_scalar_program_from_cst_with_layout(cst, target_layout);
         let Err(project) = prepare_scalar_project(
             vec![(derive_scalar_declarations_from_cst(cst), Vec::new())],

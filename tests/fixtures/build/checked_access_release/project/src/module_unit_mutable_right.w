@@ -1,0 +1,31 @@
+%%start
+u64 initial = 3;
+u8[initial] left;
+u8[initial] right;
+u8[initial] saved;
+unit(u64) make_left = fn(count) {
+    unsafe {
+        *?u8 next = core.alloc(count, 1);
+        if (next == null) { core.system_panic(); };
+        core.free(&left);
+        core.rebind(&left, next, count);
+    };
+    if (core.array_len(&left) != count) { core.system_panic(); };
+    left[count - 1] = 17;
+};
+unit(u64) make_right = fn(count) {
+    unsafe {
+        *?u8 next = core.alloc(count, 1);
+        if (next == null) { core.system_panic(); };
+        core.free(&right);
+        core.rebind(&right, next, count);
+    };
+    if (core.array_len(&right) != count) { core.system_panic(); };
+    right[count - 1] = 31;
+};
+unit(u64) selected = make_left;
+bool() choose = fn { false };
+if (choose()) { saved = right; } else { saved = left; selected = make_right; };
+selected(5);
+if (core.array_len(&saved) != initial) { core.system_panic(); };
+%%end

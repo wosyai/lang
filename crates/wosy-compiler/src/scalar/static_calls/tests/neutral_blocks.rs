@@ -361,13 +361,21 @@ fn public_prepare_retains_typed_allocation_lengths_without_query_calls() {
         let build = crate::analyze_scalar_build(&prepared);
         assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
         let cfg = build.reference_cfg(0, 2, None).unwrap();
-        assert_eq!(
-            cfg.points
-                .iter()
-                .filter(|point| matches!(point.kind, CfgPointKind::Call { .. }))
-                .count(),
-            1
-        );
+        let [outer, inner] = function.allocation_length_calls.as_slice() else { unreachable!() };
+        let output_call = cfg.primary_call_point(output.expression).unwrap();
+        let inner_call = cfg.primary_call_point(*inner).unwrap();
+        let outer_call = cfg.primary_call_point(*outer).unwrap();
+        let calls: Vec<_> = cfg.points.iter().filter_map(|point| {
+            let CfgPointKind::Call { output: 0, target: actual, .. } = &point.kind else { return None; };
+            assert_eq!(actual, &target);
+            Some(point.id)
+        }).collect();
+        assert_eq!(calls, [inner_call, outer_call, output_call]);
+        let allocated = cfg.points.iter().find(|point| matches!(&point.kind, CfgPointKind::Bind { binding }
+            if cfg.allocations.contains(binding))).unwrap();
+        assert!(outer_call < allocated.id && allocated.id < output_call,
+            "ordinary build evaluates actual length calls before binding, not the query placeholder");
+
     }
 }
 
@@ -415,10 +423,19 @@ fn callable_allocation_length_targets_use_pre_binding_scope() {
         let build = crate::analyze_scalar_build(&prepared);
         assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
         let cfg = build.reference_cfg(0, 1, None).unwrap();
-        assert!(cfg
-            .points
-            .iter()
-            .all(|point| !matches!(point.kind, CfgPointKind::Call { .. })));
+        let inner_call = cfg.primary_call_point(*inner).unwrap();
+        let outer_call = cfg.primary_call_point(*outer).unwrap();
+        let calls: Vec<_> = cfg.points.iter().filter(|point| matches!(point.kind, CfgPointKind::Call { .. })).collect();
+        let [argument, constructor] = calls.as_slice() else { panic!("exact folded argument and allocation-length calls"); };
+        assert_eq!((argument.id, constructor.id), (inner_call, outer_call));
+        assert!(matches!(&argument.kind, CfgPointKind::Call { target, output: 0, .. }
+            if target == &function.allocation_length_call_targets[inner]));
+        assert!(matches!(&constructor.kind, CfgPointKind::Call { target, output: 0, argument_points, .. }
+            if target == &function.allocation_length_call_targets[outer] && argument_points.as_slice() == [inner_call]));
+        let allocated = cfg.points.iter().find(|point| matches!(&point.kind, CfgPointKind::Bind { binding }
+            if cfg.allocations.contains(binding))).unwrap();
+        assert!(outer_call < allocated.id);
+
     }
 }
 

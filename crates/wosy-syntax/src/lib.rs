@@ -111,6 +111,10 @@ pub enum SyntaxKind {
     BitFieldWidth,
     AllocatorQualifier,
     FallibleAllocationOperator,
+    FallibleAssignmentOperator,
+    GeneratedArray,
+    IndexedCallableInvocation,
+    GeneratedCallableFactory,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -221,6 +225,10 @@ impl Language for WosyLanguage {
             98 => SyntaxKind::BitFieldWidth,
             99 => SyntaxKind::AllocatorQualifier,
             100 => SyntaxKind::FallibleAllocationOperator,
+            101 => SyntaxKind::FallibleAssignmentOperator,
+            102 => SyntaxKind::GeneratedArray,
+            103 => SyntaxKind::IndexedCallableInvocation,
+            104 => SyntaxKind::GeneratedCallableFactory,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -406,22 +414,31 @@ pub fn byte_span(node: &CstNode) -> ByteSpan {
     ByteSpan::new(u32::from(range.start()), u32::from(range.end()))
 }
 
+// Multiple typed occurrences and ownership CFG snapshots refer to the same
+// immutable source. Share its strings without changing serialized identity.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub struct SourceIdentity {
+#[serde(transparent)]
+pub struct SourceIdentity(std::sync::Arc<SourceIdentityFields>);
+
+#[derive(Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct SourceIdentityFields {
     pub project: String,
     pub package: String,
     pub path: String,
     pub revision: String,
 }
 
+impl std::ops::Deref for SourceIdentity {
+    type Target = SourceIdentityFields;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl SourceIdentity {
     pub fn new(project: String, package: String, path: String, revision: String) -> Self {
-        Self {
-            project,
-            package,
-            path,
-            revision,
-        }
+        Self(std::sync::Arc::new(SourceIdentityFields { project, package, path, revision }))
     }
 }
 
@@ -714,17 +731,16 @@ fn build_parenthesized_primary(
         return;
     };
     let mut suffix = suffix.into_inner();
-    let field = suffix.next().expect("parenthesized projection");
-    if field.as_rule() == Rule::parenthesized_index_suffix {
-        let span = head.as_span();
+    let first = suffix.next().expect("parenthesized primary suffix");
+    if first.as_rule() == Rule::parenthesized_index_suffix {
         if !is_dereference_primary(head.clone()) {
+            let range = ByteSpan::new(head.as_span().start() as u32, first.as_span().end() as u32);
             builder.start_node(WosyLanguage::kind_to_raw(SyntaxKind::InvalidTemporaryPlace));
-            build_pair(builder, head, text, comments, errors);
-            build_pair(builder, field, text, comments, errors);
+            add_gap(builder, &text[range.start as usize..range.end as usize], range.start as usize, comments);
             builder.finish_node();
             errors.push(SyntaxError {
-                span: ByteSpan::new(span.start() as u32, span.end() as u32),
-                message: "indexed place requires a place receiver".to_owned(),
+                span: range,
+                message: "a parenthesized index requires a dereferenced place".to_owned(),
             });
             return;
         }
@@ -732,10 +748,11 @@ fn build_parenthesized_primary(
         builder.start_node(WosyLanguage::kind_to_raw(SyntaxKind::ParenthesizedDereferencePlace));
         build_pair(builder, head, text, comments, errors);
         builder.finish_node();
-        build_pair(builder, field, text, comments, errors);
+        build_pair(builder, first, text, comments, errors);
         builder.finish_node();
         return;
     }
+    let field = first;
     let indices = suffix.next();
     if !is_dereference_primary(head.clone()) {
         build_value_field(builder, head, field, indices, text, comments, errors);
@@ -928,6 +945,8 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::array_literal => SyntaxKind::ArrayLiteral,
         Rule::generated_array_literal => SyntaxKind::GeneratedArrayLiteral,
         Rule::indexed_call => SyntaxKind::IndexedCall,
+        Rule::generated_callable_factory => SyntaxKind::GeneratedCallableFactory,
+        Rule::generated_array => SyntaxKind::GeneratedArray,
         Rule::binding_decl => SyntaxKind::BindingDecl,
         Rule::local_binding => SyntaxKind::LocalBinding,
         Rule::allocation_binding | Rule::raw_declaration_binding => SyntaxKind::ReceiverList,
@@ -948,12 +967,14 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::identifier => SyntaxKind::Identifier,
         Rule::parameters | Rule::match_bindings => SyntaxKind::Parameters,
         Rule::ignored_callable_parameter => SyntaxKind::IgnoredCallableParameter,
-        Rule::block => SyntaxKind::Block,
+        Rule::block | Rule::generated_callable_body => SyntaxKind::Block,
         Rule::block_item => SyntaxKind::BlockItem,
         Rule::unsafe_block_item => SyntaxKind::Expression,
-        Rule::final_output_list => SyntaxKind::FinalOutputList,
-        Rule::expression => SyntaxKind::Expression,
+        Rule::final_output_list | Rule::generated_callable_final_output => SyntaxKind::FinalOutputList,
+        Rule::expression | Rule::generated_callable_output => SyntaxKind::Expression,
         Rule::call => SyntaxKind::Call,
+        Rule::indexed_callable_invocation => SyntaxKind::IndexedCallableInvocation,
+        Rule::indexed_callable_selection => SyntaxKind::IndexedPlace,
         Rule::qualified_call => SyntaxKind::QualifiedCall,
         Rule::generic_type_arguments => SyntaxKind::GenericTypeArguments,
         Rule::generic_type_argument => SyntaxKind::GenericTypeArgument,
@@ -979,9 +1000,10 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::enum_constructor => SyntaxKind::EnumConstructor,
         Rule::struct_field => SyntaxKind::StructField,
         Rule::callable_output => SyntaxKind::CallableOutput,
-        Rule::receiver_list => SyntaxKind::ReceiverList,
+        Rule::receiver_list | Rule::fallible_receiver_list => SyntaxKind::ReceiverList,
+        Rule::fallible_assignment_operator => SyntaxKind::FallibleAssignmentOperator,
         Rule::receiver => SyntaxKind::Receiver,
-        Rule::output_list => SyntaxKind::OutputList,
+        Rule::output_list | Rule::single_output_list | Rule::generated_callable_output_list => SyntaxKind::OutputList,
         Rule::assignment_targets => SyntaxKind::AssignmentTargets,
         Rule::struct_literal => SyntaxKind::StructLiteral,
         Rule::struct_literal_field => SyntaxKind::StructLiteralField,
@@ -991,7 +1013,8 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::raw_address => SyntaxKind::RawAddress,
         Rule::checked_address => SyntaxKind::CheckedAddress,
         Rule::parenthesized_dereference_place => SyntaxKind::ParenthesizedDereferencePlace,
-        Rule::indexed_place | Rule::indexed_value_place | Rule::checked_indexed_field_place => SyntaxKind::IndexedPlace,
+        Rule::indexed_place | Rule::indexed_value_place | Rule::indexed_dereference_place | Rule::checked_indexed_field_place
+        | Rule::indexed_dereferenced_field_place => SyntaxKind::IndexedPlace,
         Rule::index_suffix => SyntaxKind::IndexSuffix,
         Rule::index_field_suffix => SyntaxKind::IndexFieldSuffix,
         Rule::direct_field_chain_tail => SyntaxKind::DirectFieldChainTail,
@@ -1078,6 +1101,25 @@ mod tests {
         assert_eq!(result.reconstruct(), BASE);
         assert_eq!(result.range(), ByteSpan::new(0, BASE.len() as u32));
     }
+    #[test]
+    fn fallible_local_assignment_preserves_a_distinct_operator() {
+        let text = "%%start\ni32() example = fn {\n\ti32 result =? 3;\n\tresult\n};\n%%end";
+        let result = parse(identity(), text.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.reconstruct(), text);
+        let local = result.root.descendants()
+            .find(|node| node.kind() == SyntaxKind::LocalBinding).expect("local binding");
+        let operator = local.children_with_tokens().find_map(|element| {
+            let token = element.into_token()?;
+            (token.kind() == SyntaxKind::FallibleAssignmentOperator).then_some(token)
+        }).expect("fallible assignment mode");
+        assert_eq!(operator.text(), "=?");
+        for body in ["i32 a, i32 b =? 1;", "i32 a =? 1, 2;", "i32 a = ? 1;"] {
+            let text = format!("%%start\nunit() example = fn {{\n\t{body}\n}};\n%%end");
+            assert!(!parse(identity(), text, &[]).is_valid(), "{body}");
+        }
+    }
+
     #[test]
     fn fixed_array_types_and_literals_are_structural_and_lossless() {
         let text = "%%start\nu8[2][3] values = [[1, 2], [3, 4], [5, 6]];\n%%end";
@@ -2881,7 +2923,7 @@ u64 answer = operations[3]();
             .map(|node| node.text().to_string()).collect::<Vec<_>>();
         assert_eq!(operands, ["fn(index) { fn() { index } }", "count"]);
         let call = result.root.descendants()
-            .find(|node| node.kind() == SyntaxKind::IndexedCall).unwrap();
+            .find(|node| node.kind() == SyntaxKind::IndexedCallableInvocation).unwrap();
         assert_eq!(call.text().to_string(), "operations[3]()");
     }
 

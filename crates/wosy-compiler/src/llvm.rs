@@ -86,23 +86,27 @@ enum EmitValue<'ctx> {
 }
 
 type GlobalStorage<'ctx> = (GlobalValue<'ctx>, ScalarType);
+#[derive(Default)]
 struct GlobalNames<'ctx, 'module>(
     BTreeMap<&'module str, &'module GlobalStorage<'ctx>>,
-    Vec<PointerValue<'ctx>>,
-    Vec<PointerValue<'ctx>>,
+    HashMap<PointerValue<'ctx>, GlobalValue<'ctx>>,
+    HashMap<PointerValue<'ctx>, crate::scalar::ModuleArrayExtentSource>,
+    Option<&'module HashMap<String, crate::scalar::ModuleArrayReturnSite>>,
+    HashMap<PointerValue<'ctx>, wosy_syntax::SourceSpan>,
+    HashSet<PointerValue<'ctx>>, // Authored nullable runtime descriptor slots.
+    HashSet<PointerValue<'ctx>>, // Authored indirect nominal storage slots.
 );
-
 fn has_module_nominal_storage(binding: &crate::ScalarBinding) -> bool {
     matches!(binding.receivers.as_slice(), [receiver]
         if matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-            && (binding.fallible_allocation_span.is_some() || receiver.allocator.is_some()))
+            && (binding.fallible_assignment.is_some() || receiver.allocator.is_some()))
 }
 
 fn global_object_address<'ctx>(
     state: &EmitState<'ctx, '_>, slot: PointerValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    if !(state.globals.2.contains(&slot) || state.project_names.is_some_and(|names|
-        names.scopes.iter().any(|scope| scope.globals.2.contains(&slot))))
+    if !(state.globals.is_nominal_indirect(&slot) || state.project_names.is_some_and(|names|
+        names.scopes.iter().any(|scope| scope.globals.is_nominal_indirect(&slot))))
     {
         return Ok(slot);
     }
@@ -111,7 +115,7 @@ fn global_object_address<'ctx>(
 }
 
 fn is_fallible_global_runtime_array(binding: &crate::ScalarBinding) -> bool {
-    binding.fallible_allocation_span.is_some() &&
+    binding.fallible_assignment.is_some() &&
         matches!(binding.declared_type, ScalarType::RuntimeArray { .. })
 }
 
@@ -119,6 +123,140 @@ impl<'ctx, 'module> GlobalNames<'ctx, 'module> {
     fn get(&self, name: &str) -> Option<&'module GlobalStorage<'ctx>> {
         self.0.get(name).copied()
     }
+
+    fn runtime_extent(&self, backing: GlobalValue<'ctx>) -> Option<GlobalValue<'ctx>> {
+        self.runtime_extent_for_slot(backing.as_pointer_value())
+    }
+
+    fn runtime_extent_for_slot(&self, slot: PointerValue<'ctx>) -> Option<GlobalValue<'ctx>> {
+        self.1.get(&slot).copied()
+    }
+
+    fn is_fallible_array(&self, slot: &PointerValue<'ctx>) -> bool { self.5.contains(slot) }
+    fn is_nominal_indirect(&self, slot: &PointerValue<'ctx>) -> bool { self.6.contains(slot) }
+
+    fn returned_extent(&self, symbol: &str) -> Option<&crate::scalar::ModuleArrayReturnSite> {
+        self.3?.get(symbol)
+    }
+}
+
+fn guarded_nominal_return_symbol(original: &str) -> String {
+    format!("{original}.__wosy_guarded_input")
+}
+
+fn guarded_nominal_abi_slot(signature: &ScalarType) -> Option<usize> {
+    let ScalarType::Callable { parameters, outputs } = signature else { return None; };
+    let [output] = outputs.outputs.as_slice() else { return None; };
+    if !matches!(&output.ty, ScalarType::Struct(_)) { return None; }
+    let mut slots = parameters.iter().enumerate()
+        .filter_map(|(slot, parameter)| (parameter == &output.ty).then_some(slot));
+    let slot = slots.next()?;
+    slots.next().is_none().then_some(slot)
+}
+
+fn reserve_guarded_nominal_return<'ctx>(
+    module: &Module<'ctx>,
+    functions: &mut BTreeMap<String, FunctionValue<'ctx>>,
+    signatures: &mut BTreeMap<String, ScalarType>,
+    original: &str,
+    signature: &ScalarType,
+) -> Result<(), String> {
+    let original_fn = functions.get(original).ok_or("missing nominal return base function")?;
+    let ty = original_fn.get_type();
+    let slot = guarded_nominal_abi_slot(signature).ok_or("missing unique nominal return owning slot")?;
+    if !original_fn.get_nth_param(slot as u32).is_some_and(|parameter| parameter.is_pointer_value())
+        || !matches!(ty.get_return_type(), Some(inkwell::types::BasicTypeEnum::PointerType(_)))
+    {
+        return Err("guarded nominal return requires its exact pointer ABI".into());
+    }
+    let specialized = guarded_nominal_return_symbol(original);
+    if functions.contains_key(&specialized) || signatures.contains_key(&specialized)
+        || module.get_function(&specialized).is_some()
+    {
+        return Err("duplicate specialized nominal return".into());
+    }
+    let value = module.add_function(&specialized, ty, Some(Linkage::Internal));
+    functions.insert(specialized.clone(), value);
+    signatures.insert(specialized, signature.clone());
+    Ok(())
+}
+
+fn validate_guarded_nominal_return_plan(plan: &crate::scalar::ClosedBody) -> Result<(), String> {
+    if plan.returning.is_some() || plan.ordinary_result || plan.identity_relay.is_some() || !plan.inputs.is_empty()
+        || plan.projected_array_return.is_some() || plan.projected_checked_return.is_some()
+        || plan.projected_tree.is_some()
+    {
+        return Err("guarded nominal return overlaps an incompatible specialized ABI".into());
+    }
+    Ok(())
+}
+
+fn module_return_extents(
+    prepared: &HashMap<wosy_syntax::SourceSpan, crate::scalar::ModuleArrayExtentSource>,
+) -> HashMap<&wosy_syntax::SourceSpan, crate::scalar::ModuleArrayReturnSite> {
+    prepared.values().flat_map(|origin| match origin {
+        crate::scalar::ModuleArrayExtentSource::Returned(routes)
+        | crate::scalar::ModuleArrayExtentSource::Alias { routes, .. } => routes.as_ref(),
+        _ => &[],
+    }).map(|(callee, site)| (callee, site.clone())).collect()
+}
+
+fn module_array_aliases(
+    prepared: &HashMap<wosy_syntax::SourceSpan, crate::scalar::ModuleArrayExtentSource>,
+) -> HashMap<&wosy_syntax::SourceSpan, &wosy_syntax::SourceSpan> {
+    prepared.values().filter_map(|origin| match origin {
+        crate::scalar::ModuleArrayExtentSource::Alias { binding, routes } =>
+            Some((binding, &routes.first()?.0)),
+        _ => None,
+    }).collect()
+}
+
+fn with_module_return_extent<'ctx>(
+    context: &'ctx Context, ty: FunctionType<'ctx>, ordinary_parameters: usize, extra: bool,
+) -> Result<FunctionType<'ctx>, String> {
+    if !extra { return Ok(ty); }
+    let Some(BasicTypeEnum::PointerType(result)) = ty.get_return_type() else {
+        return Err("module array constructor does not return an ordinary backing".into());
+    };
+    let mut operands = ty.get_param_types().into_iter().map(Into::into).collect::<Vec<_>>();
+    if operands.len() != ordinary_parameters {
+        return Err("module array constructor has an incompatible result ABI".into());
+    }
+    operands.push(context.ptr_type(AddressSpace::default()).into());
+    Ok(result.fn_type(&operands, false))
+}
+
+fn publish_module_return_extent<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>, declaration: wosy_syntax::ByteSpan,
+    extent: inkwell::values::IntValue<'ctx>,
+) -> Result<(), String> {
+    let Some(function) = state.builder.get_insert_block().and_then(|block| block.get_parent()) else {
+        return Ok(());
+    };
+    let Ok(symbol) = function.get_name().to_str() else { return Ok(()); };
+    if state.globals.returned_extent(symbol) != Some(&crate::scalar::ModuleArrayReturnSite::Allocation(declaration)) {
+        return Ok(());
+    }
+    let Some(BasicValueEnum::PointerValue(destination)) = function.get_last_param() else {
+        return Err("module array constructor lost its returned extent destination".into());
+    };
+    let present = state.builder.build_is_not_null(destination, "module_extent_requested")
+        .map_err(builder_error)?;
+    let publish = context.append_basic_block(function, "module_extent_publish");
+    let next = context.append_basic_block(function, "module_extent_continue");
+    state.builder.build_conditional_branch(present, publish, next).map_err(builder_error)?;
+    state.builder.position_at_end(publish);
+    state.builder.build_store(destination, extent).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(next).map_err(builder_error)?;
+    state.builder.position_at_end(next);
+    Ok(())
+}
+
+fn declare_module_runtime_extent<'ctx>(context: &'ctx Context, module: &Module<'ctx>, name: &str) -> GlobalValue<'ctx> {
+    let count = module.add_global(context.i64_type(), None, name);
+    count.set_initializer(&context.i64_type().const_zero());
+    count.set_linkage(Linkage::Internal);
+    count
 }
 
 struct ModuleNames<'ctx, 'module> {
@@ -134,15 +272,68 @@ struct MemberName<'module> {
     unsigned: bool,
 }
 
+struct CheckedAccessSymbols {
+    non_null: String,
+    in_extent: String,
+}
+
+struct RootRuntimeArrayStorage<'ctx> {
+    backing: GlobalValue<'ctx>,
+    count: GlobalValue<'ctx>,
+}
+
 struct ProjectNames<'ctx, 'module> {
     scopes: Vec<ModuleNames<'ctx, 'module>>,
     positions: HashMap<&'module wosy_syntax::SourceIdentity, usize>,
+    checked_access: Option<CheckedAccessSymbols>,
+    root_array_storage: HashMap<wosy_syntax::SourceSpan, RootRuntimeArrayStorage<'ctx>>,
+    root_array_accessors: HashMap<String, (wosy_syntax::SourceSpan, std::collections::HashSet<(usize, usize)>)>,
+    private_runtime_portable_symbols: std::collections::HashSet<String>,
+    ordinary_scalar_return_owners: BTreeSet<String>,
+
+    require_release_checked_access: bool,
+
 }
 
 impl<'ctx, 'module> ProjectNames<'ctx, 'module> {
     fn for_module(&self, module: &ScalarModule) -> &ModuleNames<'ctx, 'module> {
         &self.scopes[self.positions[&module.source]]
     }
+}
+
+#[derive(Clone, Copy)]
+enum LocalRuntimeExtent<'ctx> {
+    Construction {
+        length: inkwell::values::IntValue<'ctx>,
+        signed: Option<memory::SignedRuntimeAddressDomain>,
+    },
+    PortableConstruction {
+        length: inkwell::values::IntValue<'ctx>,
+        domain: memory::PortableRuntimeAddressDomain,
+    },
+    OrdinaryDescriptor {
+        length: inkwell::values::IntValue<'ctx>,
+        signed: Option<memory::SignedRuntimeAddressDomain>,
+    },
+    WidenedLiteral {
+        length: inkwell::values::IntValue<'ctx>,
+        signed: Option<memory::SignedRuntimeAddressDomain>,
+    },
+    OwningFormal(inkwell::values::IntValue<'ctx>),
+    ManagedLengthSlot(PointerValue<'ctx>),
+    SealedPhaseConstruction {
+        length: inkwell::values::IntValue<'ctx>,
+        signed: memory::SignedRuntimeAddressDomain,
+        length_slot: PointerValue<'ctx>,
+    },
+}
+
+#[derive(Default)]
+struct RuntimeBorrowIndex<'ctx> {
+    sites: HashMap<usize, (wosy_syntax::ByteSpan, Option<wosy_syntax::ByteSpan>)>,
+    portable_places: std::collections::HashSet<usize>,
+    field_sites: HashMap<usize, crate::scalar::RuntimeArrayFieldSite>,
+    owners: HashMap<wosy_syntax::ByteSpan, Option<PointerValue<'ctx>>>,
 }
 
 type StorageBinding<'ctx> = (PointerValue<'ctx>, ScalarType);
@@ -291,13 +482,25 @@ impl<'ctx> StorageBindings<'ctx> {
     }
 }
 
+// For each alias and each reaching target, retain the module owners available
+// on every incoming edge that can select that target.
+type ModuleCallableSelections = HashMap<wosy_syntax::SourceSpan, HashMap<wosy_syntax::SourceSpan, BTreeSet<String>>>;
+
 struct EmitState<'ctx, 'module> {
+    checked_retirement: Option<Box<checked_retirement::RetirementEmitter<'ctx>>>,
+    projected_owner: Option<Box<projected_owner::ProjectedOwnerEmitter<'ctx>>>,
     prepared_render: bool,
+    require_release_checked_access: bool,
+
     generic_substitutions: Option<&'module BTreeMap<String, ScalarType>>,
     aggregate: Option<aggregate_transfer::AggregateEmitter<'ctx, 'module>>,
     initializer_aggregate: Option<aggregate_transfer::InitializerEmitter<'ctx, 'module>>,
     initializer_nodes: Option<&'module InitializerCallNodes<'module>>,
     body_call_nodes: Option<&'module CallableBodyCallNodes<'module>>,
+    local_callable_slots: HashMap<(u32, u32), local_callable::LocalCallableSlot<'ctx>>,
+    local_callable_arrays: HashMap<wosy_syntax::ByteSpan, local_callable::LocalCallableArray<'ctx>>,
+    guarded_scalar: Option<Box<ownership::GuardedScalarSites<'ctx>>>,
+    initializer_symbols: Option<&'module InitializerSymbols<'module>>,
     scalar_value_entry: bool,
     scalar_value_forward: Option<(usize, FunctionValue<'ctx>)>,
     scalar_value_startup: Option<&'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>>,
@@ -305,7 +508,6 @@ struct EmitState<'ctx, 'module> {
     lexical_entries: Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>,
     capture_lifetimes: Option<closure_lifetimes::CaptureLifetimes<'ctx, 'module>>,
 
-    initializer_symbols: Option<&'module InitializerSymbols>,
     builder: &'ctx Builder<'ctx>,
     module: &'module Module<'ctx>,
     functions: &'ctx BTreeMap<String, FunctionValue<'ctx>>,
@@ -335,10 +537,22 @@ struct EmitState<'ctx, 'module> {
     regional_receiving_pairs: Vec<(wosy_syntax::ByteSpan, usize, usize, Vec<crate::scalar::ScalarStructFieldId>)>,
     regional_borrowed_pairs: Vec<(wosy_syntax::ByteSpan, crate::scalar::ReferenceBindingId, usize, Vec<crate::scalar::ScalarStructFieldId>)>,
     runtime_array_owners: BTreeMap<String, bool>,
+    module_callable_selections: ModuleCallableSelections,
+    runtime_array_allocations: BTreeMap<String, bool>,
+    runtime_array_lengths: BTreeMap<String, PointerValue<'ctx>>,
+    standard_runtime_array_pointer_slots: std::collections::HashSet<PointerValue<'ctx>>,
+    // Exact emitted storage identity: shadowed/unproved bindings cannot
+    // reuse this extent by name, and scoped restoration naturally selects
+    // only the backing (or paired replacement slot) still installed.
+    local_runtime_extents: HashMap<PointerValue<'ctx>, (wosy_syntax::ByteSpan, LocalRuntimeExtent<'ctx>, bool)>,
+    indexed_runtime_allocations: BTreeSet<(u32, u32)>,
+    portable_runtime_allocations: BTreeSet<(u32, u32)>,
+    runtime_borrow_index: RuntimeBorrowIndex<'ctx>,
+    observed_runtime_allocations: Option<Box<[(u32, u32)]>>,
+
     assignment_array_receipts: HashMap<(u32, u32, usize), bool>,
     assignment_checked_receipts: HashMap<(u32, u32, usize), Option<inkwell::values::IntValue<'ctx>>>,
     projected_previous_borrowed: BTreeSet<(u32, u32)>,
-    runtime_array_allocations: BTreeMap<String, bool>,
     runtime_array_live: BTreeMap<String, PointerValue<'ctx>>,
     mutable_runtime_allocations: BTreeSet<(u32, u32)>,
     invalidations: BTreeMap<
@@ -376,28 +590,302 @@ enum CheckedAssignmentOwner {
     Borrowed,
 }
 
-fn mutable_runtime_allocations(reference_cfg: &ScalarReferenceCfg) -> BTreeSet<(u32, u32)> {
-    let mut result = BTreeSet::new();
+fn portable_lexical_runtime_body(
+    target: ScalarTargetLayout,
+    release: bool,
+    signature: &ScalarType,
+    monomorphic: bool,
+    reference_cfg: &ScalarReferenceCfg,
+) -> bool {
+    // Don't inspect the signature or classify an unrelated scalar Wasm body.
+    target == ScalarTargetLayout::WASM32 && release && !reference_cfg.allocations.is_empty()
+        && monomorphic
+        && matches!(signature, ScalarType::Callable { parameters, outputs }
+            if parameters.iter().all(memory::ordinary_scalar_storage)
+                && outputs.outputs.iter().all(|output| output.ty == ScalarType::Unit
+                    || memory::ordinary_scalar_storage(&output.ty)))
+}
+
+type RuntimeAllocationAccess<'ctx> = (
+    BTreeSet<(u32, u32)>, BTreeSet<(u32, u32)>, RuntimeBorrowIndex<'ctx>, BTreeSet<(u32, u32)>,
+);
+
+fn portable_runtime_plan_allows_plain_storage(plan: &crate::scalar::ClosedBody) -> bool {
+    !plan.fallible_allocation_leaf && !plan.guarded_array_descriptor_leaf
+        && plan.literal_array.is_none()
+}
+
+fn runtime_allocation_access<'ctx>(
+    reference_cfg: &ScalarReferenceCfg,
+    body_nodes: Option<&CallableBodyCallNodes<'_>>,
+    plan: Option<&crate::scalar::ClosedBody>,
+    projected: Option<&crate::scalar::control::ClosedProjectedOwner>,
+    checked_access: bool,
+    mut portable_body: bool,
+    allow_private_pair_transport: bool,
+) -> RuntimeAllocationAccess<'ctx> {
+    let mut mutable = BTreeSet::new();
+    let mut indexed = BTreeSet::new();
+    let mut unproved_writes = BTreeSet::new();
+    let mut not_portable = std::collections::HashSet::new();
+    let key = |span: wosy_syntax::ByteSpan| (span.start, span.end);
+    if let Some(retirement) = &reference_cfg.checked_retirement {
+        for flows in retirement.outgoing.values() {
+            for candidate in flows.iter().flat_map(|(_, candidates)| candidates) {
+                if reference_cfg.allocations.contains(&candidate.place.binding) {
+                    let declaration = key(candidate.place.binding.declaration_span);
+                    mutable.insert(declaration);
+                    not_portable.insert(declaration);
+                }
+            }
+        }
+    }
+    let mut reborrows = portable_body.then(|| portable_reborrow::Census::new(reference_cfg)).flatten();
+    let portable_private_sites = (portable_body && allow_private_pair_transport).then(|| {
+        let mut calls = HashMap::new();
+        let mut borrows = HashMap::new();
+        if let Some(plan) = plan {
+            for site in plan.private_runtime_access_calls.values() {
+                if let Some((call, borrow)) = site.portable_birth {
+                    calls.insert(call, (borrow, site.owner));
+                    borrows.insert(borrow, site.owner);
+                }
+            }
+        }
+        (calls, borrows)
+    });
+    let widened_rebind_points = plan.filter(|plan| !plan.widened_rebinds.is_empty())
+        .map(|plan| plan.widened_rebinds.values().map(|rebind| rebind.point).collect::<std::collections::HashSet<_>>());
+    let widened_owning_install = plan.and_then(|plan| plan.widened_owning_roundtrip).map(|(_, install, _)| install);
+    let widened_join_replacements = plan.filter(|plan| !plan.widened_join_replacements.is_empty())
+        .map(|plan| plan.widened_join_replacements.values().map(|(_, install, _)| *install)
+            .collect::<std::collections::HashSet<_>>());
+    let widened_owning_replacements = plan.filter(|plan| !plan.widened_owning_receives.is_empty())
+        .map(|plan| plan.widened_owning_receives.values()
+            .filter_map(|(_, _, replace)| replace.map(|(install, _)| install))
+            .collect::<std::collections::HashSet<_>>());
+    let mut proved_extent_writes = HashMap::new();
+    if let (true, Some(nodes), Some(plan)) = (checked_access, body_nodes, plan) {
+        // This exact install updates pointer and returned extent together.
+        if plan.replacement_index_observation.is_some() {
+            if let Some(crate::scalar::ClosedLiteralArray::Replacement { call, destination, unit, .. }) = plan.literal_array {
+                for (call, destination) in std::iter::once((call, destination)).chain(
+                    unit.and_then(|unit| unit.other_writer).map(|writer| (writer.call, writer.destination)))
+                {
+                    if plan.array_descriptor_calls.contains(&call) {
+                        if let Some((producer, binding)) = nodes.existing_array_rebind_event(reference_cfg, call, destination) {
+                            proved_extent_writes.insert(producer, binding);
+                        }
+                    }
+                }
+            }
+        }
+        for (&call, &destination) in &plan.same_array_rebinds {
+            if let Some((producer, binding)) = nodes.existing_array_rebind_event(reference_cfg, call, destination) {
+                proved_extent_writes.insert(producer, binding);
+            }
+        }
+    }
+    let record_index = |indexed: &mut BTreeSet<_>, place: &crate::scalar::ReferencePlaceId| {
+        if checked_access && matches!(&place.place, crate::ScalarPlace::Index { base, .. }
+            if matches!(base.as_ref(), crate::ScalarPlace::Name { .. }))
+            && reference_cfg.allocations.contains(&place.binding)
+        {
+            indexed.insert(key(place.declaration_span));
+        }
+    };
     for point in &reference_cfg.points {
+        // No portable authority is inferred from a type or given to an
+        // independently lowered address. Only already sealed private pair
+        // calls can transport it out of the exact standard owner.
+        if portable_body {
+            let exact_reborrow = reborrows.as_mut().is_some_and(|census|
+                census.observe(reference_cfg, point, &mut not_portable));
+            let mut exclude = |binding: &crate::scalar::ReferenceBindingId| {
+                if reference_cfg.allocations.contains(binding) {
+                    not_portable.insert(key(binding.declaration_span));
+                }
+            };
+            let direct_index = |place: &crate::scalar::ReferencePlaceId| {
+                matches!((&place.place, place.projections.as_slice()),
+                    (crate::ScalarPlace::Index { base, .. }, [crate::scalar::ReferencePlaceProjection::Index(_)])
+                        if matches!(base.as_ref(), crate::ScalarPlace::Name { .. }))
+            };
+            match &point.kind {
+                _ if exact_reborrow => {}
+                CfgPointKind::Read { binding } => exclude(binding),
+                CfgPointKind::Assign { target, .. } => {
+                    if !direct_index(target) { exclude(&target.binding); }
+                }
+                CfgPointKind::ReadPlace { pointer_point: None, candidates, .. } => {
+                    for place in candidates {
+                        if !direct_index(place) { exclude(&place.binding); }
+                    }
+                }
+                CfgPointKind::Borrow { place, loan } => {
+                    let exact_length = loan.mode == crate::scalar::ScalarReferenceMutability::Shared
+                        && loan.parent.is_none() && place.projections.is_empty()
+                        && matches!(place.place, crate::ScalarPlace::Name { .. })
+                        && matches!(point.successors.as_slice(), [call] if matches!(
+                            reference_cfg.points.get(call.0).map(|next| &next.kind),
+                            Some(CfgPointKind::Call {
+                                output: 0, target: ResolvedCallTarget::Core(CoreOperationId::ArrayLen),
+                                argument_points, ..
+                            }) if argument_points.as_slice() == [point.id]));
+                    let exact_private = portable_private_sites.as_ref().and_then(|(_, borrows)| borrows.get(&point.id))
+                        == Some(&place.binding.declaration_span)
+                        && loan.parent.is_none() && place.projections.is_empty()
+                        && matches!(place.place, crate::ScalarPlace::Name { .. });
+                    if !exact_length && !exact_private { exclude(&place.binding); }
+                }
+                CfgPointKind::Call { argument_points, .. }
+                    if portable_private_sites.as_ref().and_then(|(calls, _)| calls.get(&point.id))
+                        .is_some_and(|(borrow, _)| argument_points.first() == Some(borrow)) => {}
+                CfgPointKind::Call { target: ResolvedCallTarget::Core(CoreOperationId::ArrayLen), .. }
+                | CfgPointKind::Entry | CfgPointKind::ScopeEnter | CfgPointKind::ScopeExit
+                | CfgPointKind::Bind { .. } | CfgPointKind::Branch { .. } | CfgPointKind::Join
+                | CfgPointKind::ReturnOutput { .. } | CfgPointKind::Return
+                | CfgPointKind::ConditionalOutput { .. }
+                | CfgPointKind::CaptureAssignmentPrevious { .. } => {}
+                CfgPointKind::Evaluate(expression)
+                    if !matches!(expression, ScalarExpression::RawAddress { .. }) => {}
+                _ => portable_body = false,
+            }
+        }
         match &point.kind {
-            CfgPointKind::Assign { target, .. } if target.projections.is_empty() => {
-                result.insert((target.declaration_span.start, target.declaration_span.end));
+            CfgPointKind::Assign { target, rhs_point, .. } if target.projections.is_empty() => {
+                if widened_rebind_points.as_ref().is_some_and(|points| points.contains(&point.id))
+                    || widened_owning_install == Some(point.id)
+                    || widened_join_replacements.as_ref().is_some_and(|points| points.contains(&point.id))
+                    || widened_owning_replacements.as_ref().is_some_and(|points| points.contains(&point.id))
+                {
+                    // This dominating existing-owner transfer re-keys the
+                    // original pointer and extent, rather than storing either
+                    // into an independently mutable slot.
+                    continue;
+                }
+                let id = key(target.declaration_span);
+                mutable.insert(id);
+                if checked_access && reference_cfg.allocations.contains(&target.binding)
+                    && proved_extent_writes.get(rhs_point) != Some(&&target.binding)
+                {
+                    unproved_writes.insert(id);
+                }
+            }
+            CfgPointKind::Release { target: ReleaseTarget::Checked { .. } }
+                if projected.is_some_and(|plan| plan.indexed_release_points.contains(&point.id)
+                    || plan.indexed_root_release_points.contains(&point.id)) =>
+            {
+                // The paired release consumes only the nested child.
+                // Do not promote the containing allocation to a mutable
+                // pointer slot or invalidate its original signed extent.
+            }
+            CfgPointKind::Release { target: ReleaseTarget::Checked { address_point, candidates, .. } }
+                if matches!(candidates.as_slice(), [candidate]
+                    if reference_cfg.allocations.contains(&candidate.place.binding)
+                        && candidate.place.projections.is_empty()
+                        && matches!(reference_cfg.points.get(address_point.0).map(|point| &point.kind),
+                            Some(CfgPointKind::Borrow { place, loan }) if place.binding == candidate.place.binding
+                                && place.projections.is_empty() && loan.parent.is_none()
+                                && matches!(&place.place, crate::ScalarPlace::Name { .. }))) =>
+            {
+                // A direct release needs a live slot for cleanup. It installs
+                // no replacement backing, and Build already checks which
+                // access paths reach the released state.
+                mutable.insert(key(candidates[0].place.declaration_span));
             }
             CfgPointKind::Release {
                 target: ReleaseTarget::Checked { candidates, .. },
             }
             | CfgPointKind::Invalidate { candidates, .. } => {
                 for candidate in candidates {
-                    result.insert((
-                        candidate.place.declaration_span.start,
-                        candidate.place.declaration_span.end,
-                    ));
+                    let id = key(candidate.place.declaration_span);
+                    mutable.insert(id);
+                    if checked_access && reference_cfg.allocations.contains(&candidate.place.binding) {
+                        unproved_writes.insert(id);
+                    }
                 }
+            }
+            CfgPointKind::Assign { target, .. } => record_index(&mut indexed, target),
+            CfgPointKind::Borrow { place, .. } => record_index(&mut indexed, place),
+            CfgPointKind::ReadPlace { pointer_point: None, candidates, .. } => {
+                for place in candidates { record_index(&mut indexed, place); }
             }
             _ => {}
         }
     }
-    result
+    if let Some(plan) = plan {
+        indexed.extend(plan.grouped_owning_extent_roots.iter().copied());
+        not_portable.extend(plan.grouped_owning_extent_roots.iter().copied());
+        for &owner in &plan.private_runtime_access_owners {
+            let id = key(owner);
+            indexed.insert(id);
+        }
+        for site in plan.private_runtime_access_calls.values() {
+            if !allow_private_pair_transport || site.portable_birth.is_none() {
+                not_portable.insert(key(site.owner));
+            }
+        }
+    }
+    if checked_access {
+        indexed.extend(reference_cfg.raw_indexed_array_roots.iter().map(|owner| key(owner.declaration_span)));
+        not_portable.extend(reference_cfg.raw_indexed_array_roots.iter().map(|owner| key(owner.declaration_span)));
+    }
+    // The grouped root plan keeps addressing in the proven prefix; a later
+    // terminal release does not erase the checked constructor's extent.
+    indexed.retain(|id| !unproved_writes.contains(id) || plan.is_some_and(|plan|
+        plan.grouped_owning_extent_roots.contains(id) || plan.private_runtime_phase_owners.contains(id)));
+    let mut borrowed = RuntimeBorrowIndex::default();
+    if checked_access {
+        for (&point, site) in &reference_cfg.runtime_array_field_sites {
+            if !reference_cfg.runtime_array_field_site(point, site) { continue; }
+            let id = key(site.owner.declaration_span);
+            if mutable.contains(&id) { continue; }
+            indexed.insert(id);
+            not_portable.insert(id);
+            borrowed.field_sites.insert(site.leaf, site.clone());
+        }
+        for (&point, site) in &reference_cfg.runtime_array_read_sites {
+            let Some(owner) = reference_cfg.runtime_array_read_origin(point) else { continue; };
+            let declaration = owner.declaration_span;
+            // A general mutable pointer slot is not an extent receipt.
+            if mutable.contains(&key(declaration)) { continue; }
+            indexed.insert(key(declaration));
+            borrowed.sites.insert(site.occurrence, (declaration, site.handle));
+            not_portable.insert(key(declaration));
+            borrowed.owners.entry(declaration).or_insert(None);
+        }
+        for (&point, site) in &reference_cfg.runtime_array_exclusive_sites {
+            let Some(owner) = reference_cfg.runtime_array_exclusive_origin(point, site) else { continue; };
+            let declaration = owner.declaration_span;
+            if mutable.contains(&key(declaration)) { continue; }
+            indexed.insert(key(declaration));
+            if reborrows.as_ref().is_some_and(|census| census.contains_direct(point)) {
+                borrowed.portable_places.insert(site.occurrence);
+            } else {
+                not_portable.insert(key(declaration));
+            }
+            borrowed.sites.insert(site.occurrence, (declaration, Some(site.handle)));
+            borrowed.owners.entry(declaration).or_insert(None);
+        }
+        for site in &reference_cfg.runtime_array_child_sites {
+            let Some(owner) = reference_cfg.runtime_array_child_origin(site) else { continue; };
+            let declaration = owner.declaration_span;
+            if mutable.contains(&key(declaration)) { continue; }
+            indexed.insert(key(declaration));
+            if !reborrows.as_ref().is_some_and(|census| census.contains(reference_cfg, site)) {
+                not_portable.insert(key(declaration));
+            } else {
+                borrowed.portable_places.insert(site.occurrence);
+            }
+            borrowed.sites.insert(site.occurrence, (declaration, Some(site.handle)));
+            borrowed.owners.entry(declaration).or_insert(None);
+        }
+    }
+    let portable = if portable_body {
+        indexed.iter().copied().filter(|key| !mutable.contains(key) && !not_portable.contains(key)).collect()
+    } else { BTreeSet::new() };
+    (mutable, indexed, borrowed, portable)
 }
 
 fn resolved_invalidations(
@@ -451,6 +939,7 @@ enum RuntimeArrayResultProvenance {
     ParameterAlias,
     FixedWidening,
     FreshCall,
+    CheckedReceipt,
 }
 
 impl RuntimeArrayResultProvenance {
@@ -534,11 +1023,13 @@ fn emit_scalar_llvm_with_metadata(
         &crate::scalar::InferredModuleStorage::new(),
         prepared.initialization_region(),
         &program.structs,
+        &program.enums,
         &program.layouts,
         program.target_layout,
         GenericInitializerInput::RawStandalone(&prepared),
         &|reservations| prepared.aggregate(reservations),
         &|_, _, function| Some(&function.reference_cfg),
+        None,
         metadata,
         &[],
     )
@@ -596,7 +1087,7 @@ pub fn emit_scalar_build_cli_artifact_llvm(
     } else if singleton {
         emit_scalar_build_single_module_with_metadata(validation, metadata, &[])
     } else {
-        emit_scalar_build_project_with_policy(validation, EmissionPolicy::Prepared, metadata, &[])
+        emit_scalar_build_project_with_policy(validation, EmissionPolicy::Prepared, metadata, None)
     }
 }
 
@@ -669,9 +1160,55 @@ fn emit_scalar_build_wasm_root_exports_with_metadata(
         emit_scalar_build_single_module_with_metadata(validation, metadata, &exports)
     } else {
         emit_scalar_build_project_with_policy(
-            validation, EmissionPolicy::Prepared, metadata, &exports,
+            validation, EmissionPolicy::Prepared, metadata, Some(&exports),
         )
     }
+}
+
+fn valid_wasm_link_label(label: &str) -> bool {
+    let mut bytes = label.bytes();
+    bytes.next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && !matches!(label, "main" | "_start" | "memory")
+        && !label.starts_with("__") && !label.starts_with("wosy_")
+}
+
+fn direct_wasm_export_signature(signature: &ScalarType) -> bool {
+    let ScalarType::Callable { outputs, parameters } = signature else { return false };
+    let direct = |ty: &ScalarType| matches!(ty, ScalarType::I32 | ScalarType::U32
+        | ScalarType::I64 | ScalarType::U64 | ScalarType::F32 | ScalarType::F64);
+    parameters.iter().all(direct) && match outputs.outputs.as_slice() {
+        [] => true,
+        [output] => output.ty == ScalarType::Unit || direct(&output.ty),
+        _ => false,
+    }
+}
+
+// The release bounds/null helper must not change the linker names of an otherwise
+// single-source Wasm app. Aliases retain the qualified identity and add no call.
+fn restore_singleton_wasm_link_names<'ctx>(
+    context: &'ctx Context, module: &Module<'ctx>, root: &ScalarModule,
+    functions: &BTreeMap<String, FunctionValue<'ctx>>,
+) -> Result<(), String> {
+    use inkwell::{types::AsTypeRef, values::AsValueRef};
+    for item in &root.items {
+        let ScalarItem::Function(function) = item else { continue };
+        if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+            || !valid_wasm_link_label(&function.name) || !direct_wasm_export_signature(&function.signature)
+        { continue; }
+        let target = functions[&project_function_name(&root.source, &function.name)];
+        if target.get_linkage() != Linkage::External || target.get_call_conventions() != 0
+            || target.get_type() != function_type(context, &function.signature, ScalarTargetLayout::WASM32)?
+        { continue; }
+        let label = std::ffi::CString::new(function.name.as_str()).expect("validated Wasm label");
+        // SAFETY: target is defined in this module, the type is taken from target,
+        // function address space is the default (0), and LLVM copies the label.
+        unsafe {
+            inkwell::llvm_sys::core::LLVMAddAlias2(module.as_mut_ptr(), target.get_type().as_type_ref(),
+                0, target.as_value_ref(), label.as_ptr());
+        }
+    }
+    Ok(())
 }
 
 fn emit_wasm_root_export_wrappers<'ctx>(
@@ -687,6 +1224,9 @@ fn emit_wasm_root_export_wrappers<'ctx>(
         let expected = function_type(context, export.signature, ScalarTargetLayout::WASM32)?;
         if implementation.get_type() != expected || implementation.get_call_conventions() != 0 {
             return Err(format!("Wasm root export {:?} has a non-direct ABI", export.label));
+        }
+        if export.label == export.symbol && implementation.get_linkage() != Linkage::External {
+            return Err(format!("Wasm root export {:?} has a private implementation symbol", export.label));
         }
         if module.get_global(export.label).is_some()
             || (export.label != export.symbol && module.get_function(export.label).is_some())
@@ -743,11 +1283,13 @@ fn emit_scalar_build_single_module_with_metadata(
         &module.inferred_storage,
         initialization_region,
         &module.structs,
+        &module.enums,
         &module.layouts,
         module.target_layout,
         GenericInitializerInput::PreparedRows(prepared, validation),
         &|reservations| validation.aggregate(reservations),
         &|item, arm, _| validation.reference_cfg(0, item, arm),
+        Some(validation),
         metadata,
         exports,
     )
@@ -773,6 +1315,7 @@ fn emit_single_module_llvm<'a>(
     inferred_storage: &'a crate::scalar::InferredModuleStorage,
     initialization_region: &'a ModuleInitializationRegion,
     structs: &[ScalarStruct],
+    enums: &[crate::scalar::ScalarEnum],
     layouts: &ScalarTargetLayouts,
     target_layout: ScalarTargetLayout,
     generic_input: GenericInitializerInput<'a>,
@@ -782,6 +1325,7 @@ fn emit_single_module_llvm<'a>(
         Option<usize>,
         &'a ScalarFunction,
     ) -> Option<&'a ScalarReferenceCfg>,
+    project_build: Option<&'a ScalarBuildValidation<'a>>,
     metadata: PartitionMetadata,
     exports: &[WasmRootExport<'_>],
 ) -> Result<LlvmPartition, String> {
@@ -806,6 +1350,14 @@ fn emit_single_module_llvm<'a>(
     let structs = structs.iter().collect::<Vec<_>>();
     let inline_results = InlineResultShapes::new(&structs);
     let mut globals = BTreeMap::new();
+    let extent_declarations = generic_input.module_extent_declarations();
+    let unit_aliases = generic_input.module_scalar_aliases();
+    let aliases = module_array_aliases(&extent_declarations);
+    let mut module_aliases = HashMap::new();
+    let returned_extent_declarations = module_return_extents(&extent_declarations);
+    let mut returned_extents = HashMap::new();
+    let mut module_runtime_extents = HashMap::new();
+    let mut module_call_extents = HashMap::new();
     for (name, (_, ty)) in inferred_storage {
         if let Some(storage) = declare_inferred_global(&context, &module, name, ty, &layouts, target_layout)? {
             globals.insert(name.clone(), storage);
@@ -817,7 +1369,8 @@ fn emit_single_module_llvm<'a>(
                 if *ty == ScalarType::Unit {
                     continue;
                 }
-                let (llvm_ty, alignment) = if has_module_nominal_storage(binding) {
+                let alias = aliases.get(&wosy_syntax::SourceSpan::new(source.clone(), binding.name_span));
+                let (llvm_ty, alignment) = if alias.is_some() || unit_aliases.contains_key(&wosy_syntax::SourceSpan::new(source.clone(), binding.name_span)) || has_module_nominal_storage(binding) {
                     (context.ptr_type(AddressSpace::default()).into(), Some(target_layout.pointer_alignment))
                 } else {
                     storage_type_and_alignment(&context, ty, &layouts, target_layout)?
@@ -828,6 +1381,18 @@ fn emit_single_module_llvm<'a>(
                 }
                 global.set_linkage(Linkage::Internal);
                 global.set_initializer(&llvm_ty.const_zero());
+                if let Some(target) = alias {
+                    module_aliases.insert(global.as_pointer_value(), (**target).clone());
+                }
+                if let Some(argument) = extent_declarations.get(&wosy_syntax::SourceSpan::new(
+                    source.clone(), binding.name_span,
+                )) {
+                    let count = declare_module_runtime_extent(&context, &module, &format!("{name}.runtime_extent"));
+                    module_runtime_extents.insert(global.as_pointer_value(), count);
+                    if !matches!(argument, crate::scalar::ModuleArrayExtentSource::Allocation) {
+                        module_call_extents.insert(global.as_pointer_value(), argument.clone());
+                    }
+                }
                 globals.insert(name.clone(), (global, ty.clone()));
             }
         }
@@ -848,6 +1413,7 @@ fn emit_single_module_llvm<'a>(
     let mut functions = BTreeMap::new();
     let mut call_targets = BTreeMap::new();
     let mut initializer_symbols = InitializerSymbols::default();
+    initializer_symbols.module_scalar_aliases = unit_aliases;
     let mut definitions = Vec::new();
     for (item_ordinal, item) in items.iter().enumerate() {
         if prepared_render {
@@ -859,10 +1425,14 @@ fn emit_single_module_llvm<'a>(
             continue;
         };
         initializer_symbols.function(source, function, function.name.clone());
+        generic_input.register_module_replacement_owners(&mut initializer_symbols, 0, item_ordinal,
+            source, function.name_span);
         if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {
             continue;
         }
         let cfg = require_cfg(item_ordinal, None, function)?;
+        if prepared_render { initializer_symbols.scalar_local_target(source, function, cfg,
+            generic_input.has_closed_shared_scalar_reader(0, function.name_span)); }
         definitions.push((function, cfg, function.name.as_str(), item_ordinal, None));
     }
     let ordinary_count = definitions.len();
@@ -900,7 +1470,11 @@ fn emit_single_module_llvm<'a>(
     }
     let specializations = ordinary_reservations.remove(&0).expect("single module has a specialization set");
     let overloads = overload_reservations.remove(&0).expect("single module has an overload set");
-    let mut reservations = crate::scalar::AggregateReservations::default();
+    let mut reservations = crate::scalar::AggregateReservations {
+        checked_access: matches!(generic_input, GenericInitializerInput::PreparedRows(prepared, _) if prepared.checked_access().is_some()),
+        target_layout: Some(target_layout),
+        ..Default::default()
+    };
     reservations.modules.push(0);
     for &(_, _, _, item, arm) in &definitions {
         reservations.bodies.insert((0, item, arm), true);
@@ -910,9 +1484,16 @@ fn emit_single_module_llvm<'a>(
     }
     let aggregates = close_aggregates(&reservations)?;
     for &(function, cfg, _, item_ordinal, _) in &definitions {
+        let returned = returned_extent_declarations.get(&wosy_syntax::SourceSpan::new(source.clone(), function.name_span));
+        if let Some(site) = returned {
+            if exports.iter().any(|export| export.symbol == function.name) {
+                return Err("module array constructor extent requires a non-exported ABI".into());
+            }
+            returned_extents.insert(function.name.clone(), site.clone());
+        }
         let value = module.add_function(
             &function.name,
-            aggregate_transfer::definition_type(
+            with_module_return_extent(&context, aggregate_transfer::definition_type(
                 &context,
                 function,
                 cfg,
@@ -920,8 +1501,9 @@ fn emit_single_module_llvm<'a>(
                 &inline_results,
                 &layouts,
                 aggregates.body(0, item_ordinal, None),
-            )?,
-            aggregate_transfer::linkage(aggregates.body(0, item_ordinal, None)),
+            )?, function.parameters.len(), returned.is_some())?,
+            if returned.is_some() { Some(Linkage::Private) }
+            else { aggregate_transfer::linkage(aggregates.body(0, item_ordinal, None)) },
         );
         for (index, name) in function.parameters.iter().enumerate() {
             if let Some(parameter) = value.get_nth_param(index as u32) {
@@ -1040,12 +1622,28 @@ fn emit_single_module_llvm<'a>(
             cfg,
         );
     }
+    // The closed extent graph ends exclusively in fresh allocations.
+    runtime_array_results.extend(returned_extents.keys().map(|symbol|
+        (symbol.clone(), RuntimeArrayResultProvenance::FreshCall)));
+    for &(function, _, name, item, arm) in &definitions {
+        if aggregates.body(0, item, arm).is_some_and(|plan| plan.guarded_nominal_result_body) {
+            reserve_guarded_nominal_return(&module, &mut functions, &mut signatures, name, &function.signature)?;
+        }
+    }
+    let ordinary_scalar_return_owners = definitions.iter()
+        .filter(|(function, cfg, _, item, arm)|
+            ordinary_scalar_return_is_owned(function, cfg, aggregates.body(0, *item, *arm)))
+        .map(|(_, _, name, _, _)| (*name).to_owned()).collect();
     let names = ModuleNames {
         globals: GlobalNames(
             globals
                 .iter()
                 .map(|(name, global)| (name.as_str(), global))
                 .collect(),
+            module_runtime_extents,
+            module_call_extents,
+            Some(&returned_extents),
+            module_aliases,
             items.iter().filter_map(|item| match item {
                 ScalarItem::Binding(binding) if is_fallible_global_runtime_array(binding) =>
                     globals.get(&binding.name).map(|(global, _)| global.as_pointer_value()),
@@ -1075,7 +1673,9 @@ fn emit_single_module_llvm<'a>(
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         emit_function(
+            false,
             prepared_render,
+            generic_input.requires_release_checked_access(),
             aggregates.body(0, item, arm),
             &context,
             &builder,
@@ -1102,12 +1702,24 @@ fn emit_single_module_llvm<'a>(
             &layouts,
             target_layout,
         )?;
+        if let Some(plan) = aggregates.body(0, item, arm).filter(|plan| plan.guarded_nominal_result_body) {
+            validate_guarded_nominal_return_plan(plan)?;
+            let symbol = guarded_nominal_return_symbol(name);
+            emit_function(
+                true,
+                prepared_render, generic_input.requires_release_checked_access(), Some(plan),
+                &context, &builder, &functions, &call_targets, &signatures,
+                &runtime_array_results, &dynamic_owner_outputs, &globals, function.into(), substitutions_by_symbol.get(name), cfg,
+                nodes.as_ref(), None, lexical.as_ref().map(|row| &row.entries),
+                uses_owned_capture_runtime.then(|| (lexical.as_ref().map_or(&no_local_promotions, |row| &row.promotions), source)),
+                &initializer_symbols, &symbol, &names, &module, &structs, &layouts, target_layout,
+            )?;
+        }
         if let Some(prepared) = lexical {
             for child in &prepared.bodies {
                 let child_name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
                 emit_function(
-                    prepared_render,
-                    None,
+                    false, prepared_render, generic_input.requires_release_checked_access(), None,
                     &context,
                     &builder,
                     &functions,
@@ -1146,7 +1758,7 @@ fn emit_single_module_llvm<'a>(
         for child in &prepared.bodies {
             let entry = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             emit_function(
-                prepared_render, None, &context, &builder, &functions, &call_targets,
+                false, prepared_render, generic_input.requires_release_checked_access(), None, &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs, &globals,
                 child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(&child.input),
                 Some(&child.entries),
@@ -1157,12 +1769,14 @@ fn emit_single_module_llvm<'a>(
     }
     emit_main(
         prepared_render,
+        generic_input.requires_release_checked_access(),
         !exports.is_empty(),
         uses_owned_capture_runtime.then(|| (
             startup.as_ref().map_or(&no_local_promotions, |prepared| &prepared.promotions), source,
         )),
         startup.as_ref().map(|prepared| &prepared.entries),
         aggregates.initializer(source),
+        &ordinary_scalar_return_owners,
         &context,
         &builder,
         &functions,
@@ -1212,7 +1826,7 @@ pub fn emit_scalar_project_llvm(
         &build,
         EmissionPolicy::RawCompatibility,
         PartitionMetadata::Full,
-        &[],
+        None,
     )
 }
 
@@ -1223,7 +1837,7 @@ pub fn emit_scalar_build_project_llvm(
         validation,
         EmissionPolicy::Prepared,
         PartitionMetadata::Full,
-        &[],
+        None,
     )
 }
 
@@ -1240,7 +1854,7 @@ pub fn emit_scalar_build_project_artifact_llvm(
         validation,
         EmissionPolicy::Prepared,
         PartitionMetadata::ExternsOnly,
-        &[],
+        None,
     )
 }
 
@@ -1248,7 +1862,7 @@ fn emit_scalar_build_project_with_policy(
     validation: &ScalarBuildValidation<'_>,
     policy: EmissionPolicy,
     metadata: PartitionMetadata,
-    exports: &[WasmRootExport<'_>],
+    exports: Option<&[WasmRootExport<'_>]>,
 ) -> Result<LlvmPartition, String> {
     if !validation.diagnostics().is_empty() {
         return Err("cannot emit LLVM for an invalid scalar project".into());
@@ -1285,7 +1899,7 @@ fn emit_project_llvm<'a>(
     ) -> Option<&'a ScalarReferenceCfg>,
     project_build: Option<&'a ScalarBuildValidation<'a>>,
     metadata: PartitionMetadata,
-    exports: &[WasmRootExport<'_>],
+    exports: Option<&[WasmRootExport<'_>]>,
 ) -> Result<LlvmPartition, String> {
     let mut module_ordinals = HashMap::with_capacity(project.modules.len());
     for (ordinal, module) in project.modules.iter().enumerate() {
@@ -1363,6 +1977,21 @@ fn emit_project_llvm<'a>(
     let mut externs = Vec::new();
     let mut call_targets = BTreeMap::new();
     let mut initializer_symbols = InitializerSymbols::default();
+    initializer_symbols.module_scalar_aliases = generic_input.module_scalar_aliases();
+    if let Some(build) = project_build {
+        initializer_symbols.module_scalar_aliases.extend(build.module_tree_aliases().clone());
+    }
+    let root_array_uses = project_build.map(|build| build.prepared().root_array_uses());
+    let root_source = project.initialization_order.first();
+    let mut root_array_storage = HashMap::new();
+    let mut root_array_accessors = HashMap::new();
+    let extent_declarations = generic_input.module_extent_declarations();
+    let aliases = module_array_aliases(&extent_declarations);
+    let mut module_aliases = HashMap::new();
+    let returned_extent_declarations = module_return_extents(&extent_declarations);
+    let mut returned_extents = HashMap::new();
+    let mut module_runtime_extents = HashMap::new();
+    let mut module_call_extents = HashMap::new();
     enum Declaration<'a> {
         Ordinary(usize),
         Extern(LlvmExternIdentity, String, &'a ScalarType),
@@ -1386,7 +2015,13 @@ fn emit_project_llvm<'a>(
                         continue;
                     }
                     let name = project_global_name(&source_module.source, name);
-                    let (llvm_ty, alignment) = if has_module_nominal_storage(binding) {
+                    let alias = aliases.get(&wosy_syntax::SourceSpan::new(source_module.source.clone(), binding.name_span));
+                    let exact_owning_root = matches!(ty, ScalarType::RuntimeArray { .. })
+                        && binding.receivers.iter().all(|receiver| receiver.allocator.is_none())
+                        && root_source == Some(&source_module.source)
+                        && root_array_uses.is_some_and(|uses| uses.owners.contains_key(&binding.name_span));
+                    let (llvm_ty, alignment) = if exact_owning_root || alias.is_some() || initializer_symbols.module_scalar_aliases.contains_key(
+                        &wosy_syntax::SourceSpan::new(source_module.source.clone(), binding.name_span)) || has_module_nominal_storage(binding) {
                         (context.ptr_type(AddressSpace::default()).into(), Some(target_layout.pointer_alignment))
                     } else {
                         storage_type_and_alignment(&context, ty, &layouts, target_layout)?
@@ -1397,16 +2032,54 @@ fn emit_project_llvm<'a>(
                     }
                     global.set_linkage(Linkage::Internal);
                     global.set_initializer(&llvm_ty.const_zero());
+                    if let Some(target) = alias {
+                        module_aliases.insert(global.as_pointer_value(), (**target).clone());
+                    }
+                    if matches!(ty, ScalarType::RuntimeArray { .. }) {
+                        let declaration = wosy_syntax::SourceSpan::new(source_module.source.clone(), binding.name_span);
+                        let signed = exact_owning_root;
+                        let extent = extent_declarations.get(&declaration);
+                        let observed = extent.is_some();
+                        if signed || observed {
+                            let count_name = if signed {
+                                format!("__wosy_private_runtime_extent_{}", binding.name_span.start)
+                            } else {
+                                format!("{name}.runtime_extent")
+                            };
+                            let count = declare_module_runtime_extent(&context, &module, &count_name);
+                            if signed {
+                                root_array_storage.insert(declaration, RootRuntimeArrayStorage { backing: global, count });
+                            }
+                            if observed {
+                                module_runtime_extents.insert(global.as_pointer_value(), count);
+                            }
+                            if let Some(argument) = extent.filter(|origin| !matches!(origin, crate::scalar::ModuleArrayExtentSource::Allocation)) {
+                                module_call_extents.insert(global.as_pointer_value(), argument.clone());
+                            }
+                        }
+                    }
                     globals.insert(name, (global, ty.clone()));
                 }
             }
             if let ScalarItem::Function(function) = item {
                 let name = project_function_name(&source_module.source, &function.name);
+                if root_source == Some(&source_module.source) {
+                    if let Some((owner, sites)) = root_array_uses.and_then(|uses| uses.accessor_sites.get(&function.name_span)) {
+                        if exports.unwrap_or_default().iter().any(|export| export.symbol == name) {
+                            return Err("root-owned runtime array accessors cannot be exported".into());
+                        }
+                        root_array_accessors.insert(name.clone(), (wosy_syntax::SourceSpan::new(source_module.source.clone(), *owner), sites.clone()));
+                    }
+                }
                 initializer_symbols.function(&source_module.source, function, name.clone());
+                generic_input.register_module_replacement_owners(&mut initializer_symbols, module_ordinal,
+                    item_ordinal, &source_module.source, function.name_span);
                 if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {
                     continue;
                 }
                 let cfg = require_cfg(module_ordinal, item_ordinal, None, function)?;
+                if prepared_render { initializer_symbols.scalar_local_target(&source_module.source, function, cfg,
+                    generic_input.has_closed_shared_scalar_reader(module_ordinal, function.name_span)); }
                 declarations.push(Declaration::Ordinary(definitions.len()));
                 definitions.push((
                     module_ordinal,
@@ -1497,14 +2170,59 @@ fn emit_project_llvm<'a>(
             build, &generic_modules, &mut prepared_specializations, &mut overload_reservations, project_function_name,
         )?;
     }
-    let mut reservations = crate::scalar::AggregateReservations::default();
+    let mut reservations = crate::scalar::AggregateReservations {
+        checked_access: matches!(generic_input, GenericInitializerInput::PreparedRows(prepared, _) if prepared.checked_access().is_some()),
+        target_layout: Some(target_layout),
+        ..Default::default()
+    };
     reservations.modules.extend(ordered_modules.iter().map(|&(ordinal, _)| ordinal));
     for &(ordinal, _, _, _, _, item, arm) in &definitions {
         reservations.bodies.insert((ordinal, item, arm), true);
     }
+    let mut concrete_runtime_writers = BTreeMap::new();
+    let mut concrete_tree_receivers = BTreeMap::new();
+    let mut concrete_tree_producers = BTreeMap::new();
+    let mut concrete_checked_producers = BTreeMap::new();
     for (&ordinal, rows) in prepared_specializations.iter().chain(&overload_reservations) {
         for specialization in rows.values() {
-            reservations.bodies.insert((ordinal, specialization.item_ordinal, specialization.arm_index), matches!(specialization.function, Cow::Borrowed(_)));
+            let key = (ordinal, specialization.item_ordinal, specialization.arm_index);
+            reservations.bodies.insert(key, matches!(specialization.function, Cow::Borrowed(_)));
+            if let Some(writer) = project_build.map_or(Ok(None), |build|
+                build.concrete_runtime_writer(key, &specialization.substitutions))?
+            {
+                if writer.function().signature != specialization.function.signature {
+                    return Err("concrete runtime writer changed its reserved signature".into());
+                }
+                reservations.generic_runtime_writers.insert(key);
+                concrete_runtime_writers.insert(specialization.name.clone(), writer);
+            }
+            if let Some(receiver) = project_build.map_or(Ok(None), |build|
+                build.concrete_indexed_tree_receiver(key, &specialization.substitutions))?
+            {
+                if receiver.function().signature != specialization.function.signature
+                    || concrete_runtime_writers.contains_key(&specialization.name)
+                { return Err("concrete indexed tree receiver conflicts with its exact reserved signature".into()); }
+                concrete_tree_receivers.insert(specialization.name.clone(), receiver);
+            }
+            if let Some(producer) = project_build.map_or(Ok(None), |build|
+                build.concrete_indexed_tree_producer(key, &specialization.substitutions))?
+            {
+                if producer.function().signature != specialization.function.signature
+                    || concrete_runtime_writers.contains_key(&specialization.name)
+                    || concrete_tree_receivers.contains_key(&specialization.name)
+                { return Err("concrete indexed tree producer conflicts with its exact reserved signature".into()); }
+                concrete_tree_producers.insert(specialization.name.clone(), producer);
+            }
+            if let Some(producer) = project_build.map_or(Ok(None), |build|
+                build.concrete_projected_checked_producer(key, &specialization.substitutions))?
+            {
+                if producer.function().signature != specialization.function.signature
+                    || concrete_runtime_writers.contains_key(&specialization.name)
+                    || concrete_tree_receivers.contains_key(&specialization.name)
+                    || concrete_tree_producers.contains_key(&specialization.name)
+                { return Err("concrete checked result conflicts with its exact reserved signature".into()); }
+                concrete_checked_producers.insert(specialization.name.clone(), producer);
+            }
         }
     }
     let snapshot_struct = |id: &crate::scalar::ScalarStructId| {
@@ -1515,27 +2233,71 @@ fn emit_project_llvm<'a>(
     if prepared_render && reservations.modules.len() > 1 {
         reservations.snapshot_struct = Some(&snapshot_struct);
     }
-    let aggregates = close_aggregates(&reservations)?;
+    let mut aggregates = close_aggregates(&reservations)?;
+    let mut planned_runtime_access = HashMap::new();
+    if target_layout == ScalarTargetLayout::WASM32 && reservations.checked_access
+        && !aggregates.private_runtime_pair_members().is_empty()
+    {
+        // Only exact member owners enter the pre-definition census. The
+        // result is consumed at body emission instead of walking those CFGs
+        // twice. Unrelated ordinary and managed bodies stay on their path.
+        let mut portable_calls = HashMap::new();
+        for &key @ (ordinal, item, arm) in aggregates.private_runtime_pair_members() {
+            let plan = aggregates.body(ordinal, item, arm).expect("indexed private runtime member");
+            if !plan.private_runtime_access_calls.values().any(|site| site.portable_birth.is_some())
+                || !portable_runtime_plan_allows_plain_storage(plan)
+                || !plan.fallible_relay_allocations.is_empty() || !plan.same_array_rebinds.is_empty()
+                || plan.replacement_index_observation.is_some()
+            {
+                continue;
+            }
+            let Some(ScalarItem::Function(function)) = project.modules[ordinal].items.get(item) else {
+                return Err("portable runtime owner body lost its prepared function".into());
+            };
+            let cfg = require_cfg(ordinal, item, arm, function)?;
+            if !portable_lexical_runtime_body(target_layout, true, &function.signature, function.generic_parameters.is_empty(), cfg) {
+                continue;
+            }
+            // This exact class has no managed rebind requiring body nodes
+            // in runtime_allocation_access; every private Call/Borrow is
+            // authenticated against its sealed CFG points instead.
+            let mut access = runtime_allocation_access(cfg, None, Some(plan), None, true, true, true);
+            for owner in access.2.owners.keys() {
+                access.3.remove(&(owner.start, owner.end));
+            }
+            let admitted: std::collections::HashSet<_> = plan.private_runtime_access_calls.iter().filter_map(|(&call, site)|
+                access.3.contains(&(site.owner.start, site.owner.end)).then_some(call)).collect();
+            if !admitted.is_empty() { portable_calls.insert(key, admitted); }
+            planned_runtime_access.insert(key, access);
+        }
+        aggregates.mark_private_runtime_portable(portable_calls)?;
+    }
+    let mut private_runtime_portable_symbols = std::collections::HashSet::new();
     for declaration in declarations {
         match declaration {
             Declaration::Ordinary(index) => {
-                let (module_ordinal, _, function, cfg, ref name, item_ordinal, _) = definitions[index];
+                let (module_ordinal, source_module, function, cfg, ref name, item_ordinal, _) = definitions[index];
+                let plan = aggregates.body(module_ordinal, item_ordinal, None);
+                let returned = returned_extent_declarations.get(&wosy_syntax::SourceSpan::new(
+                    source_module.source.clone(), function.name_span,
+                ));
+                if let Some(site) = returned {
+                    if exports.unwrap_or_default().iter().any(|export| export.symbol == *name) {
+                        return Err("module array constructor extent requires a non-exported ABI".into());
+                    }
+                    returned_extents.insert(name.clone(), site.clone());
+                }
+                if plan.is_some_and(|plan| plan.private_runtime_portable_formal) {
+                    private_runtime_portable_symbols.insert(name.clone());
+                }
+                let definition_type = aggregate_transfer::definition_type(
+                    &context, function, cfg, target_layout, &inline_results, &layouts, plan,
+                )?;
                 let value = module.add_function(
                     &name,
-                    aggregate_transfer::definition_type(
-                        &context,
-                        function,
-                        cfg,
-                        target_layout,
-                        &inline_results,
-                        &layouts,
-                        aggregates.body(module_ordinal, item_ordinal, None),
-                    )?,
-                    aggregate_transfer::linkage(aggregates.body(
-                        module_ordinal,
-                        item_ordinal,
-                        None,
-                    )),
+                    with_module_return_extent(&context, definition_type, function.parameters.len(), returned.is_some())?,
+                    if returned.is_some() || root_array_accessors.contains_key(name) { Some(Linkage::Private) }
+                    else { aggregate_transfer::linkage(plan) },
                 );
                 for (index, parameter) in function.parameters.iter().enumerate() {
                     if let Some(argument) = value.get_nth_param(index as u32) {
@@ -1570,11 +2332,18 @@ fn emit_project_llvm<'a>(
                 arm_index,
                 substitutions,
             } = specialization;
-            let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
+            let cfg = match concrete_checked_producers.get(&name) {
+                Some(producer) => producer.cfg(),
+                None => require_cfg(module_ordinal, item_ordinal, arm_index, template)?,
+            };
+            let plan = concrete_runtime_writers.get(&name).map(|writer| writer.plan())
+                .or_else(|| concrete_checked_producers.get(&name).map(|producer| producer.plan()))
+                .or_else(|| concrete_tree_producers.get(&name).map(|producer| producer.plan()))
+                .or_else(|| aggregates.body(module_ordinal, item_ordinal, arm_index));
             let value = module.add_function(
                 &name,
-                definition_function_type(&context, &function, cfg, target_layout, &inline_results, &layouts)?,
-                None,
+                aggregate_transfer::definition_type(&context, &function, cfg, target_layout, &inline_results, &layouts, plan)?,
+                aggregate_transfer::linkage(plan),
             );
             for (index, parameter) in function.parameters.iter().enumerate() {
                 if let Some(argument) = value.get_nth_param(index as u32) {
@@ -1632,6 +2401,85 @@ fn emit_project_llvm<'a>(
             ));
         }
     }
+    let mut anonymous_definitions = Vec::new();
+    if let Some(build) = project_build {
+        let prepared = build.prepared();
+        let mut reachable = None;
+        let mut bound_owner: Option<((usize, usize), CallableBodyCallNodes<'_>)> = None;
+        for (owner, arm) in build.inline_arms() {
+            let reachable = reachable.get_or_insert_with(|| ordered_modules.iter().map(|&(module, _)| module)
+                .collect::<std::collections::HashSet<_>>());
+            if !reachable.contains(&owner.module) {
+                continue;
+            }
+            let owner_key = (owner.module, owner.item);
+            if bound_owner.as_ref().is_none_or(|(key, _)| *key != owner_key) {
+                let ScalarItem::Function(function) = &project.modules[owner.module].items[owner.item] else {
+                    return Err("private inline callable owner changed".into());
+                };
+                bound_owner = Some((owner_key, prepared.bind_callable_body_call_nodes(
+                    owner.module, owner.item, None, &function.body,
+                )?));
+            }
+            let nodes = &bound_owner.as_ref().expect("bound owner").1;
+            let value = crate::scalar::anonymous_callable::actual_inline_element(prepared, owner, nodes)?;
+            let name = format!("__wosy_private_inline_array_{}_{}_{}_{}_{}",
+                owner.module, owner.item, owner.block, owner.binding, owner.ordinal);
+            if functions.contains_key(&name) || module.get_function(&name).is_some()
+                || initializer_symbols.inline_array_arms.insert(std::ptr::from_ref(value), name.clone()).is_some()
+            { return Err("duplicate private inline callable".into()); }
+            let signature = &arm.function().signature;
+            let abi = if arm.indexed_tree_shape().is_some() {
+                let ScalarType::Callable { parameters, .. } = signature else { return Err("inline indexed tree is not callable".into()); };
+                projected_tree_transfer::inline_tree_abi(&context, target_layout, parameters)?
+            } else if crate::scalar::anonymous_callable::inline_checked_signature(signature) {
+                let ScalarType::Callable { parameters, outputs } = signature else { unreachable!() };
+                local_callable::checked_owner_abi(&context, target_layout, parameters, outputs)?
+            } else { function_type(&context, signature, target_layout)? };
+            let function = module.add_function(&name, abi, Some(Linkage::Private));
+            signatures.insert(name.clone(), signature.clone());
+            functions.insert(name.clone(), function);
+            anonymous_definitions.push((owner.module, name, arm));
+        }
+    }
+    if let Some(build) = project_build {
+        let prepared = build.prepared();
+        let mut bound_owner = None;
+        let mut reachable = None;
+        for (owner, arm) in build.generated_callables() {
+            if !reachable.get_or_insert_with(|| ordered_modules.iter().map(|&(module, _)| module)
+                .collect::<std::collections::HashSet<_>>()).contains(&owner.module) { continue; }
+            let key = (owner.module, owner.item);
+            if bound_owner.as_ref().is_none_or(|(found, _)| *found != key) {
+                let ScalarItem::Function(function) = &project.modules[owner.module].items[owner.item] else {
+                    return Err("private generated callable lost its function".into());
+                };
+                bound_owner = Some((key, prepared.bind_callable_body_call_nodes(
+                    owner.module, owner.item, None, &function.body,
+                )?));
+            }
+            let nodes = &bound_owner.as_ref().expect("bound generated owner").1;
+            let actual = crate::scalar::anonymous_callable::actual_generated_callable(prepared, owner, nodes)?;
+            let prefix = format!("__wosy_private_generated_{}_{}_{}_{}", owner.module, owner.item, owner.block, owner.binding);
+            let child_name = format!("{prefix}_child");
+            let factory_name = format!("{prefix}_factory");
+            if functions.contains_key(&child_name) || functions.contains_key(&factory_name)
+                || module.get_function(&child_name).is_some() || module.get_function(&factory_name).is_some()
+                || initializer_symbols.generated_array_factories.insert(std::ptr::from_ref(actual),
+                    (factory_name.clone(), arm.captures_index)).is_some()
+            { return Err("duplicate private generated callable".into()); }
+            let signature = &arm.child.function().signature;
+            let child = module.add_function(&child_name, function_type(&context, signature, target_layout)?, Some(Linkage::Private));
+            let factory = module.add_function(&factory_name,
+                local_callable::generated_entry_type(&context).fn_type(&[context.i64_type().into()], false),
+                Some(Linkage::Private));
+            local_callable::emit_generated_factory(&context, factory, child, arm.captures_index)?;
+            signatures.insert(child_name.clone(), signature.clone());
+            functions.insert(child_name.clone(), child);
+            functions.insert(factory_name, factory);
+            anonymous_definitions.push((owner.module, child_name, &arm.child));
+        }
+    }
     functions.insert(
         "main".into(),
         module.add_function("main", context.i32_type().fn_type(&[], false), None),
@@ -1664,7 +2512,7 @@ fn emit_project_llvm<'a>(
     }).collect::<Result<HashMap<_, _>, &'static str>>()?;
     let mut runtime_array_results = BTreeMap::new();
     let mut dynamic_owner_outputs = BTreeMap::new();
-    for (_, _, function, cfg, name, _, _) in &definitions {
+    for (ordinal, _, function, cfg, name, item, arm) in &definitions {
         insert_function_result_provenance(
             &mut runtime_array_results,
             &mut dynamic_owner_outputs,
@@ -1672,16 +2520,21 @@ fn emit_project_llvm<'a>(
             function,
             cfg,
         );
+        if aggregates.body(*ordinal, *item, *arm).is_some_and(|body| body.checked_backing_caller_loan_mode.is_some()) {
+            let owners = dynamic_owner_outputs.get_mut(name).expect("registered checked result");
+            owners.dynamic.remove(&0);
+            owners.checked.insert(0, ownership::CallableOutputOwner::Borrowed);
+        }
     }
-    for (module, _, _, _, name, item, _) in &definitions {
-        if aggregates.body(*module, *item, None).is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
+    for (module, _, _, _, name, item, arm) in &definitions {
+        if aggregates.body(*module, *item, *arm).is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
             let owners = dynamic_owner_outputs.get_mut(name)
                 .ok_or("missing proved dependent result ownership convention")?;
             owners.dynamic.insert(0);
             owners.checked.insert(0, ownership::CallableOutputOwner::Dynamic);
         }
     }
-    for (_, _, function, cfg, name, _, _) in
+    for (ordinal, _, function, cfg, name, item, arm) in
         project_specializations.iter().chain(&project_overloads)
     {
         insert_function_result_provenance(
@@ -1691,10 +2544,20 @@ fn emit_project_llvm<'a>(
             function,
             cfg,
         );
+        if aggregates.body(*ordinal, *item, *arm).is_some_and(|body| body.checked_backing_caller_loan_mode.is_some()) {
+            let owners = dynamic_owner_outputs.get_mut(name).expect("registered specialized checked result");
+            owners.dynamic.remove(&0);
+            owners.checked.insert(0, ownership::CallableOutputOwner::Borrowed);
+        }
+    }
+    for (ordinal, _, function, _, name, item, arm) in &definitions {
+        if aggregates.body(*ordinal, *item, *arm).is_some_and(|plan| plan.guarded_nominal_result_body) {
+            reserve_guarded_nominal_return(&module, &mut functions, &mut signatures, name, &function.signature)?;
+        }
     }
     let scopes = modules
         .iter()
-        .map(|module| project_module_names(module, &globals))
+        .map(|module| project_module_names(module, &globals, &module_runtime_extents, &module_call_extents, &returned_extents, &module_aliases))
         .collect();
 
     let mut module_positions = HashMap::with_capacity(modules.len());
@@ -1703,10 +2566,110 @@ fn emit_project_llvm<'a>(
         let first_position = *module_positions.entry(&module.source).or_insert(position);
         ordered_positions[ordinal] = first_position;
     }
+    runtime_array_results.extend(returned_extents.keys().map(|symbol|
+        (symbol.clone(), RuntimeArrayResultProvenance::FreshCall)));
+    let ordinary_scalar_return_owners = definitions.iter()
+        .map(|(ordinal, module, function, cfg, name, item, arm)| (ordinal, module, *function, cfg, name, item, arm))
+        .chain(project_specializations.iter().chain(&project_overloads)
+            .map(|(ordinal, module, function, cfg, name, item, arm)| (ordinal, module, function.as_ref(), cfg, name, item, arm)))
+        .filter(|(ordinal, _, function, cfg, _, item, arm)|
+            ordinary_scalar_return_is_owned(function, cfg, aggregates.body(**ordinal, **item, **arm)))
+        .map(|(_, _, _, _, name, _, _)| name.clone()).collect();
     let names = ProjectNames {
         scopes,
         positions: module_positions,
+        require_release_checked_access: generic_input.requires_release_checked_access(),
+        private_runtime_portable_symbols,
+        ordinary_scalar_return_owners,
+        root_array_storage,
+        root_array_accessors,
+        checked_access: project_build.and_then(|build| build.prepared().checked_access()).map(|access| {
+            CheckedAccessSymbols {
+                non_null: project_function_name(&access.source, &access.non_null),
+                in_extent: project_function_name(&access.source, &access.in_extent),
+            }
+        }),
     };
+    for (ordinal, name, arm) in &anonymous_definitions {
+        let nodes = arm.typed_nodes()?;
+        if let Some(projected) = arm.projected() {
+            let source = modules[ordered_positions[*ordinal]];
+            let owner_plan = if arm.indexed_tree_shape().is_some() {
+                let mut plan = crate::scalar::ClosedBody::default();
+                plan.projected_tree = Some(projected.clone());
+                Some(plan)
+            } else if crate::scalar::anonymous_callable::inline_checked_signature(&arm.function().signature) {
+                let mut plan = crate::scalar::ClosedBody::default();
+                plan.projected_checked_return = Some(projected.clone());
+                Some(plan)
+            } else { None };
+            emit_project_function(
+                false,
+                true, owner_plan.as_ref(), Some(projected), None, &context, &builder, &functions, &call_targets, &signatures,
+                &runtime_array_results, &dynamic_owner_outputs, arm.function().into(), None, arm.cfg(),
+                Some(&nodes), None, None, None, &initializer_symbols, source, &modules, &globals, &names,
+                &names.scopes[ordered_positions[*ordinal]], name, &module, &all_structs, &layouts,
+                target_layout, Default::default(),
+            )?;
+            continue;
+        }
+        emit_function(
+            false,
+            true, false, None, &context, &builder, &functions, &call_targets, &signatures,
+            &runtime_array_results, &dynamic_owner_outputs, &globals, arm.function().into(), None, arm.cfg(),
+            Some(&nodes), None, None, None, &initializer_symbols, name, &names.scopes[ordered_positions[*ordinal]],
+            &module, &all_structs, &layouts, target_layout,
+        )?;
+    }
+    // Exact reserved instantiations are the graph vertices. Each candidate
+    // consumes only verified scalar dependencies or projected callees from
+    // this graph. Remove every candidate with an unproved dependency before
+    // any of its effects can justify lowering.
+    let mut specialization_registry = HashMap::<wosy_syntax::SourceSpan, Vec<_>>::new();
+    for (_, source_module, _, _, name, item, _) in &project_specializations {
+        let ScalarItem::Function(template) = &source_module.items[*item]
+            else { return Err("generic reservation no longer points to a function".into()); };
+        let Some(types) = substitutions_by_symbol.get(name).filter(|types| !types.is_empty()) else { continue; };
+        let args = template.generic_parameters.iter().map(|param| types.get(&param.name).cloned())
+            .collect::<Option<Vec<_>>>().ok_or("incomplete generic reservation arguments")?;
+        specialization_registry.entry(wosy_syntax::SourceSpan::new(source_module.source.clone(), template.name_span))
+            .or_default().push((args, name));
+    }
+    let resolve_specialization = |target: &wosy_syntax::SourceSpan, args: &[crate::scalar::ScalarTypeArgument]| {
+        let mut matches = specialization_registry.get(target)?.iter().filter(|(expected, _)|
+            crate::scalar::anonymous_callable::exact_specialization_arguments(args, expected));
+        let (_, symbol) = matches.next()?;
+        matches.next().is_none().then(|| (*symbol).clone())
+    };
+    let mut checked_specializations = BTreeMap::new();
+    if let Some(build) = project_build {
+        for (_, source_module, function, cfg, name, _, _) in project_specializations.iter().chain(&project_overloads) {
+            if concrete_checked_producers.contains_key(name) { continue; }
+            if let Some(prepared) = substitutions_by_symbol.get(name).filter(|types| !types.is_empty()).and_then(|types|
+                crate::scalar::anonymous_callable::prepare_projected_specialization(
+                    source_module, function, types, build.prepared().checked_access()?, build, cfg, &resolve_specialization,
+                ))
+            {
+                checked_specializations.insert(name.as_str(), prepared);
+            }
+        }
+    }
+    let mut callers = HashMap::<String, Vec<&str>>::new();
+    let mut rejected = Vec::new();
+    for (&name, prepared) in &checked_specializations {
+        for target in prepared.specializations() {
+            if checked_specializations.contains_key(target.as_str()) {
+                callers.entry(target.clone()).or_default().push(name);
+            } else {
+                rejected.push(name);
+            }
+        }
+    }
+    while let Some(name) = rejected.pop() {
+        if checked_specializations.remove(name).is_some() {
+            rejected.extend(callers.remove(name).into_iter().flatten());
+        }
+    }
     for (ordinal, source_module, function, cfg, name, item, arm, original) in definitions
         .iter()
         .map(|(ordinal, module, function, cfg, name, item, arm)| {
@@ -1725,17 +2688,87 @@ fn emit_project_llvm<'a>(
                         name,
                         *item,
                         *arm,
-                        false,
+                        matches!(function, std::borrow::Cow::Borrowed(_)),
                     )
                 }),
         )
     {
+        if let Some(writer) = concrete_runtime_writers.get(name) {
+            let nodes = writer.nodes()?;
+            emit_project_function(
+                false,
+                true, Some(writer.plan()), None, None, &context, &builder, &functions,
+                &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
+                writer.function().into(), None, writer.cfg(), Some(&nodes), None, None, None, &initializer_symbols,
+                source_module, &modules, &globals, &names, &names.scopes[ordered_positions[ordinal]],
+                name, &module, &all_structs, &layouts, target_layout, Default::default(),
+            )?;
+            continue;
+        }
+        if let Some(producer) = concrete_checked_producers.get(name) {
+            let nodes = producer.nodes()?;
+            let ownership = producer.plan().projected_checked_return.clone().ok_or("exact concrete checked result receipt missing")?;
+            emit_project_function(
+                false,
+                true, Some(producer.plan()), Some(ownership), None, &context, &builder, &functions,
+                &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
+                producer.function().into(), None, producer.cfg(), Some(&nodes), None, None, None, &initializer_symbols,
+                source_module, &modules, &globals, &names, &names.scopes[ordered_positions[ordinal]],
+                name, &module, &all_structs, &layouts, target_layout, Default::default(),
+            )?;
+            continue;
+        }
+        if let Some(receiver) = concrete_tree_receivers.get(name).or_else(|| concrete_tree_producers.get(name)) {
+            let nodes = receiver.nodes()?;
+            let ownership = receiver.plan().projected_tree.clone().ok_or("concrete indexed tree receipt missing")?;
+            emit_project_function(
+                false,
+                true, Some(receiver.plan()), Some(ownership), None, &context, &builder, &functions,
+                &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
+                receiver.function().into(), None, receiver.cfg(), Some(&nodes), None, None, None, &initializer_symbols,
+                source_module, &modules, &globals, &names, &names.scopes[ordered_positions[ordinal]],
+                name, &module, &all_structs, &layouts, target_layout, Default::default(),
+            )?;
+            continue;
+        }
+        if !original {
+            if let Some(concrete) = checked_specializations.get(name.as_str()) {
+                let nodes = concrete.typed_nodes()?;
+                emit_project_function(
+                    false,
+                    true, None, concrete.projected(), None, &context, &builder, &functions,
+                    &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
+                    concrete.function().into(), None, concrete.cfg(), Some(&nodes), None, None, None, &initializer_symbols,
+                    source_module, &modules, &globals, &names, &names.scopes[ordered_positions[ordinal]],
+                    name, &module, &all_structs, &layouts, target_layout, Default::default(),
+                )?;
+                continue;
+            }
+        }
         let nodes = match project_build {
             Some(build) if original && arm.is_none() => {
                 Some(build.bind_original_project_body(ordinal, item, function)?)
             }
             _ => generic_input.bind_body(ordinal, item, arm, &function.body)?,
         };
+        let aggregate = aggregates.body(ordinal, item, arm);
+        let projected = match (project_build, nodes.as_ref()) {
+            (Some(build), Some(nodes)) if original && build.projected_owner_lowering_enabled()
+                && projected_owner::uses_ordinary_cleanup(aggregate) =>
+                aggregate.and_then(|body| body.projected_array_return.as_ref().or(body.projected_checked_return.as_ref()).or(body.projected_tree.as_ref()).cloned())
+                    .or_else(|| build.closed_projected_owner(ordinal, item, arm, nodes))
+                    .filter(|plan| plan.elements.values().all(|element| {
+                        memory::ordinary_scalar_storage(element) || matches!(element, ScalarType::Struct(id)
+                            if layouts.aggregate(id).is_some_and(|row| row.target == target_layout
+                                && row.layout.as_ref().is_some_and(|layout| memory::runtime_row_size_encodable(target_layout, layout.size))))
+                    })),
+            _ => None,
+        };
+        if projected.is_none() && (aggregate.is_some_and(|body| body.projected_array_return.is_some() || body.projected_checked_return.is_some() || body.projected_tree.is_some())
+            || (original && project_build.is_some_and(|build| build.needs_projected_borrow_caller(ordinal, item, arm))))
+        {
+            return Err("prepared projected ownership cannot share an incompatible lowering route".into());
+        }
         let lexical = nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
             .map(|nodes| closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
@@ -1744,8 +2777,10 @@ fn emit_project_llvm<'a>(
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         emit_project_function(
+            false,
             prepared_render,
-            aggregates.body(ordinal, item, arm),
+            aggregate,
+            projected,
             None,
             &context,
             &builder,
@@ -1774,27 +2809,41 @@ fn emit_project_llvm<'a>(
             &all_structs,
             &layouts,
             target_layout,
+            planned_runtime_access.remove(&(ordinal, item, arm)),
         )?;
+        if let Some(plan) = aggregate.filter(|plan| plan.guarded_nominal_result_body) {
+            validate_guarded_nominal_return_plan(plan)?;
+            let symbol = guarded_nominal_return_symbol(name);
+            emit_project_function(
+                true,
+                prepared_render, Some(plan), None, None, &context, &builder, &functions,
+                &call_targets, &signatures, &runtime_array_results, &dynamic_owner_outputs,
+                function.into(), substitutions_by_symbol.get(name), cfg, nodes.as_ref(), None,
+                lexical.as_ref().map(|prepared| &prepared.entries),
+                uses_owned_capture_runtime.then(|| (lexical.as_ref().map_or(&no_local_promotions, |prepared| &prepared.promotions), &source_module.source)),
+                &initializer_symbols, source_module, &modules, &globals,
+                &names, &names.scopes[ordered_positions[ordinal]], &symbol, &module, &all_structs,
+                &layouts, target_layout, Default::default(),
+            )?;
+        }
         if let Some(&entry) = value_entries.get(&(ordinal, item, arm)) {
             let plan = &aggregates.scalar_values.bodies[&(ordinal, item, arm)];
             let forwarding = plan.forward.map(|(call, key)| (call, value_entries[&key]));
             emit_project_function(
-                prepared_render, None, Some((entry, forwarding)),
+                false, prepared_render, None, None, Some((entry, forwarding)),
                 &context, &builder, &functions, &call_targets, &signatures,
                 &runtime_array_results, &dynamic_owner_outputs, function.into(),
                 substitutions_by_symbol.get(name), cfg, nodes.as_ref(),
                 None, None, None, &initializer_symbols, source_module, &modules,
                 &globals, &names, &names.scopes[ordered_positions[ordinal]], name,
-                &module, &all_structs, &layouts, target_layout,
+                &module, &all_structs, &layouts, target_layout, None,
             )?;
         }
         if let Some(prepared) = lexical {
             for child in &prepared.bodies {
                 let child_name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
                 emit_project_function(
-                    prepared_render,
-                    None,
-                    None,
+                    false, prepared_render, None, None, None,
                     &context,
                     &builder,
                     &functions,
@@ -1820,6 +2869,7 @@ fn emit_project_llvm<'a>(
                     &all_structs,
                     &layouts,
                     target_layout,
+                    None,
                 )?;
             }
         }
@@ -1847,20 +2897,20 @@ fn emit_project_llvm<'a>(
         for child in &prepared.bodies {
             let name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             emit_project_function(
-                prepared_render, None, None, &context, &builder, &functions, &call_targets,
+                false, prepared_render, None, None, None, &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(&child.input),
                 Some(&child.entries),
                 uses_owned_capture_runtime.then_some((&startup_promotions, &source_module.source)),
                 &initializer_symbols, source_module, &modules, &globals, &names,
-                &names.scopes[position], name, &module, &all_structs, &layouts, target_layout,
+                &names.scopes[position], name, &module, &all_structs, &layouts, target_layout, None,
             )?;
         }
     }
     let startup_entries = startup.iter().map(|entry| entry.as_ref().map(|prepared| &prepared.entries)).collect::<Vec<_>>();
     emit_project_main(
         prepared_render,
-        !exports.is_empty(),
+        exports.is_some_and(|rows| !rows.is_empty()),
         uses_owned_capture_runtime.then(|| (&startup_promotions, &modules[0].source)),
         &startup_entries,
         &startup_scalar_values,
@@ -1883,8 +2933,17 @@ fn emit_project_llvm<'a>(
         &layouts,
         target_layout,
     )?;
-    if !exports.is_empty() {
+    if let Some(exports) = exports {
         emit_wasm_root_export_wrappers(&context, &module, &functions, exports)?;
+    } else if matches!(metadata, PartitionMetadata::ExternsOnly) && target_layout == ScalarTargetLayout::WASM32 {
+        if let (Some(leaf), [first, second]) = (
+            project_build.and_then(|v| v.prepared().checked_access_source()), project.modules.as_slice(),
+        ) {
+            let root = if &second.source == leaf { Some(first) } else if &first.source == leaf { Some(second) } else { None };
+            if let Some(root) = root {
+                restore_singleton_wasm_link_names(&context, &module, root, &functions)?;
+            }
+        }
     }
     link_checked_access_stdlib(&context, &module, target_layout, metadata)?;
     integer_modes::link(&context, &module, target_layout, metadata)?;
@@ -2260,19 +3319,29 @@ impl<'a> InlineResultShapes<'a> {
         &self,
         ty: &ScalarType,
         memo: &mut HashMap<&'a crate::scalar::ScalarStructId, bool>,
+        layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
         move_records: bool,
     ) -> bool {
         match ty {
-            ScalarType::Bool | ScalarType::Char | ScalarType::Enum(_) | ScalarType::F32 | ScalarType::F64
+            ScalarType::Bool | ScalarType::Char | ScalarType::F32 | ScalarType::F64
             | ScalarType::RawPointer(_) | ScalarType::Callable { .. } => true,
+            ScalarType::Enum(id) => layouts.enumeration(id).is_some_and(|layout| {
+                layout.variant_types.iter().all(|payload| {
+                    if move_records {
+                        payload.iter().all(|field| self.fixed_inline(field, memo, layouts, move_records))
+                    } else {
+                        payload.is_empty()
+                    }
+                })
+            }),
             ty if integer_width(ty).is_some() => true,
-            ScalarType::Array { element, .. } => self.fixed_inline(element, memo, move_records),
+            ScalarType::Array { element, .. } => self.fixed_inline(element, memo, layouts, move_records),
             ScalarType::Struct(id) => {
                 let Some(&decl) = self.definitions.get(id) else { return false; };
                 if let Some(&fixed) = memo.get(&decl.id) { return fixed; }
                 memo.insert(&decl.id, false);
                 let fixed = (move_records || decl.copy_policy == crate::scalar::CopyPolicy::Copy)
-                    && decl.fields.iter().all(|field| self.fixed_inline(&field.ty, memo, move_records));
+                    && decl.fields.iter().all(|field| self.fixed_inline(&field.ty, memo, layouts, move_records));
                 memo.insert(&decl.id, fixed);
                 fixed
             }
@@ -2303,7 +3372,7 @@ impl<'a> InlineResultShapes<'a> {
             return Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?));
         }
         if matches!(output.ty, ScalarType::Array { .. })
-            && self.fixed_inline(&output.ty, &mut HashMap::new(), true)
+            && self.fixed_inline(&output.ty, &mut HashMap::new(), layouts, true)
         {
             // Fixed-size array results, like records, need value storage
             // transferred to the caller before the source frame disappears.
@@ -2321,13 +3390,13 @@ impl<'a> InlineResultShapes<'a> {
             // Moving a plain fixed record out of the callee transfers its
             // bytes, not the callee's storage address. This is independent of
             // whether source assignments may copy that record.
-            return if self.fixed_inline(&output.ty, &mut HashMap::new(), true) {
+            return if self.fixed_inline(&output.ty, &mut HashMap::new(), layouts, true) {
                 Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?))
             } else {
                 Ok(None)
             };
         }
-        if !self.fixed_inline(&output.ty, &mut self.fixed.borrow_mut(), false) {
+        if !self.fixed_inline(&output.ty, &mut self.fixed.borrow_mut(), layouts, false) {
             return Err("copy struct result lacks a supported fixed inline data layout".into());
         }
         Ok(Some(storage_type(context, &output.ty, layouts, target_layout)?))
@@ -2413,13 +3482,20 @@ fn authored_function_type<'ctx>(
 
 mod exclusive_alias;
 mod aggregate_transfer;
+mod automatic_presence;
+mod checked_retirement;
+mod local_callable;
+pub(crate) use local_callable::closed_scalar_target;
+mod portable_reborrow;
+mod memory;
+mod projected_owner;
+mod projected_tree_transfer;
 mod callable_value;
 mod closure_cells;
 mod closure_capture_layout;
 mod closure_runtime;
 mod closure_lifetimes;
 mod packed_bits;
-mod memory;
 mod runtime_array;
 use memory::{
     aggregate_type, align_storage_alloca, allocation_layout, basic_type, build_aggregate, builder_error,
@@ -2434,7 +3510,13 @@ fn emit_binding_value<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     binding: &crate::ScalarBinding,
 ) -> Result<EmitValue<'ctx>, String> {
-    if binding.fallible_allocation_span.is_some() {
+    if let Some(value) = emit_fixed_view_origin_binding(context, state, binding)? {
+        return Ok(value);
+    }
+    if let Some(value) = local_callable::binding_value(context, state, binding, None)? {
+        return Ok(value);
+    }
+    if binding.fallible_assignment.is_some() {
         if state.body_call_nodes.is_none() && state.initializer_nodes.is_none() {
             return Err("fallible destination has no bound ownership proof".into());
         }
@@ -2499,6 +3581,43 @@ fn emit_binding_value<'ctx, 'module>(
             build_aggregate(context, state, &binding.output_sequence, values)
         }
     }
+}
+
+fn fixed_view_backing_parameter<'ctx>(state: &EmitState<'ctx, '_>) -> Result<PointerValue<'ctx>, String> {
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("fixed view has no active callable")?;
+    let last = function.count_params().checked_sub(1)
+        .filter(|_| function.get_linkage() == Linkage::Internal)
+        .and_then(|slot| function.get_nth_param(slot));
+    match last {
+        Some(BasicValueEnum::PointerValue(pointer)) => Ok(pointer),
+        _ => Err("fixed view did not receive its exact caller backing".into()),
+    }
+}
+
+fn fixed_view_origin_slot<'ctx>(
+    state: &EmitState<'ctx, '_>, local: &crate::ScalarBinding,
+) -> Result<Option<PointerValue<'ctx>>, String> {
+    let Some(crate::scalar::FixedViewBacking::Origin { binding, array, .. }) = state.aggregate.as_ref()
+        .and_then(|frame| frame.plan().fixed_view_backing.as_ref()) else { return Ok(None); };
+    let [output] = local.receivers.as_slice() else { return Ok(None); };
+    if output.name_span != *binding { return Ok(None); }
+    if output.ty != *array || !state.body_call_nodes.is_some_and(|nodes| nodes.binding_position(local).is_some()) {
+        return Err("fixed view producer changed its exact local backing".into());
+    }
+    fixed_view_backing_parameter(state).map(Some)
+}
+
+fn emit_fixed_view_origin_binding<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
+) -> Result<Option<EmitValue<'ctx>>, String> {
+    let Some(destination) = fixed_view_origin_slot(state, binding)? else { return Ok(None); };
+    let (ScalarType::Array { element, .. }, ScalarExpression::ArrayLiteral { elements, .. }) =
+        (&binding.declared_type, &binding.value) else { return Err("fixed view lost its literal initializer".into()); };
+    let values = elements.iter().map(|expression| emit_typed_expression(context, state, expression, element))
+        .collect::<Result<Vec<_>, _>>()?;
+    memory::write_fixed_array_literal(context, state, &binding.declared_type, values, destination)?;
+    Ok(Some(EmitValue::Basic(destination.into())))
 }
 
 fn install_unwritten_raw_local<'ctx>(
@@ -2689,9 +3808,8 @@ fn capture_transport_return<'ctx>(
         return Ok(());
     }
     for (position, output) in outputs.outputs.iter().enumerate() {
-        let source = block.final_output_values.get(position)
-            .or_else(|| block.final_output_values.as_slice().first());
-        if source.is_some_and(|source| expression_delivers_capture_root(&source.value)) {
+        let source = block.final_expression(position).or_else(|| block.final_expression(0));
+        if source.is_some_and(|(source, _)| expression_delivers_capture_root(source)) {
             // Calls and literal construction already provide a temporary root
             // for this value; tail transfer carries that root to the caller.
             continue;
@@ -2787,6 +3905,9 @@ fn store_binding_outputs<'ctx, 'module>(
     binding: &crate::ScalarBinding,
     value: EmitValue<'ctx>,
 ) -> Result<(), String> {
+    if local_callable::store_binding(context, state, binding, &value)? {
+        return Ok(());
+    }
     if binding.is_allocation {
         let receiver = binding
             .receivers
@@ -2799,15 +3920,12 @@ fn store_binding_outputs<'ctx, 'module>(
             .allocation_length
             .as_ref()
             .ok_or_else(|| "runtime allocation has no length".to_owned())?;
-        let length = take_basic(emit_typed_expression(
-            context,
-            state,
-            length,
-            &ScalarType::U64,
-        )?)?
-        .into_int_value();
-        install_local_runtime_array(context, state, binding, receiver, element, length)?;
-        return Ok(());
+        let length = match aggregate_transfer::checked_array_formal_extent(state, binding, length)? {
+            Some(length) => length,
+            None => take_basic(emit_typed_expression(context, state, length, &ScalarType::U64)?)?
+                .into_int_value(),
+        };
+        return store_runtime_allocation(context, state, binding, receiver, element, length, RuntimeArrayConstructionKind::Ordinary, |_, _| Ok(()));
     }
     if let ScalarExpression::Call { span, .. } = &binding.value {
         let receiver_tokens = state.regional_receiving_pairs.iter().filter(|(call, _, _, _)| call == span)
@@ -2819,9 +3937,22 @@ fn store_binding_outputs<'ctx, 'module>(
             .collect::<Result<Vec<_>, _>>()?;
         state.storage.track_capture_declarations(receiver_tokens);
     }
-    if aggregate_transfer::store_received_binding(state, binding, &value)? {
+    if aggregate_transfer::bind_tree_forward(state, binding, &value)? { return Ok(()); }
+    if projected_owner::bind_tree_input(context, state, binding, &value)? { return Ok(()); }
+    if aggregate_transfer::store_received_binding(context, state, binding, &value)? {
         return register_received_region_bindings(state, binding);
     }
+    if aggregate_transfer::install_ordinary_array_descriptor(context, state, binding, &value)?
+        || aggregate_transfer::install_widened_owning_receiver(context, state, binding, &value)? {
+        return Ok(());
+    }
+    if store_widened_join(context, state, binding, &value)? {
+        return Ok(());
+    }
+    if store_widened_move(state, binding, &value)? {
+        return Ok(());
+    }
+    checked_retirement::remember_selected_release_binding(context, state, binding, &value)?;
     let receivers = binding_receivers(binding);
     for (position, (name, ty)) in receivers.iter().enumerate() {
         let value = extract_output(state, &value, position)?;
@@ -2831,11 +3962,31 @@ fn store_binding_outputs<'ctx, 'module>(
         }
         let token = binding.receivers.get(position).map(|receiver| receiver.name_span);
         let promoted = reserve_declared_capture(context, state, token, ty)?;
-        let slot = match promoted {
-            Some(node) => node.payload,
-            None => entry_storage_alloca(context, state, ty, name)?,
+        let sink = state.aggregate.as_ref().is_some_and(|frame| state.body_call_nodes
+            .and_then(|nodes| nodes.expression_ordinal(&binding.value))
+            .is_some_and(|ordinal| frame.plan().fixed_view_sinks.contains_key(&ordinal)));
+        if promoted.is_some() && (sink || fixed_view_origin_slot(state, binding)?.is_some()) {
+            return Err("managed capture conflicts with an existing caller-owned backing".into());
+        }
+        let slot = if let Some(destination) = fixed_view_origin_slot(state, binding)? {
+            if !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(value)) if value == destination) {
+                return Err("fixed view literal did not initialize its caller backing".into());
+            }
+            destination
+        } else if sink {
+            match value {
+                EmitValue::Basic(BasicValueEnum::PointerValue(record))
+                    if position == 0 && receivers.len() == 1 && matches!(ty, ScalarType::Struct(_)) => record,
+                _ => return Err("fixed view lost its caller-owned result binding".into()),
+            }
+        } else {
+            let slot = match promoted {
+                Some(node) => node.payload,
+                None => entry_storage_alloca(context, state, ty, name)?,
+            };
+            store_value(context, state, slot, ty, value)?;
+            slot
         };
-        store_value(context, state, slot, ty, value)?;
         publish_declared_capture(context, state, promoted, ty)?;
         if promoted.is_none() {
             register_capture_slot(context, state, slot, ty)?;
@@ -2852,7 +4003,7 @@ fn store_binding_outputs<'ctx, 'module>(
             }
         }
         state.storage.insert_with_token(name.clone(), (slot, ty.clone()), token);
-        if binding.fallible_allocation_span.is_some() {
+        if binding.fallible_assignment.is_some() {
             state.storage.fallible_slots.insert(slot);
         }
         if matches!(ty, ScalarType::RuntimeArray { .. }) {
@@ -2860,13 +4011,11 @@ fn store_binding_outputs<'ctx, 'module>(
             ownership::associate_regional_storage(state, slot, ty, receiver.allocator.as_ref())?;
         }
         transition_runtime_array_binding_initialization(state, name, ty, &binding.value, position)?;
-        transition_automatic_return_result_binding_initialization(
-            state,
-            name,
-            ty,
-            &binding.value,
-            position,
-        )?;
+        if !aggregate_transfer::capture_projected_checked_receiver(state, binding, position)? {
+            transition_automatic_return_result_binding_initialization(
+                state, name, ty, &binding.value, position,
+            )?;
+        }
     }
     register_received_region_bindings(state, binding)?;
     if matches!(&binding.value, ScalarExpression::Assignment(_)) {
@@ -2877,9 +4026,62 @@ fn store_binding_outputs<'ctx, 'module>(
             }
         }
     }
-    Ok(())
+    projected_owner::finish_binding(context, state, binding)
 }
 
+fn store_widened_join<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    binding: &crate::ScalarBinding,
+    value: &EmitValue<'ctx>,
+) -> Result<bool, String> {
+    let Some(plan) = state.aggregate.as_ref().map(|aggregate| aggregate.plan())
+        .filter(|plan| !plan.widened_join_receivers.is_empty()) else { return Ok(false) };
+    let [receiver] = binding.receivers.as_slice() else { return Ok(false) };
+    if !plan.widened_join_receivers.contains(&(receiver.name_span.start, receiver.name_span.end)) {
+        return Ok(false);
+    }
+    install_widened_join(context, state, (&receiver.name, receiver.name_span, &receiver.ty), false, (false, None), value)?;
+    Ok(true)
+}
+
+fn install_widened_join<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    (name, declaration, ty): (&str, wosy_syntax::ByteSpan, &ScalarType),
+    replace: bool,
+    (nullable, signed): (bool, Option<memory::SignedRuntimeAddressDomain>),
+    value: &EmitValue<'ctx>,
+) -> Result<(), String> {
+    let EmitValue::Basic(BasicValueEnum::StructValue(pair)) = value else {
+        return Err("missing checked widened array join descriptor".into());
+    };
+    if pair.get_type() != aggregate_transfer::array_descriptor_type(context) {
+        return Err("invalid checked widened array join descriptor".into());
+    }
+    let backing = state.builder.build_extract_value(*pair, 0, "widened_join_backing")
+        .map_err(builder_error)?.into_pointer_value();
+    let count = state.builder.build_extract_value(*pair, 1, "widened_join_extent")
+        .map_err(builder_error)?.into_int_value();
+    if nullable {
+        aggregate_transfer::require_ordinary_array_backing(context, state, backing)?;
+    }
+    if replace {
+        let (previous, _) = state.storage.get(name).cloned().ok_or("missing widened join predecessor")?;
+        if state.runtime_array_owners.get(name) != Some(&true)
+            || state.runtime_array_allocations.get(name) != Some(&true)
+            || !matches!(state.local_runtime_extents.get(&previous),
+                Some((owner, LocalRuntimeExtent::WidenedLiteral { .. }, true)) if *owner == declaration)
+        { return Err("widened join predecessor lost its exact owner".into()); }
+        ownership::consume_runtime_array_release(context, state,
+            ownership::RuntimeArrayRelease { pointer: previous.into(), receipt: None, live: None })?;
+        state.local_runtime_extents.remove(&previous);
+    }
+    install_runtime_array_binding_owner(state, name, true, true, None);
+    state.storage.insert(name.to_owned(), (backing, ty.clone()));
+    state.local_runtime_extents.insert(backing, (declaration, LocalRuntimeExtent::WidenedLiteral { length: count, signed }, true));
+    Ok(())
+}
 fn register_region_projection<'ctx>(
     state: &mut EmitState<'ctx, '_>, member: PointerValue<'ctx>, root_type: ScalarType,
     owner: PointerValue<'ctx>, fields: &[crate::scalar::ScalarStructFieldId],
@@ -2982,6 +4184,362 @@ fn register_received_region_bindings<'ctx>(
     Ok(())
 }
 
+fn pack_widened_join_arm<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    expression: &ScalarExpression,
+    value: &EmitValue<'ctx>,
+) -> Result<Option<EmitValue<'ctx>>, String> {
+    let Some(plan) = state.aggregate.as_ref().map(|aggregate| aggregate.plan())
+        .filter(|plan| !plan.widened_join_arms.is_empty()) else { return Ok(None) };
+    let nodes = state.body_call_nodes.ok_or("missing prepared widened array join")?;
+    let Some(declaration) = nodes.expression_ordinal(expression).and_then(|ordinal| plan.widened_join_arms.get(&ordinal))
+    else { return Ok(None) };
+    let ScalarExpression::Name { name, .. } = expression else { return Err("invalid widened join arm".into()) };
+    let EmitValue::Basic(BasicValueEnum::PointerValue(backing)) = value else {
+        return Err("missing widened join arm backing".into());
+    };
+    let Some(&(owner, LocalRuntimeExtent::WidenedLiteral { length: count, .. }, true)) = state.local_runtime_extents.get(backing)
+    else { return Err("missing widened join arm extent".into()) };
+    if owner != *declaration || nodes.lexical_expression_declaration(expression) != Some(owner)
+        || state.runtime_array_owners.get(name) != Some(&true)
+        || state.runtime_array_allocations.get(name) != Some(&true)
+    { return Err("widened join arm lacks its original owner".into()); }
+    let pair = state.builder.build_insert_value(aggregate_transfer::array_descriptor_type(context).get_undef(),
+        *backing, 0, "widened_arm_backing").map_err(builder_error)?.into_struct_value();
+    let pair = state.builder.build_insert_value(pair, count, 1, "widened_arm_extent").map_err(builder_error)?;
+    // The packed value now carries the sole cleanup obligation. An ordinary
+    // block result's inferred output type is not the transfer authority here.
+    ownership::retire_named_runtime_array_return(state, name);
+    state.local_runtime_extents.remove(backing);
+    Ok(Some(EmitValue::Basic(pair.into_struct_value().into())))
+}
+
+fn store_widened_move<'ctx>(
+    state: &mut EmitState<'ctx, '_>,
+    binding: &crate::ScalarBinding,
+    value: &EmitValue<'ctx>,
+) -> Result<bool, String> {
+    if !matches!(binding.declared_type, ScalarType::RuntimeArray { .. }) { return Ok(false); }
+    let ScalarExpression::Name { name: source, .. } = &binding.value else { return Ok(false) };
+    let Some((backing, _)) = state.storage.get(source) else { return Ok(false) };
+    let backing = *backing;
+    let Some(&(declaration, extent @ LocalRuntimeExtent::WidenedLiteral { .. }, checked)) =
+        state.local_runtime_extents.get(&backing)
+    else { return Ok(false) };
+    let [receiver] = binding.receivers.as_slice() else {
+        return Err("widened array move requires one exact destination".into());
+    };
+    let Some(nodes) = state.body_call_nodes else { return Err("missing prepared widened array move".into()) };
+    if nodes.lexical_expression_declaration(&binding.value) != Some(declaration)
+        || nodes.binding_position(binding).is_none()
+        || !matches!(receiver.ty, ScalarType::RuntimeArray { .. })
+        || !matches!(value, EmitValue::Basic(BasicValueEnum::PointerValue(actual)) if *actual == backing)
+        || state.runtime_array_owners.get(source) != Some(&true)
+        || state.runtime_array_allocations.get(source) != Some(&true)
+    {
+        return Err("widened array move changed its prepared owner".into());
+    }
+    // The ordinary ownership transition retires the source. Re-key the
+    // existing extent under the sole receiving declaration, with no load,
+    // store, new backing, or independent runtime owner.
+    install_runtime_array_binding_owner(state, &receiver.name, true, true, Some(source));
+    state.storage.insert(receiver.name.clone(), (backing, receiver.ty.clone()));
+    state.local_runtime_extents.insert(backing, (receiver.name_span, extent, checked));
+    Ok(true)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RuntimeArrayConstructionKind {
+    Ordinary,
+    Widened,
+    Generated,
+    GeneratedCallable,
+}
+
+fn store_runtime_allocation<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    binding: &crate::ScalarBinding,
+    receiver: &crate::ScalarOutputReceiver,
+    element: &ScalarType,
+    length: inkwell::values::IntValue<'ctx>,
+    construction: RuntimeArrayConstructionKind,
+    initialize: impl FnOnce(&mut EmitState<'ctx, 'module>, PointerValue<'ctx>) -> Result<(), String>,
+) -> Result<(), String> {
+    let widened = construction == RuntimeArrayConstructionKind::Widened;
+    let private_callable = construction == RuntimeArrayConstructionKind::GeneratedCallable;
+    let generated = private_callable || construction == RuntimeArrayConstructionKind::Generated;
+    let declaration = (receiver.name_span.start, receiver.name_span.end);
+    let mutable = state.mutable_runtime_allocations.contains(&declaration)
+        && !projected_owner::replacement_tracks_root(state, receiver.name_span);
+    if widened && mutable {
+        return Err("widened array backing must remain in its original local binding".into());
+    }
+    let private_literal = aggregate_transfer::has_literal_array_plan(state);
+    let prepared = state.body_call_nodes.is_some_and(|nodes| nodes.binding_position(binding).is_some());
+    if generated && (!prepared || mutable || private_literal || state.aggregate.as_ref().is_some_and(|aggregate|
+        aggregate.plan().guarded_array_descriptor_leaf || aggregate.plan().fallible_allocation_leaf
+            || !aggregate.plan().fallible_relay_allocations.is_empty()))
+    { return Err("generated array requires its ordinary direct owning backing".into()); }
+    let grouped_extent = state.aggregate.as_ref().is_some_and(|aggregate|
+        aggregate.plan().grouped_owning_extent_roots.contains(&declaration));
+    let checked_initializer = construction == RuntimeArrayConstructionKind::Ordinary && !mutable
+        && state.require_release_checked_access
+        && state.initializer_nodes.is_some_and(|nodes| nodes.checked_local_array(binding));
+    let projected_standard = projected_owner::standard_construction(state, binding)?;
+    let checked_extent = projected_standard.is_some() || widened || generated || checked_initializer || state.aggregate.as_ref().is_some_and(|aggregate| aggregate.plan().guarded_array_descriptor_leaf)
+        || (prepared && (state.require_release_checked_access || grouped_extent)
+            && state.indexed_runtime_allocations.contains(&declaration));
+    let tracked_extent = checked_extent || (prepared && state.observed_runtime_allocations.as_deref()
+        .is_some_and(|owners| owners.binary_search(&declaration).is_ok()));
+    aggregate_transfer::capture_borrowed_extent(state, receiver.name_span, length)?;
+    let relay_site = state.aggregate.as_ref().and_then(|aggregate| {
+        let owners = &aggregate.plan().fallible_relay_allocations;
+        (!owners.is_empty()).then_some((owners.get(aggregate.fallible_relay_next).copied(),
+            aggregate.fallible_relay_next + 1 < owners.len(), aggregate.fallible_relay_unwind))
+    });
+    if relay_site.is_some_and(|(expected, _, _)|
+        expected != Some(receiver.name_span) || !prepared || mutable || widened || !tracked_extent)
+    {
+        return Err("invalid sealed fallible allocation relay backing".into());
+    }
+    let relay_unwind = match relay_site {
+        None => None,
+        Some((_, _, Some(unwind))) => Some(unwind),
+        Some((_, _, None)) => Some(ownership::emit_relay_absence(context, state)?),
+    };
+    let portable = (projected_standard.is_none() && prepared && checked_extent && !widened && !generated && !mutable && relay_unwind.is_none()
+        && state.portable_runtime_allocations.contains(&declaration)
+        && state.aggregate.as_ref().is_none_or(|aggregate| portable_runtime_plan_allows_plain_storage(aggregate.plan()))).then(|| memory::PortableRuntimeAddressDomain::for_construction(state.target_layout, element)).flatten();
+    let allocation = ownership::emit_runtime_array_allocation_with_absence(
+        context, state, element, length, checked_extent && portable.is_none(), relay_unwind, private_callable, projected_standard == Some(true),
+    )?;
+    let slot = allocation.backing;
+    if let Some((target, producer_element)) = state.aggregate.as_ref()
+        .filter(|aggregate| aggregate.plan().guarded_array_descriptor_leaf)
+        .and_then(|aggregate| aggregate.plan().signed_array_descriptor_result.as_ref())
+    {
+        if *target != state.target_layout || producer_element != element
+            || !allocation.signed.is_some_and(|domain| domain.matches_consumer(*target, producer_element))
+        {
+            return Err("private array descriptor lost producer address-domain authority".into());
+        }
+    }
+    initialize(state, slot)?;
+    publish_module_return_extent(context, state, receiver.name_span, length)?;
+    projected_owner::record_construction(context, state, binding, element, &allocation)?;
+    let receipt = runtime_array::descriptor(context, state.builder, slot, allocation.length)?;
+    aggregate_transfer::record_allocation(state, binding, &receiver.name, slot, receipt)?;
+    if !mutable {
+        if tracked_extent {
+            let extent = if let Some(domain) = portable {
+                LocalRuntimeExtent::PortableConstruction { length: allocation.length, domain }
+            } else if widened {
+                LocalRuntimeExtent::WidenedLiteral { length, signed: None }
+            } else {
+                LocalRuntimeExtent::Construction { length: allocation.length, signed: allocation.signed }
+            };
+            state.local_runtime_extents.insert(slot, (receiver.name_span, extent, checked_extent));
+            if let Some(backing) = state.runtime_borrow_index.owners.get_mut(&receiver.name_span) {
+                if widened || !checked_extent || backing.replace(slot).is_some() {
+                    return Err("invalid checked borrow backing construction".into());
+                }
+            }
+        }
+        state
+            .storage
+            .insert(receiver.name.clone(), (slot, receiver.ty.clone()));
+        if private_literal {
+            aggregate_transfer::enroll_literal_array_allocation(state, binding, slot, length, None)?;
+        } else {
+            state.runtime_array_owners.insert(receiver.name.clone(), true);
+        }
+        state
+            .runtime_array_allocations
+            .insert(receiver.name.clone(), true);
+        if let (Some((_, has_next, _)), Some(unwind)) = (relay_site, relay_unwind) {
+            let unwind = if has_next {
+                ownership::emit_relay_unwind(context, state, slot, unwind)?
+            } else {
+                unwind
+            };
+            let aggregate = state.aggregate.as_mut().ok_or("missing sealed fallible relay plan")?;
+            aggregate.fallible_relay_next += 1;
+            aggregate.fallible_relay_unwind = Some(unwind);
+        }
+        return Ok(());
+    }
+    let backing = entry_alloca(
+        state,
+        context.ptr_type(AddressSpace::default()).into(),
+        &format!("{}_backing", receiver.name),
+    )?;
+    state
+        .builder
+        .build_store(backing, slot)
+        .map_err(builder_error)?;
+    state.standard_runtime_array_pointer_slots.insert(backing);
+    let length_slot = entry_alloca(
+        state,
+        context.i64_type().into(),
+        &format!("{}_length", receiver.name),
+    )?;
+    state
+        .builder
+        .build_store(length_slot, length)
+        .map_err(builder_error)?;
+    state
+        .runtime_array_lengths
+        .insert(receiver.name.clone(), length_slot);
+    if private_literal {
+        aggregate_transfer::enroll_literal_array_allocation(state, binding, slot, length, Some((backing, length_slot)))?;
+    } else {
+        let live = entry_alloca(
+            state, context.bool_type().into(), &format!("{}_live", receiver.name),
+        )?;
+        state.builder.build_store(live, context.bool_type().const_int(1, false))
+            .map_err(builder_error)?;
+        aggregate_transfer::record_failure_allocation(state, binding, &receiver.name, receipt, live)?;
+        state.runtime_array_live.insert(receiver.name.clone(), live);
+        if let Some(retirement) = state.checked_retirement.as_mut() {
+            retirement.local_slots.insert(declaration, (backing, live));
+        }
+        state.runtime_array_owners.insert(receiver.name.clone(), true);
+    }
+    if tracked_extent {
+        let phase_root = state.aggregate.as_ref().is_some_and(|aggregate|
+            aggregate.plan().private_runtime_phase_owners.contains(&declaration));
+        let extent = if phase_root {
+            let signed = allocation.signed.filter(|signed| checked_extent
+                && signed.matches_consumer(state.target_layout, element))
+                .ok_or("sealed private phase root lacks signed construction")?;
+            LocalRuntimeExtent::SealedPhaseConstruction { length: allocation.length, signed, length_slot }
+        } else {
+            LocalRuntimeExtent::ManagedLengthSlot(length_slot)
+        };
+        state.local_runtime_extents.insert(backing, (receiver.name_span, extent, checked_extent));
+    }
+    state
+        .storage
+        .insert(receiver.name.clone(), (backing, receiver.ty.clone()));
+
+    state
+        .runtime_array_allocations
+        .insert(receiver.name.clone(), false);
+    Ok(())
+}
+
+fn store_generated_runtime_array<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, binding: &crate::ScalarBinding,
+    project: ProjectCallScope<'_>,
+) -> Result<bool, String> {
+    if matches!(binding.declared_type, ScalarType::RuntimeArray { .. }) {
+        if let Some((factory, captures)) = local_callable::prepared_generated_factory(state, binding) {
+            let [receiver] = binding.receivers.as_slice() else { return Err("generated callable requires one receiver".into()); };
+            let ScalarType::RuntimeArray { element, .. } = &receiver.ty else {
+                return Err("generated runtime callable changed its prepared receiver".into());
+            };
+            let ScalarExpression::GeneratedArray { count, .. } = &binding.value else { unreachable!(); };
+            let callee = *state.functions.get(factory).ok_or("missing private runtime generated callable factory")?;
+            let length = take_basic(emit_project_typed_expression(
+                context, state, count, &ScalarType::U64, project.module, project.modules,
+            )?)?.into_int_value();
+            store_runtime_allocation(context, state, binding, receiver, element, length,
+                RuntimeArrayConstructionKind::GeneratedCallable, |state, backing| {
+                    local_callable::install_generated_runtime(context, state, receiver, callee, backing, length, captures)
+                })?;
+            return Ok(true);
+        }
+    }
+    if !crate::scalar::generated_runtime_scalar_binding(binding) { return Ok(false); }
+    let [receiver] = binding.receivers.as_slice() else { unreachable!(); };
+    let ScalarType::RuntimeArray { element, .. } = &receiver.ty else {
+        return Err("generated runtime array changed its prepared receiver".into());
+    };
+    let ScalarExpression::GeneratedArray { count, .. } = &binding.value else { unreachable!(); };
+    // Resolve the once-evaluated, noncapturing factory identity first. Then
+    // evaluate the ordinary count exactly once before allocating any backing.
+    let callee = memory::prepared_generated_scalar_factory(context, state, binding, element)?;
+    let length = take_basic(emit_project_typed_expression(
+        context, state, count, &ScalarType::U64, project.module, project.modules,
+    )?)?.into_int_value();
+    store_runtime_allocation(context, state, binding, receiver, element, length,
+        RuntimeArrayConstructionKind::Generated, |state, backing| {
+            memory::emit_generated_runtime_elements(context, state, callee, length, element, backing)
+        })?;
+    Ok(true)
+}
+
+fn store_widened_local_array<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    binding: &crate::ScalarBinding,
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<bool, String> {
+    if let Some((source, count)) = state.aggregate.as_ref()
+        .and_then(|aggregate| {
+            let [receiver] = binding.receivers.as_slice() else { return None };
+            aggregate.plan().widened_fixed_copies.get(&(receiver.name_span.start, receiver.name_span.end)).copied()
+        })
+    {
+        let [receiver] = binding.receivers.as_slice() else { unreachable!() };
+        let ScalarExpression::Name { name, .. } = &binding.value else { return Err("widening requires an exact fixed Copy source".into()); };
+        let nodes = state.body_call_nodes.ok_or("missing checked fixed Copy operand")?;
+        if nodes.lexical_expression_declaration(&binding.value) != Some(source) || nodes.binding_position(binding).is_none() {
+            return Err("fixed Copy widening changed its prepared binding".into());
+        }
+        let (source, fixed_ty) = state.storage.get(name).cloned().ok_or("missing fixed Copy storage")?;
+        let (element, actual) = crate::scalar::widened_fixed_copy(binding, &fixed_ty)
+            .ok_or("widened Copy backing must be fixed")?;
+        if actual != count { return Err("fixed Copy widening changed its exact extent".into()); }
+        let count = context.i64_type().const_int(count, false);
+        store_runtime_allocation(context, state, binding, receiver, element, count, RuntimeArrayConstructionKind::Widened, |state, backing|
+            memory::copy_fixed_aggregate(context, state, backing, source, &fixed_ty))?;
+        return Ok(true);
+    }
+    let Some((element, values, _)) = crate::scalar::widened_local_literal(binding) else {
+        if matches!(binding.declared_type, ScalarType::RuntimeArray { .. })
+            && matches!(&binding.value, ScalarExpression::Name { name, .. }
+                if state.storage.get(name).is_some_and(|(_, ty)| crate::scalar::widened_fixed_copy(binding, ty).is_some()))
+        {
+            return Err("fixed Copy widening requires an exact prepared backing plan".into());
+        }
+        return Ok(false);
+    };
+    let [receiver] = binding.receivers.as_slice() else { return Err("invalid widened array receiver".into()) };
+    let count = context.i64_type().const_int(values.len() as u64, false);
+    let mut staged = memory::stage_ordinary_array_elements(context, state, values, element,
+        match project {
+            Some(project) => ExpressionPath::Project { module: project.module, modules: project.modules },
+            None => ExpressionPath::Single,
+        })?;
+    store_runtime_allocation(context, state, binding, receiver, element, count, RuntimeArrayConstructionKind::Widened, |state, backing| {
+        let item = storage_type(context, element, state.layouts, state.target_layout)?;
+        for (position, expression) in values.iter().enumerate() {
+            let value = if let Some(staged) = staged.as_mut() {
+                staged.next().expect("one staged value per widened array element")
+            } else {
+                match project {
+                    Some(project) => emit_project_typed_expression(context, state, expression, element,
+                        project.module, project.modules)?,
+                    None => emit_typed_expression(context, state, expression, element)?,
+                }
+            };
+            // This index comes from the exact same literal count supplied to
+            // the successful allocation, not from an authored index.
+            let index = memory::array_address_index(context, state, context.i64_type().const_int(position as u64, false))?;
+            let destination = unsafe { state.builder.build_in_bounds_gep(
+                item, backing, &[index],
+                "widened_array_cell",
+            ) }.map_err(builder_error)?;
+            store_value(context, state, destination, element, value)?;
+        }
+        Ok(())
+    })?;
+    Ok(true)
+}
+
 fn transition_automatic_return_result_binding_initialization(
     state: &mut EmitState<'_, '_>,
     name: &str,
@@ -3082,58 +4640,73 @@ fn release_automatic_return_result_owners<'ctx, 'module>(
             )
             .map_err(builder_error)?
             .into_pointer_value();
-        let block = state
-            .builder
-            .get_insert_block()
-            .ok_or_else(|| "missing return-result release block".to_owned())?;
-        let function = block
-            .get_parent()
-            .ok_or_else(|| "missing return-result release function".to_owned())?;
-        let free = context.append_basic_block(function, "return_result_release.live");
-        let next = context.append_basic_block(function, "return_result_release.next");
-        let mut is_live = state
-            .builder
-            .build_int_compare(
-                IntPredicate::NE,
-                address,
-                address.get_type().const_null(),
-                "return_result_release_live",
-            )
-            .map_err(builder_error)?;
-        if let Some(flag) = state.checked_owner_flags.get(&name) {
-            is_live = state
-                .builder
-                .build_and(is_live, *flag, "return_result_owned")
-                .map_err(builder_error)?;
-        }
-        state
-            .builder
-            .build_conditional_branch(is_live, free, next)
-            .map_err(builder_error)?;
-        state.builder.position_at_end(free);
-        let pointer = address;
-        declare_core_runtime(context, state.module);
-        if let Some(release) = state.checked_release_receipts.remove(&name) {
-            let ScalarType::CheckedReference { inner, .. } = &ty else {
-                return Err("returned receipt has no owning checked shape".into());
-            };
-            owner_receipt::retire_returned_storage(context, state, pointer, inner, release)?;
-        } else {
-            let release = state
-                .module
-                .get_function(CORE_FREE_SYMBOL)
-                .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
-            state.builder.build_call(release, &[pointer.into()], "return_result_release")
-                .map_err(builder_error)?;
-        }
-        state
-            .builder
-            .build_unconditional_branch(next)
-            .map_err(builder_error)?;
-        state.builder.position_at_end(next);
+        let receipt = state.checked_release_receipts.remove(&name);
+        let flag = state.checked_owner_flags.get(&name).copied();
+        release_automatic_return_address(context, state, address, flag, receipt.map(|receipt| (&ty, receipt)))?;
         state.automatic_return_result_owners.remove(&name);
         state.checked_owner_flags.remove(&name);
     }
+    Ok(())
+}
+
+fn release_automatic_return_address<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    address: PointerValue<'ctx>,
+    owner_flag: Option<inkwell::values::IntValue<'ctx>>,
+    receipt: Option<(&ScalarType, runtime_array::AllocatorRelease<'ctx>)>,
+) -> Result<(), String> {
+    let block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing return-result release block".to_owned())?;
+    let function = block
+        .get_parent()
+        .ok_or_else(|| "missing return-result release function".to_owned())?;
+    let free = context.append_basic_block(function, "return_result_release.live");
+    let next = context.append_basic_block(function, "return_result_release.next");
+    let mut is_live = state
+        .builder
+        .build_int_compare(
+            IntPredicate::NE,
+            address,
+            address.get_type().const_null(),
+            "return_result_release_live",
+        )
+        .map_err(builder_error)?;
+    if let Some(flag) = owner_flag {
+        is_live = state
+            .builder
+            .build_and(is_live, flag, "return_result_owned")
+            .map_err(builder_error)?;
+    }
+    state
+        .builder
+        .build_conditional_branch(is_live, free, next)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(free);
+    let pointer = address;
+    declare_core_runtime(context, state.module);
+    if let Some((ty, receipt)) = receipt {
+        let ScalarType::CheckedReference { inner, .. } = ty else {
+            return Err("returned receipt has no owning checked shape".into());
+        };
+        owner_receipt::retire_returned_storage(context, state, pointer, inner, receipt)?;
+    } else {
+        let release = state
+            .module
+            .get_function(CORE_FREE_SYMBOL)
+            .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
+        state
+            .builder
+            .build_call(release, &[pointer.into()], "return_result_release")
+            .map_err(builder_error)?;
+    }
+    state
+        .builder
+        .build_unconditional_branch(next)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(next);
     Ok(())
 }
 
@@ -3147,14 +4720,30 @@ fn transition_runtime_array_binding_initialization(
     if !matches!(ty, ScalarType::RuntimeArray { .. }) {
         return Ok(());
     }
+    if state.globals.get(name).is_some_and(|(global, _)|
+        matches!(state.globals.2.get(&global.as_pointer_value()), Some(crate::scalar::ModuleArrayExtentSource::Alias { .. })))
+    {
+        install_runtime_array_binding_owner(state, name, true, false, None);
+        return Ok(());
+    }
     let provenance = runtime_array_assignment_provenance(state, value, output)?;
-    let owns = provenance.result.owns();
+    install_runtime_array_binding_owner(state, name, provenance.result.owns(), false, provenance.source_name.as_deref());
+    Ok(())
+}
+
+fn install_runtime_array_binding_owner(
+    state: &mut EmitState<'_, '_>,
+    name: &str,
+    owns: bool,
+    direct_backing: bool,
+    source: Option<&str>,
+) {
     state.runtime_array_owners.insert(name.into(), owns);
-    state.runtime_array_allocations.insert(name.into(), false);
+    state.runtime_array_allocations.insert(name.into(), direct_backing);
     if owns {
-        if let Some(source) = provenance.source_name.filter(|source| source != name) {
+        if let Some(source) = source.filter(|source| *source != name) {
             if let (Some((old, _)), Some((new, _))) =
-                (state.storage.get(&source), state.storage.get(name))
+                (state.storage.get(source), state.storage.get(name))
             {
                 let (old, new) = (*old, *new);
                 for (member, _, _) in &mut state.storage.region_members {
@@ -3163,10 +4752,10 @@ fn transition_runtime_array_binding_initialization(
                     }
                 }
             }
-            state.runtime_array_owners.insert(source, false);
+            state.forget_module_callable_owner(source);
+            state.runtime_array_owners.insert(source.into(), false);
         }
     }
-    Ok(())
 }
 
 fn runtime_array_assignment_provenance(
@@ -3262,6 +4851,21 @@ fn runtime_array_assignment_provenance(
     })
 }
 
+fn ordinary_scalar_return_is_owned(
+    function: &ScalarFunction, cfg: &ScalarReferenceCfg, body: Option<&crate::scalar::ClosedBody>,
+) -> bool {
+    let ScalarType::Callable { outputs, .. } = &function.signature else { return false; };
+    let [output] = outputs.outputs.as_slice() else { return false; };
+    let ScalarType::CheckedReference { inner, .. } = &output.ty else { return false; };
+    if !memory::ordinary_scalar_storage(inner) || body.is_some_and(|body|
+        body.checked_backing_producer.is_some() || body.checked_backing_wrapper.is_some()
+            || body.projected_checked_return.is_some() || body.projected_tree.is_some())
+    { return false; }
+    cfg.points.iter().any(|point| matches!(point.kind, CfgPointKind::ReturnOutput { output: 0, checked: true, .. })
+        && point.possible_origins.as_ref().is_some_and(|origins| origins.iter().any(|origin|
+            matches!(cfg.facts.get(origin.0), Some(ReferenceOrigin::Fresh { .. })))))
+}
+
 fn insert_function_result_provenance(
     runtime_array_results: &mut BTreeMap<String, RuntimeArrayResultProvenance>,
     dynamic_owner_outputs: &mut BTreeMap<String, ownership::CallableReturnOwners>,
@@ -3293,7 +4897,13 @@ fn emit_project_binding_value<'ctx, 'module>(
     module: &ScalarModule,
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
-    if binding.fallible_allocation_span.is_some() {
+    if let Some(value) = emit_fixed_view_origin_binding(context, state, binding)? {
+        return Ok(value);
+    }
+    if let Some(value) = local_callable::binding_value(context, state, binding, Some(ProjectCallScope { module, modules }))? {
+        return Ok(value);
+    }
+    if binding.fallible_assignment.is_some() {
         if state.body_call_nodes.is_none() && state.initializer_nodes.is_none() {
             return Err("fallible destination has no bound ownership proof".into());
         }
@@ -3325,6 +4935,9 @@ fn emit_project_binding_value<'ctx, 'module>(
         }
         return expression::emit_ordered_branch_outputs(context, state, &binding.value,
             &binding.output_sequence, expression::ExpressionPath::Project { module, modules });
+    }
+    if matches!(binding.value, ScalarExpression::GeneratedArray { .. }) {
+        return memory::emit_generated_fixed_scalar_array(context, state, binding);
     }
     if binding.output_sequence.outputs.len() == 1 {
         if let Some(allocator) = binding.receivers.first().and_then(|receiver| receiver.allocator.as_ref()) {
@@ -3409,7 +5022,9 @@ impl<'syntax> From<crate::scalar::control::AuthoredLexicalOccurrence<'syntax>> f
 }
 
 fn emit_function<'ctx, 'module>(
+    in_place_nominal_formal: bool,
     prepared_render: bool,
+    require_release_checked_access: bool,
     aggregate_plan: Option<&'module crate::scalar::ClosedBody>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
@@ -3426,7 +5041,7 @@ fn emit_function<'ctx, 'module>(
     lexical_frame: Option<&closure_cells::LexicalFrameInput<'ctx, 'module>>,
     lexical_entries: Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
-    initializer_symbols: &'module InitializerSymbols,
+    initializer_symbols: &'module InitializerSymbols<'module>,
     name: &str,
     names: &'module ModuleNames<'ctx, 'module>,
     module: &'module Module<'ctx>,
@@ -3446,18 +5061,33 @@ fn emit_function<'ctx, 'module>(
     };
     let entry = context.append_basic_block(value, "entry");
     builder.position_at_end(entry);
+    let array_descriptor_observer = aggregate_plan.and_then(|plan| plan.array_descriptor_observer);
+    let array_descriptor_forward = aggregate_plan.and_then(|plan| plan.array_descriptor_forward);
+    if array_descriptor_forward.is_none() && array_descriptor_observer.is_none()
+        && aggregate_plan.is_some_and(|plan| plan.array_descriptor_identity) {
+        return aggregate_transfer::emit_array_descriptor_identity(context, builder, value);
+    }
+    if let Some(slot) = aggregate_plan.and_then(|plan| plan.identity_relay) {
+        return aggregate_transfer::emit_identity_relay(builder, value, slot);
+    }
     let (fresh_return_outputs, branch_return_outputs) =
-        fresh_return_outputs(function.signature, function.body, function.span, reference_cfg)?;
+        fresh_return_outputs(function.signature, function.body, function.span, reference_cfg, function.parameters)?;
     let joined_bindings = joined_return_binding_types(function.signature, &branch_return_outputs)?;
     let joined_assignment_owners =
         joined_assignment_owners(function.span, reference_cfg, &joined_bindings)?;
+    let (mutable_runtime_allocations, indexed_runtime_allocations, runtime_borrow_index, portable_runtime_allocations) =
+        runtime_allocation_access(reference_cfg, body_call_nodes, aggregate_plan, None, require_release_checked_access,
+            portable_lexical_runtime_body(target_layout, require_release_checked_access, function.signature, function.declaration.is_none_or(|decl| decl.generic_parameters.is_empty()), reference_cfg), false);
     let capture_lifetimes = capture_plan
         .map(|(plan, source)| closure_lifetimes::CaptureLifetimes::new(
             context, module, plan, source, function.span, name,
         )).transpose()?;
     let mut state = EmitState {
         generic_substitutions,
+        checked_retirement: checked_retirement::RetirementEmitter::bind(context, builder, function.parameter_spans, value, reference_cfg)?,
+        projected_owner: None,
         prepared_render,
+        require_release_checked_access,
         aggregate: aggregate_transfer::AggregateEmitter::new(
             aggregate_plan,
             value,
@@ -3466,6 +5096,9 @@ fn emit_function<'ctx, 'module>(
         initializer_aggregate: None,
         initializer_nodes: None,
         body_call_nodes,
+        local_callable_slots: HashMap::new(),
+        local_callable_arrays: HashMap::new(),
+        guarded_scalar: ownership::GuardedScalarSites::from_cfg(reference_cfg),
         lexical_entries,
         scalar_value_entry: false,
         scalar_value_forward: None,
@@ -3483,7 +5116,7 @@ fn emit_function<'ctx, 'module>(
         dynamic_owner_outputs,
         values: BTreeMap::new(),
         storage: StorageBindings::default(),
-        return_bindings: return_bindings(function.body),
+        return_bindings: return_bindings(&function.body),
         fresh_return_outputs,
         branch_return_outputs,
         joined_return_bindings: BTreeMap::new(),
@@ -3508,12 +5141,20 @@ fn emit_function<'ctx, 'module>(
         regional_receiving_pairs: reference_cfg.regional_receiving_pairs.clone(),
         regional_borrowed_pairs: reference_cfg.regional_borrowed_pairs.clone(),
         runtime_array_owners: BTreeMap::new(),
+        module_callable_selections: Default::default(),
+        runtime_array_allocations: BTreeMap::new(),
+        runtime_array_lengths: BTreeMap::new(),
+        standard_runtime_array_pointer_slots: std::collections::HashSet::new(),
+        local_runtime_extents: HashMap::new(),
+        indexed_runtime_allocations,
+        portable_runtime_allocations,
+        runtime_borrow_index,
+        observed_runtime_allocations: reference_cfg.observed_runtime_allocations.clone(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
         projected_previous_borrowed: projected_previous_borrowed(reference_cfg),
-        runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
-        mutable_runtime_allocations: mutable_runtime_allocations(reference_cfg),
+        mutable_runtime_allocations,
         invalidations: resolved_invalidations(reference_cfg)?,
         automatic_return_result_owners: BTreeMap::new(),
         globals: &names.globals,
@@ -3541,7 +5182,24 @@ fn emit_function<'ctx, 'module>(
     }
     state.storage.track_capture_declarations(reference_cfg.regional_borrowed_pairs.iter()
         .map(|(_, owner, _, _)| owner.declaration_span));
+    use aggregate_transfer::ArrayDescriptorForward;
+    if let Some(call) = array_descriptor_forward {
+        return aggregate_transfer::emit_array_descriptor_forward(context, &state, value, function, call, ArrayDescriptorForward::Owned);
+    }
+    if let Some(call) = aggregate_plan.and_then(|plan| plan.private_runtime_read_forward) {
+        return aggregate_transfer::emit_array_descriptor_forward(context, &state, value, function, call, ArrayDescriptorForward::PrivateSharedIndex);
+    }
+    if let Some(call) = aggregate_plan.and_then(|plan| plan.borrowed_extent_forward) {
+        return aggregate_transfer::emit_array_descriptor_forward(context, &state, value, function, call, ArrayDescriptorForward::Borrowed);
+    }
+    if let Some(call) = aggregate_plan.and_then(|plan| plan.guarded_array_descriptor_forward) {
+        return aggregate_transfer::emit_array_descriptor_forward(context, &state, value, function, call, ArrayDescriptorForward::GuardedProducer);
+    }
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
+    aggregate_transfer::initialize_nominal_formal_liveness(context, &mut state)?;
+    let in_place_nominal_slot = if in_place_nominal_formal {
+        Some(guarded_nominal_abi_slot(&function.signature).ok_or("missing in-place nominal formal")?)
+    } else { None };
     if let ScalarType::Callable { parameters, .. } = function.signature {
         let mut owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
         if aggregate_plan.is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
@@ -3558,6 +5216,18 @@ fn emit_function<'ctx, 'module>(
             let argument = value
                 .get_nth_param(index as u32)
                 .ok_or_else(|| "missing function parameter".to_owned())?;
+            if (in_place_nominal_slot == Some(index))
+                || aggregate_plan.is_some_and(|plan| plan.guarded_nominal_owner_formals.contains(&index))
+            {
+                if !matches!(parameter, ScalarType::Struct(_)) {
+                    return Err("guarded nominal formal lost its prepared type".into());
+                }
+                let BasicValueEnum::PointerValue(backing) = argument
+                    else { return Err("guarded nominal formal lost its materialized storage".into()); };
+                let backing = aggregate_transfer::nominal_formal_backing(&state, index, backing)?;
+                state.storage.insert(function.parameters[index].clone(), (backing, parameter.clone()));
+                continue;
+            }
             let token = function.parameter_spans.get(index).copied();
             let promoted = reserve_declared_capture(context, &mut state, token, parameter)?;
             let slot = if let Some(node) = promoted {
@@ -3570,6 +5240,20 @@ fn emit_function<'ctx, 'module>(
                     .map_err(builder_error)?;
                 align_storage_alloca(slot, alignment)?;
                 slot
+            };
+            let argument = if index == 0 && aggregate_plan.is_some_and(|plan| plan.borrowed_extent_observer.is_some() || plan.private_runtime_access_formal.is_some()) {
+                aggregate_transfer::extract_borrowed_extent_formal(context, &mut state, argument)?
+            } else if let Some(declaration) = array_descriptor_observer
+                .or_else(|| aggregate_plan.and_then(|plan| plan.grouped_owning_extent)).filter(|_| index == 0) {
+                let (backing, extent) = aggregate_transfer::extract_observing_array_formal(
+                    context, builder, argument,
+                )?;
+                let indexed = aggregate_plan.is_some_and(|plan|
+                    plan.array_descriptor_index_observer || plan.grouped_owning_extent.is_some());
+                state.local_runtime_extents.insert(slot, (declaration, LocalRuntimeExtent::OwningFormal(extent), indexed));
+                backing
+            } else {
+                argument
             };
             store_value(context, &mut state, slot, parameter, EmitValue::Basic(argument))?;
             publish_declared_capture(context, &mut state, promoted, parameter)?;
@@ -3594,7 +5278,7 @@ fn emit_function<'ctx, 'module>(
         _ => return Err("function has no callable signature".into()),
     };
     if let (None, None, Some(declaration)) = (lexical_frame, &state.capture_lifetimes, function.declaration) {
-        if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && self_tail::eligible(context, &state, value, declaration, reference_cfg) {
+        if state.guarded_scalar.is_none() && !aggregate_transfer::requires_scoped_function_emission(aggregate_plan) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && self_tail::eligible(context, &state, value, declaration, reference_cfg) {
             return self_tail::emit(context, &mut state, value, declaration, None);
         }
     }
@@ -3605,7 +5289,7 @@ fn emit_function<'ctx, 'module>(
     };
     let result = match single_output {
         Some((expression, _))
-            if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && canonical_tail_if(function.body, BlockEmission::Return(outputs), false).is_none()
+            if !aggregate_transfer::requires_scoped_function_emission(aggregate_plan) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && canonical_tail_if(function.body, BlockEmission::Return(outputs), false).is_none()
               && (outputs.outputs.len() == 1 || (function.body.tail_match().is_none() && function.body.tail_assignment().is_none())) =>
         {
             if outputs.outputs.len() == 1 {
@@ -3637,7 +5321,7 @@ fn emit_function<'ctx, 'module>(
     };
     if let Some((expression, _)) = single_output {
         if let [output] = outputs.outputs.as_slice() {
-            transfer_runtime_array_return(&mut state, function.body, expression, &output.ty);
+            transfer_runtime_array_return(&mut state, function.body, expression, &output.ty, None);
         }
         for output in state.return_owner_slots.keys().copied().collect::<Vec<_>>() {
             record_forwarded_return_owner(context, &mut state, expression, output)?;
@@ -3651,6 +5335,9 @@ fn emit_function<'ctx, 'module>(
     if let Some(lifetime) = &mut state.capture_lifetimes {
         lifetime.leave_managed_scope(builder)?;
     }
+    if array_descriptor_observer.is_some() {
+        return aggregate_transfer::emit_array_descriptor_identity(context, builder, value);
+    }
     if let Some(returned) =
         aggregate_transfer::finish_return(&mut state)?
     {
@@ -3659,12 +5346,38 @@ fn emit_function<'ctx, 'module>(
     emit_return(context, &mut state, result, outputs)
 }
 
+fn emit_initializer_statement<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    item: &ScalarBlockItem,
+    owners: &BTreeSet<String>,
+    emit: impl FnOnce(&mut EmitState<'ctx, 'module>) -> Result<EmitValue<'ctx>, String>,
+) -> Result<(), String> {
+    let discarded_call = match item {
+        ScalarBlockItem::Expression(expression @ ScalarExpression::Call { .. }) => state
+            .prepared_call(expression)?.filter(|call| call.symbol().is_some_and(|symbol| owners.contains(symbol))),
+        _ => None,
+    };
+    let value = emit(state)?;
+    if let Some(call) = discarded_call {
+        let target = call.symbol().expect("registered direct checked result");
+        let flag = if state.dynamic_owner_outputs.get(target).is_some_and(|outputs| outputs.dynamic.contains(&0)) {
+            Some(state.call_owner_flags.get(&0).copied()
+                .ok_or("discarded checked result lacks its ownership flag")?)
+        } else { None };
+        release_automatic_return_address(context, state, take_basic(value)?.into_pointer_value(), flag, None)?;
+    }
+    Ok(())
+}
+
 fn emit_main<'ctx, 'module>(
     prepared_render: bool,
+    require_release_checked_access: bool,
     keep_exported_globals: bool,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     lexical_entries: Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>,
     initializer_plan: Option<&'module crate::scalar::ClosedInitializer>,
+    ordinary_scalar_return_owners: &BTreeSet<String>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
     functions: &'ctx BTreeMap<String, FunctionValue<'ctx>>,
@@ -3677,7 +5390,7 @@ fn emit_main<'ctx, 'module>(
     items: &[ScalarItem],
     initialization_region: &ModuleInitializationRegion,
     initializer_nodes: Option<&'module InitializerCallNodes<'module>>,
-    initializer_symbols: &'module InitializerSymbols,
+    initializer_symbols: &'module InitializerSymbols<'module>,
     module: &'module Module<'ctx>,
     structs: &'module [&'module ScalarStruct],
     layouts: &'module crate::scalar::layout::ScalarLayoutIndex<'module>,
@@ -3698,12 +5411,18 @@ fn emit_main<'ctx, 'module>(
         lifetimes.keep_exported_globals = keep_exported_globals;
     }
     let mut state = EmitState {
+        checked_retirement: None,
+        projected_owner: None,
         generic_substitutions: None,
         prepared_render,
+        require_release_checked_access,
         aggregate: None,
         initializer_aggregate: initializer_plan.map(aggregate_transfer::InitializerEmitter::new),
         initializer_nodes,
         body_call_nodes: None,
+        local_callable_slots: HashMap::new(),
+        local_callable_arrays: HashMap::new(),
+        guarded_scalar: None,
         lexical_entries,
         scalar_value_entry: false,
         scalar_value_forward: None,
@@ -3739,10 +5458,18 @@ fn emit_main<'ctx, 'module>(
         regional_receiving_pairs: Vec::new(),
         regional_borrowed_pairs: Vec::new(),
         runtime_array_owners: BTreeMap::new(),
+        module_callable_selections: Default::default(),
+        runtime_array_allocations: BTreeMap::new(),
+        runtime_array_lengths: BTreeMap::new(),
+        standard_runtime_array_pointer_slots: std::collections::HashSet::new(),
+        local_runtime_extents: HashMap::new(),
+        indexed_runtime_allocations: BTreeSet::new(),
+        portable_runtime_allocations: BTreeSet::new(),
+        runtime_borrow_index: RuntimeBorrowIndex::default(),
+        observed_runtime_allocations: None,
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
         projected_previous_borrowed: BTreeSet::new(),
-        runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
         invalidations: BTreeMap::new(),
@@ -3771,12 +5498,18 @@ fn emit_main<'ctx, 'module>(
                     continue;
                 }
                 if binding.is_allocation {
-                    initialize_runtime_array_global(context, &mut state, binding, |state, length| {
+                    initialize_runtime_array_global(context, &mut state, binding, None, |state, length| {
                         emit_typed_expression(context, state, length, &ScalarType::U64)
                     })?;
                     continue;
                 }
-                let value = emit_binding_value(context, &mut state, binding)?;
+                let value = if let Some(value) = expression::emit_module_array_initializer(
+                    context, &mut state, binding, None,
+                )? {
+                    value
+                } else {
+                    emit_binding_value(context, &mut state, binding)?
+                };
                 for (position, (name, ty)) in binding_receivers(binding).iter().enumerate() {
                     if *ty == ScalarType::Unit {
                         continue;
@@ -3792,7 +5525,7 @@ fn emit_main<'ctx, 'module>(
                         context, &mut state, global.as_pointer_value(), ty, binding, position,
                     )?;
                     if matches!(ty, ScalarType::RuntimeArray { .. }) {
-                        if binding.fallible_allocation_span.is_some() {
+                        if binding.fallible_assignment.is_some() {
                             state.storage.fallible_slots.insert(global.as_pointer_value());
                         }
                         let receiver = binding.receivers.get(position).ok_or("startup array lost its declared receiver")?;
@@ -3812,7 +5545,8 @@ fn emit_main<'ctx, 'module>(
                 register_startup_region_receivers(&mut state, binding)?;
             }
             (ModuleInitializationStepKind::ExecutableItem, ScalarItem::Executable(item)) => {
-                emit_block_item(context, &mut state, item)?;
+                emit_initializer_statement(context, &mut state, item, ordinary_scalar_return_owners,
+                    |state| emit_block_item(context, state, item))?;
             }
             (ModuleInitializationStepKind::NamespaceDispatch { .. }, ScalarItem::Namespace(_)) => {}
             _ => panic!(
@@ -3842,8 +5576,10 @@ fn emit_main<'ctx, 'module>(
 }
 
 fn emit_project_function<'ctx, 'module>(
+    in_place_nominal_formal: bool,
     prepared_render: bool,
     aggregate_plan: Option<&'module crate::scalar::ClosedBody>,
+    projected: Option<crate::scalar::control::ClosedProjectedOwner>,
     value_entry: Option<(FunctionValue<'ctx>, Option<(usize, FunctionValue<'ctx>)>)>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
@@ -3859,7 +5595,7 @@ fn emit_project_function<'ctx, 'module>(
     lexical_frame: Option<&closure_cells::LexicalFrameInput<'ctx, 'module>>,
     lexical_entries: Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
-    initializer_symbols: &'module InitializerSymbols,
+    initializer_symbols: &'module InitializerSymbols<'module>,
     source_module: &ScalarModule,
     modules: &[&'module ScalarModule],
     globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
@@ -3870,6 +5606,7 @@ fn emit_project_function<'ctx, 'module>(
     structs: &'module [&'module ScalarStruct],
     layouts: &'module crate::scalar::layout::ScalarLayoutIndex<'module>,
     target_layout: ScalarTargetLayout,
+    planned_runtime_access: Option<RuntimeAllocationAccess<'ctx>>,
 ) -> Result<(), String> {
     let emitted_signature = if let (Some(_), Some(substitutions)) = (lexical_frame, generic_substitutions) {
         Cow::Owned(crate::scalar::substitute_type(function.signature, substitutions))
@@ -3883,18 +5620,35 @@ fn emit_project_function<'ctx, 'module>(
     }};
     let entry = context.append_basic_block(value, "entry");
     builder.position_at_end(entry);
+    let array_descriptor_observer = aggregate_plan.and_then(|plan| plan.array_descriptor_observer);
+    let array_descriptor_forward = aggregate_plan.and_then(|plan| plan.array_descriptor_forward);
+    if array_descriptor_forward.is_none() && array_descriptor_observer.is_none()
+        && aggregate_plan.is_some_and(|plan| plan.array_descriptor_identity) {
+        return aggregate_transfer::emit_array_descriptor_identity(context, builder, value);
+    }
+    if let Some(slot) = aggregate_plan.and_then(|plan| plan.identity_relay) {
+        return aggregate_transfer::emit_identity_relay(builder, value, slot);
+    }
     let (fresh_return_outputs, branch_return_outputs) =
-        fresh_return_outputs(function.signature, function.body, function.span, reference_cfg)?;
+        fresh_return_outputs(function.signature, function.body, function.span, reference_cfg, function.parameters)?;
     let joined_bindings = joined_return_binding_types(function.signature, &branch_return_outputs)?;
     let joined_assignment_owners =
         joined_assignment_owners(function.span, reference_cfg, &joined_bindings)?;
+    let (mutable_runtime_allocations, indexed_runtime_allocations, runtime_borrow_index, portable_runtime_allocations) =
+        planned_runtime_access.filter(|_| projected.as_ref().is_none_or(|plan| plan.indexed_release_points.is_empty() && plan.indexed_root_release_points.is_empty()))
+            .unwrap_or_else(|| runtime_allocation_access(reference_cfg, body_call_nodes, aggregate_plan, projected.as_ref(),
+            project_names.require_release_checked_access,
+            portable_lexical_runtime_body(target_layout, project_names.require_release_checked_access, function.signature, function.declaration.is_none_or(|decl| decl.generic_parameters.is_empty()), reference_cfg), false));
     let capture_lifetimes = capture_plan
         .map(|(plan, source)| closure_lifetimes::CaptureLifetimes::new(
             context, module, plan, source, function.span, name,
         )).transpose()?;
     let mut state = EmitState {
         generic_substitutions,
+        checked_retirement: checked_retirement::RetirementEmitter::bind(context, builder, function.parameter_spans, value, reference_cfg)?,
+        projected_owner: projected.map(|plan| Box::new(projected_owner::ProjectedOwnerEmitter::new(plan))),
         prepared_render,
+        require_release_checked_access: project_names.require_release_checked_access,
         aggregate: aggregate_transfer::AggregateEmitter::new(
             aggregate_plan,
             value,
@@ -3903,6 +5657,9 @@ fn emit_project_function<'ctx, 'module>(
         initializer_aggregate: None,
         initializer_nodes: None,
         body_call_nodes,
+        local_callable_slots: HashMap::new(),
+        local_callable_arrays: HashMap::new(),
+        guarded_scalar: ownership::GuardedScalarSites::from_cfg(reference_cfg),
         lexical_entries,
         scalar_value_entry: value_entry.is_some(),
         scalar_value_forward: value_entry.and_then(|(_, forward)| forward),
@@ -3920,7 +5677,7 @@ fn emit_project_function<'ctx, 'module>(
         dynamic_owner_outputs,
         values: BTreeMap::new(),
         storage: StorageBindings::default(),
-        return_bindings: return_bindings(function.body),
+        return_bindings: return_bindings(&function.body),
         fresh_return_outputs,
         branch_return_outputs,
         joined_return_bindings: BTreeMap::new(),
@@ -3945,12 +5702,20 @@ fn emit_project_function<'ctx, 'module>(
         regional_receiving_pairs: reference_cfg.regional_receiving_pairs.clone(),
         regional_borrowed_pairs: reference_cfg.regional_borrowed_pairs.clone(),
         runtime_array_owners: BTreeMap::new(),
+        module_callable_selections: Default::default(),
+        runtime_array_allocations: BTreeMap::new(),
+        runtime_array_lengths: BTreeMap::new(),
+        standard_runtime_array_pointer_slots: std::collections::HashSet::new(),
+        local_runtime_extents: HashMap::new(),
+        indexed_runtime_allocations,
+        portable_runtime_allocations,
+        runtime_borrow_index,
+        observed_runtime_allocations: reference_cfg.observed_runtime_allocations.clone(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
         projected_previous_borrowed: projected_previous_borrowed(reference_cfg),
-        runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
-        mutable_runtime_allocations: mutable_runtime_allocations(reference_cfg),
+        mutable_runtime_allocations,
         invalidations: resolved_invalidations(reference_cfg)?,
         automatic_return_result_owners: BTreeMap::new(),
         globals: &names.globals,
@@ -3978,12 +5743,30 @@ fn emit_project_function<'ctx, 'module>(
     }
     state.storage.track_capture_declarations(reference_cfg.regional_borrowed_pairs.iter()
         .map(|(_, owner, _, _)| owner.declaration_span));
+    use aggregate_transfer::ArrayDescriptorForward;
+    if let Some(call) = array_descriptor_forward {
+        return aggregate_transfer::emit_array_descriptor_forward(context, &state, value, function, call, ArrayDescriptorForward::Owned);
+    }
+    if let Some(call) = aggregate_plan.and_then(|plan| plan.private_runtime_read_forward) {
+        return aggregate_transfer::emit_array_descriptor_forward(context, &state, value, function, call, ArrayDescriptorForward::PrivateSharedIndex);
+    }
+    if let Some(call) = aggregate_plan.and_then(|plan| plan.borrowed_extent_forward) {
+        return aggregate_transfer::emit_array_descriptor_forward(context, &state, value, function, call, ArrayDescriptorForward::Borrowed);
+    }
+    if let Some(call) = aggregate_plan.and_then(|plan| plan.guarded_array_descriptor_forward) {
+        return aggregate_transfer::emit_array_descriptor_forward(context, &state, value, function, call, ArrayDescriptorForward::GuardedProducer);
+    }
     initialize_joined_return_bindings(context, &mut state, joined_bindings)?;
+    aggregate_transfer::initialize_nominal_formal_liveness(context, &mut state)?;
+    let in_place_nominal_slot = if in_place_nominal_formal {
+        Some(guarded_nominal_abi_slot(&function.signature).ok_or("missing in-place nominal formal")?)
+    } else { None };
     if let ScalarType::Callable { parameters, .. } = function.signature {
         let mut owner_outputs = dynamic_return_outputs(function.span, reference_cfg);
         if aggregate_plan.is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
             owner_outputs.insert(0);
         }
+        if aggregate_plan.is_some_and(|body| body.checked_backing_caller_loan_mode.is_some()) { owner_outputs.remove(&0); }
         for (position, output) in owner_outputs.into_iter().filter(|_| value_entry.is_none()).enumerate() {
             let slot = value
                 .get_nth_param((parameters.len() + position) as u32)
@@ -3995,6 +5778,22 @@ fn emit_project_function<'ctx, 'module>(
             let argument = value
                 .get_nth_param(index as u32)
                 .ok_or_else(|| "missing function parameter".to_owned())?;
+            if let Some(sidecar) = aggregate_transfer::projected_tree_input(&state, index) {
+                projected_tree_transfer::bind_formal(context, &mut state, index, &function.parameters[index], parameter, argument, sidecar)?;
+                continue;
+            }
+            if (in_place_nominal_slot == Some(index))
+                || aggregate_plan.is_some_and(|plan| plan.guarded_nominal_owner_formals.contains(&index))
+            {
+                if !matches!(parameter, ScalarType::Struct(_)) {
+                    return Err("guarded nominal formal lost its prepared type".into());
+                }
+                let BasicValueEnum::PointerValue(backing) = argument
+                    else { return Err("guarded nominal formal lost its materialized storage".into()); };
+                let backing = aggregate_transfer::nominal_formal_backing(&state, index, backing)?;
+                state.storage.insert(function.parameters[index].clone(), (backing, parameter.clone()));
+                continue;
+            }
             let token = function.parameter_spans.get(index).copied();
             let promoted = reserve_declared_capture(context, &mut state, token, parameter)?;
             let slot = if let Some(node) = promoted {
@@ -4007,6 +5806,20 @@ fn emit_project_function<'ctx, 'module>(
                     .map_err(builder_error)?;
                 align_storage_alloca(slot, alignment)?;
                 slot
+            };
+            let argument = if index == 0 && aggregate_plan.is_some_and(|plan| plan.borrowed_extent_observer.is_some() || plan.private_runtime_access_formal.is_some()) {
+                aggregate_transfer::extract_borrowed_extent_formal(context, &mut state, argument)?
+            } else if let Some(declaration) = array_descriptor_observer
+                .or_else(|| aggregate_plan.and_then(|plan| plan.grouped_owning_extent)).filter(|_| index == 0) {
+                let (backing, extent) = aggregate_transfer::extract_observing_array_formal(
+                    context, builder, argument,
+                )?;
+                let indexed = aggregate_plan.is_some_and(|plan|
+                    plan.array_descriptor_index_observer || plan.grouped_owning_extent.is_some());
+                state.local_runtime_extents.insert(slot, (declaration, LocalRuntimeExtent::OwningFormal(extent), indexed));
+                backing
+            } else {
+                argument
             };
             store_value(context, &mut state, slot, parameter, EmitValue::Basic(argument))?;
             publish_declared_capture(context, &mut state, promoted, parameter)?;
@@ -4031,7 +5844,7 @@ fn emit_project_function<'ctx, 'module>(
         _ => return Err("function has no callable signature".into()),
     };
     if let (None, None, Some(declaration)) = (lexical_frame, &state.capture_lifetimes, function.declaration) {
-        if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && self_tail::eligible(context, &state, value, declaration, reference_cfg) {
+        if state.projected_owner.is_none() && state.guarded_scalar.is_none() && !aggregate_transfer::requires_scoped_function_emission(aggregate_plan) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && self_tail::eligible(context, &state, value, declaration, reference_cfg) {
                 return self_tail::emit(
                     context,
                     &mut state,
@@ -4051,7 +5864,7 @@ fn emit_project_function<'ctx, 'module>(
     };
     let result = match single_output {
         Some((expression, _))
-            if !aggregate_plan.is_some_and(|plan| plan.input.is_some() || plan.ordinary_result || !plan.ordinary_calls.is_empty()) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && canonical_tail_if(function.body, BlockEmission::Return(outputs), false).is_none()
+            if state.projected_owner.is_none() && !aggregate_transfer::requires_scoped_function_emission(aggregate_plan) && !value.get_type().get_return_type().is_some_and(|ty| ty.is_array_type()) && canonical_tail_if(function.body, BlockEmission::Return(outputs), false).is_none()
               && (outputs.outputs.len() == 1 || (function.body.tail_match().is_none() && function.body.tail_assignment().is_none())) =>
         {
             if outputs.outputs.len() == 1 {
@@ -4098,12 +5911,13 @@ fn emit_project_function<'ctx, 'module>(
     };
     if let Some((expression, _)) = single_output {
         if let [output] = outputs.outputs.as_slice() {
-            transfer_runtime_array_return(&mut state, function.body, expression, &output.ty);
+            transfer_runtime_array_return(&mut state, function.body, expression, &output.ty, None);
         }
         for output in state.return_owner_slots.keys().copied().collect::<Vec<_>>() {
             record_forwarded_return_owner(context, &mut state, expression, output)?;
         }
     }
+    if let Some(projected) = state.projected_owner.take() { projected.finish()?; }
     if let Some(lifetime) = &mut state.capture_lifetimes {
         lifetime.leave_external_scope(context, builder)?;
     }
@@ -4111,6 +5925,9 @@ fn emit_project_function<'ctx, 'module>(
     release_automatic_return_result_owners(context, &mut state, &BTreeMap::new())?;
     if let Some(lifetime) = &mut state.capture_lifetimes {
         lifetime.leave_managed_scope(builder)?;
+    }
+    if array_descriptor_observer.is_some() {
+        return aggregate_transfer::emit_array_descriptor_identity(context, builder, value);
     }
     if let Some(returned) =
         aggregate_transfer::finish_return(&mut state)?
@@ -4138,7 +5955,7 @@ fn emit_project_main<'ctx, 'module>(
     regions: &[&ModuleInitializationRegion],
     names: &'module ProjectNames<'ctx, 'module>,
     initializer_nodes: Option<&'module [InitializerCallNodes<'module>]>,
-    initializer_symbols: &'module InitializerSymbols,
+    initializer_symbols: &'module InitializerSymbols<'module>,
     globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
     module: &'module Module<'ctx>,
     structs: &'module [&'module ScalarStruct],
@@ -4150,7 +5967,7 @@ fn emit_project_main<'ctx, 'module>(
         .ok_or_else(|| "missing main".to_owned())?;
     let entry = context.append_basic_block(main, "entry");
     builder.position_at_end(entry);
-    let empty_globals = GlobalNames(BTreeMap::new(), Vec::new(), Vec::new());
+    let empty_globals = GlobalNames::default();
     let empty_unit_values = BTreeSet::new();
     let mut capture_lifetimes = capture_plan.map(|(plan, source)| {
         closure_lifetimes::CaptureLifetimes::new(
@@ -4162,12 +5979,18 @@ fn emit_project_main<'ctx, 'module>(
         lifetimes.keep_exported_globals = keep_exported_globals;
     }
     let mut state = EmitState {
+        checked_retirement: None,
+        projected_owner: None,
         generic_substitutions: None,
         prepared_render,
+        require_release_checked_access: names.require_release_checked_access,
         aggregate: None,
         initializer_aggregate: None,
         initializer_nodes: None,
         body_call_nodes: None,
+        local_callable_slots: HashMap::new(),
+        local_callable_arrays: HashMap::new(),
+        guarded_scalar: None,
         lexical_entries: None,
         scalar_value_entry: false,
         scalar_value_forward: None,
@@ -4203,10 +6026,18 @@ fn emit_project_main<'ctx, 'module>(
         regional_receiving_pairs: Vec::new(),
         regional_borrowed_pairs: Vec::new(),
         runtime_array_owners: BTreeMap::new(),
+        module_callable_selections: Default::default(),
+        runtime_array_allocations: BTreeMap::new(),
+        runtime_array_lengths: BTreeMap::new(),
+        standard_runtime_array_pointer_slots: std::collections::HashSet::new(),
+        local_runtime_extents: HashMap::new(),
+        indexed_runtime_allocations: BTreeSet::new(),
+        portable_runtime_allocations: BTreeSet::new(),
+        runtime_borrow_index: RuntimeBorrowIndex::default(),
+        observed_runtime_allocations: None,
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
         projected_previous_borrowed: BTreeSet::new(),
-        runtime_array_allocations: BTreeMap::new(),
         runtime_array_live: BTreeMap::new(),
         mutable_runtime_allocations: BTreeSet::new(),
         invalidations: BTreeMap::new(),
@@ -4257,6 +6088,7 @@ fn initialize_runtime_array_global<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     binding: &crate::ScalarBinding,
+    source: Option<&wosy_syntax::SourceIdentity>,
     emit_length: impl FnOnce(
         &mut EmitState<'ctx, 'module>,
         &ScalarExpression,
@@ -4274,14 +6106,26 @@ fn initialize_runtime_array_global<'ctx, 'module>(
         .as_ref()
         .ok_or_else(|| "runtime allocation has no length".to_owned())?;
     let length = take_basic(emit_length(state, length)?)?.into_int_value();
-    let (_, descriptor) = ownership::emit_array_binding_backing(
-        context, state, element, length, ownership::select_array_allocator(state, receiver.allocator.as_ref())?,
-    )?;
-    let (global, _) = state
-        .globals
-        .get(&receiver.name)
+    let (global, _) = state.globals.get(&receiver.name)
         .ok_or_else(|| format!("unknown LLVM global {}", receiver.name))?;
+    let paired = source.and_then(|source| state.project_names?.root_array_storage.get(
+        &wosy_syntax::SourceSpan::new(source.clone(), receiver.name_span)))
+        .filter(|owner| owner.backing == *global);
+    let count = paired.map(|owner| owner.count).or_else(|| state.globals.runtime_extent(*global));
     let storage = global.as_pointer_value();
+    let descriptor: BasicValueEnum<'ctx> = if global.get_value_type().is_pointer_type() {
+        if receiver.allocator.is_some() {
+            return Err("qualified module array requires a typed release descriptor".into());
+        }
+        ownership::emit_runtime_array_allocation_with_domain(context, state, element, length, paired.is_some())?.into()
+    } else {
+        let allocator = ownership::select_array_allocator(state, receiver.allocator.as_ref())?;
+        let (_, descriptor) = ownership::emit_array_binding_backing(context, state, element, length, allocator)?;
+        descriptor.into()
+    };
+    if let Some(count) = count {
+        state.builder.build_store(count.as_pointer_value(), length).map_err(builder_error)?;
+    }
     state.builder.build_store(storage, descriptor).map_err(builder_error)?;
     state.storage.insert(receiver.name.clone(), (storage, receiver.ty.clone()));
     state.runtime_array_owners.insert(receiver.name.clone(), true);
@@ -4301,7 +6145,7 @@ fn emit_nominal_module_binding<'ctx, 'module>(
     let (global, _) = state.globals.get(&receiver.name).ok_or("materialized module binding lost storage")?;
     let anchor = global.as_pointer_value();
     ownership::install_materialized_binding(context, state, receiver, &binding.value, path,
-        binding.fallible_allocation_span.is_some())?;
+        binding.fallible_assignment.is_some())?;
     let (allocated, _) = state.storage.get(&receiver.name)
         .ok_or("materialized module binding lost physical storage")?;
     state.builder.build_store(anchor, *allocated).map_err(builder_error)?;
@@ -4310,7 +6154,7 @@ fn emit_nominal_module_binding<'ctx, 'module>(
             .copied().ok_or("materialized module binding lost its exact retirement receipt")?;
         ownership::store_module_nominal_release(context, state, *global, allocation.release)?;
         state.module_nominal_lifetimes.push((*global, receiver.ty.clone(),
-            binding.fallible_allocation_span.is_some()));
+            binding.fallible_assignment.is_some()));
     }
     Ok(true)
 }
@@ -4400,7 +6244,7 @@ fn initialize_project_module<'ctx, 'module>(
                     continue;
                 }
                 if binding.is_allocation {
-                    initialize_runtime_array_global(context, state, binding, |state, length| {
+                    initialize_runtime_array_global(context, state, binding, Some(&module.source), |state, length| {
                         emit_project_typed_expression(
                             context, state, length, &ScalarType::U64, module, modules,
                         )
@@ -4408,7 +6252,13 @@ fn initialize_project_module<'ctx, 'module>(
                     continue;
                 }
                 aggregate_transfer::prepare_ordinary_initializer_binding(state, binding, &module.source)?;
-                let value = emit_project_binding_value(context, state, binding, module, modules)?;
+                let value = if let Some(value) = expression::emit_module_array_initializer(
+                    context, state, binding, Some(ProjectCallScope { module, modules }),
+                )? {
+                    value
+                } else {
+                    emit_project_binding_value(context, state, binding, module, modules)?
+                };
                 for (position, (name, ty)) in binding_receivers(binding).iter().enumerate() {
                     if *ty == ScalarType::Unit {
                         continue;
@@ -4423,7 +6273,7 @@ fn initialize_project_module<'ctx, 'module>(
                         context, state, global.as_pointer_value(), ty, binding, position,
                     )?;
                     if matches!(ty, ScalarType::RuntimeArray { .. }) {
-                        if binding.fallible_allocation_span.is_some() {
+                        if binding.fallible_assignment.is_some() {
                             state.storage.fallible_slots.insert(global.as_pointer_value());
                         }
                         let receiver = binding.receivers.get(position).ok_or("startup array lost its declared receiver")?;
@@ -4443,7 +6293,8 @@ fn initialize_project_module<'ctx, 'module>(
                 register_startup_region_receivers(state, binding)?;
             }
             (ModuleInitializationStepKind::ExecutableItem, ScalarItem::Executable(item)) => {
-                emit_project_block_item(context, state, item, module, modules)?;
+                emit_initializer_statement(context, state, item, &names.ordinary_scalar_return_owners,
+                    |state| emit_project_block_item(context, state, item, module, modules))?;
             }
             _ => panic!(
                 "module initialization step disagrees with item {} in {:?}",
@@ -4569,6 +6420,7 @@ impl<'a, 'ctx> BlockEmission<'a, 'ctx> {
 }
 
 struct CanonicalTailIf<'syntax, 'signature> {
+    expression: &'syntax ScalarExpression,
     condition: &'syntax ScalarExpression,
     then_branch: &'syntax ScalarBlock,
     else_branch: &'syntax ScalarBlock,
@@ -4592,6 +6444,7 @@ fn canonical_tail_if<'syntax, 'signature, 'ctx>(
             else_branch,
             ..
         } => Some(CanonicalTailIf {
+            expression,
             condition,
             then_branch,
             else_branch,
@@ -4615,9 +6468,24 @@ fn emit_block_at<'ctx, 'module>(
     block: &ScalarBlock,
     emission: BlockEmission<'_, 'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_block_at_with_final(context, state, block, emission, None)
+}
+
+type FinalBlockExpression<'a, 'ctx, 'module> = dyn FnMut(
+    &mut EmitState<'ctx, 'module>, &ScalarExpression,
+) -> Result<EmitValue<'ctx>, String> + 'a;
+
+fn emit_block_at_with_final<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    block: &ScalarBlock,
+    emission: BlockEmission<'_, 'ctx>,
+    final_value: Option<&mut FinalBlockExpression<'_, 'ctx, 'module>>,
+) -> Result<EmitValue<'ctx>, String> {
     if let Some(lifetimes) = &mut state.capture_lifetimes {
         lifetimes.enter_scope();
     }
+    let presence = final_value.is_none().then(|| automatic_presence::named(state, block)).flatten();
     let storage_scope = state.storage.enter_scope();
     let values = state.values.clone();
     let runtime_array_owners = state.runtime_array_owners.clone();
@@ -4628,14 +6496,29 @@ fn emit_block_at<'ctx, 'module>(
     let checked_release_receipts = state.checked_release_receipts.clone();
     let final_start = block.items.len() - block.final_output_values.len();
     for item in &block.items[..final_start] {
+        if presence.is_some() { break; }
         emit_block_item(context, state, item)?;
     }
-    let result = if final_start < block.items.len() || matches!(emission, BlockEmission::TailArm(_)) {
-        emit_final_outputs(context, state, block, emission)?
+    let result = if let Some(probe) = presence {
+        automatic_presence::emit(context, state, probe, None)?
+    } else if let Some(emit_final) = final_value {
+        let [ScalarBlockItem::Expression(expression)] = &block.items[final_start..]
+        else { return Err("guarded nominal arm must have one checked result".into()); };
+        emit_final(state, expression)?
+    } else if final_start < block.items.len() || matches!(emission, BlockEmission::TailArm(_)) {
+        let ancestors = matches!(emission, BlockEmission::Ordinary | BlockEmission::ContextualNumeric(_))
+            .then_some(&runtime_array_owners);
+        emit_final_outputs(context, state, block, emission, ancestors)?
     } else {
         EmitValue::Unit
     };
     let result = finish_block_return(context, state, block, result, emission)?;
+    let result = aggregate_transfer::commit_named_result_arm(context, state, block, result)?;
+    let result = if let BlockEmission::TailArm(outputs) = emission {
+        aggregate_transfer::commit_mixed_branch_arm(context, state, block, result, outputs)?
+    } else {
+        result
+    };
     if state.capture_lifetimes.is_some()
         && state.builder.get_insert_block().and_then(|b| b.get_terminator()).is_none()
         && !matches!(result, EmitValue::Unit)
@@ -4654,7 +6537,7 @@ fn emit_block_at<'ctx, 'module>(
         }
     }
     if let BlockEmission::Return(outputs) = emission {
-        aggregate_transfer::commit_return(context, state, &result, outputs)?;
+        aggregate_transfer::commit_return(context, state, block, &result, outputs)?;
     }
     if let Some(lifetime) = &mut state.capture_lifetimes {
         lifetime.leave_external_scope(context, state.builder)?;
@@ -4664,6 +6547,8 @@ fn emit_block_at<'ctx, 'module>(
     ownership::release_scope_inline_array_owners(context, state, block, &storage_scope)?;
     // Retire a selected physical object separately from its nested values.
     ownership::release_scope_named_objects(context, state, &storage_scope)?;
+    ownership::release_guarded_scalar(context, state, block.span)?;
+    aggregate_transfer::release_projected_checked_scope(context, state, block)?;
     if matches!(emission, BlockEmission::Return(_)) {
         aggregate_transfer::release_checked_backing(context, state)?;
     }
@@ -4717,9 +6602,22 @@ fn emit_project_block_at<'ctx, 'module>(
     modules: &[&ScalarModule],
     emission: BlockEmission<'_, 'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_project_block_at_with_final(context, state, block, module, modules, emission, None)
+}
+
+fn emit_project_block_at_with_final<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    block: &ScalarBlock,
+    module: &ScalarModule,
+    modules: &[&ScalarModule],
+    emission: BlockEmission<'_, 'ctx>,
+    final_value: Option<&mut FinalBlockExpression<'_, 'ctx, 'module>>,
+) -> Result<EmitValue<'ctx>, String> {
     if let Some(lifetimes) = &mut state.capture_lifetimes {
         lifetimes.enter_scope();
     }
+    let presence = final_value.is_none().then(|| automatic_presence::named(state, block)).flatten();
     let storage_scope = state.storage.enter_scope();
     let values = state.values.clone();
     let runtime_array_owners = state.runtime_array_owners.clone();
@@ -4730,14 +6628,26 @@ fn emit_project_block_at<'ctx, 'module>(
     let checked_release_receipts = state.checked_release_receipts.clone();
     let final_start = block.items.len() - block.final_output_values.len();
     for item in &block.items[..final_start] {
+        if presence.is_some() { break; }
         match item {
-        ScalarBlockItem::LocalFunction(declaration) => {
+            ScalarBlockItem::LocalFunction(declaration) => {
                 closure_cells::emit_declaration(context, state, declaration)?;
             }
-            ScalarBlockItem::LocalBinding(_) => {
+            ScalarBlockItem::LocalBinding(binding) if binding.fallible_assignment.is_some() => {
                 emit_project_block_item(context, state, item, module, modules)?;
             }
+            ScalarBlockItem::LocalBinding(binding) => {
+                if projected_owner::detach_binding(context, state, binding)?
+                    || ownership::move_guarded_runtime_owner(context, state, binding, ExpressionPath::Project { module, modules })?
+                    || store_widened_local_array(context, state, binding, Some(ProjectCallScope { module, modules }))?
+                    || store_generated_runtime_array(context, state, binding, ProjectCallScope { module, modules })? {
+                    continue;
+                }
+                let value = emit_project_binding_value(context, state, binding, module, modules)?;
+                store_binding_outputs(context, state, binding, value)?;
+            }
             ScalarBlockItem::Expression(expression) => {
+                if ownership::omits_discarded_guarded_address(state, expression) { continue; }
                 if expression::emit_projected_branch_outputs(context, state, expression, 0,
                     expression::ExpressionPath::Project { module, modules })?.is_none() {
                     emit_project_expression(context, state, expression, module, modules)?;
@@ -4748,12 +6658,26 @@ fn emit_project_block_at<'ctx, 'module>(
             }
         }
     }
-    let result = if final_start < block.items.len() || matches!(emission, BlockEmission::TailArm(_)) {
-        emit_project_final_outputs(context, state, block, module, modules, emission)?
+    let result = if let Some(probe) = presence {
+        automatic_presence::emit(context, state, probe, Some((module, modules)))?
+    } else if let Some(emit_final) = final_value {
+        let [ScalarBlockItem::Expression(expression)] = &block.items[final_start..]
+        else { return Err("guarded nominal arm must have one checked result".into()); };
+        emit_final(state, expression)?
+    } else if final_start < block.items.len() || matches!(emission, BlockEmission::TailArm(_)) {
+        let ancestors = matches!(emission, BlockEmission::Ordinary | BlockEmission::ContextualNumeric(_))
+            .then_some(&runtime_array_owners);
+        emit_project_final_outputs(context, state, block, module, modules, emission, ancestors)?
     } else {
         EmitValue::Unit
     };
     let result = finish_block_return(context, state, block, result, emission)?;
+    let result = aggregate_transfer::commit_named_result_arm(context, state, block, result)?;
+    let result = if let BlockEmission::TailArm(outputs) = emission {
+        aggregate_transfer::commit_mixed_branch_arm(context, state, block, result, outputs)?
+    } else {
+        result
+    };
     if state.capture_lifetimes.is_some()
         && state.builder.get_insert_block().and_then(|b| b.get_terminator()).is_none()
         && !matches!(result, EmitValue::Unit)
@@ -4772,16 +6696,19 @@ fn emit_project_block_at<'ctx, 'module>(
         }
     }
     if let BlockEmission::Return(outputs) = emission {
-        aggregate_transfer::commit_return(context, state, &result, outputs)?;
+        aggregate_transfer::commit_return(context, state, block, &result, outputs)?;
     }
     if let Some(lifetime) = &mut state.capture_lifetimes {
         lifetime.leave_external_scope(context, state.builder)?;
     }
+    ownership::release_guarded_scalar(context, state, block.span)?;
     aggregate_transfer::release_scope(context, state, block)?;
+    projected_owner::release_root(context, state, block)?;
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
     ownership::release_scope_inline_array_owners(context, state, block, &storage_scope)?;
     // Retire a selected physical object separately from its nested values.
     ownership::release_scope_named_objects(context, state, &storage_scope)?;
+    aggregate_transfer::release_projected_checked_scope(context, state, block)?;
     if matches!(emission, BlockEmission::Return(_)) {
         aggregate_transfer::release_checked_backing(context, state)?;
     }
@@ -4823,6 +6750,7 @@ fn emit_final_outputs<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     block: &ScalarBlock,
     emission: BlockEmission<'_, 'ctx>,
+    retained_ancestor_owners: Option<&BTreeMap<String, bool>>,
 ) -> Result<EmitValue<'ctx>, String> {
     if let (Some(expression), Some(outputs)) = (block.tail_assignment(), emission.ordered_outputs()) {
         let ScalarExpression::Assignment(assignment) = expression else { unreachable!() };
@@ -4857,6 +6785,7 @@ fn emit_final_outputs<'ctx, 'module>(
             condition,
             tail.then_branch,
             tail.else_branch,
+            tail.expression,
             |state, branch| {
                 emit_block_at(context, state, branch, BlockEmission::TailArm(tail.outputs))
             },
@@ -4875,7 +6804,7 @@ fn emit_final_outputs<'ctx, 'module>(
         let expression = final_output_expression(block, 0);
         if matches!(expression, ScalarExpression::Call { .. }) {
             if !inline {
-                transfer_runtime_array_return(state, block, expression, &output.ty);
+                transfer_runtime_array_return(state, block, expression, &output.ty, retained_ancestor_owners);
             }
             transfer_automatic_return_result(state, expression);
             let value = emit_expression(context, state, expression)?;
@@ -4895,11 +6824,7 @@ fn emit_final_outputs<'ctx, 'module>(
         } else {
             emission.contextual_value_type().unwrap_or(&output.ty)
         };
-        let snapshot = if matches!(expression, ScalarExpression::IndexedRead { .. }) {
-            aggregate_transfer::emit_checked_ordinary_snapshot(context, state, expression, None)?
-        } else {
-            None
-        };
+        let snapshot = aggregate_transfer::emit_checked_ordinary_snapshot(context, state, expression, None)?;
         let value = match (snapshot, emission) {
             (Some(value), _) => value,
             (None, BlockEmission::QualifiedArray(_, allocator)) =>
@@ -4913,13 +6838,16 @@ fn emit_final_outputs<'ctx, 'module>(
         {
             record_forwarded_return_owner(context, state, expression, output.position)?;
         }
+        if let Some(pair) = pack_widened_join_arm(context, state, expression, &value)? {
+            return Ok(pair);
+        }
         // The authenticated inline result captures bytes, not a backing owner.
         // Keep local array cleanup live until finish_block_return takes the value.
         if !inline {
-            if matches!(ty, ScalarType::RuntimeArray { .. }) {
+            if matches!(ty, ScalarType::RuntimeArray { .. }) && !aggregate_transfer::literal_array_leaf_return(state) {
                 ownership::transfer_contextual_runtime_array_output(context, state, block, expression, None)?;
             } else {
-                transfer_runtime_array_return(state, block, expression, &output.ty);
+                transfer_runtime_array_return(state, block, expression, ty, retained_ancestor_owners);
             }
         }
         transfer_automatic_return_result(state, expression);
@@ -4957,7 +6885,7 @@ fn emit_final_outputs<'ctx, 'module>(
     }
     for (position, output) in block.final_output_values.iter().enumerate() {
         let expression = final_output_expression(block, position);
-        transfer_runtime_array_return(state, block, expression, &output.ty);
+        transfer_runtime_array_return(state, block, expression, &output.ty, retained_ancestor_owners);
         transfer_automatic_return_result(state, expression);
     }
     return_memory::capture_selected_aggregate_places(context, state, &outputs, values)
@@ -4970,6 +6898,7 @@ fn emit_project_final_outputs<'ctx, 'module>(
     module: &ScalarModule,
     modules: &[&ScalarModule],
     emission: BlockEmission<'_, 'ctx>,
+    retained_ancestor_owners: Option<&BTreeMap<String, bool>>,
 ) -> Result<EmitValue<'ctx>, String> {
     if let (Some(expression), Some(outputs)) = (block.tail_assignment(), emission.ordered_outputs()) {
         let ScalarExpression::Assignment(assignment) = expression else { unreachable!() };
@@ -5010,6 +6939,7 @@ fn emit_project_final_outputs<'ctx, 'module>(
             condition,
             tail.then_branch,
             tail.else_branch,
+            tail.expression,
             |state, branch| {
                 emit_project_block_at(
                     context,
@@ -5035,7 +6965,7 @@ fn emit_project_final_outputs<'ctx, 'module>(
         let expression = final_output_expression(block, 0);
         if matches!(expression, ScalarExpression::Call { .. }) {
             if !inline {
-                transfer_runtime_array_return(state, block, expression, &output.ty);
+                transfer_runtime_array_return(state, block, expression, &output.ty, retained_ancestor_owners);
             }
             transfer_automatic_return_result(state, expression);
             let value = emit_project_expression(context, state, expression, module, modules)?;
@@ -5070,13 +7000,16 @@ fn emit_project_final_outputs<'ctx, 'module>(
         {
             record_forwarded_return_owner(context, state, expression, output.position)?;
         }
+        if let Some(pair) = pack_widened_join_arm(context, state, expression, &value)? {
+            return Ok(pair);
+        }
         // The authenticated inline result captures bytes, not a backing owner.
         // Keep local array cleanup live until finish_block_return takes the value.
         if !inline {
-            if matches!(ty, ScalarType::RuntimeArray { .. }) {
+            if matches!(ty, ScalarType::RuntimeArray { .. }) && !aggregate_transfer::literal_array_leaf_return(state) {
                 ownership::transfer_contextual_runtime_array_output(context, state, block, expression, Some(ProjectCallScope { module, modules }))?;
             } else {
-                transfer_runtime_array_return(state, block, expression, &output.ty);
+                transfer_runtime_array_return(state, block, expression, ty, retained_ancestor_owners);
             }
         }
         transfer_automatic_return_result(state, expression);
@@ -5114,7 +7047,7 @@ fn emit_project_final_outputs<'ctx, 'module>(
     }
     for (position, output) in block.final_output_values.iter().enumerate() {
         let expression = final_output_expression(block, position);
-        transfer_runtime_array_return(state, block, expression, &output.ty);
+        transfer_runtime_array_return(state, block, expression, &output.ty, retained_ancestor_owners);
         transfer_automatic_return_result(state, expression);
     }
     return_memory::capture_selected_aggregate_places(context, state, &outputs, values)
@@ -5220,7 +7153,7 @@ fn emit_ordered_final_outputs<'ctx, 'module>(
             ownership::transfer_contextual_runtime_array_output(context, state, block, expression,
                 project.map(|(module, modules)| ProjectCallScope { module, modules }))?;
         } else {
-            transfer_runtime_array_return(state, block, expression, &output.ty);
+            transfer_runtime_array_return(state, block, expression, &output.ty, None);
         }
         transfer_automatic_return_result(state, expression);
     }
@@ -5303,17 +7236,24 @@ struct AssignmentValue<'ctx> {
     value: EmitValue<'ctx>,
     ty: ScalarType,
     provenance: RuntimeArrayAssignmentProvenance,
+    // Output ordinal within this evaluated RHS (not the group's LHS slot).
+    output_position: usize,
     call_flag: Option<inkwell::values::IntValue<'ctx>>,
     joined_source: Option<JoinedAssignmentSource<'ctx>>,
     checked_replacement_owner: Option<inkwell::values::IntValue<'ctx>>,
     runtime_array_source: Option<PointerValue<'ctx>>,
-    same_array_rebind: bool,
+    checked_rebind_destination: Option<usize>,
+    literal_array_replacement: Option<(usize, usize)>,
+    fresh_array_recommit: Option<(crate::scalar::ClosedFreshRecommit, inkwell::values::IntValue<'ctx>)>,
 }
 
 struct RuntimeArrayAssignment<'ctx> {
     owns: bool,
     previous: Option<ownership::RuntimeArrayRelease<'ctx>>,
     same_array_rebind: bool,
+    literal_array_call: Option<usize>,
+    fresh_array_slots: Option<(PointerValue<'ctx>, PointerValue<'ctx>, inkwell::values::IntValue<'ctx>)>,
+    module_extent_install: Option<(PointerValue<'ctx>, inkwell::values::IntValue<'ctx>)>,
 }
 
 fn stage_runtime_array_assignments<'ctx>(
@@ -5379,6 +7319,22 @@ fn stage_runtime_array_assignments<'ctx>(
         .zip(destinations)
         .enumerate()
     {
+        if let Some((call, expected)) = value.literal_array_replacement {
+            if state.body_call_nodes.and_then(|nodes| nodes.place_ordinal(&target.place)) != Some(expected)
+                || !matches!(value.ty, ScalarType::RuntimeArray { .. })
+                || !matches!(target.place, crate::ScalarPlace::Name { .. })
+                || !matches!(destination, AssignmentDestination::Existing(_))
+            {
+                return Err("checked literal array replacement does not match its assignment".into());
+            }
+            staged.push(Some(RuntimeArrayAssignment {
+                owns: false, previous: None, same_array_rebind: false,
+                literal_array_call: Some(call),
+                fresh_array_slots: None,
+                module_extent_install: None,
+            }));
+            continue;
+        }
         if matches!(target.place, crate::ScalarPlace::Field { .. })
             && matches!(value.ty, ScalarType::RuntimeArray { .. })
         {
@@ -5401,7 +7357,35 @@ fn stage_runtime_array_assignments<'ctx>(
                 }
                 Some(previous)
             };
-            staged.push(Some(RuntimeArrayAssignment { owns: owns[position], previous, same_array_rebind: false }));
+            staged.push(Some(RuntimeArrayAssignment { owns: owns[position], previous, same_array_rebind: false, literal_array_call: None, fresh_array_slots: None, module_extent_install: None }));
+            continue;
+        }
+        if !matches!(value.ty, ScalarType::RuntimeArray { .. }) {
+            staged.push(None);
+            continue;
+        }
+        if let Some(expected) = value.checked_rebind_destination {
+            if state.body_call_nodes.and_then(|nodes| nodes.place_ordinal(&target.place)) != Some(expected)
+                || !matches!(value.ty, ScalarType::RuntimeArray { .. })
+            {
+                return Err("proved runtime-array rebind does not match the assignment destination".into());
+            }
+            let crate::ScalarPlace::Name { name, .. } = &target.place else {
+                return Err("proved runtime-array rebind has no lexical destination".into());
+            };
+            if !matches!(destination, AssignmentDestination::Existing(_))
+                || state.runtime_array_allocations.get(name) != Some(&false)
+            {
+                return Err("proved runtime-array rebind has no existing pointer storage".into());
+            }
+            staged.push(Some(RuntimeArrayAssignment {
+                owns: false,
+                previous: None,
+                same_array_rebind: true,
+                literal_array_call: None,
+                fresh_array_slots: None,
+                module_extent_install: None,
+            }));
             continue;
         }
         let crate::ScalarPlace::Name { name, .. } = &target.place else {
@@ -5412,16 +7396,33 @@ fn stage_runtime_array_assignments<'ctx>(
             staged.push(None);
             continue;
         }
-        if value.same_array_rebind {
-            if !matches!(destination, AssignmentDestination::Existing(_))
-                || state.runtime_array_allocations.get(name) != Some(&false)
+        if let Some((proof, length)) = value.fresh_array_recommit {
+            if state.body_call_nodes.and_then(|nodes| nodes.place_ordinal(&target.place)) != Some(proof.destination)
+                || !matches!(destination, AssignmentDestination::Existing(_))
+                || !matches!(&value.value, EmitValue::Basic(BasicValueEnum::PointerValue(_)))
+                || retains_storage[position]
             {
-                return Err("proved runtime-array rebind has no existing pointer storage".into());
+                return Err("fresh owner recommit differs from prepared destination".into());
             }
+            let previous = ownership::capture_runtime_array_release(context, state, name)?;
+            let fresh_array_slots = if proof.forward {
+                if previous.is_some() {
+                    return Err("forwarding fresh owner cannot discard a local allocation".into());
+                }
+                None
+            } else {
+                if previous.is_none() {
+                    return Err("fresh owner recommit has no displaced local allocation".into());
+                }
+                Some((
+                    *state.runtime_array_lengths.get(name).ok_or("fresh owner recommit lacks extent storage")?,
+                    *state.runtime_array_live.get(name).ok_or("fresh owner recommit lacks live storage")?,
+                    length,
+                ))
+            };
             staged.push(Some(RuntimeArrayAssignment {
-                owns: false,
-                previous: None,
-                same_array_rebind: true,
+                owns: !proof.forward, previous, same_array_rebind: false,
+                literal_array_call: None, fresh_array_slots, module_extent_install: None,
             }));
             continue;
         }
@@ -5439,15 +7440,44 @@ fn stage_runtime_array_assignments<'ctx>(
                 ownership::capture_runtime_array_release(context, state, name)?
             }
         };
+        let destination_extent = match destination {
+            AssignmentDestination::Existing(slot) => state.globals.runtime_extent_for_slot(*slot),
+            _ => None,
+        };
+        let source_extent = value.runtime_array_source
+            .and_then(|slot| state.globals.runtime_extent_for_slot(slot));
+        let module_extent_install = match (source_extent, destination_extent) {
+            (Some(source), Some(destination)) if owns[position] => {
+                let count = state.builder.build_load(context.i64_type(), source.as_pointer_value(),
+                    "module_array_move_extent").map_err(builder_error)?.into_int_value();
+                Some((destination.as_pointer_value(), count))
+            }
+            (None, None) => None,
+            _ => return Err("module array assignment requires an available owning backing and its exact extent".into()),
+        };
         staged.push(Some(RuntimeArrayAssignment {
             owns: owns[position],
             previous,
             same_array_rebind: false,
+            literal_array_call: None,
+            fresh_array_slots: None,
+            module_extent_install,
         }));
     }
     for (name, slot) in sources {
         if state.storage.get(name).map(|(storage, _)| *storage) == Some(slot) {
             state.runtime_array_owners.insert(name.clone(), false);
+            if let Some(count) = state.globals.runtime_extent_for_slot(slot) {
+                state.forget_module_callable_owner(name);
+                if !destinations.iter().any(|destination|
+                    matches!(destination, AssignmentDestination::Existing(target) if *target == slot))
+                {
+                    state.builder.build_store(slot, context.ptr_type(AddressSpace::default()).const_null())
+                        .map_err(builder_error)?;
+                    state.builder.build_store(count.as_pointer_value(), context.i64_type().const_zero())
+                        .map_err(builder_error)?;
+                }
+            }
         }
     }
     for value in values {
@@ -5641,6 +7671,13 @@ fn retain_assignment_destination<'ctx>(
                 }
             }
         }
+        place @ crate::ScalarPlace::Index { .. } if matches!(ty, ScalarType::Struct(_))
+            && state.body_call_nodes.is_some_and(|nodes| nodes.checked_place_type(place) == Some(ty)
+                && nodes.place_ordinal(place).is_some_and(|ordinal| state.aggregate.as_ref().is_some_and(
+                    |aggregate| aggregate.plan().private_runtime_whole_row_writes.contains(&ordinal)))) =>
+        {
+            Ok(AssignmentDestination::Existing(place_pointer(context, state, place, project)?))
+        }
         crate::ScalarPlace::Index { base, index, .. }
             if matches!(ty, ScalarType::Struct(_) | ScalarType::Array { .. })
                 && matches!(memory::qualified_projected_place_type(state, base, project)?, Some(ScalarType::Array { .. })) =>
@@ -5676,6 +7713,117 @@ fn install_assignment_destination<'ctx>(
             Some(slot)
         }
     }
+}
+
+fn emit_widened_join_replace<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    assignment: &ScalarAssignment,
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<bool, String> {
+    let Some(plan) = state.aggregate.as_ref().map(|aggregate| aggregate.plan())
+        .filter(|plan| !plan.widened_join_replacements.is_empty()) else { return Ok(false) };
+    let ([target], [rhs]) =
+        (assignment.targets.as_slice(), assignment.values.as_slice()) else { return Ok(false) };
+    let nodes = state.body_call_nodes.ok_or("missing prepared widened join replacement")?;
+    let Some(destination) = nodes.place_ordinal(&target.place) else { return Ok(false) };
+    let Some((expected, _, owner)) = plan.widened_join_replacements.get(&destination).copied()
+    else { return Ok(false) };
+    let nullable = plan.ordinary_array_descriptor_replacements.contains(&destination);
+    if !nullable && !matches!(rhs, ScalarExpression::If { .. }) {
+        return Err("widened replacement changed the prepared conditional".into());
+    }
+    let crate::ScalarPlace::Name { name, .. } = &target.place
+    else { return Err("widened join replacement requires a lexical owner".into()); };
+    if nodes.expression_ordinal(rhs) != Some(expected)
+        || nodes.lexical_existing_destination_span(&target.place) != Some(owner)
+    { return Err("widened join replacement changed its prepared operands".into()); }
+    let (_, ty) = state.storage.get(name).cloned().ok_or("missing widened join target declaration")?;
+    let signed = memory::SignedRuntimeAddressDomain::for_closed_receiver(state.target_layout, &ty,
+        plan.signed_ordinary_array_descriptor_replacements.get(&destination))?;
+    let pair = match project {
+        Some(project) => emit_project_typed_expression(context, state, rhs, &ty, project.module, project.modules)?,
+        None => emit_typed_expression(context, state, rhs, &ty)?,
+    };
+    install_widened_join(context, state, (name, owner, &ty), true, (nullable, signed), &pair)?;
+    Ok(true)
+}
+
+fn emit_widened_owning_replace<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    assignment: &ScalarAssignment,
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<bool, String> {
+    let Some(plan) = state.aggregate.as_ref().map(|aggregate| aggregate.plan())
+        .filter(|plan| !plan.widened_owning_receives.is_empty()) else { return Ok(false) };
+    let ([target], [call @ ScalarExpression::Call { arguments, .. }]) =
+        (assignment.targets.as_slice(), assignment.values.as_slice()) else { return Ok(false) };
+    let nodes = state.body_call_nodes.ok_or("missing prepared widened owning replacement")?;
+    let Some((source, receiver, Some((_, destination)))) = nodes.expression_ordinal(call)
+        .and_then(|call| plan.widened_owning_receives.get(&call)).copied()
+    else { return Ok(false) };
+    let (crate::ScalarPlace::Name { name: target_name, .. }, [source_arg @ ScalarExpression::Name { name: source_name, .. }]) =
+        (&target.place, arguments.as_slice()) else { return Err("invalid widened owning replacement".into()); };
+    if nodes.place_ordinal(&target.place) != Some(destination)
+        || nodes.lexical_existing_destination_span(&target.place) != Some(receiver)
+        || nodes.lexical_expression_declaration(source_arg) != Some(source)
+    { return Err("widened owning replacement changed its prepared operands".into()); }
+    let (_, ty) = state.storage.get(target_name).cloned().ok_or("missing widened target declaration")?;
+    let value = match project {
+        Some(project) => emit_project_typed_expression(context, state, call, &ty, project.module, project.modules)?,
+        None => emit_typed_expression(context, state, call, &ty)?,
+    };
+    aggregate_transfer::install_widened_owning_local(context, state, (source_name, source),
+        (target_name, receiver, &ty), true, &value)?;
+    Ok(true)
+}
+
+fn emit_widened_rebind<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    assignment: &ScalarAssignment,
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<bool, String> {
+    let Some(plan) = state.aggregate.as_ref().map(|aggregate| aggregate.plan())
+        .filter(|plan| !plan.widened_rebinds.is_empty()) else { return Ok(false) };
+    let ([target], [value @ ScalarExpression::Name { name: source, .. }]) =
+        (assignment.targets.as_slice(), assignment.values.as_slice()) else { return Ok(false) };
+    let nodes = state.body_call_nodes.ok_or("missing prepared widened array rebind")?;
+    let Some(proof) = nodes.place_ordinal(&target.place).and_then(|ordinal| plan.widened_rebinds.get(&ordinal)).copied()
+    else { return Ok(false) };
+    let crate::ScalarPlace::Name { name: target, .. } = &target.place
+    else { return Err("widened rebind requires an exact lexical destination".into()) };
+    if nodes.lexical_expression_declaration(value) != Some(proof.source) || source == target {
+        return Err("widened rebind differs from its checked source".into());
+    }
+    let (backing, ty) = state.storage.get(source).cloned().ok_or("missing widened rebind source")?;
+    let (previous, target_ty) = state.storage.get(target).cloned().ok_or("missing widened rebind destination")?;
+    let Some(&(declaration, extent @ LocalRuntimeExtent::WidenedLiteral { .. }, checked)) =
+        state.local_runtime_extents.get(&backing)
+    else { return Err("missing exact widened rebind extent".into()) };
+    if declaration != proof.source || backing == previous
+        || !state.local_runtime_extents.get(&previous).is_some_and(|(declaration, extent, _)|
+            *declaration == proof.target && matches!(extent, LocalRuntimeExtent::WidenedLiteral { .. }))
+        || [source, target].into_iter().any(|name| state.runtime_array_allocations.get(name) != Some(&true)
+            || state.runtime_array_owners.get(name) != Some(&true))
+    {
+        return Err("widened rebind lacks two original live backing receipts".into());
+    }
+    let rhs = match project {
+        Some(project) => emit_project_typed_expression(context, state, value, &ty, project.module, project.modules)?,
+        None => emit_typed_expression(context, state, value, &ty)?,
+    };
+    if !matches!(rhs, EmitValue::Basic(BasicValueEnum::PointerValue(actual)) if actual == backing) {
+        return Err("widened rebind changed the original source pointer".into());
+    }
+    ownership::consume_runtime_array_release(context, state,
+        ownership::RuntimeArrayRelease { pointer: previous.into(), receipt: None, live: None })?;
+    install_runtime_array_binding_owner(state, target, true, true, Some(source));
+    state.storage.insert(target.clone(), (backing, target_ty));
+    state.local_runtime_extents.remove(&previous);
+    state.local_runtime_extents.insert(backing, (proof.target, extent, checked));
+    Ok(true)
 }
 
 fn projected_previous_borrowed(reference_cfg: &ScalarReferenceCfg) -> BTreeSet<(u32, u32)> {
@@ -5948,6 +8096,20 @@ fn emit_assignment<'ctx, 'module>(
             context, state, assignment, &compound.operator, None, previous_count,
         );
     }
+    if expression::emit_module_array_alias_assignment(state, assignment)? {
+        return Ok(EmitValue::Unit);
+    }
+    if ownership::replace_guarded_runtime_owner(context, state, assignment)? {
+        return Ok(EmitValue::Unit);
+    }
+    if emit_widened_join_replace(context, state, assignment, None)?
+        || emit_widened_owning_replace(context, state, assignment, None)?
+        || emit_widened_rebind(context, state, assignment, None)? {
+        return Ok(EmitValue::Unit);
+    }
+    if let Some(value) = local_callable::replace(context, state, assignment, None)? {
+        return Ok(value);
+    }
     let expected = assignment
         .targets
         .iter()
@@ -6042,11 +8204,14 @@ fn emit_assignment<'ctx, 'module>(
             value,
             ty,
             provenance: _,
+            output_position,
             call_flag,
             joined_source: _,
             checked_replacement_owner,
             runtime_array_source: _,
-            same_array_rebind: _,
+            checked_rebind_destination: _,
+            literal_array_replacement: _,
+            fresh_array_recommit: _,
         } = staged;
         let capture = capture_writes.next().flatten();
         let replaces_existing = matches!(destination, AssignmentDestination::Existing(_));
@@ -6061,6 +8226,7 @@ fn emit_assignment<'ctx, 'module>(
             runtime_array::drop_inline_owners(context, state, destination, &ty)?;
         }
         let expression = &assignment.values[source_expression];
+        checked_retirement::store_selected_release_assignment(context, state, target, &ty, &value)?;
         let value = transition_joined_checked_assignment(
             context,
             state,
@@ -6073,7 +8239,6 @@ fn emit_assignment<'ctx, 'module>(
             call_flag,
             joined_owner,
         )?;
-        transition_runtime_array_assignment(context, state, target, runtime_array)?;
         if previous_count > 0 {
             install_checked_replacement_for_previous_assignment(state, target, &ty, checked_replacement_owner);
         }
@@ -6083,10 +8248,12 @@ fn emit_assignment<'ctx, 'module>(
                 context, builder: state.builder, runtime: &lifetime.runtime,
             }.release(destination, footprint)?;
         }
-        if let Some(field) = packed_bits::PackedField::of_place(state, &target.place) {
-            field.store(context, state, destination, value)?;
-        } else {
-            store_value(context, state, destination, &ty, value)?;
+        if transition_runtime_array_assignment(context, state, target, &value, runtime_array)? {
+            if let Some(field) = packed_bits::PackedField::of_place(state, &target.place) {
+                field.store(context, state, destination, value)?;
+            } else {
+                store_value(context, state, destination, &ty, value)?;
+            }
         }
         changed_capture_edges |= commit_capture_assignment(context, state, destination, &ty, capture)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
@@ -6124,6 +8291,42 @@ fn emit_project_assignment<'ctx, 'module>(
         return emit_compound_assignment(
             context, state, assignment, &compound.operator, Some(ProjectCallScope { module, modules }), previous_count,
         );
+    }
+    if expression::emit_module_array_alias_assignment(state, assignment)? {
+        return Ok(EmitValue::Unit);
+    }
+    if ownership::replace_guarded_runtime_owner(context, state, assignment)? {
+        return Ok(EmitValue::Unit);
+    }
+    if emit_widened_join_replace(context, state, assignment, Some(ProjectCallScope { module, modules }))?
+        || emit_widened_owning_replace(context, state, assignment, Some(ProjectCallScope { module, modules }))?
+        || emit_widened_rebind(context, state, assignment, Some(ProjectCallScope { module, modules }))? {
+        return Ok(EmitValue::Unit);
+    }
+    if let Some(value) = local_callable::replace(context, state, assignment, Some(ProjectCallScope { module, modules }))? {
+        return Ok(value);
+    }
+    if projected_owner::install_indexed_owner(context, state, assignment, ProjectCallScope { module, modules })? {
+        return Ok(EmitValue::Unit);
+    }
+    if projected_owner::replace_indexed_root(context, state, assignment)? {
+        return Ok(EmitValue::Unit);
+    }
+    if let Some((element, field_source)) = projected_owner::replacement_element(state, assignment)? {
+        let [target] = assignment.targets.as_slice() else { unreachable!() };
+        let [expression] = assignment.values.as_slice() else { unreachable!() };
+        let ty = assignment_target_type(state, target).filter(|ty| matches!(ty,
+            ScalarType::RuntimeArray { element: actual, .. } if actual.as_ref() == element))
+            .ok_or("projected replacement changed its declared array element")?;
+        // The certified plain member is evaluated directly from its owner
+        // slot. Its erased nominal field does not have a physical address.
+        let value = if field_source { None } else {
+            Some(emit_project_typed_expression(context, state, expression, &ty, module, modules)?)
+        };
+        if !projected_owner::replace(context, state, &target.place, expression, &ty, value.as_ref())? {
+            return Err("prepared projected replacement was not installed".into());
+        }
+        return Ok(EmitValue::Unit);
     }
     let names = state.project_names.expect("project emission names");
     let scope = names.for_module(module);
@@ -6246,11 +8449,14 @@ fn emit_project_assignment<'ctx, 'module>(
             value,
             ty,
             provenance: _,
+            output_position,
             call_flag,
             joined_source: _,
             checked_replacement_owner,
             runtime_array_source: _,
-            same_array_rebind: _,
+            checked_rebind_destination: _,
+            literal_array_replacement: _,
+            fresh_array_recommit: _,
         } = staged;
         let capture = capture_writes.next().flatten();
         let replaces_existing = matches!(destination, AssignmentDestination::Existing(_));
@@ -6265,6 +8471,7 @@ fn emit_project_assignment<'ctx, 'module>(
             runtime_array::drop_inline_owners(context, state, destination, &ty)?;
         }
         let expression = &assignment.values[source_expression];
+        checked_retirement::store_selected_release_assignment(context, state, target, &ty, &value)?;
         let value = transition_joined_checked_assignment(
             context,
             state,
@@ -6277,7 +8484,6 @@ fn emit_project_assignment<'ctx, 'module>(
             call_flag,
             joined_owner,
         )?;
-        transition_runtime_array_assignment(context, state, target, runtime_array)?;
         if previous_count > 0 {
             install_checked_replacement_for_previous_assignment(state, target, &ty, checked_replacement_owner);
         }
@@ -6287,10 +8493,12 @@ fn emit_project_assignment<'ctx, 'module>(
                 context, builder: state.builder, runtime: &lifetime.runtime,
             }.release(destination, footprint)?;
         }
-        if let Some(field) = packed_bits::PackedField::of_place(state, &target.place) {
-            field.store(context, state, destination, value)?;
-        } else {
-            store_value(context, state, destination, &ty, value)?;
+        if transition_runtime_array_assignment(context, state, target, &value, runtime_array)? {
+            if let Some(field) = packed_bits::PackedField::of_place(state, &target.place) {
+                field.store(context, state, destination, value)?;
+            } else {
+                store_value(context, state, destination, &ty, value)?;
+            }
         }
         changed_capture_edges |= commit_capture_assignment(context, state, destination, &ty, capture)?;
         aggregate_transfer::enroll_scalar_descriptor(state, target, expression, position, &ty, call_flag)?;
@@ -6564,9 +8772,17 @@ fn transition_runtime_array_assignment<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     target: &crate::scalar::ScalarAssignmentTarget,
+    value: &EmitValue<'ctx>,
     staged: Option<RuntimeArrayAssignment<'ctx>>,
-) -> Result<(), String> {
-    let Some(staged) = staged else { return Ok(()) };
+) -> Result<bool, String> {
+    let Some(staged) = staged else { return Ok(true) };
+    if let Some(call) = staged.literal_array_call {
+        let crate::ScalarPlace::Name { name, .. } = &target.place else {
+            return Err("prepared literal array replacement must name its backing".into());
+        };
+        aggregate_transfer::install_literal_array_replacement(context, state, call, name, value)?;
+        return Ok(false);
+    }
     if staged.same_array_rebind {
         // Passing the descriptor by value cleared its live flag. The
         // proved exact rebind republishes that same backing without freeing it.
@@ -6576,19 +8792,26 @@ fn transition_runtime_array_assignment<'ctx, 'module>(
                     .map_err(builder_error)?;
             }
         }
-        return Ok(());
+        return Ok(true);
     }
     if let Some(previous) = staged.previous {
         ownership::consume_runtime_array_release(context, state, previous)?;
     }
+    if let Some((length_slot, live_slot, length)) = staged.fresh_array_slots {
+        state.builder.build_store(length_slot, length).map_err(builder_error)?;
+        state.builder.build_store(live_slot, context.bool_type().const_int(1, false)).map_err(builder_error)?;
+    }
+    if let Some((destination, count)) = staged.module_extent_install {
+        state.builder.build_store(destination, count).map_err(builder_error)?;
+    }
     let crate::ScalarPlace::Name { name, .. } = &target.place else {
-        return Ok(());
+        return Ok(true);
     };
     if state.storage.get(name).is_some() {
         state.runtime_array_owners.insert(name.clone(), staged.owns);
         state.runtime_array_allocations.insert(name.clone(), false);
     }
-    Ok(())
+    Ok(true)
 }
 
 fn assignment_target_type<'ctx, 'module>(
@@ -6653,11 +8876,26 @@ fn core_pointer_cast_dereference_type(
     }
 }
 
+fn immediate_checked_borrow_type<'module>(
+    state: &EmitState<'_, 'module>, pointer: &ScalarExpression,
+) -> Option<&'module ScalarType> {
+    if !matches!(pointer, ScalarExpression::CheckedAddress { .. }) { return None; }
+    if let Some(nodes) = state.body_call_nodes {
+        nodes.checked_expression_type(pointer)
+            .filter(|ty| matches!(ty, ScalarType::CheckedReference { .. }))
+    } else {
+        state.initializer_nodes?.checked_immediate_element_address_type(pointer)
+    }
+}
+
 fn pointer_target_type<'ctx, 'module>(
     state: &EmitState<'ctx, 'module>,
     expression: &ScalarExpression,
     project: Option<ProjectCallScope<'_>>,
 ) -> Option<ScalarType> {
+    if let Some(ScalarType::CheckedReference { inner, .. }) = aggregate_transfer::projected_checked_immediate_type(state, expression) {
+        return Some(*inner.clone());
+    }
     let checked = state.body_call_nodes
         .and_then(|nodes| nodes.checked_expression_type(expression));
     if let Some(ScalarType::RawPointer(inner) | ScalarType::CheckedReference { inner, .. }) = checked {
@@ -6675,6 +8913,10 @@ fn pointer_target_type<'ctx, 'module>(
                 }
                 _ => None,
             }),
+        ScalarExpression::CheckedAddress { .. } => match immediate_checked_borrow_type(state, expression)? {
+            ScalarType::CheckedReference { inner, .. } => Some(*inner.clone()),
+            _ => None,
+        },
         ScalarExpression::Binary { operator: BinaryOperator::Add, left, .. } => {
             pointer_target_type(state, left, project)
         }
@@ -6692,7 +8934,7 @@ fn pointer_target_type<'ctx, 'module>(
                 _ => None,
             }
         }
-        ScalarExpression::RawAddress { place, .. } | ScalarExpression::CheckedAddress { place, .. } => assignment_place_type(state, place),
+        ScalarExpression::RawAddress { place, .. } => assignment_place_type(state, place),
         ScalarExpression::Call { .. } if state.has_prepared_calls() => {
             match state.prepared_call_output(expression).ok().flatten()? {
                 ScalarType::RawPointer(inner) | ScalarType::CheckedReference { inner, .. } => {
@@ -6761,6 +9003,7 @@ fn dereference_requires_null_guard<'ctx, 'module>(
     expression: &ScalarExpression,
     project: Option<ProjectCallScope<'_>>,
 ) -> bool {
+    if aggregate_transfer::projected_checked_immediate_type(state, expression).is_some() { return true; }
     match expression {
         ScalarExpression::Name { name, .. } => state
             .storage
@@ -6768,6 +9011,7 @@ fn dereference_requires_null_guard<'ctx, 'module>(
             .map(|(_, ty)| ty)
             .or_else(|| state.globals.get(name).map(|(_, ty)| ty))
             .is_some_and(|ty| matches!(ty, ScalarType::CheckedReference { .. })),
+        ScalarExpression::CheckedAddress { .. } => immediate_checked_borrow_type(state, expression).is_some(),
         ScalarExpression::Call { .. } if state.has_prepared_calls() => {
             matches!(
                 state.prepared_call_output(expression),
@@ -6825,15 +9069,48 @@ fn dereference_requires_null_guard<'ctx, 'module>(
     }
 }
 
+fn emit_checked_dereference_guard<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    address: PointerValue<'ctx>,
+) -> Result<(), String> {
+    if let Some(access) = state.project_names.and_then(|names| names.checked_access.as_ref()) {
+        return emit_checked_access_call(state, &access.non_null, &[address.into()]);
+    }
+    if state.require_release_checked_access {
+        return Err("checked dereference lacks its prepared release helper".to_owned());
+    }
+    let is_null = state
+        .builder
+        .build_int_compare(
+            IntPredicate::EQ,
+            address,
+            address.get_type().const_null(),
+            "deref_is_null",
+        )
+        .map_err(builder_error)?;
+    emit_checked_place_guard(context, state, is_null, "deref_null_panic", "deref_null_continue")
+}
+
 const CHECKED_NON_NULL: &str = "__wosy_std_check_non_null_address";
 const CHECKED_IN_EXTENT: &str = "__wosy_std_check_index_in_extent";
 
-fn emit_checked_access_call<'ctx>(
+fn emit_authored_std_guard<'ctx>(
     state: &EmitState<'ctx, '_>,
     name: &str,
     arguments: &[BasicMetadataValueEnum<'ctx>],
     parameters: &[BasicMetadataTypeEnum<'ctx>],
 ) -> Result<(), String> {
+    if let Some(access) = state.project_names.and_then(|names| names.checked_access.as_ref()) {
+        return emit_checked_access_call(state, match name {
+            CHECKED_NON_NULL => &access.non_null,
+            CHECKED_IN_EXTENT => &access.in_extent,
+            _ => return Err("unknown authored checked-access helper".into()),
+        }, arguments);
+    }
+    if state.require_release_checked_access {
+        return Err("checked access lacks its prepared authored helper".into());
+    }
     let ty = state.module.get_context().void_type().fn_type(parameters, false);
     let function = state.module.get_function(name)
         .unwrap_or_else(|| state.module.add_function(name, ty, None));
@@ -6927,6 +9204,32 @@ fn link_checked_access_stdlib<'ctx>(
     Ok(())
 }
 
+fn emit_checked_access_call<'ctx>(
+    state: &EmitState<'ctx, '_>,
+    symbol: &str,
+    arguments: &[BasicMetadataValueEnum<'ctx>],
+) -> Result<(), String> {
+    let function = state.functions.get(symbol).copied()
+        .ok_or_else(|| "missing sealed release checked-access function".to_owned())?;
+    let ty = function.get_type();
+    let parameters = ty.get_param_types();
+    if ty.get_return_type().is_some() || parameters.len() != arguments.len()
+        || !parameters.iter().zip(arguments).all(|(expected, value)| {
+            match (expected, value) {
+                (BasicMetadataTypeEnum::IntType(expected), BasicMetadataValueEnum::IntValue(value)) =>
+                    *expected == value.get_type(),
+                (BasicMetadataTypeEnum::PointerType(expected), BasicMetadataValueEnum::PointerValue(value)) =>
+                    *expected == value.get_type(),
+                _ => false,
+            }
+        })
+    {
+        return Err("invalid release checked-access function ABI".to_owned());
+    }
+    state.builder.build_call(function, arguments, "").map_err(builder_error)?;
+    Ok(())
+}
+
 fn emit_checked_place_guard<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
@@ -6977,12 +9280,33 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
     let mut position = 0;
     let mut values = Vec::new();
     for (source_expression, expression) in expressions.iter().enumerate() {
-        let same_array_rebind = state.aggregate.as_ref().is_some_and(|aggregate| {
-            state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
-                .is_some_and(|ordinal| aggregate.same_array_rebind(ordinal))
-        });
+        let (checked_rebind_destination, literal_array_replacement, fresh_recommit) = state.aggregate.as_ref()
+            .and_then(|aggregate| {
+                let call = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))?;
+                Some((
+                    aggregate.same_array_rebind_destination(call),
+                    aggregate.literal_array_replacement(call)
+                        .or_else(|| aggregate.rebound_array_destination(call))
+                        .map(|destination| (call, destination)),
+                    aggregate.fresh_array_recommit(call).map(|proof| (call, proof)),
+                ))
+            })
+            .unwrap_or_default();
         let expected_type = expected(position);
         let value = emit(state, expression, expected_type, output_capacity.saturating_sub(position))?;
+        let fresh_recommit = if let Some((call, proof)) = fresh_recommit {
+            use crate::scalar::RecommittedArrayExtent;
+            let extent = match (proof.size, proof.argument) {
+                (RecommittedArrayExtent::Literal(elements), None) => context.i64_type().const_int(elements, false),
+                (RecommittedArrayExtent::Formal(_), Some(_)) => state.aggregate.as_mut()
+                    .and_then(|aggregate| aggregate.fresh_recommit_extent.take())
+                    .filter(|(captured, _)| *captured == call)
+                    .map(|(_, length)| length)
+                    .ok_or("missing captured fresh recommit extent")?,
+                _ => return Err("invalid prepared fresh recommit extent".into()),
+            };
+            Some((proof, extent))
+        } else { None };
         let joined_source = if let ScalarExpression::Name { name, .. } = expression {
             if let Some((owner_slot, _)) = state.joined_return_bindings.get(name) {
                 let storage = state
@@ -7015,7 +9339,21 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                 .unwrap_or_else(|| basic_value_type(*value))],
         };
         for (output_position, ty) in output_types.into_iter().enumerate() {
-            let provenance = if matches!(ty, ScalarType::RuntimeArray { .. }) {
+            let checked_rebind_destination = if output_position == 0 {
+                checked_rebind_destination
+            } else {
+                None
+            };
+            let literal_array_replacement = if output_position == 0 {
+                literal_array_replacement
+            } else {
+                None
+            };
+            let provenance = if checked_rebind_destination.is_some()
+                || literal_array_replacement.is_some() || (output_position == 0 && fresh_recommit.is_some())
+            {
+                RuntimeArrayAssignmentProvenance { result: RuntimeArrayResultProvenance::CheckedReceipt, source_name: None }
+            } else if matches!(ty, ScalarType::RuntimeArray { .. }) {
                 runtime_array_assignment_provenance(state, expression, output_position)?
             } else {
                 RuntimeArrayAssignmentProvenance { result: RuntimeArrayResultProvenance::FixedWidening, source_name: None }
@@ -7047,31 +9385,49 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                     value: EmitValue::Unit,
                     ty,
                     provenance: provenance.clone(),
+                    output_position,
                     call_flag: None,
                     joined_source: None,
                     checked_replacement_owner: None,
                     runtime_array_source: None,
-                    same_array_rebind: false,
+                    checked_rebind_destination,
+                    literal_array_replacement,
+                    fresh_array_recommit: None,
                 });
                 position += 1;
                 continue;
             }
-            let temporary = entry_storage_alloca(context, state, &ty, "assignment_value")?;
-            store_value(context, state, temporary, &ty, value)?;
-            let value = if memory::uses_address_value(&ty, state.layouts) {
-                EmitValue::Basic(temporary.into())
-            } else {
-                EmitValue::Basic(
-                    state
-                        .builder
-                        .build_load(
-                            basic_type(context, &ty, state.target_layout)?,
-                            temporary,
-                            "assignment_value",
-                        )
-                        .map_err(builder_error)?,
-                )
+            let checked_subject = match &value {
+                EmitValue::Basic(BasicValueEnum::IntValue(value)) if matches!(ty, ScalarType::CheckedReference { .. }) => Some(*value),
+                _ => None,
             };
+            let value = if literal_array_replacement.is_some()
+                && matches!(&value, EmitValue::Basic(BasicValueEnum::StructValue(_)))
+            {
+                // The sealed call result is an already evaluated paired SSA
+                // value. Do not materialize it through a legacy pointer slot.
+                value
+            } else {
+                let temporary = entry_storage_alloca(context, state, &ty, "assignment_value")?;
+                store_value(context, state, temporary, &ty, value)?;
+                if memory::uses_address_value(&ty, state.layouts) {
+                    EmitValue::Basic(temporary.into())
+                } else {
+                    EmitValue::Basic(
+                        state
+                            .builder
+                            .build_load(
+                                basic_type(context, &ty, state.target_layout)?,
+                                temporary,
+                                "assignment_value",
+                            )
+                            .map_err(builder_error)?,
+                    )
+                }
+            };
+            if let Some(subject) = checked_subject {
+                checked_retirement::stage_selected_release_assignment_result(state, subject, &value);
+            }
             if !expression_delivers_capture_root(expression) {
                 capture_transport_value(context, state, value.clone(), &ty, CaptureTransport::Hold)?;
             }
@@ -7081,11 +9437,14 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                 value,
                 ty,
                 provenance: provenance.clone(),
+                output_position,
                 call_flag: state.call_owner_flags.get(&output_position).copied(),
                 joined_source,
                 checked_replacement_owner,
                 runtime_array_source,
-                same_array_rebind: same_array_rebind && output_position == 0,
+                checked_rebind_destination,
+                literal_array_replacement,
+                fresh_array_recommit: if output_position == 0 { fresh_recommit } else { None },
             });
             position += 1;
         }
@@ -7128,18 +9487,35 @@ fn emit_block_item<'ctx, 'module>(
     match item {
         ScalarBlockItem::LocalFunction(declaration) => closure_cells::emit_declaration(context, state, declaration),
         ScalarBlockItem::LocalBinding(binding) => {
+            if ownership::omits_unobservable_guarded_binding(state, binding) { return Ok(EmitValue::Unit); }
             if binding.is_raw_uninitialized() {
                 install_unwritten_raw_local(context, state, binding)?;
                 return Ok(EmitValue::Unit);
             }
             if let [receiver] = binding.receivers.as_slice() {
                 if matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-                    && (receiver.allocator.is_some() || binding.fallible_allocation_span.is_some())
+                    && (receiver.allocator.is_some() && binding.fallible_assignment.is_none())
                 {
                     ownership::install_materialized_binding(context, state, receiver, &binding.value,
-                        expression::ExpressionPath::Single, binding.fallible_allocation_span.is_some())?;
+                        expression::ExpressionPath::Single, binding.fallible_assignment.is_some())?;
                     return Ok(EmitValue::Unit);
                 }
+            }
+            if binding.fallible_assignment.is_some()
+                && state.guarded_scalar.is_some() {
+                let value = if matches!(&binding.value, ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. }) {
+                    None
+                } else {
+                    Some(take_basic(emit_typed_expression(context, state, &binding.value, &binding.declared_type)?)?)
+                };
+                ownership::bind_guarded_scalar(context, state, binding, value, ExpressionPath::Single)?;
+                return Ok(EmitValue::Unit);
+            }
+            if ownership::move_guarded_runtime_owner(context, state, binding, ExpressionPath::Single)? {
+                return Ok(EmitValue::Unit);
+            }
+            if store_widened_local_array(context, state, binding, None)? {
+                return Ok(EmitValue::Unit);
             }
             let value = emit_binding_value(context, state, binding)?;
             store_binding_outputs(context, state, binding, value)?;
@@ -7147,6 +9523,7 @@ fn emit_block_item<'ctx, 'module>(
         }
         ScalarBlockItem::Expression(ScalarExpression::Assignment(assignment)) =>
             emit_assignment(context, state, assignment, 0),
+        ScalarBlockItem::Expression(expression) if ownership::omits_discarded_guarded_address(state, expression) => Ok(EmitValue::Unit),
         ScalarBlockItem::Expression(expression) => {
             if let Some(result) = expression::emit_projected_branch_outputs(context, state, expression, 0, expression::ExpressionPath::Single)? {
                 return Ok(result);
@@ -7167,18 +9544,39 @@ fn emit_project_block_item<'ctx, 'module>(
     match item {
         ScalarBlockItem::LocalFunction(_) => return Err("frontend-only closure test: LLVM emission is not enabled".into()),
         ScalarBlockItem::LocalBinding(binding) => {
+            if ownership::omits_unobservable_guarded_binding(state, binding) { return Ok(EmitValue::Unit); }
             if binding.is_raw_uninitialized() {
                 install_unwritten_raw_local(context, state, binding)?;
                 return Ok(EmitValue::Unit);
             }
             if let [receiver] = binding.receivers.as_slice() {
                 if matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-                    && (receiver.allocator.is_some() || binding.fallible_allocation_span.is_some())
+                    && (receiver.allocator.is_some() && binding.fallible_assignment.is_none())
                 {
                     ownership::install_materialized_binding(context, state, receiver, &binding.value,
-                        expression::ExpressionPath::Project { module, modules }, binding.fallible_allocation_span.is_some())?;
+                        expression::ExpressionPath::Project { module, modules }, binding.fallible_assignment.is_some())?;
                     return Ok(EmitValue::Unit);
                 }
+            }
+            if binding.fallible_assignment.is_some()
+                && state.guarded_scalar.is_some() {
+                let value = if matches!(&binding.value, ScalarExpression::StructLiteral { .. } | ScalarExpression::ArrayLiteral { .. }) {
+                    None
+                } else {
+                    Some(take_basic(emit_project_typed_expression(
+                        context, state, &binding.value, &binding.declared_type, module, modules,
+                    )?)?)
+                };
+                ownership::bind_guarded_scalar(context, state, binding, value, ExpressionPath::Project { module, modules })?;
+                return Ok(EmitValue::Unit);
+            }
+            if ownership::move_guarded_runtime_owner(context, state, binding, ExpressionPath::Project { module, modules })?
+                || store_widened_local_array(context, state, binding, Some(ProjectCallScope { module, modules }))?
+                    || store_generated_runtime_array(context, state, binding, ProjectCallScope { module, modules })? {
+                return Ok(EmitValue::Unit);
+            }
+            if projected_owner::detach_binding(context, state, binding)? {
+                return Ok(EmitValue::Unit);
             }
             if binding.is_allocation {
                 let receiver = binding
@@ -7210,6 +9608,7 @@ fn emit_project_block_item<'ctx, 'module>(
         }
         ScalarBlockItem::Expression(ScalarExpression::Assignment(assignment)) =>
             emit_project_assignment(context, state, assignment, module, modules, 0),
+        ScalarBlockItem::Expression(expression) if ownership::omits_discarded_guarded_address(state, expression) => Ok(EmitValue::Unit),
         ScalarBlockItem::Expression(expression) => {
             if let Some(result) = expression::emit_projected_branch_outputs(context, state, expression, 0,
                 expression::ExpressionPath::Project { module, modules })? {
@@ -7227,6 +9626,7 @@ mod integer_modes;
 mod expression;
 mod self_tail;
 use expression::{
+    ExpressionPath,
     emit_contextual_aggregate, emit_expression, emit_if_value, emit_project_expression, emit_project_typed_expression,
 };
 mod return_memory;
@@ -7315,8 +9715,8 @@ struct LlvmSpecialization<'a> {
     name: String,
     template: &'a ScalarFunction,
     item_ordinal: usize,
-    arm_index: Option<usize>,
     substitutions: BTreeMap<String, ScalarType>,
+    arm_index: Option<usize>,
 }
 
 enum EmissionPolicy {
@@ -7331,9 +9731,44 @@ enum GenericInitializerInput<'a> {
     PreparedRows(&'a crate::PreparedScalarProject, &'a ScalarBuildValidation<'a>),
 }
 
-impl GenericInitializerInput<'_> {
+impl<'a> GenericInitializerInput<'a> {
+    fn module_scalar_aliases(self) -> HashMap<wosy_syntax::SourceSpan, Vec<wosy_syntax::SourceSpan>> {
+        match self {
+            Self::PreparedRows(prepared, _) => prepared.module_scalar_aliases(),
+            _ => Default::default(),
+        }
+    }
+    fn register_module_replacement_owners(
+        self, symbols: &mut InitializerSymbols<'_>, module: usize, item: usize,
+        source: &wosy_syntax::SourceIdentity, declaration: wosy_syntax::ByteSpan,
+    ) {
+        if let Self::PreparedRows(prepared, _) = self {
+            let owners = prepared.callable_module_replacement_owners(module, item);
+            if !owners.is_empty() {
+                symbols.module_replacement_owners.insert(
+                    wosy_syntax::SourceSpan::new(source.clone(), declaration), owners,
+                );
+            }
+        }
+    }
+
+    fn module_extent_declarations(self) -> HashMap<wosy_syntax::SourceSpan, crate::scalar::ModuleArrayExtentSource> {
+        match self {
+            Self::PreparedRows(prepared, _) => prepared.module_extent_declarations(),
+            _ => Default::default(),
+        }
+    }
+
+    fn requires_release_checked_access(&self) -> bool {
+        matches!(self, Self::PreparedRows(prepared, _) if prepared.requires_release_checked_access())
+    }
+
     fn prepared_render(self) -> bool {
         matches!(self, Self::PreparedRows(..))
+    }
+
+    fn has_closed_shared_scalar_reader(self, module: usize, declaration: wosy_syntax::ByteSpan) -> bool {
+        matches!(self, Self::PreparedRows(prepared, _) if prepared.has_closed_shared_scalar_reader(module, declaration))
     }
 
     fn visit_body_overloads(
@@ -7357,13 +9792,13 @@ impl GenericInitializerInput<'_> {
         }
     }
 
-    fn bind_body<'a>(
-        &'a self,
+    fn bind_body<'b>(
+        &'b self,
         module: usize,
         item: usize,
         arm: Option<usize>,
-        body: &'a ScalarBlock,
-    ) -> Result<Option<CallableBodyCallNodes<'a>>, String> {
+        body: &'b ScalarBlock,
+    ) -> Result<Option<CallableBodyCallNodes<'b>>, String> {
         match self {
             Self::RawStandalone(prepared) => prepared.bind_body(item, arm, body).map(Some),
             Self::RawProject(prepared, _) | Self::PreparedRows(prepared, _) => prepared
@@ -7380,12 +9815,12 @@ impl GenericInitializerInput<'_> {
         }
     }
 
-    fn bind_initializer_lexical_for_emission<'a>(
-        &'a self,
+    fn bind_initializer_lexical_for_emission<'bind>(
+        &'bind self,
         module: usize,
         path: &[wosy_syntax::ByteSpan],
-        body: &'a ScalarBlock,
-    ) -> Result<(crate::scalar::BoundLexicalCallable<'a>, &'a ScalarReferenceCfg, bool), String> {
+        body: &'bind ScalarBlock,
+    ) -> Result<(crate::scalar::BoundLexicalCallable<'bind>, &'bind ScalarReferenceCfg, bool), String> {
         match self {
             Self::RawStandalone(prepared) => prepared.bind_initializer_lexical_build_body(path, body),
             Self::RawProject(_, validation) | Self::PreparedRows(_, validation) =>
@@ -7393,14 +9828,14 @@ impl GenericInitializerInput<'_> {
         }
     }
 
-    fn bind_lexical_for_emission<'a>(
-        &'a self,
+    fn bind_lexical_for_emission<'bind>(
+        &'bind self,
         module: usize,
         item: usize,
         arm: Option<usize>,
         path: &[wosy_syntax::ByteSpan],
-        body: &'a ScalarBlock,
-    ) -> Result<(crate::scalar::BoundLexicalCallable<'a>, &'a ScalarReferenceCfg, bool), String> {
+        body: &'bind ScalarBlock,
+    ) -> Result<(crate::scalar::BoundLexicalCallable<'bind>, &'bind ScalarReferenceCfg, bool), String> {
         match self {
             Self::RawStandalone(prepared) => prepared.bind_lexical_build_body(item, arm, path, body),
             Self::RawProject(_, validation) | Self::PreparedRows(_, validation) =>
@@ -7503,14 +9938,18 @@ fn insert_generic_specialization<'a>(
         let mut body = function.clone();
         body.signature = signature;
         body.generic_parameters.clear();
+        let substitutions = function.generic_parameters.iter().zip(arguments)
+            .map(|(formal, concrete)| (formal.name.clone(), concrete.clone())).collect();
+        // Concretize allocation layout for passive elements while retaining
+        // the scope, call selections, and ownership analysis of the template.
+        crate::scalar::substitute_passive_array_allocation_types(&mut body.body, &substitutions);
         LlvmSpecialization {
             function: Cow::Owned(body),
             name,
             template: function,
+            substitutions,
             item_ordinal,
             arm_index: None,
-            substitutions: function.generic_parameters.iter().zip(arguments)
-                .map(|(parameter, argument)| (parameter.name.clone(), argument.clone())).collect(),
         }
     });
     Ok(())
@@ -7770,14 +10209,19 @@ fn unit_values(items: &[ScalarItem]) -> BTreeSet<&str> {
 fn project_module_names<'ctx, 'module>(
     module: &'module ScalarModule,
     globals: &'module BTreeMap<String, GlobalStorage<'ctx>>,
+    runtime_extents: &HashMap<PointerValue<'ctx>, GlobalValue<'ctx>>,
+    call_extents: &HashMap<PointerValue<'ctx>, crate::scalar::ModuleArrayExtentSource>,
+    returned_extents: &'module HashMap<String, crate::scalar::ModuleArrayReturnSite>,
+    aliases: &HashMap<PointerValue<'ctx>, wosy_syntax::SourceSpan>,
 ) -> ModuleNames<'ctx, 'module> {
     let mut names = ModuleNames {
-        globals: GlobalNames(BTreeMap::new(), Vec::new(), Vec::new()),
+        globals: GlobalNames::default(),
         unit_values: BTreeSet::new(),
         members: BTreeMap::new(),
         namespaces: BTreeMap::new(),
         externs: BTreeMap::new(),
     };
+    names.globals.3 = Some(returned_extents);
     for namespace in &module.namespace_bindings {
         names.namespaces.entry(namespace.binding.as_str()).or_insert(&namespace.target);
     }
@@ -7808,6 +10252,16 @@ fn project_module_names<'ctx, 'module>(
         {
             if let Some(global) = globals.get(&project_global_name(&module.source, name)) {
                 names.globals.0.insert(name, global);
+                let backing = global.0.as_pointer_value();
+                if let Some(&extent) = runtime_extents.get(&backing) {
+                    names.globals.1.insert(backing, extent);
+                }
+                if let Some(argument) = call_extents.get(&backing) {
+                    names.globals.2.insert(backing, argument.clone());
+                }
+                if let Some(target) = aliases.get(&backing) {
+                    names.globals.4.insert(backing, target.clone());
+                }
             }
         }
     }
@@ -7816,10 +10270,10 @@ fn project_module_names<'ctx, 'module>(
             if let Some((global, _)) = names.globals.get(&binding.name) {
                 let slot = global.as_pointer_value();
                 if is_fallible_global_runtime_array(binding) {
-                    names.globals.1.push(slot);
+                    names.globals.5.insert(slot);
                 }
                 if has_module_nominal_storage(binding) {
-                    names.globals.2.push(slot);
+                    names.globals.6.insert(slot);
                 }
             }
         }
