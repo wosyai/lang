@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('preflight','llvm-download','llvm-extract','xml-fetch','xml-extract','xml-build','wasmtime','fetch','build','install','smoke-native','smoke-wasi','git-dependency')]
+    [ValidateSet('preflight','llvm-download','llvm-extract','xml-fetch','xml-extract','xml-build','wasmtime','fetch','build','install','smoke-native','smoke-wasi','git-dependency','git-https')]
     [string] $Phase
 )
 
@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Expected GitHub-hosted Windows x64' }
-$exact = 'eacd67cd81a8f960e3fa8a53eced87116bcb6cbe'
+$exact = 'fda843019e1fd4d25c041b38a98288f4a91d45c1'
 Set-Location (Join-Path $env:GITHUB_WORKSPACE 'exact')
 Write-Host "BEGIN $Phase on GitHub-hosted Windows x64"
 if ((git rev-parse HEAD) -cne $exact -or (git status --porcelain --untracked-files=all)) { throw 'Git checkout differs from exact source' }
@@ -176,6 +176,7 @@ switch ($Phase) {
         Run-Native 'cargo.exe' @('build','--release','--locked','--offline','-p','wosy-cli')
         Run-Native 'cargo.exe' @('test','--release','--locked','--offline','-p','wosy-project','--lib','packages::init::windows::tests::')
         Run-Native 'cargo.exe' @('test','--release','--locked','--offline','-p','wosy-project','--lib','windows_private_rename_target_adopts_and_retires_exact_directory')
+        Run-Native 'cargo.exe' @('test','--release','--locked','--offline','-p','wosy-project','--lib','windows_detached_remote_accepts_only_anonymous_https_repository_urls')
         if (git status --porcelain --untracked-files=all) { throw 'Exact checkout was modified' }
     }
 
@@ -280,6 +281,38 @@ switch ($Phase) {
         if (!(Test-Path -LiteralPath (Join-Path $consumer 'deps/.wosy-pins/lib') -PathType Leaf)) { throw 'Installed provenance receipt absent' }
         if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash -cne $lockHash) { throw 'Sync changed authored lock bytes' }
         Write-Host 'PASS Git dependency add, exact checkout sync and repeat on hosted Windows'
+    }
+    'git-https' {
+        $origin = 'https://github.com/wosyai/lang.git'
+        $package = 'stdlib/wosy.toml'
+        $consumer = Join-Path $scratch 'https_consumer'
+        $fresh = Join-Path $scratch 'https_recovered'
+        [void][IO.Directory]::CreateDirectory($consumer)
+        [void][IO.Directory]::CreateDirectory($fresh)
+        Set-Location $consumer
+        Run-Native $wosy @('init')
+        Run-Native $wosy @('dep','add',$origin,'--path',$package)
+        $lock = Join-Path $consumer 'wosy.lock'
+        $lockText = [IO.File]::ReadAllText($lock)
+        if (!$lockText.Contains($origin) -or !$lockText.Contains('stdlib')) { throw 'Expected HTTPS origin and monorepo package path' }
+        $match = [regex]::Match($lockText, 'rev\s*=\s*"([0-9a-f]{40})"')
+        if (!$match.Success) { throw 'Exact HTTPS Git revision not locked' }
+        $pin = $match.Groups[1].Value
+        $selected = Join-Path $consumer 'deps/std/wosy.toml'
+        $sourceHash = (Get-FileHash -LiteralPath $selected -Algorithm SHA256).Hash
+        $lockHash = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
+        foreach ($name in 'wosy.toml','wosy.lock') {
+            Copy-Item -LiteralPath (Join-Path $consumer $name) -Destination (Join-Path $fresh $name)
+        }
+        if (Test-Path -LiteralPath (Join-Path $fresh 'deps')) { throw 'Clean consumer unexpectedly has an installed generation' }
+        Set-Location $fresh
+        Run-Native $wosy @('dep','sync')
+        Run-Native $wosy @('dep','sync')
+        if ((Get-FileHash -LiteralPath (Join-Path $fresh 'deps/std/wosy.toml') -Algorithm SHA256).Hash -cne $sourceHash) { throw 'Locked HTTPS restore produced different package bytes' }
+        if ((Get-FileHash -LiteralPath (Join-Path $fresh 'wosy.lock') -Algorithm SHA256).Hash -cne $lockHash) { throw 'HTTPS sync changed authored lock bytes' }
+        if (!(Test-Path -LiteralPath (Join-Path $fresh 'deps/.wosy-pins/std') -PathType Leaf)) { throw 'HTTPS provenance receipt absent' }
+        if (Test-Path -LiteralPath (Join-Path $fresh 'deps/std/Cargo.toml')) { throw 'Restore copied the enclosing repository' }
+        Write-Host "PASS HTTPS add + clean exact restore + repeat for $pin"
     }
 }
 Write-Host "PASS phase $Phase for $exact"

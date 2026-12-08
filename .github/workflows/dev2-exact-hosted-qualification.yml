@@ -5,10 +5,10 @@ on:
 permissions:
   contents: read
 jobs:
-  macos:
-    name: macOS arm64 / exact standalone
-    runs-on: macos-15
-    timeout-minutes: 40
+  windows:
+    name: Windows x64 / HTTPS Git and scaffold
+    runs-on: windows-2022
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -16,12 +16,62 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: eacd67cd81a8f960e3fa8a53eced87116bcb6cbe
+          ref: fda843019e1fd4d25c041b38a98288f4a91d45c1
           path: exact
           persist-credentials: false
-      - name: Build and qualify the exact checkout
-        shell: bash
-        env:
-          WOSY_TEST_SHA: eacd67cd81a8f960e3fa8a53eced87116bcb6cbe
-          WOSY_TEST_CASE: darwin-git
-        run: bash "$GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/macos.sh"
+      - name: Verify source and hosted runner
+        timeout-minutes: 3
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" preflight'
+      - name: Download and verify official LLVM 18.1.8
+        timeout-minutes: 8
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" llvm-download'
+      - name: Stream-decompress verified LLVM with runner 7-Zip and check its version
+        timeout-minutes: 24
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" llvm-extract'
+      - name: Download and verify libxml2 sources
+        timeout-minutes: 8
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" xml-fetch'
+      - name: Extract verified libxml2 sources and check Windows template
+        timeout-minutes: 5
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" xml-extract'
+      - name: Build the required static libxml2 with hosted MSVC
+        timeout-minutes: 8
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" xml-build'
+      - name: Verify official Wasmtime
+        timeout-minutes: 5
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" wasmtime'
+      - name: Fetch Cargo lock dependencies
+        timeout-minutes: 6
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" fetch'
+      - name: Build the exact CLI offline and test native scaffold publication
+        timeout-minutes: 15
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" build'
+      - name: Test installer, reinstalls and checksum enforcement
+        timeout-minutes: 4
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" install'
+      - name: Stock no-Python init/parse/build/run Native
+        timeout-minutes: 5
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" smoke-native'
+      - name: Stock no-Python build/run WASI
+        timeout-minutes: 5
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" smoke-wasi'
+      - name: Public Git dependency add and exact sync
+        timeout-minutes: 5
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" git-dependency'
+      - name: Anonymous HTTPS monorepo add and pinned restore in a clean consumer
+        timeout-minutes: 8
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" git-https'
