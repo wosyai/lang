@@ -1479,8 +1479,23 @@ fn emit_core_free_all<'ctx, 'module>(
         ExpressionPath::Single => None,
         ExpressionPath::Project { module, modules } => Some(ProjectCallScope { module, modules }),
     };
-    let ty = state.body_call_nodes.and_then(|nodes| nodes.checked_expression_type(allocator)).cloned()
-        .map_or_else(|| bitcast_source_type(state, allocator, project.map(|scope| scope.module)), Ok)?;
+    let ty = if let Some(ty) = state.body_call_nodes
+        .and_then(|nodes| nodes.checked_expression_type(allocator)) {
+        ty.clone()
+    } else if let Some(ty) = state.initializer_nodes
+        .and_then(|nodes| nodes.checked_expression_type(allocator).ok()) {
+        ty.clone()
+    } else {
+        match allocator {
+            ScalarExpression::Name { name, .. } => state.storage.get(name).map(|(_, ty)| ty.clone())
+                .or_else(|| state.globals.get(name).map(|(_, ty)| ty.clone())),
+            ScalarExpression::Member { receiver, name, .. } => struct_member_place(state, receiver, name)?
+                .and_then(|place| memory::qualified_projected_place_type(state, &place, project).ok().flatten()),
+            ScalarExpression::Dereference { place, .. } => assignment_place_type(state, place),
+            ScalarExpression::Call { .. } => state.prepared_call_output(allocator)?,
+            _ => None,
+        }.ok_or("missing checked allocator operand type")?
+    };
     let ScalarType::Struct(id) = ty else { return Err("checked core.free_all lost its allocator type".into()); };
     let record = structure(state.structs, id)?;
     let field = crate::scalar::allocator_protocol_field(record, "free_all")
