@@ -4359,7 +4359,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             .evaluations
                             .insert(primary_ordinal, initializer.expect("raw null evaluation"));
                     }
+                    let before_move = self.cursor;
                     self.move_value(primary, scope, primary_ordinal)?;
+                    if binding.receivers.len() == 1 && binding.fallible_allocation_span.is_none()
+                        && self.region_allocator_type(&receiver.ty)
+                    {
+                        if let Some(moved) = self.cursor.filter(|point| Some(*point) != before_move) {
+                            if let CfgPointKind::Move { place, .. } = &self.cfg.points[moved.0].kind {
+                                if place.projections.is_empty() {
+                                    self.region_plan.reowned.insert(id.clone(), place.binding.clone());
+                                    self.region_plan.local_owners.insert(id.clone(), scope);
+                                }
+                            }
+                        }
+                    }
                     self.binding_types.insert(id.clone(), receiver.ty.clone());
                     if let Some(call) = call_producer.filter(|_| self.owns_region_output_shape(primary_ordinal)) {
                         self.region_plan.record_call_receiver(call, 0, id.clone());
@@ -11410,6 +11423,17 @@ fn validate_initializer_region_returns(
             actions.bindings.entry((scope, item.position)).or_default().push(action);
         }
         let BindingInitialization::Outputs(outputs) = &binding.initialization else { continue; };
+        if let [destination] = binding.receivers() {
+            if region_type(&destination.ty) {
+                if let Some(InitializationName::Storage(InitializationStorage::Module(from))) =
+                    topology.identities.names.get(&outputs.primary)
+                {
+                    if let Some(action) = bindings.reown(bound(*from), bound(destination.span), source(destination.span)) {
+                        actions.bindings.entry((scope, item.position)).or_default().push(action);
+                    }
+                }
+            }
+        }
         let Some(shape) = contract_at(outputs.primary) else { continue; };
         let receiver = |position| {
             let slot: &BindingReceiverSlot = binding.receivers().get(position)?;

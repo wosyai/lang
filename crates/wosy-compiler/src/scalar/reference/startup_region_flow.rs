@@ -189,6 +189,14 @@ impl StartupRegionBindings {
         self.owners.insert(owner.clone(), site.clone());
         OrderedRegionFlow::Action { site, event: Event::EnterOwned(owner) }
     }
+    pub(super) fn reown(
+        &mut self, source: super::ReferenceBindingId, destination: super::ReferenceBindingId, site: SourceSpan,
+    ) -> Option<OrderedRegionFlow> {
+        if !self.owners.contains_key(&source) { return None; }
+        self.owners.insert(destination.clone(), site.clone());
+        Some(OrderedRegionFlow::Action { site, event: Event::Reown(source, destination) })
+    }
+
     pub(super) fn materialize(
         &mut self, member: super::ReferenceBindingId, owner: super::ReferenceBindingId, site: SourceSpan,
     ) -> OrderedRegionFlow {

@@ -14,16 +14,18 @@ pub(super) enum Event {
     Use(ReferenceBindingId),
     Retire(ReferenceBindingId),
     Transfer(ReferenceBindingId),
+    Reown(ReferenceBindingId, ReferenceBindingId),
     RetireMember,
     OwnerExit(ReferenceBindingId),
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Region {
     Owned,
     Borrowed,
     Released,
     Transferred,
+    Forwarded(ReferenceBindingId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -42,6 +44,7 @@ pub(crate) struct RegionPlan {
     pub(super) local_owners: BTreeMap<ReferenceBindingId, ReferenceScopeId>,
     pub(super) borrowed_owners: BTreeMap<ReferenceBindingId, usize>,
     pub(super) owned_formals: BTreeSet<ReferenceBindingId>,
+    pub(super) reowned: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     pub(super) members: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     pub(super) member_fields: BTreeMap<ReferenceBindingId, Vec<(Vec<ScalarStructFieldId>, ReferenceBindingId)>>,
     pub(super) retire: BTreeMap<CfgPointId, ReferenceBindingId>,
@@ -120,13 +123,21 @@ impl RegionPlan {
     /// Build the output-side proof from the stabilized exact returned binding
     /// receipts. Callers can use the output *positions*, not these callee-local
     /// declaration IDs, to establish their own arena and member places.
+    fn original_owner<'a>(&'a self, binding: &'a ReferenceBindingId) -> &'a ReferenceBindingId {
+        let mut owner = binding;
+        while let Some(previous) = self.reowned.get(owner) {
+            owner = previous;
+        }
+        owner
+    }
+
     pub(super) fn output_relations(
         &self, outputs: &[(usize, ReferenceBindingId)],
     ) -> Result<(Vec<RegionalOutput>, Vec<BorrowedRegionOutput>), UntransferableRegion> {
         let mut owners = BTreeMap::new();
         for (position, binding) in outputs {
             if self.local_owners.contains_key(binding)
-                && owners.insert(binding.clone(), *position).is_some()
+                && owners.insert(self.original_owner(binding), *position).is_some()
             {
                 return Err(UntransferableRegion::DuplicateOwnerOutput(binding.clone()));
             }
@@ -137,7 +148,7 @@ impl RegionPlan {
             if let Some(formal) = self.borrowed_owners.get(owner) {
                 borrowed.push(BorrowedRegionOutput { member_output, formal: *formal, projection });
             } else {
-                let owner_output = *owners.get(owner)
+                let owner_output = *owners.get(self.original_owner(owner))
                     .ok_or_else(|| UntransferableRegion::MissingOwnerOutput(owner.clone()))?;
                 members.push(RegionalOutput { member_output, owner_output, projection });
             }
@@ -216,7 +227,9 @@ impl RegionPlan {
                     row.extend(self.owned_formals.iter().cloned().map(Event::EnterOwned));
                 }
                 CfgPointKind::Bind { binding } => {
-                    if self.local_owners.contains_key(binding) && !already_received.contains(binding) {
+                    if let Some(original) = self.reowned.get(binding) {
+                        row.push(Event::Reown(original.clone(), binding.clone()));
+                    } else if self.local_owners.contains_key(binding) && !already_received.contains(binding) {
                         row.push(Event::EnterOwned(binding.clone()));
                     }
                     if let Some(owner) = self.members.get(binding) {
@@ -285,10 +298,18 @@ impl RegionPlan {
 
 type State = BTreeMap<ReferenceBindingId, Region>;
 
+fn current_owner<'a>(state: &'a State, binding: &'a ReferenceBindingId) -> &'a ReferenceBindingId {
+    let mut current = binding;
+    while let Some(Region::Forwarded(next)) = state.get(current) {
+        current = next;
+    }
+    current
+}
+
 fn apply(state: &mut State, event: &Event) -> Result<(), Error> {
     match event {
         Event::EnterOwned(owner) | Event::EnterBorrowed(owner) => {
-            if matches!(state.get(owner), Some(Region::Owned | Region::Borrowed)) {
+            if matches!(state.get(owner), Some(Region::Owned | Region::Borrowed | Region::Forwarded(_))) {
                 return Err(Error::LiveOwnerReplaced);
             }
             state.insert(owner.clone(), if matches!(event, Event::EnterOwned(_)) {
@@ -297,10 +318,25 @@ fn apply(state: &mut State, event: &Event) -> Result<(), Error> {
                 Region::Borrowed
             });
         }
-        Event::Materialize(owner) | Event::Use(owner) => match state.get(owner) {
+        Event::Materialize(owner) | Event::Use(owner) => match state.get(current_owner(state, owner)) {
             Some(Region::Owned | Region::Borrowed) => {}
             Some(Region::Released | Region::Transferred) => return Err(Error::ReleasedOrTransferred),
+            Some(Region::Forwarded(_)) => unreachable!("resolved region owner cannot forward"),
             None => return Err(Error::OutsideOwner),
+        },
+        Event::Reown(source, destination) => {
+            if matches!(state.get(destination), Some(Region::Owned | Region::Borrowed | Region::Forwarded(_))) {
+                return Err(Error::LiveOwnerReplaced);
+            }
+            match state.get(source) {
+                Some(Region::Owned) => {
+                    state.insert(source.clone(), Region::Forwarded(destination.clone()));
+                    state.insert(destination.clone(), Region::Owned);
+                }
+                Some(Region::Borrowed) => return Err(Error::TransferringBorrowed),
+                Some(Region::Released | Region::Transferred | Region::Forwarded(_)) => return Err(Error::ReleasedOrTransferred),
+                None => return Err(Error::OutsideOwner),
+            }
         },
         Event::Retire(owner) | Event::Transfer(owner) => {
             let retiring = matches!(event, Event::Retire(_));
@@ -309,15 +345,22 @@ fn apply(state: &mut State, event: &Event) -> Result<(), Error> {
                     state.insert(owner.clone(), if retiring { Region::Released } else { Region::Transferred });
                 }
                 Some(Region::Borrowed) => return Err(if retiring { Error::RetiringBorrowed } else { Error::TransferringBorrowed }),
-                Some(Region::Released | Region::Transferred) => return Err(Error::ReleasedOrTransferred),
+                Some(Region::Released | Region::Transferred | Region::Forwarded(_)) => return Err(Error::ReleasedOrTransferred),
                 None => return Err(Error::OutsideOwner),
             }
         }
         Event::RetireMember => return Err(Error::RetiringRegionMember),
-        Event::OwnerExit(owner) => match state.remove(owner) {
-            Some(Region::Owned) => return Err(Error::MissingRetirement),
-            Some(Region::Released | Region::Transferred | Region::Borrowed) => {}
-            None => return Err(Error::OutsideOwner),
+        Event::OwnerExit(owner) => {
+            // An older place can leave scope while its exact allocation still
+            // survives through the new owner. Derived places keep the link.
+            if !matches!(state.get(owner), Some(Region::Forwarded(_))) {
+                match state.remove(owner) {
+                    Some(Region::Owned) => return Err(Error::MissingRetirement),
+                    Some(Region::Released | Region::Transferred | Region::Borrowed) => {}
+                    Some(Region::Forwarded(_)) => unreachable!("forwarding link was preserved"),
+                    None => return Err(Error::OutsideOwner),
+                }
+            }
         },
     }
     Ok(())

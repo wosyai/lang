@@ -855,3 +855,48 @@ exit = 0
 source = "../free-all-region-owned-argument-return.w"
 command = ["wosy", "run", "app"]
 exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-startup.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-startup.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-startup.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-local.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-local.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-local.w"
+command = ["wosy", "run", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-return.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-return.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../free-all-region-owner-rebind-return.w"
+command = ["wosy", "run", "app"]
+exit = 0
