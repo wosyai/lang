@@ -17962,14 +17962,18 @@ fn ordinary_unit_arithmetic_effect(
                 only_additive &= literal_scale;
             }
             Local::Arithmetic { .. } => only_additive = false,
-            Local::Copy => {},
+            Local::Copy | Local::BoolComparison(_) | Local::BoolLiteral(_) => {},
             _ => only_additive = false,
         }
     }
     if radix { return Some(Effect::ClosedRadixUnit); }
-    // The expressions must stay in their original straight-line immutable
-    // frame. Other analyses remain responsible for mutable or callable paths.
-    (only_additive && additive && body.conditionals.is_empty()).then_some(Effect::ClosedAdditiveUnit)
+    // A plain Unit branch preserves the original typed frame and retires
+    // its lexical locals at the join. Value-producing branches require
+    // qualified return histories; mutable and called regions are separate.
+    let only_unit = body.conditionals.iter().all(|(site, region)|
+        matches!(region, ConditionalRegion::Unit { .. })
+        || body.structure.checked_types.expressions.get(site) == Some(&ScalarType::Unit));
+    (only_additive && additive && only_unit).then_some(Effect::ClosedAdditiveUnit)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -19659,6 +19663,9 @@ fn collect_unreached_authored_paths(
                 &work, None, false, super::checker_flow::HistoryFrameEffects::ScopedContextualScalar, None,
                 |failure, steps| record((ordinal,item), failure, &[], steps))
                 .map(|(completion, _)| completion)
+        } else if closed_ordinary_arithmetic_unit(body) {
+            search_ordinary_arithmetic_unit(body, &work, |failure, steps|
+                record((ordinal, item), failure, &[], steps))
         } else if proof_free_ranks && closed_conditional_scalar_unit(body) {
             super::checker_flow::search_callable_history_frame(body, IntegerRequirementEntry::Arbitrary,
                 &work, None, false, super::checker_flow::HistoryFrameEffects::ClosedConditionalScalar, None,
@@ -19688,8 +19695,6 @@ fn collect_unreached_authored_paths(
             planned
         } {
             graph.visit_with_qualified_scalars((ordinal, item), false, true)
-        } else if closed_ordinary_arithmetic_unit(body) {
-            search_ordinary_arithmetic_unit(body,&work,|failure,steps|record((ordinal,item),failure,&[],steps))
         } else if let Some(plan) = mixed_guard_plan(project, calls, (ordinal, item), body,
             !independent_entry && actual_visit == Some(&InitializationVisit::Completed))
         {

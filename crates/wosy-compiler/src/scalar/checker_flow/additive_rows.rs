@@ -40,9 +40,7 @@ impl AdditiveForm {
         for (&axis, factor) in &self.terms {
             charge_call_work(work, 2 + usize::try_from(factor.bits() / 64).ok()?)?;
             let domain = row.get(axis)?;
-            let first = domain.intervals().next()?.0;
-            charge_call_work(work, domain.interval_count())?;
-            let last = domain.intervals().last()?.1;
+            let (first, last) = domain.extremes()?;
             if factor.sign() == num_bigint::Sign::Minus {
                 low += factor * last;
                 high += factor * first;
@@ -103,10 +101,19 @@ impl IntegerRow {
         let (min, max) = super::super::typecheck::integer_bounds(ty)?;
         let (low, high) = form.extrema(self, work)?;
         if low < min || high > max {
-            // An interval here only certifies lack of overflow. It is not
-            // permission to assume unreachable arithmetic outcomes.
-            return None;
+            // Rough bounds can exceed the domain even for a safe operation
+            // after a relational branch. Prove both invalid ranges empty
+            // against the authored entry facts before clamping the hull.
+            for (operator, limit) in [(BinaryOperator::Less, &min), (BinaryOperator::Greater, &max)] {
+                let bad = form.clone().binary(AdditiveForm::constant(limit.clone()), true);
+                let relation = IntegerRelation::from_operator(&operator)?;
+                if visit_form(self, bad, relation, [false, true], work, &mut |_, _, _| Some(true))? {
+                    return None;
+                }
+            }
         }
+        let low = low.max(min);
+        let high = high.min(max);
         if form.terms.is_empty() {
             self.push(Rc::new(IntegerSet::singleton(&form.constant)));
         } else {
@@ -122,13 +129,20 @@ pub(super) fn visit_atom(
     row: &IntegerRow, atom: &OrdinaryIntegerAtom<'_>, selected: [bool; 2], work: &mut usize,
     accept: &mut impl FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
 ) -> Option<bool> {
-    use std::cmp::Ordering::Equal;
     let (form, relation) = match atom {
         OrdinaryIntegerAtom::Lexical([left, right], relation) =>
             (row.additive_form(*left)?.binary(row.additive_form(*right)?, true), *relation),
         OrdinaryIntegerAtom::Literal(axis, relation, limit) =>
             (row.additive_form(*axis)?.binary(AdditiveForm::constant((*limit).clone()), true), *relation),
     };
+    visit_form(row, form, relation, selected, work, accept)
+}
+
+fn visit_form(
+    row: &IntegerRow, form: AdditiveForm, relation: IntegerRelation, selected: [bool; 2],
+    work: &mut usize, accept: &mut impl FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
+) -> Option<bool> {
+    use std::cmp::Ordering::Equal;
     let zero = BigInt::default();
     let (low, high) = form.extrema(row, work)?;
     let uniform = if low == high {

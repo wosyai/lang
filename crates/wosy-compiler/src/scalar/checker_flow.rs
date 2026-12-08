@@ -2835,6 +2835,8 @@ struct IntegerRoots<'a> {
     #[cfg(feature = "internal-checker")]
     closed_float_guards: bool,
     #[cfg(feature = "internal-checker")]
+    closed_additive_guards: bool,
+    #[cfg(feature = "internal-checker")]
     imported_condition_arithmetic: bool,
     #[cfg(feature = "internal-checker")]
     mixed_guard_plan: Option<&'a MixedGuardPlan>,
@@ -3290,6 +3292,14 @@ impl IntegerInputs {
         let (index, ty) = roots.lookup(&predicate.binding)?;
         if ty != &predicate.ty {
             return None;
+        }
+        #[cfg(feature = "internal-checker")]
+        if self.0.iter().any(IntegerRow::has_additive_forms) {
+            let relation = IntegerRelation::from_operator(&predicate.operator)?;
+            let [failing, passing] = self.ordinary_atom(
+                OrdinaryIntegerAtom::Literal(index, relation, &predicate.bound), [true, true], &mut 0,
+            )?;
+            return Some((passing, failing, None));
         }
         let (passing, failing) = self.split_equal_axis(index, &predicate.operator, &predicate.bound)?;
         Some((passing, failing, Some(index)))
@@ -9118,6 +9128,8 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
         #[cfg(feature = "internal-checker")]
         closed_float_guards: authored_return.discards_closed_float_output(),
         #[cfg(feature = "internal-checker")]
+        closed_additive_guards: authored_return.models_additive_frames(),
+        #[cfg(feature = "internal-checker")]
         imported_condition_arithmetic: authored_return.allows_imported_condition_arithmetic(),
         #[cfg(feature = "internal-checker")]
         mixed_guard_plan: authored_return.mixed_guard_plan(),
@@ -9192,6 +9204,12 @@ fn run_integer_callable<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool,
                 })
                 .collect::<Option<IntegerRow>>()?
         };
+        #[cfg(feature = "internal-checker")]
+        if authored_return.models_additive_frames() {
+            // A precondition can constrain the original typed arguments
+            // even before the first additive local is defined.
+            row.allow_wide_order = roots.parameters > 1;
+        }
         for filter in entry_filter.into_iter().flatten() {
             match filter {
                 CheckerPredicate::Boolean(true) => {}
@@ -9635,7 +9653,7 @@ impl IntegerInputs {
     ) -> Option<[Self; 2]> {
         use super::reference::CheckerPreparedIntegerOperand;
         let additive = self.0.iter().any(IntegerRow::has_additive_forms);
-        if !(roots.closed_float_guards || roots.imported_condition_arithmetic || additive) { return None; }
+        if !(roots.closed_float_guards || roots.imported_condition_arithmetic || roots.closed_additive_guards) { return None; }
         let left = roots.lookup(&comparison.lhs)?;
         if left.1 != &comparison.ty { return None; }
         let depth = roots.axes.len();
@@ -9657,7 +9675,7 @@ impl IntegerInputs {
         let mut computed = Self(self.0.clone());
         let mut local = Some(*work);
         let mut affine = None;
-        if additive {
+        if additive || roots.closed_additive_guards {
             for row in &mut computed.0 {
                 row.append_additive(AuthoredIntegerOperation::Subtract, lhs, rhs, &comparison.ty,
                     local.get_or_insert(0))?;
@@ -9863,7 +9881,7 @@ impl IntegerInputs {
     ) -> Option<Option<[Self; 2]>> {
         let Some(tracker) = roots.callable_history else { return Some(None); };
         let Some(tree) = calls.structure.checker_ordinary_booleans.get(&condition) else { return Some(None); };
-        if !call_free_history_boolean_with_difference(tree, roots.closed_float_guards) { return Some(None); }
+        if !call_free_history_boolean_with_difference(tree, roots.closed_float_guards || roots.closed_additive_guards) { return Some(None); }
         let mut work = tracker.borrow().work.get();
         let rows = self.ordinary_boolean(tree, roots, selected, &mut work, Some((calls, condition, tracker)))?;
         tracker.borrow().work.set(work);
@@ -10314,6 +10332,7 @@ fn project_callable_compound_directive<'a>(
         }).collect::<Option<Vec<_>>>()?);
         let carries_radix = before.0.iter().any(IntegerRow::has_closed_radix);
         let carries_additive = before.0.iter().any(IntegerRow::has_additive_forms);
+        let additive_guard = roots.closed_additive_guards;
         let [mut rejecting, mut passing] = 'prepared: {
             break 'prepared if let Some(tree) = tree {
             use super::reference::CheckerOrdinaryBoolean as Bool;
@@ -10325,7 +10344,7 @@ fn project_callable_compound_directive<'a>(
                 // omit its expression receipt (including simple Narrow and
                 // authored output files). An atom has no left/right history
                 // to invent: the prepared directive records its source span.
-                if !carries_additive || !matches!(tree, Bool::Integer(_) | Bool::Constant(_) | Bool::Lexical(_)) {
+                if !additive_guard || !matches!(tree, Bool::Integer(_) | Bool::Constant(_) | Bool::Lexical(_)) {
                     return None;
                 }
                 let prepared = calls.structure.checker_directives.get(&site)?;
@@ -10340,7 +10359,7 @@ fn project_callable_compound_directive<'a>(
                 let result = [refusing, surviving];
                 break 'prepared result;
             };
-            if let Some((comparison, relation)) = single_lexical_requirement(tree).filter(|_| !carries_additive) {
+            if let Some((comparison, relation)) = single_lexical_requirement(tree).filter(|_| !additive_guard) {
                 if !require { return None; }
                 let [left, right] = prepared_comparison_axes(roots, comparison)?;
                 let atom = OrdinaryIntegerAtom::Lexical([left, right], relation);
@@ -10380,7 +10399,7 @@ fn project_callable_compound_directive<'a>(
                             representatives = radix_lexical_representatives(&before, &operands, &mut work)?;
                             &representatives
                         } else { &before }
-                    } else if let Some((axes, literals)) = compound_terminal_pair([tree], roots).filter(|_| !carries_additive) {
+                    } else if let Some((axes, literals)) = compound_terminal_pair([tree], roots).filter(|_| !additive_guard) {
                         representatives = terminal_pair_partition(&before, axes, literals, &mut work)?;
                         &representatives
                     } else { &before }
@@ -10972,9 +10991,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 if let Some(directive) = structure.checker_directives.get(&expression) {
                     #[cfg(feature = "internal-checker")]
-                    if COLLECT && authored_return.models_additive_frames()
-                        && path.0.iter().any(IntegerRow::has_additive_forms)
-                    {
+                    if COLLECT && authored_return.models_additive_frames() {
+
                         use super::reference::CheckerOrdinaryBoolean as Bool;
                         let synthetic;
                         let tree = if let Some(prepared) = structure.checker_ordinary_booleans.get(&expression) {
