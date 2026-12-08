@@ -84,7 +84,8 @@ impl<'a> Machine<'a> {
         let mut roots = IntegerRoots { callable_history: Some(tracker), observed_float_field_read: field_read, observed_f32_array_read: array_read, observed_float_call: math_call, observed_scalar_getter: scalar_getter, observed_provider_call: provider_call, allow_snapshot_history: snapshots,
             allow_symbolic_history_locals: symbolic,
             allow_projected_guard_calls: projected_guards,
-            ordinary_comparison_work: projected_guards.then_some(0),
+            ordinary_comparison_work: (projected_guards
+                || super::super::checker_project::closed_array_extent_history(body)).then_some(0),
             allow_ordinary_affine_overwrites: snapshots,
             allow_ordinary_contextual_places: !snapshots && body.structure.has_ordinary_contextual_places(),
             ..IntegerRoots::default() };

@@ -1,4 +1,4 @@
-"""Expose joint output aliases of a direct typed call in a symbolic lexical scope."""
+"""Check that an ordinary allocation preserves its original symbolic array length."""
 from itertools import product
 from pathlib import Path
 import subprocess

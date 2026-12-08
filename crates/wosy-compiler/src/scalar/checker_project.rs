@@ -18027,7 +18027,7 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
 }
 
 #[cfg(feature = "internal-checker")]
-fn closed_array_extent_history(body: &FunctionCallSites) -> bool {
+pub(super) fn closed_array_extent_history(body: &FunctionCallSites) -> bool {
     !body.structure.checker_runtime_array_lengths.is_empty() && body.checker_returns_unit() && body.assignments.is_empty()
         && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
         && body.arms.is_empty() && body.allocation_length_calls.is_empty() && body.callable_escapes.is_empty()
@@ -18535,6 +18535,12 @@ fn projected_history_children(
     callbacks: Option<&source_call_census::PreparedAuthoredIncoming>,
 ) -> Option<Vec<PreparedCallable>> {
     let body = calls.function_body(target.0, target.1, None)?;
+    if closed_array_extent_history(body) {
+        // All admitted calls are original typed ArrayLen operations. They
+        // read the captured extent in this same history, not another frame.
+        super::checker_flow::charge_call_work(work, body.occurrences.len())?;
+        return Some(Vec::new());
+    }
     if !body.checker_returns_unit() {
         if closed_lexical_group_provider(body) {
             super::checker_flow::charge_call_work(work, body.occurrences.len())?;
