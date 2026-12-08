@@ -10334,6 +10334,49 @@ fn project_callable_compound_directive<'a>(
         let carries_additive = before.0.iter().any(IntegerRow::has_additive_forms);
         let additive_guard = roots.closed_additive_guards;
         let [mut rejecting, mut passing] = 'prepared: {
+            if require && carries_additive {
+                use super::reference::CheckerOrdinaryBoolean as Bool;
+                let mut atom = tree;
+                let mut negated = false;
+                while let Some(Bool::Not(inner)) = atom {
+                    atom = Some(inner);
+                    negated = !negated;
+                }
+                let relation = |original: IntegerRelation| if negated { original.complement() } else { original };
+                let comparison = match atom {
+                    Some(Bool::Integer(predicate)) => {
+                        let (axis, ty) = roots.lookup(&predicate.binding)?;
+                        if ty != &predicate.ty { return None; }
+                        let relation = relation(IntegerRelation::from_operator(&predicate.operator)?);
+                        Some(OrdinaryIntegerAtom::Literal(axis, relation, &predicate.bound))
+                    }
+                    Some(Bool::Lexical(compare)) => Some(OrdinaryIntegerAtom::Lexical(
+                        prepared_comparison_axes(roots, compare)?, relation(compare.relation),
+                    )),
+                    _ => None,
+                };
+                if let Some(atom) = comparison {
+                    let mut failing = IntegerInputs::default();
+                    for row in &before.0 {
+                        if row.has_additive_forms() {
+                            if let Some(witness) = additive_rows::terminal_failure(row, &atom, &mut work)? {
+                                failing.0.push(witness);
+                            }
+                        } else {
+                            IntegerInputs::visit_ordinary_atom::<true>(row, &atom, [true,false], &mut work,
+                                &mut |witness, _, _| {
+                                    failing.0.push(witness.into_owned());
+                                    Some(true)
+                                })?;
+                        }
+                    }
+                    tracker.borrow().work.set(work);
+                    let span = calls.structure.checker_directives.get(&site)?.condition;
+                    tracker.borrow_mut().append_rows(&mut failing, span, false)?;
+                    work = tracker.borrow().work.get();
+                    break 'prepared [failing, IntegerInputs::default()];
+                }
+            }
             break 'prepared if let Some(tree) = tree {
             use super::reference::CheckerOrdinaryBoolean as Bool;
             let condition = calls.structure.edges.get(&(

@@ -125,17 +125,87 @@ impl IntegerRow {
     }
 }
 
-pub(super) fn visit_atom(
-    row: &IntegerRow, atom: &OrdinaryIntegerAtom<'_>, selected: [bool; 2], work: &mut usize,
-    accept: &mut impl FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
-) -> Option<bool> {
-    let (form, relation) = match atom {
+fn comparison(row: &IntegerRow, atom: &OrdinaryIntegerAtom<'_>) -> Option<(AdditiveForm, IntegerRelation)> {
+    Some(match atom {
         OrdinaryIntegerAtom::Lexical([left, right], relation) =>
             (row.additive_form(*left)?.binary(row.additive_form(*right)?, true), *relation),
         OrdinaryIntegerAtom::Literal(axis, relation, limit) =>
             (row.additive_form(*axis)?.binary(AdditiveForm::constant((*limit).clone()), true), *relation),
-    };
+    })
+}
+
+pub(super) fn visit_atom(
+    row: &IntegerRow, atom: &OrdinaryIntegerAtom<'_>, selected: [bool; 2], work: &mut usize,
+    accept: &mut impl FnMut(Cow<'_, IntegerRow>, usize, &mut usize) -> Option<bool>,
+) -> Option<bool> {
+    let (form, relation) = comparison(row, atom)?;
     visit_form(row, form, relation, selected, work, accept)
+}
+
+/// Larger linear predicates of a terminal Require need an actual false
+/// original argument, not a materialized array of every satisfying integer.
+/// A box extremum is attained if none of these coordinates occur in a
+/// retained joint constraint. Do not reuse this point for a continuation,
+/// for a later short-circuit operand, or for a correlated input box.
+pub(super) fn terminal_failure(
+    row: &IntegerRow, atom: &OrdinaryIntegerAtom<'_>, work: &mut usize,
+) -> Option<Option<IntegerRow>> {
+    let (form, relation) = comparison(row, atom)?;
+    let zero = BigInt::default();
+    let (low, high) = form.extrema(row, work)?;
+    if relation.accepts_closed(&low, &high, &zero) {
+        return Some(None);
+    }
+    let normalized = form.terms.len() < 2
+        || (form.terms.len() == 2 && {
+            let mut coefficients = form.terms.values();
+            let first = coefficients.next()?;
+            let second = coefficients.next()?;
+            first == second || first == &-second
+        });
+    if normalized {
+        let mut first = None;
+        visit_form(row, form, relation, [true, false], work, &mut |witness, _, _| {
+            first = Some(witness.into_owned());
+            Some(true)
+        })?;
+        return Some(first);
+    }
+    if row.joint_orders().iter().any(|order|
+        form.terms.contains_key(&order.left) || form.terms.contains_key(&order.right))
+    {
+        return None;
+    }
+    let choose_low = if !relation.accepts(low.cmp(&zero)) { true }
+        else if !relation.accepts(high.cmp(&zero)) { false }
+        else {
+            // The equality point is absent when the constant violates
+            // the coefficient lattice, regardless of individual input
+            // domains. A matching residue alone is not an equality proof.
+            let gcd = form.terms.values().try_fold(BigInt::default(), |mut a, b| {
+                let mut b = if b.sign() == num_bigint::Sign::Minus { -b } else { b.clone() };
+                while b.bits() != 0 {
+                    charge_call_work(work, 1)?;
+                    let remainder = a % &b;
+                    a = b;
+                    b = remainder;
+                }
+                Some(a)
+            })?;
+            if gcd.bits() != 0 && (&form.constant % gcd).bits() != 0 {
+                return Some(None);
+            }
+            return None;
+        };
+    charge_call_work(work, row.len().saturating_add(1))?;
+    let mut witness = row.clone();
+    for (&axis, coefficient) in &form.terms {
+        let (low, high) = row.get(axis)?.extremes()?;
+        let value = if choose_low ^ (coefficient.sign() == num_bigint::Sign::Minus) { low } else { high };
+        witness.charge_affine_replacement(axis, 1, work)?;
+        witness.replace_domain(axis, Rc::new(IntegerSet::singleton(value)));
+    }
+    Some(Some(witness))
 }
 
 fn visit_form(
