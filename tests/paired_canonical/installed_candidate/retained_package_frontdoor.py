@@ -191,12 +191,12 @@ steps = [
                 ["runner-v1", "before"], ["runner-v1", "after"], ["runner-v1", "after"], ["runner-v1", "after"]]
             print(layout, "packaged Parse/Build/Check/Run recovered through the retained owner without rebuilding equal binary")
             report_source = """%%start
-core.require(false, { .stdout = ""; .stderr = ""; .code = 41; .files = [{ .path = "report.txt"; .text = "original"; }]; });
+core.require(false, { .stdout = ""; .stderr = ""; .code = 41; .files = [{ .path = "logs/report.txt"; .text = "original"; }]; });
 %%end
 """
             (project / "src/main.w").write_text(report_source)
             invoke(project, env, "inspect", expected=1)
-            report = project / ".wosy/outputs/inspect_reports/report.txt"
+            report = project / ".wosy/outputs/inspect_reports/logs/report.txt"
             assert report.read_bytes() == b"original"
             original_report_inode = report.stat().st_ino
             invoke(project, env, "inspect", expected=1)

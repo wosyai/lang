@@ -4106,10 +4106,12 @@ index 648189b..d80a7e5 100644
 +}
 +
 diff --git a/crates/wosy-cli/src/check_file_publication.rs b/crates/wosy-cli/src/check_file_publication.rs
-index cf8647d..ceb668f 100644
+index cf8647d..dc0ecfd 100644
 --- a/crates/wosy-cli/src/check_file_publication.rs
 +++ b/crates/wosy-cli/src/check_file_publication.rs
-@@ -2,14 +2,54 @@ use std::{fs::File, io::{self, Write}, os::fd::AsRawFd, path::Path};
+@@ -1,15 +1,56 @@
+-use std::{fs::File, io::{self, Write}, os::fd::AsRawFd, path::Path};
++use std::{collections::{BTreeMap, BTreeSet}, fs::File, io::{self, Write}, os::fd::AsRawFd, path::{Path, PathBuf}, sync::Arc};
  
  use rustix::{
      fd::{AsFd, OwnedFd},
@@ -4119,13 +4121,15 @@ index cf8647d..ceb668f 100644
  };
  
  pub(super) struct PreparedFiles {
-     destination: OwnedFd,
+-    destination: OwnedFd,
      process_fds: OwnedFd,
 -    pub(super) payloads: Vec<File>,
 +    pub(super) payloads: Vec<PreparedReport>,
 +}
 +
 +pub(super) struct PreparedReport {
++    destination: Arc<OwnedFd>,
++    relative: PathBuf,
 +    new_file: Option<File>,
 +    prior: Option<ReportStamp>,
 +}
@@ -4166,7 +4170,7 @@ index cf8647d..ceb668f 100644
  }
  
  fn below_root() -> ResolveFlags {
-@@ -36,6 +76,17 @@ fn open_directory(parent: impl AsFd, name: &str, create: bool) -> io::Result<Own
+@@ -36,6 +77,17 @@ fn open_directory(parent: impl AsFd, name: &str, create: bool) -> io::Result<Own
  
  impl PreparedFiles {
      pub(super) fn new(root: &Path, requests: &[(&Path, &[u8])]) -> io::Result<Self> {
@@ -4184,23 +4188,36 @@ index cf8647d..ceb668f 100644
          let project = fs::openat2(fs::CWD, root, directory_flags(), Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
          let proc_root = fs::openat2(fs::CWD, "/proc", directory_flags(), Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
          if fs::fstatfs(&proc_root)?.f_type != fs::PROC_SUPER_MAGIC {
-@@ -45,30 +96,119 @@ impl PreparedFiles {
+@@ -45,30 +97,160 @@ impl PreparedFiles {
          let process_fds = open_directory(&process, "fd", false)?;
          let state = open_directory(&project, ".wosy", true)?;
          let output = open_directory(&state, "outputs", true)?;
 -        let destination = open_directory(&output, "check", true)?;
--        for (name, _) in requests {
--            match fs::statat(&destination, *name, AtFlags::SYMLINK_NOFOLLOW) {
--                Err(Errno::NOENT) => {}
--                Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", name.display()))),
--                Err(error) => return Err(error.into()),
--            }
 +        let mut destination = output;
 +        for component in output_path.components() {
 +            let std::path::Component::Normal(name) = component else { unreachable!("validated output path") };
 +            let name = name.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Check output path must be UTF-8"))?;
 +            destination = open_directory(&destination, name, true)?;
++        }
++        let mut selected = BTreeSet::new();
+         for (name, _) in requests {
+-            match fs::statat(&destination, *name, AtFlags::SYMLINK_NOFOLLOW) {
+-                Err(Errno::NOENT) => {}
+-                Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", name.display()))),
+-                Err(error) => return Err(error.into()),
++            if name.file_name().is_none()
++                || !name.components().all(|part| matches!(part, std::path::Component::Normal(_)))
++                || (!managed && name.components().count() != 1) || !selected.insert(*name)
++            {
++                return Err(io::Error::new(io::ErrorKind::InvalidInput, "incompatible check report paths"));
+             }
          }
++        if selected.iter().any(|path| path.ancestors().skip(1).any(|ancestor| selected.contains(ancestor))) {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a requested report also names a report directory"));
++        }
++        let base = Arc::new(destination);
++        let mut folders = BTreeMap::new();
++        folders.insert(PathBuf::new(), Arc::clone(&base));
          let mut payloads = Vec::with_capacity(requests.len());
 -        for (_, bytes) in requests {
 -            let mut file = File::from(fs::openat2(
@@ -4209,10 +4226,25 @@ index cf8647d..ceb668f 100644
 -            )?);
 -            file.write_all(bytes)?;
 -            payloads.push(file);
-+        for (name, bytes) in requests {
-+            let prior = match fs::statat(&destination, *name, AtFlags::SYMLINK_NOFOLLOW) {
++        for (relative, bytes) in requests {
++            let mut destination = Arc::clone(&base);
++            let mut folder = PathBuf::new();
++            for part in relative.parent().expect("validated output name").components() {
++                let std::path::Component::Normal(name) = part else { unreachable!("validated output path") };
++                folder.push(name);
++                destination = if let Some(opened) = folders.get(&folder) {
++                    Arc::clone(opened)
++                } else {
++                    let name = name.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "report directory must be UTF-8"))?;
++                    let opened = Arc::new(open_directory(destination.as_ref(), name, true)?);
++                    folders.insert(folder.clone(), Arc::clone(&opened));
++                    opened
++                };
++            }
++            let name = Path::new(relative.file_name().expect("validated output name"));
++            let prior = match fs::statat(destination.as_ref(), name, AtFlags::SYMLINK_NOFOLLOW) {
 +                Err(Errno::NOENT) => None,
-+                Ok(_) if managed => Some(observe_report(&destination, name)?),
++                Ok(_) if managed => Some(observe_report(destination.as_ref(), name)?),
 +                Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", name.display()))),
 +                Err(error) => return Err(error.into()),
 +            };
@@ -4221,7 +4253,7 @@ index cf8647d..ceb668f 100644
 +                None
 +            } else {
 +                let mut file = File::from(fs::openat2(
-+                    &destination, ".", OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
++                    destination.as_ref(), ".", OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
 +                    Mode::from_bits_truncate(0o600), below_root(),
 +                )?);
 +                file.write_all(bytes)?;
@@ -4230,9 +4262,14 @@ index cf8647d..ceb668f 100644
 +                }
 +                Some(file)
 +            };
-+            payloads.push(PreparedReport { new_file, prior });
++            payloads.push(PreparedReport { destination, relative: relative.to_path_buf(), new_file, prior });
          }
-         Ok(Self { destination, process_fds, payloads })
+-        Ok(Self { destination, process_fds, payloads })
++        Ok(Self { process_fds, payloads })
++    }
++
++    fn link(&self, file: &File, parent: &OwnedFd, request: &Path) -> rustix::io::Result<()> {
++        fs::linkat(&self.process_fds, file.as_raw_fd().to_string().as_str(), parent, request, AtFlags::SYMLINK_FOLLOW)
      }
  
 -    pub(super) fn publish(&self, payload: &File, request: &Path) -> io::Result<()> {
@@ -4240,24 +4277,24 @@ index cf8647d..ceb668f 100644
 -            &self.process_fds, payload.as_raw_fd().to_string().as_str(),
 -            &self.destination, request, AtFlags::SYMLINK_FOLLOW,
 -        ).map_err(|error| io::Error::new(io::Error::from(error).kind(), format!("{}: {}", request.display(), io::Error::from(error))))
-+    fn link(&self, file: &File, request: &Path) -> rustix::io::Result<()> {
-+        fs::linkat(&self.process_fds, file.as_raw_fd().to_string().as_str(), &self.destination, request, AtFlags::SYMLINK_FOLLOW)
-+    }
-+
 +    pub(super) fn publish(&self, payload: &PreparedReport, request: &Path) -> io::Result<()> {
 +        use std::sync::atomic::{AtomicU64, Ordering};
++        if request != payload.relative {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, "check report does not match its staged path"));
++        }
++        let parent = payload.destination.as_ref();
++        let request = Path::new(request.file_name().expect("validated output name"));
 +        let Some(prior) = payload.prior else {
-+            return self.link(payload.new_file.as_ref().expect("new report is staged"), request)
++            return self.link(payload.new_file.as_ref().expect("new report is staged"), parent, request)
 +                .map_err(|error| io::Error::new(io::Error::from(error).kind(), format!("{}: {}", request.display(), io::Error::from(error))));
 +        };
-+        let parent = &self.destination;
 +        if observe_report(parent, request)? != prior { return Err(unowned_report(request)); }
 +        let Some(new_file) = &payload.new_file else { return Ok(()); };
 +        let identity = fs::fstat(new_file)?;
 +        static NEXT: AtomicU64 = AtomicU64::new(0);
 +        let temporary = loop {
 +            let name = format!(".wosy-script-report-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-+            match self.link(new_file, Path::new(&name)) {
++            match self.link(new_file, parent, Path::new(&name)) {
 +                Ok(()) => break name,
 +                Err(Errno::EXIST) => continue,
 +                Err(error) => return Err(error.into()),
@@ -4295,7 +4332,7 @@ index cf8647d..ceb668f 100644
 +    std::fs::create_dir(&scratch).unwrap();
 +    let root = scratch.as_path();
 +    let relative = Path::new("types/captures");
-+    let name = Path::new("state.json");
++    let name = Path::new("observations/state.json");
 +    let requests = [(name, b"{}" as &[u8])];
 +    let files = PreparedFiles::new_in(root, relative, &requests, true).unwrap();
 +    files.publish(&files.payloads[0], name).unwrap();
@@ -4315,6 +4352,13 @@ index cf8647d..ceb668f 100644
 +    std::fs::write(&report, b"locally changed").unwrap();
 +    assert!(PreparedFiles::new_in(root, relative, &requests, true).is_err());
 +    assert_eq!(std::fs::read(&report).unwrap(), b"locally changed");
++    let directory = Path::new("duplicate");
++    let descendant = Path::new("duplicate/child");
++    assert!(PreparedFiles::new_in(root, relative, &[(directory, b"x"), (descendant, b"y")], true).is_err());
++    assert!(!root.join(".wosy/outputs").join(relative).join(directory).exists());
++    std::os::unix::fs::symlink(root, root.join(".wosy/outputs").join(relative).join("nested_alias")).unwrap();
++    assert!(PreparedFiles::new_in(root, relative, &[(Path::new("nested_alias/invalid"), b"x")], true).is_err());
++    assert!(!root.join("invalid").exists());
 +    drop((repeat,changed));
 +    assert!(PreparedFiles::new_in(root, Path::new("../escape"), &requests, true).is_err());
 +    std::os::unix::fs::symlink(root, root.join(".wosy/outputs/redirected")).unwrap();
@@ -4378,7 +4422,7 @@ index 409d794..a749ce2 100644
      }
  }
 diff --git a/crates/wosy-cli/src/configured_check.rs b/crates/wosy-cli/src/configured_check.rs
-index dcd5e49..db2b489 100644
+index dcd5e49..c139e5e 100644
 --- a/crates/wosy-cli/src/configured_check.rs
 +++ b/crates/wosy-cli/src/configured_check.rs
 @@ -9,7 +9,7 @@ use wosy_compiler::{
@@ -4406,7 +4450,17 @@ index dcd5e49..db2b489 100644
  }
  
  impl PreparedConfiguredCheckReceipt {
-@@ -183,6 +184,44 @@ impl PreparedCheckPublication<'_> {
+@@ -130,7 +131,8 @@ impl PlannedCheckPublication<'_> {
+             PlannedCheckEffect::DeferredFile { relative, request, .. } => Some((relative.as_path(), request.text.as_ref())),
+             _ => None,
+         }).collect::<Vec<_>>();
+-        if requests.iter().any(|(path, _)| path.components().count() != 1)
++        if (std::env::var_os(wosy_cli::SCRIPT_OUTPUT_DIR).is_none()
++            && requests.iter().any(|(path, _)| path.components().count() != 1))
+             || (!cfg!(target_os = "linux") && !requests.is_empty())
+         {
+             return Err(CheckPublicationPreflightError::UnsupportedFilePublication);
+@@ -183,6 +185,45 @@ impl PreparedCheckPublication<'_> {
      }
  }
  
@@ -4421,7 +4475,8 @@ index dcd5e49..db2b489 100644
 +    let mut requests = Vec::new();
 +    for effect in effects {
 +        if let CheckEffect::DeferredFile { path, bytes } = effect {
-+            if path.components().count() != 1 || path.to_str().and_then(normalized_output_path).as_ref() != Some(path)
++            if (std::env::var_os(wosy_cli::SCRIPT_OUTPUT_DIR).is_none() && path.components().count() != 1)
++                || path.to_str().and_then(normalized_output_path).as_ref() != Some(path)
 +                || !unique.insert(path.as_path())
 +            {
 +                return Err(unsupported());
@@ -4451,7 +4506,7 @@ index dcd5e49..db2b489 100644
  fn normalized_output_path(requested: &str) -> Option<PathBuf> {
      if requested.as_bytes().contains(&0) {
          return None;
-@@ -207,6 +246,7 @@ fn normalized_output_path(requested: &str) -> Option<PathBuf> {
+@@ -207,6 +248,7 @@ fn normalized_output_path(requested: &str) -> Option<PathBuf> {
          && components.all(|component| matches!(component, Component::Normal(_)))).then_some(path)
  }
  
@@ -4459,7 +4514,7 @@ index dcd5e49..db2b489 100644
  pub(crate) enum ConfiguredCheckLoadError {
      Root,
      Manifest(String),
-@@ -259,9 +299,20 @@ fn prepare_configured_target(
+@@ -259,9 +301,20 @@ fn prepare_configured_target(
      prepare_target_from_manifest(&root, &configuration, &manifest, target, profile, scope, dormant_paths)
  }
  
@@ -4481,7 +4536,7 @@ index dcd5e49..db2b489 100644
  ) -> Result<PreparedConfiguredCheckReceipt, ConfiguredCheckLoadError> {
      use ConfiguredCheckLoadError as LoadError;
      let target = configuration.resolve_target(target).map_err(|_| LoadError::Target)?;
-@@ -277,7 +328,8 @@ fn prepare_target_from_manifest(
+@@ -277,7 +330,8 @@ fn prepare_target_from_manifest(
          ),
      };
      let opaque_artifact=configuration.builders.contains_key(&artifact.builder);
@@ -4491,7 +4546,7 @@ index dcd5e49..db2b489 100644
  }
  
  pub(crate) fn check_target_with_dependencies(
-@@ -310,7 +362,7 @@ pub(crate) fn check_targets_with_private_authored_limit(
+@@ -310,7 +364,7 @@ pub(crate) fn check_targets_with_private_authored_limit(
      limit: std::num::NonZeroUsize,
  ) -> Result<Vec<ConfiguredCheckReceipt>, ConfiguredCheckLoadError> {
      let prepared = map_dependency_owners(root, target, profile, scope, std::convert::identity)?;
@@ -4500,7 +4555,7 @@ index dcd5e49..db2b489 100644
  }
  
  pub(crate) fn check_target_with_private_authored_limit(
-@@ -319,11 +371,20 @@ pub(crate) fn check_target_with_private_authored_limit(
+@@ -319,11 +373,20 @@ pub(crate) fn check_target_with_private_authored_limit(
  ) -> Result<Vec<ConfiguredCheckReceipt>, ConfiguredCheckLoadError> {
      let prepared = prepare_configured_target(root, target, profile, scope,
          (scope == ScalarCheckerScope::MainFlowOnly).then(Vec::new))?;
@@ -4523,7 +4578,7 @@ index dcd5e49..db2b489 100644
  ) -> Vec<ConfiguredCheckReceipt> {
      // Input failures precede selection and any staged output, even if a
      // previous package would exhaust the shared authored quota.
-@@ -338,7 +399,7 @@ fn run_private_prepared_owners(
+@@ -338,7 +401,7 @@ fn run_private_prepared_owners(
          DependencyBoundedProof(PreparedScalarOrderedCheck),
      }
      let mut owners = Vec::with_capacity(prepared.len());
@@ -4532,7 +4587,7 @@ index dcd5e49..db2b489 100644
          let classified = check.and_then(|check| {
              if index == 0 {
                  return Ok(Owner::Primary(check));
-@@ -359,10 +420,15 @@ fn run_private_prepared_owners(
+@@ -359,10 +422,15 @@ fn run_private_prepared_owners(
      }
      let mut remaining = limit.get();
      let mut selected = Vec::new();
@@ -4550,7 +4605,7 @@ index dcd5e49..db2b489 100644
                      if report.directives.is_empty() { Ok(report) }
                      else { Err(ScalarOrderedCheckerOutcome::Unsupported) }
                  });
-@@ -371,7 +437,9 @@ fn run_private_prepared_owners(
+@@ -371,7 +439,9 @@ fn run_private_prepared_owners(
                  continue;
              }
              Owner::DependencyBoundedProof(check) if remaining == 0 => {
@@ -4561,7 +4616,7 @@ index dcd5e49..db2b489 100644
                  if outcome.is_err() { return vec![ConfiguredCheckReceipt { root, outcome, texts }]; }
                  selected.push(ConfiguredCheckReceipt { root, outcome, texts });
                  continue;
-@@ -379,10 +447,14 @@ fn run_private_prepared_owners(
+@@ -379,10 +449,14 @@ fn run_private_prepared_owners(
              authored => authored,
          };
          let Some(cap) = std::num::NonZeroUsize::new(remaining) else { continue; };
@@ -4580,7 +4635,7 @@ index dcd5e49..db2b489 100644
          } {
              Ok(report) => report,
              Err(error) => return vec![ConfiguredCheckReceipt { root, outcome: Err(error), texts }],
-@@ -418,10 +490,20 @@ pub(crate) fn check_direct_dependency_primary(
+@@ -418,10 +492,20 @@ pub(crate) fn check_direct_dependency_primary(
  
  fn prepare_resolved_dependency_primary(
      selection: &wosy_project::DirectDependencyCheckTarget,
@@ -4602,7 +4657,7 @@ index dcd5e49..db2b489 100644
      )
  }
  
-@@ -431,12 +513,12 @@ fn prepare_configured_proof_scope(
+@@ -431,12 +515,12 @@ fn prepare_configured_proof_scope(
      checkout: Option<&wosy_project::packages::GitDirectory>,
      opaque_artifact: bool,
      exports: Option<&BTreeMap<String, String>>,
@@ -4618,7 +4673,7 @@ index dcd5e49..db2b489 100644
      let (purpose, dormant_paths) = match selection {
          DormantSelection::Explicit(paths) => {
              if checkout.is_some() { return Err(LoadError::DormantPath); }
-@@ -455,14 +537,32 @@ fn prepare_configured_proof_scope(
+@@ -455,14 +539,32 @@ fn prepare_configured_proof_scope(
              (CanonicalLoadPurpose::PackageProofs(sources, checkout.cloned()), (paths, true))
          }
      };
@@ -4653,7 +4708,7 @@ index dcd5e49..db2b489 100644
      let selected_root = loaded.graph.nodes.first().map(|entry| crate::canonical_loader::compiler_source_identity(&entry.source, &entry.content_revision));
      let check = prepare_loaded_scalar_ordered_local_proof_contexts(
          loaded.declarations, loaded.proofs.into_values().chain(loaded.reached_dependency_proofs), loaded.initialization_order,
-@@ -476,7 +576,7 @@ fn prepare_configured_proof_scope(
+@@ -476,7 +578,7 @@ fn prepare_configured_proof_scope(
          Some(_) => Ok(prepared),
          None => Err(ScalarOrderedCheckerOutcome::Unsupported),
      });
@@ -4662,7 +4717,7 @@ index dcd5e49..db2b489 100644
  }
  
  #[derive(Debug, PartialEq)]
-@@ -550,6 +650,99 @@ mod tests {
+@@ -550,6 +652,99 @@ mod tests {
          }
      }
  
@@ -4762,7 +4817,7 @@ index dcd5e49..db2b489 100644
      #[cfg(windows)]
      #[test]
      fn planned_output_paths_reject_drive_prefixes_in_interior_components() {
-@@ -558,3 +751,4 @@ mod tests {
+@@ -558,3 +753,4 @@ mod tests {
          }
      }
  }
