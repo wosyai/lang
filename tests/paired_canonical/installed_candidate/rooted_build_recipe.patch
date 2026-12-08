@@ -7360,7 +7360,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..445aeda 100644
+index 9974f86..54e81c8 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -14,8 +14,6 @@ use std::io::{BufWriter, Write};
@@ -7868,7 +7868,7 @@ index 9974f86..445aeda 100644
  }
 
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -521,13 +607,34 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
+@@ -521,13 +607,36 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
  }
 
  mod canonical_loader;
@@ -7886,6 +7886,8 @@ index 9974f86..445aeda 100644
  mod main_flow_provider;
  #[cfg(feature = "internal-checker")]
  mod installed_main_flow;
++#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
++mod typed_comptime_delivery;
 +#[cfg(all(test, target_os = "linux", feature = "installed-cache-fixture"))]
 +mod canonical_check_owner;
 +#[cfg(all(test, target_os = "linux", feature = "internal-checker", feature = "installed-cache-fixture"))]
@@ -7903,7 +7905,7 @@ index 9974f86..445aeda 100644
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
 
-@@ -859,6 +966,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +968,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -7933,7 +7935,7 @@ index 9974f86..445aeda 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +996,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +998,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -7946,7 +7948,7 @@ index 9974f86..445aeda 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -941,75 +1075,7 @@ fn persist_fresh_cst(
+@@ -941,75 +1077,7 @@ fn persist_fresh_cst(
      root: &std::path::Path,
      fresh: &wosy_syntax::FreshParseResult,
  ) -> Result<(), String> {
@@ -8023,7 +8025,7 @@ index 9974f86..445aeda 100644
  }
 
  #[cfg(test)]
-@@ -1186,11 +1252,21 @@ fn check_and_publish(
+@@ -1186,11 +1254,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -8048,7 +8050,7 @@ index 9974f86..445aeda 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1276,7 @@ fn check_and_publish(
+@@ -1200,11 +1278,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -8061,7 +8063,7 @@ index 9974f86..445aeda 100644
  }
 
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1217,31 +1289,7 @@ fn publish_configured_check_receipts(
+@@ -1217,31 +1291,7 @@ fn publish_configured_check_receipts(
  }
 
  #[cfg(feature = "internal-checker")]
@@ -8094,7 +8096,7 @@ index 9974f86..445aeda 100644
 
  #[cfg(feature = "internal-checker")]
  fn publish_configured_check_receipts_with_limit(
-@@ -1307,378 +1355,6 @@ fn publish_configured_check_receipts_with_limit(
+@@ -1307,378 +1357,6 @@ fn publish_configured_check_receipts_with_limit(
      Ok(if authored_status != 0 { authored_status } else { u8::from(has_failure) })
  }
 
@@ -8473,7 +8475,7 @@ index 9974f86..445aeda 100644
 
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1472,11 @@ mod routing_observations {
+@@ -1796,6 +1474,11 @@ mod routing_observations {
  mod tests {
      use super::*;
 
@@ -8485,7 +8487,7 @@ index 9974f86..445aeda 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1570,33 @@ mod tests {
+@@ -1889,6 +1572,33 @@ mod tests {
          (project, configuration)
      }
 
@@ -8520,10 +8522,10 @@ index 9974f86..445aeda 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..2426405 100644
+index 17d97ab..b58ef54 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
-@@ -1,36 +1,67 @@
+@@ -1,36 +1,69 @@
  //! Installed one-shot Check custody helper. No project or command-line provider selector.
  use std::process::ExitCode;
 
@@ -8554,6 +8556,8 @@ index 17d97ab..2426405 100644
 +#[cfg(target_os = "linux")]
 +mod retained_build_exchange;
 +#[cfg(target_os = "linux")]
++mod typed_comptime_delivery;
++#[cfg(target_os = "linux")]
 +use wosy_cli::declared_artifact_delivery;
 +
 
@@ -8564,7 +8568,7 @@ index 17d97ab..2426405 100644
          path::PathBuf, process::ExitCode, time::Duration};
 +    #[derive(Clone, Copy, Default, Deserialize)]
 +    #[serde(rename_all = "snake_case")]
-+    enum Operation { #[default] Check, Authored, BuildAuthored, PrepareBuildDelta, ReplayBuildSource, OrdinaryBuilderInputs, DeclaredArtifactInputs }
++    enum Operation { #[default] Check, Authored, BuildAuthored, PrepareBuildDelta, ReplayBuildSource, OrdinaryBuilderInputs, DeclaredArtifactInputs, TypedComptimeInputs }
 +
      #[derive(Deserialize)]
      #[serde(deny_unknown_fields)]
@@ -8598,7 +8602,7 @@ index 17d97ab..2426405 100644
          }
          let own = std::env::current_exe()?;
          let libexec = own.parent().ok_or("missing Check owner installation directory")?;
-@@ -51,7 +82,8 @@ mod linux {
+@@ -51,7 +84,8 @@ mod linux {
          std::io::BufRead::read_until(&mut (&mut reader).take(32769),b'\n',&mut bytes)?;
          if bytes.len() > 32768 { return Err("oversized Check owner request".into()); }
          let request: Request = serde_json::from_slice(&bytes)?;
@@ -8608,7 +8612,7 @@ index 17d97ab..2426405 100644
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +95,126 @@ mod linux {
+@@ -63,10 +97,128 @@ mod linux {
          let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
@@ -8641,7 +8645,7 @@ index 17d97ab..2426405 100644
 +        storage: &wosy_daemon::SourceStorageWorker, graph: &wosy_daemon::SourceStore, mut stream: UnixStream,
 +    ) -> OwnerResult<()> {
 +        use wosy_daemon::BaseCstAdmissionLimits;
-+        if matches!(operation, Operation::DeclaredArtifactInputs) != selected.artifact_byte_budget.is_some() {
++        if matches!(operation, Operation::DeclaredArtifactInputs | Operation::TypedComptimeInputs) != selected.artifact_byte_budget.is_some() {
 +            return Err("artifact output budget does not match the selected Build operation".into());
 +        }
 +        let limits = BaseCstAdmissionLimits {
@@ -8659,6 +8663,8 @@ index 17d97ab..2426405 100644
 +                super::retained_build_exchange::select_ordinary_inputs(root, target, profile, selected, limits, storage, &mut stream).await,
 +            Operation::DeclaredArtifactInputs =>
 +                super::retained_build_exchange::select_declared_inputs(root, target, profile, selected, limits, storage, &mut stream).await,
++            Operation::TypedComptimeInputs =>
++                super::retained_build_exchange::selected_typed_inputs(root, target, profile, selected, limits, storage, &mut stream).await,
 +            Operation::ReplayBuildSource =>
 +                super::retained_build_exchange::replay_complete_base(root, target, selected, graph, &mut stream).await,
 +            _ => Err("unknown retained Build session".into()),
@@ -8705,7 +8711,7 @@ index 17d97ab..2426405 100644
 +                                    &request.root, target, graph, &mut reader, &mut socket,
 +                                ))
 +                            }
-+                            Operation::PrepareBuildDelta | Operation::ReplayBuildSource | Operation::OrdinaryBuilderInputs | Operation::DeclaredArtifactInputs => {
++                            Operation::PrepareBuildDelta | Operation::ReplayBuildSource | Operation::OrdinaryBuilderInputs | Operation::DeclaredArtifactInputs | Operation::TypedComptimeInputs => {
 +                                let (Some(selected), Some(target)) = (request.selected_build, request.target.as_deref())
 +                                    else { continue; };
 +                                if reader.buffer().is_empty() {
@@ -9544,10 +9550,10 @@ index 0000000..0c55802
 +}
 diff --git a/crates/wosy-cli/src/retained_build_exchange.rs b/crates/wosy-cli/src/retained_build_exchange.rs
 new file mode 100644
-index 0000000..1dc8500
+index 0000000..e1e7135
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_build_exchange.rs
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,305 @@
 +//! Drive the existing rooted Build protocols on the one daemon graph.
 +//! This transport never calls an external builder or publishes a client file.
 +use std::{path::Path, time::{Duration, Instant}};
@@ -9646,6 +9652,29 @@ index 0000000..1dc8500
 +    stream.shutdown().await?;
 +    Ok(())
 +
++}
++
++pub(super) async fn selected_typed_inputs(
++    root: &Path, target: &str, profile: &str, activating: SelectedBuildOwner,
++    limits: BaseCstAdmissionLimits, storage: &SourceStorageWorker, stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
++) -> Result<()> {
++    use super::typed_comptime_delivery::{replay_required, serve_typed, Scope};
++    use wosy_daemon::BuildSourceOpening;
++    if profile.is_empty() { return Err("typed program has no selected profile".into()); }
++    let budget = activating.artifact_byte_budget.ok_or("typed program has no selected IR/value budget")?;
++    let selection = selected(root, target, activating.source_root)?;
++    let scope = Scope { root: selection.root, profile: profile.to_owned(), sequence: activating.operation_sequence };
++    let deadline = tokio::time::Instant::now().checked_add(activating.deadline_budget)
++        .ok_or("typed program deadline overflow")?;
++    tokio::time::timeout_at(deadline, async {
++        match storage.open_recoverable_build_diagnostics(selection, None, limits, activating.deadline_budget).await? {
++            BuildSourceOpening::Opened { session, .. } =>
++                serve_typed(stream, &session, scope, limits, budget).await,
++            BuildSourceOpening::ReplayRequired { root } if root == scope.root =>
++                replay_required(stream, scope).await,
++            _ => Err("typed compiler could not acquire the original selected source".into()),
++        }
++    }).await?
 +}
 +
 +/// The daemon projects the entire declared roster from an authenticated
@@ -9832,10 +9861,10 @@ index 0000000..1dc8500
 +}
 diff --git a/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..2dfc8fe
+index 0000000..3d3539e
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,388 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -9891,7 +9920,7 @@ index 0000000..2dfc8fe
 +/// Activate a framed rooted Build operation after verifying the same
 +/// installed companion inode as Parse and Check, without a side process.
 +#[derive(Clone, Copy)]
-+pub(super) enum BuildCommand { PrepareDelta, Replay, Inputs, DeclaredInputs { max_bytes: usize } }
++pub(super) enum BuildCommand { PrepareDelta, Replay, Inputs, DeclaredInputs { max_bytes: usize }, TypedInputs { max_bytes: usize } }
 +
 +pub(super) async fn activate(
 +    owner: File, selected: BuildSourceSelection, profile: &str, lifetime: Duration,
@@ -9929,6 +9958,7 @@ index 0000000..2dfc8fe
 +            BuildCommand::Replay => "replay_build_source",
 +            BuildCommand::Inputs => "ordinary_builder_inputs",
 +            BuildCommand::DeclaredInputs { .. } => "declared_artifact_inputs",
++            BuildCommand::TypedInputs { .. } => "typed_comptime_inputs",
 +        },
 +        version: 9, root: &selected.project, target: Some(&selected.target), profile,
 +        demand: super::CheckDemand { main_flow_only: false, limit: None, dependencies: false },
@@ -9936,7 +9966,7 @@ index 0000000..2dfc8fe
 +        selected_build: Activation {
 +            source_root: selected.root, deadline_budget: lifetime, operation_sequence,
 +            artifact_byte_budget: match mode {
-+                BuildCommand::DeclaredInputs { max_bytes } => Some(max_bytes),
++                BuildCommand::DeclaredInputs { max_bytes } | BuildCommand::TypedInputs { max_bytes } => Some(max_bytes),
 +                _ => None,
 +            },
 +        },
@@ -9954,6 +9984,23 @@ index 0000000..2dfc8fe
 +    channel.set_write_timeout(None)?;
 +    channel.set_nonblocking(true)?;
 +    Ok(tokio::net::UnixStream::from_std(channel)?)
++}
++
++/// Start the exact typed evaluator exchange with the authenticated owner.
++pub(super) async fn typed_inputs<Execute, Execution>(
++    owner: File, selected: BuildSourceSelection, profile: &str, lifetime: Duration, sequence: u64,
++    max_bytes: usize, execute: Execute,
++) -> Result<crate::typed_comptime_delivery::Output>
++where
++    Execute: FnOnce(wosy_daemon::RootedTypedEvaluatorOffer) -> Execution,
++    Execution: Future<Output = Result<wosy_daemon::RootedTypedEvaluatorTerminals>>,
++{
++    let deadline = tokio::time::Instant::now().checked_add(lifetime).ok_or("typed Build deadline overflow")?;
++    let scope = crate::typed_comptime_delivery::Scope { root: selected.root, profile: profile.to_owned(), sequence };
++    tokio::time::timeout_at(deadline, async {
++        let mut wire = activate(owner, selected, profile, lifetime, sequence, BuildCommand::TypedInputs { max_bytes }).await?;
++        crate::typed_comptime_delivery::receive_typed(&mut wire, scope, max_bytes, execute).await
++    }).await?
 +}
 +
 +pub(super) async fn replay_pending(
@@ -11267,6 +11314,366 @@ index fff169d..7c18478 100644
          // An unchanged observation only compares the selected root. An
          // attempt to use or publish canonical bytes must still visit the
          // complete hash-checked closure, regardless of this budget receipt.
+diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
+new file mode 100644
+index 0000000..6ef6450
+--- /dev/null
++++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
+@@ -0,0 +1,354 @@
++//! A selected typed compiler conversation. Framed commitments are received
++//! before acknowledging any raw bodies; a queued frame therefore cannot
++//! accidentally absorb bytes from the next stream phase.
++use std::collections::BTreeSet;
++use serde::{Deserialize, Serialize};
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
++use wosy_daemon::{
++    RootedTypedCompilerOutput, RootedTypedEvaluatorInput, RootedTypedEvaluatorOffer,
++    RootedTypedEvaluatorTerminal, RootedTypedEvaluatorTerminals,
++};
++use wosy_protocol::{encode_session_frame, write_encoded_session_frame, NodeId, SessionFrameReader};
++
++type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
++
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(super) struct Scope {
++    pub root: NodeId,
++    pub profile: String,
++    pub sequence: u64,
++}
++
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Site {
++    site: String,
++    fragment: NodeId,
++    shape: NodeId,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Body {
++    digest: NodeId,
++    length: usize,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Roster {
++    scope: Scope,
++    configuration: NodeId,
++    sites: Vec<(Site, Body)>,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Final {
++    scope: Scope,
++    configuration: NodeId,
++    members: Vec<(String, NodeId, NodeId)>,
++    llvm: Body,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
++enum Opening {
++    Evaluators(Roster),
++    NoSites { scope: Scope },
++    ReplayRequired { scope: Scope },
++}
++
++#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++enum Phase { EvaluatorIr, EvaluatorStdout, FinalLlvm }
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Acknowledgement {
++    scope: Scope,
++    phase: Phase,
++}
++
++pub(super) enum Output {
++    Compiled(RootedTypedCompilerOutput),
++    NoSites,
++    ReplayRequired,
++}
++
++async fn send<W: AsyncWrite + Unpin>(wire: &mut W, frame: &impl Serialize) -> Result<()> {
++    let bytes = encode_session_frame(frame)?;
++    if !write_encoded_session_frame(wire, &bytes, || true).await? {
++        return Err("typed compiler frame was not sent".into());
++    }
++    Ok(())
++}
++
++async fn receive<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(wire: &mut R) -> Result<T> {
++    Ok(SessionFrameReader::default().read(wire).await?.ok_or("typed compiler conversation ended early")?)
++}
++
++async fn expect_ack<W: AsyncRead + Unpin>(wire: &mut W, scope: &Scope, phase: Phase) -> Result<()> {
++    let ack: Acknowledgement = receive(wire).await?;
++    if ack.scope != *scope || ack.phase != phase {
++        return Err("typed compiler acknowledgement differs from its authenticated phase".into());
++    }
++    Ok(())
++}
++
++fn admit_roster(roster: &Roster, scope: &Scope, mut budget: usize) -> Result<()> {
++    if roster.scope != *scope || roster.sites.is_empty() {
++        return Err("typed compiler roster differs from its selected scope".into());
++    }
++    let mut names = BTreeSet::new();
++    for (site, body) in &roster.sites {
++        if site.site.is_empty() || !names.insert(&site.site) || body.length == 0 {
++            return Err("typed compiler roster has an invalid or duplicate site".into());
++        }
++        budget = budget.checked_sub(body.length).ok_or("typed compiler roster exceeds its aggregate budget")?;
++    }
++    Ok(())
++}
++
++async fn body<R: AsyncRead + Unpin>(wire: &mut R, body: &Body, budget: usize) -> Result<Vec<u8>> {
++    if body.length == 0 || body.length > budget {
++        return Err("typed compiler body exceeds its selected budget".into());
++    }
++    let mut bytes = Vec::new();
++    bytes.try_reserve_exact(body.length)?;
++    (&mut *wire).take(u64::try_from(body.length)?).read_to_end(&mut bytes).await?;
++    if bytes.len() != body.length || blake3::hash(&bytes).as_bytes() != &body.digest.0 {
++        return Err("typed compiler body is corrupt or incomplete".into());
++    }
++    Ok(bytes)
++}
++
++async fn end<R: AsyncRead + Unpin>(wire: &mut R) -> Result<()> {
++    let mut byte = [0u8; 1];
++    if wire.read(&mut byte).await? != 0 { return Err("typed compiler sent uncommitted trailing bytes".into()); }
++    Ok(())
++}
++
++pub(super) async fn serve_typed(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), owner: &wosy_daemon::BuildDiagnosticSession<'_>,
++    scope: Scope, limits: wosy_daemon::BaseCstAdmissionLimits, budget: usize,
++) -> Result<()> {
++    let exchange = &mut *wire;
++    let offered_any = std::sync::atomic::AtomicBool::new(false);
++    let offered_flag = &offered_any;
++    let active = scope.clone();
++    let output = owner.run_rooted_typed_comptime(scope.profile.clone(), limits, budget, budget, move |offer| async move {
++        if offer.root != active.root || offer.profile != active.profile {
++            return Err("typed compiler worker left its originating activation".into());
++        }
++        let offered = Roster {
++            scope: active.clone(), configuration: offer.configuration,
++            sites: offer.sites.iter().map(|input| (
++                Site { site: input.site.clone(), fragment: input.fragment, shape: input.shape },
++                Body { digest: input.fragment, length: input.ir.len() },
++            )).collect(),
++        };
++        admit_roster(&offered, &active, budget)?;
++        // Keep the small typed identities for validating the return; no
++        // caller-negotiated reordering or partial selection is allowed.
++        let expected = offered.sites.iter().map(|(site, _)| site.clone()).collect::<Vec<_>>();
++        offered_flag.store(true, std::sync::atomic::Ordering::Relaxed);
++        send(exchange, &Opening::Evaluators(offered)).await?;
++        expect_ack(exchange, &active, Phase::EvaluatorIr).await?;
++        for site in offer.sites { exchange.write_all(&site.ir).await?; }
++        let submitted: Roster = receive(exchange).await?;
++        admit_roster(&submitted, &active, budget)?;
++        if submitted.configuration != offer.configuration
++            || !submitted.sites.iter().map(|(site, _)| site).eq(expected.iter())
++        {
++            return Err("typed terminal commitment names a different evaluator roster".into());
++        }
++        send(exchange, &Acknowledgement { scope: active.clone(), phase: Phase::EvaluatorStdout }).await?;
++        let mut sites = Vec::with_capacity(submitted.sites.len());
++        for (site, terminal) in submitted.sites {
++            sites.push(RootedTypedEvaluatorTerminal {
++                site: site.site, fragment: site.fragment, shape: site.shape, stdout: body(exchange, &terminal, budget).await?,
++            });
++        }
++        Ok(RootedTypedEvaluatorTerminals {
++            root: active.root, configuration: offer.configuration, profile: active.profile, sites,
++        })
++    }).await?;
++    if let Some(compiled) = output {
++        if compiled.root != scope.root || compiled.profile != scope.profile {
++            return Err("compiled typed output differs from its activation".into());
++        }
++        send(wire, &Final {
++            scope: scope.clone(), configuration: compiled.configuration, members: compiled.members,
++            llvm: Body { digest: compiled.digest, length: compiled.llvm.len() },
++        }).await?;
++        expect_ack(wire, &scope, Phase::FinalLlvm).await?;
++        wire.write_all(&compiled.llvm).await?;
++    } else {
++        if offered_any.load(std::sync::atomic::Ordering::Relaxed) {
++            return Err("typed compiler source lease expired before final output".into());
++        }
++        send(wire, &Opening::NoSites { scope }).await?;
++    }
++    wire.shutdown().await?;
++    Ok(())
++}
++
++pub(super) async fn replay_required(wire: &mut (impl AsyncWrite + Unpin), scope: Scope) -> Result<()> {
++    send(wire, &Opening::ReplayRequired { scope }).await?;
++    wire.shutdown().await?;
++    Ok(())
++}
++
++pub(super) async fn receive_typed<W, Execute, Execution>(
++    wire: &mut W, scope: Scope, budget: usize, execute: Execute,
++) -> Result<Output>
++where
++    W: AsyncRead + AsyncWrite + Unpin,
++    Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
++    Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
++{
++    let roster = match receive(wire).await? {
++        Opening::Evaluators(roster) => roster,
++        Opening::NoSites { scope: observed } if observed == scope => { end(wire).await?; return Ok(Output::NoSites); }
++        Opening::ReplayRequired { scope: observed } if observed == scope => { end(wire).await?; return Ok(Output::ReplayRequired); }
++        _ => return Err("typed compiler opening belongs to another activation".into()),
++    };
++    admit_roster(&roster, &scope, budget)?;
++    if roster.sites.iter().any(|(site, ir)| site.fragment != ir.digest) {
++        return Err("typed compiler IR has a different fragment digest".into());
++    }
++    send(wire, &Acknowledgement { scope: scope.clone(), phase: Phase::EvaluatorIr }).await?;
++    let expected = roster.sites.iter().map(|(site, _)| site.clone()).collect::<Vec<_>>();
++    let mut sites = Vec::with_capacity(roster.sites.len());
++    for (site, ir) in roster.sites {
++        sites.push(RootedTypedEvaluatorInput {
++            site: site.site, fragment: site.fragment, shape: site.shape, ir: body(wire, &ir, budget).await?,
++        });
++    }
++    let results = execute(RootedTypedEvaluatorOffer {
++        root: scope.root, profile: scope.profile.clone(), configuration: roster.configuration, sites,
++    }).await?;
++    if results.root != scope.root || results.profile != scope.profile || results.configuration != roster.configuration
++        || results.sites.len() != expected.len()
++    {
++        return Err("local typed tool receipts are outside the selected roster".into());
++    }
++    let terminals = results.sites.iter().zip(&expected).map(|(terminal, site)| {
++        if terminal.site != site.site || terminal.shape != site.shape || terminal.fragment != site.fragment {
++            return Err("local typed tool receipt does not match the selected evaluator");
++        }
++        Ok((site.clone(), Body { digest: NodeId(*blake3::hash(&terminal.stdout).as_bytes()), length: terminal.stdout.len() }))
++    }).collect::<std::result::Result<Vec<_>, _>>()?;
++    let advertisement = Roster { scope: scope.clone(), configuration: roster.configuration, sites: terminals };
++    admit_roster(&advertisement, &scope, budget)?;
++    send(wire, &advertisement).await?;
++    expect_ack(wire, &scope, Phase::EvaluatorStdout).await?;
++    for terminal in results.sites { wire.write_all(&terminal.stdout).await?; }
++    let compiled: Final = receive(wire).await?;
++    let expected_members = advertisement.sites.into_iter().map(|(site, terminal)| (site.site, site.shape, terminal.digest)).collect::<Vec<_>>();
++    if compiled.scope != scope || compiled.configuration != roster.configuration || compiled.members != expected_members
++        || compiled.llvm.length == 0 || compiled.llvm.length > budget
++    {
++        return Err("typed compiler result does not bind the original ordered terminal values".into());
++    }
++    send(wire, &Acknowledgement { scope: scope.clone(), phase: Phase::FinalLlvm }).await?;
++    let llvm = body(wire, &compiled.llvm, budget).await?;
++    end(wire).await?;
++    Ok(Output::Compiled(RootedTypedCompilerOutput {
++        root: scope.root, profile: scope.profile, configuration: roster.configuration,
++        members: compiled.members, digest: compiled.llvm.digest, llvm,
++    }))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn typed_wire_resumes_one_held_compiler_plan_and_verifies_exact_bodies() -> Result<()> {
++        use std::{num::NonZeroUsize, path::PathBuf, sync::Arc};
++        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
++        let root = std::env::temp_dir().join(format!("wosy-typed-wire-{}-{nonce}", std::process::id()));
++        struct Clean(PathBuf);
++        impl Drop for Clean {
++            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
++        }
++        let _clean = Clean(root.clone());
++        std::fs::create_dir_all(root.join("src"))?;
++        std::fs::write(root.join("src/main.w"), "%%start\nu32 value = comptime first {\n7\n};\n%%end\n")?;
++        std::fs::write(root.join("wosy.toml"), r#"
++[package]
++name = "app"
++default_target = "app"
++[comments]
++categories = []
++[builders.fixture]
++command = ["not-run"]
++toolchain_identity = "fixture"
++[runners.fixture]
++command = ["not-run"]
++[targets.app]
++root = "src/main.w"
++[targets.app.artifacts.main]
++artifact = "Main"
++[targets.app.artifacts.main.profiles.dev]
++backend = "llvm"
++output = "wasm-wasip1"
++builder = "fixture"
++run_runner = "fixture"
++[targets.app.profiles.dev]
++main_artifact = "main"
++"#)?;
++        let prepared = wosy_cli::source_preparation::prepare(&root, Some("app"), None)?;
++        let store = Arc::new(wosy_daemon::SourceStore::open(&root.join("graph"), 1 << 20)?);
++        store.publish(prepared.root, &prepared.delta).await?;
++        let one = NonZeroUsize::MIN;
++        let worker = wosy_daemon::SourceStorageWorker::new(store.clone(), tokio::runtime::Handle::current(), one, one, one)?;
++        let published = wosy_protocol::BuildSourceSelection {
++            project: root.to_str().ok_or("fixture project is not UTF-8")?.to_owned(),
++            target: "app".into(), root: prepared.root,
++        };
++        let limits = wosy_daemon::BaseCstAdmissionLimits {
++            records: 100_000, record_bytes: 8 << 20, graph_edges: 100_000,
++            expanded_record_bytes: 8 << 20, cst_occurrences: 100_000, cst_depth: 512, authored_bytes: 1 << 20,
++        };
++        for (sequence, change) in [(7, false), (8, true)] {
++            let owner = worker.open_build_diagnostics(published.clone(), std::time::Duration::from_secs(10)).await?
++                .ok_or("fixture could not open selected source")?;
++            let scope = Scope { root: prepared.root, profile: "dev".into(), sequence };
++            let (mut server, mut client) = tokio::io::duplex(64);
++            let serve = async move { serve_typed(&mut server, &owner, scope.clone(), limits, 256 << 10).await };
++            let client_scope = Scope { root: prepared.root, profile: "dev".into(), sequence };
++            let read = receive_typed(&mut client, client_scope, 256 << 10, |offer| async move {
++                assert_eq!(offer.sites.len(), 1);
++                let input = offer.sites.into_iter().next().unwrap();
++                assert_eq!(input.site, "first");
++                assert_eq!(input.fragment.0, *blake3::hash(&input.ir).as_bytes());
++                Ok(RootedTypedEvaluatorTerminals {
++                    root: offer.root, profile: offer.profile, configuration: offer.configuration,
++                    sites: vec![RootedTypedEvaluatorTerminal {
++                        site: input.site, shape: input.shape, fragment: input.fragment,
++                        stdout: if change { b"7x\n".to_vec() } else { b"7\n".to_vec() },
++                    }],
++                })
++            });
++            let (served, received) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
++                tokio::join!(serve, read)
++            }).await?;
++            if change {
++                assert!(served.is_err() && received.is_err());
++                continue;
++            }
++            served?;
++            let Output::Compiled(out) = received? else { return Err("valid terminal did not compile".into()); };
++            assert_eq!(out.root, prepared.root);
++            assert_eq!(out.digest.0, *blake3::hash(&out.llvm).as_bytes());
++            assert_eq!(out.members[0].2.0, *blake3::hash(b"7\n").as_bytes());
++        }
++        drop(worker);
++        Arc::into_inner(store).ok_or("fixture retained a compiler owner")?.close().await?;
++        Ok(())
++    }
++}
 diff --git a/crates/wosy-cli/tests/dep_sync.rs b/crates/wosy-cli/tests/dep_sync.rs
 index 3e2d216..f9c43b3 100644
 --- a/crates/wosy-cli/tests/dep_sync.rs
