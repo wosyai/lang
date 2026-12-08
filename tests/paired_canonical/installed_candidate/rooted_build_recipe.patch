@@ -12181,10 +12181,33 @@ index 6f302a6..715cabf 100644
                  ObservationError::Source(message) => message,
                  ObservationError::LiveRead(_) | ObservationError::Changed =>
 diff --git a/crates/wosy-cli/src/source_preparation.rs b/crates/wosy-cli/src/source_preparation.rs
-index 264d2e9..ee19111 100644
+index 264d2e9..e26a583 100644
 --- a/crates/wosy-cli/src/source_preparation.rs
 +++ b/crates/wosy-cli/src/source_preparation.rs
-@@ -117,11 +117,83 @@ fn parse_file(
+@@ -48,7 +48,8 @@ pub struct PreparedSources {
+     pub reused: usize,
+ }
+ 
+-fn pack_cst(tree: &CstNode, delta: &mut Delta) -> (NodeId, NodeId) {
++fn pack_cst(tree: &CstNode, omissions: &[wosy_syntax::ByteSpan], delta: &mut Delta) -> (NodeId, NodeId) {
++    let mut ranges = omissions.iter().peekable();
+     // Postorder without recursion or copying the text of every ancestor.
+     let mut stack: Vec<(Vec<NodeId>, Vec<NodeId>)> = Vec::new();
+     for event in tree.preorder_with_tokens() {
+@@ -60,7 +61,11 @@ fn pack_cst(tree: &CstNode, delta: &mut Delta) -> (NodeId, NodeId) {
+                 let id = delta.add(Kind::Token, data, vec![]);
+                 let pair = stack.last_mut().expect("token inside Rowan node");
+                 pair.0.push(id);
+-                if token.kind() != SyntaxKind::TypedComment {
++                let start = u32::from(token.text_range().start());
++                let end = u32::from(token.text_range().end());
++                while ranges.peek().is_some_and(|range| range.end <= start) { ranges.next(); }
++                let omitted_line = ranges.peek().is_some_and(|range| range.start <= start && end <= range.end);
++                if token.kind() != SyntaxKind::TypedComment && !omitted_line {
+                     pair.1.push(id);
+                 }
+             }
+@@ -117,11 +122,87 @@ fn parse_file(
          Some(checked) => checked,
          None => imports_from_cst(&result.canonical_cst().root)?,
      };
@@ -12199,8 +12222,11 @@ index 264d2e9..ee19111 100644
 +    pack_file(metadata, &result.canonical_cst().root, &result.comments, delta)
 +}
 +
-+fn pack_file(metadata: FileMetadata, cst: &CstNode, comments: &[wosy_syntax::TypedComment], delta: &mut Delta) -> FileEntry {
-+    let (authored, executable) = pack_cst(cst, delta);
++fn pack_file(mut metadata: FileMetadata, cst: &CstNode, comments: &[wosy_syntax::TypedComment], delta: &mut Delta) -> FileEntry {
++    if !comments.is_empty() {
++        metadata.annotation_line_omissions = wosy_syntax::standalone_annotation_lines(&cst.text().to_string(), comments);
++    }
++    let (authored, executable) = pack_cst(cst, &metadata.annotation_line_omissions, delta);
 +    let annotation = delta.add(Kind::Annotations, serde_json::to_vec(comments).expect("typed comment serialization"), vec![]);
      let file = delta.add(Kind::File, json(&metadata), vec![authored, executable, annotation]);
 -    Ok((FileEntry { metadata, file, authored, executable, annotation }, fresh))
@@ -12223,6 +12249,7 @@ index 264d2e9..ee19111 100644
 +        revision: NodeId::parse_hex(&cst.source.revision)?,
 +        bytes: cst.root.text().len().into(),
 +        imports: imports_from_cst(&cst.root)?,
++        annotation_line_omissions: Vec::new(),
 +    };
 +    let mut delta = Delta::default();
 +    let file = pack_file(metadata, &cst.root, comments, &mut delta);
@@ -12272,7 +12299,7 @@ index 264d2e9..ee19111 100644
  }
  
  /// The compiler's resolved module graph has already established reachability,
-@@ -215,7 +287,7 @@ impl WatchSelection<'_> {
+@@ -215,7 +296,7 @@ impl WatchSelection<'_> {
                  ComptimeInputKind::Closed => {
                      let profile = input.selected_profile.as_ref().expect("observed selected profile");
                      derive_closed_comptime_fragment(fresh, self.id, input.layout, |name| {
@@ -12281,7 +12308,7 @@ index 264d2e9..ee19111 100644
                      }).map(ObservedComptimePlan::Closed)
                  }
                  ComptimeInputKind::Forwarded => derive_forwarded_pair_startup_comptime_plan(fresh, self.id, input.layout)
-@@ -260,7 +332,7 @@ pub fn prepare_comptime_watches(
+@@ -260,7 +341,7 @@ pub fn prepare_comptime_watches(
      root: &Path, target: &str, profile: &str, owner: &str, id: &str, limits: ComptimeWatchLimits,
  ) -> Result<(PreparedSources, PreparedComptimeWatches), String> {
      let selected = WatchSelection { profile, owner: Some(owner), id, limits, site: None, input: None };
@@ -12290,7 +12317,7 @@ index 264d2e9..ee19111 100644
          Ok((prepared, _, _, Some(ComptimeAttachment::Watches(watches)))) => Ok((prepared, watches)),
          Ok(_) => unreachable!("successful selection produces watch observation"),
          Err(ObservationError::Source(error)) => Err(error),
-@@ -282,7 +354,7 @@ pub fn prepare_closed_comptime_input_facts(
+@@ -282,7 +363,7 @@ pub fn prepare_closed_comptime_input_facts(
              selected_profile: None, observed: None,
          }),
      };
@@ -12299,7 +12326,7 @@ index 264d2e9..ee19111 100644
          Ok((prepared, _, _, Some(ComptimeAttachment::Closed(facts)))) => Ok((prepared, facts)),
          Ok(_) => unreachable!("successful attachment produces closed input facts"),
          Err(ObservationError::Source(error)) => Err(error),
-@@ -328,7 +400,7 @@ fn prepare_startup_comptime_inputs(
+@@ -328,7 +409,7 @@ fn prepare_startup_comptime_inputs(
              kind, layout: scope.evaluator_layout, ir_limit: scope.max_ir_bytes, selected_profile: None, observed: None,
          }),
      };
@@ -12308,7 +12335,7 @@ index 264d2e9..ee19111 100644
          Ok((prepared, _, _, Some(facts))) => Ok((prepared, facts)),
          Ok(_) => unreachable!("successful startup observation produces input facts"),
          Err(ObservationError::Source(error)) => Err(error),
-@@ -340,7 +412,33 @@ fn prepare_startup_comptime_inputs(
+@@ -340,7 +421,33 @@ fn prepare_startup_comptime_inputs(
  pub(crate) fn prepare_with_files(
      root: &Path, target: Option<&str>, base: Option<&Files>,
  ) -> Result<(PreparedSources, Files), String> {
@@ -12343,7 +12370,7 @@ index 264d2e9..ee19111 100644
          Ok((prepared, files, _, _)) => Ok((prepared, files)),
          Err(ObservationError::Source(error)) => Err(error),
          Err(ObservationError::LiveRead(_)) => unreachable!("fresh preparation uses the ordinary reader"),
-@@ -358,7 +456,7 @@ pub(crate) fn verify_live_source(
+@@ -358,7 +465,7 @@ pub(crate) fn verify_live_source(
      root: &Path, target: &str, base: &Files, selected: NodeId, reader: LiveSourceReader,
      observe_builder: bool,
  ) -> Result<Option<LiveSourceVerification>, Box<dyn std::error::Error + Send + Sync>> {
@@ -12352,7 +12379,7 @@ index 264d2e9..ee19111 100644
          Ok((observed, _, builder, _)) if observed.root == selected => Ok(Some(LiveSourceVerification { builder })),
          Ok(_) | Err(ObservationError::Changed) => Ok(None),
          Err(ObservationError::Source(error)) => Err(error.into()),
-@@ -384,6 +482,7 @@ fn prepare_from_observation(
+@@ -384,6 +491,7 @@ fn prepare_from_observation(
      root: &Path, target: Option<&str>, base: Option<&Files>, mut live: Option<LiveSourceReader>,
      builder_source: Option<NodeId>, mut watch: Option<WatchSelection<'_>>,
      wasip1: Option<Wasip1ComptimeInputSelection<'_>>,
@@ -12360,12 +12387,13 @@ index 264d2e9..ee19111 100644
  ) -> Result<(PreparedSources, Files, Option<ObservedBuilderBasis>, Option<ComptimeAttachment>), ObservationError> {
      let check_time = |live: &Option<LiveSourceReader>| {
          live.as_ref().map_or(Ok(()), LiveSourceReader::check_time).map_err(ObservationError::LiveRead)
-@@ -486,15 +585,28 @@ fn prepare_from_observation(
+@@ -486,15 +594,29 @@ fn prepare_from_observation(
              reused += 1;
              old.clone()
          } else if let Some(text) = text {
 -            parsed += 1;
              let metadata = FileMetadata {
++                annotation_line_omissions: Vec::new(),
                  source: source.clone(), revision, policy, imports: Vec::new(), bytes: text.len() as u32,
              };
 -            let (file, fresh) = parse_file(metadata, text, &ctx.comment_categories, &mut delta, singleton, |parsed| {
@@ -12395,7 +12423,7 @@ index 264d2e9..ee19111 100644
          } else {
              return Err(ObservationError::Changed);
          };
-@@ -521,12 +633,18 @@ fn prepare_from_observation(
+@@ -521,12 +643,18 @@ fn prepare_from_observation(
      let artifact_variants = cfg.targets[&target].profiles.keys().filter_map(|profile| {
          let variants: BTreeMap<_, _> = cfg.targets[&target].artifacts.iter().filter_map(|(key, artifact)| {
              artifact.profiles.get(profile).map(|selected| (key.clone(),
@@ -13397,7 +13425,7 @@ index a5174dc..c6c714c 100644
      fn identities_and_tombstones_remain_separate_under_aba_and_failed_selection() {
          let mut db = Connection::open_in_memory().unwrap();
 diff --git a/crates/wosy-cli/src/source_state.rs b/crates/wosy-cli/src/source_state.rs
-index fff169d..94e1ebb 100644
+index fff169d..d9054cd 100644
 --- a/crates/wosy-cli/src/source_state.rs
 +++ b/crates/wosy-cli/src/source_state.rs
 @@ -1,6 +1,6 @@
@@ -13498,7 +13526,13 @@ index fff169d..94e1ebb 100644
          let mut read = StoredNodes::new(&self.db)?;
          let mut metadata = ClientSourceUsage { nodes: 0, encoded_bytes: 0 };
          let (config, entries, encoding) = Self::read_source_header(
-@@ -510,12 +542,12 @@ impl SqliteSourceState {
+@@ -505,17 +537,17 @@ impl SqliteSourceState {
+                 })
+             },
+         )?;
+-        if encoding == CstKindEncoding::FrozenBaseV3 {
++        if encoding != CstKindEncoding::Current {
+             // Never reactivate or copy the old canonical closure. Retain the
              // previous selection until the freshly parsed upload is acked.
              let storage_reads = read.count;
              drop((read, config, entries));
@@ -23115,7 +23149,7 @@ index 0000000..89936a9
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/base_declarations.rs b/crates/wosy-daemon/src/base_declarations.rs
-index 1f659ed..42f7b31 100644
+index 1f659ed..691c9a7 100644
 --- a/crates/wosy-daemon/src/base_declarations.rs
 +++ b/crates/wosy-daemon/src/base_declarations.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{FileKey, Kind, Node, NodeId};
@@ -23149,6 +23183,15 @@ index 1f659ed..42f7b31 100644
  }
  
  struct BoundedDeclarationBytes<'a> {
+@@ -199,7 +205,7 @@ impl SourceStore {
+         let executable = file.executable;
+         let source = file_source(file)?;
+         let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+-        let spans = AuthoredSpanMap::from_comments(&read_comments(&tx, file.annotation)?);
++        let spans = AuthoredSpanMap::from_executable_projection(&read_comments(&tx, file.annotation)?, &file.metadata.annotation_line_omissions);
+         drop(tx);
+         let phases = QueryPhases::direct(self);
+         let image = self.derivation_image();
 @@ -416,13 +422,11 @@ impl SourceStore {
              let destination = self.blob_path(NodeId(*digest.as_bytes()));
              write_blob(&self.blobs, &destination, &bytes)?;
@@ -24481,10 +24524,10 @@ index 0000000..9490f58
 +}
 diff --git b/crates/wosy-daemon/src/command_snapshot.rs b/crates/wosy-daemon/src/command_snapshot.rs
 new file mode 100644
-index 0000000..9edd66d
+index 0000000..544afd4
 --- /dev/null
 +++ b/crates/wosy-daemon/src/command_snapshot.rs
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,366 @@
 +//! Real installed phase results over one source and graph. An unrequested
 +//! phase is a distinct closed node, never a proof, a successful result or
 +//! authority to run the other compiler phase on the caller's behalf.
@@ -24553,7 +24596,7 @@ index 0000000..9edd66d
 +    }
 +
 +    let source = read_verified_node_with(tx, scope.authored, |_| Ok(()))?;
-+    let section = source_preparation_parts(&source).ok_or("invalid semantic Build source structure")?;
++    let section = wosy_protocol::retained_source_preparation_metadata(&source).ok_or("invalid semantic Build source structure")?;
 +    if [section.config, section.executable, section.annotation, section.dependencies]
 +        != [parts.configuration, parts.executable, parts.annotations, parts.dependencies]
 +    { return Err("semantic Build source children do not match authored snapshot".into()); }
@@ -24599,8 +24642,14 @@ index 0000000..9edd66d
 +    if basis.project != scope.project || basis.target != scope.target || basis.profile != scope.profile {
 +        return Err("canonical Check selection belongs to a different workspace, target or profile".into());
 +    }
-+    let owned = source_preparation_parts(source).ok_or("Check has no admitted source structure")?;
-+    let config = super::source_reconciliation::checked_published_source_header(tx, scope.authored)?;
++    let owned = wosy_protocol::retained_source_preparation_metadata(source)
++        .ok_or("Check has no admitted source structure")?;
++    let configuration = read_verified_node_with(tx, owned.config, |_| Ok(()))?;
++    if configuration.kind != Kind::Config { return Err("Check has no admitted configuration node".into()); }
++    let config: wosy_protocol::SourceConfig = serde_json::from_slice(&configuration.data)?;
++    if !owned.matches_config(&config) || config.target != scope.target {
++        return Err("canonical Check source metadata crossed its archived schema or target".into());
++    }
 +    let file = |id| -> Result<wosy_protocol::FileEntry> {
 +        wosy_protocol::FileEntry::from_node(id, read_verified_node_with(tx, id, |_| Ok(()))?)
 +            .map_err(Into::into)
@@ -24646,7 +24695,7 @@ index 0000000..9edd66d
 +        return Err("independent Check snapshot contains a claimed Build result".into());
 +    }
 +    let source = read_verified_node_with(tx, scope.authored, |_| Ok(()))?;
-+    let authored = source_preparation_parts(&source).ok_or("invalid semantic Check source structure")?;
++    let authored = wosy_protocol::retained_source_preparation_metadata(&source).ok_or("invalid semantic Check source structure")?;
 +    if [authored.config, authored.executable, authored.annotation, authored.dependencies]
 +        != [parts.configuration, parts.executable, parts.annotations, parts.dependencies] {
 +        return Err("Check SnapshotRoot source children changed".into());
@@ -25037,10 +25086,10 @@ index 1d49efd..51808ae 100644
  
 diff --git b/crates/wosy-daemon/src/installed_git_scope.rs b/crates/wosy-daemon/src/installed_git_scope.rs
 new file mode 100644
-index 0000000..d76072f
+index 0000000..c2a1f1b
 --- /dev/null
 +++ b/crates/wosy-daemon/src/installed_git_scope.rs
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,470 @@
 +//! Bind a verified installed file subset to the exact selected source lease.
 +use super::{read_verified_node_with, source_proposal::take, BaseCstAdmissionLimits, Result};
 +use std::{collections::{BTreeMap, BTreeSet}, path::Path};
@@ -25232,7 +25281,11 @@ index 0000000..d76072f
 +            let root = read_cst(&tx, *authored)?;
 +            let bytes = u32::from(root.text_range().len());
 +            let imports = wosy_protocol::imports_from_cst(&root)?;
++            let comments = read_comments(&tx, *annotation)?;
++            let annotation_line_omissions = if comments.is_empty() { Vec::new() }
++                else { wosy_syntax::standalone_annotation_lines(&root.text().to_string(), &comments) };
 +            let metadata = wosy_protocol::FileMetadata {
++                annotation_line_omissions,
 +                source: wosy_project::SourceIdentity::new(exact.project.clone(), exact.package.clone(), path),
 +                revision, policy: policy.id(), imports, bytes,
 +            };
@@ -25242,7 +25295,7 @@ index 0000000..d76072f
 +            // read-only path. The client will pack the replayable closure.
 +            return Ok(Some(AuthoredFile { file: Node::id(&node.encode()),
 +                cst: wosy_syntax::CanonicalCstRoot::new(exact.clone(), root),
-+                comments: read_comments(&tx, *annotation)? }));
++                comments }));
 +        }
 +        Ok(None)
 +    }
@@ -25508,7 +25561,7 @@ index 0000000..d76072f
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..ecce053 100644
+index 3398902..07e8c97 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,7 @@ use wosy_syntax::{
@@ -25712,7 +25765,119 @@ index 3398902..ecce053 100644
      }
  }
  
-@@ -939,6 +1001,7 @@ struct ConfiguredSourceView {
+@@ -766,7 +828,7 @@ fn finish_namespace_authority(
+         report.namespace_derived += 1;
+         (id, imports)
+     };
+-    restore_authored_spans(&mut imports, &checked.comments);
++    restore_authored_spans(&mut imports, &checked.comments, &file.metadata.annotation_line_omissions);
+     if imports != file.metadata.imports {
+         return Err("source namespace hints differ from canonical declarations".into());
+     }
+@@ -775,11 +837,11 @@ fn finish_namespace_authority(
+     Ok(())
+ }
+ 
+-fn restore_authored_spans(imports: &mut [Import], comments: &[TypedComment]) {
++fn restore_authored_spans(imports: &mut [Import], comments: &[TypedComment], whole_lines: &[wosy_syntax::ByteSpan]) {
+     if comments.is_empty() || imports.is_empty() {
+         return;
+     }
+-    let authored = AuthoredSpanMap::from_comments(comments);
++    let authored = AuthoredSpanMap::from_executable_projection(comments, whole_lines);
+     for import in imports {
+         let span = authored.project(wosy_syntax::ByteSpan::new(import.span.start, import.span.end));
+         import.span = wosy_project::ByteSpan::new(span.start, span.end);
+@@ -819,6 +881,15 @@ fn validate_file_using(
+         work.file(file.metadata.bytes as usize)?;
+     }
+     let comments: Vec<TypedComment> = serde_json::from_slice(&read(file.annotation, work.as_deref_mut())?.data)?;
++    let omissions = &file.metadata.annotation_line_omissions;
++    if omissions.iter().any(|span| span.start >= span.end || span.end > file.metadata.bytes)
++        || omissions.windows(2).any(|pair| pair[0].end > pair[1].start)
++        || (encoding != CstKindEncoding::Current && !omissions.is_empty())
++    { return Err("invalid authored annotation line omission table".into()); }
++    let mut omitted = omissions.iter().peekable();
++    let mut seen_omitted_comment = false;
++    let mut line_start = 0u32;
++    let mut line_has_code = false;
+     let mut position = 0u32;
+     let mut hasher = blake3::Hasher::new();
+     let mut next_comment = comments.iter();
+@@ -850,7 +921,46 @@ fn validate_file_using(
+                 if !matches!(record.kind, Kind::Syntax | Kind::Token) { return Err("invalid authored CST child".into()); }
+                 let kind = syntax_kind(&record)?;
+                 if !encoding.allows(kind) { return Err("authored syntax kind is outside its parser epoch".into()); }
+-                let projection = if record.kind == Kind::Token && kind == SyntaxKind::TypedComment {
++                let mut omit = false;
++                if record.kind == Kind::Token {
++                    let raw = token_text(&record)?;
++                    let end = position.checked_add(raw.len().try_into()?).ok_or("CST exceeds source position")?;
++                    if let Some(span) = omitted.peek() {
++                        if position < span.end && span.start < end {
++                            if span.start > position || span.end < end || span.start != line_start || line_has_code {
++                                return Err("annotation omission is not an entire standalone source line".into());
++                            }
++                            omit = true;
++                            match kind {
++                                SyntaxKind::Whitespace | SyntaxKind::Indentation if !seen_omitted_comment
++                                    && raw.bytes().all(|b| matches!(b, b' ' | b'\t')) => (),
++                                SyntaxKind::TypedComment if !seen_omitted_comment => seen_omitted_comment = true,
++                                SyntaxKind::LineEnding if seen_omitted_comment && span.end == end
++                                    && matches!(raw, "\n" | "\r" | "\r\n") => (),
++                                _ => return Err("annotation omission would discard executable syntax".into()),
++                            }
++                            if span.end == end {
++                                let terminal_comment = end == file.metadata.bytes && kind == SyntaxKind::TypedComment;
++                                if !seen_omitted_comment || (!terminal_comment && kind != SyntaxKind::LineEnding) {
++                                    return Err("canonical annotation line omission lacks its own line boundary".into());
++                                }
++                                omitted.next();
++                                seen_omitted_comment = false;
++                            }
++                        }
++                    }
++                    if encoding == CstKindEncoding::Current && kind == SyntaxKind::TypedComment
++                        && !line_has_code && !omit {
++                        return Err("standalone typed annotation was not removed from executable source".into());
++                    }
++                    if let Some(offset) = raw.bytes().rposition(|b| matches!(b, b'\r' | b'\n')) {
++                        line_start = position.checked_add((offset + 1).try_into()?).ok_or("CST line position overflow")?;
++                        line_has_code = !raw.as_bytes()[offset + 1..].iter().all(|&b| matches!(b, b' ' | b'\t'));
++                    } else if kind != SyntaxKind::TypedComment {
++                        line_has_code |= !matches!(kind, SyntaxKind::Whitespace | SyntaxKind::Indentation);
++                    }
++                }
++                let projection = if omit || (record.kind == Kind::Token && kind == SyntaxKind::TypedComment) {
+                     None
+                 } else {
+                     Some(projected.next().ok_or("incomplete executable syntax projection")?)
+@@ -887,13 +997,13 @@ fn validate_file_using(
+                 if bounded && end > file.metadata.bytes {
+                     return Err("CST exceeds its admitted authored byte range".into());
+                 }
+-                if projection.is_none() {
++                if kind == SyntaxKind::TypedComment {
+                     let canonical = typed_comment_from_token(text, position, configured)
+                         .ok_or("invalid canonical typed comment token")?;
+                     if next_comment.next() != Some(&canonical) {
+                         return Err("typed comment does not match source provenance".into());
+                     }
+-                } else if projection != Some(id) {
++                } else if projection.is_some_and(|projection| projection != id) {
+                     return Err("executable token differs from authored source".into());
+                 }
+                 if authored_builder.is_some() || (projection.is_some() && executable_builder.is_some()) {
+@@ -910,7 +1020,7 @@ fn validate_file_using(
+         }
+     }
+     if position != file.metadata.bytes || hasher.finalize().as_bytes() != &file.metadata.revision.0
+-        || next_comment.next().is_some()
++        || next_comment.next().is_some() || omitted.next().is_some()
+     {
+         return Err("file observation does not match its authored CST".into());
+     }
+@@ -939,6 +1049,7 @@ struct ConfiguredSourceView {
  }
  
  pub struct AuthoredFile {
@@ -25720,7 +25885,7 @@ index 3398902..ecce053 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1133,7 @@ impl SourceView {
+@@ -1070,6 +1181,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -25728,7 +25893,7 @@ index 3398902..ecce053 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1144,9 @@ mod main_flow_check_wire;
+@@ -1080,5 +1192,9 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
  
  
@@ -26031,8 +26196,21 @@ index 0000000..54649f9
 +    }
 +
 +}
+diff --git a/crates/wosy-daemon/src/prepared_project.rs b/crates/wosy-daemon/src/prepared_project.rs
+index 424dcb0..98aaf10 100644
+--- a/crates/wosy-daemon/src/prepared_project.rs
++++ b/crates/wosy-daemon/src/prepared_project.rs
+@@ -264,7 +264,7 @@ fn project_diagnostics(
+             let spans = match maps.entry(ordinal) {
+                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                 std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+-                    AuthoredSpanMap::from_comments(&read_comments(&tx, module.file.annotation)?)
++                    AuthoredSpanMap::from_executable_projection(&read_comments(&tx, module.file.annotation)?, &module.file.metadata.annotation_line_omissions)
+                 ),
+             };
+             label.span.source = module.source.clone();
 diff --git a/crates/wosy-daemon/src/project_declarations.rs b/crates/wosy-daemon/src/project_declarations.rs
-index df78df5..a89f7ac 100644
+index df78df5..ccd8192 100644
 --- a/crates/wosy-daemon/src/project_declarations.rs
 +++ b/crates/wosy-daemon/src/project_declarations.rs
 @@ -99,7 +99,7 @@ impl ProjectDeclarationsView<'_> {
@@ -26083,8 +26261,19 @@ index df78df5..a89f7ac 100644
      pub(super) fn from_parts(
          entry: &FileKey, modules: BTreeMap<FileKey, NodeId>, mut files: BTreeMap<FileKey, FileEntry>,
          mut module_edges: BTreeMap<FileKey, Vec<NodeId>>,
+@@ -264,8 +290,9 @@ impl SourceStore {
+             let annotations = read_node_with(tx, input.file.annotation, |bytes| work.read(bytes))?;
+             let comments: Vec<TypedComment> = serde_json::from_slice(&annotations.data)?;
+             let declarations = Arc::clone(&bodies[&input.file.executable].1);
++            let spans = AuthoredSpanMap::from_executable_projection(&comments, &input.file.metadata.annotation_line_omissions);
+             let module = projected_module(input, projection.expect("prepared module projection"))?;
+-            Ok(PreparedBaseModule { module, declarations, spans: AuthoredSpanMap::from_comments(&comments) })
++            Ok(PreparedBaseModule { module, declarations, spans })
+         }).collect::<Result<Vec<_>>>()?;
+         Ok(UnpublishedDeclarations {
+             entry_projection, modules, unique_bodies: bodies.len(), declaration_bytes: body_bytes - remaining,
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..1775c74 100644
+index 5c3b482..4bd8638 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
 @@ -73,7 +73,7 @@ impl Drop for PreparedAllocation {
@@ -26096,7 +26285,7 @@ index 5c3b482..1775c74 100644
  pub(super) struct LeaseGrant {
      id: u64,
      pub root: NodeId,
-@@ -207,6 +207,16 @@ pub struct SourceRetentionInventory {
+@@ -207,9 +207,19 @@ pub struct SourceRetentionInventory {
      pub candidate_only: SourceCasInventory,
  }
  
@@ -26112,8 +26301,29 @@ index 5c3b482..1775c74 100644
 +
  struct Mark {
      classes: u8,
-     graph_classes: [u8; 2],
-@@ -404,7 +414,7 @@ fn walk(
+-    graph_classes: [u8; 2],
++    graph_classes: [u8; 3],
+     encoded_bytes: usize,
+     is_projection: bool,
+ }
+@@ -359,6 +369,7 @@ fn walk(
+         let epoch = match origin {
+             WalkOrigin::Graph(CstKindEncoding::Current) => Some(0),
+             WalkOrigin::Graph(CstKindEncoding::FrozenBaseV3) => Some(1),
++            WalkOrigin::Graph(CstKindEncoding::FrozenBaseV5) => Some(2),
+             _ => None,
+         };
+         if matches!(&entry, Entry::Occupied(existing)
+@@ -379,7 +390,7 @@ fn walk(
+                 (root.encoded_bytes, false)
+             }
+             WalkOrigin::Graph(encoding) => {
+-                let archive = encoding == CstKindEncoding::FrozenBaseV3;
++                let archive = encoding != CstKindEncoding::Current;
+                 let image = image.filter(|_| !archive);
+                 let node = if archive { reader.verified(id)? } else { reader.record(id)? };
+                 match node.kind {
+@@ -404,7 +415,7 @@ fn walk(
                              }
                          }
                      }
@@ -26122,7 +26332,25 @@ index 5c3b482..1775c74 100644
                          if archive { return Err("compiler body outside the historical source closure".into()); }
                          if let Some(blob) = base_declarations::cas_digest(&node.data)? {
                              *marks.cas.entry(blob).or_default() |= class;
-@@ -806,6 +816,10 @@ impl SourceStore {
+@@ -423,7 +434,7 @@ fn walk(
+         if matches!(&entry, Entry::Vacant(_) if at_limit) {
+             return Err("source retention plan exceeded node budget".into());
+         }
+-        let mark = entry.or_insert_with(|| Mark { classes: 0, graph_classes: [0; 2], encoded_bytes, is_projection });
++        let mark = entry.or_insert_with(|| Mark { classes: 0, graph_classes: [0; 3], encoded_bytes, is_projection });
+         mark.classes |= class;
+         if let Some(epoch) = epoch { mark.graph_classes[epoch] |= class; }
+     }
+@@ -510,7 +521,7 @@ fn mark_receipts(reader: &mut CensusRead<'_>, image: NodeId, limit: usize, marks
+                 Entry::Occupied(mut mark) => mark.get_mut().classes |= classes,
+                 Entry::Vacant(_) if at_limit => return Err("source retention plan exceeded node budget".into()),
+                 Entry::Vacant(mark) => {
+-                    mark.insert(Mark { classes, graph_classes: [0; 2], encoded_bytes: receipt.encoded_bytes, is_projection: false });
++                    mark.insert(Mark { classes, graph_classes: [0; 3], encoded_bytes: receipt.encoded_bytes, is_projection: false });
+                 }
+             }
+             Ok(())
+@@ -806,6 +817,10 @@ impl SourceStore {
          // No writer for an exact candidate can enter while this guard is
          // live. Both old direct and mirrored pins use the same reservation.
          pins::exclude_named_source_roots(&tx, &scope.project, &mut marker_changes)?;
@@ -26133,7 +26361,7 @@ index 5c3b482..1775c74 100644
          rows(&tx, super::semantic_snapshot::SEMANTIC_ROOTS, |catalog, value| {
              let id = decode_id(&catalog[1..])?;
              if value != id.0 { return Err("incomplete semantic snapshot marker".into()); }
-@@ -837,6 +851,124 @@ impl SourceStore {
+@@ -837,6 +852,124 @@ impl SourceStore {
          }
      }
  
@@ -26258,7 +26486,7 @@ index 5c3b482..1775c74 100644
      /// Conservative, direct fixture inspection. All other published roots are
      /// protected by default. The supplied keep list adds fixture read roots;
      /// direct readers and current process-local session leases are protected
-@@ -853,10 +985,10 @@ impl SourceStore {
+@@ -853,10 +986,10 @@ impl SourceStore {
      pub fn inspect_source_retention(
          &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize,
      ) -> Result<SourceRetentionInventory> {
@@ -26271,7 +26499,7 @@ index 5c3b482..1775c74 100644
              let group = if classes & PROTECTED != 0 { &mut protected } else { &mut candidate_only };
              group.referenced += 1;
              match std::fs::metadata(self.blob_path(digest)) {
-@@ -880,7 +1012,7 @@ impl SourceStore {
+@@ -880,7 +1013,7 @@ impl SourceStore {
  
      fn source_census(
          &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize, withdrawn: bool,
@@ -26280,7 +26508,16 @@ index 5c3b482..1775c74 100644
          // Lease admission and the census cut share one short gate. Reads and
          // filesystem inspection never hold it during graph traversal.
          let (tx, active) = {
-@@ -974,9 +1106,23 @@ impl SourceStore {
+@@ -962,7 +1095,7 @@ impl SourceStore {
+             pinned.insert(selected.authored);
+             if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
+             marks.nodes.insert(id, Mark {
+-                classes: PROTECTED, graph_classes: [0; 2], encoded_bytes: record.encoded_len(), is_projection: false,
++                classes: PROTECTED, graph_classes: [0; 3], encoded_bytes: record.encoded_len(), is_projection: false,
+             });
+             for (id, kind) in [(components.comptime, Kind::SemanticComptime),
+                 (components.build, Kind::SemanticBuild), (components.check, Kind::SemanticCheck)] {
+@@ -974,13 +1107,27 @@ impl SourceStore {
                  }
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
                  let payload = reader.verified(id)?;
@@ -26305,7 +26542,21 @@ index 5c3b482..1775c74 100644
                  if let Some(digest) = super::semantic_snapshot::component_payload_digest(&payload)? {
                      *marks.cas.entry(digest).or_default() |= PROTECTED;
                  }
-@@ -1030,6 +1176,17 @@ impl SourceStore {
+-                marks.nodes.insert(id, Mark { classes: PROTECTED, graph_classes: [0; 2],
++                marks.nodes.insert(id, Mark { classes: PROTECTED, graph_classes: [0; 3],
+                     encoded_bytes: payload.encoded_len(), is_projection: false });
+             }
+             framed_hash(&mut epoch, catalog_key);
+@@ -1019,7 +1166,7 @@ impl SourceStore {
+                             }
+                             attachment.insert(root);
+                             marks.nodes.insert(record, Mark {
+-                                classes: PROTECTED, graph_classes: [0; 2], encoded_bytes, is_projection: false,
++                                classes: PROTECTED, graph_classes: [0; 3], encoded_bytes, is_projection: false,
+                             });
+                         }
+                     }
+@@ -1030,6 +1177,17 @@ impl SourceStore {
              Ok(())
          })?;
  
@@ -26323,7 +26574,7 @@ index 5c3b482..1775c74 100644
          let mut candidates = BTreeSet::new();
          for &root in &nominated {
              let candidate_owner = reader.root_owner(root)?;
-@@ -1041,11 +1198,100 @@ impl SourceStore {
+@@ -1041,11 +1199,100 @@ impl SourceStore {
              }
          }
  
@@ -26424,7 +26675,25 @@ index 5c3b482..1775c74 100644
          // Independently derived Check projections share the owning source's
          // retention class, unless also referenced by a full historical root.
          rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
-@@ -1125,7 +1371,7 @@ impl SourceStore {
+@@ -1065,7 +1312,7 @@ impl SourceStore {
+                 existing.classes |= classes;
+             } else {
+                 if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
+-                marks.nodes.insert(id, Mark { classes, graph_classes: [0; 2],
++                marks.nodes.insert(id, Mark { classes, graph_classes: [0; 3],
+                     encoded_bytes: node.encoded_len(), is_projection: false });
+             }
+             framed_hash(&mut epoch, catalog);
+@@ -1091,7 +1338,7 @@ impl SourceStore {
+                 existing.classes |= classes;
+             } else {
+                 if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
+-                marks.nodes.insert(id, Mark { classes, graph_classes: [0; 2],
++                marks.nodes.insert(id, Mark { classes, graph_classes: [0; 3],
+                     encoded_bytes: node.encoded_len(), is_projection: false });
+             }
+             framed_hash(&mut epoch, catalog);
+@@ -1125,7 +1372,7 @@ impl SourceStore {
                  _ => {}
              }
          }
@@ -26627,7 +26896,7 @@ index 0193c85..4d90568 100644
  pub(super) enum SiteScope {
      AuthoredFile,
 diff --git a/crates/wosy-daemon/src/rooted_llvm.rs b/crates/wosy-daemon/src/rooted_llvm.rs
-index 2f4e297..0a513f7 100644
+index 2f4e297..071ba01 100644
 --- a/crates/wosy-daemon/src/rooted_llvm.rs
 +++ b/crates/wosy-daemon/src/rooted_llvm.rs
 @@ -9,7 +9,7 @@ use super::{
@@ -27300,7 +27569,7 @@ index 2f4e297..0a513f7 100644
              let trees = match (cache_hit, grammar_known) {
                  (true, true) => FileTree::None,
                  (true, false) => FileTree::Authored,
-@@ -615,10 +1011,14 @@ impl SourceStore {
+@@ -615,16 +1011,20 @@ impl SourceStore {
              if !grammar_known {
                  let verification = Instant::now();
                  let Some(present) = verified_authored_comptime(&module.file, &parser.categories, &checked)? else {
@@ -27316,6 +27585,13 @@ index 2f4e297..0a513f7 100644
                  if let Some((_, grammar)) = llvm_memo.as_mut() { grammar.verified(&module.file, present); }
              }
              if cache_hit { continue; }
+             let owner = &owners[ordinal];
+             let selected = if let Some(original) = original_owners.next() {
+-                let previous = authored_sources.insert(owner.clone(), (original, AuthoredSpanMap::from_comments(&checked.comments)));
++                let previous = authored_sources.insert(owner.clone(), (original, AuthoredSpanMap::from_executable_projection(&checked.comments, &module.file.metadata.annotation_line_omissions)));
+                 if stable_symbols && previous.is_some() {
+                     return Err("executable LLVM selected two sources for one module identity".into());
+                 }
 @@ -663,7 +1063,7 @@ impl SourceStore {
              };
              input.push((declarations, bindings));
@@ -27397,7 +27673,7 @@ index 0da7fd3..01df5c1 100644
      }
  }
 diff --git a/crates/wosy-daemon/src/semantic_snapshot.rs b/crates/wosy-daemon/src/semantic_snapshot.rs
-index 58a6831..7d547bf 100644
+index 58a6831..a89366a 100644
 --- a/crates/wosy-daemon/src/semantic_snapshot.rs
 +++ b/crates/wosy-daemon/src/semantic_snapshot.rs
 @@ -160,6 +160,9 @@ struct CheckProjection {
@@ -27838,6 +28114,15 @@ index 58a6831..7d547bf 100644
  }
  
  fn child(tx: &mut Transaction, source: NodeId, kind: Kind, data: Vec<u8>) -> Result<NodeId> {
+@@ -801,7 +1158,7 @@ impl SourceStore {
+             .ok_or("semantic snapshot's authored marker is missing")?;
+         super::check_source_marker(scope.authored, &authored)?;
+         let source = read_verified_node_with(tx, scope.authored, |_| Ok(()))?;
+-        let parts = source_preparation_parts(&source).ok_or("bad semantic snapshot authored record")?;
++        let parts = wosy_protocol::retained_source_preparation_metadata(&source).ok_or("bad semantic snapshot authored record")?;
+         if [parts.config, parts.executable, parts.annotation, parts.dependencies]
+             != [children.configuration, children.executable, children.annotations, children.dependencies] {
+             return Err("semantic snapshot source children differ from its admitted authored graph".into());
 @@ -841,7 +1198,7 @@ pub(super) fn semantic_catalog_row(
      Ok(Some((scope, children)))
  }
@@ -31528,7 +31813,7 @@ index a7c2a89..ee68525 100644
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..d8ed049 100644
+index acc34ef..d7d6222 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
 @@ -7,7 +7,8 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
@@ -31625,7 +31910,62 @@ index acc34ef..d8ed049 100644
          ];
          tags.get(tag.checked_sub(1)? as usize).copied()
      }
-@@ -463,6 +518,11 @@ pub struct InstalledGitSelection {
+@@ -328,6 +383,7 @@ impl SourcePreparationEnvelope {
+ pub enum CstKindEncoding {
+     Current,
+     FrozenBaseV3,
++    FrozenBaseV5,
+ }
+ 
+ impl CstKindEncoding {
+@@ -339,12 +395,14 @@ impl CstKindEncoding {
+         match self {
+             Self::Current => source_preparation_schema(),
+             Self::FrozenBaseV3 => SourceEnvelopeGrammar::FROZEN_BASE_V3.namespace,
++            Self::FrozenBaseV5 => SourceEnvelopeGrammar::FROZEN_BASE_V5.namespace,
+         }
+     }
+ 
+     fn allows_raw(self, raw: u16) -> bool {
+         match self {
+             Self::Current => true,
++            Self::FrozenBaseV5 => raw <= 101,
+             Self::FrozenBaseV3 => raw <= 84, // Last published tag: InvalidTemporaryPlace.
+         }
+     }
+@@ -386,6 +444,16 @@ impl SourceEnvelopeGrammar {
+         kind_encoding: CstKindEncoding::FrozenBaseV3,
+     };
+ 
++    // This image introduced executable omission of standalone annotation
++    // lines. Existing V5 roots are read-only historical source, never an
++    // active parser admission under the new executable projection.
++    const FROZEN_BASE_V5: Self = Self {
++        parser: &[0x0c, 0x44, 0x8a, 0xdd, 0xc0, 0x53, 0x5a, 0x9e, 0x54, 0xdf, 0xf2, 0xa9, 0x4e, 0x39, 0x19, 0x7c, 0xe1, 0x2f, 0x14, 0x03, 0xc5, 0xc3, 0x48, 0xdb, 0xe4, 0x52, 0x7d, 0x2a, 0x94, 0x04, 0x54, 0x95],
++        namespace: &[0xe8, 0xdb, 0x61, 0xf2, 0xdd, 0x04, 0x90, 0xd6, 0x45, 0x26, 0x72, 0x7e, 0xe0, 0x2e, 0x8e, 0xf6, 0x77, 0x43, 0x62, 0xe6, 0x1d, 0x3b, 0x70, 0x71, 0xa4, 0x67, 0x2d, 0x71, 0xa9, 0xf3, 0xad, 0x89],
++        git: &[0x74, 0x05, 0xea, 0xab, 0x68, 0xce, 0xdc, 0x7e, 0x7e, 0xf0, 0x49, 0x7e, 0xde, 0x13, 0x76, 0xbe, 0x02, 0xba, 0x82, 0xd9, 0xba, 0x86, 0x1c, 0x83, 0xb6, 0xe0, 0xff, 0x01, 0x70, 0xea, 0x00, 0x80],
++        kind_encoding: CstKindEncoding::FrozenBaseV5,
++    };
++
+     fn classify(self, data: &[u8]) -> Option<SourcePreparationEnvelope> {
+         if data == self.namespace { Some(SourcePreparationEnvelope::NamespaceAuthority) }
+         else if data == self.git { Some(SourcePreparationEnvelope::InstalledGit) }
+@@ -409,10 +477,11 @@ fn source_preparation_parts_using(
+     node: &Node, current: SourceEnvelopeGrammar, allow_frozen_read: bool,
+ ) -> Option<SourcePreparationParts<'_>> {
+     if node.kind != Kind::SourcePreparation { return None; }
+-    let frozen = SourceEnvelopeGrammar::FROZEN_BASE_V3;
+     let (envelope, grammar) = current.classify(&node.data).map(|envelope| (envelope, current))
+-        .or_else(|| allow_frozen_read.then(|| frozen.classify(&node.data)).flatten()
+-            .map(|envelope| (envelope, frozen)))?;
++        .or_else(|| allow_frozen_read.then(|| [
++            SourceEnvelopeGrammar::FROZEN_BASE_V5, SourceEnvelopeGrammar::FROZEN_BASE_V3,
++        ].into_iter().find_map(|frozen| frozen.classify(&node.data).map(|family| (family, frozen))))
++            .flatten())?;
+     let [config, executable, annotation, dependencies, files @ ..] = node.children.as_slice() else {
+         return None;
+     };
+@@ -463,6 +532,11 @@ pub struct InstalledGitSelection {
  pub struct NamedSourceArtifact {
      pub identity: String,
      pub profile: ArtifactProfile,
@@ -31637,7 +31977,7 @@ index acc34ef..d8ed049 100644
  }
  
  #[derive(Deserialize, Serialize)]
-@@ -475,10 +535,13 @@ pub struct SourceConfig {
+@@ -475,10 +549,13 @@ pub struct SourceConfig {
      pub parser: ParserPolicy,
      #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
      pub profiles: BTreeMap<String, ArtifactProfile>,
@@ -31653,7 +31993,7 @@ index acc34ef..d8ed049 100644
  }
  
  impl SourceConfig {
-@@ -512,6 +575,7 @@ mod source_envelope_tests {
+@@ -512,6 +589,7 @@ mod source_envelope_tests {
              parser: ParserPolicy { schema: NodeId(*parser), categories: vec!["WHY".into()] },
              profiles: BTreeMap::new(),
              artifact_variants: BTreeMap::new(),
@@ -31661,7 +32001,36 @@ index acc34ef..d8ed049 100644
          }
      }
  
-@@ -629,3 +693,18 @@ pub mod main_flow_check;
+@@ -554,6 +632,19 @@ mod source_envelope_tests {
+         assert!(source_preparation_parts(&top(&[0; 32])).is_none());
+     }
+ 
++    #[test]
++    fn frozen_v5_annotation_roots_are_available_only_as_history() {
++        let frozen = SourceEnvelopeGrammar::FROZEN_BASE_V5;
++        let current = SourceEnvelopeGrammar::current();
++        assert_ne!(frozen.parser, current.parser);
++        for schema in [frozen.namespace, frozen.git] {
++            let node = top(schema);
++            assert!(source_preparation_parts(&node).is_none());
++            let archived = retained_source_preparation_metadata(&node).unwrap();
++            assert_eq!(archived.kind_encoding(), CstKindEncoding::FrozenBaseV5);
++        }
++    }
++
+     #[test]
+     fn frozen_local_metadata_is_distinct_from_the_actual_current_epoch() {
+         let current = SourceEnvelopeGrammar::current();
+@@ -600,6 +691,8 @@ pub struct FileMetadata {
+     pub policy: NodeId,
+     pub imports: Vec<Import>,
+     pub bytes: u32,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub annotation_line_omissions: Vec<wosy_syntax::ByteSpan>,
+ }
+ 
+ /// A per-file provenance record; the canonical node IDs stay context-free.
+@@ -629,3 +722,18 @@ pub mod main_flow_check;
  pub mod canonical_check_snapshot;
  
  pub mod canonical_check_value;
@@ -31707,7 +32076,7 @@ index 309892b..7b79731 100644
  parenthesized_primary = ${ parenthesized ~ parenthesized_primary_suffix? }
  parenthesized_primary_suffix = ${ (parenthesized_field_suffix ~ parenthesized_index_suffix?) | parenthesized_index_suffix }
 diff --git a/crates/wosy-syntax/src/lib.rs b/crates/wosy-syntax/src/lib.rs
-index 2c68c0d..05c0c28 100644
+index 2c68c0d..e1b3772 100644
 --- a/crates/wosy-syntax/src/lib.rs
 +++ b/crates/wosy-syntax/src/lib.rs
 @@ -4,6 +4,9 @@ use rowan::{GreenNodeBuilder, Language, SyntaxNode, SyntaxToken};
@@ -31901,7 +32270,7 @@ index 2c68c0d..05c0c28 100644
  #[derive(Clone, Debug)]
  pub struct CanonicalCstRoot {
      pub source: SourceIdentity,
-@@ -457,6 +520,34 @@ pub struct TypedComment {
+@@ -457,6 +520,51 @@ pub struct TypedComment {
      pub valid: bool,
  }
  
@@ -31911,12 +32280,29 @@ index 2c68c0d..05c0c28 100644
 +
 +impl AuthoredSpanMap {
 +    pub fn from_comments(comments: &[TypedComment]) -> Self {
-+        let mut omitted = 0;
-+        Self(comments.iter().map(|comment| {
-+            let boundary = comment.span.start - omitted;
-+            omitted += comment.span.end - comment.span.start;
-+            (boundary, omitted)
-+        }).collect())
++        Self::from_executable_projection(comments, &[])
++    }
++
++    pub fn from_executable_projection(comments: &[TypedComment], whole_lines: &[ByteSpan]) -> Self {
++        let mut lines = whole_lines.iter().copied().peekable();
++        let mut inline = comments.iter().map(|comment| comment.span).filter(|span| {
++            let bound = whole_lines.partition_point(|line| line.end <= span.start);
++            whole_lines.get(bound).is_none_or(|line| line.start > span.start || line.end < span.end)
++        }).peekable();
++        let mut skipped = 0;
++        let mut boundaries = Vec::with_capacity(whole_lines.len() + comments.len());
++        loop {
++            let next = match (lines.peek(), inline.peek()) {
++                (Some(line), Some(comment)) if line.start <= comment.start => lines.next(),
++                (_, Some(_)) => inline.next(),
++                (Some(_), None) => lines.next(),
++                (None, None) => break,
++            }.expect("a source omission was available");
++            let at = next.start - skipped;
++            skipped += next.end - next.start;
++            boundaries.push((at, skipped));
++        }
++        Self(boundaries)
 +    }
 +
 +    pub fn project(&self, span: ByteSpan) -> ByteSpan {
@@ -31936,7 +32322,7 @@ index 2c68c0d..05c0c28 100644
  #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
  pub struct SyntaxError {
      pub span: ByteSpan,
-@@ -936,32 +1027,14 @@ fn collect_comments(
+@@ -936,32 +1044,14 @@ fn collect_comments(
      comments: &mut Vec<TypedComment>,
  ) {
      if pair.as_rule() == Rule::comment {
@@ -31973,7 +32359,7 @@ index 2c68c0d..05c0c28 100644
          return;
      }
      for child in pair.into_inner() {
-@@ -969,6 +1042,46 @@ fn collect_comments(
+@@ -969,6 +1059,46 @@ fn collect_comments(
      }
  }
  
@@ -32020,7 +32406,7 @@ index 2c68c0d..05c0c28 100644
  fn kind(rule: Rule) -> SyntaxKind {
      match rule {
          Rule::source => SyntaxKind::Root,
-@@ -1044,6 +1157,7 @@ fn kind(rule: Rule) -> SyntaxKind {
+@@ -1044,6 +1174,7 @@ fn kind(rule: Rule) -> SyntaxKind {
          Rule::receiver => SyntaxKind::Receiver,
          Rule::output_list => SyntaxKind::OutputList,
          Rule::assignment_targets => SyntaxKind::AssignmentTargets,
@@ -32028,7 +32414,7 @@ index 2c68c0d..05c0c28 100644
          Rule::struct_literal => SyntaxKind::StructLiteral,
          Rule::struct_literal_field => SyntaxKind::StructLiteralField,
          Rule::field_access => SyntaxKind::FieldAccess,
-@@ -1099,6 +1213,61 @@ mod tests {
+@@ -1099,6 +1230,61 @@ mod tests {
      fn identity() -> SourceIdentity {
          SourceIdentity::new("p".into(), "pkg".into(), "src/main.w".into(), "r1".into())
      }
@@ -32090,7 +32476,7 @@ index 2c68c0d..05c0c28 100644
      #[test]
      fn borrowed_snapshot_preserves_pretty_json_bytes() {
          for (text, valid) in [
-@@ -3004,6 +3173,13 @@ mod tests {
+@@ -3004,6 +3190,53 @@ mod tests {
      }
  }
  
@@ -32098,7 +32484,47 @@ index 2c68c0d..05c0c28 100644
 +/// scanner or tree-construction changes (grammar bytes are always included).
 +pub fn base_cst_schema() -> &'static [u8; 32] {
 +    static ID: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-+    ID.get_or_init(|| blake3::derive_key("wosy base CST grammar, scanner, and Rowan encoding v5", include_bytes!("grammar.pest")))
++    ID.get_or_init(|| blake3::derive_key("wosy base CST grammar, scanner, Rowan encoding and typed annotation lines v6", include_bytes!("grammar.pest")))
++}
++
++
++/// A whole-line typed annotation is erased from executable source together
++/// with its indentation and owned line ending. An inline annotation does
++/// not own the separator of preceding executable text. The authored CST
++/// and annotation spans remain untouched for diagnostics and Check.
++pub fn standalone_annotation_lines(text: &str, comments: &[TypedComment]) -> Vec<ByteSpan> {
++    let bytes = text.as_bytes();
++    comments.iter().filter_map(|comment| {
++        let span = comment.span;
++        let start = span.start as usize;
++        let end = span.end as usize;
++        if start >= end || end > bytes.len() { return None; }
++        let prefix = bytes[..start].iter().rposition(|&b| b == b'\r' || b == b'\n').map_or(0, |i| i + 1);
++        if !bytes[prefix..start].iter().all(|&b| b == b' ' || b == b'\t') { return None; }
++        let tail = match bytes.get(end..) {
++            Some([]) => end,
++            Some([b'\r', b'\n', ..]) => end + 2,
++            Some([b'\r' | b'\n', ..]) => end + 1,
++            _ => return None,
++        };
++        Some(ByteSpan::new(prefix.try_into().ok()?, tail.try_into().ok()?))
++    }).collect()
++}
++
++#[cfg(test)]
++#[test]
++fn standalone_annotation_keeps_inline_separator_and_owns_crlf() {
++    let base = "%%start\n    # WHY: standalone\r\ni32 value = 3; # WHY: inline\n%%end\n";
++    let input = SourceIdentity::new("owned".to_owned(), "app".to_owned(), "main.w".to_owned(), "fixture".to_owned());
++    let parsed = parse_with_snapshot(input, base.to_string(), &["WHY".into()]);
++    let actual = standalone_annotation_lines(base, &parsed.result().comments);
++    assert_eq!(parsed.result().comments.len(), 2);
++    assert_eq!(actual.len(), 1);
++    assert_eq!(&base[actual[0].start as usize..actual[0].end as usize], "    # WHY: standalone\r\n");
++    let data = base.find("i32").unwrap() as u32;
++    let width = actual[0].end - actual[0].start;
++    let map = AuthoredSpanMap::from_executable_projection(&parsed.result().comments, &actual);
++    assert_eq!(map.project(ByteSpan::new(data - width, data - width + 3)), ByteSpan::new(data, data + 3));
 +}
 +
  #[cfg(test)]
