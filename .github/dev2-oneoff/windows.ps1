@@ -239,7 +239,7 @@ switch ($Phase) {
     }
     'git-dependency' {
         $consumer = Join-Path $scratch 'git_consumer'
-        $upstream = Join-Path $scratch 'git_upstream'
+        $upstream = Join-Path $consumer 'git_upstream'
         $package = Join-Path $upstream 'packages/lib'
         [void][IO.Directory]::CreateDirectory($consumer)
         [void][IO.Directory]::CreateDirectory((Join-Path $package 'src'))
@@ -262,7 +262,7 @@ switch ($Phase) {
 
         Set-Location $consumer
         Run-Native $wosy @('init')
-        Run-Native $wosy @('dep','add','../git_upstream','--path','packages/lib/wosy.toml')
+        Run-Native $wosy @('dep','add','./git_upstream','--path','packages/lib/wosy.toml')
         $lock = Join-Path $consumer 'wosy.lock'
         if (![IO.File]::ReadAllText($lock).Contains($pinned)) { throw 'Git package revision not locked' }
         $lockHash = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
