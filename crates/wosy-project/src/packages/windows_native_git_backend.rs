@@ -133,7 +133,7 @@ impl<'a> Writer<'a> {
 
     fn adopt(&self, mut staged: Staging, pins: &PackageLock, draft: &mut Draft) -> Result<(String, GitDirectory), String> {
         let label = format!("{GEN_PREFIX}{}", uuid::Uuid::now_v7());
-        let stage = self.directory.detached_private_stage(Path::new(&label)).map_err(git_error)?;
+        let stage = self.directory.detached_private_rename_target(Path::new(&label)).map_err(git_error)?;
         let stage = draft.stage.insert(stage);
         let target = stage.file();
         let receipts = child(target, ".wosy-pins", READ | FILE_ADD_FILE, SHARE, FILE_CREATE, FILE_DIRECTORY_FILE)
@@ -150,7 +150,7 @@ impl<'a> Writer<'a> {
                     return Err("native staging checkout custody changed".into());
                 }
                 drop(candidate);
-                replace_named(&held, target, name)
+                crate::packages::windows_fs::rename_owned_no_replace(&held, target, name)
                     .map_err(|error| format!("cannot move staged native checkout {name}: {error}"))?;
                 drop(held);
                 let moved = generation.directory(Path::new(name))?.ok_or("moved native dependency disappeared")?;

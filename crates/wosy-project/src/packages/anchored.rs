@@ -160,6 +160,16 @@ impl GitDirectory {
     }
 
     #[cfg(windows)]
+    pub(super) fn detached_private_rename_target(&self, name: &Path) -> io::Result<DetachedWindowsStage> {
+        if !self.detached_windows {
+            return Err(io::Error::other("private generation requires detached Windows directory owner"));
+        }
+        one_component(name)?;
+        windows_backend::PrivateStage::create_rename_target(&self.file, name.as_os_str())
+            .map(DetachedWindowsStage)
+    }
+
+    #[cfg(windows)]
     pub(super) fn is_detached_windows(&self) -> bool { self.detached_windows }
 
     #[cfg(windows)]

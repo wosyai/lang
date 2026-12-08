@@ -1,7 +1,7 @@
 //! Held Windows directory/source primitives, not dispatched by GitDirectory yet.
 #![allow(dead_code)]
 use super::*;
-use crate::packages::windows_fs::{OwnedDescriptor, child, child_with_security, remove_owned};
+use crate::packages::windows_fs::{OwnedDescriptor, child, child_with_security, remove_owned, security};
 use std::{ffi::OsString, mem::{offset_of, size_of}, os::windows::{ffi::OsStringExt,
     fs::MetadataExt, io::AsRawHandle}};
 use windows_sys::{
@@ -148,7 +148,18 @@ pub(super) fn checked_held_path(file: &File) -> io::Result<PathBuf> {
 }
 
 #[derive(Debug)]
-pub(super) struct PrivateStage(File);
+pub(super) struct PrivateStage {
+    file: File,
+    retirement: Option<StageRetirement>,
+}
+
+#[derive(Debug)]
+struct StageRetirement {
+    root: File,
+    name: OsString,
+    identity: Vec<u8>,
+    permissions: Vec<u8>,
+}
 
 impl PrivateStage {
     pub(super) fn create(root: &File, name: &std::ffi::OsStr) -> io::Result<Self> {
@@ -157,7 +168,24 @@ impl PrivateStage {
         let file = child_with_security(root, name,
             GENERIC_READ | DELETE | READ_CONTROL | FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE | FILE_READ_ATTRIBUTES,
             SHARE, FILE_CREATE, FILE_DIRECTORY_FILE, Some(&descriptor));
-        file.map(Self)
+        file.map(|file| Self { file, retirement: None })
+    }
+
+    pub(super) fn create_rename_target(root: &File, name: &std::ffi::OsStr) -> io::Result<Self> {
+        let leaf = leaf(name)?;
+        let owner = root.try_clone()?;
+        let descriptor = OwnedDescriptor::from_sddl("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)")?;
+        // NT opens the destination internally without sharing DELETE for a
+        // cross-directory rename. No active handle here requests DELETE; it
+        // still denies delete sharing and uses the usual private descriptor.
+        let file = child_with_security(root, leaf,
+            GENERIC_READ | READ_CONTROL | FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE | FILE_READ_ATTRIBUTES,
+            SHARE, FILE_CREATE, FILE_DIRECTORY_FILE, Some(&descriptor))?;
+        let retirement = StageRetirement {
+            root: owner, name: name.to_owned(),
+            identity: directory_identity(&file)?, permissions: security(&file)?,
+        };
+        Ok(Self { file, retirement: Some(retirement) })
     }
 
     pub(super) fn reopen(root: &File, name: &std::ffi::OsStr, expected: &[u8]) -> io::Result<Self> {
@@ -166,14 +194,26 @@ impl PrivateStage {
         if directory_identity(&file)? != expected {
             return Err(io::Error::other("retired generation directory identity differs"));
         }
-        Ok(Self(file))
+        Ok(Self { file, retirement: None })
     }
 
-    pub(super) fn file(&self) -> &File { &self.0 }
+    pub(super) fn file(&self) -> &File { &self.file }
+
+    fn into_retirement(self) -> io::Result<File> {
+        let Self { file, retirement } = self;
+        let Some(retirement) = retirement else { return Ok(file); };
+        drop(file);
+        let owned = child(&retirement.root, leaf(&retirement.name)?, GENERIC_READ | DELETE,
+            FILE_SHARE_READ, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+        if directory_identity(&owned)? != retirement.identity || security(&owned)? != retirement.permissions {
+            return Err(io::Error::other("private generation identity or permissions changed; retained"));
+        }
+        Ok(owned)
+    }
 
     // Removal is explicit, empty-only, rooted in this owned handle, and never
     // scans a path or recursively deletes data left by a failed operation.
-    pub(super) fn remove_empty(self) -> io::Result<()> { remove_owned(&self.0) }
+    pub(super) fn remove_empty(self) -> io::Result<()> { remove_owned(&self.into_retirement()?) }
 
     /// Dispose of this private stage after all borrowers and child processes
     /// have finished. Each descendant is opened relative to its held parent.
@@ -187,7 +227,7 @@ impl PrivateStage {
             visit_entries(&file, |name| { names.push(name); Ok(()) })?;
             Ok(Frame { file, remaining: names.into_iter() })
         }
-        let mut frames = vec![frame(self.0)?];
+        let mut frames = vec![frame(self.into_retirement()?)?];
         while let Some(parent) = frames.last_mut() {
             let Some(name) = parent.remaining.next() else {
                 let finished = frames.pop().expect("current directory frame");
@@ -402,4 +442,34 @@ fn windows_detached_private_git_fetch_cleans_held_stage() {
     assert!(root.directory(Path::new("private stage")).unwrap().is_none());
     assert_eq!(root.read_text(Path::new("outside")).unwrap().as_deref(), Some("not stage-owned"));
     assert_eq!(run(&source_path, &["rev-parse", "HEAD"]), expected);
+}
+
+#[test]
+fn windows_private_rename_target_adopts_and_retires_exact_directory() {
+    use crate::packages::windows_fs::{open_root_with_access, rename_owned_no_replace};
+    use std::fs;
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    let path = std::env::temp_dir().join(format!("wosy-owned-git-generation-{}", uuid::Uuid::now_v7()));
+    fs::create_dir(&path).unwrap();
+    let scratch = Scratch(path);
+    fs::write(scratch.0.join("unrelated.txt"), b"preserve").unwrap();
+    let root = open_root_with_access(&scratch.0, GENERIC_READ | FILE_ADD_SUBDIRECTORY).unwrap();
+    let source = PrivateStage::create(&root, std::ffi::OsStr::new("source")).unwrap();
+    let target = PrivateStage::create_rename_target(&root, std::ffi::OsStr::new("target")).unwrap();
+    let checkout = child(source.file(), "library", GENERIC_READ | DELETE, SHARE, FILE_CREATE, FILE_DIRECTORY_FILE).unwrap();
+    let retained = directory_identity(&checkout).unwrap();
+    let stage_acl = security(target.file()).unwrap();
+    rename_owned_no_replace(&checkout, target.file(), "library").unwrap();
+    drop(checkout);
+    assert_eq!(security(target.file()).unwrap(), stage_acl);
+    let installed = open_relative(target.file(), Path::new("library")).unwrap();
+    assert_eq!(directory_identity(&installed).unwrap(), retained);
+    drop(installed);
+    source.remove_empty().unwrap();
+    target.remove_tree().unwrap();
+    assert!(!scratch.0.join("target").exists());
+    assert_eq!(fs::read(scratch.0.join("unrelated.txt")).unwrap(), b"preserve");
 }
