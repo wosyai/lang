@@ -402,6 +402,15 @@ pub(in super::super) fn project_to_formals(
         let any=indices.iter().any(|&index|facts[index].basis.iter().any(|(axis,_)|aliases.contains_key(axis)));
         let all=indices.iter().all(|&index|facts[index].basis.iter().all(|(axis,_)|aliases.contains_key(axis)));
         if !any || all {continue;}
+        if let Some(projected)=region.project_two_visible_groups(source,facts,aliases,work)? {
+            for fact in projected {
+                let slots=fact.basis.iter().map(|&(axis,sign)|
+                    aliases.get(&axis).map(|&slot|(child.canonical_axis(slot),sign))).collect::<Option<Vec<_>>>()?;
+                if !attach(child,canonical_fact(slots,fact.domain.as_ref().clone())?,work)? {return None;}
+            }
+            transferred.extend(indices);
+            continue;
+        }
         let (selected,domain)=region.partial_group(source,facts,aliases,work)?;
         let mut retained=Vec::new();
         let mut omitted=Vec::new();
