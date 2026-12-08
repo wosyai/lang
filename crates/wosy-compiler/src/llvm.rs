@@ -259,9 +259,14 @@ struct EmitState<'ctx, 'module> {
     checked_call_owners: BTreeMap<(u32, u32, usize), CheckedCallOwner>,
     indirect_checked_returns: BTreeSet<(u32, u32, usize)>,
     checked_owner_flags: BTreeMap<String, inkwell::values::IntValue<'ctx>>,
+    checked_release_receipts: BTreeMap<String, runtime_array::AllocatorRelease<'ctx>>,
     call_owner_flags: BTreeMap<usize, inkwell::values::IntValue<'ctx>>,
+    call_release_receipts: BTreeMap<usize, runtime_array::AllocatorRelease<'ctx>>,
     return_owner_flags: BTreeMap<usize, inkwell::values::IntValue<'ctx>>,
     return_owner_slots: BTreeMap<usize, PointerValue<'ctx>>,
+    // A constructed aggregate's extractvalue is not the original pointer
+    // SSA instruction. Keep exact producer places for allocator provenance.
+    selected_return_places: HashMap<(StructValue<'ctx>, usize), PointerValue<'ctx>>,
     runtime_array_owners: BTreeMap<String, bool>,
     assignment_array_receipts: HashMap<(u32, u32, usize), bool>,
     assignment_checked_receipts: HashMap<(u32, u32, usize), Option<inkwell::values::IntValue<'ctx>>>,
@@ -2716,6 +2721,14 @@ fn transition_automatic_return_result_binding_initialization(
         _ => (false, None),
     };
     if source {
+        let release = match value {
+            ScalarExpression::Call { .. } => state.call_release_receipts.get(&output),
+            ScalarExpression::Name { name: source, .. } => state.checked_release_receipts.get(source),
+            _ => None,
+        };
+        if let Some(release) = release.copied() {
+            state.checked_release_receipts.insert(name.to_owned(), release);
+        }
         if let Some(owner_flag) = owner_flag {
             state
                 .checked_owner_flags
@@ -2734,6 +2747,7 @@ fn transition_automatic_return_result_binding_initialization(
         if let ScalarExpression::Name { name: source, .. } = value {
             state.automatic_return_result_owners.remove(source);
             state.checked_owner_flags.remove(source);
+            state.checked_release_receipts.remove(source);
         }
     }
     Ok(())
@@ -2796,14 +2810,19 @@ fn release_automatic_return_result_owners<'ctx, 'module>(
         state.builder.position_at_end(free);
         let pointer = address;
         declare_core_runtime(context, state.module);
-        let release = state
-            .module
-            .get_function(CORE_FREE_SYMBOL)
-            .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
-        state
-            .builder
-            .build_call(release, &[pointer.into()], "return_result_release")
-            .map_err(builder_error)?;
+        if let Some(release) = state.checked_release_receipts.remove(&name) {
+            let ScalarType::CheckedReference { inner, .. } = &ty else {
+                return Err("returned receipt has no owning checked shape".into());
+            };
+            owner_receipt::retire_returned_storage(context, state, pointer, inner, release)?;
+        } else {
+            let release = state
+                .module
+                .get_function(CORE_FREE_SYMBOL)
+                .ok_or_else(|| "core free runtime declaration is missing".to_owned())?;
+            state.builder.build_call(release, &[pointer.into()], "return_result_release")
+                .map_err(builder_error)?;
+        }
         state
             .builder
             .build_unconditional_branch(next)
@@ -2957,6 +2976,7 @@ fn insert_function_result_provenance(
 }
 
 mod ownership;
+mod owner_receipt;
 use ownership::{
     binding_receivers, checked_call_owners, dynamic_return_outputs,
     emit_runtime_array_allocation, fresh_return_outputs, function_runtime_array_result_provenance,
@@ -3172,9 +3192,12 @@ fn emit_function<'ctx, 'module>(
         checked_call_owners: checked_call_owners(reference_cfg)?,
         indirect_checked_returns: ownership::indirect_checked_returns(reference_cfg),
         checked_owner_flags: BTreeMap::new(),
+        checked_release_receipts: BTreeMap::new(),
         call_owner_flags: BTreeMap::new(),
+        call_release_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
+        selected_return_places: HashMap::new(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
@@ -3390,9 +3413,12 @@ fn emit_main<'ctx, 'module>(
         checked_call_owners: BTreeMap::new(),
         indirect_checked_returns: BTreeSet::new(),
         checked_owner_flags: BTreeMap::new(),
+        checked_release_receipts: BTreeMap::new(),
         call_owner_flags: BTreeMap::new(),
+        call_release_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
+        selected_return_places: HashMap::new(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
@@ -3571,9 +3597,12 @@ fn emit_project_function<'ctx, 'module>(
         checked_call_owners: checked_call_owners(reference_cfg)?,
         indirect_checked_returns: ownership::indirect_checked_returns(reference_cfg),
         checked_owner_flags: BTreeMap::new(),
+        checked_release_receipts: BTreeMap::new(),
         call_owner_flags: BTreeMap::new(),
+        call_release_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
+        selected_return_places: HashMap::new(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
@@ -3815,9 +3844,12 @@ fn emit_project_main<'ctx, 'module>(
         checked_call_owners: BTreeMap::new(),
         indirect_checked_returns: BTreeSet::new(),
         checked_owner_flags: BTreeMap::new(),
+        checked_release_receipts: BTreeMap::new(),
         call_owner_flags: BTreeMap::new(),
+        call_release_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
+        selected_return_places: HashMap::new(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
@@ -3935,6 +3967,7 @@ fn initialize_project_module<'ctx, 'module>(
     let runtime_array_live = std::mem::take(&mut state.runtime_array_live);
     let automatic_return_result_owners = std::mem::take(&mut state.automatic_return_result_owners);
     let checked_owner_flags = std::mem::take(&mut state.checked_owner_flags);
+    let mut checked_release_receipts = std::mem::take(&mut state.checked_release_receipts);
     let current_globals = std::mem::replace(&mut state.globals, &names.scopes[position].globals);
     let current_unit_values =
         std::mem::replace(&mut state.unit_values, &names.scopes[position].unit_values);
@@ -4071,6 +4104,8 @@ fn initialize_project_module<'ctx, 'module>(
     let mut retained_return_results = automatic_return_result_owners;
     retained_return_results.extend(std::mem::take(&mut state.automatic_return_result_owners));
     state.automatic_return_result_owners = retained_return_results;
+    checked_release_receipts.extend(std::mem::take(&mut state.checked_release_receipts));
+    state.checked_release_receipts = checked_release_receipts;
     state.checked_owner_flags = checked_owner_flags;
     Ok(())
 }
@@ -4194,6 +4229,7 @@ fn emit_block_at<'ctx, 'module>(
     let runtime_array_live = state.runtime_array_live.clone();
     let automatic_return_result_owners = state.automatic_return_result_owners.clone();
     let checked_owner_flags = state.checked_owner_flags.clone();
+    let checked_release_receipts = state.checked_release_receipts.clone();
     let final_start = block.items.len() - block.final_output_values.len();
     for item in &block.items[..final_start] {
         emit_block_item(context, state, item)?;
@@ -4256,6 +4292,7 @@ fn emit_block_at<'ctx, 'module>(
     state.runtime_array_live = runtime_array_live;
     state.automatic_return_result_owners = automatic_return_result_owners;
     state.checked_owner_flags = checked_owner_flags;
+    state.checked_release_receipts = checked_release_receipts;
     Ok(result)
 }
 
@@ -4294,15 +4331,15 @@ fn emit_project_block_at<'ctx, 'module>(
     let runtime_array_live = state.runtime_array_live.clone();
     let automatic_return_result_owners = state.automatic_return_result_owners.clone();
     let checked_owner_flags = state.checked_owner_flags.clone();
+    let checked_release_receipts = state.checked_release_receipts.clone();
     let final_start = block.items.len() - block.final_output_values.len();
     for item in &block.items[..final_start] {
         match item {
         ScalarBlockItem::LocalFunction(declaration) => {
                 closure_cells::emit_declaration(context, state, declaration)?;
             }
-            ScalarBlockItem::LocalBinding(binding) => {
-                let value = emit_project_binding_value(context, state, binding, module, modules)?;
-                store_binding_outputs(context, state, binding, value)?;
+            ScalarBlockItem::LocalBinding(_) => {
+                emit_project_block_item(context, state, item, module, modules)?;
             }
             ScalarBlockItem::Expression(expression) => {
                 if expression::emit_projected_branch_outputs(context, state, expression, 0,
@@ -4373,6 +4410,7 @@ fn emit_project_block_at<'ctx, 'module>(
     state.runtime_array_live = runtime_array_live;
     state.automatic_return_result_owners = automatic_return_result_owners;
     state.checked_owner_flags = checked_owner_flags;
+    state.checked_release_receipts = checked_release_receipts;
     Ok(result)
 }
 
@@ -4526,7 +4564,7 @@ fn emit_final_outputs<'ctx, 'module>(
         transfer_runtime_array_return(state, block, expression, &output.ty);
         transfer_automatic_return_result(state, expression);
     }
-    build_aggregate(context, state, &outputs, values)
+    return_memory::capture_selected_aggregate_places(context, state, &outputs, values)
 }
 
 fn emit_project_final_outputs<'ctx, 'module>(
@@ -4683,7 +4721,7 @@ fn emit_project_final_outputs<'ctx, 'module>(
         transfer_runtime_array_return(state, block, expression, &output.ty);
         transfer_automatic_return_result(state, expression);
     }
-    build_aggregate(context, state, &outputs, values)
+    return_memory::capture_selected_aggregate_places(context, state, &outputs, values)
 }
 
 fn stage_ordered_capture_return<'ctx>(
@@ -4782,7 +4820,7 @@ fn emit_ordered_final_outputs<'ctx, 'module>(
         }
         transfer_automatic_return_result(state, expression);
     }
-    build_aggregate(context, state, outputs, values)
+    return_memory::capture_selected_aggregate_places(context, state, outputs, values)
 }
 
 enum AssignmentDestination<'ctx> {
@@ -6007,7 +6045,7 @@ fn transition_joined_checked_assignment<'ctx, 'module>(
                     (value, owned)
                 } else {
                     let copied =
-                        emit_automatic_return_result(context, state, take_basic(value)?, inner)?;
+                        emit_automatic_return_result(context, state, take_basic(value)?, inner, None)?;
                     (
                         EmitValue::Basic(copied),
                         context.bool_type().const_int(1, false),
@@ -6015,7 +6053,7 @@ fn transition_joined_checked_assignment<'ctx, 'module>(
                 }
             } else {
                 let copied =
-                    emit_automatic_return_result(context, state, take_basic(value)?, inner)?;
+                    emit_automatic_return_result(context, state, take_basic(value)?, inner, None)?;
                 (
                     EmitValue::Basic(copied),
                     context.bool_type().const_int(1, false),
@@ -6656,11 +6694,9 @@ fn emit_block_item<'ctx, 'module>(
                 install_unwritten_raw_local(context, state, binding)?;
                 return Ok(EmitValue::Unit);
             }
-            if let ([receiver], ScalarExpression::StructLiteral { fields, .. }) =
-                (binding.receivers.as_slice(), &binding.value)
-            {
+            if let [receiver] = binding.receivers.as_slice() {
                 if receiver.allocator.is_some() && matches!(receiver.ty, ScalarType::Struct(_)) {
-                    ownership::install_named_record(context, state, receiver, fields,
+                    ownership::install_named_record(context, state, receiver, &binding.value,
                         expression::ExpressionPath::Single, binding.fallible_allocation_span.is_some())?;
                     return Ok(EmitValue::Unit);
                 }
@@ -6695,11 +6731,9 @@ fn emit_project_block_item<'ctx, 'module>(
                 install_unwritten_raw_local(context, state, binding)?;
                 return Ok(EmitValue::Unit);
             }
-            if let ([receiver], ScalarExpression::StructLiteral { fields, .. }) =
-                (binding.receivers.as_slice(), &binding.value)
-            {
+            if let [receiver] = binding.receivers.as_slice() {
                 if receiver.allocator.is_some() && matches!(receiver.ty, ScalarType::Struct(_)) {
-                    ownership::install_named_record(context, state, receiver, fields,
+                    ownership::install_named_record(context, state, receiver, &binding.value,
                         expression::ExpressionPath::Project { module, modules }, binding.fallible_allocation_span.is_some())?;
                     return Ok(EmitValue::Unit);
                 }

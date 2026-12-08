@@ -492,6 +492,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 initial_points: Vec::new(),
                 allocations: BTreeSet::new(),
                 array_receiver_release_candidates: BTreeSet::new(),
+                nominal_qualified_owners: BTreeSet::new(),
                 unwritten_raw_bindings: BTreeSet::new(),
                 fallible_array_declarations: Vec::new(),
                 fallible_array_guards: Vec::new(),
@@ -2463,6 +2464,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 let canonical_null = matches!(identity, Some(PlainNameIdentity::Null));
                 if canonical_null || (identity.is_none() && name == "null")
                 {
+                    if matches!(calls.structure.checked_types.expressions.get(&ordinal),
+                        Some(ScalarType::RawPointer(_)))
+                    {
+                        self.point(CfgPointKind::Evaluate(expression.clone()), span, scope, BTreeSet::new());
+                        return Ok(ReferenceValue::Other);
+                    }
                     let id = self.intern(ReferenceOrigin::Null { span });
                     if self.independent_checked_query && canonical_null {
                         self.checked_result_origins.insert(id);
@@ -4049,9 +4056,12 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             }
                         }
                     }
-                    if binding.is_allocation || (matches!(receiver.ty, ScalarType::Struct(_))
-                        && binding.receivers.first().is_some_and(|authored| authored.allocator.is_some()))
-                    {
+                    let nominal_owner = matches!(receiver.ty, ScalarType::Struct(_))
+                        && binding.receivers.first().is_some_and(|authored| authored.allocator.is_some());
+                    if nominal_owner {
+                        self.cfg.nominal_qualified_owners.insert(id.clone());
+                    }
+                    if binding.is_allocation || nominal_owner {
                         self.cfg.allocations.insert(id.clone());
                     } else if matches!(receiver.ty, ScalarType::RuntimeArray { .. }) {
                         self.cfg.array_receiver_release_candidates.insert(id.clone());
@@ -5531,6 +5541,11 @@ fn transfer_reference_facts(
                 )),
                 _ => None,
             };
+            let release_from_named_result = match &cfg.points[id.0].kind {
+                CfgPointKind::Release { target: ReleaseTarget::Checked { address_point, .. } } =>
+                    matches!(cfg.points[address_point.0].kind, CfgPointKind::Read { .. }),
+                _ => false,
+            };
             let move_pointer = match &cfg.points[id.0].kind {
                 CfgPointKind::MoveThrough { pointer_point, .. }
                 | CfgPointKind::DeferredMoveThrough { pointer_point, .. } => {
@@ -5922,7 +5937,14 @@ fn transfer_reference_facts(
                         }
                     } else {
                         for binding in candidates.iter().map(|candidate| &candidate.place.binding).collect::<BTreeSet<_>>() {
-                            if !cfg.allocations.contains(binding) && !cfg.array_receiver_release_candidates.contains(binding) {
+                            let owned_call_result = release_from_named_result
+                                && matches!(binding.kind, ReferenceBindingKind::CallOutput { .. })
+                                && candidates.iter().filter(|candidate| &candidate.place.binding == binding)
+                                    .all(|candidate| candidate.place.projections.is_empty()
+                                        && matches!(cfg.facts[candidate.origin.0], ReferenceOrigin::Fresh { .. }));
+                            if !cfg.allocations.contains(binding) && !cfg.array_receiver_release_candidates.contains(binding)
+                                && !owned_call_result
+                            {
                                 errors.push(ReferenceAnalysisError::MissingContext {
                                     source_span: address_span.clone(),
                                     reason: ReferenceAnalysisErrorReason::MissingRequiredDereferenceOrigin,
@@ -6353,10 +6375,17 @@ fn transfer_reference_facts(
                     ..
                 } => {
                     let binding = &target.binding;
+                    // This is an assignment into an existing place, not a
+                    // new physical allocation attempt. It does not make an
+                    // unmaterialized backing address valid.
+                    if state.fallible_status.get(binding).is_some_and(|status| *status != Some(true)) {
+                        errors.push(ReferenceAnalysisError::MissingOrigin {
+                            source_span: point.source_span.clone(),
+                            binding_id: binding.clone(),
+                            reason: ReferenceAnalysisErrorReason::FallibleArrayRequiresMaterialization,
+                        });
+                    }
                     if target.projections.is_empty() {
-                        if let Some(status) = state.fallible_status.get_mut(binding) {
-                            *status = Some(true);
-                        }
                         state.bindings.remove(binding);
                         state
                             .projected

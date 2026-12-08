@@ -892,12 +892,14 @@ impl TailConditionalTyping<'_> {
         inference: &mut ScalarInferenceBuilder<'_>,
     ) -> ScalarType {
         if let Some(span) = binding.fallible_allocation_span {
-            if !matches!(binding.receivers.as_slice(), [receiver]
-                if matches!(receiver.ty, ScalarType::RuntimeArray { .. }))
-                || !matches!(&binding.value, ScalarExpression::ArrayLiteral { .. } | ScalarExpression::GeneratedArray { .. })
-            {
+            let valid = matches!(binding.receivers.as_slice(), [receiver] if
+                (matches!(receiver.ty, ScalarType::RuntimeArray { .. }) &&
+                    matches!(&binding.value, ScalarExpression::ArrayLiteral { .. } | ScalarExpression::GeneratedArray { .. })) ||
+                (receiver.allocator.is_some() && matches!(receiver.ty, ScalarType::Struct(_)) &&
+                    matches!(&binding.value, ScalarExpression::StructLiteral { .. })));
+            if !valid {
                 diagnostics.push(self.diagnostic("B0003",
-                    "fallible destination requires one runtime-array initializer", span));
+                    "fallible allocation requires one materializing destination and its initializer", span));
                 return ScalarType::Error;
             }
         }
@@ -1048,8 +1050,7 @@ impl TailConditionalTyping<'_> {
         inference: &mut ScalarInferenceBuilder<'_>,
     ) {
         for receiver in &binding.receivers {
-            let records = matches!(binding.receivers.as_slice(), [_])
-                && matches!(binding.value, ScalarExpression::StructLiteral { .. });
+            let records = matches!(binding.receivers.as_slice(), [_]);
             self.validate_array_allocator_selection(
                 &receiver.ty, records, receiver.allocator.as_ref(), scope, diagnostics, inference,
             );

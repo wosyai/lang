@@ -1347,6 +1347,31 @@ fn emit_core_invalidation<'ctx, 'module>(
         if !matches!(inputs, InvalidationInputs::Free) || arguments.len() != 1 {
             return Err("inconsistent checked core.free inputs".to_owned());
         }
+        if let [ScalarExpression::Name { name, .. }] = arguments {
+            if let Some(owner) = state.automatic_return_result_owners.get(name) {
+                let aggregate = owner.aggregate_type.clone();
+                let (slot, _) = state.storage.get(name).cloned()
+                    .ok_or("checked result release has no owning storage binding")?;
+                let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+                    .ok_or("checked result release outside a function")?;
+                let retire = context.append_basic_block(function, "returned.explicit.release");
+                let resume = context.append_basic_block(function, "returned.explicit.done");
+                let present = state.builder.build_is_not_null(address, "returned_has_address")
+                    .map_err(builder_error)?;
+                let condition = if let Some(owned) = state.checked_owner_flags.get(name).copied() {
+                    state.builder.build_and(present, owned, "returned_has_owner").map_err(builder_error)?
+                } else { present };
+                state.builder.build_conditional_branch(condition, retire, resume).map_err(builder_error)?;
+                state.builder.position_at_end(retire);
+                let release = state.checked_release_receipts.get(name).copied()
+                    .unwrap_or_else(|| owner_receipt::OwnerReceipt::standard(context, condition).release);
+                owner_receipt::retire_returned_storage(context, state, address, &aggregate, release)?;
+                state.builder.build_store(slot, address.get_type().const_null()).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
+                state.builder.position_at_end(resume);
+                return Ok(EmitValue::Unit);
+            }
+        }
         let projected = candidates.iter().filter(|candidate| !candidate.place.projections.is_empty())
             .find_map(|candidate| match memory::qualified_projected_place_type(state, &candidate.place.place, project) {
                 Ok(Some(ty @ ScalarType::RuntimeArray { .. })) => Some(Ok(ty)),
@@ -2928,10 +2953,8 @@ pub(super) fn stage_checked_return_sidecars<'ctx>(
 ) -> Result<BTreeMap<usize, PointerValue<'ctx>>, String> {
     let mut owner_slots = BTreeMap::new();
     for output in owner_outputs {
-        let slot = entry_alloca(
-            state,
-            context.bool_type().into(),
-            &format!("checked_return_owner_{output}"),
+        let slot = owner_receipt::OwnerReceipt::allocate_slot(
+            context, state, &format!("checked_return_owner_{output}"),
         )?;
         arguments.push(slot.into());
         owner_slots.insert(*output, slot);
@@ -2944,20 +2967,13 @@ pub(super) fn publish_checked_return_sidecars<'ctx>(
     state: &mut EmitState<'ctx, '_>,
     owner_slots: BTreeMap<usize, PointerValue<'ctx>>,
 ) -> Result<(), String> {
-    state.call_owner_flags = owner_slots
-        .into_iter()
-        .map(|(output, slot)| {
-            state
-                .builder
-                .build_load(
-                    context.bool_type(),
-                    slot,
-                    &format!("checked_return_owned_{output}"),
-                )
-                .map(|value| (output, value.into_int_value()))
-                .map_err(builder_error)
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    state.call_owner_flags.clear();
+    state.call_release_receipts.clear();
+    for (output, slot) in owner_slots {
+        let receipt = owner_receipt::OwnerReceipt::read(context, state.builder, slot)?;
+        state.call_owner_flags.insert(output, receipt.owned);
+        state.call_release_receipts.insert(output, receipt.release);
+    }
     Ok(())
 }
 

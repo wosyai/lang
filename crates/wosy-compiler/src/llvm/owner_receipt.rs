@@ -1,0 +1,108 @@
+//! Hidden transport for an owning reference result. The address travels in
+//! the existing authored return type; allocation identity's release operation
+//! travels with the authenticated result slot rather than in a global table.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct OwnerReceipt<'ctx> {
+    pub(super) owned: inkwell::values::IntValue<'ctx>,
+    pub(super) release: runtime_array::AllocatorRelease<'ctx>,
+}
+
+fn receipt_type(context: &Context) -> StructType<'_> {
+    let pointer = context.ptr_type(AddressSpace::default());
+    context.struct_type(&[context.bool_type().into(), pointer.into(), pointer.into(), pointer.into()], false)
+}
+
+impl<'ctx> OwnerReceipt<'ctx> {
+    pub(super) fn standard(context: &'ctx Context, owned: inkwell::values::IntValue<'ctx>) -> Self {
+        let null = context.ptr_type(AddressSpace::default()).const_null();
+        Self { owned, release: runtime_array::AllocatorRelease { code: null, environment: null, drop_view: null } }
+    }
+
+    pub(super) fn allocate_slot(
+        context: &'ctx Context, state: &EmitState<'ctx, '_>, name: &str,
+    ) -> Result<PointerValue<'ctx>, String> {
+        let slot = entry_alloca(state, receipt_type(context).into(), name)?;
+        state.builder.build_store(slot, receipt_type(context).const_zero()).map_err(builder_error)?;
+        Ok(slot)
+    }
+
+    pub(super) fn write(
+        self, context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
+    ) -> Result<(), String> {
+        let mut value = receipt_type(context).const_zero();
+        for (position, field) in [
+            self.owned.into(), self.release.code.into(), self.release.environment.into(), self.release.drop_view.into(),
+        ].into_iter().enumerate() {
+            let field: BasicValueEnum<'ctx> = field;
+            value = builder.build_insert_value(value, field, position as u32, "returned_owner")
+                .map_err(builder_error)?.into_struct_value();
+        }
+        builder.build_store(slot, value).map_err(builder_error)?;
+        Ok(())
+    }
+
+    pub(super) fn write_release(
+        context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
+        release: runtime_array::AllocatorRelease<'ctx>,
+    ) -> Result<(), String> {
+        let mut receipt = Self::read(context, builder, slot)?;
+        receipt.release = release;
+        receipt.write(context, builder, slot)
+    }
+
+    pub(super) fn write_owned(
+        context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
+        owned: inkwell::values::IntValue<'ctx>,
+    ) -> Result<(), String> {
+        let mut receipt = Self::read(context, builder, slot)?;
+        receipt.owned = owned;
+        receipt.write(context, builder, slot)
+    }
+
+    pub(super) fn read(
+        context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
+    ) -> Result<Self, String> {
+        let value = builder.build_load(receipt_type(context), slot, "returned_owner_receipt")
+            .map_err(builder_error)?.into_struct_value();
+        let field = |position, name| builder.build_extract_value(value, position, name).map_err(builder_error);
+        Ok(Self {
+            owned: field(0, "returned_is_owned")?.into_int_value(),
+            release: runtime_array::AllocatorRelease {
+                code: field(1, "returned_free_code")?.into_pointer_value(),
+                environment: field(2, "returned_free_view")?.into_pointer_value(),
+                drop_view: field(3, "returned_drop_view")?.into_pointer_value(),
+            },
+        })
+    }
+}
+
+
+pub(super) fn retire_returned_storage<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    address: PointerValue<'ctx>,
+    ty: &ScalarType,
+    release: runtime_array::AllocatorRelease<'ctx>,
+) -> Result<(), String> {
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("returned allocation release outside a function")?;
+    let selected = context.append_basic_block(function, "returned.storage.selected");
+    let standard = context.append_basic_block(function, "returned.storage.standard");
+    let resume = context.append_basic_block(function, "returned.storage.retired");
+    let custom = state.builder.build_is_not_null(release.drop_view, "returned_owns_allocator")
+        .map_err(builder_error)?;
+    state.builder.build_conditional_branch(custom, selected, standard).map_err(builder_error)?;
+    state.builder.position_at_end(selected);
+    runtime_array::drop_inline_owners(context, state, address, ty)?;
+    runtime_array::call_captured_release(context, state, address, release)?;
+    state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
+    state.builder.position_at_end(standard);
+    declare_core_runtime(context, state.module);
+    let routine = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing standard owner retirement")?;
+    state.builder.build_call(routine, &[address.into()], "return_result_release").map_err(builder_error)?;
+    state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
+    state.builder.position_at_end(resume);
+    Ok(())
+}

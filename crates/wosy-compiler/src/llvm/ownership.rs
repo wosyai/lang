@@ -22,6 +22,7 @@ pub(super) fn fresh_return_outputs(
         && projected_return_arms(body).is_some();
     let mut result = BTreeSet::new();
     let mut external_outputs = BTreeSet::new();
+    let mut necessarily_branched = BTreeSet::new();
     let mut projected_returns = BTreeMap::new();
     for point in &reference_cfg.points {
         let CfgPointKind::ReturnOutput {
@@ -67,10 +68,18 @@ pub(super) fn fresh_return_outputs(
         if projected {
             projected_returns.insert(output, (point.id, value_point));
         }
+        let qualified = origins.iter().any(|origin| matches!(&reference_cfg.facts[origin.0],
+            ReferenceOrigin::Fresh { loan, .. }
+                if reference_cfg.nominal_qualified_owners.contains(&loan.origin_place.binding)));
+        if qualified && (projected || body.final_output_values.get(output).is_some_and(|value|
+            return_if_arms(&value.value).is_some()))
+        {
+            necessarily_branched.insert(output);
+        }
     }
     let mixed = result
         .intersection(&external_outputs)
-        .copied()
+        .copied().chain(necessarily_branched)
         .collect::<BTreeSet<_>>();
     let mut branches = BTreeMap::new();
     for output in &mixed {
@@ -229,7 +238,13 @@ pub(super) fn dynamic_return_outputs(
                 ReferenceOrigin::Fresh { allocation, .. } if allocation.function_span == function_span && allocation.source == point.source_span.source));
             let external_fresh = origins.iter().any(|id| matches!(&reference_cfg.facts[id.0],
                 ReferenceOrigin::Fresh { allocation, .. } if allocation.function_span != function_span || allocation.source != point.source_span.source));
-            (fresh && (borrowed || (local && external_fresh))).then_some(output)
+            let carries_selected_allocator = origins.iter().any(|origin| match &reference_cfg.facts[origin.0] {
+                ReferenceOrigin::Fresh { loan, .. } =>
+                    reference_cfg.nominal_qualified_owners.contains(&loan.origin_place.binding)
+                    || matches!(loan.origin_place.binding.kind, ReferenceBindingKind::CallOutput { .. }),
+                _ => false,
+            });
+            (carries_selected_allocator || (fresh && (borrowed || (local && external_fresh)))).then_some(output)
         })
         .collect()
 }
@@ -1389,7 +1404,7 @@ pub(super) fn install_named_record<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     receiver: &crate::ScalarOutputReceiver,
-    fields: &[crate::ScalarStructLiteralField],
+    value: &ScalarExpression,
     path: super::expression::ExpressionPath<'_>,
     fallible: bool,
 ) -> Result<(), String> {
@@ -1397,6 +1412,18 @@ pub(super) fn install_named_record<'ctx, 'module>(
         .ok_or("named record has no checked allocator selection")?;
     let storage = materialize_named_object(context, state, &receiver.ty, selection, fallible)?;
     let live = storage.live_flag(context, state)?;
+    let initialize = |state: &mut EmitState<'ctx, 'module>| -> Result<(), String> {
+        if let ScalarExpression::StructLiteral { fields, .. } = value {
+            return memory::emit_struct_literal_at(context, state, &receiver.ty, fields, path, storage.pointer);
+        }
+        let contents = match path {
+            super::expression::ExpressionPath::Single =>
+                super::emit_typed_expression(context, state, value, &receiver.ty)?,
+            super::expression::ExpressionPath::Project { module, modules } =>
+                super::emit_project_typed_expression(context, state, value, &receiver.ty, module, modules)?,
+        };
+        memory::store_value(context, state, storage.pointer, &receiver.ty, contents)
+    };
     if fallible {
         let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
             .ok_or("record initializer outside a function")?;
@@ -1406,11 +1433,11 @@ pub(super) fn install_named_record<'ctx, 'module>(
             .map_err(builder_error)?.into_int_value();
         state.builder.build_conditional_branch(present, write, resume).map_err(builder_error)?;
         state.builder.position_at_end(write);
-        memory::emit_struct_literal_at(context, state, &receiver.ty, fields, path, storage.pointer)?;
+        initialize(state)?;
         state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
         state.builder.position_at_end(resume);
     } else {
-        memory::emit_struct_literal_at(context, state, &receiver.ty, fields, path, storage.pointer)?;
+        initialize(state)?;
     }
     state.storage.insert_with_token(receiver.name.clone(), (storage.pointer, receiver.ty.clone()),
         Some(receiver.name_span));

@@ -779,6 +779,7 @@ impl Clone for ScalarReferenceCfg {
             initial_points: self.initial_points.clone(),
             allocations: self.allocations.clone(),
             array_receiver_release_candidates: self.array_receiver_release_candidates.clone(),
+            nominal_qualified_owners: self.nominal_qualified_owners.clone(),
             unwritten_raw_bindings: self.unwritten_raw_bindings.clone(),
             fallible_array_declarations: self.fallible_array_declarations.clone(),
             fallible_array_guards: self.fallible_array_guards.clone(),

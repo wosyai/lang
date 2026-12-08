@@ -61,6 +61,16 @@ pub(super) fn record_forwarded_return_owner_at<'ctx>(
         _ => return Ok(()),
     };
     state.return_owner_flags.insert(destination, owner);
+    let release = match expression {
+        ScalarExpression::Call { .. } => state.call_release_receipts.get(&source_output),
+        ScalarExpression::Name { name, .. } => state.checked_release_receipts.get(name),
+        _ => None,
+    };
+    if let Some(release) = release.copied() {
+        owner_receipt::OwnerReceipt::write_release(
+            context, state.builder, state.return_owner_slots[&destination], release,
+        )?;
+    }
     Ok(())
 }
 
@@ -81,8 +91,33 @@ pub(super) fn record_named_branch_return_owners<'ctx>(
         let owner = state.checked_owner_flags.get(name).copied()
             .unwrap_or_else(|| context.bool_type().const_int(1, false));
         state.return_owner_flags.insert(output, owner);
+        if let Some(release) = state.checked_release_receipts.get(name).copied() {
+            owner_receipt::OwnerReceipt::write_release(
+                context, state.builder, state.return_owner_slots[&output], release,
+            )?;
+        }
     }
     Ok(())
+}
+
+pub(super) fn capture_selected_aggregate_places<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    outputs: &crate::ScalarOutputSequence,
+    values: Vec<EmitValue<'ctx>>,
+) -> Result<EmitValue<'ctx>, String> {
+    let selected = values.iter().zip(&outputs.outputs).enumerate().filter_map(|(index, (value, output))| {
+        if !matches!(output.ty, ScalarType::CheckedReference { .. }) { return None; }
+        let EmitValue::Basic(BasicValueEnum::PointerValue(pointer)) = value else { return None; };
+        state.storage.named_object_owners.contains_key(pointer).then_some((index, *pointer))
+    }).collect::<Vec<_>>();
+    let aggregate = build_aggregate(context, state, outputs, values)?;
+    if let EmitValue::Aggregate { value, .. } = &aggregate {
+        for (index, pointer) in selected {
+            state.selected_return_places.insert((*value, index), pointer);
+        }
+    }
+    Ok(aggregate)
 }
 
 pub(super) fn emit_automatic_return_result<'ctx, 'module>(
@@ -90,8 +125,19 @@ pub(super) fn emit_automatic_return_result<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     value: BasicValueEnum<'ctx>,
     aggregate_type: &ScalarType,
+    output: Option<usize>,
 ) -> Result<BasicValueEnum<'ctx>, String> {
     let address = value.into_pointer_value();
+    if let Some((output, (object, live))) = output.zip(state.storage.named_object_owners.get(&address).copied()) {
+        let receipt = state.return_owner_slots.get(&output).copied()
+            .ok_or("selected physical owner has no resolved result receipt")?;
+        owner_receipt::OwnerReceipt::write_release(context, state.builder, receipt, object.release)?;
+        let owned = state.builder.build_load(context.bool_type(), live, "returned_physical_owner")
+            .map_err(builder_error)?.into_int_value();
+        state.return_owner_flags.insert(output, owned);
+        state.builder.build_store(live, context.bool_type().const_zero()).map_err(builder_error)?;
+        return Ok(value);
+    }
     let function = state
         .builder
         .get_insert_block()
@@ -189,10 +235,7 @@ pub(super) fn emit_return<'ctx, 'module>(
             .get(output)
             .copied()
             .ok_or_else(|| format!("mixed return output {output} lacks path-specific owner"))?;
-        state
-            .builder
-            .build_store(*slot, owned)
-            .map_err(builder_error)?;
+        owner_receipt::OwnerReceipt::write_owned(context, state.builder, *slot, owned)?;
     }
     match outputs.outputs.as_slice() {
         [] => {
@@ -239,11 +282,14 @@ pub(super) fn materialize_fresh_return_outputs<'ctx, 'module>(
         let ScalarType::CheckedReference { inner, .. } = &outputs.outputs[0].ty else {
             return Err("fresh return output lacks checked-reference type".to_owned());
         };
+        let output = *state.fresh_return_outputs.iter().next()
+            .ok_or("fresh scalar return has no checked output index")?;
         return Ok(EmitValue::Basic(emit_automatic_return_result(
             context,
             state,
             take_basic(value)?,
             inner,
+            Some(output),
         )?));
     }
     let EmitValue::Aggregate { value, .. } = value else {
@@ -262,7 +308,10 @@ pub(super) fn materialize_fresh_return_outputs<'ctx, 'module>(
                     "fresh return output {index} lacks checked-reference type"
                 ));
             };
-            extracted = emit_automatic_return_result(context, state, extracted, inner)?;
+            if let Some(original) = state.selected_return_places.remove(&(value, index)) {
+                extracted = original.into();
+            }
+            extracted = emit_automatic_return_result(context, state, extracted, inner, Some(index))?;
         }
         values.push(EmitValue::Basic(extracted));
     }
