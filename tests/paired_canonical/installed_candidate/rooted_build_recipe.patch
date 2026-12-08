@@ -6174,12 +6174,121 @@ index ae9c58c..8fadf20 100644
 +budget. Equal IR bodies are charged once and remain reachable while one
 +receipt references them. This count is not a disk-space or process-RSS cap;
 +the policy never deletes the filesystem executable or changes the program.
+diff --git b/crates/wosy-cli/src/installed_image_digest.rs b/crates/wosy-cli/src/installed_image_digest.rs
+new file mode 100644
+index 0000000..f9d3703
+--- /dev/null
++++ b/crates/wosy-cli/src/installed_image_digest.rs
+@@ -0,0 +1,103 @@
++//! Bounded verification memo for already opened regular Linux images.
++//! No path, peer credential, or expected package digest check is replaced.
++use std::{fs::{File, Metadata}, io, os::unix::fs::{FileExt, MetadataExt}, sync::Mutex};
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++struct Stamp {
++    device: u64,
++    inode: u64,
++    size: u64,
++    mode: u32,
++    created_or_changed: (i64, i64),
++    modified: (i64, i64),
++}
++
++impl Stamp {
++    fn read(info: Metadata) -> io::Result<Self> {
++        if !info.is_file() {
++            return Err(io::Error::new(io::ErrorKind::InvalidData, "installed image is not a regular file"));
++        }
++        Ok(Self {
++            device: info.dev(), inode: info.ino(), size: info.len(), mode: info.mode(),
++            created_or_changed: (info.ctime(), info.ctime_nsec()), modified: (info.mtime(), info.mtime_nsec()),
++        })
++    }
++}
++
++pub struct ImageDigest {
++    cached: Mutex<Option<(Stamp, blake3::Hash)>>,
++    #[cfg(test)]
++    observations: std::sync::atomic::AtomicUsize,
++}
++
++impl ImageDigest {
++    pub const fn new() -> Self {
++        Self { cached: Mutex::new(None), #[cfg(test)] observations: std::sync::atomic::AtomicUsize::new(0) }
++    }
++
++    pub fn of_open_image(&self, image: &File) -> io::Result<blake3::Hash> {
++        let mut cached = self.cached.lock().map_err(|_| io::Error::other("installed image verification was interrupted"))?;
++        let before = Stamp::read(image.metadata()?)?;
++        if let Some((known, hash)) = *cached {
++            if known == before && known == Stamp::read(image.metadata()?)? { return Ok(hash); }
++        }
++        let mut bytes = [0; 32 * 1024];
++        let mut hasher = blake3::Hasher::new();
++        let mut at = 0;
++        while at < before.size {
++            let length = (before.size - at).min(bytes.len() as u64) as usize;
++            image.read_exact_at(&mut bytes[..length], at)?;
++            hasher.update(&bytes[..length]);
++            at += length as u64;
++        }
++        if before != Stamp::read(image.metadata()?)? {
++            return Err(io::Error::new(io::ErrorKind::InvalidData, "installed image changed during verification"));
++        }
++        let hash = hasher.finalize();
++        *cached = Some((before, hash));
++        #[cfg(test)]
++        self.observations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        Ok(hash)
++    }
++}
++
++pub fn running_image() -> io::Result<blake3::Hash> {
++    static CURRENT: ImageDigest = ImageDigest::new();
++    CURRENT.of_open_image(&File::open("/proc/self/exe")?)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{fs, io::{Seek, SeekFrom}, sync::atomic::Ordering};
++
++    #[test]
++    fn warm_image_rechecks_authority_and_only_rehashes_a_changed_open_image() -> io::Result<()> {
++        let base = std::env::temp_dir().join(format!("wosy-image-digest-{}", std::process::id()));
++        fs::create_dir(&base)?;
++        struct Clean(std::path::PathBuf);
++        impl Drop for Clean { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
++        let _clean = Clean(base.clone());
++        let path = base.join("image");
++        let old = vec![163; 256 << 10];
++        let revised = vec![164; old.len()];
++        fs::write(&path, &old)?;
++        let cache = ImageDigest::new();
++        let mut opened = File::open(&path)?;
++        opened.seek(SeekFrom::Start(1))?;
++        assert_eq!(cache.of_open_image(&opened)?, blake3::hash(&old));
++        assert_eq!(cache.of_open_image(&opened)?, blake3::hash(&old));
++        assert_eq!(opened.stream_position()?, 1);
++        assert_eq!(cache.observations.load(Ordering::Relaxed), 1);
++        fs::write(&path, &revised)?;
++        fs::File::options().write(true).open(&path)?.set_modified(std::time::UNIX_EPOCH)?;
++        assert_eq!(cache.of_open_image(&opened)?, blake3::hash(&revised));
++        assert_eq!(cache.observations.load(Ordering::Relaxed), 2);
++        let replacement = base.join("replacement");
++        fs::write(&replacement, &old)?;
++        fs::rename(replacement, &path)?;
++        assert_eq!(cache.of_open_image(&File::open(&path)?)?, blake3::hash(&old));
++        assert_eq!(cache.observations.load(Ordering::Relaxed), 3);
++        Ok(())
++    }
++}
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..989f1d4
+index 0000000..6045832
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2067 @@
+@@ -0,0 +1,2065 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6240,7 +6349,7 @@ index 0000000..989f1d4
 +
 +#[cfg(target_os = "linux")]
 +fn open_packaged_owner(digest: &str) -> Result<std::fs::File, String> {
-+    use std::{fs::OpenOptions, io::{Seek, SeekFrom}, os::unix::fs::OpenOptionsExt};
++    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
 +    let error = |why: &str| why.to_owned();
 +    let pin = blake3::Hash::from_hex(digest).map_err(|_| error("invalid packaging digest"))?;
 +    let executable = std::fs::read_link("/proc/self/exe").map_err(|_| error("cannot identify the running Check image"))?;
@@ -6252,14 +6361,14 @@ index 0000000..989f1d4
 +    let prefix = directory.parent().ok_or_else(|| error("invalid installation prefix"))?;
 +    let companion = prefix.join("libexec/wosy-main-flow-owner");
 +    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-+    let mut owner = OpenOptions::new().read(true).custom_flags(flags.bits() as i32)
++    let owner = OpenOptions::new().read(true).custom_flags(flags.bits() as i32)
 +        .open(&companion).map_err(|_| error("cannot open the packaged companion"))?;
 +    let metadata = owner.metadata().map_err(|_| error("cannot inspect the packaged companion"))?;
 +    if !metadata.is_file() { return Err(error("the packaged companion is not a regular file")); }
-+    let owned = blake3::Hasher::new().update_reader(&mut owner)
-+        .map_err(|_| error("cannot hash the packaged companion"))?.finalize();
++    static COMPANION: wosy_cli::installed_image_digest::ImageDigest =
++        wosy_cli::installed_image_digest::ImageDigest::new();
++    let owned = COMPANION.of_open_image(&owner).map_err(|_| error("cannot hash the packaged companion"))?;
 +    if owned != pin { return Err(error("packaged companion digest does not match")); }
-+    owner.seek(SeekFrom::Start(0)).map_err(|_| error("cannot rewind the verified companion"))?;
 +    Ok(owner)
 +}
 +
@@ -6270,8 +6379,7 @@ index 0000000..989f1d4
 +#[cfg(target_os = "linux")]
 +fn run_installed(digest: &str, target: Option<&str>, profile: &str, demand: CheckDemand,
 +    overrides: &wosy_project::ComptimeOverrides) -> Result<u8, String> {
-+    use std::{fs::File,
-+        os::fd::{AsRawFd, OwnedFd}, os::unix::net::UnixStream,
++    use std::{os::fd::{AsRawFd, OwnedFd}, os::unix::net::UnixStream,
 +        path::Path, process::{Command, Stdio}};
 +
 +    #[derive(serde::Serialize)]
@@ -6293,9 +6401,8 @@ index 0000000..989f1d4
 +    let current = std::env::current_dir().map_err(|e| error(&e.to_string()))?;
 +    let root = wosy_project::discover_root(&current).map_err(|e| error(&e))?
 +        .canonicalize().map_err(|e| error(&e.to_string()))?;
-+    let mut running = File::open("/proc/self/exe").map_err(|_| error("cannot open the running Check image"))?;
-+    let provider_blake3 = blake3::Hasher::new().update_reader(&mut running)
-+        .map_err(|_| error("cannot hash the running Check image"))?.finalize().to_hex().to_string();
++    let provider_blake3 = wosy_cli::installed_image_digest::running_image()
++        .map_err(|_| error("cannot hash the running Check image"))?.to_hex().to_string();
 +    let mut typed = Vec::new();
 +    #[cfg(any(feature = "installed-retained-owner", feature = "installed-cache-fixture"))]
 +    if retained_owner_selected() {
@@ -8213,7 +8320,7 @@ index 0000000..989f1d4
 +#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +fn semantic_channel(operation: &str, root: &std::path::Path, target: Option<&str>, profile: &str)
 +    -> Result<(std::os::unix::net::UnixStream, std::time::Duration), Box<dyn std::error::Error + Send + Sync>> {
-+    use std::{fs::File, io::BufReader, path::Path, time::Duration};
++    use std::{io::BufReader, path::Path, time::Duration};
 +    use serde::Serialize;
 +    if !retained_owner_selected() { return Err("cache pinning requires the installed retained compiler daemon".into()); }
 +    #[derive(Serialize)]
@@ -8232,7 +8339,7 @@ index 0000000..989f1d4
 +    let lifetime = Duration::from_secs(12);
 +    wire.set_read_timeout(Some(lifetime))?;
 +    wire.set_write_timeout(Some(lifetime))?;
-+    let provider = blake3::Hasher::new().update_reader(&mut File::open("/proc/self/exe")?)?.finalize();
++    let provider = wosy_cli::installed_image_digest::running_image()?;
 +    wosy_protocol::installed_owner_wire::write_control(&mut wire, &Begin {
 +        operation, version: wosy_protocol::installed_owner_wire::VERSION, root, target, profile,
 +        demand: CheckDemand { main_flow_only: false, limit: None, dependencies: false },
@@ -8380,7 +8487,7 @@ index 0000000..fda738d
 +    }
 +}
 diff --git a/crates/wosy-cli/src/lib.rs b/crates/wosy-cli/src/lib.rs
-index d9d73f3..eb4a455 100644
+index d9d73f3..f600bcc 100644
 --- a/crates/wosy-cli/src/lib.rs
 +++ b/crates/wosy-cli/src/lib.rs
 @@ -1,3 +1,5 @@
@@ -8389,7 +8496,7 @@ index d9d73f3..eb4a455 100644
  pub mod artifact_inputs;
  pub mod comptime_fragment;
  pub mod diagnostic_output;
-@@ -10,3 +12,36 @@ pub mod source_state;
+@@ -10,3 +12,39 @@ pub mod source_state;
  pub mod artifact_reuse;
  
  pub mod local_build_daemon;
@@ -8413,6 +8520,9 @@ index d9d73f3..eb4a455 100644
 +#[cfg(target_os = "linux")]
 +#[doc(hidden)]
 +pub mod daemon_limits;
++#[cfg(target_os = "linux")]
++#[doc(hidden)]
++pub mod installed_image_digest;
 +#[cfg(target_os = "linux")]
 +mod semantic_worktree;
 +
@@ -9943,7 +10053,7 @@ index 9974f86..601602f 100644
      #[cfg(target_os = "linux")]
      fn failed_snapshot_serialization_preserves_existing_publication() {
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..8f394ee 100644
+index 17d97ab..15db4d5 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,69 @@
@@ -10038,14 +10148,20 @@ index 17d97ab..8f394ee 100644
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +93,244 @@ mod linux {
-         let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
+@@ -60,13 +90,249 @@ mod linux {
+         if hash.to_hex().as_str() != request.provider_blake3 {
+             return Err("Check provider pin must be canonical BLAKE3".into());
+         }
+-        let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
++        static PAIRED_PROVIDER: wosy_cli::installed_image_digest::ImageDigest =
++            wosy_cli::installed_image_digest::ImageDigest::new();
++        let actual = PAIRED_PROVIDER.of_open_image(&provider)?;
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
 -        let mut socket=socket;
 +        // The launcher is authenticated above. Typed decisions now belong
 +        // to this executable image; route caches by the actual evaluator.
-+        let evaluator = blake3::Hasher::new().update_reader(&mut File::open("/proc/self/exe")?)?.finalize();
++        let evaluator = wosy_cli::installed_image_digest::running_image()?;
 +        Ok((request, *evaluator.as_bytes(), reader, socket))
 +    }
 +
@@ -11084,12 +11200,11 @@ index 0000000..bc4b17b
 +}
 diff --git b/crates/wosy-cli/src/retained_authored_client.rs b/crates/wosy-cli/src/retained_authored_client.rs
 new file mode 100644
-index 0000000..6337094
+index 0000000..4e48079
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_authored_client.rs
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,147 @@
 +use std::{
-+    fs::File,
 +    io::{BufRead, BufReader},
 +    os::unix::net::UnixStream,
 +    path::{Path, PathBuf},
@@ -11159,8 +11274,7 @@ index 0000000..6337094
 +    let owner = super::open_packaged_owner(pin)?;
 +    let mut channel = super::retained_daemon_client::connect(&owner).map_err(|e|e.to_string())?;
 +    let mut input = BufReader::new(channel.try_clone().map_err(|e|e.to_string())?);
-+    let mut current = File::open("/proc/self/exe").map_err(|e|e.to_string())?;
-+    let image = blake3::Hasher::new().update_reader(&mut current).map_err(|e|e.to_string())?.finalize();
++    let image = wosy_cli::installed_image_digest::running_image().map_err(|e|e.to_string())?;
 +    wosy_protocol::installed_owner_wire::write_control(&mut channel, &Begin {
 +        operation, version: wosy_protocol::installed_owner_wire::VERSION, root, target, profile: "",
 +        demand: super::CheckDemand { main_flow_only: false, limit: None, dependencies: false },
@@ -11596,10 +11710,10 @@ index 0000000..3d7a8ce
 +}
 diff --git b/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..98d6ea7
+index 0000000..2e11fff
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,580 @@
+@@ -0,0 +1,579 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -11687,8 +11801,7 @@ index 0000000..98d6ea7
 +    let mut channel = super::retained_daemon_client::connect(&owner)?;
 +    channel.set_read_timeout(Some(lifetime))?;
 +    channel.set_write_timeout(Some(lifetime))?;
-+    let mut image = File::open("/proc/self/exe")?;
-+    let provider_blake3 = blake3::Hasher::new().update_reader(&mut image)?.finalize().to_hex().to_string();
++    let provider_blake3 = wosy_cli::installed_image_digest::running_image()?.to_hex().to_string();
 +    wosy_protocol::installed_owner_wire::write_control(&mut channel, &Begin {
 +        operation: match mode {
 +            BuildCommand::PrepareDelta => "prepare_build_delta",

@@ -350,3 +350,9 @@ into one verified canonical tree rather than allocating a second vector of all
 token strings. Transport reads and hashes complete bounded chunks. The fixture
 checks a 512 KiB exact CST, malformed event sequences, corrupted seals, and
 Native64/WASIp1 configured Check, including mixed-target dependencies.
+
+Every command still authenticates the connected process and exact installed
+image. The daemon and client now reuse a bounded BLAKE3 receipt for the same
+already-open, unchanged Linux executable, avoiding repeated full-image
+reads within the lifetime of that process. The exact test checks rehashing
+after editing or replacing the file and preservation of the open-file offset.
