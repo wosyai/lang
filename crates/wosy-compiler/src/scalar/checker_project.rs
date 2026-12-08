@@ -7915,9 +7915,11 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                                 source:declaration_source,declaration_span,concrete:ConcreteCallSelection::Declaration,
                             }=&site.target else {return Err(ProjectCheck::Unsupported);};
                             let (target,owner,_,callee)=self.validated_direct_body(&body.structure,occurrence,declaration_source,*declaration_span)?;
-                            if &owner.source!=source && !active_collection.is_some_and(|ordered|
-                                completed_namespace_owner(source,&owner.source,target.0,ordered.visits))
-                            {return Err(ProjectCheck::Unsupported);}
+                            if !ordinary_factory::closed(callee) {return Err(ProjectCheck::Unsupported);}
+                            if &owner.source!=source && !active_collection.is_some_and(|ordered| {
+                                self.project.modules.iter().find(|module|&module.source==source)
+                                    .is_some_and(|caller|completed_factory_provider(caller,owner,target.0,ordered.visits))
+                            }) {return Err(ProjectCheck::Unsupported);}
                             frame.cursor.apply_returned_local_callable(body,callee,call,target).ok_or(ProjectCheck::Unsupported)?;
                             self.note_reached(target);
                             continue;
@@ -19845,7 +19847,10 @@ fn symbolic_history_call_target(
     let (owner, item) = *body.structure.checker_direct_targets.get(&site)?;
     if body.structure.checker_returned_callable_bindings.values().any(|(_,call,_)|*call==site) {
         if (owner,item)==(module,caller) || !ordinary_factory::closed(calls.function_body(owner,item,None)?) {return None;}
-        return authenticate_prepared_direct_edge(project,calls,module,body,site,signature);
+        let caller=project.modules.get(module)?;
+        let provider=project.modules.get(owner)?;
+        if caller.source!=provider.source && !declares_factory_provider(caller,provider) {return None;}
+        return authenticate_checked_direct_edge(project,calls,body,site,signature);
     }
     if body.structure.checker_returned_array_bindings.values().any(|(_,call,_)| *call==site) {
         if (owner,item)==(module,caller) || !super::checker_flow::projected_array_result::closed_readonly_array_provider(
@@ -19882,12 +19887,22 @@ fn authenticate_prepared_direct_edge(
     project: &ScalarProject, calls: &ProjectCallSiteResults, module: usize,
     body: &FunctionCallSites, site: OccurrenceOrdinal, signature: &CheckedCallSignature,
 ) -> Option<PreparedCallable> {
-    let (owner,item) = *body.structure.checker_direct_targets.get(&site)?;
+    let (owner,_) = *body.structure.checker_direct_targets.get(&site)?;
     let source = project.modules.get(owner)?;
     let caller_source = &project.modules.get(module)?.source;
     if source.source.project != caller_source.project || source.source.package != caller_source.package {
         return None;
     }
+    authenticate_checked_direct_edge(project,calls,body,site,signature)
+}
+
+#[cfg(feature = "internal-checker")]
+fn authenticate_checked_direct_edge(
+    project:&ScalarProject,calls:&ProjectCallSiteResults,
+    body:&FunctionCallSites,site:OccurrenceOrdinal,signature:&CheckedCallSignature,
+)->Option<PreparedCallable> {
+    let (owner,item)=*body.structure.checker_direct_targets.get(&site)?;
+    let source=project.modules.get(owner)?;
     let ScalarItem::Function(function) = source.items.get(item)? else { return None; };
     let ResolvedCallTarget::ModuleCallable { source: target_source, declaration_span, concrete: ConcreteCallSelection::Declaration }
         = &body.resolved_call_site(site)?.target else { return None; };
@@ -20085,6 +20100,21 @@ fn closed_pruned_projected_unit_guard(
                 (namespace == root.0 || (frame.checker_pure_calling_frame()
                     && closed_independent_boolean_root(frame))))
         })
+}
+
+#[cfg(feature = "internal-checker")]
+fn declares_factory_provider(caller:&ScalarModule,provider:&ScalarModule)->bool {
+    caller.namespace_bindings.iter().any(|module|module.target==provider.source)
+}
+
+/// This transport admits only a reached namespace's original typed factory.
+/// It does not make an unrelated dependency declaration a root.
+#[cfg(feature = "internal-checker")]
+fn completed_factory_provider(
+    caller:&ScalarModule,provider:&ScalarModule,ordinal:usize,visits:Option<&[InitializationVisit]>,
+)->bool {
+    declares_factory_provider(caller,provider)
+        && visits.and_then(|visits|visits.get(ordinal))==Some(&InitializationVisit::Completed)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -20351,6 +20381,12 @@ impl ClosedAuthoredHistories<'_> {
                 }
                 let child = symbolic_history_call_target(self.project, self.calls, parent.0, parent.1, body, site, signature)?;
                 if child.0 != parent.0 && !completed_history_namespace(self.project, parent.0, child.0, self.visits) {
+                    if body.structure.checker_returned_callable_bindings.values().any(|(_,call,_)|*call==site) {
+                        let caller=self.project.modules.get(parent.0)?;
+                        let provider=self.project.modules.get(child.0)?;
+                        if !completed_factory_provider(caller,provider,child.0,Some(self.visits)) {return None;}
+                        return Some(FiniteHistoryCall::Direct(child));
+                    }
                     // An exact projected scalar plan can follow stateless declared
                     // helpers without ever materializing the provider frame.
                     let callee = self.calls.function_body(child.0, child.1, None)?;

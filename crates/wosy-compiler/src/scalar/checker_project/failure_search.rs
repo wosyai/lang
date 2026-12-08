@@ -286,8 +286,14 @@ impl StartUpSearch {
             let provider_at = |owner, range| -> Option<SourceSpan> {
                 let module: &super::ScalarModule = modules.get(owner)?;
                 let source = &module.source;
-                if source.project != root.project || source.package != root.package
-                    || source == &root { return None; }
+                if source==&root {return None;}
+                let package=source.project==root.project && source.package==root.package;
+                // A scoped direct-call proof can also report a branch from
+                // its exact declared dependency. That does not create an
+                // independent dependency root or fabricate a provider span.
+                let namespace=||modules.iter().find(|module|module.source==root).is_some_and(|module|
+                    module.namespace_bindings.iter().any(|target|target.target==*source));
+                if !package && !namespace() {return None;}
                 Some(SourceSpan::new(source.clone(), range))
             };
             steps.push(match step {

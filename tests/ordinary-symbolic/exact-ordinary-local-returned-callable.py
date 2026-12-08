@@ -12,7 +12,7 @@ first='{.stdout="";.stderr="FIRST-ACTIVATION";.code=93;.files=[];}'
 witness='{.stdout="";.stderr="FACTORY-ACTIVATION";.code=94;.files=[{.path="value.json";.state=z;}];}'
 count=0
 for target,layout,reached,copied,fail,scope,quota in product(
-    ("native","wasm-wasip1"),("module","sibling"),(False,True),(False,True),(False,True),
+    ("native","wasm-wasip1"),("module","sibling","dependency"),(False,True),(False,True),(False,True),
     ((),("--main-flow-only",),("--declared-package",)),((),("--max-errors","2"),("--all-errors",)),
 ):
     start="audit(7);" if reached else ""
@@ -20,12 +20,19 @@ for target,layout,reached,copied,fail,scope,quota in product(
     op="!=" if fail else "=="
     with tempfile.TemporaryDirectory(prefix="dev3-factory-activation-") as d:
         p=Path(d); (p/"src").mkdir()
-        (p/"wosy.toml").write_text(manifest.format(output=target))
+        config=manifest.format(output=target)
         factory="i8(i8)(i8) make=fn(n){i8(i8) read=fn(v){if(v==4){n}else{v}};read};"
         if layout=="sibling":
             (p/"src/factory.w").write_text("%%start\n"+factory+"\n%%end")
             factory='data=namespace app "factory.w";'
-        select_factory="data.make" if layout=="sibling" else "make"
+        elif layout=="dependency":
+            lib=p/"provider"; (lib/"src").mkdir(parents=True)
+            (lib/"wosy.toml").write_text(config.replace('name = "app"','name = "provider"'))
+            (lib/"src/main.w").write_text('%%start\n'+factory+'\nunit() unused=fn{core.require(false,{.stdout="";.stderr="UNREACHED DEPENDENCY";.code=77;.files=[];});};\n%%end')
+            config+='\n[dependencies.provider]\npath="provider"\n'
+            factory='data=namespace provider "main.w";'
+        (p/"wosy.toml").write_text(config)
+        select_factory="data.make" if layout!="module" else "make"
         (p/"src/main.w").write_text(f"""%%start
 {factory}
 unit(i8) audit=fn(n){{
