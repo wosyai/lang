@@ -17391,6 +17391,12 @@ fn witness_history_directives(body: &FunctionCallSites, compound: bool) -> bool 
 
 #[cfg(feature = "internal-checker")]
 fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, bool_formal: bool, conditional_local: bool) -> bool {
+    witness_history_directives_projection(body,compound,bool_formal,conditional_local,false)
+}
+
+#[cfg(feature = "internal-checker")]
+fn witness_history_directives_projection(body:&FunctionCallSites,compound:bool,bool_formal:bool,
+    conditional_local:bool,lexical_narrow:bool) -> bool {
     use super::checker_directive::{CheckerStateSelection, CheckerStateType};
     use super::reference::CheckerOrdinaryBoolean;
     let authenticated_boolean_formal = |tree: &CheckerOrdinaryBoolean| {
@@ -17421,7 +17427,7 @@ fn witness_history_directives_mode(body: &FunctionCallSites, compound: bool, boo
                         && body.structure.checker_has_exact_boolean_narrow
                         && !body.structure.checker_has_unsupported_boolean_narrow_body
                         && authenticated_boolean_formal(tree)))
-                || (directive.operation == CheckerOperation::Require
+                || ((directive.operation == CheckerOperation::Require || lexical_narrow)
                     && body.structure.checker_ordinary_integer_comparisons.contains_key(site)))))
         && !directive.output.has_module_values
         && matches!(directive.output.code_value, CheckerCode::Literal(_) | CheckerCode::Binding(..))
@@ -18503,12 +18509,13 @@ pub(super) fn closed_grouped_requirements(body: &FunctionCallSites) -> bool {
                     .is_some_and(super::checker_flow::call_free_history_boolean))
         })
         && body.boundary.parameters.iter().all(|formal| is_integer_type(&formal.ty))
-        // Until a receipt includes newly established inter-formal relations,
-        // multiple inputs may refine their original unary coordinates only.
-        && (body.boundary.parameters.len()==1 || body.structure.checker_directives.values().all(|directive|
-            matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))))
+        // A primitive typed order is cut into exact joint rows. Keep every
+        // resulting pair of narrowed entry domains as one return receipt.
+        && (body.boundary.parameters.len()==1 || body.structure.checker_directives.iter().all(|(site,directive)|
+            matches!(directive.predicate, Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
+                || body.structure.checker_ordinary_integer_comparisons.contains_key(site)))
         && body.boundary.results.iter().all(|slot| is_integer_type(&slot.ty) || slot.ty == ScalarType::Bool)
-        && witness_history_directives(body, true)
+        && witness_history_directives_projection(body,true,false,false,true)
 }
 
 #[cfg(feature = "internal-checker")]
