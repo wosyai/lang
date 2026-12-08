@@ -296,6 +296,9 @@ pub enum ReferenceBindingKind {
     Declared,
     ModuleStorage,
     CallOutput { point: CfgPointId, output: usize },
+    CheckerSnapshotField(usize),
+    ContextualFormal,
+    CheckerArrayObservation { occurrence: usize, coordinate: bool },
 }
 
 impl Ord for ReferenceBindingId {
@@ -668,6 +671,9 @@ pub enum CfgPointKind {
         then_point: CfgPointId,
         else_point: CfgPointId,
     },
+    /// An authenticated check-only statement, not a runtime call or load.
+    #[doc(hidden)]
+    CheckerRequire,
 }
 
 #[cfg_attr(not(test), derive(Clone))]
@@ -1006,6 +1012,11 @@ pub enum ScalarPlace {
         name: String,
         span: ByteSpan,
     },
+    Contextual {
+        binding: ReferenceBindingId,
+        ty: ScalarType,
+        span: ByteSpan,
+    },
     Field {
         base: Box<ScalarPlace>,
         field: ScalarFieldReference,
@@ -1027,6 +1038,7 @@ pub enum ScalarPlace {
 #[derive(Clone, Debug, PartialEq)]
 enum ScalarPlaceIdentity {
     Name(String),
+    Contextual(ReferenceBindingId),
     Field(Box<ScalarPlaceIdentity>, ScalarFieldIdentity),
     Dereference(Box<ScalarExpressionIdentity>),
     Index(Box<ScalarPlaceIdentity>, Box<ScalarExpressionIdentity>),
@@ -1044,7 +1056,9 @@ enum ScalarExpressionIdentity {
     Assignment(Option<BinaryOperator>, Vec<ScalarPlaceIdentity>, Vec<ScalarExpressionIdentity>),
     EnumConstructor(String, String, Vec<ScalarExpressionIdentity>),
     Match(Box<ScalarExpressionIdentity>, Vec<(String, Vec<String>, ScalarBlockIdentity)>),
+    RuntimeMatch(runtime_enum_match::Occurrence),
     Name(String),
+    Contextual(ReferenceBindingId),
     Member(String, String),
     ValueField(Box<ScalarExpressionIdentity>, String, Vec<ScalarExpressionIdentity>),
     Integer(BigInt),
@@ -1138,6 +1152,7 @@ enum ScalarBlockItemIdentity {
 fn scalar_place_identity(place: &ScalarPlace) -> ScalarPlaceIdentity {
     match place {
         ScalarPlace::Name { name, .. } => ScalarPlaceIdentity::Name(name.clone()),
+        ScalarPlace::Contextual { binding, .. } => ScalarPlaceIdentity::Contextual(binding.clone()),
         ScalarPlace::Field { base, field, .. } => ScalarPlaceIdentity::Field(
             Box::new(scalar_place_identity(base)),
             match field {
@@ -1159,7 +1174,7 @@ fn scalar_place_identity(place: &ScalarPlace) -> ScalarPlaceIdentity {
 
 fn scalar_place_target_span(place: &ScalarPlace) -> ByteSpan {
     match place {
-        ScalarPlace::Name { span, .. } | ScalarPlace::Dereference { span, .. } => *span,
+        ScalarPlace::Name { span, .. } | ScalarPlace::Contextual { span, .. } | ScalarPlace::Dereference { span, .. } => *span,
         ScalarPlace::Field { base, span, .. } | ScalarPlace::Index { base, span, .. } => {
             ByteSpan::new(scalar_place_target_span(base).start, span.end)
         }
@@ -1184,7 +1199,9 @@ fn scalar_expression_identity(expression: &ScalarExpression) -> ScalarExpression
             assignment.targets.iter().map(|target| scalar_place_identity(&target.place)).collect(),
             assignment.values.iter().map(scalar_expression_identity).collect(),
         ),
+        ScalarExpression::RuntimeMatch(site) => ScalarExpressionIdentity::RuntimeMatch(site.clone()),
         ScalarExpression::Name { name, .. } => ScalarExpressionIdentity::Name(name.clone()),
+        ScalarExpression::Contextual { binding, .. } => ScalarExpressionIdentity::Contextual(binding.clone()),
         ScalarExpression::Member { receiver, name, .. } => {
             ScalarExpressionIdentity::Member(receiver.clone(), name.clone())
         }
@@ -1465,10 +1482,24 @@ pub struct ScalarEnum {
     pub span: ByteSpan,
 }
 
+impl ScalarEnum {
+    pub fn variants(&self) -> &[ScalarEnumVariant] {
+        &self.variants
+    }
+
+    // Retain the original Dev2 tagged-union representation; only the
+    // legacy i32 helper needs this predicate, not the layout itself.
+    pub(super) fn has_tag_only_layout(&self) -> bool {
+        self.variants.iter().all(|variant| variant.payload.is_empty())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ScalarOutputReceiver {
     pub name: String,
     pub name_span: ByteSpan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contextual_storage: Option<ReferenceBindingId>,
     pub ty: ScalarType,
     pub allocation_length: Option<ScalarExpression>,
     #[serde(default)]
@@ -1954,6 +1985,7 @@ fn overload_argument_type(
     scope: &BTreeMap<String, ScalarType>,
 ) -> Option<ScalarOverloadArgument> {
     match expression {
+        ScalarExpression::Contextual { ty, .. } => Some(ScalarOverloadArgument::Typed(ty.clone())),
         ScalarExpression::Name { name, .. } => {
             scope.get(name).cloned().map(ScalarOverloadArgument::Typed)
         }
@@ -2003,6 +2035,7 @@ pub enum BinaryOperator {
     IntegerMode(IntegerArithmeticKind, IntegerArithmeticMode),
 }
 
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum IntegerArithmeticKind { Add, Subtract, Multiply, Divide, Remainder }
 
@@ -2040,6 +2073,8 @@ pub enum ScalarExpression {
         scrutinee: Box<ScalarExpression>,
         arms: Vec<ScalarMatchArm>,
         scrutinee_type: Option<Box<ScalarType>>,
+        #[serde(skip)]
+        proof_receipt: Option<runtime_enum_match::Occurrence>,
         span: ByteSpan,
     },
     EnumConstructor {
@@ -2049,8 +2084,15 @@ pub enum ScalarExpression {
         resolved: Option<Box<ScalarEnumConstructor>>,
         span: ByteSpan,
     },
+    #[serde(skip)]
+    RuntimeMatch(runtime_enum_match::Occurrence),
     Name {
         name: String,
+        span: ByteSpan,
+    },
+    Contextual {
+        binding: ReferenceBindingId,
+        ty: ScalarType,
         span: ByteSpan,
     },
     Member {
@@ -2185,13 +2227,41 @@ pub enum ScalarExternModule {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 pub struct ScalarBlock {
     pub items: Vec<ScalarBlockItem>,
     pub terminated_items: Vec<bool>,
     pub final_output_values: Vec<ScalarOutputValue>,
     pub span: ByteSpan,
     pub unsafe_context: bool,
+}
+
+impl Serialize for ScalarBlock {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        struct ExpressionProjection<'a>(&'a ScalarBlock);
+        impl Serialize for ExpressionProjection<'_> {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                serializer.collect_seq(self.0.expressions())
+            }
+        }
+
+        let mut block = serializer.serialize_struct("ScalarBlock", 6)?;
+        block.serialize_field("items", &self.items)?;
+        block.serialize_field("terminated_items", &self.terminated_items)?;
+        block.serialize_field("expressions", &ExpressionProjection(self))?;
+        block.serialize_field("final_output_values", &self.final_output_values)?;
+        block.serialize_field("span", &self.span)?;
+        block.serialize_field("unsafe_context", &self.unsafe_context)?;
+        block.end()
+    }
 }
 
 struct ScalarTailConditional<'a> {
@@ -2213,6 +2283,14 @@ enum ScalarBlockItemRole<'a> {
 impl ScalarBlock {
     #[cfg(test)]
     fn expression_items(&self) -> impl Iterator<Item = &ScalarExpression> {
+        self.items.iter().filter_map(|item| match item {
+            ScalarBlockItem::Expression(expression) => Some(expression),
+            _ => None,
+        })
+    }
+
+    /// The expressions in source order, borrowed from the canonical block items.
+    pub fn expressions(&self) -> impl Iterator<Item = &ScalarExpression> {
         self.items.iter().filter_map(|item| match item {
             ScalarBlockItem::Expression(expression) => Some(expression),
             _ => None,
@@ -2381,6 +2459,10 @@ impl ScalarBinding {
             && self.receivers.iter().all(|receiver| receiver.allocation_length.is_none())
     }
 
+    pub(crate) fn contextual_storage(&self) -> Option<&ReferenceBindingId> {
+        self.receivers.first()?.contextual_storage.as_ref()
+    }
+
     pub(crate) fn output_source(&self, position: usize) -> ScalarBindingOutput<'_> {
         if position == 0 {
             return ScalarBindingOutput::Evaluate(&self.value);
@@ -2425,6 +2507,8 @@ pub struct ScalarFunction {
     pub parameters: Vec<String>,
     pub parameter_spans: Vec<ByteSpan>,
     pub body: ScalarBlock,
+    #[serde(skip)]
+    pub(crate) runtime_enum_match: Option<Box<runtime_enum_match::Plan>>,
     pub span: ByteSpan,
     pub generic_parameters: Vec<ScalarGenericParameter>,
     pub overload_arms: Vec<ScalarFunction>,
@@ -2609,6 +2693,12 @@ pub struct ScalarSourceDeclarations {
     structs: Vec<ScalarStruct>,
     enums: Vec<ScalarEnum>,
     diagnostics: Vec<super::Diagnostic>,
+    #[allow(dead_code)]
+    contextual_places: contextual::ContextualPlaces,
+    build_proofs: Vec<CstNode>,
+    // Guarded plans, not executable declarations or lowering authority.
+    #[allow(dead_code)]
+    runtime_enum_matches: Vec<runtime_enum_match::Plan>,
 }
 
 impl ScalarSourceDeclarations {
@@ -2650,37 +2740,102 @@ pub fn derive_scalar_program_from_cst(canonical: &CanonicalCstRoot) -> ScalarVal
 pub fn derive_scalar_declarations_from_cst(
     canonical: &CanonicalCstRoot,
 ) -> ScalarSourceDeclarations {
+    derive_scalar_declarations(
+        canonical,
+        false,
+        false,
+        false,
+        None,
+        #[cfg(any(test, feature = "internal-checker"))]
+        None,
+        #[cfg(feature = "internal-checker")]
+        false,
+    )
+}
+
+/// Retains proof declarations solely for the canonical Build static typing pass.
+#[doc(hidden)]
+pub fn derive_scalar_build_declarations_from_cst(canonical: &CanonicalCstRoot) -> ScalarSourceDeclarations {
+    derive_scalar_declarations(canonical, false, false, true, None,
+        #[cfg(any(test, feature = "internal-checker"))] None,
+        #[cfg(feature = "internal-checker")] false)
+}
+
+#[cfg(feature = "internal-checker")]
+#[doc(hidden)]
+pub fn derive_scalar_check_declarations_from_cst(canonical: &CanonicalCstRoot) -> ScalarSourceDeclarations {
+    derive_scalar_declarations(canonical, false, false, false, None, None, true)
+}
+
+fn derive_scalar_declarations(
+    canonical: &CanonicalCstRoot,
+    dormant_context: bool,
+    contextual_proof_runtime: bool,
+    retain_build_proofs: bool,
+    deferred_contextual_boundary: Option<&mut Option<Diagnostic>>,
+    #[cfg(any(test, feature = "internal-checker"))] mut proofs: Option<&mut Vec<CstNode>>,
+    #[cfg(feature = "internal-checker")] check_typed_runtime_matches: bool,
+) -> ScalarSourceDeclarations {
     let mut items = Vec::new();
-    let source_root = canonical.root.children().find(|node| node.kind() == SyntaxKind::Root);
+    let mut build_proofs = Vec::new();
+    let source_root = canonical
+        .root
+        .children()
+        .find(|node| node.kind() == SyntaxKind::Root)
+        .expect("source root");
+    let has_named_proofs = source_root.children().any(|node| node.kind() == SyntaxKind::ProofDecl);
+    let pruned = has_named_proofs.then(|| runtime_module_roots(&source_root));
+    let runtime_roots = pruned.as_deref().unwrap_or_else(|| std::slice::from_ref(&source_root));
+    #[cfg(any(test, feature = "internal-checker"))]
+    let include_proof_diagnostics = proofs.is_some() && !contextual_proof_runtime;
+    #[cfg(not(any(test, feature = "internal-checker")))]
+    let include_proof_diagnostics = false;
+    let diagnostic_roots = if has_named_proofs && !include_proof_diagnostics {
+        runtime_roots
+    } else {
+        std::slice::from_ref(&canonical.root)
+    };
     let mut struct_prefix = Vec::new();
-    let mut enum_prefix = Vec::new();
     let mut struct_descendants = Vec::new();
+    let mut enum_prefix = Vec::new();
     let mut enum_descendants = Vec::new();
-    let (mut diagnostics, invalid_projection) = collect_scalar_diagnostics(canonical, |node| {
-        let Some(root) = source_root.as_ref() else { return };
-        let (prefix, descendants) = match node.kind() {
-            SyntaxKind::StructDecl | SyntaxKind::BitFieldDecl => (&mut struct_prefix, &mut struct_descendants),
-            SyntaxKind::EnumDecl => (&mut enum_prefix, &mut enum_descendants),
-            _ => unreachable!("aggregate declaration"),
-        };
-        let Some(parent) = node.parent() else { return };
-        if &parent == root {
-            prefix.push(node.clone());
-        } else if !parent.ancestors().any(|ancestor| &ancestor == root) {
-            return;
+    let mut contextual = false;
+    #[cfg(feature = "internal-checker")]
+    let mut pending_runtime_matches: Vec<CstNode> = Vec::new();
+    let (mut diagnostics, invalid_projection) = collect_scalar_diagnostics(canonical, diagnostic_roots, |node| {
+        match node.kind() {
+            SyntaxKind::StructDecl | SyntaxKind::BitFieldDecl | SyntaxKind::EnumDecl => {
+                let Some(parent) = node.parent() else { return };
+                let is_root = parent == source_root;
+                if !is_root && !parent.ancestors().any(|ancestor| ancestor == source_root) {
+                    return;
+                }
+                let slot = match (node.kind(), is_root) {
+                    (SyntaxKind::EnumDecl, true) => &mut enum_prefix,
+                    (SyntaxKind::EnumDecl, false) => &mut enum_descendants,
+                    (_, true) => &mut struct_prefix,
+                    (_, false) => &mut struct_descendants,
+                };
+                slot.push(node);
+            }
+            SyntaxKind::ContextualPlace => contextual = true,
+            #[cfg(feature = "internal-checker")]
+            SyntaxKind::MatchExpr if check_typed_runtime_matches => pending_runtime_matches.push(node),
+            _ => {}
         }
-        descendants.push(node);
     });
-    if invalid_projection {
-        return ScalarSourceDeclarations {
-            source: canonical.source.clone(),
-            items,
-            structs: Vec::new(),
-            enums: Vec::new(),
-            diagnostics,
-        };
+    #[cfg(any(test, feature = "internal-checker"))]
+    let include_proof_projections = retain_build_proofs || proofs.is_some();
+    #[cfg(not(any(test, feature = "internal-checker")))]
+    let include_proof_projections = retain_build_proofs;
+    let proof_diagnostic_start = diagnostics.len();
+    if has_named_proofs && include_proof_projections && !include_proof_diagnostics {
+        diagnostics.extend(source_root.children()
+            .filter(|node| node.kind() == SyntaxKind::ProofDecl)
+            .flat_map(|node| node.descendants())
+            .filter_map(|node| invalid_projection_diagnostic(&canonical.source, &node)));
     }
-    let source_root = source_root.expect("source root");
+    let invalid_proof_projection = diagnostics.len() != proof_diagnostic_start;
     let structs = struct_prefix.into_iter().chain(struct_descendants).enumerate()
         .map(|(index, node)| {
             let id = ScalarStructId { source: canonical.source.clone(), index };
@@ -2691,21 +2846,76 @@ pub fn derive_scalar_declarations_from_cst(
             }
         })
         .collect();
-    let enums = enum_prefix.into_iter().chain(enum_descendants).enumerate()
+    let enums: Vec<_> = enum_prefix.into_iter().chain(enum_descendants).enumerate()
         .map(|(index, node)| derive_enum(node, ScalarEnumId { source: canonical.source.clone(), index }))
         .collect();
+    let runtime_enum_matches = Vec::new();
+    if invalid_projection || invalid_proof_projection {
+        return ScalarSourceDeclarations {
+            source: canonical.source.clone(),
+            items,
+            structs: Vec::new(),
+            enums: Vec::new(),
+            diagnostics,
+            contextual_places: contextual::ContextualPlaces::default(),
+            build_proofs,
+            runtime_enum_matches,
+        };
+    }
+    let mut contextual_places = if contextual {
+        contextual::prepare(canonical, diagnostic_roots, &mut diagnostics,
+            dormant_context && (!has_named_proofs || contextual_proof_runtime), contextual_proof_runtime)
+    } else {
+        contextual::ContextualPlaces::default()
+    };
+    if contextual && has_named_proofs && include_proof_diagnostics {
+        let boundary = contextual::reported_error(
+            SourceSpan::new(canonical.source.clone(), wosy_syntax::byte_span(&source_root)),
+            "contextual storage with named proofs is not supported by this checker boundary",
+        );
+        if let Some(deferred) = deferred_contextual_boundary {
+            *deferred = Some(boundary);
+        } else {
+            diagnostics.push(boundary);
+        }
+    }
+    #[cfg(feature = "internal-checker")]
+    if diagnostics.is_empty() {
+        let mut work = 0;
+        for node in pending_runtime_matches {
+            // Native match is always typed normally. A receipt strengthens only
+            // an exact scalar symbolic transfer, not the grammar or Build.
+            let Ok(mut plan) = runtime_enum_match::prepare(&canonical.source, &enums, &node, &mut work) else {
+                continue;
+            };
+            if plan.is_initializer() && plan.prepare_check_transfer(&mut work).is_some() {
+                contextual_places.runtime_matches.insert(plan.span, runtime_enum_match::Occurrence(std::sync::Arc::new(plan)));
+            }
+        }
+    }
+    let function_from_source = |node: &CstNode, places: &contextual::ContextualPlaces| derive_function(node, places);
+    let derive_items = !contextual || diagnostics.is_empty();
     let mut generic_function = false;
-    for node in source_root.children() {
+    for node in source_root.children().filter(|_| derive_items) {
         match node.kind() {
+            SyntaxKind::ProofDecl => {
+                if retain_build_proofs { build_proofs.push(node.clone()); }
+                #[cfg(any(test, feature = "internal-checker"))]
+                if let Some(proofs) = proofs.as_deref_mut() {
+                    proofs.push(node);
+                }
+                generic_function = false;
+                continue;
+            }
             SyntaxKind::NamespaceDecl => items.push(ScalarItem::Namespace(derive_namespace(&node))),
             SyntaxKind::ExternDecl => items.push(ScalarItem::Extern(derive_extern(&node))),
-            SyntaxKind::BindingDecl => items.push(ScalarItem::Binding(derive_binding(&node))),
+            SyntaxKind::BindingDecl => items.push(ScalarItem::Binding(derive_binding(&node, &contextual_places))),
             SyntaxKind::FunctionDecl if !generic_function => {
-                items.push(ScalarItem::Function(derive_function(&node)))
+                items.push(ScalarItem::Function(function_from_source(&node, &contextual_places)))
             }
-            SyntaxKind::OverloadDecl => items.push(ScalarItem::Function(derive_overload(&node))),
+            SyntaxKind::OverloadDecl => items.push(ScalarItem::Function(derive_overload(&node, &contextual_places))),
             SyntaxKind::GenericFunctionDecl => {
-                items.push(ScalarItem::Function(derive_generic_function(&node)));
+                items.push(ScalarItem::Function(derive_generic_function(&node, &contextual_places)));
                 generic_function = true;
             }
             SyntaxKind::Item => {
@@ -2722,19 +2932,19 @@ pub fn derive_scalar_declarations_from_cst(
                             items.push(ScalarItem::Extern(derive_extern(&item)))
                         }
                         SyntaxKind::BindingDecl => {
-                            items.push(ScalarItem::Binding(derive_binding(&item)))
+                            items.push(ScalarItem::Binding(derive_binding(&item, &contextual_places)))
                         }
                         SyntaxKind::FunctionDecl if !has_generic_function => {
-                            items.push(ScalarItem::Function(derive_function(&item)))
+                            items.push(ScalarItem::Function(function_from_source(&item, &contextual_places)))
                         }
                         SyntaxKind::OverloadDecl => {
-                            items.push(ScalarItem::Function(derive_overload(&item)))
+                            items.push(ScalarItem::Function(derive_overload(&item, &contextual_places)))
                         }
                         SyntaxKind::GenericFunctionDecl => {
-                            items.push(ScalarItem::Function(derive_generic_function(&item)))
+                            items.push(ScalarItem::Function(derive_generic_function(&item, &contextual_places)))
                         }
                         SyntaxKind::TopLevelItem => {
-                            items.push(ScalarItem::Executable(derive_executable_item(&item)))
+                            items.push(ScalarItem::Executable(derive_executable_item(&item, &contextual_places)))
                         }
                         _ => {}
                     }
@@ -2752,6 +2962,9 @@ pub fn derive_scalar_declarations_from_cst(
         structs,
         enums,
         diagnostics,
+        contextual_places,
+        build_proofs,
+        runtime_enum_matches: Vec::new(),
     }
 }
 
@@ -2773,6 +2986,7 @@ fn typecheck_scalar_program_with_occurrences(
         structs,
         enums,
         mut diagnostics,
+        ..
     } = declarations;
     let mut program = ScalarProgram {
         source,
@@ -2823,7 +3037,13 @@ pub fn derive_scalar_program_from_cst_with_layout(
     }
 }
 
+mod contextual;
 mod declarations;
+mod proof_typing;
+mod proof_match;
+mod analysis_directive;
+pub(crate) mod runtime_enum_match;
+mod analysis_budget;
 use declarations::ScalarDeclarationEnvironment;
 mod inference;
 use inference::{PreparationOccurrenceTyping, ScalarAssignmentOwners, ScalarInferenceBuilder};
@@ -2834,6 +3054,7 @@ use overload::{
     ScalarOverloadHeader, ScalarTypingView,
 };
 pub(crate) mod layout;
+pub(crate) mod wasm_root_exports;
 pub use layout::ScalarTargetLayouts;
 use layout::{resolve_program_struct_layouts, resolve_project_struct_layouts};
 mod resolution;
@@ -2852,16 +3073,34 @@ use typecheck::{
 };
 use typecheck::{split_module_typing, ScalarModuleTyping, ScalarProgramTyping};
 pub fn derive_scalar_diagnostics_from_cst(canonical: &CanonicalCstRoot) -> Vec<super::Diagnostic> {
-    collect_scalar_diagnostics(canonical, |_| {}).0
+    let pruned = canonical.root.children()
+        .find(|node| node.kind() == SyntaxKind::Root)
+        .filter(|module| module.children().any(|node| node.kind() == SyntaxKind::ProofDecl))
+        .map(|module| runtime_module_roots(&module));
+    let roots = pruned.as_deref().unwrap_or_else(|| std::slice::from_ref(&canonical.root));
+    let mut runtime = Vec::new();
+    let (mut diagnostics, _) = collect_scalar_diagnostics(canonical, roots, |node| {
+        if matches!(node.kind(), SyntaxKind::MatchExpr) {
+            runtime.push(runtime_enum_match::diagnostic(&canonical.source, wosy_syntax::byte_span(&node),
+                "runtime enum match is not yet eligible for lowering"));
+        }
+    });
+    diagnostics.append(&mut runtime);
+    diagnostics
+}
+
+fn runtime_module_roots(module: &CstNode) -> Vec<CstNode> {
+    module.children().filter(|node| node.kind() != SyntaxKind::ProofDecl).collect()
 }
 
 fn collect_scalar_diagnostics(
     canonical: &CanonicalCstRoot,
+    roots: &[CstNode],
     mut record_declaration: impl FnMut(CstNode),
 ) -> (Vec<Diagnostic>, bool) {
     let [mut strings, mut chars, mut integers, mut floats, mut lengths, mut projections] =
         [const { Vec::new() }; 6];
-    for element in canonical.root.descendants_with_tokens() {
+    for element in roots.iter().flat_map(CstNode::descendants_with_tokens) {
         match element {
             NodeOrToken::Token(token) => {
                 let (diagnostics, code, message, span) = match token.kind() {
@@ -2931,9 +3170,9 @@ fn collect_scalar_diagnostics(
                 });
             }
             NodeOrToken::Node(node)
-                if matches!(node.kind(), SyntaxKind::StructDecl | SyntaxKind::BitFieldDecl | SyntaxKind::EnumDecl) =>
+                if matches!(node.kind(), SyntaxKind::StructDecl | SyntaxKind::BitFieldDecl | SyntaxKind::EnumDecl | SyntaxKind::ContextualPlace | SyntaxKind::MatchExpr) =>
                 record_declaration(node),
-            _ => {}
+            NodeOrToken::Node(node) => projections.extend(invalid_projection_diagnostic(&canonical.source, &node)),
         }
     }
     strings.append(&mut chars);
@@ -3023,6 +3262,24 @@ fn declaration_scope_for_inferred_storage(items: &[ScalarItem]) -> BTreeMap<Stri
     scope
 }
 
+fn invalid_projection_diagnostic(source: &SourceIdentity, node: &CstNode) -> Option<Diagnostic> {
+    let message = match node.kind() {
+        SyntaxKind::InvalidTemporaryPlace => "a field of a temporary is not an assignable or borrowable place",
+        _ => return None,
+    };
+    Some(Diagnostic {
+        code: "B0003".to_owned(),
+        severity: DiagnosticSeverity::Error,
+        message: message.to_owned(),
+        labels: vec![DiagnosticLabel {
+            kind: DiagnosticLabelKind::Primary,
+            span: SourceSpan::new(source.clone(), wosy_syntax::byte_span(node)),
+            message: message.to_owned(),
+        }],
+        notes: Vec::new(),
+    })
+}
+
 #[cfg(test)]
 fn typecheck_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
     typecheck_scalar_project_with_occurrences(project).0
@@ -3031,6 +3288,36 @@ fn typecheck_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
 fn typecheck_scalar_project_with_occurrences(
     project: ScalarProject,
 ) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
+    typecheck_scalar_project_in_mode(
+        project,
+        #[cfg(any(test, feature = "internal-checker"))]
+        false,
+    )
+}
+
+fn typecheck_scalar_project_in_mode(
+    project: ScalarProject,
+    #[cfg(any(test, feature = "internal-checker"))] checker_directives: bool,
+) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
+    typecheck_scalar_project_with_formals(project, PreparedContextualFormals::default(),
+        #[cfg(any(test, feature = "internal-checker"))]
+        checker_directives,
+    )
+}
+
+fn typecheck_scalar_project_with_formals(
+    project: ScalarProject, contextual_formals: PreparedContextualFormals,
+    #[cfg(any(test, feature = "internal-checker"))] checker_directives: bool,
+) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
+    typecheck_scalar_project_with_build_proofs(project, contextual_formals, &HashMap::new(),
+        #[cfg(any(test, feature = "internal-checker"))] checker_directives)
+}
+
+fn typecheck_scalar_project_with_build_proofs(
+    project: ScalarProject, contextual_formals: PreparedContextualFormals,
+    build_proofs: &HashMap<SourceIdentity, Vec<CstNode>>,
+    #[cfg(any(test, feature = "internal-checker"))] checker_directives: bool,
+) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
     let mut project = project;
     let mut diagnostics = Vec::new();
     for module in &mut project.modules {
@@ -3038,7 +3325,8 @@ fn typecheck_scalar_project_with_occurrences(
         module.inferred_storage.clear();
         module.layouts = ScalarTargetLayouts::new(module.target_layout);
     }
-    let resolution_declarations = declarations::resolve_project_types(&mut project.modules);
+    let mut resolution_declarations = declarations::resolve_project_types(&mut project.modules);
+    resolution_declarations.set_contextual_formal_types(contextual_formals.types);
     resolve_project_struct_layouts(&mut project, &mut diagnostics);
     let (struct_policies, enum_policies) = compute_copy_policies(
         &project
@@ -3083,11 +3371,15 @@ fn typecheck_scalar_project_with_occurrences(
         module.inferred_storage = storage;
     }
     let (modules, mut module_items) = split_module_typing(&mut project.modules);
+    let mut proof_runtime_scopes = (!build_proofs.is_empty()).then(Vec::new);
+    let proof_declarations = proof_runtime_scopes.as_ref().map(|_| &resolution_declarations);
     let mut inferences = Vec::with_capacity(modules.len());
     for (ordinal, module) in modules.iter().enumerate() {
         let items: &mut [ScalarItem] = module_items[ordinal];
         let overloads = overloads.typing(ordinal);
         let mut inference = ScalarInferenceBuilder::for_validation(&owners[ordinal]);
+        #[cfg(any(test, feature = "internal-checker"))]
+        inference.enable_checker_directives(checker_directives);
         validate_unit_if_positions_in_module(items, module.source, &mut diagnostics);
         for structure in module.structs {
             if structure.name == "_" {
@@ -3235,6 +3527,7 @@ fn typecheck_scalar_project_with_occurrences(
             declarations.insert(name.clone(), ty.clone());
         }
         let nominal_types = module_nominal_types(module);
+        let mut proof_inferred_scope = proof_runtime_scopes.as_ref().map(|_| BTreeMap::new());
         for item in items.iter_mut() {
             // An earlier initializer can infer a structure or enum. Resolve
             // this item's places with those canonical types, not the static
@@ -3358,6 +3651,13 @@ fn typecheck_scalar_project_with_occurrences(
                             &mut folded_names,
                             &mut diagnostics,
                         );
+                        if let Some(plan) = &function.runtime_enum_match {
+                            if !plan.authenticates(module.source, function) {
+                                diagnostics.push(module_diagnostic(module, "B0003",
+                                    "runtime match does not authenticate its typed callable", function.span));
+                            }
+                            continue;
+                        }
                         if outputs.outputs.len() > 1
                             && !function.body.final_output_values.is_empty()
                         {
@@ -3517,6 +3817,22 @@ fn typecheck_scalar_project_with_occurrences(
                         &overloads,
                         &mut inference,
                     );
+                    // Ordinary inference records actual output types in this
+                    // initialization scope; carry only inferred declaration
+                    // destinations, never raw assignment spelling as authority.
+                    if let (Some(inferred), ScalarBlockItem::Assignment(assignment)) =
+                        (&mut proof_inferred_scope, executable)
+                    {
+                        for target in &assignment.targets {
+                            if let ScalarPlace::Name { name, .. } = &target.place {
+                                if !declarations.contains_key(name) {
+                                    if let Some(actual) = startup_types.get(name) {
+                                        inferred.entry(name.clone()).or_insert_with(|| actual.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3529,21 +3845,39 @@ fn typecheck_scalar_project_with_occurrences(
             ));
         }
         inferences.push(inference);
+        if let (Some(scopes), Some(inferred)) = (&mut proof_runtime_scopes, proof_inferred_scope) {
+            declarations.extend(inferred);
+            scopes.push(declarations);
+        }
+    }
+    if let (Some(scopes), Some(declarations)) = (proof_runtime_scopes, proof_declarations) {
+        if diagnostics.is_empty() {
+            proof_typing::validate_build_proofs(build_proofs, &modules, &scopes, &declarations, &overloads, &mut diagnostics);
+        }
     }
     drop(module_items);
     drop(modules);
     let occurrence_typing = if diagnostics.is_empty() {
         record_project_overload_selections(&mut project, &overloads);
-        project
+        let mut erase_contextual = !build_proofs.is_empty();
+        let mut occurrence_typing = project
             .modules
             .iter_mut()
             .zip(inferences)
             .map(|(module, inference)| {
-                let (callable_outputs, occurrences) = inference.finish();
+                let (callable_outputs, mut occurrences) = inference.finish();
                 module.resolved_assignment_outputs = callable_outputs;
+                erase_contextual |= !occurrences.runtime_erased_directives.is_empty();
+                analysis_directive::erase_runtime(&mut module.items, &mut occurrences);
                 occurrences
             })
-            .collect()
+            .collect::<Vec<_>>();
+        if erase_contextual && occurrence_typing.iter().any(|module| module.runtime_contextual_locals) {
+            analysis_directive::erase_unused_contextual_state(
+                &mut project.modules, &mut occurrence_typing, &owners, &contextual_formals.names,
+            );
+        }
+        occurrence_typing
     } else {
         drop(inferences);
         Vec::new()
@@ -3559,13 +3893,86 @@ fn typecheck_scalar_project_with_occurrences(
     )
 }
 
+#[cfg(any(test, feature = "internal-checker"))]
+pub(crate) fn prepare_internal_contextual_runtime(
+    canonical: &CanonicalCstRoot, inputs: ScalarPreparationInputs,
+) -> Result<PreparedScalarProject, String> {
+    contextual::prepare_contextual_transport(canonical, inputs, false, false)
+        .map(|(prepared, _)| prepared)
+        .map_err(|reason| format!("unsupported contextual runtime transport: {reason:?}"))
+}
+
 pub fn prepare_scalar_project(
     declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
     initialization_order: Vec<SourceIdentity>,
     inputs: ScalarPreparationInputs,
 ) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
+    prepare_scalar_project_with_access_policy(declarations, initialization_order, inputs, None)
+}
+
+pub fn prepare_scalar_release_project(
+    declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
+    initialization_order: Vec<SourceIdentity>,
+    inputs: ScalarPreparationInputs,
+) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
+    let release = wosy_stdlib_source::CheckedAccessComponent::linked();
+    prepare_scalar_project_with_access_policy(declarations, initialization_order, inputs, Some(release))
+}
+
+fn prepare_scalar_project_with_access_policy(
+    mut declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
+    initialization_order: Vec<SourceIdentity>,
+    inputs: ScalarPreparationInputs,
+    release: Option<wosy_stdlib_source::CheckedAccessComponent>,
+) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
+    let build_proofs = declarations.iter_mut().filter_map(|(module, _)| {
+        (!module.build_proofs.is_empty()).then(|| (module.source.clone(), std::mem::take(&mut module.build_proofs)))
+    }).collect::<HashMap<_, _>>();
+    let layout = inputs.target_layout;
+    let project = project_from_declarations(declarations, initialization_order, inputs)?;
+    let typed = if build_proofs.is_empty() {
+        typecheck_scalar_project_with_occurrences(project)
+    } else {
+        typecheck_scalar_project_with_build_proofs(
+            project, PreparedContextualFormals::default(), &build_proofs,
+            #[cfg(any(test, feature = "internal-checker"))] false,
+        )
+    };
+    PreparedScalarProject::from_canonical_typing_with_release(typed, release.map(|release| (release, layout)))
+}
+
+fn project_from_declarations(
+    declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
+    initialization_order: Vec<SourceIdentity>,
+    inputs: ScalarPreparationInputs,
+) -> Result<ScalarProject, ScalarProjectPreparationRejection> {
+    project_from_declarations_with_context_types(declarations, initialization_order, inputs, false)
+        .map(|(project, _)| project)
+}
+
+#[derive(Default)]
+struct PreparedContextualFormals {
+    types: HashMap<ReferenceBindingId, ScalarType>,
+    // A formal identity belongs to one callable. Conflicting spellings
+    // leave only the formal's checked type as observer authority.
+    names: HashMap<ReferenceBindingId, Option<String>>,
+}
+
+fn project_from_declarations_with_context_types(
+    declarations: Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
+    initialization_order: Vec<SourceIdentity>, inputs: ScalarPreparationInputs, allow_pending: bool,
+) -> Result<(ScalarProject, PreparedContextualFormals), ScalarProjectPreparationRejection> {
     let mut modules = Vec::with_capacity(declarations.len());
     let mut diagnostics = Vec::new();
+    let mut pending_formals = Vec::new();
+    // The global entry preserves invariant type and its first diagnostic
+    // label. Pending formals separately need a provider in their own
+    // project/package, independent of which declaration was global first.
+    let mut package_providers = (allow_pending && declarations.iter().any(|(source, _)| source.contextual_places.has_pending_formals))
+        .then(HashMap::<String, HashMap<String, HashSet<String>>>::new);
+    let mut contextual_types = HashMap::<String, (ScalarType, SourceSpan, bool)>::new();
+    let mut inherited = Vec::new();
+    let mut formal_names = HashMap::<ReferenceBindingId, Option<String>>::new();
     for (declarations, namespace_bindings) in declarations {
         let ScalarSourceDeclarations {
             source,
@@ -3573,7 +3980,62 @@ pub fn prepare_scalar_project(
             structs,
             enums,
             diagnostics: extraction_diagnostics,
+            contextual_places,
+            ..
         } = declarations;
+        for (formal, name) in contextual_places.dormant_formal_names {
+            use std::collections::hash_map::Entry;
+            match formal_names.entry(formal) {
+                Entry::Vacant(entry) => { entry.insert(Some(name)); }
+                Entry::Occupied(mut entry) => {
+                    if entry.get().as_ref() != Some(&name) { entry.insert(None); }
+                }
+            }
+        }
+        for index in contextual_places.first_declarations {
+            let storage = &contextual_places.declarations[index];
+            if let Some(providers) = &mut package_providers {
+                providers.entry(source.project.clone()).or_default()
+                    .entry(source.package.clone()).or_default().insert(storage.name.clone());
+            }
+            match contextual_types.get_mut(&storage.name) {
+                Some((ty, first_span, conflicted)) if *ty != storage.ty => {
+                    *conflicted = true;
+                    let mut diagnostic = contextual::reported_error(
+                        storage.declaration.clone(),
+                        "contextual name must have one static type",
+                    );
+                    diagnostic.labels.push(DiagnosticLabel {
+                        kind: DiagnosticLabelKind::Secondary,
+                        span: first_span.clone(),
+                        message: "first declaration of this contextual name".to_owned(),
+                    });
+                    diagnostics.push(diagnostic);
+                }
+                Some(_) => {}
+                None => {
+                    contextual_types.insert(
+                        storage.name.clone(),
+                        (storage.ty.clone(), storage.declaration.clone(), false),
+                    );
+                }
+            }
+        }
+        for name in contextual_places.conflicted_types {
+            if let Some((_, _, conflicted)) = contextual_types.get_mut(&name) {
+                *conflicted = true;
+            }
+        }
+        let offset = diagnostics.len();
+        if contextual_places.has_pending_formals {
+            pending_formals.extend(contextual_places.inherited.into_iter().map(|occurrence| {
+                (contextual::contextual_formal(&source, occurrence.function), occurrence.span, occurrence.name)
+            }));
+        } else {
+            inherited.extend(contextual_places.inherited.into_iter().map(|occurrence| {
+                (offset + occurrence.diagnostic, occurrence.span, occurrence.name)
+            }));
+        }
         let mut module = ScalarModule::new(source, items, namespace_bindings);
         module.structs = structs;
         module.enums = enums;
@@ -3581,6 +4043,38 @@ pub fn prepare_scalar_project(
         module.layouts = ScalarTargetLayouts::new(inputs.target_layout);
         modules.push(module);
         diagnostics.extend(extraction_diagnostics);
+    }
+    // Final catalog authority is independent of the declaration's
+    // module order and never implies that its storage is active at a call.
+    for (index, occurrence_span, name) in inherited {
+        let Some((_, declaration, false)) = contextual_types.get(&name) else { continue; };
+        let Some(diagnostic) = diagnostics.get_mut(index) else { continue; };
+        if diagnostic.labels.first().is_none_or(|label| label.span.range != occurrence_span) {
+            continue;
+        }
+        diagnostic.labels.push(DiagnosticLabel {
+            kind: DiagnosticLabelKind::Secondary,
+            span: declaration.clone(),
+            message: "project contextual type declared here; call binding is not resolved".to_owned(),
+        });
+    }
+    let mut resolved = PreparedContextualFormals { names: formal_names, ..PreparedContextualFormals::default() };
+    for (formal, span, name) in pending_formals {
+        let ty = if allow_pending {
+            contextual_types.get(&name).and_then(|(ty, _, conflict)| {
+                let local = package_providers.as_ref()
+                    .and_then(|projects| projects.get(&formal.source.project))
+                    .and_then(|packages| packages.get(&formal.source.package))
+                    .is_some_and(|names| names.contains(&name));
+                (!*conflict && is_integer_type(ty) && local).then_some(ty)
+            })
+        } else { None };
+        if let Some(ty) = ty {
+            resolved.types.insert(formal, ty.clone());
+        } else {
+            diagnostics.push(contextual::reported_error(SourceSpan::new(formal.source, span),
+                "no unambiguous checked project type for inherited contextual binding"));
+        }
     }
     let project = ScalarProject::new(modules, initialization_order);
     if !diagnostics.is_empty() {
@@ -3591,7 +4085,7 @@ pub fn prepare_scalar_project(
             },
         ));
     }
-    PreparedScalarProject::new(project)
+    Ok((project, resolved))
 }
 
 pub fn validate_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
@@ -3677,7 +4171,7 @@ fn derive_extern(node: &CstNode) -> ScalarExtern {
     }
 }
 
-fn derive_binding(node: &CstNode) -> ScalarBinding {
+fn derive_binding(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarBinding {
     let receiver_list = direct_nodes(node)
         .into_iter()
         .find(|child| child.kind() == SyntaxKind::ReceiverList)
@@ -3686,11 +4180,16 @@ fn derive_binding(node: &CstNode) -> ScalarBinding {
         .children()
         .filter(|child| child.kind() == SyntaxKind::Receiver)
         .map(|receiver| {
-            let name = direct_token(&receiver, SyntaxKind::Identifier).expect("receiver name");
+            let contextual = receiver.children().find(|child| child.kind() == SyntaxKind::ContextualPlace);
+            let name = direct_token(contextual.as_ref().unwrap_or(&receiver), SyntaxKind::Identifier).expect("receiver name");
+            let storage = contextual.as_ref().map(|node| {
+                places.storage(wosy_syntax::byte_span(node), contextual::ContextualRole::Declare)
+                    .expect("prepared contextual declaration")
+            });
             let allocation_length = receiver
                 .children()
                 .find(|child| child.kind() == SyntaxKind::Expression)
-                .map(|child| derive_expression(&child));
+                .map(|child| derive_expression_with_places(&child, places));
             let ty = allocation_length.as_ref().map_or_else(
                 || {
                     let ty_node = direct_nodes(&receiver)
@@ -3712,6 +4211,7 @@ fn derive_binding(node: &CstNode) -> ScalarBinding {
             ScalarOutputReceiver {
                 name: name.text().to_owned(),
                 name_span: token_span(&name),
+                contextual_storage: storage.map(|slot| slot.binding.clone()),
                 ty,
                 allocation_length,
                 allocator: receiver.children()
@@ -3732,7 +4232,7 @@ fn derive_binding(node: &CstNode) -> ScalarBinding {
         output_list
             .children()
             .filter(|child| child.kind() == SyntaxKind::Expression)
-            .map(|child| derive_expression(&child))
+            .map(|child| derive_expression_with_places(&child, places))
             .collect::<Vec<_>>()
     });
     let value = outputs
@@ -4103,7 +4603,13 @@ fn derive_callable_literal(node: &CstNode) -> ScalarCallableLiteral {
     ScalarCallableLiteral { parameters, parameter_spans, body, span: wosy_syntax::byte_span(node) }
 }
 
-fn derive_function(node: &CstNode) -> ScalarFunction {
+fn derive_function(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarFunction {
+    derive_function_with_runtime_match(node, places, None)
+}
+
+fn derive_function_with_runtime_match(node: &CstNode, places: &contextual::ContextualPlaces,
+    runtime_enum_match: Option<runtime_enum_match::Plan>,
+) -> ScalarFunction {
     let children = direct_nodes(node);
     let signature = derive_type(
         children
@@ -4116,7 +4622,11 @@ fn derive_function(node: &CstNode) -> ScalarFunction {
     let mut body = children
         .iter()
         .find(|child| child.kind() == SyntaxKind::Block)
-        .map(|node| derive_block(node))
+        .map(|node| derive_block_with_context(node, false, places))
+        .or_else(|| runtime_enum_match.as_ref().map(|plan| ScalarBlock {
+            span: plan.span, items: Vec::new(), terminated_items: Vec::new(),
+            final_output_values: Vec::new(), unsafe_context: false,
+        }))
         .expect("function block");
     if let ScalarType::Callable { outputs, .. } = &signature {
         for (value, output) in body.final_output_values.iter_mut().zip(&outputs.outputs) {
@@ -4130,6 +4640,7 @@ fn derive_function(node: &CstNode) -> ScalarFunction {
         parameters,
         parameter_spans,
         body,
+        runtime_enum_match: runtime_enum_match.map(Box::new),
         span: wosy_syntax::byte_span(node),
         generic_parameters: Vec::new(),
         overload_arms: Vec::new(),
@@ -4166,7 +4677,7 @@ fn derive_generic_parameters(node: &CstNode) -> Vec<ScalarGenericParameter> {
         .unwrap_or_default()
 }
 
-fn derive_generic_function(node: &CstNode) -> ScalarFunction {
+fn derive_generic_function(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarFunction {
     let generic = direct_nodes(node)
         .into_iter()
         .find(|child| child.kind() == SyntaxKind::GenericDecl)
@@ -4175,13 +4686,13 @@ fn derive_generic_function(node: &CstNode) -> ScalarFunction {
         .into_iter()
         .find(|child| child.kind() == SyntaxKind::FunctionDecl)
         .expect("generic function declaration");
-    let mut function = derive_function(&function);
+    let mut function = derive_function(&function, places);
     function.generic_parameters = derive_generic_parameters(&generic);
     function.span = wosy_syntax::byte_span(node);
     function
 }
 
-fn derive_overload(node: &CstNode) -> ScalarFunction {
+fn derive_overload(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarFunction {
     let name = direct_token(node, SyntaxKind::Identifier).expect("overload name");
     let arms: Vec<ScalarFunction> = node
         .children()
@@ -4195,11 +4706,12 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
                     .expect("overload arm signature"),
             );
             let (parameters, parameter_spans) = derive_callable_parameters(&children);
-            let mut body = derive_block(
+            let mut body = derive_block_with_context(
                 children
                     .iter()
                     .find(|child| child.kind() == SyntaxKind::Block)
                     .expect("overload arm block"),
+                false, places,
             );
             if let ScalarType::Callable { outputs, .. } = &signature {
                 for (value, output) in body.final_output_values.iter_mut().zip(&outputs.outputs) {
@@ -4214,6 +4726,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
                 parameter_spans,
                 body,
                 span: wosy_syntax::byte_span(&arm),
+                runtime_enum_match: None,
                 generic_parameters: children
                     .iter()
                     .find(|child| child.kind() == SyntaxKind::GenericDecl)
@@ -4256,6 +4769,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
             unsafe_context: false,
         },
         span: wosy_syntax::byte_span(node),
+        runtime_enum_match: None,
         generic_parameters: Vec::new(),
         overload_arms: arms,
         reference_cfg: ScalarReferenceCfg {
@@ -4285,6 +4799,22 @@ mod occurrence_obligations;
 mod reference;
 pub(crate) use reference::PreparedCaptureCell;
 mod static_calls;
+#[cfg(any(test, feature = "internal-checker"))]
+mod checker_directive;
+#[cfg(any(test, feature = "internal-checker"))]
+mod checker_flow;
+#[cfg(any(test, feature = "internal-checker"))]
+mod checker_project;
+#[cfg(any(test, feature = "internal-checker"))]
+mod symbolic_integer;
+#[cfg(feature = "internal-checker")]
+pub use checker_directive::{CheckedOutputTargets, ScalarCheckerTextFile};
+#[cfg(feature = "internal-checker")]
+pub use checker_project::{check_loaded_scalar_module_proof_call, check_loaded_scalar_ordered_proof_contexts, check_loaded_scalar_ordered_local_proof_contexts, prepare_loaded_scalar_ordered_local_proof_contexts, PreparedScalarOrderedCheck, ScalarCheckQueryStore, ScalarCheckQueryWork, PreparedStartupAuthoredCheck, StartupAuthoredContinuation, StartupAuthoredCompletion, MainFlowProofReceipt, ContextualProofDiagnostic, MainFlowProofDiagnostic, MainFlowProofInvocation, ScalarCheckerProofLiteral, SymbolicProofDiagnostic, ScalarCheckerIeeeEntry, ScalarCheckerIeeeValue, ScalarOrderedEntryEvidence, check_loaded_scalar_module_proof_selections, check_loaded_scalar_module_proofs, check_scalar_module_proof, check_scalar_module_proofs, ScalarProofDeclarations, ScalarProofCallOutcome, check_scalar_package, check_scalar_package_with_dormant_sources, check_scalar_package_ordered_with_dormant_sources, ScalarOrderedCheckerOutcome, ScalarOrderedCheckerFailure, ScalarProofModuleInput, ScalarModuleProofOutcome, ScalarCheckerFailure, ScalarCheckerIntegerWitness, ScalarCheckerOperation, ScalarCheckerOutcome, ScalarCheckerScope};
+#[cfg(feature = "internal-checker")]
+pub(crate) use checker_project::derive_scalar_proof_declarations_from_cst;
+#[cfg(feature = "internal-checker")]
+pub(crate) use checker_project::{derive_configured_scalar_proof_declarations_from_cst, derive_configured_root_scalar_proof_declarations_from_cst};
 pub(crate) use reference::aggregate::{AggregateReservations, ClosedAggregates, ClosedBody, ClosedCall, ClosedInitializer, ClosedInitializerInput, ClosedInput, ClosedReturn};
 pub(crate) use static_calls::{BoundLexicalCallable, PreparedProgram};
 pub use static_calls::{
@@ -4465,6 +4995,22 @@ fn derive_type(node: &CstNode) -> ScalarType {
         }
     }
     ty
+}
+
+fn runtime_array_suffix_count(ty: &ScalarType) -> usize {
+    match ty {
+        ScalarType::RuntimeArray { element, .. } => 1 + runtime_array_suffix_count(element),
+        ScalarType::RawPointer(inner)
+        | ScalarType::CheckedReference { inner, .. }
+        | ScalarType::Array { element: inner, .. } => runtime_array_suffix_count(inner),
+        ScalarType::Callable { outputs, parameters } => outputs
+            .outputs
+            .iter()
+            .map(|output| runtime_array_suffix_count(&output.ty))
+            .chain(parameters.iter().map(runtime_array_suffix_count))
+            .sum(),
+        _ => 0,
+    }
 }
 
 fn derive_callable_array_type(node: &CstNode) -> ScalarType {
@@ -4656,10 +5202,10 @@ fn string_error_span(token: &CstToken, start: usize, length: usize) -> ByteSpan 
 }
 
 fn derive_block(node: &CstNode) -> ScalarBlock {
-    derive_block_with_context(node, false)
+    derive_block_with_context(node, false, &contextual::ContextualPlaces::default())
 }
 
-fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBlock {
+fn derive_block_with_context(node: &CstNode, unsafe_context: bool, places: &contextual::ContextualPlaces) -> ScalarBlock {
     let mut items = Vec::new();
     let mut terminated_items = Vec::new();
     let mut last_block_item = None;
@@ -4667,7 +5213,7 @@ fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBloc
     for child in node.children() {
         match child.kind() {
             SyntaxKind::BlockItem => {
-                let item = derive_block_item(&child);
+                let item = derive_block_item(&child, places);
                 let has_nested_terminator = matches!(item, ScalarBlockItem::LocalFunction(_));
                 items.push(item);
                 terminated_items.push(has_nested_terminator || child.children_with_tokens().any(|element| {
@@ -4693,7 +5239,7 @@ fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBloc
                 .filter(|child| child.kind() == SyntaxKind::Expression)
                 .enumerate()
                 .map(|(position, child)| {
-                    let value = derive_expression(&child);
+                    let value = derive_expression_with_places(&child, places);
                     ScalarOutputValue {
                         position,
                         ty: ScalarType::Error,
@@ -4743,16 +5289,16 @@ fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBloc
     }
 }
 
-fn derive_block_item(node: &CstNode) -> ScalarBlockItem {
+fn derive_block_item(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarBlockItem {
     let child = node.children().next().expect("block item");
     match child.kind() {
-        SyntaxKind::FunctionDecl => ScalarBlockItem::LocalFunction(Box::new(derive_function(&child))),
-        SyntaxKind::LocalBinding => ScalarBlockItem::LocalBinding(derive_binding(&child)),
+        SyntaxKind::FunctionDecl => ScalarBlockItem::LocalFunction(Box::new(derive_function(&child, places))),
+        SyntaxKind::LocalBinding => ScalarBlockItem::LocalBinding(derive_binding(&child, places)),
         SyntaxKind::Expression => {
             let actual = child.children().next().expect("expression");
             match actual.kind() {
-                SyntaxKind::Assignment => ScalarBlockItem::Assignment(derive_assignment(&actual)),
-                _ => match derive_expression(&child) {
+                SyntaxKind::Assignment => ScalarBlockItem::Assignment(derive_assignment(&actual, places)),
+                _ => match derive_expression_with_places(&child, places) {
                     ScalarExpression::Assignment(assignment) => ScalarBlockItem::Assignment(*assignment),
                     expression => ScalarBlockItem::Expression(expression),
                 },
@@ -4762,15 +5308,15 @@ fn derive_block_item(node: &CstNode) -> ScalarBlockItem {
     }
 }
 
-fn derive_executable_item(node: &CstNode) -> ScalarBlockItem {
+fn derive_executable_item(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarBlockItem {
     let child = node.children().next().expect("executable item");
     match child.kind() {
-        SyntaxKind::Assignment => ScalarBlockItem::Assignment(derive_assignment(&child)),
+        SyntaxKind::Assignment => ScalarBlockItem::Assignment(derive_assignment(&child, places)),
         SyntaxKind::Expression => {
             let actual = child.children().next().expect("expression");
             match actual.kind() {
-                SyntaxKind::Assignment => ScalarBlockItem::Assignment(derive_assignment(&actual)),
-                _ => ScalarBlockItem::Expression(derive_expression(&child)),
+                SyntaxKind::Assignment => ScalarBlockItem::Assignment(derive_assignment(&actual, places)),
+                _ => ScalarBlockItem::Expression(derive_expression_with_places(&child, places)),
             }
         }
         _ => panic!("top-level item grammar"),
@@ -4786,7 +5332,7 @@ fn assignment_member_receiver(place: &ScalarPlace) -> Option<(String, ByteSpan)>
     }
 }
 
-fn derive_assignment(node: &CstNode) -> ScalarAssignment {
+fn derive_assignment(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarAssignment {
     let compound = node.children_with_tokens()
         .find(|child| child.kind() == SyntaxKind::CompoundAssignmentOperator)
         .map(|element| {
@@ -4818,7 +5364,7 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
                 })
                 .collect();
             let target = identifiers.last().expect("assignment target name");
-            let place = derive_place(&target_node);
+            let place = derive_place(&target_node, places);
             let receiver = assignment_member_receiver(&place);
             ScalarAssignmentTarget {
                 receiver: receiver.as_ref().map(|(name, _)| name.clone()),
@@ -4845,7 +5391,7 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
     let values = output_list
         .children()
         .filter(|child| child.kind() == SyntaxKind::Expression)
-        .map(|child| derive_expression(&child))
+        .map(|child| derive_expression_with_places(&child, places))
         .collect::<Vec<_>>();
     let value = values[0].clone();
     ScalarAssignment {
@@ -4861,7 +5407,7 @@ fn derive_assignment(node: &CstNode) -> ScalarAssignment {
     }
 }
 
-fn derive_match(actual: &CstNode) -> ScalarExpression {
+fn derive_match(actual: &CstNode, places: &contextual::ContextualPlaces) -> ScalarExpression {
     let scrutinee = actual.children().find(|child| child.kind() == SyntaxKind::Expression)
         .expect("match scrutinee");
     let arms = actual.children().filter(|child| child.kind() == SyntaxKind::MatchArm)
@@ -4880,11 +5426,12 @@ fn derive_match(actual: &CstNode) -> ScalarExpression {
                 bindings,
                 tag: None,
                 payload_types: Vec::new(),
-                body: derive_block(&body),
+                body: derive_block_with_context(&body, false, places),
             }
         }).collect();
-    ScalarExpression::Match { scrutinee: Box::new(derive_expression(&scrutinee)), arms,
-        scrutinee_type: None, span: wosy_syntax::byte_span(actual) }
+    let span = wosy_syntax::byte_span(actual);
+    ScalarExpression::Match { scrutinee: Box::new(derive_expression_with_places(&scrutinee, places)), arms,
+        scrutinee_type: None, proof_receipt: places.runtime_matches.get(&span).cloned(), span }
 }
 
 fn derive_enum_constructor(actual: &CstNode) -> ScalarExpression {
@@ -4903,6 +5450,10 @@ fn derive_enum_constructor(actual: &CstNode) -> ScalarExpression {
 }
 
 fn derive_expression(node: &CstNode) -> ScalarExpression {
+    derive_expression_with_places(node, &contextual::ContextualPlaces::default())
+}
+
+fn derive_expression_with_places(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarExpression {
     let wrapped;
     let actual = if node.kind() == SyntaxKind::Expression {
         wrapped = node.children().next().unwrap_or_else(|| semantic_child_out_of_bounds(0));
@@ -4912,22 +5463,22 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
     };
     match actual.kind() {
         SyntaxKind::CallableLiteral => ScalarExpression::CallableLiteral(Box::new(derive_callable_literal(actual))),
-        SyntaxKind::MatchExpr => derive_match(actual),
+        SyntaxKind::MatchExpr => derive_match(actual, places),
         SyntaxKind::EnumConstructor => derive_enum_constructor(actual),
         SyntaxKind::IfExpr => {
             let mut children = actual.children();
             ScalarExpression::If {
-                condition: Box::new(derive_expression(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(0)))),
-                then_branch: derive_block(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(1))),
-                else_branch: derive_block(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(2))),
+                condition: Box::new(derive_expression_with_places(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(0)), places)),
+                then_branch: derive_block_with_context(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(1)), false, places),
+                else_branch: derive_block_with_context(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(2)), false, places),
                 span: wosy_syntax::byte_span(actual),
             }
         }
         SyntaxKind::UnitIfExpr => {
             let mut children = actual.children();
             ScalarExpression::UnitIf {
-                condition: Box::new(derive_expression(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(0)))),
-                then_branch: derive_block(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(1))),
+                condition: Box::new(derive_expression_with_places(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(0)), places)),
+                then_branch: derive_block_with_context(&children.next().unwrap_or_else(|| semantic_child_out_of_bounds(1)), false, places),
                 span: wosy_syntax::byte_span(actual),
             }
         }
@@ -4936,7 +5487,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 .into_iter()
                 .find(|child| child.kind() == SyntaxKind::Block)
                 .expect("unsafe block"),
-            true,
+            true, places,
         )),
         SyntaxKind::GeneratedArrayLiteral => {
             let mut expressions = actual.children().filter(|child| child.kind() == SyntaxKind::Expression);
@@ -4951,7 +5502,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
             let receiver = actual.children().find(|child| child.kind() == SyntaxKind::IndexedPlace)
                 .expect("indexed callable place");
             ScalarExpression::IndexedCall {
-                place: derive_place(&receiver),
+                place: derive_place(&receiver, places),
                 arguments: actual.children().filter(|child| child.kind() == SyntaxKind::Expression)
                     .map(|child| derive_expression(&child)).collect(),
                 span: wosy_syntax::byte_span(actual),
@@ -4960,7 +5511,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
         SyntaxKind::ArrayLiteral => ScalarExpression::ArrayLiteral {
             elements: actual.children()
                 .filter(|child| child.kind() == SyntaxKind::Expression)
-                .map(|child| derive_expression(&child))
+                .map(|child| derive_expression_with_places(&child, places))
                 .collect(),
             span: wosy_syntax::byte_span(actual),
         },
@@ -4976,7 +5527,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
             let (_, first) = children
                 .next()
                 .unwrap_or_else(|| semantic_child_out_of_bounds(0));
-            let mut value = derive_element(&first);
+            let mut value = derive_element(&first, places);
             while let Some((index, element)) = children.next() {
                 let NodeOrToken::Token(operator_token) = element else {
                     panic!("binary operator token")
@@ -4985,7 +5536,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 let (_, right) = children
                     .next()
                     .unwrap_or_else(|| semantic_child_out_of_bounds(index + 1));
-                let right = derive_element(&right);
+                let right = derive_element(&right, places);
                 let span = ByteSpan::new(span_of(&value).start, span_of(&right).end);
                 value = ScalarExpression::Binary {
                     operator,
@@ -5002,7 +5553,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 panic!("unary expression children")
             };
             let NodeOrToken::Token(operator_token) = first else {
-                return derive_element(&first);
+                return derive_element(&first, places);
             };
             let operator = match operator_token.text() {
                 "!" => UnaryOperator::LogicalNot,
@@ -5010,7 +5561,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 "-" => UnaryOperator::Negate,
                 _ => panic!("unary operator grammar"),
             };
-            let operand = derive_element(&children.next().expect("unary operand"));
+            let operand = derive_element(&children.next().expect("unary operand"), places);
             let span = ByteSpan::new(
                 operator_token.text_range().start().into(),
                 span_of(&operand).end,
@@ -5084,7 +5635,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 first_argument.map_or((None, children), |(first, rest)| (Some(first), rest));
             let arguments = first_argument.into_iter().chain(remaining_arguments)
                 .filter(|child| child.kind() == SyntaxKind::Expression)
-                .map(|child| derive_expression(&child))
+                .map(|child| derive_expression_with_places(&child, places))
                 .collect();
             ScalarExpression::Call {
                 receiver: receiver.as_ref().map(|token| token.text().to_owned()),
@@ -5168,7 +5719,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 .find(|child| child.kind() == SyntaxKind::DereferencedField)
             {
                 ScalarExpression::Dereference {
-                    place: derive_place(&field),
+                    place: derive_place(&field, places),
                     span: wosy_syntax::byte_span(actual),
                 }
             } else {
@@ -5176,15 +5727,22 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                     &semantic_children(actual)
                         .next()
                         .unwrap_or_else(|| semantic_child_out_of_bounds(0)),
+                    places,
                 )
             }
         }
+        SyntaxKind::ContextualPlace => {
+            let span = wosy_syntax::byte_span(&actual);
+            let (binding, ty) = places.operand(span, contextual::ContextualRole::Read)
+                .expect("prepared contextual read");
+            ScalarExpression::Contextual { binding: binding.clone(), ty: ty.clone(), span }
+        }
         SyntaxKind::IndexedPlace => ScalarExpression::IndexedRead {
-            place: derive_place(actual),
+            place: derive_place(actual, places),
             span: wosy_syntax::byte_span(actual),
         },
         SyntaxKind::Dereference | SyntaxKind::DereferencedField => ScalarExpression::Dereference {
-            place: derive_place(actual),
+            place: derive_place(actual, places),
             span: wosy_syntax::byte_span(actual),
         },
         SyntaxKind::CheckedAddress => {
@@ -5205,7 +5763,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 } else {
                     ScalarReferenceMutability::Shared
                 },
-                place: derive_place(&target),
+                place: derive_place(&target, places),
                 span: wosy_syntax::byte_span(actual),
             }
         }
@@ -5215,7 +5773,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 .find(|child| child.kind() == SyntaxKind::PlaceTarget)
                 .expect("raw address target");
             ScalarExpression::RawAddress {
-                place: derive_place(&target),
+                place: derive_place(&target, places),
                 span: wosy_syntax::byte_span(actual),
             }
         }
@@ -5228,7 +5786,7 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                     let value = field
                         .descendants()
                         .find(|child| child.kind() == SyntaxKind::Expression)
-                        .map(|child| derive_expression(&child))
+                        .map(|child| derive_expression_with_places(&child, places))
                         .expect("field value");
                     ScalarStructLiteralField {
                         name: name.text().to_owned(),
@@ -5246,35 +5804,37 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
                 .collect(),
             span: wosy_syntax::byte_span(actual),
         },
-        SyntaxKind::Assignment => ScalarExpression::Assignment(Box::new(derive_assignment(actual))),
-        SyntaxKind::Parenthesized => derive_expression(
-            &actual.children().next().unwrap_or_else(|| semantic_child_out_of_bounds(0)),
+        SyntaxKind::Assignment => ScalarExpression::Assignment(Box::new(derive_assignment(actual, places))),
+        SyntaxKind::Parenthesized => derive_expression_with_places(
+            &actual.children().next().unwrap_or_else(|| semantic_child_out_of_bounds(0)), places,
         ),
         SyntaxKind::Expression => derive_element(
             &semantic_children(actual)
                 .next()
                 .unwrap_or_else(|| semantic_child_out_of_bounds(0)),
+            places,
         ),
         _ => semantic_children(actual)
             .next()
-            .map(|first| derive_element(&first))
+            .map(|first| derive_element(&first, places))
             .unwrap_or_else(|| panic!("expression grammar {:?}", actual.kind())),
     }
 }
 
-fn derive_place(node: &CstNode) -> ScalarPlace {
+fn derive_place(node: &CstNode, places: &contextual::ContextualPlaces) -> ScalarPlace {
     match node.kind() {
         SyntaxKind::ParenthesizedDereferencePlace => derive_place(
             &node.descendants()
                 .find(|child| child.kind() == SyntaxKind::Dereference)
                 .expect("parenthesized dereference place"),
+            places,
         ),
         SyntaxKind::PlaceTarget => {
-            derive_place(&direct_nodes(node).into_iter().next().expect("place target"))
+            derive_place(&direct_nodes(node).into_iter().next().expect("place target"), places)
         }
         SyntaxKind::AssignmentTarget => {
             if let Some(child) = direct_nodes(node).into_iter().next() {
-                derive_place(&child)
+                derive_place(&child, places)
             } else {
                 let name = direct_token(node, SyntaxKind::Identifier).expect("place name");
                 ScalarPlace::Name {
@@ -5291,6 +5851,12 @@ fn derive_place(node: &CstNode) -> ScalarPlace {
             }
         }
         SyntaxKind::QualifiedMember => derive_qualified_member_place(node, node.children().next()),
+        SyntaxKind::ContextualPlace => {
+            let span = wosy_syntax::byte_span(node);
+            let (binding, ty) = places.operand(span, contextual::ContextualRole::Assign)
+                .expect("prepared contextual assignment");
+            ScalarPlace::Contextual { binding: binding.clone(), ty: ty.clone(), span }
+        }
         SyntaxKind::DereferencedField => {
             let field = direct_token(node, SyntaxKind::Identifier).expect("field name");
             let parent = direct_nodes(node)
@@ -5302,7 +5868,7 @@ fn derive_place(node: &CstNode) -> ScalarPlace {
                 .find(|child| child.kind() == SyntaxKind::Dereference)
                 .expect("dereference expression");
             ScalarPlace::Field {
-                base: Box::new(derive_place(&dereference)),
+                base: Box::new(derive_place(&dereference, places)),
                 field: ScalarFieldReference::Unresolved {
                     name: field.text().to_owned(),
                     span: token_span(&field),
@@ -5314,11 +5880,12 @@ fn derive_place(node: &CstNode) -> ScalarPlace {
             raw_explicit: node.children_with_tokens().any(|element| {
                 matches!(element, NodeOrToken::Token(token) if token.text() == "*?")
             }),
-            pointer: Box::new(derive_expression(
+            pointer: Box::new(derive_expression_with_places(
                 &direct_nodes(node)
                     .into_iter()
                     .next()
                     .expect("dereference pointer"),
+                places,
             )),
             span: wosy_syntax::byte_span(node),
         },
@@ -5329,7 +5896,7 @@ fn derive_place(node: &CstNode) -> ScalarPlace {
                 .find(|child| {
                     !matches!(child.kind(), SyntaxKind::IndexSuffix | SyntaxKind::IndexFieldSuffix)
                 })
-                .map(derive_place)
+                .map(|child| derive_place(child, places))
                 .unwrap_or_else(|| {
                     let name =
                         direct_token(node, SyntaxKind::Identifier).expect("indexed place name");
@@ -5346,7 +5913,8 @@ fn derive_place(node: &CstNode) -> ScalarPlace {
                     let index = suffix.children().find(|child| child.kind() == SyntaxKind::Expression)
                         .expect("indexed place expression");
                     ScalarPlace::Index { base: Box::new(place),
-                        index_span: wosy_syntax::byte_span(&index), index: Box::new(derive_expression(&index)), span }
+                        index_span: wosy_syntax::byte_span(&index),
+                        index: Box::new(derive_expression_with_places(&index, places)), span }
                 } else {
                     let field = direct_token(suffix, SyntaxKind::Identifier).expect("indexed field name");
                     ScalarPlace::Field { base: Box::new(place), field: ScalarFieldReference::Unresolved {
@@ -5434,9 +6002,9 @@ fn direct_token(node: &CstNode, kind: SyntaxKind) -> Option<CstToken> {
         })
 }
 
-fn derive_element(element: &NodeOrToken<CstNode, CstToken>) -> ScalarExpression {
+fn derive_element(element: &NodeOrToken<CstNode, CstToken>, places: &contextual::ContextualPlaces) -> ScalarExpression {
     match element {
-        NodeOrToken::Node(node) => derive_expression(node),
+        NodeOrToken::Node(node) => derive_expression_with_places(node, places),
         NodeOrToken::Token(token) => match token.kind() {
             SyntaxKind::Boolean => ScalarExpression::Boolean {
                 value: token.text() == "true",
@@ -5540,7 +6108,9 @@ fn span_of(expression: &ScalarExpression) -> ByteSpan {
         ScalarExpression::CallableLiteral(literal) => literal.span,
         ScalarExpression::Assignment(assignment) => assignment.span,
         ScalarExpression::EnumConstructor { span, .. } | ScalarExpression::Match { span, .. } => *span,
+        ScalarExpression::RuntimeMatch(site) => site.span(),
         ScalarExpression::Name { span, .. }
+        | ScalarExpression::Contextual { span, .. }
         | ScalarExpression::Member { span, .. }
         | ScalarExpression::ValueField { span, .. }
         | ScalarExpression::Integer { span, .. }

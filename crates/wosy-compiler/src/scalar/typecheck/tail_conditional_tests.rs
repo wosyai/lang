@@ -38,6 +38,7 @@ fn assert_conditional_types(
         target_layout: ScalarTargetLayout::NATIVE64,
     };
     let module = ScalarModuleTyping {
+        struct_index: Default::default(),
         source: &source,
         members: &scope,
         inferred_storage: &BTreeMap::new(),

@@ -21,6 +21,10 @@ impl ScalarProgramTyping<'_> {
     }
 }
 
+type ProjectStructIndex = std::rc::Rc<std::cell::OnceCell<
+    BTreeMap<std::rc::Rc<ScalarStructId>, (usize, usize)>,
+>>;
+
 pub(super) struct ScalarModuleTyping<'a> {
     pub source: &'a SourceIdentity,
     pub members: &'a BTreeMap<String, ScalarType>,
@@ -29,11 +33,13 @@ pub(super) struct ScalarModuleTyping<'a> {
     pub structs: &'a [ScalarStruct],
     pub enums: &'a [ScalarEnum],
     pub target_layout: ScalarTargetLayout,
+    pub struct_index: ProjectStructIndex,
 }
 
 pub(super) fn split_module_typing(
     modules: &mut [ScalarModule],
 ) -> (Vec<ScalarModuleTyping<'_>>, Vec<&mut [ScalarItem]>) {
+    let struct_index = ProjectStructIndex::default();
     modules
         .iter_mut()
         .map(|module| {
@@ -46,6 +52,7 @@ pub(super) fn split_module_typing(
                     structs: &module.structs,
                     enums: &module.enums,
                     target_layout: module.target_layout,
+                    struct_index: struct_index.clone(),
                 },
                 module.items.as_mut_slice(),
             )
@@ -399,7 +406,9 @@ pub(super) fn expression_span(expression: &ScalarExpression) -> ByteSpan {
         ScalarExpression::Match { span, .. } => *span,
         ScalarExpression::EnumConstructor { span, .. } => *span,
         ScalarExpression::Assignment(assignment) => assignment.span,
+        ScalarExpression::RuntimeMatch(site) => site.span(),
         ScalarExpression::Name { span, .. }
+        | ScalarExpression::Contextual { span, .. }
         | ScalarExpression::Integer { span, .. }
         | ScalarExpression::InvalidInteger { span, .. }
         | ScalarExpression::Float { span, .. }
@@ -1584,6 +1593,7 @@ pub(super) fn block_item_type_in_module(
         },
         ScalarBlockItem::LocalBinding(binding) => {
             for receiver in &binding.receivers {
+                if receiver.contextual_storage.is_some() { inference.record_runtime_contextual_local(); }
                 validate_identifier_style(
                     &module.source,
                     &receiver.name,
@@ -1637,6 +1647,13 @@ pub(super) fn block_item_type_in_module(
                 binding, scope, visible_names, folded_names, diagnostics, unsafe_context,
                 overloads, inference,
             );
+            #[cfg(feature = "internal-checker")]
+            if matches!(binding.receivers.as_slice(), [receiver] if receiver.contextual_storage.is_none())
+                && actual == binding.declared_type
+                && (actual == ScalarType::Bool || is_integer_type(&actual))
+            {
+                inference.note_ordinary_snapshot_read(&binding.value, scope);
+            }
             validate_output_receivers_in_module(
                 &binding.value,
                 &binding.receivers,
@@ -1666,6 +1683,9 @@ pub(super) fn block_item_type_in_module(
                     overloads,
                     inference,
                 );
+            if binding.contextual_storage().is_some() {
+                return ScalarType::Unit;
+            }
             if declare_module_name(
                 module,
                 &binding.name,
@@ -3989,10 +4009,10 @@ fn is_float_arithmetic_operator(operator: &BinaryOperator) -> bool {
 // Leaves and obvious non-float shapes need no cache access. Check both
 // children shallowly before following a composite, so ordinary arithmetic
 // spines with a named or integer operand have no recursive shape walk.
-fn is_homogeneous_bitwise(operator: &BinaryOperator) -> bool {
+fn is_homogeneous_integer_operator(operator: &BinaryOperator) -> bool {
     matches!(
         operator,
-        BinaryOperator::BitAnd
+        BinaryOperator::IntegerMode(crate::scalar::IntegerArithmeticKind::Add, crate::scalar::IntegerArithmeticMode::Wrapping) | BinaryOperator::BitAnd
             | BinaryOperator::BitOr
             | BinaryOperator::BitXor
             | BinaryOperator::ShiftLeft
@@ -4239,8 +4259,25 @@ fn float_literal_fits_type(value: f64, ty: &ScalarType) -> bool {
     }
 }
 
-fn integer_literal_fits_type(value: &BigInt, ty: &ScalarType) -> bool {
-    let (minimum, maximum) = match ty {
+pub(super) fn concrete_integer_literal(expression: &ScalarExpression) -> Option<std::borrow::Cow<'_, BigInt>> {
+    match expression {
+        ScalarExpression::Integer { value, .. } => Some(std::borrow::Cow::Borrowed(value)),
+        ScalarExpression::Unary { operator: UnaryOperator::Negate, operand, .. } => {
+            let ScalarExpression::Integer { value, .. } = operand.as_ref() else {
+                return None;
+            };
+            Some(std::borrow::Cow::Owned(-value))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn integer_literal_fits_type(value: &BigInt, ty: &ScalarType) -> bool {
+    integer_bounds(ty).is_some_and(|(minimum, maximum)| value >= &minimum && value <= &maximum)
+}
+
+pub(super) fn integer_bounds(ty: &ScalarType) -> Option<(BigInt, BigInt)> {
+    Some(match ty {
         ScalarType::I8 => (BigInt::from(i8::MIN), BigInt::from(i8::MAX)),
         ScalarType::I16 => (BigInt::from(i16::MIN), BigInt::from(i16::MAX)),
         ScalarType::I32 => (BigInt::from(i32::MIN), BigInt::from(i32::MAX)),
@@ -4251,9 +4288,21 @@ fn integer_literal_fits_type(value: &BigInt, ty: &ScalarType) -> bool {
         ScalarType::U32 => (BigInt::from(0), BigInt::from(u32::MAX)),
         ScalarType::U64 => (BigInt::from(0), BigInt::from(u64::MAX)),
         ScalarType::U128 => (BigInt::from(0), BigInt::from(u128::MAX)),
-        _ => return false,
-    };
-    value >= &minimum && value <= &maximum
+        _ => return None,
+    })
+}
+
+// Numeric bounds come only from the fixed-width checked integer type.
+// Two in-type operands can cross its full modulus at most once.
+#[cfg(any(test, feature = "internal-checker"))]
+pub(super) fn wrapping_integer_sum(
+    left: &BigInt, right: &BigInt, min: &BigInt, max: &BigInt,
+) -> Option<BigInt> {
+    if left < min || left > max || right < min || right > max { return None; }
+    let sum = left + right;
+    Some(if &sum < min { sum + (max - min + 1u8) }
+        else if &sum > max { sum - (max - min + 1u8) }
+        else { sum })
 }
 
 pub(super) fn expression_type_in_module(
@@ -4484,6 +4533,89 @@ pub(super) fn tail_match_types(
     actual
 }
 
+// Ordinary compilation validates analysis syntax and types, but does not
+// require singleton Check output or carry any hypothetical effects to lowering.
+fn check_runtime_analysis_directive(
+    directive: Result<super::analysis_directive::CheckerDirective<'_>, super::analysis_directive::CheckerDirectiveShapeError>,
+    expression: &ScalarExpression,
+    module: &ScalarModuleTyping<'_>,
+    modules: &[ScalarModuleTyping<'_>],
+    diagnostics: &mut Vec<super::Diagnostic>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+    mut check: impl FnMut(&ScalarExpression, Option<&ScalarType>, &mut Vec<super::Diagnostic>, &mut ScalarInferenceBuilder<'_>) -> ScalarType,
+) -> ScalarType {
+    use super::analysis_directive::CheckerFileContent;
+    let directive = match directive {
+        Ok(directive) => directive,
+        Err(error) => {
+            diagnostics.push(module_diagnostic(module, "B0003", error.kind.message(), error.span));
+            return ScalarType::Error;
+        }
+    };
+    let before = diagnostics.len();
+    let cond = check(directive.condition, Some(&ScalarType::Bool), diagnostics, inference);
+    expect_module_type(module, &ScalarType::Bool, &cond, expression_span(directive.condition), diagnostics);
+    let [Some(stdout), Some(stderr), Some(code)] = [directive.output.stdout, directive.output.stderr, directive.output.code] else {
+        diagnostics.push(module_diagnostic(module, "B0003", "checker output requires stdout, stderr, code and files", expression_span(expression)));
+        return ScalarType::Error;
+    };
+    let Some(files) = directive.output.files else {
+        diagnostics.push(module_diagnostic(module, "B0003", "checker output requires stdout, stderr, code and files", expression_span(expression)));
+        return ScalarType::Error;
+    };
+    let code_type = check(code, None, diagnostics, inference);
+    if !is_error_type(&code_type) && !is_integer_type(&code_type) {
+        diagnostics.push(module_diagnostic(module, "B0003", "checker output code requires an integer value", expression_span(code)));
+    }
+    fn text(
+        node: &ScalarExpression, module: &ScalarModuleTyping<'_>, modules: &[ScalarModuleTyping<'_>],
+        diagnostics: &mut Vec<super::Diagnostic>, inference: &mut ScalarInferenceBuilder<'_>,
+        check: &mut impl FnMut(&ScalarExpression, Option<&ScalarType>, &mut Vec<super::Diagnostic>, &mut ScalarInferenceBuilder<'_>) -> ScalarType,
+    ) {
+        if matches!(node, ScalarExpression::Utf8 { .. }) { return; }
+        let ty = check(node, None, diagnostics, inference);
+        if !is_error_type(&ty) && utf8_type_from_context(module, modules, &ty).is_none() {
+            diagnostics.push(module_diagnostic(module, "B0003", "checker output text requires a utf8 value", expression_span(node)));
+        }
+    }
+    fn state(
+        node: &ScalarExpression, module: &ScalarModuleTyping<'_>, diagnostics: &mut Vec<super::Diagnostic>,
+        inference: &mut ScalarInferenceBuilder<'_>,
+        check: &mut impl FnMut(&ScalarExpression, Option<&ScalarType>, &mut Vec<super::Diagnostic>, &mut ScalarInferenceBuilder<'_>) -> ScalarType,
+    ) {
+        match node {
+            ScalarExpression::StructLiteral { fields, .. } => {
+                let mut seen = BTreeSet::new();
+                for field in fields {
+                    if !seen.insert(field.name.as_str()) {
+                        diagnostics.push(module_diagnostic(module, "B0003", "duplicate checker state field", field.name_span));
+                    }
+                    state(&field.value, module, diagnostics, inference, check);
+                }
+            }
+            ScalarExpression::ArrayLiteral { elements, .. } => for element in elements {
+                state(element, module, diagnostics, inference, check);
+            },
+            ScalarExpression::Utf8 { .. } => {}
+            ScalarExpression::Call { receiver: Some(receiver), name, type_arguments, arguments, .. }
+                if receiver == "core" && name == "source" && type_arguments.is_empty() && arguments.is_empty() => {}
+            _ => { let _ = check(node, None, diagnostics, inference); }
+        }
+    }
+    text(stdout, module, modules, diagnostics, inference, &mut check);
+    text(stderr, module, modules, diagnostics, inference, &mut check);
+    for file in files {
+        text(file.path, module, modules, diagnostics, inference, &mut check);
+        match file.content {
+            CheckerFileContent::Text(node) => text(node, module, modules, diagnostics, inference, &mut check),
+            CheckerFileContent::State(node) => state(node, module, diagnostics, inference, &mut check),
+        }
+    }
+    if cond != ScalarType::Bool || diagnostics.len() != before { return ScalarType::Error; }
+    inference.record_runtime_erased_directive(expression);
+    ScalarType::Unit
+}
+
 fn check_expression_type_in_module(
     expression: &ScalarExpression,
     scope: &BTreeMap<String, ScalarType>,
@@ -4496,7 +4628,135 @@ fn check_expression_type_in_module(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    #[cfg(any(test, feature = "internal-checker"))]
+    let analysis_mode = inference.checker_directives_enabled();
+    #[cfg(not(any(test, feature = "internal-checker")))]
+    let analysis_mode = false;
+    if !analysis_mode {
+        if let Some(directive) = super::analysis_directive::CheckerDirective::from_expression(expression) {
+            return check_runtime_analysis_directive(
+                directive, expression, module, modules, diagnostics, inference,
+                |value, expected, diagnostics, inference| expression_type_in_module_expected(
+                    value, expected, scope, visible_names, folded_names, module, modules,
+                    diagnostics, unsafe_context, overloads, inference,
+                ),
+            );
+        }
+    }
+    #[cfg(any(test, feature = "internal-checker"))]
+    if inference.checker_directives_enabled() {
+        if let Some(directive) = super::checker_directive::CheckerDirective::from_expression(expression) {
+            let directive = match directive {
+                Ok(directive) => directive,
+                Err(error) => {
+                    diagnostics.push(module_diagnostic(
+                        module,
+                        "B0003",
+                        error.kind.message(),
+                        error.span,
+                    ));
+                    return ScalarType::Error;
+                }
+            };
+            let previous_diagnostics = diagnostics.len();
+            let condition = expression_type_in_module_expected(
+                directive.condition,
+                Some(&ScalarType::Bool),
+                scope,
+                visible_names,
+                folded_names,
+                module,
+                modules,
+                diagnostics,
+                unsafe_context,
+                overloads,
+                inference,
+            );
+            expect_module_type(
+                module,
+                &ScalarType::Bool,
+                &condition,
+                expression_span(directive.condition),
+                diagnostics,
+            );
+            #[cfg(feature = "internal-checker")]
+            let configured_output = directive.output.explicit_with_state(|expression| {
+                use super::checker_directive::{CheckerAggregateProjection, CheckerStateSelection, CheckerStateType};
+                if let ScalarExpression::Member { receiver, name, enum_tag: None, .. } = expression {
+                    let ScalarType::Struct(owner) = scope.get(receiver)? else { return None; };
+                    let (owner, field) = checked_authored_snapshot_field(owner, name, modules)?;
+                    let ty = &field.ty;
+                    if *ty != ScalarType::Bool && !is_integer_type(ty) { return None; }
+                    let selection = CheckerStateSelection::LexicalProjection {
+                        receiver: receiver.as_str().into(),
+                        component: CheckerAggregateProjection::Nominal { owner, field: field.id.index },
+                    };
+                    return Some((selection, CheckerStateType::Scalar(ty.clone())));
+                }
+                if let Some((name, index)) = super::checker_directive::direct_array_index(expression) {
+                    let ScalarType::Array { element, length, .. } = scope.get(name)? else { return None; };
+                    let ScalarExpression::Integer { value, .. } = index else { return None; };
+                    let index = usize::try_from(value).ok()?;
+                    if index >= 64 || u64::try_from(index).ok()? >= *length || *length > 64
+                        || (element.as_ref() != &ScalarType::Bool && !is_integer_type(element))
+                    {
+                        return None;
+                    }
+                    let selection = CheckerStateSelection::LexicalProjection {
+                        receiver: name.into(),
+                        component: CheckerAggregateProjection::FixedArray { length: *length, index },
+                    };
+                    return Some((selection, CheckerStateType::Scalar(element.as_ref().clone())));
+                }
+                if !matches!(expression, ScalarExpression::Name { .. } | ScalarExpression::Contextual { .. })
+                {
+                    return None;
+                }
+                let ty = expression_type_in_module_expected(
+                    expression, None, scope, visible_names, folded_names, module, modules, diagnostics,
+                    unsafe_context, overloads, inference,
+                );
+                let selection = match expression {
+                    ScalarExpression::Name { name, .. } => CheckerStateSelection::Lexical(name.as_str().into()),
+                    ScalarExpression::Contextual { binding, .. } => CheckerStateSelection::Binding(binding.clone()),
+                    _ => return None,
+                };
+                match ty {
+                    ScalarType::Struct(id) if matches!(&selection, CheckerStateSelection::Lexical(_)) =>
+                        Some((selection, CheckerStateType::Nominal(inference.shared_snapshot_type(id)))),
+                    ScalarType::Array { .. } if matches!(&selection, CheckerStateSelection::Lexical(_)) =>
+                        Some((selection, CheckerStateType::FixedArray)),
+                    ty if ty == ScalarType::Bool || is_integer_type(&ty) =>
+                        Some((selection, CheckerStateType::Scalar(ty))),
+                    _ => None,
+                }
+            });
+            #[cfg(not(feature = "internal-checker"))]
+            let configured_output = directive.output.explicit_literal();
+            let Some(output) = configured_output else {
+                diagnostics.push(module_diagnostic(
+                    module,
+                    "B0003",
+                    "checker directive requires supported concrete output selections",
+                    expression_span(expression),
+                ));
+                return ScalarType::Error;
+            };
+            if !matches!(condition, ScalarType::Bool) || diagnostics.len() != previous_diagnostics {
+                return ScalarType::Error;
+            }
+            inference.record_checker_directive(
+                expression,
+                super::checker_directive::CheckedDirectiveMarker {
+                    operation: directive.operation,
+                    output,
+                },
+            );
+            return ScalarType::Unit;
+        }
+    }
     match expression {
+        ScalarExpression::RuntimeMatch(site) => site.ty().clone(),
         ScalarExpression::CallableLiteral(literal) => check_callable_literal(
             literal, None, scope, visible_names, folded_names, TailConditionalTyping::Module { module, modules },
             diagnostics, overloads, inference,
@@ -4544,7 +4804,7 @@ fn check_expression_type_in_module(
             if is_error_type(&ty) {
                 return ScalarType::Error;
             }
-            match checked_value_field(&ty, name, modules.iter().flat_map(|module| module.structs.iter())) {
+            match checked_value_field(&ty, name, |id| checked_project_struct(id, modules).map(|(_, structure)| structure)) {
                 Ok(field) => {
                     inference.record_value_field(expression, &field.id);
                     check_value_field_output_type(field.ty.clone(), *name_span, indices, scope, visible_names, folded_names,
@@ -4556,7 +4816,7 @@ fn check_expression_type_in_module(
                 }
             }
         }
-        ScalarExpression::Name { name, span } if name == "null" => {
+        ScalarExpression::Name { name, span } if is_null_literal_name(name) => {
             diagnostics.push(module_diagnostic(
                 module,
                 "B0003",
@@ -4644,6 +4904,7 @@ fn check_expression_type_in_module(
             ));
             ScalarType::Error
         }
+        ScalarExpression::Contextual { ty, .. } => ty.clone(),
         ScalarExpression::Name { name, span } => scope.get(name).cloned().unwrap_or_else(|| {
             diagnostics.push(module_diagnostic(module, "B0001", "unknown name", *span));
             ScalarType::Error
@@ -4821,7 +5082,7 @@ fn check_expression_type_in_module(
                     diagnostics, unsafe_context, overloads, inference,
                 );
             }
-            if is_homogeneous_bitwise(operator) {
+            if is_homogeneous_integer_operator(operator) {
                 return check_expression_type_in_module_expected(
                     expression, None, scope, visible_names, folded_names, module, modules,
                     diagnostics, unsafe_context, overloads, inference,
@@ -4940,14 +5201,7 @@ fn check_expression_type_in_module(
                     | BinaryOperator::GreaterEqual
             );
             let boolean = matches!(operator, BinaryOperator::And | BinaryOperator::Or);
-            let bitwise = matches!(
-                operator,
-                BinaryOperator::BitAnd
-                    | BinaryOperator::BitOr
-                    | BinaryOperator::BitXor
-                    | BinaryOperator::ShiftLeft
-                    | BinaryOperator::ShiftRight
-            );
+            let integer_operator = is_homogeneous_integer_operator(operator);
             if boolean {
                 expect_module_type(module, &ScalarType::Bool, &left_type, *span, diagnostics);
                 expect_module_type(module, &ScalarType::Bool, &right_type, *span, diagnostics);
@@ -4955,7 +5209,7 @@ fn check_expression_type_in_module(
             } else if comparison {
                 expect_module_type(module, &left_type, &right_type, *span, diagnostics);
                 ScalarType::Bool
-            } else if bitwise {
+            } else if integer_operator {
                 expect_module_integer(module, &left_type, *span, diagnostics);
                 expect_module_integer(module, &right_type, *span, diagnostics);
                 expect_module_type(module, &left_type, &right_type, *span, diagnostics);
@@ -5051,7 +5305,7 @@ fn check_expression_type_in_module(
             if receiver.as_deref() == Some("core")
                 && matches!(
                     name.as_str(),
-                    "array_len" | "free" | "invalidate" | "rebind" | "system_panic"
+                    "array_len" | "alloc" | "free" | "invalidate" | "rebind" | "system_panic"
                 )
             {
                 return type_core_memory_in_module(
@@ -5573,6 +5827,34 @@ fn check_expression_type_in_module(
     }
 }
 
+#[cfg(any(test, feature = "internal-checker"))]
+pub(super) fn typecheck_proof_where(
+    source: &SourceIdentity,
+    target_layout: ScalarTargetLayout,
+    expression: &ScalarExpression,
+    inputs: impl Iterator<Item = (String, ScalarType)>,
+) -> Result<(), Vec<super::Diagnostic>> {
+    let members = BTreeMap::new();
+    let module = ScalarModuleTyping {
+        source, members: &members, namespace_bindings: &[], structs: &[], enums: &[], target_layout,
+        struct_index: Default::default(), inferred_storage: &BTreeMap::new(),
+    };
+    let scope = inputs.collect::<BTreeMap<_, _>>();
+    let visible = scope.keys().cloned().collect::<BTreeSet<_>>();
+    let owners = ScalarAssignmentOwners::new(&[]);
+    let overloads = ScalarOverloadEnvironment::single(source, &[]);
+    let mut inference = ScalarInferenceBuilder::new(&owners);
+    let mut diagnostics = Vec::new();
+    let ty = expression_type_in_module_expected(
+        expression, Some(&ScalarType::Bool), &scope, &visible, &BTreeMap::new(),
+        &module, std::slice::from_ref(&module), &mut diagnostics, false, &overloads.typing(0), &mut inference,
+    );
+    if ty != ScalarType::Bool && diagnostics.is_empty() {
+        diagnostics.push(module_diagnostic(&module, "B0003", "proof where clause must have type bool", expression_span(expression)));
+    }
+    if diagnostics.is_empty() { Ok(()) } else { Err(diagnostics) }
+}
+
 pub(super) fn expression_type_in_module_expected(
     expression: &ScalarExpression,
     expected: Option<&ScalarType>,
@@ -5642,6 +5924,33 @@ fn check_expression_type_in_module_expected(
         TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
     {
         return ty;
+    }
+    if let Some(entry) = inference.proof_entry_scope {
+        match expression {
+            ScalarExpression::Name { name, span } if name == "_" => {
+                if let Some((ty, first, multiple)) = &mut inference.proof_rewrite_hole {
+                    if let Some(first) = first {
+                        *multiple |= first != span;
+                    } else {
+                        *first = Some(*span);
+                    }
+                    return (*ty).clone();
+                }
+            }
+            ScalarExpression::Call { receiver: Some(receiver), name, type_arguments, arguments, span, .. }
+                if receiver == "core" && name == "old" => {
+                if let [argument] = arguments.as_slice() {
+                    if type_arguments.is_empty() {
+                        let visible = entry.keys().cloned().collect::<BTreeSet<_>>();
+                        return expression_type_in_module_expected(argument, expected, entry, &visible, folded_names,
+                            module, modules, diagnostics, unsafe_context, overloads, inference);
+                    }
+                }
+                diagnostics.push(module_diagnostic(module, "B0004", "core.old requires one proof entry expression", *span));
+                return ScalarType::Error;
+            }
+            _ => {}
+        }
     }
     if let ScalarExpression::Call {
         receiver,
@@ -5854,7 +6163,7 @@ fn check_expression_type_in_module_expected(
         return then_type;
     }
     if let ScalarExpression::Name { name, span } = expression {
-        if name == "null" {
+        if is_null_literal_name(name) {
             if let Some(
                 pointer @ ScalarType::RawPointer(_) | pointer @ ScalarType::CheckedReference { .. },
             ) = expected
@@ -6085,14 +6394,7 @@ fn check_expression_type_in_module_expected(
                 | BinaryOperator::GreaterEqual
         );
         let boolean = matches!(operator, BinaryOperator::And | BinaryOperator::Or);
-        let bitwise = matches!(
-            operator,
-            BinaryOperator::BitAnd
-                | BinaryOperator::BitOr
-                | BinaryOperator::BitXor
-                | BinaryOperator::ShiftLeft
-                | BinaryOperator::ShiftRight
-        );
+        let integer_operator = is_homogeneous_integer_operator(operator);
         let arithmetic_context = expected.filter(|ty| {
             matches!(
                 ty,
@@ -6119,7 +6421,7 @@ fn check_expression_type_in_module_expected(
             );
         }
         let bool_context = ScalarType::Bool;
-        let (left_type, right_type) = if arithmetic_context.is_none() && (bitwise || (is_float_arithmetic_operator(operator) && (is_integer_literal_operand(left) || is_integer_literal_operand(right)))) {
+        let (left_type, right_type) = if arithmetic_context.is_none() && (is_homogeneous_integer_operator(operator) || (is_float_arithmetic_operator(operator) && (is_integer_literal_operand(left) || is_integer_literal_operand(right)))) {
             infer_integer_operands(left, right, |operand, expected| {
                 expression_type_in_module_expected(
                     operand, expected, scope, visible_names, folded_names, module, modules,
@@ -6266,7 +6568,7 @@ fn check_expression_type_in_module_expected(
             expect_module_type(module, &left_type, &right_type, *span, diagnostics);
             return ScalarType::Bool;
         }
-        if bitwise {
+        if integer_operator {
             expect_module_integer(module, &left_type, *span, diagnostics);
             expect_module_integer(module, &right_type, *span, diagnostics);
             expect_module_type(module, &left_type, &right_type, *span, diagnostics);
@@ -6365,17 +6667,42 @@ fn array_literal_type(expected: &ScalarType, length: usize, span: ByteSpan) -> O
     }
 }
 
+fn checked_project_struct<'a, 'm>(
+    owner: &ScalarStructId,
+    modules: &'m [ScalarModuleTyping<'a>],
+) -> Option<(&'m std::rc::Rc<ScalarStructId>, &'a ScalarStruct)> {
+    let index = modules.first()?.struct_index.get_or_init(|| {
+        let mut index = BTreeMap::new();
+        for (module, typing) in modules.iter().enumerate() {
+            for (slot, structure) in typing.structs.iter().enumerate() {
+                index.entry(std::rc::Rc::new(structure.id.clone())).or_insert((module, slot));
+            }
+        }
+        index
+    });
+    let (shared_owner, &(module, slot)) = index.get_key_value(owner)?;
+    Some((shared_owner, modules.get(module)?.structs.get(slot)?))
+}
+
+#[cfg(feature = "internal-checker")]
+fn checked_authored_snapshot_field<'a>(
+    owner: &ScalarStructId, name: &str, modules: &[ScalarModuleTyping<'a>],
+) -> Option<(std::rc::Rc<ScalarStructId>, &'a ScalarStructField)> {
+    let (shared_owner, structure) = checked_project_struct(owner, modules)?;
+    let field = structure.fields.iter().find(|field| field.name == name)?;
+    Some((shared_owner.clone(), field))
+}
+
 fn checked_value_field<'a>(
     receiver: &ScalarType,
     name: &str,
-    structs: impl Iterator<Item = &'a ScalarStruct>,
+    lookup: impl FnOnce(&ScalarStructId) -> Option<&'a ScalarStruct>,
 ) -> Result<&'a ScalarStructField, &'static str> {
     let ScalarType::Struct(id) = receiver else {
         return Err("field value receiver must be a copy struct");
     };
-    let structure = structs
+    let structure = lookup(id)
         .filter(|structure| structure.copy_policy == CopyPolicy::Copy)
-        .find(|structure| &structure.id == id)
         .ok_or("field value receiver must be a copy struct")?;
     structure.fields.iter().find(|field| field.name == name).ok_or("unknown struct field")
 }
@@ -6446,6 +6773,7 @@ fn is_independently_unaddressable_packed_field<'a>(
 fn is_supported_checked_address_place(place: &ScalarPlace) -> bool {
     fn named_storage_projection(place: &ScalarPlace) -> bool {
         match place {
+            ScalarPlace::Contextual { .. } => false,
             ScalarPlace::Name { .. } => true,
             ScalarPlace::Field { base, .. } | ScalarPlace::Index { base, .. } =>
                 named_storage_projection(base),
@@ -6455,6 +6783,7 @@ fn is_supported_checked_address_place(place: &ScalarPlace) -> bool {
         }
     }
     match place {
+        ScalarPlace::Contextual { .. } => false,
         ScalarPlace::Name { .. } => true,
         ScalarPlace::Field { base, .. } => named_storage_projection(base),
         ScalarPlace::Dereference { raw_explicit, .. } => !*raw_explicit,
@@ -6648,6 +6977,7 @@ fn checked_address_type_in_module(
 fn place_is_direct_const_projection(mut place: &ScalarPlace) -> bool {
     loop {
         match place {
+            ScalarPlace::Contextual { .. } => return false,
             ScalarPlace::Name { name, .. } => return is_const_binding_name(name),
             ScalarPlace::Field { base, .. } | ScalarPlace::Index { base, .. } => place = base,
             ScalarPlace::Dereference { .. } => return false,
@@ -6744,6 +7074,7 @@ fn writable_place_contains_raw_dereference(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> bool {
     match place {
+        ScalarPlace::Contextual { .. } => false,
         ScalarPlace::Name { .. } => false,
         ScalarPlace::Field { base, .. } | ScalarPlace::Index { base, .. } => {
             writable_place_contains_raw_dereference(
@@ -6782,6 +7113,7 @@ fn writable_place_contains_raw_dereference_in_module(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> bool {
     match place {
+        ScalarPlace::Contextual { .. } => false,
         ScalarPlace::Name { .. } => false,
         ScalarPlace::Field { base, .. } | ScalarPlace::Index { base, .. } => {
             writable_place_contains_raw_dereference_in_module(
@@ -6833,7 +7165,7 @@ fn projected_path_type(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     let ty = match place {
-        ScalarPlace::Name { .. } => check_place_type(
+        ScalarPlace::Name { .. } | ScalarPlace::Contextual { .. } => check_place_type(
             place,
             scope,
             program,
@@ -6992,7 +7324,7 @@ fn projected_path_type_in_module(
         return ty;
     }
     let ty = match place {
-        ScalarPlace::Name { .. } => check_place_type_in_module(
+        ScalarPlace::Name { .. } | ScalarPlace::Contextual { .. } => check_place_type_in_module(
             place,
             scope,
             module,
@@ -7169,6 +7501,11 @@ fn check_place_type(
     raw_address: bool,
 ) -> ScalarType {
     match place {
+        ScalarPlace::Contextual { ty, .. } if !raw_address => ty.clone(),
+        ScalarPlace::Contextual { span, .. } => {
+            diagnostics.push(diagnostic(program, "B0003", "contextual address is not supported", *span));
+            ScalarType::Error
+        }
         ScalarPlace::Name { name, span } => scope.get(name).cloned().unwrap_or_else(|| {
             diagnostics.push(diagnostic(program, "B0001", "unknown name", *span));
             ScalarType::Error
@@ -7321,6 +7658,11 @@ fn check_place_type_in_module(
         return ty;
     }
     match place {
+        ScalarPlace::Contextual { ty, .. } if !raw_address => ty.clone(),
+        ScalarPlace::Contextual { span, .. } => {
+            diagnostics.push(module_diagnostic(module, "B0003", "contextual address is not supported", *span));
+            ScalarType::Error
+        }
         ScalarPlace::Name { name, span } => scope.get(name).cloned().unwrap_or_else(|| {
             diagnostics.push(module_diagnostic(module, "B0001", "unknown name", *span));
             ScalarType::Error
@@ -7556,6 +7898,7 @@ fn checked_dereference_type(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     let ty = match place {
+        ScalarPlace::Contextual { .. } => ScalarType::Error,
         ScalarPlace::Dereference { pointer, span, raw_explicit } => checked_dereference_target_type(
             pointer,
             *span,
@@ -7674,6 +8017,7 @@ fn checked_dereference_type_in_module(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     let (dereference, pointer, dereference_span, raw_explicit, field) = match place {
+        ScalarPlace::Contextual { .. } => return ScalarType::Error,
         ScalarPlace::Dereference { pointer, span, raw_explicit } => (place, pointer, *span, *raw_explicit, None),
         ScalarPlace::Field {
             base,
@@ -8166,6 +8510,7 @@ fn validate_unit_if_position(
     diagnostics: &mut Vec<super::Diagnostic>,
 ) {
     match expression {
+        ScalarExpression::RuntimeMatch(_) | ScalarExpression::Contextual { .. } => {},
         ScalarExpression::CallableLiteral(literal) => {
             validate_unit_if_positions_in_block(&literal.body, source, diagnostics);
         }
@@ -8279,6 +8624,7 @@ fn validate_unit_if_position_in_place(
     diagnostics: &mut Vec<super::Diagnostic>,
 ) {
     match place {
+        ScalarPlace::Contextual { .. } => {},
         ScalarPlace::Dereference { pointer, .. } => {
             validate_unit_if_position(pointer, false, source, diagnostics)
         }
@@ -8871,12 +9217,14 @@ impl<'tree> StaticUseAnalyzer<'tree> {
                 } else {
                     self.expression(&binding.value);
                 }
-                let name = binding.name.as_str();
-                let previous = self.visible.insert(name, binding.span);
-                if nested {
-                    self.scope_changes.push((name, previous));
+                if binding.contextual_storage().is_none() {
+                    let name = binding.name.as_str();
+                    let previous = self.visible.insert(name, binding.span);
+                    if nested {
+                        self.scope_changes.push((name, previous));
+                    }
+                    self.declarations.push(binding.span);
                 }
-                self.declarations.push(binding.span);
             }
             ScalarBlockItem::Expression(expression) => self.expression(expression),
             ScalarBlockItem::Assignment(assignment) => {
@@ -8894,6 +9242,8 @@ impl<'tree> StaticUseAnalyzer<'tree> {
 
     fn expression(&mut self, expression: &'tree ScalarExpression) {
         match expression {
+            ScalarExpression::Contextual { .. } => {},
+            ScalarExpression::RuntimeMatch(site) => site.for_each_input_name(|name| self.use_name(name)),
             ScalarExpression::CallableLiteral(literal) => {
                 self.callable_body(&literal.parameters, &literal.parameter_spans, &literal.body);
             }
@@ -9006,6 +9356,7 @@ impl<'tree> StaticUseAnalyzer<'tree> {
 
     fn place(&mut self, place: &'tree ScalarPlace) {
         match place {
+            ScalarPlace::Contextual { .. } => {},
             ScalarPlace::Name { name, .. } => self.use_name(name),
             ScalarPlace::Field { base, .. } => self.place(base),
             ScalarPlace::Dereference { pointer, .. } => self.expression(pointer),
@@ -9036,6 +9387,9 @@ pub(super) fn unused_binding_spans(items: &[ScalarItem]) -> Vec<ByteSpan> {
         .filter_map(|item| match item {
             ScalarItem::Function(function) => {
                 let mut analyzer = StaticUseAnalyzer::new(function);
+                if let Some(plan) = &function.runtime_enum_match {
+                    plan.for_each_formal_read(|_, declaration| { analyzer.used_spans.insert(declaration); });
+                }
                 for item in &function.body.items {
                     analyzer.item(item, false);
                 }
@@ -9320,6 +9674,9 @@ fn block_item_type(
                 overloads,
                 inference,
             );
+            if binding.contextual_storage().is_some() {
+                return ScalarType::Unit;
+            }
             if declare_program_name(
                 program,
                 &binding.name,
@@ -9707,6 +10064,7 @@ fn check_expression_type(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     match expression {
+        ScalarExpression::RuntimeMatch(site) => site.ty().clone(),
         ScalarExpression::CallableLiteral(literal) => check_callable_literal(
             literal, None, scope, visible_names, folded_names, TailConditionalTyping::Program(program),
             diagnostics, overloads, inference,
@@ -9754,7 +10112,7 @@ fn check_expression_type(
             if is_error_type(&ty) {
                 return ScalarType::Error;
             }
-            match checked_value_field(&ty, name, program.structs.iter()) {
+            match checked_value_field(&ty, name, |id| program.structs.get(id.index).filter(|structure| &structure.id == id)) {
                 Ok(field) => {
                     inference.record_value_field(expression, &field.id);
                     check_value_field_output_type(field.ty.clone(), *name_span, indices, scope, visible_names, folded_names,
@@ -9836,7 +10194,7 @@ fn check_expression_type(
             ));
             ScalarType::Error
         }
-        ScalarExpression::Name { name, span } if name == "null" => {
+        ScalarExpression::Name { name, span } if is_null_literal_name(name) => {
             diagnostics.push(diagnostic(
                 program,
                 "B0003",
@@ -9845,6 +10203,7 @@ fn check_expression_type(
             ));
             ScalarType::Error
         }
+        ScalarExpression::Contextual { ty, .. } => ty.clone(),
         ScalarExpression::Name { name, span } => scope.get(name).cloned().unwrap_or_else(|| {
             diagnostics.push(diagnostic(program, "B0001", "unknown name", *span));
             ScalarType::Error
@@ -10038,7 +10397,7 @@ fn check_expression_type(
                     inference,
                 );
             }
-            let (left_type, right_type) = if is_homogeneous_bitwise(operator) || (is_float_arithmetic_operator(operator) && (is_integer_literal_operand(left) || is_integer_literal_operand(right))) {
+            let (left_type, right_type) = if is_homogeneous_integer_operator(operator) || (is_float_arithmetic_operator(operator) && (is_integer_literal_operand(left) || is_integer_literal_operand(right))) {
                 infer_integer_operands(left, right, |operand, expected| {
                     if let Some(expected) = expected {
                         expression_type_expected(
@@ -10112,14 +10471,7 @@ fn check_expression_type(
                     | BinaryOperator::GreaterEqual
             );
             let boolean = matches!(operator, BinaryOperator::And | BinaryOperator::Or);
-            let bitwise = matches!(
-                operator,
-                BinaryOperator::BitAnd
-                    | BinaryOperator::BitOr
-                    | BinaryOperator::BitXor
-                    | BinaryOperator::ShiftLeft
-                    | BinaryOperator::ShiftRight
-            );
+            let integer_operator = is_homogeneous_integer_operator(operator);
             if boolean {
                 expect_type(program, &ScalarType::Bool, &left_type, *span, diagnostics);
                 expect_type(program, &ScalarType::Bool, &right_type, *span, diagnostics);
@@ -10127,7 +10479,7 @@ fn check_expression_type(
             } else if comparison {
                 expect_type(program, &left_type, &right_type, *span, diagnostics);
                 ScalarType::Bool
-            } else if bitwise {
+            } else if integer_operator {
                 expect_integer(program, &left_type, *span, diagnostics);
                 expect_integer(program, &right_type, *span, diagnostics);
                 expect_type(program, &left_type, &right_type, *span, diagnostics);
@@ -10218,7 +10570,7 @@ fn check_expression_type(
             if receiver.as_deref() == Some("core")
                 && matches!(
                     name.as_str(),
-                    "array_len" | "free" | "invalidate" | "rebind" | "system_panic"
+                    "array_len" | "alloc" | "free" | "invalidate" | "rebind" | "system_panic"
                 )
             {
                 return type_core_memory(
@@ -11204,7 +11556,7 @@ fn check_expression_type_expected(
             }
             return then_type;
         }
-        if matches!(expression, ScalarExpression::Name { name, .. } if name == "null")
+        if matches!(expression, ScalarExpression::Name { name, .. } if is_null_literal_name(name))
             && matches!(
                 expected,
                 ScalarType::RawPointer(_) | ScalarType::CheckedReference { .. }
@@ -11314,14 +11666,7 @@ fn check_expression_type_expected(
                     | ScalarType::F32
                     | ScalarType::F64
             );
-            let bitwise = matches!(
-                operator,
-                BinaryOperator::BitAnd
-                    | BinaryOperator::BitOr
-                    | BinaryOperator::BitXor
-                    | BinaryOperator::ShiftLeft
-                    | BinaryOperator::ShiftRight
-            );
+            let integer_operator = is_homogeneous_integer_operator(operator);
             let bool_context = ScalarType::Bool;
             let (left_type, right_type) = if comparison && is_null_expression(left) {
                 let right_type = expression_type(
@@ -11477,7 +11822,7 @@ fn check_expression_type_expected(
                 expect_type(program, &left_type, &right_type, *span, diagnostics);
                 return ScalarType::Bool;
             }
-            if bitwise {
+            if integer_operator {
                 expect_integer(program, &left_type, *span, diagnostics);
                 expect_integer(program, &right_type, *span, diagnostics);
                 expect_type(program, &left_type, &right_type, *span, diagnostics);
@@ -11614,9 +11959,13 @@ fn check_expression_type_expected(
     }
 }
 
+pub(super) fn is_null_literal_name(name: &str) -> bool {
+    name == "null"
+}
+
 fn is_null_expression(expression: &ScalarExpression) -> bool {
     match expression {
-        ScalarExpression::Name { name, .. } => name == "null",
+        ScalarExpression::Name { name, .. } => is_null_literal_name(name),
         ScalarExpression::If {
             then_branch,
             else_branch,

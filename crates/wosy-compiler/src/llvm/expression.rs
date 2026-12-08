@@ -115,6 +115,15 @@ pub(super) fn emit_expression<'ctx, 'module>(
     expression: &ScalarExpression,
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::Contextual { binding, ty, .. } => {
+            let &(slot, ref stored) = state.contextual_storage.get(binding)
+                .ok_or_else(|| "missing prepared LLVM contextual storage".to_owned())?;
+            if stored != ty {
+                return Err("invalid prepared LLVM contextual storage type".to_owned());
+            }
+            memory::load_place_value(context, state, slot, ty)
+        }
+        ScalarExpression::RuntimeMatch(_) => Err("legacy runtime match lacks a native tagged-union receipt".to_owned()),
         ScalarExpression::CallableLiteral(literal) => super::closure_cells::emit_literal(context, state, literal),
         ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
             if let Some(result) = emit_projected_branch_outputs(context, state, expression, 1, ExpressionPath::Single)? {
@@ -651,6 +660,8 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
     modules: &[&ScalarModule],
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::RuntimeMatch(_) | ScalarExpression::Contextual { .. } =>
+            emit_expression(context, state, expression),
         ScalarExpression::CallableLiteral(literal) => super::closure_cells::emit_literal(context, state, literal),
         ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
             if let Some(result) = emit_projected_branch_outputs(context, state, expression, 1, ExpressionPath::Project { module, modules })? {
@@ -1136,6 +1147,16 @@ fn emit_prepared_call<'ctx, 'module>(
         return Err(state.missing_prepared_signature(target));
     };
     let values = emit_contextual_arguments(context, state, arguments, parameters, project)?;
+    #[cfg(any(test, feature = "internal-checker"))]
+    let contextual = state.body_call_nodes.and_then(|nodes| nodes.contextual_argument(expression))
+        .map(|(binding, ty)| {
+            let &(pointer, ref stored) = state.contextual_storage.get(binding)
+                .ok_or("missing live contextual call binding")?;
+            if stored != ty { return Err("contextual call binding type mismatch"); }
+            Ok(pointer)
+        }).transpose()?;
+    #[cfg(not(any(test, feature = "internal-checker")))]
+    let contextual = None;
     let specialized = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
         .and_then(|ordinal| state.scalar_value_forward.filter(|(call, _)| *call == ordinal).map(|(_, entry)| entry))
         .or_else(|| {
@@ -1143,7 +1164,10 @@ fn emit_prepared_call<'ctx, 'module>(
             let (ordinal, _) = state.initializer_nodes?.bound_call(expression).ok()?;
             allowed.get(&ordinal).copied()
         });
-    let result = if let Some(entry) = specialized {
+    let result = if let Some(pointer) = contextual {
+        if specialized.is_some() { return Err("contextual argument cannot share a private result sidecar".into()); }
+        emit_call_values_with_context(context, state, target, values.values, Some(pointer))?
+    } else if let Some(entry) = specialized {
         emit_private_scalar_value_call(context, state, target, entry, values.values)?
     } else {
         emit_call_values(context, state, target, values.values)?
@@ -1239,6 +1263,8 @@ fn emit_call<'ctx, 'module>(
 
 fn allocation_root_name(place: &crate::ScalarPlace) -> Result<&str, String> {
     match place {
+        crate::ScalarPlace::Contextual { .. } =>
+            Err("contextual storage is not an allocation root".to_owned()),
         crate::ScalarPlace::Name { name, .. } => Ok(name),
         crate::ScalarPlace::Index { base, .. } | crate::ScalarPlace::Field { base, .. } => {
             allocation_root_name(base)
@@ -3022,11 +3048,21 @@ fn emit_call_values<'ctx, 'module>(
     name: &str,
     values: Vec<EmitValue<'ctx>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_call_values_with_context(context, state, name, values, None)
+}
+
+fn emit_call_values_with_context<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    name: &str,
+    values: Vec<EmitValue<'ctx>>,
+    contextual_pointer: Option<inkwell::values::PointerValue<'ctx>>,
+) -> Result<EmitValue<'ctx>, String> {
     let function = *state
         .functions
         .get(name)
         .ok_or_else(|| format!("unknown LLVM callable {name}"))?;
-    if function.get_linkage() == Linkage::Internal {
+    if function.get_linkage() == Linkage::Internal && contextual_pointer.is_none() {
         return Err(format!(
             "closed aggregate callable {name} requires its bound transfer"
         ));
@@ -3046,7 +3082,16 @@ fn emit_call_values<'ctx, 'module>(
     else {
         return Err(format!("LLVM callable {name} has no callable signature"));
     };
-    let owner_outputs = if function.count_params() as usize > parameters.len() {
+    let owner_outputs = if let Some(pointer) = contextual_pointer {
+        if function.get_linkage() != Linkage::Internal
+            || function.count_params() as usize != parameters.len() + 1
+            || arguments.len() != parameters.len()
+        {
+            return Err("contextual pointer does not match a scalar ABI".into());
+        }
+        arguments.push(pointer.into());
+        &BTreeSet::new()
+    } else if function.count_params() as usize > parameters.len() {
         state
             .dynamic_owner_outputs
             .get(name)

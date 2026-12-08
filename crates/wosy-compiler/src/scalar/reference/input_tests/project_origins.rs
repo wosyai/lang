@@ -11,6 +11,7 @@ fn raw_module(path: &str, text: &str, target: ScalarTargetLayout) -> ScalarModul
         structs,
         enums,
         diagnostics,
+        ..
     } = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let mut module = ScalarModule::new(source, items, Vec::new());
@@ -494,6 +495,7 @@ fn actual_empty_module_keeps_its_successful_ordinal_slot() {
                 steps: Vec::new(),
                 detail: ModuleInitializationDetail::Occurrences(Box::new(
                     ModuleInitializationTopology {
+                        initializer_predicates: HashMap::new(),
                         lexical_calls: HashMap::new(),
                         structure: OccurrenceStructure::new(ByteSpan::new(0, 0)),
                         occurrences: Vec::new(),

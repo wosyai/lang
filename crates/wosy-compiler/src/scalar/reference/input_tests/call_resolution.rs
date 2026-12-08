@@ -88,6 +88,13 @@ fn equal_call_spans_in_distinct_arms_keep_callable_owned_targets_without_resolut
         let module = ScalarModule::from_program(program.clone(), Vec::new());
         let project_calls = ProjectCallSiteResults {
             modules: vec![Ok(calls)],
+            checker_targets: Vec::new(),
+            #[cfg(feature = "internal-checker")]
+            nested_proof_targets: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            nested_scalar_routes: Default::default(),
+            #[cfg(feature = "internal-checker")]
+            has_callable_value_uses: false,
         };
         let scope = layout::observations::Scope::new();
         let stages = stage_observations::Scope::new();

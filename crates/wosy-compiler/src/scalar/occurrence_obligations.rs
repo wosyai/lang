@@ -117,6 +117,14 @@ fn validate_region(
             {
                 Reason::MissingCheckedExpressionResult { ordinal: index }
             }
+            #[cfg(feature = "internal-checker")]
+            OccurrenceRole::Place
+                if metadata.requires_initializer_qualified_destination
+                    && matches!(&identities, IdentityRows::Initializer(rows)
+                        if !rows.qualified_destinations.contains_key(&ordinal)) =>
+            {
+                Reason::MissingResolvedBinding
+            }
             OccurrenceRole::Place
                 if metadata.requires_direct_destination && !identities.has_destination(ordinal) =>
             {

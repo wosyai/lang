@@ -486,6 +486,9 @@ pub(super) fn place_pointer<'ctx, 'module>(
         return global_object_address(state, global.as_pointer_value());
     }
     match place {
+        crate::ScalarPlace::Contextual { binding, ty, .. } => state.contextual_storage.get(binding)
+            .filter(|(_, stored)| stored == ty).map(|(pointer, _)| *pointer)
+            .ok_or_else(|| "missing prepared LLVM contextual storage".to_owned()),
         crate::ScalarPlace::Name { name, .. } => {
             if let Some((global, _)) = state.globals.get(name).filter(|(global, _)|
                 state.globals.2.contains(&global.as_pointer_value()))
@@ -750,6 +753,7 @@ pub(super) fn emit_place_value_in_project<'ctx, 'module>(
         return field.load(context, state, pointer);
     }
     let ty = match place {
+        crate::ScalarPlace::Contextual { ty, .. } => ty.clone(),
         crate::ScalarPlace::Field { field, .. } => {
             let ScalarFieldReference::Resolved(field) = field else {
                 return Err("unresolved LLVM struct field".to_owned());

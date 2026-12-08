@@ -33,6 +33,9 @@ impl PreparedProgram {
                 structs: program.structs.clone(),
                 enums: program.enums.clone(),
                 diagnostics: Vec::new(),
+                contextual_places: contextual::ContextualPlaces::default(),
+                build_proofs: Vec::new(),
+                runtime_enum_matches: Vec::new(),
             },
             program.target_layout,
         )
@@ -173,9 +176,132 @@ impl PreparedProgram {
     }
 }
 
+/// Read-only borrowed view of one immutable prepared project and its
+/// canonical occurrences, not a checker result or Build authorization.
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Copy)]
+pub(super) struct PreparedOccurrenceSnapshot<'a> {
+    project: &'a ScalarProject,
+    calls: &'a reference::ProjectCallSiteResults,
+}
+
+#[cfg(feature = "internal-checker")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // No proof or emission consumer.
+pub(super) enum PreparedReadKind { FixedIndex, SharedCheckedReference }
+
+#[cfg(feature = "internal-checker")]
+#[derive(Debug, PartialEq)]
+pub(super) enum PreparedReadShape<'a> {
+    FixedIndex(reference::FixedIndexReadShape<'a>),
+    SharedCheckedReference(reference::SharedCheckedReadShape<'a>),
+}
+
+/// No serialization, proof verdict or authority to match backend helpers.
+#[cfg(feature = "internal-checker")]
+pub(super) struct PreparedReadOccurrence<'a> {
+    snapshot: PreparedOccurrenceSnapshot<'a>,
+    body: &'a reference::FunctionCallSites,
+    module: usize,
+    item: usize,
+    read: reference::OccurrenceOrdinal,
+    kind: PreparedReadKind,
+    shape: PreparedReadShape<'a>,
+}
+
+#[cfg(feature = "internal-checker")]
+impl<'a> PreparedOccurrenceSnapshot<'a> {
+    pub(super) fn from_checker(prepared: &'a super::checker_project::PreparedCheckerProject) -> Self {
+        let (project, calls) = prepared.parts();
+        Self { project, calls }
+    }
+
+    pub(super) fn monomorphic_body(self, module: usize, item: usize)
+        -> Option<(&'a ScalarFunction, &'a reference::FunctionCallSites)>
+    {
+        let ScalarItem::Function(function) = self.project.modules.get(module)?.items.get(item)? else { return None; };
+        if !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() { return None; }
+        Some((function, self.calls.function_body(module, item, None)?))
+    }
+
+    #[allow(dead_code)] // No proof or emission consumer.
+    pub(super) fn read(
+        self, module: usize, item: usize, read: reference::OccurrenceOrdinal, kind: PreparedReadKind,
+    ) -> Option<PreparedReadOccurrence<'a>> {
+        let (_, body) = self.monomorphic_body(module, item)?;
+        let shape = match kind {
+            PreparedReadKind::FixedIndex => PreparedReadShape::FixedIndex(body.fixed_index_read_shape(read)?),
+            PreparedReadKind::SharedCheckedReference => PreparedReadShape::SharedCheckedReference(body.shared_checked_read_shape(read)?),
+        };
+        Some(PreparedReadOccurrence { snapshot: self, body, module, item, read, kind, shape })
+    }
+}
+
+#[cfg(feature = "internal-checker")]
+#[allow(dead_code)] // No proof or emission consumer.
+impl PreparedReadOccurrence<'_> {
+    pub(super) fn shape(&self) -> &PreparedReadShape<'_> { &self.shape }
+
+    pub(super) fn target_layout(&self) -> ScalarTargetLayout {
+        self.snapshot.project.modules[self.module].target_layout
+    }
+
+    pub(super) fn matches(
+        &self, snapshot: PreparedOccurrenceSnapshot<'_>, module: usize, item: usize,
+        read: reference::OccurrenceOrdinal, kind: PreparedReadKind,
+    ) -> bool {
+        std::ptr::eq(self.snapshot.project, snapshot.project)
+            && std::ptr::eq(self.snapshot.calls, snapshot.calls)
+            && (self.module, self.item, self.read, self.kind) == (module, item, read, kind)
+            && snapshot.monomorphic_body(module, item).is_some_and(|(_, body)| std::ptr::eq(self.body, body))
+    }
+}
+
+/// Sealed by the preparation owner, never inferred from a shape match.
+pub(in crate::scalar) struct OriginalReadBody<'a>(&'a ScalarBlock);
+
+impl OriginalReadBody<'_> {
+    pub(in crate::scalar) fn matches(&self, body: &ScalarBlock) -> bool {
+        std::ptr::eq(self.0, body)
+    }
+}
+
 pub struct PreparedScalarProject {
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
+    checked_access: Option<CheckedAccessDeclarations>,
+    require_release_checked_access: bool,
+}
+
+pub(crate) struct CheckedAccessDeclarations {
+    pub(crate) source: SourceIdentity,
+    pub(crate) non_null: String,
+    pub(crate) in_extent: String,
+}
+
+impl CheckedAccessDeclarations {
+    fn seal(module: &ScalarModule) -> Option<Self> {
+        use ScalarType::{Callable, RawPointer, U8, U64, Unit};
+        if !module.structs.is_empty() || !module.enums.is_empty() {
+            return None;
+        }
+        let [ScalarItem::Function(non_null), ScalarItem::Function(in_extent)] =
+            module.items.as_slice() else { return None };
+        for (function, parameters) in [(non_null, vec![RawPointer(Box::new(U8))]), (in_extent, vec![U64, U64])] {
+            let Callable { parameters: actual, outputs } = &function.signature else { return None };
+            if *actual != parameters || outputs.outputs.len() != 1 || outputs.outputs[0].ty != Unit
+                || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty()
+                || function.body.unsafe_context
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            source: module.source.clone(),
+            non_null: non_null.name.clone(),
+            in_extent: in_extent.name.clone(),
+        })
+    }
 }
 
 /// Rejected preparation with read-only `project` and `diagnostics` inspection.
@@ -245,6 +371,126 @@ impl ScalarProjectPreparationRejection {
     }
 }
 
+pub(super) fn prepare_project_occurrences(
+    (validation, occurrence_typing): (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>),
+    #[cfg(any(test, feature = "internal-checker"))] checker_targets: &[reference::CheckerTargetQuery<'_>],
+) -> Result<(ScalarProject, reference::ProjectCallSiteResults), ScalarProjectPreparationRejection> {
+    if !validation.diagnostics.is_empty() {
+        return Err(ScalarProjectPreparationRejection::extraction_or_typing(
+            validation,
+        ));
+    }
+    let project = validation.project;
+    #[cfg(not(any(test, feature = "internal-checker")))]
+    let calls = reference::resolve_project_call_sites_with_occurrences(&project.modules, occurrence_typing);
+    #[cfg(any(test, feature = "internal-checker"))]
+    let calls = reference::resolve_project_call_sites_with_checker_targets(
+        &project.modules, occurrence_typing, checker_targets,
+    );
+    let diagnostics = calls
+        .lookup_errors()
+        .map(ReferenceAnalysisError::diagnostic)
+        .collect::<Vec<_>>();
+    if !diagnostics.is_empty() {
+        return Err(ScalarProjectPreparationRejection {
+            inspection: ScalarProjectValidation {
+                project,
+                diagnostics,
+            },
+            kind: ProjectPreparationRejectionKind::StaticLookup(calls),
+        });
+    }
+    Ok((project, calls))
+}
+
+/// Attach the single toolchain-authenticated source before sealing a
+/// project's occurrence graph. No user expressions or proof results are
+/// supplied by the leaf and neither access predicate is duplicated here.
+pub(super) fn attach_linked_access_component(
+    mut validation: ScalarProjectValidation,
+    mut occurrence_typing: Vec<PreparationOccurrenceTyping>,
+    input: wosy_stdlib_source::CheckedAccessComponent,
+    target_layout: ScalarTargetLayout,
+    #[cfg(any(test, feature = "internal-checker"))] for_check: bool,
+) -> Result<((ScalarProjectValidation, Vec<PreparationOccurrenceTyping>), Option<CheckedAccessDeclarations>), ScalarProjectPreparationRejection> {
+    if !validation.diagnostics.is_empty()
+        || !occurrence_typing.iter().any(PreparationOccurrenceTyping::needs_checked_access)
+    {
+        return Ok(((validation, occurrence_typing), None));
+    }
+    let source = SourceIdentity::new(
+        input.project().to_owned(), input.package().to_owned(),
+        input.path().to_owned(), input.revision().to_owned(),
+    );
+    if validation.project.modules.iter().any(|module| module.source == source) {
+        return Err(access_component_rejection(validation));
+    }
+    let (helper, typed, checked_access) = load_linked_access_component(
+        input, target_layout,
+        #[cfg(any(test, feature = "internal-checker"))] for_check,
+    )?;
+    validation.project.modules.extend(helper.project.modules);
+    #[cfg(any(test, feature = "internal-checker"))]
+    let declare_startup = !for_check;
+    #[cfg(not(any(test, feature = "internal-checker")))]
+    let declare_startup = true;
+    if declare_startup {
+        validation.project.initialization_order.push(source);
+    }
+    occurrence_typing.extend(typed);
+    Ok(((validation, occurrence_typing), Some(checked_access)))
+}
+
+pub(super) fn load_linked_access_component(
+    input: wosy_stdlib_source::CheckedAccessComponent,
+    target_layout: ScalarTargetLayout,
+    #[cfg(any(test, feature = "internal-checker"))] for_check: bool,
+) -> Result<(ScalarProjectValidation, Vec<PreparationOccurrenceTyping>, CheckedAccessDeclarations), ScalarProjectPreparationRejection> {
+    let source = SourceIdentity::new(
+        input.project().to_owned(), input.package().to_owned(),
+        input.path().to_owned(), input.revision().to_owned(),
+    );
+    let empty_owner = || ScalarProject::new(Vec::new(), Vec::new());
+    let (fresh, diagnostics) = crate::parse_source_with_snapshot(source.clone(), input.text().to_owned(), &[]);
+    if !diagnostics.is_empty() {
+        return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
+            project: empty_owner(), diagnostics,
+        }));
+    }
+    let declarations = derive_scalar_declarations_from_cst(fresh.result().canonical_cst());
+    if !declarations.diagnostics.is_empty() {
+        return Err(ScalarProjectPreparationRejection::extraction_or_typing(ScalarProjectValidation {
+            project: empty_owner(), diagnostics: declarations.diagnostics,
+        }));
+    }
+    let mut module = ScalarModule::new(source.clone(), declarations.items, Vec::new());
+    module.structs = declarations.structs;
+    module.enums = declarations.enums;
+    module.target_layout = target_layout;
+    module.layouts = ScalarTargetLayouts::new(target_layout);
+    let (helper, typed) = typecheck_scalar_project_in_mode(
+        ScalarProject::new(vec![module], vec![source.clone()]),
+        #[cfg(any(test, feature = "internal-checker"))] for_check,
+    );
+    if !helper.diagnostics.is_empty() {
+        return Err(ScalarProjectPreparationRejection::extraction_or_typing(helper));
+    }
+    let Some(checked_access) = helper.project.modules.first().and_then(CheckedAccessDeclarations::seal) else {
+        return Err(access_component_rejection(helper));
+    };
+    Ok((helper, typed, checked_access))
+}
+
+fn access_component_rejection(mut validation: ScalarProjectValidation) -> ScalarProjectPreparationRejection {
+    validation.diagnostics.push(crate::Diagnostic {
+        code: "B0003".to_owned(),
+        severity: crate::DiagnosticSeverity::Error,
+        message: "invalid release checked-access component".to_owned(),
+        labels: Vec::new(), notes: Vec::new(),
+    });
+    ScalarProjectPreparationRejection::extraction_or_typing(validation)
+}
+
 impl PreparedScalarProject {
     #[cfg(test)]
     pub(super) fn function_calls(
@@ -256,31 +502,66 @@ impl PreparedScalarProject {
     }
 
     pub(crate) fn new(project: ScalarProject) -> Result<Self, ScalarProjectPreparationRejection> {
-        let (validation, occurrence_typing) = typecheck_scalar_project_with_occurrences(project);
-        if !validation.diagnostics.is_empty() {
-            return Err(ScalarProjectPreparationRejection::extraction_or_typing(
-                validation,
-            ));
-        }
-        let project = validation.project;
-        let calls = reference::resolve_project_call_sites_with_occurrences(
-            &project.modules,
-            occurrence_typing,
-        );
-        let diagnostics = calls
-            .lookup_errors()
-            .map(ReferenceAnalysisError::diagnostic)
-            .collect::<Vec<_>>();
-        if !diagnostics.is_empty() {
-            return Err(ScalarProjectPreparationRejection {
-                inspection: ScalarProjectValidation {
-                    project,
-                    diagnostics,
-                },
-                kind: ProjectPreparationRejectionKind::StaticLookup(calls),
-            });
-        }
-        Ok(Self { project, calls })
+        Self::from_canonical_typing(typecheck_scalar_project_with_occurrences(project))
+    }
+
+    pub(super) fn from_canonical_typing(
+        result: (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>),
+    ) -> Result<Self, ScalarProjectPreparationRejection> {
+        Self::from_canonical_typing_with_release(result, None)
+    }
+
+    pub(super) fn from_canonical_typing_with_release(
+        typed: (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>),
+        release: Option<(wosy_stdlib_source::CheckedAccessComponent, ScalarTargetLayout)>,
+    ) -> Result<Self, ScalarProjectPreparationRejection> {
+        let require_release_checked_access = release.is_some();
+        let (typed, checked_access) = match release {
+            Some((input, target_layout)) => attach_linked_access_component(
+                typed.0, typed.1, input, target_layout,
+                #[cfg(any(test, feature = "internal-checker"))] false,
+            )?,
+            None => (typed, None),
+        };
+        let (project, calls) = prepare_project_occurrences(
+            typed,
+            #[cfg(any(test, feature = "internal-checker"))] &[],
+        )?;
+        Ok(Self { project, calls, checked_access, require_release_checked_access })
+    }
+
+    pub(crate) fn requires_release_checked_access(&self) -> bool {
+        self.require_release_checked_access
+    }
+
+    pub fn checked_access_source(&self) -> Option<&SourceIdentity> {
+        self.checked_access.as_ref().map(|access| &access.source)
+    }
+
+    pub(crate) fn checked_access(&self) -> Option<&CheckedAccessDeclarations> {
+        self.checked_access.as_ref()
+    }
+
+    #[cfg(any(test, feature = "internal-checker"))]
+    pub(super) fn from_contextual_transport(project: ScalarProject, calls: reference::ProjectCallSiteResults) -> Self {
+        Self { project, calls, checked_access: None, require_release_checked_access: false }
+    }
+
+    #[cfg(any(test, feature = "internal-checker"))]
+    pub(crate) fn contextual_formal(&self, module: usize, item: usize, arm: Option<usize>)
+        -> Option<(&ReferenceBindingId, &ScalarType)>
+    {
+        self.calls.function_body(module, item, arm)?.contextual_formal()
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn into_contextual_parts(self) -> (ScalarProject, reference::ProjectCallSiteResults) {
+        (self.project, self.calls)
+    }
+
+    #[cfg(all(test, feature = "internal-checker"))]
+    pub(super) fn occurrence_snapshot(&self) -> PreparedOccurrenceSnapshot<'_> {
+        PreparedOccurrenceSnapshot { project: &self.project, calls: &self.calls }
     }
 
     pub fn project(&self) -> &ScalarProject {
@@ -373,7 +654,15 @@ impl PreparedScalarProject {
                     module.source,
                 )
             })?;
-        control::CallableBodyCallNodes::bind(&module.source, body, calls, checked_proof)
+        let mut bound = control::CallableBodyCallNodes::bind(&module.source, body, calls, checked_proof)?;
+        if let (None, Some(ScalarItem::Function(function))) = (arm_index, module.items.get(item_ordinal)) {
+            if function.generic_parameters.is_empty() && function.overload_arms.is_empty()
+                && std::ptr::eq(&function.body, body)
+            {
+                bound.seal_original_read_body(body, OriginalReadBody(&function.body));
+            }
+        }
+        Ok(bound)
     }
 
     #[cfg(test)]
@@ -419,6 +708,23 @@ pub struct ScalarBuildValidation<'a> {
 }
 
 impl<'a> ScalarBuildValidation<'a> {
+    #[cfg(any(test, feature = "internal-checker"))]
+    #[allow(dead_code)]
+    pub(crate) fn pointer_caller_effect(
+        &self, module: usize, caller: usize, callee: usize, claimed: &BigInt,
+    ) -> Option<reference::pointer_call::CallerPointeeEffect<'_>> {
+        self.results.pointer_caller_effect(&self.prepared.project.modules, &self.prepared.calls,
+            module, caller, callee, claimed, None)
+    }
+
+    #[cfg(any(test, feature = "internal-checker"))]
+    #[allow(dead_code)]
+    pub(crate) fn pointer_entry_wrapping_write(
+        &self, module: usize, item: usize,
+    ) -> Option<reference::pointer_entry::EntryPointeeWrite<'_>> {
+        self.results.pointer_entry_wrapping_write(&self.prepared.project.modules, &self.prepared.calls, module, item)
+    }
+
     pub(crate) fn aggregate(&self, reservations: &AggregateReservations) -> Result<ClosedAggregates, String> {
         self.results
             .closed_aggregates(&self.prepared.project, &self.prepared.calls, reservations)

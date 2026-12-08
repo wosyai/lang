@@ -1035,6 +1035,7 @@ fn extend_return_bindings_from_expression(
     expression: &ScalarExpression,
 ) {
     match expression {
+        ScalarExpression::RuntimeMatch(_) | ScalarExpression::Contextual { .. } => {},
         ScalarExpression::GeneratedArray { factory, count, .. } => {
             extend_return_bindings_from_expression(bindings, factory);
             extend_return_bindings_from_expression(bindings, count);
@@ -1094,6 +1095,7 @@ fn escaped_runtime_array_owners(
     visited: &mut BTreeSet<String>,
 ) -> BTreeSet<String> {
     match expression {
+        ScalarExpression::RuntimeMatch(_) | ScalarExpression::Contextual { .. } => BTreeSet::new(),
         ScalarExpression::GeneratedArray { .. } | ScalarExpression::IndexedCall { .. } => BTreeSet::new(),
         ScalarExpression::CallableLiteral(_) => BTreeSet::new(),
         ScalarExpression::Match { arms, .. } => arms.iter()
@@ -1178,6 +1180,7 @@ fn escaped_runtime_array_owners_in_place(
     visited: &mut BTreeSet<String>,
 ) -> BTreeSet<String> {
     match place {
+        crate::ScalarPlace::Contextual { .. } => BTreeSet::new(),
         crate::ScalarPlace::Name { name, .. } => {
             let mut owners = BTreeSet::from([name.clone()]);
             if let Some(value) = bindings.get(name) {
