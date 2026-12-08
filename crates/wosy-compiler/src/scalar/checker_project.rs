@@ -4784,9 +4784,15 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
         }));
     #[cfg(feature = "internal-checker")]
     let exact_unit_history = *expected == ScalarType::Unit
-        && collection.is_some_and(|(caller,_)| caller == &declaration.source)
-        && topology.structure.checker_direct_targets.get(&occurrence).is_some_and(|&(owner,item)|
-            actual.calls.function_body(owner,item,None).is_some_and(closed_actual_unit_with_scalar_history_frame));
+        && collection.is_some_and(|(caller,ordered)|
+            topology.structure.checker_direct_targets.get(&occurrence).is_some_and(|&(owner,item)|
+                actual.calls.function_body(owner,item,None).is_some_and(|body| {
+                    if caller == &declaration.source { closed_actual_unit_with_scalar_history_frame(body) }
+                    else {
+                        completed_namespace_owner(caller,&declaration.source,owner,ordered.visits)
+                            && body.call_occurrences.is_empty() && closed_additive_history_unit(body)
+                    }
+                })));
     #[cfg(feature = "internal-checker")]
     let exact_startup_wide = signature.parameters.len()>2
         && (((actual.real_integer_input_profile(expected,collection.is_some()) || checked_named_wide
@@ -9336,9 +9342,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     || fixed_array || startup_plain_scalar || module_bool_initializer || ordinary_result_vector
                     // The original startup occurrence and typed directed
                     // target have already supplied a concrete formal tuple.
-                    || (ACTUAL_STARTUP && *expected == ScalarType::Unit
-                        && passive_caller == Some(&owner.source) && collection.is_some()
-                        && closed_actual_unit_with_scalar_history_frame(body))
+                    || (ACTUAL_STARTUP && *expected == ScalarType::Unit && collection.is_some()
+                        && (if passive_caller == Some(&owner.source) {
+                            closed_actual_unit_with_scalar_history_frame(body)
+                        } else {
+                            // The original caller and completed namespace
+                            // were authenticated above, before matching slots.
+                            passive_caller.is_some() && body.call_occurrences.is_empty()
+                                && closed_additive_history_unit(body)
+                        }))
                     || self.real_integer_input_profile(expected,collection.is_some()))
                 && tuple.len() == parameters.len() && slots.len() == parameters.len()
                 && tuple.iter().zip(parameters.iter().zip(slots)).all(|((ty, value), (parameter, slot))|

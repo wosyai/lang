@@ -1,6 +1,5 @@
 """Authenticated calls carry exact sum facts in both directions."""
 from itertools import product
-import json
 from pathlib import Path
 import subprocess
 import sys
@@ -43,7 +42,6 @@ with tempfile.TemporaryDirectory(prefix="dev3-wide-sum-unit-history") as directo
     checks=0
     shapes=("into","returned","through-relay","counterexample","permuted","actual-rejected")
     for target, ty, layout, shape in product(("native","wasm-wasip1"),("i64","u64"),("local","import"),shapes):
-        if layout=="import" and shape in ("into","actual-rejected"): continue
         (root/"wosy.toml").write_text(manifest.format(output=target))
         error=report(194,"INVALID")
         limit=report(193,"LIMIT")

@@ -9297,13 +9297,12 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                                 return true;
                             }
                             let [output] = outputs else { return false; };
-                            // Local ordinary initializers need the same
-                            // checked actual slot as proof-observed calls.
-                            // Do not give a qualified/indirect call new
-                            // authority or revisit its entire signature per
-                            // local argument.
-                            (&declaration.source == *source
-                                && (is_integer_type(&output.ty) || output.ty==ScalarType::Unit))
+                            // Record the actual typed literal for direct Unit
+                            // calls within the package. The call runner still
+                            // authenticates the selected closed provider; a
+                            // literal occurrence grants no authority.
+                            (output.ty==ScalarType::Unit
+                                || (&declaration.source == *source && is_integer_type(&output.ty)))
                                 || (declarations.checker_proof_targets.contains(&(&declaration.source, declaration.range))
                                     && signature.parameters.iter().all(is_integer_type)
                                     && (is_integer_type(&output.ty) || matches!(&output.ty,
