@@ -8366,6 +8366,8 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) projected_integer_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
     #[cfg(feature = "internal-checker")]
+    pub(super) projected_callable_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
+    #[cfg(feature = "internal-checker")]
     pub(super) projected_f32_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
     #[cfg(feature = "internal-checker")]
     pub(super) observed_f64_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
@@ -8661,6 +8663,8 @@ impl OccurrenceStructure {
             projected_f32_math: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             projected_integer_locals: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            projected_callable_locals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             projected_f32_locals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -13722,6 +13726,16 @@ impl StructuralWalker<'_, '_> {
                 }
                 #[cfg(feature = "internal-checker")]
                 if let (WalkMode::Callable(callable), BindingInitialization::Outputs(outputs)) = (&self.mode, &initialization) {
+                    if self.occurrence_typing.checker_directives_enabled()
+                        && binding.receivers.len() == 1 && matches!(&receiver.ty, ScalarType::Callable { .. })
+                        && outputs.secondary.is_empty() && receiver.contextual_storage.is_none()
+                        && self.structure.checked_types.expressions.get(&outputs.primary).is_some_and(|actual|
+                            super::scalar_type_identity(actual) == super::scalar_type_identity(&receiver.ty))
+                    {
+                        let resolver = callable.target_resolver;
+                        self.structure.projected_callable_locals.insert((position.block, position.item),
+                            lexical.reference_id(resolver.source, resolver.function_span));
+                    }
                     if binding.receivers.len() == 1 && is_integer_type(&receiver.ty) && outputs.secondary.is_empty()
                         && receiver.contextual_storage.is_none()
                         && self.structure.checked_types.expressions.get(&outputs.primary) == Some(&receiver.ty)

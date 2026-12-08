@@ -1645,7 +1645,9 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             continue;
         }
         #[cfg(feature = "internal-checker")]
-        if !Proof::ENABLED && closed_grouped_requirements(body) {
+        if !Proof::ENABLED && (closed_grouped_requirements(body) || closed_selected_callable_history(body)) {
+            // The default quota and exhaustive quota consume the same
+            // authenticated continuation; neither changes descriptor facts.
             let mut local = OrderedFailures::default();
             let effects = failures.as_deref_mut().unwrap_or(&mut local);
             let mut spent=0;
@@ -3894,7 +3896,7 @@ fn try_observed_projected_storage_call(
     // route may have made tentative writes but publishes none of them.
     let mut current = Rc::new(storage.clone());
     let result = super::checker_flow::drive_finite_history(target, &work, &observed, false, None, Some((&mut current, &mut record_return)), &prefix, Some(&read_field), Some(&read_array), Some(&math_call), Some(&scalar_getter), Some(&provider_call), Some(&provider_units), Some(&frontiers),
-        body_of, |parent, _, site, _| admitted.get(&(parent, site)).copied()
+        body_of, |parent, _, site, _, value| value.is_none().then(|| admitted.get(&(parent, site)).copied()).flatten()
             .map(super::checker_flow::FiniteHistoryCall::Direct), |_, _, _| None);
     if selected_requirement.get() { return Err(ProjectCheck::StartupAuthoredLimitReached); }
     if let Some((stop,prior)) = provider_stop.into_inner() {
@@ -6715,7 +6717,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         let result=super::checker_flow::drive_finite_history(target,&work,&observed,false,
             Some(ExactGroupedExecution{arguments,reached:&mut reached,receipt:&mut receipt}),
             None,&[],None,None,None,None,None,None,None, |(module,item)|self.calls.function_body(module,item,None),
-            |parent,body,site,signature| {
+            |parent,body,site,signature,value| {
+                if value.is_some() { return None; }
                 let child=symbolic_history_call_target(self.project,self.calls,parent.0,parent.1,body,site,signature)?;
                 if child.0!=parent.0 && !completed_namespace_owner(&self.project.modules.get(parent.0)?.source,
                     &self.project.modules.get(child.0)?.source,child.0,ordered.visits) {return None;}
@@ -19896,11 +19899,97 @@ fn completed_history_namespace(project: &ScalarProject, caller: usize, provider:
 }
 
 #[cfg(feature = "internal-checker")]
+pub(super) fn closed_selected_callable_history(body: &FunctionCallSites) -> bool {
+    use super::control::{BlockPosition, ConditionalRegion};
+    use super::reference::PlainNameIdentity;
+    let structure = &body.structure;
+    let locals = &structure.projected_callable_locals;
+    if locals.is_empty() || !body.checker_returns_unit() || body.contextual_formal().is_some()
+        || !body.arms.is_empty() || !body.allocation_length_calls.is_empty()
+        || !structure.checker_selected_snapshots.is_empty()
+        || structure.has_ordinary_contextual_places()
+        || structure.checker_has_bool_contextual_declaration || !structure.module_storage_uses.is_empty()
+        || !structure.checker_ordinary_directive_calls.is_empty() || !structure.checker_integer_call_groups.is_empty()
+        || structure.blocks.iter().any(|block| block.unsafe_context)
+        || !body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
+        || !witness_history_directives_mode(body, true, false, false)
+        || body.call_occurrences.is_empty()
+    {
+        return false;
+    }
+    let known = locals.values().collect::<HashSet<_>>();
+    let mut consumed_values = HashSet::new();
+    let mut selected_rhs = |source| {
+        if let Some(value) = structure.prepared_callable_value_uses.get(&source) {
+            consumed_values.insert(source);
+            value.direct.is_some()
+        } else {
+            matches!(body.prepared_plain_name(source), Some(PlainNameIdentity::Lexical(slot)) if known.contains(slot))
+        }
+    };
+    for (&(block, position), _) in locals {
+        let Some(region) = structure.blocks.get(block.0) else { return false; };
+        let Some(item) = region.items.iter().find(|item| item.position == position) else { return false; };
+        let BlockItemKind::Binding(binding) = &item.kind else { return false; };
+        let BindingInitialization::Outputs(outputs) = &binding.initialization else { return false; };
+        if !outputs.secondary.is_empty() || !selected_rhs(outputs.primary) { return false; }
+    }
+    for &(block, item) in body.assignments.keys() {
+        let Some((target, ty, source, _)) = super::checker_flow::checked_scalar_assignment(body, BlockPosition { block, item }) else { return false; };
+        if !known.contains(target) || !matches!(ty, ScalarType::Callable { .. }) || !selected_rhs(source) { return false; }
+    }
+    if consumed_values.len() != structure.prepared_callable_value_uses.len()
+        || body.callable_escapes.iter().any(|source|
+            !structure.prepared_callable_value_uses.values().any(|value| &value.declaration == source))
+    { return false; }
+    let admitted = body.conditionals.values().all(|region| matches!(region, ConditionalRegion::Unit { condition, .. }
+        if matches!(structure.checker_branches.get(condition),
+            Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))))
+        && body.call_occurrences.iter().all(|call| {
+            let site = call.ordinal;
+            matches!(body.resolved_call_site(site).map(|call| &call.target),
+                Some(ResolvedCallTarget::LocalCallable(slot)) if known.contains(slot))
+                && structure.checker_integer_call_locals.values().any(|origin| origin.call == site)
+                && body.checked_call_signatures.get(&site).is_some_and(|signature| {
+                    matches!(signature.parameters.as_slice(), [ty] if is_integer_type(ty))
+                        && matches!(signature.outputs.outputs.as_slice(), [slot] if is_integer_type(&slot.ty))
+                })
+        });
+    admitted
+}
+
+#[cfg(feature = "internal-checker")]
+fn authenticate_selected_provider(
+    project: &ScalarProject, calls: &ProjectCallSiteResults, module: usize,
+    value: &super::reference::PreparedCallableValue,
+) -> Option<PreparedCallable> {
+    let (owner, item) = value.direct?;
+    // A stable ordinary declaration in this module needs no additional
+    // namespace initialization or captured runtime descriptor.
+    if owner != module { return None; }
+    let owner_source = project.modules.get(owner)?;
+    let ScalarItem::Function(function) = owner_source.items.get(item)? else { return None; };
+    let callee = calls.function_body(owner, item, None)?;
+    (&owner_source.source == &value.declaration.source && function.name_span == value.declaration.range
+        && function.generic_parameters.is_empty() && function.overload_arms.is_empty()
+        && callee.contextual_formal().is_none() && callee.callable_escapes.is_empty()
+        && callee.structure.module_storage_uses.is_empty())
+        .then_some((owner, item))
+}
+
+#[cfg(feature = "internal-checker")]
 fn projected_history_children(
     project: &ScalarProject, calls: &ProjectCallSiteResults, target: PreparedCallable, work: &mut usize,
     callbacks: Option<&source_call_census::PreparedAuthoredIncoming>,
 ) -> Option<Vec<PreparedCallable>> {
     let body = calls.function_body(target.0, target.1, None)?;
+    if closed_selected_callable_history(body) {
+        // Conservative graph for admitting continuations, not a call
+        // roster: execution still selects the provider on the current row.
+        let values = &body.structure.prepared_callable_value_uses;
+        super::checker_flow::charge_call_work(work, body.occurrences.len().saturating_add(values.len()))?;
+        return values.values().map(|value| authenticate_selected_provider(project, calls, target.0, value)).collect();
+    }
     if closed_array_extent_history(body) {
         // These original typed metadata effects read or replace the
         // selected array's extent within this same frame.
@@ -20015,8 +20104,19 @@ impl ClosedAuthoredHistories<'_> {
         &self, root: PreparedCallable, discard_root_scalar: bool, planned_storage_free: bool,
     ) -> Option<super::checker_flow::CallableHistoryCompletion> {
         super::checker_flow::drive_finite_history(root, self.work, self.observed, discard_root_scalar, None, None, &[], None, None, None, None, None, None, None, |target| self.calls.function_body(target.0, target.1, None),
-            |parent, body, site, signature| {
+            |parent, body, site, signature, value| {
                 use super::checker_flow::FiniteHistoryCall;
+                if let Some(value) = value {
+                    let child = authenticate_selected_provider(self.project, self.calls, parent.0, value)?;
+                    let callee = self.calls.function_body(child.0, child.1, None)?;
+                    if child == parent || !callee.boundary.parameters.iter().map(|slot| &slot.ty)
+                        .eq(signature.parameters.iter())
+                        || !callee.boundary.results.iter().map(|slot| &slot.ty)
+                            .eq(signature.outputs.outputs.iter().map(|slot| &slot.ty)) {
+                        return None;
+                    }
+                    return Some(FiniteHistoryCall::Direct(child));
+                }
                 if let Some(route) = self.callbacks.and_then(|graph| graph.callback_route(parent,site)) {
                     return Some(FiniteHistoryCall::Callback { target:route.callback, relays:Rc::clone(&route.forwarded) });
                 }
@@ -20050,6 +20150,7 @@ fn has_projected_unit_history_edge(
     while let Some(target) = pending.pop() {
         if !visited.insert(target) { continue; }
         let Some(body) = calls.function_body(target.0, target.1, None) else { continue; };
+        if closed_selected_callable_history(body) { return true; }
         if !body.structure.checker_integer_call_groups.is_empty() || closed_additive_history_unit(body) { return true; }
         if allow_legacy && body.boundary.parameters.iter().any(|p| matches!(p.ty, ScalarType::F32 | ScalarType::F64)) { return true; }
         for (&site, &child) in &body.structure.checker_direct_targets {

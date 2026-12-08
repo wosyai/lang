@@ -127,8 +127,10 @@ impl<'a> Machine<'a> {
         let lexical_context = symbolic && super::super::checker_project::closed_startup_contextual_locals(body);
         let formal_write = symbolic && super::super::checker_project::closed_symbolic_unit_formal_overwrite(body);
         let local_writes = symbolic && (formal_write || super::super::checker_project::closed_bound_scalar_local_writes(body));
+        let selected_callables = symbolic && super::super::checker_project::closed_selected_callable_history(body);
         let mut roots = IntegerRoots { callable_history: Some(tracker), observed_float_field_read: field_read, observed_f32_array_read: array_read, observed_float_call: math_call, observed_scalar_getter: scalar_getter, observed_provider_call: provider_call, allow_snapshot_history: snapshots,
             allow_symbolic_history_locals: symbolic,
+            allow_selected_callable_locals: selected_callables,
             closed_additive_guards: additive,
             allow_ordinary_integer_locals: additive || formal_write,
             allow_extended_scalar_locals: additive || lexical_context || typed_boolean || snapshots || projected_guards,
@@ -190,7 +192,8 @@ pub(in super::super) fn drive_finite_history<'p>(
     provider_units: Option<&HashSet<Target>>,
     guard_frontiers: Option<&HashMap<Target, OccurrenceOrdinal>>,
     body_of: impl Fn(Target) -> Option<&'p FunctionCallSites>,
-    resolve: impl Fn(Target, &FunctionCallSites, OccurrenceOrdinal, &CheckedCallSignature) -> Option<FiniteHistoryCall>,
+    resolve: impl Fn(Target, &FunctionCallSites, OccurrenceOrdinal, &CheckedCallSignature,
+        Option<&super::super::reference::PreparedCallableValue>) -> Option<FiniteHistoryCall>,
     mut record: impl FnMut(Target, IntegerCheckFailure<'_>, Vec<CallableHistoryStep>) -> Option<bool>,
 ) -> Option<CallableHistoryCompletion> {
     let histories = RefCell::new(CallableHistories {
@@ -340,7 +343,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                     (ExactCallEffect::Scalar { binding: Some(first), ty, .. }, Some((binding, slot_ty)))
                     if binding == first && slot_ty == ty)
                 { return None; }
-                let FiniteHistoryCall::Direct(provider) = resolve(target, body, site, signature)?
+                let FiniteHistoryCall::Direct(provider) = resolve(target, body, site, signature, None)?
                     else { return None; };
                 let callee = body_of(provider)?;
                 let owner = (provider.0 != root.0).then_some(provider.0);
@@ -433,8 +436,17 @@ pub(in super::super) fn drive_finite_history<'p>(
                             if is_integer_type(ty) && signature.parameters.len()<=2
                                 && signature.parameters.iter().all(is_integer_type))
                 {return None;}
-                if pending.route.is_none() {
-                    pending.route = Some(resolve(target,body,site,signature)?);
+                if roots.allow_selected_callable_locals
+                    && matches!(body.resolved_call_site(site).map(|site| &site.target),
+                        Some(super::super::ResolvedCallTarget::LocalCallable(_)))
+                {
+                    // A descriptor can select different targets on adjacent
+                    // source paths. The waiting receipt belongs to this
+                    // exact row, not to the previous visit of this call site.
+                    let value = selected_callable::selection(body, row, site)?;
+                    pending.route = Some(resolve(target, body, site, signature, Some(value))?);
+                } else if pending.route.is_none() {
+                    pending.route = Some(resolve(target, body, site, signature, None)?);
                 }
                 let route = pending.route.as_ref()?;
                 let child = route.target();

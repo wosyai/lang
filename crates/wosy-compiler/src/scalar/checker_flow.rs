@@ -10,6 +10,8 @@ mod signed_order;
 #[cfg(feature = "internal-checker")]
 mod relational_rows;
 #[cfg(feature = "internal-checker")]
+mod selected_callable;
+#[cfg(feature = "internal-checker")]
 use std::collections::HashSet;
 
 use num_bigint::BigInt;
@@ -2247,6 +2249,8 @@ struct IntegerRow {
     #[cfg(feature = "internal-checker")]
     storage: Option<Rc<ProjectedStorage>>,
     #[cfg(feature = "internal-checker")]
+    selected_callables: Option<Rc<HashMap<ReferenceBindingId, super::reference::PreparedCallableValue>>>,
+    #[cfg(feature = "internal-checker")]
     observed_floats: Option<Rc<HashMap<ReferenceBindingId, projected_f32::ExactF32>>>,
     #[cfg(feature = "internal-checker")]
     observed_float_writes: StorageDelta<ReferenceBindingId, projected_f32::ExactF32>,
@@ -2276,6 +2280,8 @@ impl IntegerRow {
         callable_history: 0,
         #[cfg(feature = "internal-checker")]
         storage: None,
+        #[cfg(feature = "internal-checker")]
+        selected_callables: None,
         #[cfg(feature = "internal-checker")]
         observed_floats: None,
         #[cfg(feature = "internal-checker")]
@@ -3056,6 +3062,8 @@ struct IntegerRoots<'a> {
     projected_history_prunes: Option<std::cell::RefCell<Vec<Rc<IntegerSet>>>>,
     #[cfg(feature = "internal-checker")]
     projected_scalar_local_write: bool,
+    #[cfg(feature = "internal-checker")]
+    allow_selected_callable_locals: bool,
     #[cfg(feature = "internal-checker")]
     parallel_value_arm: Option<BlockOrdinal>,
     #[cfg(feature = "internal-checker")]
@@ -12825,6 +12833,15 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
             }
             BlockItemKind::Assignment { group } => {
                 #[cfg(feature = "internal-checker")]
+                if roots.allow_selected_callable_locals {
+                    if let Some((target, ty, rhs, _)) = checked_scalar_assignment(calls, group) {
+                        if matches!(ty, ScalarType::Callable { .. }) {
+                            selected_callable::install(calls, roots, &mut path, target, ty, rhs, true)?;
+                            continue;
+                        }
+                    }
+                }
+                #[cfg(feature = "internal-checker")]
                 if roots.allow_local_integer_cells {
                     if let Some((cell,rhs))=structure.checker_local_integer_array_writes.get(&(group.block,group.item)) {
                         let selected=select_local_integer_cells(calls,roots,path,cell)?;
@@ -13255,6 +13272,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 path = path.overwrite(axis, value, preserve_entry);
             }
             BlockItemKind::Binding(ref binding) => {
+                #[cfg(feature = "internal-checker")]
+                if roots.allow_selected_callable_locals {
+                    if let Some(target) = structure.projected_callable_locals.get(&(block, item.position)) {
+                        let [receiver] = binding.receivers() else { return None; };
+                        let BindingInitialization::Outputs(outputs) = &binding.initialization else { return None; };
+                        if !outputs.secondary.is_empty() || receiver.contextual_storage.is_some() { return None; }
+                        selected_callable::install(calls, roots, &mut path, target, &receiver.ty, outputs.primary, false)?;
+                        continue;
+                    }
+                }
                 #[cfg(feature = "internal-checker")]
                 if roots.allow_local_integer_cells {
                     if let Some(owner)=structure.checker_local_integer_array_roots.get(&(block,item.position)) {
