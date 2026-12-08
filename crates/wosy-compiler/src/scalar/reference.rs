@@ -3468,7 +3468,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             _ => {}
                         }
                     }
+                    let before_move = self.cursor;
                     self.move_value(element, scope, ordinal)?;
+                    if guarded { self.record_guarded_inline_move(before_move); }
                 }
                 if let Some(proofs) = ordinary.filter(|proofs| !proofs.is_empty()) {
                     self.aggregate_result.ordinary_fallible_expressions.push((None, proofs));
@@ -3603,7 +3605,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             }
                         }
                     }
+                    let before_move = self.cursor;
                     self.move_value(&field.value, scope, ordinal)?;
+                    if guarded { self.record_guarded_inline_move(before_move); }
                     if self.capture_call_points && matches!(exact_type, Some(ScalarType::RuntimeArray { .. })) {
                         if let (Some(member), Some(value)) = (member, member_value) {
                             let transfer = self.cursor.filter(|&point| point != value);
@@ -5860,9 +5864,20 @@ impl<'a> ReferenceFlowBuilder<'a> {
         let mut no_ordinary = None;
         for (value, ordinal, ty) in leaves {
             self.scalar_aggregate_member(value, scope, ordinal, Some(ty), true, &mut no_ordinary)?;
+            let before_move = self.cursor;
             self.move_value(value, scope, ordinal)?;
+            self.record_guarded_inline_move(before_move);
         }
         Ok(())
+    }
+
+    fn record_guarded_inline_move(&mut self, before: Option<CfgPointId>) {
+        if let Some(point) = self.cursor.filter(|point| Some(*point) != before
+            && matches!(&self.cfg.points[point.0].kind,
+                CfgPointKind::Move { .. } | CfgPointKind::MoveThrough { .. } | CfgPointKind::DeferredMoveThrough { .. }))
+        {
+            self.proof_points.guarded_inline_moves.push(point);
+        }
     }
 
     fn guarded_numeric_expression(
@@ -7760,7 +7775,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             .flatten();
         let widened_move = outputs.secondary.is_empty()
             && self.exact_widened_binding_move(binding, primary, primary_ordinal, block.span);
+        let before_move = self.cursor;
         self.move_value_with_widened_receipt(primary, scope, primary_ordinal, widened_move)?;
+        if binding.fallible_assignment.is_some() { self.record_guarded_inline_move(before_move); }
         let id = ReferenceBindingId {
             source: self.source.clone(),
             function_span: self.function_span,
@@ -24028,6 +24045,26 @@ fn build_function_reference_cfg(
             )).cloned());
         }
         if builder.joined_root_reborrows.is_empty() && !provisional.is_empty() {
+            // A guarded initializer's field or element still consumes its
+            // own ordinary source. Preserve the exact move-use/loan error
+            // from replay rather than falling back to a false null-guard error.
+            if !builder.proof_points.guarded_inline_moves.is_empty() {
+                let moves = builder.proof_points.guarded_inline_moves.iter()
+                    .filter_map(|id| builder.cfg.initial_points.get(id.0).map(|point| &point.source_span))
+                    .collect::<HashSet<_>>();
+                let mut retained = errors.iter().filter_map(|error|
+                    matches!(error, ReferenceAnalysisError::ConflictingPlace { .. }).then_some(error.source_span().clone()))
+                    .collect::<HashSet<_>>();
+                for error in &provisional {
+                    if let ReferenceAnalysisError::ConflictingPlace { source_span, origins } = error {
+                        if (moves.contains(source_span) || origins.iter().any(|origin| moves.contains(origin)))
+                            && retained.insert(source_span.clone())
+                        {
+                            errors.push(error.clone());
+                        }
+                    }
+                }
+            }
             // Guarded holders are subject to the ordinary loan rules. Retain
             // the exact conflicting projected loan rather than misdiagnosing
             // the authored null guard when its backing is already present.

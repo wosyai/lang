@@ -139,6 +139,7 @@ pub(crate) struct CallablePointFacts {
     pub(super) fallible_present_borrows: HashSet<super::CfgPointId>,
     pub(super) guarded_indexed_stores: HashSet<super::CfgPointId>,
     pub(super) guarded_scalar_field_stores: HashSet<super::CfgPointId>,
+    pub(super) guarded_inline_moves: Vec<super::CfgPointId>,
     pub(super) guarded_runtime_receivers: HashSet<super::ReferenceBindingId>,
     pub(super) guarded_runtime_moves: BTreeMap<super::CfgPointId, super::reference::GuardedRuntimeMove>,
     pub(super) guarded_owning_inputs: BTreeMap<super::CfgPointId, super::reference::GuardedOwningInput>,
