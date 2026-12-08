@@ -10891,7 +10891,7 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/current_view.rs b/crates/wosy-cli/src/source_state/current_view.rs
-index dbdd1a0..9187044 100644
+index dbdd1a0..68297f6 100644
 --- a/crates/wosy-cli/src/source_state/current_view.rs
 +++ b/crates/wosy-cli/src/source_state/current_view.rs
 @@ -49,6 +49,79 @@ impl AcknowledgedSourceGeneration {
@@ -11138,7 +11138,7 @@ index dbdd1a0..9187044 100644
 +                        root: offer.root, profile: offer.profile, configuration: offer.configuration, authored_cst: offer.authored_cst,
 +                        sites: vec![wosy_daemon::RootedTypedEvaluatorTerminal {
 +                            site: requested.site, fragment: requested.fragment, shape: requested.shape,
-+                            stdout: if bad { b"7x\n".to_vec() } else { b"7\n".to_vec() },
++                            stdout: if bad { b"7x\n".to_vec() } else { b"7\n".to_vec() }, module: None,
 +                        }],
 +                        proof: None,
 +                    })
@@ -11766,10 +11766,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..410af5b
+index 0000000..ad33ec1
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,1024 @@
+@@ -0,0 +1,1059 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -11818,6 +11818,8 @@ index 0000000..410af5b
 +    sites: Vec<(Site, Body)>,
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    proof: Option<wosy_project::ArtifactComptimeObservation>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    modules: Vec<Option<Body>>,
 +}
 +
 +#[derive(Serialize, Deserialize)]
@@ -11959,6 +11961,20 @@ index 0000000..410af5b
 +        }
 +        budget = budget.checked_sub(body.length).ok_or("typed compiler roster exceeds its aggregate budget")?;
 +    }
++    if !roster.modules.is_empty() {
++        let proof = roster.proof.as_ref().ok_or("typed module bodies lack their execution receipt")?;
++        if roster.modules.len() != roster.sites.len() || proof.observed_evaluators.len() != roster.sites.len() {
++            return Err("typed module roster differs from its selected sites".into());
++        }
++        for (module, evidence) in roster.modules.iter().zip(&proof.observed_evaluators) {
++            if let Some(module) = module {
++                if module.length == 0 || module.digest.0 != evidence.module {
++                    return Err("typed module differs from its execution receipt".into());
++                }
++                budget = budget.checked_sub(module.length).ok_or("typed module roster exceeds its aggregate budget")?;
++            }
++        }
++    }
 +    Ok(())
 +}
 +
@@ -11997,7 +12013,7 @@ index 0000000..410af5b
 +            Site { site: input.site.clone(), fragment: input.fragment, shape: input.shape, function: input.function, captures: input.captures.clone() },
 +            Body { digest: input.fragment, length: input.ir.len() },
 +        )).collect(),
-+        proof: None,
++        proof: None, modules: Vec::new(),
 +    };
 +    admit_roster(&offered, &active, budget)?;
 +    // Keep the small typed identities for validating the return; no
@@ -12017,9 +12033,12 @@ index 0000000..410af5b
 +    }
 +    send(exchange, &Acknowledgement { scope: active.clone(), phase: Phase::EvaluatorStdout }).await?;
 +    let mut sites = Vec::with_capacity(submitted.sites.len());
++    let mut modules = submitted.modules.into_iter();
 +    for (site, terminal) in submitted.sites {
++        let stdout = body(exchange, &terminal, budget).await?;
++        let module = match modules.next().flatten() { Some(module) => Some(body(exchange, &module, budget).await?), None => None };
 +        sites.push(RootedTypedEvaluatorTerminal {
-+            site: site.site, fragment: site.fragment, shape: site.shape, stdout: body(exchange, &terminal, budget).await?,
++            site: site.site, fragment: site.fragment, shape: site.shape, stdout, module,
 +        });
 +    }
 +    Ok(RootedTypedEvaluatorTerminals {
@@ -12120,11 +12139,19 @@ index 0000000..410af5b
 +        }
 +        Ok((site.clone(), Body { digest: NodeId(*blake3::hash(&terminal.stdout).as_bytes()), length: terminal.stdout.len() }))
 +    }).collect::<std::result::Result<Vec<_>, _>>()?;
-+    let advertisement = Roster { scope: scope.clone(), configuration: roster.configuration, authored_cst: roster.authored_cst, sites: terminals, proof: results.proof };
++    let modules = if results.sites.iter().any(|site| site.module.is_some()) {
++        results.sites.iter().map(|site| site.module.as_ref().map(|bytes| Body {
++            digest: NodeId(*blake3::hash(bytes).as_bytes()), length: bytes.len(),
++        })).collect()
++    } else { Vec::new() };
++    let advertisement = Roster { scope: scope.clone(), configuration: roster.configuration, authored_cst: roster.authored_cst, sites: terminals, proof: results.proof, modules };
 +    admit_roster(&advertisement, &scope, budget)?;
 +    send(wire, &advertisement).await?;
 +    expect_ack(wire, &scope, Phase::EvaluatorStdout).await?;
-+    for terminal in results.sites { wire.write_all(&terminal.stdout).await?; }
++    for terminal in results.sites {
++        wire.write_all(&terminal.stdout).await?;
++        if let Some(module) = terminal.module { wire.write_all(&module).await?; }
++    }
 +
 +    Ok(EvaluatorInputStatus::Selected {
 +        configuration: roster.configuration, authored_cst: roster.authored_cst,
@@ -12440,7 +12467,7 @@ index 0000000..410af5b
 +                            "first" => b"7\n".to_vec(), "helper:second" => b"9\n".to_vec(),
 +                            _ => panic!("unselected evaluator requested by Check"),
 +                        };
-+                        RootedTypedEvaluatorTerminal { site: input.site, fragment: input.fragment, shape: input.shape, stdout }
++                        RootedTypedEvaluatorTerminal { site: input.site, fragment: input.fragment, shape: input.shape, stdout, module: None }
 +                    }).collect();
 +                    Ok(RootedTypedEvaluatorTerminals { root: offer.root, profile: offer.profile,
 +                        configuration: offer.configuration, authored_cst: offer.authored_cst, sites, proof: None })
@@ -12500,7 +12527,7 @@ index 0000000..410af5b
 +                    });
 +                    decoded.push(value);
 +                    sites.push(RootedTypedEvaluatorTerminal {
-+                        site: input.site, shape: input.shape, fragment: input.fragment, stdout,
++                        site: input.site, shape: input.shape, fragment: input.fragment, stdout, module: None,
 +                    });
 +                }
 +                let root = ComptimeResultRoot::identify(offer.root, "app", "dev", decoded)?;
@@ -12583,7 +12610,7 @@ index 0000000..410af5b
 +        let _cleanup = Clean(root.clone());
 +        std::fs::create_dir(root.join("src"))?;
 +        std::fs::write(root.join("src/main.w"), r#"%%start
-+u32 value = comptime first { 7 };
++u32 value = comptime first { (2 + 3) * 2 - 3 };
 +observation = extern wasm "observation" { u32(u32) probe; };
 +observation.probe(value);
 +%%end
@@ -12649,6 +12676,7 @@ index 0000000..410af5b
 +        let mut first = None;
 +        let mut first_executable = None;
 +        let mut last_result = None;
++        let mut last_module = None;
 +        for (sequence, config, warm) in [(1, manifest, false), (2, manifest, true), (3, &alias, true)] {
 +            let stage = choose(&mut client_state, config)?;
 +            if let Some(pending) = stage.pending {
@@ -12730,12 +12758,17 @@ index 0000000..410af5b
 +                .ok_or("typed store did not reopen the current compiler lease")?;
 +            let result_id = NodeId(evidence.result_root);
 +            last_result = Some(result_id);
++            let expected_module = evidence.observed_evaluators[0].module;
++            last_module = Some(expected_module);
 +            assert!(readback.retained_typed_terminal_bodies("app".into(), "dev".into(), result_id, 1).await.is_err());
 +            assert!(readback.retained_typed_terminal_bodies("app".into(), "dev".into(), NodeId([255; 32]), 1 << 20).await?.is_none());
 +            let bodies = readback.retained_typed_terminal_bodies("app".into(), "dev".into(), result_id, 1 << 20)
 +                .await?.ok_or("compiled typed result lacks its retained terminal input")?;
 +            assert_eq!(bodies.len(), 1);
 +            assert_eq!(bodies[0].stdout, b"7\n");
++            let module = bodies[0].module.as_ref().ok_or("typed result lacks its physical WASI evaluator")?;
++            assert!(module.starts_with(b"\0asm"));
++            assert_eq!(blake3::hash(module).as_bytes(), &expected_module);
 +            drop(readback);
 +            let result = publish_selected_typed_artifact(&root, &mut client_state, "dev",
 +                roster, selection, &out, &evidence)?;
@@ -12787,6 +12820,8 @@ index 0000000..410af5b
 +            last_result.ok_or("fixture ran no Build")?, 1 << 20).await?
 +            .ok_or("reopened graph lacks its exact durable terminal")?;
 +        assert_eq!(bodies[0].stdout, b"7\n");
++        let module = bodies[0].module.as_ref().ok_or("reopened graph lacks evaluator module bytes")?;
++        assert_eq!(blake3::hash(module).as_bytes(), &last_module.ok_or("fixture got no module")?);
 +        drop(owner);
 +        drop(worker);
 +        Arc::into_inner(reopened).ok_or("reopened fixture retained a compiler owner")?.close().await?;
@@ -12796,7 +12831,7 @@ index 0000000..410af5b
 +}
 diff --git a/crates/wosy-cli/src/typed_comptime_execution.rs b/crates/wosy-cli/src/typed_comptime_execution.rs
 new file mode 100644
-index 0000000..d649305
+index 0000000..554d68e
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_execution.rs
 @@ -0,0 +1,236 @@
@@ -12903,7 +12938,7 @@ index 0000000..d649305
 +            module: *actual.module().as_bytes(), terminal: terminal.0, typed_result_shape: Some(site.shape.0), typed_scalar: None,
 +        });
 +        watched_sites.push(ArtifactComptimeSiteObservation { site: site.site.clone(), watches: inputs.watches().to_vec() });
-+        completed.push(RootedTypedEvaluatorTerminal { site: site.site, fragment: site.fragment, shape: site.shape, stdout: stdout.to_vec() });
++        completed.push(RootedTypedEvaluatorTerminal { site: site.site, fragment: site.fragment, shape: site.shape, stdout: stdout.to_vec(), module: Some(actual.verified_module_bytes()?) });
 +    }
 +    let result_root = ComptimeResultRoot::identify(selected.root, &selected.target, expected_profile, decoded)?;
 +    let mut iter = watched_sites.into_iter();
@@ -16081,7 +16116,7 @@ index ec8f8ca..9f05632 100644
          let mut body = derive_block(&site.block);
          if supported_type(&result_type) {
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..3d6bd06 100644
+index 2666134..adc83b6 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -16426,7 +16461,21 @@ index 2666134..3d6bd06 100644
                  }));
              }
          }
-@@ -509,10 +691,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+@@ -494,7 +676,12 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+                 if audited_closed_unary(operator) ||
+                    (*operator == UnaryOperator::Negate && matches!(operand.as_ref(), ScalarExpression::Integer { .. })) =>
+                 values.push(operand),
+-            ScalarExpression::Binary { operator, left, right, .. } if audited_closed_eager_binary(operator) =>
++            ScalarExpression::Binary { operator, left, right, .. }
++                if audited_closed_eager_binary(operator)
++                   || (allow_imports && matches!(operator, super::super::BinaryOperator::Add
++                       | super::super::BinaryOperator::Subtract | super::super::BinaryOperator::Multiply)) =>
++                // These have no new evaluator semantics: the selected typed
++                // body is still checked and emitted by the ordinary compiler.
+                 values.extend([left.as_ref(), right.as_ref()]),
+             ScalarExpression::ArrayLiteral { elements, .. } => values.extend(elements.iter()),
+             ScalarExpression::StructLiteral { fields, .. } => values.extend(fields.iter().map(|field| &field.value)),
+@@ -509,10 +696,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
  #[derive(Debug)]
  struct ShapePlan {
      nodes: Vec<Shape>,
@@ -16456,7 +16505,7 @@ index 2666134..3d6bd06 100644
  impl ShapePlan {
      fn scalar(shape: Shape) -> Self {
          Self { nodes: vec![shape], nominal: vec![None], root: 0 }
-@@ -524,7 +724,7 @@ impl ShapePlan {
+@@ -524,7 +729,7 @@ impl ShapePlan {
          fn length(out: &mut impl Write, value: usize) -> io::Result<()> {
              out.write_all(&(value as u64).to_le_bytes())
          }
@@ -16465,7 +16514,7 @@ index 2666134..3d6bd06 100644
          length(out, self.nodes.len())?;
          length(out, self.root)?;
          for (shape, nominal) in self.nodes.iter().zip(&self.nominal) {
-@@ -604,7 +804,7 @@ fn shape_for<'a>(
+@@ -604,7 +809,7 @@ fn shape_for<'a>(
                                  if let Some(fields) = text_fields {
                                      fields.insert(id.clone(), [&data.id, &length.id]);
                                  }
@@ -16474,7 +16523,7 @@ index 2666134..3d6bd06 100644
                              } else {
                                  memo.insert(&structure.id, Visit::Active);
                                  tasks.push(Task::Struct(structure));
-@@ -624,12 +824,12 @@ fn shape_for<'a>(
+@@ -624,12 +829,12 @@ fn shape_for<'a>(
                  let first = results.len().checked_sub(structure.fields.len())?;
                  let fields = structure.fields.iter().zip(results.drain(first..))
                      .map(|(field, index)| (Arc::from(field.name.as_str()), index)).collect();
@@ -19325,10 +19374,10 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..e888b23 100644
+index df53c57..7d6d36b 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
-@@ -27,6 +27,81 @@ pub struct BuildDiagnosticSession<'a> {
+@@ -27,6 +27,82 @@ pub struct BuildDiagnosticSession<'a> {
      lease: Arc<SourceLease>,
  }
 
@@ -19376,6 +19425,7 @@ index df53c57..e888b23 100644
 +    pub fragment: NodeId,
 +    pub shape: NodeId,
 +    pub stdout: Vec<u8>,
++    pub module: Option<Vec<u8>>,
 +}
 +
 +#[cfg(target_os = "linux")]
@@ -19410,7 +19460,7 @@ index df53c57..e888b23 100644
  /// Borrowed exact committed source owner. Dropping the parent session
  /// releases authority; this is neither a pending source nor a tool result.
  #[cfg(target_os = "linux")]
-@@ -536,6 +611,11 @@ impl BuildDiagnosticSession<'_> {
+@@ -536,6 +612,11 @@ impl BuildDiagnosticSession<'_> {
          self.lease.finish_current(apply)
      }
 
@@ -19422,7 +19472,7 @@ index df53c57..e888b23 100644
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
 
-@@ -753,8 +833,475 @@ impl BuildDiagnosticSession<'_> {
+@@ -753,8 +834,475 @@ impl BuildDiagnosticSession<'_> {
      ) -> Result<super::RootedNamedArtifactProjection> {
          let slot = self.worker.try_slot()?;
          let lease = Arc::clone(&self.lease);
@@ -19493,7 +19543,7 @@ index df53c57..e888b23 100644
 +        let lease = self.lease.clone();
          self.worker.spawn_reserved(slot, move |store| {
 -            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
-+            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget)?
++            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget, false)?
 +                else { return Ok(None); };
 +            let Some(plan) = store.prepare_rooted_typed_comptime_plan(
 +                &lease, &profile, limits, budget, super::rooted_comptime::TypedProjection::Check,
@@ -19523,7 +19573,7 @@ index df53c57..e888b23 100644
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
 +        self.worker.spawn_reserved(slot, move |store| {
-+            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget)? else {
++            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget, false)? else {
 +                return Ok(None);
 +            };
 +            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, budget, super::rooted_comptime::TypedProjection::Check)? else {
@@ -19550,7 +19600,7 @@ index df53c57..e888b23 100644
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
 +        self.worker.spawn_reserved(slot, move |store|
-+            store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget)).await?
++            store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget, true)).await?
 +    }
 +
 +    #[doc(hidden)]
@@ -19899,7 +19949,7 @@ index df53c57..e888b23 100644
          }).await?
      }
 
-@@ -798,6 +1345,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1346,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -19929,7 +19979,7 @@ index df53c57..e888b23 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1467,117 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1468,117 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
 
@@ -20047,7 +20097,7 @@ index df53c57..e888b23 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +1755,21 @@ mod tests {
+@@ -1074,6 +1756,21 @@ mod tests {
      }
  }
 
@@ -21709,10 +21759,10 @@ index 0da7fd3..70c8cbb 100644
      }
  }
 diff --git a/crates/wosy-daemon/src/semantic_snapshot.rs b/crates/wosy-daemon/src/semantic_snapshot.rs
-index 58a6831..75012c9 100644
+index 58a6831..a65a9be 100644
 --- a/crates/wosy-daemon/src/semantic_snapshot.rs
 +++ b/crates/wosy-daemon/src/semantic_snapshot.rs
-@@ -214,26 +214,67 @@ pub(super) fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
+@@ -214,26 +214,69 @@ pub(super) fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
  // or permission to skip the external tools.
  const TYPED_COMPTIME_BY_SOURCE: u8 = 24;
 
@@ -21730,6 +21780,8 @@ index 58a6831..75012c9 100644
 +    runtime: NodeId,
 +    observation: wosy_project::ArtifactComptimeObservation,
 +    parts: Vec<(String, NodeId, NodeId, usize, NodeId)>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    modules: Vec<Option<(usize, NodeId)>>,
 +}
 +
 +#[cfg(target_os = "linux")]
@@ -21797,7 +21849,7 @@ index 58a6831..75012c9 100644
      }
      Ok(())
  }
-@@ -264,12 +305,19 @@ impl SourceStore {
+@@ -264,12 +307,19 @@ impl SourceStore {
 
      pub(super) async fn retain_exact_typed_comptime(&self, lease: &SourceLease, data: Vec<u8>)
          -> Result<Option<bool>> {
@@ -21818,7 +21870,7 @@ index 58a6831..75012c9 100644
          loop {
              let Some((mut tx, _owner)) = self.begin_leased_source(grant, surrealkv::Mode::ReadWrite)?
                  else { return Ok(None); };
-@@ -281,6 +329,7 @@ impl SourceStore {
+@@ -281,6 +331,7 @@ impl SourceStore {
                  return Ok(lease.finish_current(|| true));
              }
              tx.set_durability(Durability::Immediate);
@@ -21826,7 +21878,7 @@ index 58a6831..75012c9 100644
              intern(&mut tx, id, &node)?;
              tx.set(&index, &id.0)?;
              let mut commit = std::pin::pin!(tx.commit());
-@@ -299,6 +348,85 @@ impl SourceStore {
+@@ -299,6 +350,110 @@ impl SourceStore {
              }
          }
      }
@@ -21848,16 +21900,29 @@ index 58a6831..75012c9 100644
 +        let result = NodeId(observation.result_root);
 +        let index = typed_terminal_index(source, &target, &profile, result, runtime)?;
 +        let mut bodies = std::collections::BTreeMap::new();
-+        let parts = values.into_iter().map(|value| {
++        let mut modules = Vec::with_capacity(values.len());
++        let parts = values.into_iter().zip(&observation.observed_evaluators).map(|(value, evaluator)| {
++            let module = value.module.map(|bytes| -> Result<_> {
++                if bytes.is_empty() || blake3::hash(&bytes).as_bytes() != &evaluator.module {
++                    return Err("typed terminal module differs from the held evaluator witness".into());
++                }
++                let len = bytes.len();
++                let node = Node { kind: Kind::RetainedTypedTerminalBody, data: bytes, children: Vec::new() };
++                let id = Node::id(&node.encode());
++                bodies.entry(id).or_insert(node);
++                Ok((len, id))
++            }).transpose()?;
++            modules.push(module);
 +            let len = value.stdout.len();
 +            let body = Node { kind: Kind::RetainedTypedTerminalBody, data: value.stdout, children: Vec::new() };
 +            let id = Node::id(&body.encode());
 +            bodies.entry(id).or_insert(body);
-+            (value.site, value.fragment, value.shape, len, id)
-+        }).collect::<Vec<_>>();
++            Ok((value.site, value.fragment, value.shape, len, id))
++        }).collect::<Result<Vec<_>>>()?;
++        if modules.iter().all(Option::is_none) { modules.clear(); }
 +        let node = Node {
 +            kind: Kind::RetainedTypedTerminals,
-+            data: serde_json::to_vec(&TypedTerminalRecord { target, profile, runtime, observation, parts })?,
++            data: serde_json::to_vec(&TypedTerminalRecord { target, profile, runtime, observation, parts, modules })?,
 +            children: std::iter::once(source).chain(bodies.keys().copied()).collect(),
 +        };
 +        let id = Node::id(&node.encode());
@@ -21865,7 +21930,7 @@ index 58a6831..75012c9 100644
 +    }
 +
 +    pub(super) fn restore_validated_typed_terminals(
-+        &self, lease: &SourceLease, target: &str, profile: &str, result: NodeId, runtime: NodeId, budget: usize,
++        &self, lease: &SourceLease, target: &str, profile: &str, result: NodeId, runtime: NodeId, budget: usize, restore_modules: bool,
 +    ) -> Result<Option<Vec<super::RootedTypedEvaluatorTerminal>>> {
 +        let grant = lease.grant();
 +        let Some((tx, _owner)) = self.begin_leased_source(grant, surrealkv::Mode::ReadOnly)? else { return Ok(None); };
@@ -21881,7 +21946,7 @@ index 58a6831..75012c9 100644
 +        if node.kind != Kind::RetainedTypedTerminals || node.children.first() != Some(&grant.root) {
 +            return Err("typed terminal object does not belong to the current source".into());
 +        }
-+        let TypedTerminalRecord { target: owner_target, profile: owner_profile, runtime: owner_runtime, observation, parts } =
++        let TypedTerminalRecord { target: owner_target, profile: owner_profile, runtime: owner_runtime, observation, parts, modules } =
 +            serde_json::from_slice(&node.data)?;
 +        if owner_target != target || owner_profile != profile || owner_runtime != runtime
 +            || observation.source_root != grant.root.0 || observation.result_root != result.0
@@ -21891,11 +21956,15 @@ index 58a6831..75012c9 100644
 +        }
 +        let members = observation.typed_codegen_members().ok_or("typed terminal graph lacks its member commitments")?;
 +        if members.len() != parts.len() { return Err("typed terminal graph roster has the wrong size".into()); }
-+        let expected_bodies = parts.iter().map(|part| part.4).collect::<std::collections::BTreeSet<_>>();
++        if !modules.is_empty() && modules.len() != parts.len() {
++            return Err("typed module graph roster has the wrong size".into());
++        }
++        let expected_bodies = parts.iter().map(|part| part.4).chain(modules.iter().flatten().map(|part| part.1)).collect::<std::collections::BTreeSet<_>>();
 +        if !node.children[1..].iter().copied().eq(expected_bodies) {
 +            return Err("typed terminal object has different immutable body links".into());
 +        }
 +        let mut values = Vec::with_capacity(parts.len());
++        let mut modules = modules.into_iter();
 +        for (((site, fragment, shape, len, body_id), evaluator), (name, expected_shape, expected_digest))
 +            in parts.into_iter().zip(&observation.observed_evaluators).zip(members) {
 +            let body = read_verified_node_with(&tx, body_id, &mut account)?;
@@ -21904,7 +21973,15 @@ index 58a6831..75012c9 100644
 +                || shape.0 != expected_shape || blake3::hash(&body.data).as_bytes() != &expected_digest {
 +                return Err("typed terminal graph member changes its decoded witness".into());
 +            }
-+            values.push(super::RootedTypedEvaluatorTerminal { site, fragment, shape, stdout: body.data });
++            let module = modules.next().flatten().filter(|_| restore_modules).map(|(len, id)| -> Result<_> {
++                let node = read_verified_node_with(&tx, id, &mut account)?;
++                if node.kind != Kind::RetainedTypedTerminalBody || !node.children.is_empty()
++                    || node.data.len() != len || blake3::hash(&node.data).as_bytes() != &evaluator.module {
++                    return Err("typed terminal graph module changes its retained evaluator witness".into());
++                }
++                Ok(node.data)
++            }).transpose()?;
++            values.push(super::RootedTypedEvaluatorTerminal { site, fragment, shape, stdout: body.data, module });
 +        }
 +        Ok(lease.finish_current(|| values))
 +    }
