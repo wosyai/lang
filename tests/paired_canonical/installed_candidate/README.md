@@ -381,3 +381,10 @@ A read-only cache list only reports a current exact pin generation after
 the retained owner confirmed durable graph publication. An interrupted
 or stale acknowledgment cannot be presented as a durable pin. Earlier
 intent records are preserved, but no confirmation is invented.
+
+After loss of the daemon's recomputable authored frontier, the configured
+Check client can resubmit exact acknowledged CST files from the read-only
+local SQLite catalog. A changed source revision, parser policy, or local
+generation cannot qualify. The direct production-path fixture verifies both
+files on Native64 and WASIp1, from an empty daemon graph, without changing
+the local SQLite bytes or inventing a Build source acknowledgement.

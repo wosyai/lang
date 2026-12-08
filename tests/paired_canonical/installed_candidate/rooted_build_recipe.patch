@@ -6413,10 +6413,10 @@ index 0000000..f9d3703
 +}
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..6045832
+index 0000000..61461f9
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2065 @@
+@@ -0,0 +1,2147 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6610,6 +6610,11 @@ index 0000000..6045832
 +}
 +
 +
++#[cfg(all(test, target_os="linux"))]
++std::thread_local! {
++    static RECOVERED_AUTHORED_CSTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
 +#[cfg(target_os="linux")]
 +fn canonical_exchange(root:&std::path::Path,target:Option<&str>,profile:&str,demand:CheckDemand,channel:&mut std::os::unix::net::UnixStream,mut inbox:&mut std::io::BufReader<std::os::unix::net::UnixStream>,waiting_for_selection:&mut bool, mut typed: Vec<wosy_protocol::TypedCheckInputAuthority>)->Result<u8,String> {
 +    use std::io::{BufRead,Write};
@@ -6669,6 +6674,8 @@ index 0000000..6045832
 +        manifest: &toml_edit::ImDocument<String>, demand: CheckDemand, typed: Option<wosy_protocol::TypedCheckInputAuthority>,
 +        channel: &mut std::os::unix::net::UnixStream,
 +        inbox: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
++        local_root: &std::path::Path, local_target: &str,
++        recovery: &mut Option<Option<wosy_cli::source_state::LocalAuthoredRecovery>>,
 +        prepare: impl FnOnce(&mut RetainedCst<'_>, &mut ObserveCst<'_>)
 +            -> Result<wosy_project::SourceGraph, cfg::ConfiguredCheckLoadError>,
 +    ) -> Result<(), String> {
@@ -6690,8 +6697,24 @@ index 0000000..6045832
 +                        .map_err(|e| e.to_string())?;
 +                    stream.write_all(b"\n").map_err(|e| e.to_string())?;
 +                }
-+                reply.cst.map(|events| crate::authored_cst_wire::decode(source.clone(), events))
-+                    .transpose().map_err(str::to_owned)
++                if let Some(events) = reply.cst {
++                    return crate::authored_cst_wire::decode(source.clone(), events).map(Some).map_err(str::to_owned);
++                }
++                if recovery.is_none() {
++                    use wosy_cli::{source_recovery::ClientSourceLimits, source_state::LocalAuthoredRecovery};
++                    *recovery = Some(LocalAuthoredRecovery::open(local_root, local_target,
++                        ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX }).map_err(|error|error.to_string())?);
++                }
++                let Some(local) = recovery.as_mut().and_then(Option::as_mut) else { return Ok(None); };
++                let Some(exact) = local.exact_file(file, source, &policy).map_err(|error|error.to_string())?
++                    else { return Ok(None); };
++                send(wire.0, &Preparation::Fresh(FreshAuthored {
++                    source, cst: crate::authored_cst_wire::CompactCst(&exact.cst.root), comments: &exact.comments,
++                }))?;
++                if read::<String>(wire.1)? != "retained" { return Err("acknowledged local CST was not recovered".into()); }
++                #[cfg(test)]
++                RECOVERED_AUTHORED_CSTS.with(|count| count.set(count.get() + 1));
++                Ok(Some(exact.cst))
 +            }, &mut |_, fresh| {
 +                let result = fresh.result();
 +                let mut wire = wire.borrow_mut();
@@ -6737,19 +6760,20 @@ index 0000000..6045832
 +        Ok(Some(selected))
 +    }
 +
++    let mut recovery = None;
 +    if demand.dependencies { send(channel, &"begin")?; }
 +    let directory = if demand.main_flow_only { None }
 +        else { Some(wosy_project::ProjectContext::declared_package_source_root(manifest.as_table())
 +            .map_err(|error| crate::format_configured_check_error(
 +                cfg::ConfiguredCheckLoadError::PackageSourceRoot(error), demand.limit))?) };
 +    prepare_owner(&name, profile, artifact.target_layout()?, &project.comment_categories,
-+        config.builders.contains_key(&artifact.builder), &artifact.exports, &manifest, demand, input_for(&mut typed, &project.root, &name, profile)?, channel, &mut inbox,
++        config.builders.contains_key(&artifact.builder), &artifact.exports, &manifest, demand, input_for(&mut typed, &project.root, &name, profile)?, channel, &mut inbox, root, &name, &mut recovery,
 +        |retained, observe| observed_scope(&project, &config, directory.as_ref(), None, retained, observe),
 +    )?;
 +    for dependency in dependencies {
 +        let dependency_demand = CheckDemand { main_flow_only: false, ..demand };
 +        prepare_owner(&dependency.target, &dependency.profile, dependency.layout, &dependency.project.comment_categories,
-+            dependency.opaque_artifact, &dependency.exports, &dependency.manifest, dependency_demand, input_for(&mut typed, &dependency.project.root, &dependency.target, &dependency.profile)?, channel, &mut inbox,
++            dependency.opaque_artifact, &dependency.exports, &dependency.manifest, dependency_demand, input_for(&mut typed, &dependency.project.root, &dependency.target, &dependency.profile)?, channel, &mut inbox, root, &name, &mut recovery,
 +            |retained, observe| observed_scope(&dependency.project, &dependency.configuration,
 +                Some(&dependency.source_directory), dependency.git_checkout.clone(), retained, observe),
 +        )?;
@@ -7058,6 +7082,64 @@ index 0000000..6045832
 +            super::declared_artifact_delivery::DeclaredArtifactDelivery::Selected(roster) => Ok(roster),
 +            super::declared_artifact_delivery::DeclaredArtifactDelivery::ReplayRequired =>
 +                Err("test roster root unexpectedly needed replay".into()),
++        }
++    }
++
++    #[test]
++    fn check_recovers_authored_csts_from_sqlite_after_losing_daemon_graph() {
++        use wosy_cli::{source_recovery::ClientSourceLimits, source_state::{ReplaySource, SqliteSourceState}};
++        let scratch = super::local_daemon_socket::TestScratch::new().unwrap();
++        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
++        let image = *blake3::Hasher::new().update_reader(fs::File::open("/proc/self/exe").unwrap()).unwrap().finalize().as_bytes();
++        let limits = ClientSourceLimits { nodes: 4096, encoded_bytes: 1 << 20 };
++        let slots = NonZeroUsize::new(2).unwrap();
++        for (name, layout) in [("native", "native"), ("wasi", "wasm-wasip1")] {
++            let root = scratch.path().join(name);
++            fs::create_dir_all(root.join("src")).unwrap();
++            fs::write(root.join("wosy.toml"), format!(r#"
++[package]
++name = "app"
++default_target = "app"
++source_root = "src"
++[comments]
++categories = ["WHY"]
++[builders]
++[runners]
++[targets.app]
++root = "src/main.w"
++default_profile = "dev"
++[targets.app.artifacts.main]
++artifact = "RuntimeStdio"
++[targets.app.artifacts.main.profiles.dev]
++backend = "llvm"
++output = "{layout}"
++builder = "never"
++run_runner = "never"
++[targets.app.profiles.dev]
++main_artifact = "main"
++"#)).unwrap();
++            let main = "%%start\nleaf = namespace app \"leaf.w\";\ni32 value = leaf.value;\ncore.require(value == 42, { .stdout = \"bad\"; .stderr = \"\"; .code = 1; .files = []; });\n%%end\n";
++            fs::write(root.join("src/main.w"), &main).unwrap();
++            fs::write(root.join("src/leaf.w"), "%%start\n# WHY: archived in SQLite\ni32 value = 42;\n%%end\n").unwrap();
++            let mut client = SqliteSourceState::open(&root, limits).unwrap();
++            let staged = client.stage("app").unwrap();
++            let first = runtime.block_on(async { SourceStore::open(&root.join("first-graph"), 8 << 20).unwrap() });
++            let original = client.replay("app", ReplaySource::Pending).unwrap().unwrap();
++            runtime.block_on(first.publish(staged.root, &original.source.delta)).unwrap();
++            assert!(client.acknowledge("app", staged.pending.unwrap()).unwrap());
++            runtime.block_on(first.close()).unwrap();
++            let bytes_before = fs::read(root.join(".wosy/cst/nodes.sqlite")).unwrap();
++            let replacement = Arc::new(runtime.block_on(async { SourceStore::open(&root.join("replacement-graph"), 8 << 20).unwrap() }));
++            assert!(replacement.snapshot(staged.root).unwrap().is_none());
++            let storage = SourceStorageWorker::new(replacement.clone(), runtime.handle().clone(), slots, slots, slots).unwrap();
++            let before = RECOVERED_AUTHORED_CSTS.with(std::cell::Cell::get);
++            public_check(&root, &replacement, &storage, &runtime, image);
++            assert_eq!(RECOVERED_AUTHORED_CSTS.with(std::cell::Cell::get), before + 2);
++            assert_eq!(fs::read(root.join(".wosy/cst/nodes.sqlite")).unwrap(), bytes_before);
++            assert!(replacement.snapshot(staged.root).unwrap().is_none(),
++                "Check authored recovery must not invent a Build source acknowledgement");
++            drop(storage);
++            runtime.block_on(Arc::into_inner(replacement).unwrap().close()).unwrap();
 +        }
 +    }
 +
@@ -13417,10 +13499,117 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/current_view.rs b/crates/wosy-cli/src/source_state/current_view.rs
-index dbdd1a0..db55b54 100644
+index dbdd1a0..b221a92 100644
 --- a/crates/wosy-cli/src/source_state/current_view.rs
 +++ b/crates/wosy-cli/src/source_state/current_view.rs
-@@ -49,6 +49,79 @@ impl AcknowledgedSourceGeneration {
+@@ -10,6 +10,106 @@ use std::{io::{self, Write}, path::Path};
+ use wosy_protocol::{walk_cst, CstEvent, CstExpansionBudget, CstKindEncoding, FileEntry, Kind, NodeId};
+ use wosy_syntax::{typed_comment_from_token, CstNode, SourceIdentity, SyntaxKind, TypedComment};
+ 
++/// Read-only acknowledged client CST available when the daemon no longer
++/// owns the exact file. This retains only the small file roster, not its trees.
++#[cfg(target_os = "linux")]
++pub struct LocalAuthoredRecovery {
++    local: SqliteSourceState,
++    selected: AcknowledgedSourceGeneration,
++    parser: wosy_protocol::ParserPolicy,
++    encoding: CstKindEncoding,
++    files: std::collections::BTreeMap<wosy_project::SourceIdentity, FileEntry>,
++}
++
++#[cfg(target_os = "linux")]
++impl LocalAuthoredRecovery {
++    pub fn open(project: &Path, target: &str, limits: ClientSourceLimits) -> Result<Option<Self>> {
++        use rusqlite::OpenFlags;
++        use std::os::unix::fs::MetadataExt;
++        let project = project.canonicalize()?;
++        let working = project.join(".wosy");
++        let cst = working.join("cst");
++        let directory = |path: &Path| -> Result<Option<std::fs::Metadata>> {
++            match std::fs::symlink_metadata(path) {
++                Ok(metadata) if metadata.is_dir() => Ok(Some(metadata)),
++                Ok(_) => Err("redirected local CST recovery directory".into()),
++                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
++                Err(error) => Err(error.into()),
++            }
++        };
++        let Some(working_meta) = directory(&working)? else { return Ok(None); };
++        let Some(cst_meta) = directory(&cst)? else { return Ok(None); };
++        if working_meta.dev() != cst_meta.dev() { return Err("local recovery stores are on distinct filesystems".into()); }
++        let location = super::SqliteLocation { device: working_meta.dev() };
++        let database = working.join("client.sqlite");
++        let content = cst.join("nodes.sqlite");
++        for path in [&database, &content] {
++            location.check_file(path, true)?;
++            if !path.try_exists()? { return Ok(None); }
++            for suffix in ["-journal", "-wal", "-shm"] {
++                let mut sidecar = path.as_os_str().to_owned();
++                sidecar.push(suffix);
++                location.check_file(Path::new(&sidecar), true)?;
++            }
++        }
++        let db = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
++        db.execute("ATTACH DATABASE ?1 AS cst", [content.to_str().ok_or("CST path is not UTF-8")?])?;
++        location.check_database(&database)?;
++        location.check_database(&content)?;
++        if !db.is_readonly("main")? || !db.is_readonly("cst")? { return Err("authored recovery must not open a writable store".into()); }
++        let mut local = SqliteSourceState { project, db, limits };
++        let Some(selected) = local.capture_acknowledged_source(target)? else { return Ok(None); };
++        let (parser, encoding, indexed) = {
++            let tx = local.db.transaction_with_behavior(TransactionBehavior::Deferred)?;
++            if !selected.matches(read_selection(&tx, target)?) { return Ok(None); }
++            let root = selected.selection().root;
++            if let Some(usage) = load_usage(&tx, root)? { usage.admit(limits)?; }
++            let mut budget = CstExpansionBudget::new(limits.encoded_bytes, limits.nodes, usize::MAX, limits.encoded_bytes);
++            let mut reader = StoredNodes::new(&tx)?;
++            let (config, files, encoding) = SqliteSourceState::read_source_header(&local.project, target, root,
++                SourceHeaderRead::LocalMetadata, |id| reader.charged_record(id, false, |bytes| budget.read(bytes)))?;
++            if encoding != CstKindEncoding::Current { return Ok(None); }
++            if files.len() > limits.nodes { return Err("authored recovery file roster exceeds its budget".into()); }
++            let mut indexed = std::collections::BTreeMap::new();
++            for id in files {
++                let file = FileEntry::from_node(id, reader.charged_record(id, false, |bytes| budget.read(bytes))?)?;
++                checked_file_key(&config, config.parser.id(), &file)?;
++                if indexed.insert(file.metadata.source.clone(), file).is_some() {
++                    return Err("duplicate file in acknowledged local CST recovery roster".into());
++                }
++            }
++            drop(reader);
++            tx.commit()?;
++            (config.parser, encoding, indexed)
++        };
++        Ok(Some(Self { local, selected, parser, encoding, files: indexed }))
++    }
++
++    pub fn exact_file(
++        &mut self, file: &wosy_project::SourceIdentity, observed: &SourceIdentity,
++        policy: &wosy_protocol::ParserPolicy,
++    ) -> Result<Option<wosy_daemon::AuthoredFile>> {
++        let Some(entry) = self.files.get(file) else { return Ok(None); };
++        if self.parser.id() != policy.id() || entry.metadata.revision.hex() != observed.revision
++            || entry.metadata.source.project != observed.project || entry.metadata.source.package != observed.package
++            || entry.metadata.source.path.as_path().to_str() != Some(observed.path.as_str()) {
++            return Ok(None);
++        }
++        let tx = self.local.db.transaction_with_behavior(TransactionBehavior::Deferred)?;
++        if !self.selected.matches(read_selection(&tx, &self.selected.selection().target)?) { return Ok(None); }
++        let limits = self.local.limits;
++        let mut budget = CstExpansionBudget::new(limits.encoded_bytes, limits.nodes, usize::MAX, limits.encoded_bytes);
++        let mut reader = StoredNodes::new(&tx)?;
++        let (tree, comments) = read_authored_entry(&mut reader, &mut budget, entry,
++            &self.parser.categories, self.encoding, usize::MAX)?;
++        drop(reader);
++        tx.commit()?;
++        Ok(self.selected.is_current(&self.local)?.then_some(wosy_daemon::AuthoredFile {
++            file: entry.file, cst: wosy_syntax::CanonicalCstRoot::new(observed.clone(), tree), comments,
++        }))
++    }
++}
++
+ /// A local named pin and its authored entry view. Neither the bytes nor the
+ /// pin returned here can confer compiler, replay, or daemon authority.
+ pub struct PinnedEntryCst {
+@@ -49,6 +149,79 @@ impl AcknowledgedSourceGeneration {
      pub fn entry_cst_current_json(
          &self, local: &mut SqliteSourceState, budget: CstExpansionBudget, json_bytes: usize,
      ) -> Result<Option<Vec<u8>>> {
@@ -13500,7 +13689,7 @@ index dbdd1a0..db55b54 100644
          let selected = self.selection();
          if local.project.to_str() != Some(selected.project.as_str()) { return Ok(None); }
          let tx = local.db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-@@ -56,20 +129,22 @@ impl AcknowledgedSourceGeneration {
+@@ -56,20 +229,22 @@ impl AcknowledgedSourceGeneration {
          let entry = load_entry(&tx, &local.project, &selected.target, selected.root,
              SourceHeaderRead::Active, local.limits, budget, json_bytes)?;
          tx.commit()?;
@@ -13527,7 +13716,7 @@ index dbdd1a0..db55b54 100644
          let mut encoded = BoundedJson { bytes: Vec::new(), limit: json_bytes };
          serde_json::to_writer_pretty(&mut encoded, &projected)?;
          encoded.write_all(b"\n")?;
-@@ -97,14 +172,13 @@ fn load_entry(
+@@ -97,14 +272,13 @@ fn load_entry(
      }
      let entry = entry.ok_or("persisted entry file is missing")?;
      let path = entry.metadata.source.path.as_path().to_str().ok_or("source path is not UTF-8")?;
@@ -13546,7 +13735,7 @@ index dbdd1a0..db55b54 100644
  }
  
  fn read_authored_entry(
-@@ -187,3 +261,185 @@ impl Write for BoundedJson {
+@@ -187,3 +361,253 @@ impl Write for BoundedJson {
  
      fn flush(&mut self) -> io::Result<()> { Ok(()) }
  }
@@ -13730,6 +13919,74 @@ index dbdd1a0..db55b54 100644
 +        assert!(old.selected_entry_cst(&mut client, budget()).unwrap().is_none());
 +        assert_eq!(sites(new.selected_entry_cst(&mut client, budget()).unwrap().unwrap().1), ["second"]);
 +        rt.block_on(store.close()).unwrap();
++    }
++}
++
++#[cfg(all(test, target_os = "linux"))]
++mod recovery_tests {
++    use super::*;
++
++    #[test]
++    fn readonly_local_recovery_reuses_exact_annotated_cst_and_rejects_a_superseded_cut() -> Result<()> {
++        let root = std::env::temp_dir().join(format!("wosy-local-CST-recovery-{}", std::process::id()));
++        std::fs::create_dir(&root)?;
++        struct Scratch(std::path::PathBuf);
++        impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
++        let cleanup = Scratch(root);
++        let root = cleanup.0.canonicalize()?;
++        let limits = ClientSourceLimits { nodes: 4096, encoded_bytes: 1 << 20 };
++        assert!(LocalAuthoredRecovery::open(&root, "app", limits)?.is_none());
++        assert!(!root.join(".wosy").exists(), "a read-only miss created a client directory");
++        std::fs::write(root.join("wosy.toml"), r#"
++[package]
++name = "app"
++default_target = "app"
++[comments]
++categories = ["WHY"]
++[builders.compiler]
++command = ["fixture-must-not-build"]
++toolchain_identity = "source-only"
++[runners.nominal]
++command = ["fixture-must-not-run"]
++[targets.app]
++root = "main.w"
++[targets.app.artifacts.main]
++artifact = "Main"
++[targets.app.artifacts.main.profiles.dev]
++backend = "llvm"
++output = "native"
++builder = "compiler"
++run_runner = "nominal"
++[targets.app.profiles.dev]
++main_artifact = "main"
++"#)?;
++        let text = "%%start\r\n# WHY: café\r\ni32 answer = 42;\r\n%%end\r\n";
++        let path = root.join("main.w");
++        std::fs::write(&path, text)?;
++        let mut writer = SqliteSourceState::open(&root, limits)?;
++        let stage = writer.stage("app")?;
++        assert!(writer.acknowledge("app", stage.pending.ok_or("missing initial local proposal")?)?);
++        let mut local = LocalAuthoredRecovery::open(&root, "app", limits)?.ok_or("acknowledged source not open for recovery")?;
++        let observed = SourceIdentity::new(root.to_str().unwrap().to_owned(), "app".into(), "main.w".into(),
++            blake3::hash(text.as_bytes()).to_hex().to_string());
++        let file = wosy_project::SourceIdentity::new(observed.project.clone(), observed.package.clone(),
++            wosy_project::PackageRelativePath::new(observed.path.clone().into())?);
++        let policy = wosy_protocol::ParserPolicy {
++            categories: vec!["WHY".into()], schema: NodeId(*wosy_syntax::base_cst_schema()),
++        };
++        let result = local.exact_file(&file, &observed, &policy)?.ok_or("missing exact annotation-aware local CST")?;
++        assert_eq!(result.cst.root.text().to_string(), text);
++        assert_eq!(result.comments.len(), 1);
++        let wrong_policy = wosy_protocol::ParserPolicy { categories: vec![], ..policy.clone() };
++        assert!(local.exact_file(&file, &observed, &wrong_policy)?.is_none());
++        let mut revised = observed.clone();
++        revised.revision = blake3::hash(b"unmatched live bytes").to_hex().to_string();
++        assert!(local.exact_file(&file, &revised, &policy)?.is_none());
++        std::fs::write(&path, text.replace("42", "43"))?;
++        let next = writer.stage("app")?;
++        assert!(writer.acknowledge("app", next.pending.ok_or("missing changed local proposal")?)?);
++        assert!(local.exact_file(&file, &observed, &policy)?.is_none());
++        Ok(())
 +    }
 +}
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
@@ -14714,7 +14971,7 @@ index 2c5e11b..52a51d5 100644
              let mut mark_root = tx.prepare("INSERT OR IGNORE INTO temp.source_retained_nodes VALUES (?1, 1)")?;
              for id in keep {
 diff --git a/crates/wosy-cli/src/source_state.rs b/crates/wosy-cli/src/source_state.rs
-index fff169d..9f3aa1d 100644
+index fff169d..bcdcc2f 100644
 --- a/crates/wosy-cli/src/source_state.rs
 +++ b/crates/wosy-cli/src/source_state.rs
 @@ -1,6 +1,6 @@
@@ -14734,7 +14991,17 @@ index fff169d..9f3aa1d 100644
  #[cfg(target_os = "linux")]
  mod git_pin_observation;
  #[cfg(target_os = "linux")]
-@@ -79,6 +79,25 @@ impl AcknowledgedSourceGeneration {
+@@ -26,6 +26,9 @@ pub use git_pin_observation::GitPinObservation;
+ mod semantic_selection;
+ mod delta;
+ mod current_view;
++#[cfg(target_os = "linux")]
++#[doc(hidden)]
++pub use current_view::LocalAuthoredRecovery;
+ mod pending_comptime;
+ mod pins;
+ mod pin_reconciliation;
+@@ -79,6 +82,25 @@ impl AcknowledgedSourceGeneration {
  
      pub fn generation(&self) -> i64 { self.generation }
  
@@ -14760,7 +15027,7 @@ index fff169d..9f3aa1d 100644
      fn matches(&self, state: SourceSelection) -> bool {
          state.selected == Some(self.selection.root) && state.selected_generation == Some(self.generation)
      }
-@@ -190,7 +209,7 @@ impl SqliteSourceState {
+@@ -190,7 +212,7 @@ impl SqliteSourceState {
                   PRAGMA main.user_version = 1;
                   PRAGMA cst.user_version = 1;",
              )?,
@@ -14769,7 +15036,7 @@ index fff169d..9f3aa1d 100644
              _ => return Err("incompatible local source state schema".into()),
          }
          if version < 2 {
-@@ -252,6 +271,7 @@ impl SqliteSourceState {
+@@ -252,6 +274,7 @@ impl SqliteSourceState {
                   PRAGMA main.user_version = 9;",
              )?;
          }
@@ -14777,7 +15044,7 @@ index fff169d..9f3aa1d 100644
          tx.commit()?;
          Ok(Self { project, db, limits })
      }
-@@ -265,25 +285,38 @@ impl SqliteSourceState {
+@@ -265,25 +288,38 @@ impl SqliteSourceState {
      /// Neither an existing confirmed root nor an earlier pending upload can
      /// be silently replaced by a concurrent observer.
      pub fn stage(&mut self, target: &str) -> Result<SourceStage> {
@@ -14823,7 +15090,7 @@ index fff169d..9f3aa1d 100644
          let usage_to_record = Some(source.usage());
          Ok(Observation {
              source: source.into_prepared(), usage_to_record, storage_reads,
-@@ -493,7 +526,7 @@ impl SqliteSourceState {
+@@ -493,7 +529,7 @@ impl SqliteSourceState {
          Ok(encoding == CstKindEncoding::Current)
      }
  
@@ -14832,7 +15099,7 @@ index fff169d..9f3aa1d 100644
          let mut read = StoredNodes::new(&self.db)?;
          let mut metadata = ClientSourceUsage { nodes: 0, encoded_bytes: 0 };
          let (config, entries, encoding) = Self::read_source_header(
-@@ -505,17 +538,17 @@ impl SqliteSourceState {
+@@ -505,17 +541,17 @@ impl SqliteSourceState {
                  })
              },
          )?;
