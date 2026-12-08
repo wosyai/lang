@@ -442,7 +442,8 @@ pub(in super::super) fn drive_finite_history<'p>(
                         if binding.is_some() || (roots.allow_projected_guard_calls && *ty == ScalarType::Bool
                             && signature.parameters.len() == 1 && cursor.guard.is_some()) => {
                         let arg = match signature.parameters.len() {
-                            1 => actual_nested_argument(body, site, roots, &path, true, false, None),
+                            1 => actual_nested_argument(body, site, roots, &path, true,
+                                *ty==ScalarType::Bool && signature.parameters.first()==Some(&ScalarType::Bool), None),
                             2 => nested_pair_argument(body, site, roots, &path, true, true, true, false, None)?,
                             _ => return None,
                         };
@@ -1177,7 +1178,7 @@ fn resume_boolean_guard(
     let mut lanes = [IntegerInputs::default(), IntegerInputs::default()];
     for (row, receipt) in std::mem::take(&mut cursor.path.0).into_iter().zip(receipts) {
         let original = IntegerInputs(vec![row]);
-        let arguments = actual_nested_argument(body, site, roots, &original, true, false, None);
+        let arguments = actual_nested_argument(body, site, roots, &original, true, *input_ty==ScalarType::Bool, None);
         let [Some(argument), None] = arguments.callable_history_operands(false)? else { return None; };
         let CallableHistoryCall::ScalarPartitions(pieces, steps) = receipt else { return None; };
         if pieces.len() != steps.len() { return None; }

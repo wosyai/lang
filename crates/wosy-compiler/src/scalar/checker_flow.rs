@@ -6610,6 +6610,12 @@ enum CallableHistoryOperand<'a> {
 }
 
 #[cfg(feature = "internal-checker")]
+fn callable_history_atom_fits(ty:&ScalarType, value:&BigInt)->bool {
+    super::typecheck::integer_literal_fits_type(value,ty)
+        || (*ty==ScalarType::Bool && (value==&BigInt::default() || value==&BigInt::from(1)))
+}
+
+#[cfg(feature = "internal-checker")]
 impl<'a> NestedIntegerArgument<'a> {
     fn shared_scalar_history_factor(&self) -> bool {
         let Self::Projected(p)=self else { return false; };
@@ -6669,7 +6675,7 @@ impl<'a> NestedIntegerArgument<'a> {
         let mut domains = Vec::with_capacity(parameters.len());
         for (operand, parameter) in operands.into_iter().flatten().zip(parameters) {
             let domain = match operand {
-                Exact((ty, value)) if ty == parameter && super::typecheck::integer_literal_fits_type(value, ty) => {
+                Exact((ty, value)) if ty == parameter && callable_history_atom_fits(ty,value) => {
                     charge_call_work(&mut charged, 1)?;
                     Rc::new(IntegerSet::singleton(value))
                 }
@@ -6711,8 +6717,7 @@ impl ProjectedUnitHistory<'_> {
         let mut projected_affine:HashMap<usize,(usize,usize)>=HashMap::new();
         for (slot, (operand, parameter)) in self.operands.iter().zip(integer_parameters).enumerate() {
             match *operand {
-                Exact((ty, value)) if ty == parameter && (super::typecheck::integer_literal_fits_type(value, ty)
-                    || (*ty==ScalarType::Bool && (value==&BigInt::default() || value==&BigInt::from(1)))) => {
+                Exact((ty, value)) if ty == parameter && callable_history_atom_fits(ty,value) => {
                     row.cells.push(Rc::new(IntegerSet::singleton(value)));
                 }
                 Axis(ty, axis) if ty == parameter => {
