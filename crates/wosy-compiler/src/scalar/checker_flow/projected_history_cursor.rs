@@ -82,11 +82,15 @@ impl<'a> Machine<'a> {
             let CallableHistoryEntry(IntegerInputs(mut rows))=entry?;
             if rows.len()!=1 {return None;}
             let mut row=rows.pop()?;
-            let pair_order=symbolic && super::super::checker_project::closed_pure_pair_order_scalar(body);
-            if row.symbolic_order() && row.len()==2 && !pair_order {return None;}
+            let repeated_formal=row.len()==2 && row.canonical_axis(0)==row.canonical_axis(1);
+            let pair_order=!repeated_formal && symbolic && super::super::checker_project::closed_pure_pair_order_scalar(body);
+            if row.symbolic_order() && row.len()==2 && !pair_order && !repeated_formal {return None;}
             if pair_order {row.allow_wide_order=true;}
-            let inputs = row.cells.clone();
+            let inputs=if repeated_formal {vec![Rc::clone(row.get(0)?)]} else {row.cells.clone()};
             let mut cursor = match inputs.as_slice() {
+                // A repeated actual argument has one independent entry axis.
+                // Keep both typed lexical formals but emit a unary receipt
+                // for their shared value instead of a Cartesian pair.
                 [_] => ExactCallCursor::with_row(body, &result.ty, row, Some(0))?,
                 [_, _] => {
                     row.projected_from = 1;
@@ -438,7 +442,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                             && signature.parameters.len() == 1 && cursor.guard.is_some()) => {
                         let arg = match signature.parameters.len() {
                             1 => actual_nested_argument(body, site, roots, &path, true, false, None),
-                            2 => nested_pair_argument(body, site, roots, &path, true, false, true, false, None)?,
+                            2 => nested_pair_argument(body, site, roots, &path, true, true, true, false, None)?,
                             _ => return None,
                         };
                         arg.callable_history_entry(&signature.parameters, work)?

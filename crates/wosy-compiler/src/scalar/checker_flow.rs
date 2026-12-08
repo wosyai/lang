@@ -6621,6 +6621,7 @@ impl<'a> NestedIntegerArgument<'a> {
                 let here = Some(Axis(projected.ty, projected.caller_axis));
                 match (projected.slot, projected.companion) {
                     (0, ProjectedCompanion::Unary) => [here, None],
+                    (0, ProjectedCompanion::Equal) => [here, here],
                     (0, ProjectedCompanion::Fixed(fixed)) => [here, Some(Exact(fixed))],
                     (1, ProjectedCompanion::Fixed(fixed)) => [Some(Exact(fixed)), here],
                     (0, ProjectedCompanion::Independent { ty, axis }) => {
@@ -6648,7 +6649,7 @@ impl<'a> NestedIntegerArgument<'a> {
         if operands.iter().flatten().count() != parameters.len() { return None; }
         if let Self::Projected(projection)=self {
             let [row]=projection.path.0.as_slice() else {return None;};
-            if parameters.len()==2 && row.symbolic_order() {
+            if parameters.len()==2 && (row.symbolic_order() || matches!(projection.companion,ProjectedCompanion::Equal)) {
                 return ProjectedUnitHistory { operands:&operands.into_iter().flatten().collect::<Vec<_>>(),row }
                     .entry(parameters,work);
             }
@@ -13273,11 +13274,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                             drop(tracker);
                             let exact = IntegerInputs(vec![row]);
                             let argument = if signature.parameters.len() == 2 {
-                                nested_pair_argument(calls, origin.call, roots, &exact, true, false, true, false, None)?
+                                nested_pair_argument(calls, origin.call, roots, &exact, true, histories.borrow().shared, true, false, None)?
                             } else {
                                 actual_nested_argument(calls, origin.call, roots, &exact, true, false, None)
                             };
-                            let operands = argument.callable_history_operands()?;
+                            let mut operands = argument.callable_history_operands()?;
+                            if matches!(&argument, NestedIntegerArgument::Projected(projected) if matches!(projected.companion, ProjectedCompanion::Equal)) {
+                                // The child reports a unary receipt for the
+                                // one independent caller coordinate.
+                                operands[1]=None;
+                            }
                             let result = handle(calls, origin.call, signature, argument, &receiver.ty)?;
                             let mut tracker = histories.borrow_mut();
                             if let [Some(first), Some(second)] = operands {
