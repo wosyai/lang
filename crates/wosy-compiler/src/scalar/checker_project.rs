@@ -1645,11 +1645,16 @@ fn check_unused_module<const COLLECT: bool, const ENTRY_EVIDENCE: bool, Proof: S
             continue;
         }
         #[cfg(feature = "internal-checker")]
-        if !Proof::ENABLED && closed_direct_grouped_requirements(body) {
+        if !Proof::ENABLED && closed_grouped_requirements(body) {
             let mut local = OrderedFailures::default();
             let effects = failures.as_deref_mut().unwrap_or(&mut local);
+            let mut spent=0;
+            if !body.call_occurrences.is_empty() {
+                plan_finite_projected_history(project,calls,(ordinal,item),&mut closed_units,&mut spent,None)
+                    .ok_or(ProjectCheck::Unsupported)?;
+            }
             active |= collect_complete_finite_history::<ENTRY_EVIDENCE>(
-                project,calls,completed_visits.unwrap_or(&[]),(ordinal,item),0,effects,None,false,false,
+                project,calls,completed_visits.unwrap_or(&[]),(ordinal,item),spent,effects,None,false,false,
             )?;
             if let Some(record) = local.records.into_iter().next() {
                 return Err(ordered_failure_as_legacy(record));
@@ -3816,7 +3821,7 @@ fn try_observed_projected_storage_call(
     // Retain the original until success. A pending, refuted or private-only
     // route may have made tentative writes but publishes none of them.
     let mut current = Rc::new(storage.clone());
-    let result = super::checker_flow::drive_finite_history(target, &work, &observed, false, Some((&mut current, &mut record_return)), &prefix, Some(&read_field), Some(&read_array), Some(&math_call), Some(&scalar_getter), Some(&provider_call), Some(&provider_units), Some(&frontiers),
+    let result = super::checker_flow::drive_finite_history(target, &work, &observed, false, None, Some((&mut current, &mut record_return)), &prefix, Some(&read_field), Some(&read_array), Some(&math_call), Some(&scalar_getter), Some(&provider_call), Some(&provider_units), Some(&frontiers),
         body_of, |parent, _, site, _| admitted.get(&(parent, site)).copied()
             .map(super::checker_flow::FiniteHistoryCall::Direct), |_, _, _| None);
     if selected_requirement.get() { return Err(ProjectCheck::StartupAuthoredLimitReached); }
@@ -6565,6 +6570,93 @@ fn prepare_callback_route(
 }
 
 impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> CheckedCalls<'project, Observer, ACTUAL_STARTUP> {
+    #[cfg(feature = "internal-checker")]
+    fn run_nested_exact_group(
+        &mut self,target:PreparedCallable,arguments:&[&BigInt], ordered:OrderedCallCollection<'_, '_>,
+    ) -> Result<Option<Vec<BigInt>>,ProjectCheck> {
+        use super::checker_flow::{CallableHistoryCompletion,CallableHistoryStep,ExactGroupedExecution,FiniteHistoryCall};
+        use failure_search::{Admission,PathStep};
+        let mut spent=0;
+        let mut graph=HashSet::new();
+        plan_finite_projected_history(self.project,self.calls,target,&mut graph,&mut spent,None)
+            .ok_or(ProjectCheck::Unsupported)?;
+        // Unlike the separate stateful startup route, this exact group has no
+        // external storage projection. Keep all reached effects in its trace.
+        if !graph.iter().all(|&(module,item)|self.calls.function_body(module,item,None)
+            .is_some_and(|body|body.structure.module_storage_uses.is_empty()))
+        {return Err(ProjectCheck::Unsupported);}
+        let source=&self.project.modules.get(target.0).ok_or(ProjectCheck::MissingRoot)?.source;
+        let trace=ordered.failures.borrow().startup_search.clone();
+        let mut seen=Vec::new();
+        let append=|seen:&mut Vec<CallableHistoryStep>,history:Vec<CallableHistoryStep>|->Option<()> {
+            let Some(trace)=&trace else {return Some(());};
+            let mut trace=trace.borrow_mut();
+            if !history.starts_with(seen) {trace.invalidate();return None;}
+            for step in &history[seen.len()..] {
+                let at=|owner:Option<usize>,span| Some(wosy_syntax::SourceSpan::new(
+                    match owner {
+                        Some(owner)=>self.project.modules.get(owner)?.source.clone(),
+                        None=>source.clone(),
+                    },span));
+                let authored=match *step {
+                    CallableHistoryStep::Branch(span,accepted)=>PathStep::Branch {condition:at(None,span)?,accepted},
+                    CallableHistoryStep::Call(span)=>PathStep::Call(at(None,span)?),
+                    CallableHistoryStep::Return(span)=>PathStep::Return(at(None,span)?),
+                    CallableHistoryStep::MatchArm(span)=>PathStep::MatchArm(at(None,span)?),
+                    CallableHistoryStep::ProviderBranch(module,span,accepted)=>PathStep::Branch {condition:at(Some(module),span)?,accepted},
+                    CallableHistoryStep::ProviderCall(module,span)=>PathStep::Call(at(Some(module),span)?),
+                    CallableHistoryStep::ProviderReturn(module,span)=>PathStep::Return(at(Some(module),span)?),
+                    CallableHistoryStep::ProviderMatchArm(module,span)=>PathStep::MatchArm(at(Some(module),span)?),
+                    CallableHistoryStep::ObservedFloatTrace(_)=>return None,
+                };
+                trace.append(authored)?;
+            }
+            *seen=history;
+            Some(())
+        };
+        let observed=std::cell::Cell::new(false);
+        let work=std::cell::Cell::new(spent);
+        let mut reached=Vec::new();
+        let mut receipt=None;
+        let result=super::checker_flow::drive_finite_history(target,&work,&observed,false,
+            Some(ExactGroupedExecution{arguments,reached:&mut reached,receipt:&mut receipt}),
+            None,&[],None,None,None,None,None,None,None, |(module,item)|self.calls.function_body(module,item,None),
+            |parent,body,site,signature| {
+                let child=symbolic_history_call_target(self.project,self.calls,parent.0,parent.1,body,site,signature)?;
+                if child.0!=parent.0 && !completed_namespace_owner(&self.project.modules.get(parent.0)?.source,
+                    &self.project.modules.get(child.0)?.source,child.0,ordered.visits) {return None;}
+                Some(FiniteHistoryCall::Direct(child))
+            },
+            |(module,item),failure,history| {
+                append(&mut seen,history)?;
+                let body=self.calls.function_body(module,item,None)?;
+                let source=&self.project.modules.get(module)?.source;
+                let selected=if let Some(trace)=&trace {
+                    let site=body.occurrences.get(failure.directive.0)?;
+                    match trace.borrow_mut().admit(wosy_syntax::SourceSpan::new(source.clone(),site.span))? {
+                        Admission::Duplicate=>return Some(false),
+                        Admission::Selected=>false,
+                        Admission::SelectedAndStop=>true,
+                    }
+                } else {false};
+                ordered.failures.borrow_mut().push_callable(body,source,failure);
+                Some(selected)
+            });
+        if trace.as_ref().is_some_and(|trace|trace.borrow().invalid()) {return Err(ProjectCheck::Unsupported);}
+        if matches!(result,Some(CallableHistoryCompletion::LimitReached)) &&
+            trace.as_ref().is_some_and(|trace|trace.borrow().cannot_continue())
+        {return Err(ProjectCheck::StartupAuthoredLimitReached);}
+        let CallableHistoryCompletion::Exhausted(active) = result.ok_or(ProjectCheck::Unsupported)?
+            else {return Err(ProjectCheck::Unsupported);};
+        let values=if let Some((values,history))=receipt {
+            append(&mut seen,history).ok_or(ProjectCheck::Unsupported)?;
+            Some(values)
+        } else {None};
+        self.had_obligations|=active || observed.get();
+        for child in reached {self.note_reached(child);}
+        Ok(values)
+    }
+
     #[inline]
     fn note_reached(&mut self, target: (usize, usize)) {
         self.reached.insert(target);
@@ -7622,6 +7714,19 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                                     }
                                 }
                                 (Vec::new(), applied.ok_or(ProjectCheck::Unsupported)?)
+                            } else if closed_grouped_requirements(callee) {
+                                let ordered=active_collection.ok_or(ProjectCheck::Unsupported)?;
+                                if let Some(trace)=&trace {
+                                    trace.borrow_mut().charge_proof_frame(callee).ok_or(ProjectCheck::Unsupported)?;
+                                }
+                                let mut error=None;
+                                let mut execute=|arguments:&[&BigInt]|match self.run_nested_exact_group(target,arguments,ordered) {
+                                    Ok(result)=>Some(result),
+                                    Err(failure)=>{error=Some(failure);None},
+                                };
+                                let returned=frame.cursor.apply_observed_grouped_call(body,callee,group,signature,&mut execute)
+                                    .ok_or_else(||error.unwrap_or(ProjectCheck::Unsupported))?;
+                                (Vec::new(),returned)
                             } else {
                                 (frame.cursor.apply_plain_lexical_result_group(body, callee, group, signature)
                                     .ok_or(ProjectCheck::Unsupported)?, true)
@@ -7636,7 +7741,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                                 trace.borrow_mut().append(failure_search::PathStep::Return(site.source_span.clone()))
                                     .ok_or(ProjectCheck::Unsupported)?;
                             }
-                            self.note_reached(target);
+                            if callee.call_occurrences.is_empty() || !closed_grouped_requirements(callee) {
+                                self.note_reached(target);
+                            }
                             continue;
                         }
                     }
@@ -9181,7 +9288,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         };
         #[cfg(feature = "internal-checker")]
         if ordinary_result_vector {
-            if closed_direct_grouped_requirements(body) {
+            if closed_grouped_requirements(body) {
                 let ordered=collection.ok_or(ProjectCheck::Unsupported)?;
                 let trace=ordered.failures.borrow().startup_search.clone();
                 let point=if let Some(trace)=&trace {
@@ -9195,32 +9302,37 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     trace.append(failure_search::PathStep::Call(point.clone())).ok_or(ProjectCheck::Unsupported)?;
                     Some(point)
                 } else {None};
-                let mut sink=|failure:IntegerCheckFailure<'_>| {
-                    let mut effects=ordered.failures.borrow_mut();
-                    if let Some(trace)=&effects.startup_search {
-                        let mut trace=trace.borrow_mut();
-                        let selection=body.occurrences.get(failure.directive.0).and_then(|site|
-                            trace.admit(wosy_syntax::SourceSpan::new(owner.source.clone(),site.span)));
-                        match selection {
-                            Some(failure_search::Admission::Duplicate)=>return,
-                            Some(failure_search::Admission::Selected | failure_search::Admission::SelectedAndStop)=>{},
-                            None=>{trace.invalidate();return;},
+                let direct=body.call_occurrences.is_empty();
+                let (active,values)=if direct {
+                    let mut sink=|failure:IntegerCheckFailure<'_>| {
+                        let mut effects=ordered.failures.borrow_mut();
+                        if let Some(trace)=&effects.startup_search {
+                            let mut trace=trace.borrow_mut();
+                            let selection=body.occurrences.get(failure.directive.0).and_then(|site|
+                                trace.admit(wosy_syntax::SourceSpan::new(owner.source.clone(),site.span)));
+                            match selection {
+                                Some(failure_search::Admission::Duplicate)=>return,
+                                Some(failure_search::Admission::Selected | failure_search::Admission::SelectedAndStop)=>{},
+                                None=>{trace.invalidate();return;},
+                            }
+                        }
+                        effects.push_callable(body,&owner.source,failure);
+                    };
+                    let observed=super::checker_flow::capture_exact_grouped_requirements(body,exact,
+                        trace.as_ref().map(|trace|(&owner.source,Rc::clone(trace))),&mut sink);
+                    if let Some(trace)=&trace {
+                        let trace=trace.borrow();
+                        if trace.invalid() {return Err(ProjectCheck::Unsupported);}
+                        if trace.remaining()==0 && trace.cannot_continue() {
+                            return Err(ProjectCheck::StartupAuthoredLimitReached);
                         }
                     }
-                    effects.push_callable(body,&owner.source,failure);
+                    observed.ok_or(ProjectCheck::Unsupported)?
+                } else {
+                    (false,self.run_nested_exact_group(target,exact,ordered)?)
                 };
-                let observed=super::checker_flow::capture_exact_grouped_requirements(body,exact,
-                    trace.as_ref().map(|trace|(&owner.source,Rc::clone(trace))),&mut sink);
-                if let Some(trace)=&trace {
-                    let trace=trace.borrow();
-                    if trace.invalid() {return Err(ProjectCheck::Unsupported);}
-                    if trace.remaining()==0 && trace.cannot_continue() {
-                        return Err(ProjectCheck::StartupAuthoredLimitReached);
-                    }
-                }
-                let (active, values)=observed.ok_or(ProjectCheck::Unsupported)?;
                 self.had_obligations |= active;
-                self.note_reached(target);
+                if direct {self.note_reached(target);}
                 let Some(values)=values else {return Ok(ActualCallResult::EmptyScalar);};
                 if let Some((trace,point))=trace.as_ref().zip(point) {
                     trace.borrow_mut().append(failure_search::PathStep::Return(point))
@@ -16753,7 +16865,7 @@ fn plan_closed_authored_roots(
             callable_roots.push((module, item));
             continue;
         }
-        if closed_direct_grouped_requirements(body) {
+        if closed_grouped_requirements(body) {
             callable_roots.push((module,item));
             continue;
         }
@@ -18343,14 +18455,27 @@ fn exact_plain_result_vector(body:&FunctionCallSites, args:&[&BigInt]) -> Option
 
 #[cfg(feature = "internal-checker")]
 pub(super) fn closed_direct_grouped_requirements(body: &FunctionCallSites) -> bool {
+    body.call_occurrences.is_empty() && closed_grouped_requirements(body)
+}
+
+#[cfg(feature = "internal-checker")]
+pub(super) fn closed_grouped_requirements(body: &FunctionCallSites) -> bool {
     let Some(terminal_branches) = super::checker_flow::ordinary_grouped_terminal_branches(body)
         else { return false; };
     // Typed structural preparation records separate entry coordinates for
     // formals written by this provider. Check refinements on their new local
     // values never get applied to the caller's original input.
     let local_writes = closed_startup_lexical_literal_writes(body);
-    (body.checker_closed_calling_frame() || local_writes) && !body.structure.checker_directives.is_empty()
-        && body.contextual_formal().is_none() && body.call_occurrences.is_empty()
+    let direct = |site| body.structure.checker_direct_targets.contains_key(&site)
+        && body.checked_call_signatures.get(&site).is_some_and(|signature|
+            history_has_result_group(body,site)
+            || matches!(signature.outputs.outputs.as_slice(),[out] if out.ty==ScalarType::Unit)
+            || body.structure.checker_integer_call_locals.values().any(|local| local.call==site));
+    (body.checker_closed_calling_frame() || local_writes)
+        && (!body.structure.checker_directives.is_empty() || !body.call_occurrences.is_empty())
+        && body.contextual_formal().is_none()
+        && body.call_occurrences.iter().all(|site|direct(site.ordinal))
+        && body.structure.checker_ordinary_directive_calls.is_empty()
         && body.callable_escapes.is_empty() && body.structure.module_storage_uses.is_empty()
         && body.conditionals.iter().all(|(site,region)| {
             let condition=match region {
@@ -18376,7 +18501,7 @@ pub(super) fn closed_direct_grouped_requirements(body: &FunctionCallSites) -> bo
 
 #[cfg(feature = "internal-checker")]
 fn closed_lexical_group_provider(body: &FunctionCallSites) -> bool {
-    plain_integer_result_group(body).is_some() || closed_direct_grouped_requirements(body)
+    plain_integer_result_group(body).is_some() || closed_grouped_requirements(body)
 }
 
 #[cfg(feature = "internal-checker")]
@@ -18560,7 +18685,10 @@ fn projected_history_children(
     if !body.checker_returns_unit() {
         if closed_lexical_group_provider(body) {
             super::checker_flow::charge_call_work(work, body.occurrences.len())?;
-            return Some(Vec::new());
+            return body.call_occurrences.iter().map(|site| {
+                let signature=body.checked_call_signatures.get(&site.ordinal)?;
+                symbolic_history_call_target(project,calls,target.0,target.1,body,site.ordinal,signature)
+            }).collect();
         }
         if closed_independent_boolean_root(body) && body.boundary.parameters.len() == 1
             && body.structure.checker_directives.values().all(|directive| directive.operation == CheckerOperation::Require)
@@ -18651,7 +18779,7 @@ impl ClosedAuthoredHistories<'_> {
     fn visit_with_qualified_scalars(
         &self, root: PreparedCallable, discard_root_scalar: bool, planned_storage_free: bool,
     ) -> Option<super::checker_flow::CallableHistoryCompletion> {
-        super::checker_flow::drive_finite_history(root, self.work, self.observed, discard_root_scalar, None, &[], None, None, None, None, None, None, None, |target| self.calls.function_body(target.0, target.1, None),
+        super::checker_flow::drive_finite_history(root, self.work, self.observed, discard_root_scalar, None, None, &[], None, None, None, None, None, None, None, |target| self.calls.function_body(target.0, target.1, None),
             |parent, body, site, signature| {
                 use super::checker_flow::FiniteHistoryCall;
                 if let Some(route) = self.callbacks.and_then(|graph| graph.callback_route(parent,site)) {

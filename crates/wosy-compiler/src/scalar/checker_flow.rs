@@ -14098,6 +14098,16 @@ impl<'a> ExactCallCursor<'a> {
     }
 
     #[cfg(feature = "internal-checker")]
+    pub(super) fn apply_observed_grouped_call(
+        &mut self,caller:&FunctionCallSites,callee:&FunctionCallSites,
+        group:&'a super::reference::CheckerIntegerCallGroup,signature:&CheckedCallSignature,
+        execute:&mut dyn FnMut(&[&BigInt])->Option<Option<Vec<BigInt>>>,
+    ) -> Option<bool> {
+        projected_history_cursor::resume_observed_grouped_call(caller,callee,group,signature,
+            &mut self.roots,&mut self.block,execute)
+    }
+
+    #[cfg(feature = "internal-checker")]
     pub(super) fn apply_plain_lexical_result_group(
         &mut self, caller: &'a FunctionCallSites, callee: &FunctionCallSites,
         group: &'a super::reference::CheckerIntegerCallGroup, signature: &CheckedCallSignature,
@@ -18441,7 +18451,7 @@ fn symbolic_projected_entry_survives_rebinding_and_expired_copies() {
 #[cfg(feature = "internal-checker")]
 mod projected_history_cursor;
 #[cfg(feature = "internal-checker")]
-pub(super) use projected_history_cursor::{drive_finite_history, FiniteHistoryCall};
+pub(super) use projected_history_cursor::{drive_finite_history, ExactGroupedExecution, FiniteHistoryCall};
 
 #[cfg(all(test, feature = "internal-checker"))]
 thread_local! { pub(super) static PROJECTED_ITEM_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }

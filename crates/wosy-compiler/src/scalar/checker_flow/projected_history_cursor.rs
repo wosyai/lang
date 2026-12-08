@@ -32,10 +32,12 @@ struct Pending<'a> {
     row: usize,
     receipts: VecDeque<CallableHistoryCall>,
     computed: VecDeque<(usize, ComputedUnitOperands)>,
+    grouped: Option<(PreparedGroupedArguments,VecDeque<Vec<GroupedReturnLane>>)>,
 }
 enum Machine<'a> {
     Unit { roots: IntegerRoots<'a>, block: IntegerBlockCursor },
     Scalar { cursor: ExactCallCursor<'a>, inputs: Vec<Rc<IntegerSet>> },
+    Group { roots: IntegerRoots<'a>, block: IntegerBlockCursor, returned: RefCell<Vec<GroupedReturnLane>> },
 }
 struct Frame<'a> {
     target: Target,
@@ -45,7 +47,7 @@ struct Frame<'a> {
 impl<'a> Machine<'a> {
     fn parts(&mut self) -> (&mut IntegerRoots<'a>, &mut IntegerBlockCursor) {
         match self {
-            Self::Unit { roots, block } => (roots, block),
+            Self::Unit { roots, block } | Self::Group { roots, block, .. } => (roots, block),
             Self::Scalar { cursor, .. } => (&mut cursor.roots, &mut cursor.block),
         }
     }
@@ -56,6 +58,25 @@ impl<'a> Machine<'a> {
         scalar_getter: Option<&'a ObservedScalarGetter<'a>>,
         provider_call: Option<&'a ObservedProviderCall<'a>>) -> Option<Self> {
         tracker.borrow().charge(body.occurrences.len().saturating_add(body.boundary.parameters.len()))?;
+        if super::super::checker_project::closed_grouped_requirements(body) {
+            let ids=body.boundary.checker_parameter_bindings.as_deref()?;
+            let mut roots=IntegerRoots {
+                callable_history:Some(tracker), ordinary_comparison_work:Some(0),ordinary_local_work:Some(0),
+                allow_symbolic_history_locals:true,
+                allow_ordinary_affine_overwrites:!body.assignments.is_empty(), ..IntegerRoots::default()
+            };
+            for (id,formal) in ids.iter().zip(&body.boundary.parameters) {roots.add(id,&formal.ty);}
+            roots.parameters=roots.axes.len();
+            let mut row=match entry {
+                Some(CallableHistoryEntry(row)) if row.len()==roots.parameters=>row,
+                Some(_)=>return None,
+                None=>roots.axes.iter().map(|(_,ty)| ordinary_parameter_set(ty,false).map(Rc::new))
+                    .collect::<Option<IntegerRow>>()?,
+            };
+            grouped_entry(&mut roots,body,&mut row)?;
+            let block=IntegerBlockCursor::new(body.structure.root,roots.axes.len(),IntegerInputs(vec![row]));
+            return Some(Self::Group {roots,block,returned:RefCell::new(Vec::new())});
+        }
         if !body.checker_returns_unit() {
             let [result] = body.boundary.results.as_slice() else { return None; };
             let CallableHistoryEntry(mut row) = entry?;
@@ -103,10 +124,18 @@ impl<'a> Machine<'a> {
     }
 }
 
-enum Outcome<'a> { Park(ExactCallEffect<'a>), Return(CallableHistoryCall) }
+enum Outcome<'a> { Park(ExactCallEffect<'a>), Return(CallableHistoryCall), Group(Vec<GroupedReturnLane>) }
+
+#[cfg(feature = "internal-checker")]
+pub(in super::super) struct ExactGroupedExecution<'a> {
+    pub(in super::super) arguments: &'a [&'a BigInt],
+    pub(in super::super) reached: &'a mut Vec<Target>,
+    pub(in super::super) receipt: &'a mut Option<(Vec<BigInt>,Vec<CallableHistoryStep>)>,
+}
 
 pub(in super::super) fn drive_finite_history<'p>(
     root: Target, work: &Cell<usize>, observed: &Cell<bool>, discard_root_scalar: bool,
+    mut exact_group:Option<ExactGroupedExecution<'_>>,
     mut actual_storage: Option<(&mut Rc<ProjectedStorage>, &mut dyn FnMut(Vec<CallableHistoryStep>) -> Option<()>)>,
     observed_prefix: &[(&'p ReferenceBindingId, &'p ScalarType, super::super::checker_project::ObservedExactValue)],
     field_read: Option<&dyn Fn(&ProjectedStorage, &FloatFieldCell) -> Option<projected_f32::ExactF32>>,
@@ -125,7 +154,7 @@ pub(in super::super) fn drive_finite_history<'p>(
         outgoing_call: None, scalar_return_steps: None, unit_return_arity: None, unit_return_paths: None, received_unit_paths: None,
     });
     let body = body_of(root)?;
-    if actual_storage.is_none() && observed_prefix.is_empty()
+    if exact_group.is_none() && actual_storage.is_none() && observed_prefix.is_empty()
         && super::super::checker_project::closed_direct_grouped_requirements(body)
     {
         // An unused result-bearing callable is still an unrestricted
@@ -181,7 +210,17 @@ pub(in super::super) fn drive_finite_history<'p>(
         }
         return Some(CallableHistoryCompletion::Exhausted(roots.reached_obligation));
     }
-    let entry = if let Some((storage, _)) = actual_storage.as_ref() {
+    let entry = if let Some(exact)=exact_group.as_mut() {
+        if actual_storage.is_some() || discard_root_scalar || !observed_prefix.is_empty()
+            || !super::super::checker_project::closed_grouped_requirements(body)
+            || exact.arguments.len()!=body.boundary.parameters.len() {return None;}
+        let cells=exact.arguments.iter().zip(&body.boundary.parameters).map(|(value,formal)| {
+            super::super::typecheck::integer_literal_fits_type(value,&formal.ty)
+                .then(||Rc::new(IntegerSet::singleton(value)))
+        }).collect::<Option<_>>()?;
+        exact.reached.push(root);
+        Some(CallableHistoryEntry(IntegerRow::new(cells)))
+    } else if let Some((storage, _)) = actual_storage.as_ref() {
         if !body.boundary.parameters.is_empty() || !body.checker_returns_unit() { return None; }
         let mut row = IntegerRow::new(Vec::new());
         row.storage = Some(Rc::clone(storage));
@@ -238,15 +277,65 @@ pub(in super::super) fn drive_finite_history<'p>(
                 .and_then(|position| body.structure.checker_integer_call_groups.get(&(cursor.block, position)))
                 .filter(|group| group.call == site)
             {
-                if pending.row != 0 || !pending.receipts.is_empty() || pending.route.is_some()
-                    || !matches!((pending.effect, group.bindings.first()),
-                        (ExactCallEffect::Scalar { binding: Some(first), ty, .. }, Some((binding, slot_ty)))
-                            if binding == first && slot_ty == ty)
+                if !matches!((pending.effect, group.bindings.first()),
+                    (ExactCallEffect::Scalar { binding: Some(first), ty, .. }, Some((binding, slot_ty)))
+                    if binding == first && slot_ty == ty)
                 { return None; }
                 let FiniteHistoryCall::Direct(provider) = resolve(target, body, site, signature)?
                     else { return None; };
                 let callee = body_of(provider)?;
                 let owner = (provider.0 != root.0).then_some(provider.0);
+                if !callee.call_occurrences.is_empty()
+                    && super::super::checker_project::closed_grouped_requirements(callee)
+                {
+                    if !pending.receipts.is_empty() || !pending.computed.is_empty() { return None; }
+                    if pending.grouped.is_none() {
+                        if pending.row!=0 || pending.route.is_some() { return None; }
+                        let arguments=prepare_grouped_arguments(body,callee,group,signature,roots,&cursor.path)?;
+                        pending.grouped=Some((arguments,VecDeque::new()));
+                        pending.route=Some(FiniteHistoryCall::Direct(provider));
+                    }
+                    let (arguments,receipts)=pending.grouped.as_mut()?;
+                    if pending.row!=receipts.len() { return None; }
+                    let span=body.occurrences.get(site.0)?.span;
+                    if let Some(row)=cursor.path.0.get(pending.row) {
+                        let work=roots.ordinary_local_work.get_or_insert(0);
+                        let mut entry=project_grouped_parent(row,&arguments.operands,&signature.parameters,work)?;
+                        let mut tracker=histories.borrow_mut();
+                        let call=tracker.boundary(span,false);
+                        tracker.append(&mut entry,call);
+                        drop(tracker);
+                        pending.row+=1;
+                        if let Some(exact)=&mut exact_group {exact.reached.push(provider);}
+                        stack.push(Frame { target:provider, machine:Machine::enter(callee,&histories,
+                            Some(CallableHistoryEntry(entry)),actual_storage.is_none(),field_read,array_read,
+                            math_call,scalar_getter,provider_call)?, pending:None });
+                        continue;
+                    }
+                    if pending.row!=cursor.path.0.len() { return None; }
+                    let returned=histories.borrow().boundary(span,true);
+                    let work=roots.ordinary_local_work.get_or_insert(0);
+                    for (row,lanes) in std::mem::take(&mut cursor.path.0).into_iter().zip(std::mem::take(receipts)) {
+                        for lane in lanes {
+                            let mut result=apply_grouped_lane(&row,&arguments.operands,arguments.destinations.as_deref(),
+                                group.bindings.len(),roots.axes.len(),lane,work)?;
+                            for row in &mut result.0 {histories.borrow_mut().append(row,returned.clone());}
+                            cursor.path.0.append(&mut result.0);
+                        }
+                    }
+                    if arguments.destinations.is_none() {
+                        for (binding,ty) in &group.bindings {roots.add(binding,ty);}
+                    }
+                    roots.ordinary_comparison_work.get_or_insert(0);
+                    if cursor.path.0.iter().any(|row|row.affine.is_some()) {roots.affine_work.get_or_insert(0);}
+                    frame.pending=None;
+                    continue;
+                }
+                if pending.row!=0 || !pending.receipts.is_empty() || pending.route.is_some()
+                    || pending.grouped.is_some() {return None;}
+                if let Some(exact)=&mut exact_group {
+                    if !cursor.path.is_unreachable() {exact.reached.push(provider);}
+                }
                 if super::super::checker_project::closed_direct_grouped_requirements(callee) {
                     let mut valid = true;
                     let mut check = |mut failure: IntegerCheckFailure<'_>| {
@@ -366,6 +455,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                     }]));
                     continue;
                 }
+                if let Some(exact)=&mut exact_group {exact.reached.push(child);}
                 stack.push(Frame { target: child, machine: Machine::enter(child_body, &histories, Some(entry), actual_storage.is_none(), field_read, array_read, math_call, scalar_getter, provider_call)?, pending: None });
                 continue;
             }
@@ -443,6 +533,29 @@ pub(in super::super) fn drive_finite_history<'p>(
                     _ => return None,
                 }
             }
+            Machine::Group { roots, block, returned } => {
+                let mut failed=IntegerFailureCollection {
+                    continuation:IntegerRequirementContinuation::Empty,
+                    projected:None,allow_projected_calls:true,allow_contextual_local_transfers:false,sink:&mut sink
+                };
+                let progress=drive_integer_block::<false,true,_,false>(body,roots,block,None,None,
+                    &mut Some(&mut apply),&mut Some(&mut failed),&mut &mut [][..],
+                    CaptureGroupedReturn(returned),false,None,None,None);
+                if unpublishable {return None;}
+                if histories.borrow().stopped {return Some(CallableHistoryCompletion::LimitReached);}
+                match progress? {
+                    IntegerControl::PendingCall(effect)=>Outcome::Park(effect),
+                    IntegerControl::Returned=>{
+                        observed.set(observed.get() || roots.reached_obligation);
+                        Outcome::Group(std::mem::take(returned.get_mut()))
+                    },
+                    IntegerControl::Continue(path) if path.is_unreachable()=>{
+                        observed.set(observed.get() || roots.reached_obligation);
+                        Outcome::Group(std::mem::take(returned.get_mut()))
+                    },
+                    _=>return None,
+                }
+            },
             Machine::Scalar { cursor, inputs } => {
                 // A closed unary provider may return an affine expression
                 // from its own typed branch. Do not lift this to a second
@@ -492,8 +605,29 @@ pub(in super::super) fn drive_finite_history<'p>(
             || roots.ready_callback_argument_offset != 0 { return None; }
         match outcome {
             Outcome::Park(effect) => frame.pending = Some(Pending {
-                effect,route:None,row:0,receipts:VecDeque::new(),computed:VecDeque::new(),
+                effect,route:None,row:0,receipts:VecDeque::new(),computed:VecDeque::new(),grouped:None,
             }),
+            Outcome::Group(lanes) => {
+                stack.pop()?;
+                if let Some(parent)=stack.last_mut() {
+                    parent.pending.as_mut()?.grouped.as_mut()?.1.push_back(lanes);
+                } else {
+                    if actual_storage.is_some() {return None;}
+                    if let Some(exact)=&mut exact_group {
+                        if let Some(lane)=lanes.first() {
+                            if lanes.len()!=1 { return None; }
+                            let values=lane.values.iter().map(|output| match output {
+                                GroupResultOrigin::Literal(value)=>Some(value.clone()),
+                                GroupResultOrigin::Parameter(index)=>Some(lane.entry.get(*index)?.singleton_value()?.clone()),
+                                GroupResultOrigin::AffineParameter(index,transform)=>
+                                    Some(transform.apply_point(lane.entry.get(*index)?.singleton_value()?)),
+                            }).collect::<Option<_>>()?;
+                            *exact.receipt=Some((values,histories.borrow().steps(lane.history)?));
+                        }
+                    }
+                    return Some(CallableHistoryCompletion::Exhausted(observed.get()));
+                }
+            }
             Outcome::Return(mut receipt) => {
                 stack.pop()?;
                 if let Some(parent) = stack.last_mut() {
@@ -584,16 +718,16 @@ fn authenticated_group_arguments(
         }).collect()
 }
 
-/// Use the normal checker block cursor for a directive-bearing provider,
-/// retaining the exact invocation lineage for all reached child obligations.
-pub(super) fn resume_grouped_requirements<'a>(
-    caller: &'a FunctionCallSites, callee: &'a FunctionCallSites,
-    group: &'a super::super::reference::CheckerIntegerCallGroup,
-    signature: &CheckedCallSignature, roots: &mut IntegerRoots<'a>, cursor: &mut IntegerBlockCursor,
-    history: Option<(&'a RefCell<CallableHistories<'a>>, Option<usize>)>,
-    startup: Option<(&'a wosy_syntax::SourceIdentity, super::super::checker_project::failure_search::SharedStartupTrace)>,
-    sink: &mut dyn FnMut(IntegerCheckFailure<'a>),
-) -> Option<bool> {
+struct PreparedGroupedArguments {
+    operands: Vec<Atom>,
+    destinations: Option<Vec<usize>>,
+}
+
+fn prepare_grouped_arguments<'a>(
+    caller:&FunctionCallSites, callee:&FunctionCallSites,
+    group:&super::super::reference::CheckerIntegerCallGroup,
+    signature:&CheckedCallSignature, roots:&mut IntegerRoots<'a>, path:&IntegerInputs,
+) -> Option<PreparedGroupedArguments> {
     let formals=&callee.boundary.parameters;
     let identities=callee.boundary.checker_parameter_bindings.as_deref()?;
     if formals.len()!=identities.len() || formals.len()!=signature.parameters.len()
@@ -602,7 +736,7 @@ pub(super) fn resume_grouped_requirements<'a>(
         || group.bindings.iter().zip(&callee.boundary.results).any(|((_,ty),output)| ty!=&output.ty)
     { return None; }
     if formals.iter().zip(&signature.parameters).any(|(formal,ty)| &formal.ty!=ty) {return None;}
-    let operands=authenticated_group_arguments(caller,group,signature,roots,&cursor.path)?;
+    let operands=authenticated_group_arguments(caller,group,signature,roots,path)?;
     let destinations = if group.assignment {
         let mut used = HashSet::new();
         Some(group.bindings.iter().map(|(binding, ty)| {
@@ -613,7 +747,103 @@ pub(super) fn resume_grouped_requirements<'a>(
         if group.bindings.iter().any(|(binding,_)| roots.lookup(binding).is_some()) { return None; }
         None
     };
-    let at = caller.occurrences.get(group.call.0)?.span;
+    Some(PreparedGroupedArguments {operands,destinations})
+}
+
+fn project_grouped_parent(row:&IntegerRow, operands:&[Atom],
+    parameters:&[ScalarType], work:&mut usize) -> Option<IntegerRow> {
+    let mut materialized=row.clone();
+    let mut operands_in_frame=Vec::with_capacity(operands.len());
+    for (operand,ty) in operands.iter().zip(parameters) {
+        operands_in_frame.push(match operand {
+            Atom::Literal(value)=>CallableHistoryOperand::Exact((ty,value)),
+            Atom::Axis(axis)=>CallableHistoryOperand::Axis(ty,*axis),
+            Atom::Affine(axis,transform)=>{
+                let computed=materialized.len();
+                let plan=materialized.prepare_affine(*axis,materialized.get(*axis)?,transform,work)?;
+                materialized.append_affine(plan);
+                CallableHistoryOperand::Axis(ty,computed)
+            }
+        });
+    }
+    let cost=Cell::new(0);
+    let mut child=ProjectedUnitHistory { operands:&operands_in_frame, row:&materialized }
+        .entry(parameters,&cost)?.0;
+    charge_call_work(work,cost.get())?;
+    child.callable_history=row.callable_history;
+    Some(child)
+}
+
+fn apply_grouped_lane(row:&IntegerRow, operands:&[Atom], destinations:Option<&[usize]>,
+    output_count:usize, axis_count:usize, lane:GroupedReturnLane, work:&mut usize,
+) -> Option<IntegerInputs> {
+    let GroupedReturnLane {entry,values,history:ending}=lane;
+    if entry.len()!=operands.len() { return None; }
+    let mut continuation=row.clone();
+    for (operand,selected) in operands.iter().zip(&entry) {
+        match operand {
+            Atom::Axis(axis)=>{
+                if !selected.is_subset_of(continuation.get(*axis)?) { return None; }
+                continuation.replace_domain(*axis,Rc::clone(selected));
+            },
+            Atom::Affine(axis,transform)=>{
+                let inverse=transform.apply(selected,true);
+                if !inverse.is_subset_of(continuation.get(*axis)?) { return None; }
+                continuation.replace_domain(*axis,Rc::new(inverse));
+            },
+            Atom::Literal(value)=>{
+                if selected.singleton_value()!=Some(value) { return None; }
+            }
+        }
+    }
+    continuation.callable_history = ending;
+    let mut changes=destinations.map(|_| vec![None;axis_count]);
+    for (slot,value) in values.into_iter().take(output_count).enumerate() {
+        let source = match value {
+            GroupResultOrigin::Literal(value) => ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(&value))),
+            GroupResultOrigin::Parameter(index) => match operands.get(index)? {
+                Atom::Axis(axis)=> ParallelScalarSource::Copy(*axis),
+                Atom::Affine(axis,transform)=>ParallelScalarSource::Affine(*axis,Rc::clone(transform)),
+                Atom::Literal(..)=> ParallelScalarSource::Literal(Rc::clone(entry.get(index)?)),
+            },
+            GroupResultOrigin::AffineParameter(index,transform) => match operands.get(index)? {
+                Atom::Axis(axis)=> ParallelScalarSource::Affine(*axis,transform),
+                Atom::Affine(axis,argument)=>ParallelScalarSource::Affine(*axis,Rc::new(transform.compose(argument))),
+                Atom::Literal(..)=> ParallelScalarSource::Literal(Rc::new(transform.apply(entry.get(index)?,false))),
+            },
+        };
+        if let Some(changes)=changes.as_mut() {
+            changes[*destinations?.get(slot)?]=Some(source);
+        } else {
+            match source {
+                ParallelScalarSource::Copy(axis) => continuation.append_alias(axis,Rc::clone(continuation.get(axis)?)),
+                ParallelScalarSource::Literal(value) => continuation.cells.push(value),
+                ParallelScalarSource::Affine(axis,transform) => {
+                    let plan=continuation.prepare_affine(axis,continuation.get(axis)?,&transform,work)?;
+                    continuation.append_affine(plan);
+                }
+            }
+        }
+    }
+    let mut transferred=IntegerInputs(vec![continuation]);
+    if let Some(changes)=changes { transferred=transferred.parallel_overwrite(&changes,work)?; }
+    Some(transferred)
+}
+
+/// Use the normal checker block cursor for a directive-bearing provider,
+/// retaining the exact invocation lineage for all reached child obligations.
+pub(super) fn resume_grouped_requirements<'a>(
+    caller: &'a FunctionCallSites, callee: &'a FunctionCallSites,
+    group: &'a super::super::reference::CheckerIntegerCallGroup,
+    signature: &CheckedCallSignature, roots: &mut IntegerRoots<'a>, cursor: &mut IntegerBlockCursor,
+    history: Option<(&'a RefCell<CallableHistories<'a>>, Option<usize>)>,
+    startup: Option<(&'a wosy_syntax::SourceIdentity, super::super::checker_project::failure_search::SharedStartupTrace)>,
+    sink: &mut dyn FnMut(IntegerCheckFailure<'a>),
+) -> Option<bool> {
+    let PreparedGroupedArguments {operands,destinations}=prepare_grouped_arguments(caller,callee,group,signature,roots,&cursor.path)?;
+    let formals=&callee.boundary.parameters;
+    let identities=callee.boundary.checker_parameter_bindings.as_deref()?;
+    let at=caller.occurrences.get(group.call.0)?.span;
     let boundaries = history.map(|(tracker,_)| {
         let tracker = tracker.borrow();
         (tracker.boundary(at,false),tracker.boundary(at,true),tracker.step_owner)
@@ -623,26 +853,8 @@ pub(super) fn resume_grouped_requirements<'a>(
         if let Some(((tracker,_),(entered,..)))=history.zip(boundaries.as_ref()) {
             tracker.borrow_mut().append(&mut row,entered.clone());
         }
-        let mut materialized=row.clone();
-        let mut operands_in_frame=Vec::with_capacity(operands.len());
         let work=roots.ordinary_local_work.get_or_insert(0);
-        for (operand,ty) in operands.iter().zip(&signature.parameters) {
-            operands_in_frame.push(match operand {
-                Atom::Literal(value)=>CallableHistoryOperand::Exact((ty,value)),
-                Atom::Axis(axis)=>CallableHistoryOperand::Axis(ty,*axis),
-                Atom::Affine(axis,transform)=>{
-                    let computed=materialized.len();
-                    let plan=materialized.prepare_affine(*axis,materialized.get(*axis)?,transform,work)?;
-                    materialized.append_affine(plan);
-                    CallableHistoryOperand::Axis(ty,computed)
-                }
-            });
-        }
-        let cost=Cell::new(0);
-        let mut child=ProjectedUnitHistory { operands:&operands_in_frame, row:&materialized }
-            .entry(&signature.parameters,&cost)?.0;
-        charge_call_work(work,cost.get())?;
-        child.callable_history=row.callable_history;
+        let mut child=project_grouped_parent(&row,&operands,&signature.parameters,work)?;
         let mut child_roots = IntegerRoots {
             callable_history: history.map(|(history,_)| history), startup_trace: startup.clone(),
             ordinary_comparison_work: Some(0), ordinary_local_work: Some(0),
@@ -669,60 +881,15 @@ pub(super) fn resume_grouped_requirements<'a>(
             _ => return None,
         }
         active |= child_roots.reached_obligation;
-        for GroupedReturnLane { entry,values,history: ending } in retained.into_inner() {
-            if entry.len()!=operands.len() { return None; }
-            let mut continuation=row.clone();
-            for (operand,selected) in operands.iter().zip(&entry) {
-                match operand {
-                    Atom::Axis(axis)=>{
-                        if !selected.is_subset_of(continuation.get(*axis)?) { return None; }
-                        continuation.replace_domain(*axis,Rc::clone(selected));
-                    },
-                    Atom::Affine(axis,transform)=>{
-                        let inverse=transform.apply(selected,true);
-                        if !inverse.is_subset_of(continuation.get(*axis)?) { return None; }
-                        continuation.replace_domain(*axis,Rc::new(inverse));
-                    },
-                    Atom::Literal(value)=>{
-                        if selected.singleton_value()!=Some(value) { return None; }
-                    }
-                }
-            }
-            continuation.callable_history = ending;
+        for lane in retained.into_inner() {
             let work=roots.ordinary_local_work.get_or_insert(0);
-            let mut changes=destinations.as_ref().map(|_| vec![None;roots.axes.len()]);
-            for (slot,value) in values.into_iter().take(group.bindings.len()).enumerate() {
-                let source = match value {
-                    GroupResultOrigin::Literal(value) => ParallelScalarSource::Literal(Rc::new(IntegerSet::singleton(&value))),
-                    GroupResultOrigin::Parameter(index) => match operands.get(index)? {
-                        Atom::Axis(axis)=> ParallelScalarSource::Copy(*axis),
-                        Atom::Affine(axis,transform)=>ParallelScalarSource::Affine(*axis,Rc::clone(transform)),
-                        Atom::Literal(..)=> ParallelScalarSource::Literal(Rc::clone(entry.get(index)?)),
-                    },
-                    GroupResultOrigin::AffineParameter(index,transform) => match operands.get(index)? {
-                        Atom::Axis(axis)=> ParallelScalarSource::Affine(*axis,transform),
-                        Atom::Affine(axis,argument)=>ParallelScalarSource::Affine(*axis,Rc::new(transform.compose(argument))),
-                        Atom::Literal(..)=> ParallelScalarSource::Literal(Rc::new(transform.apply(entry.get(index)?,false))),
-                    },
-                };
-                if let Some(changes)=changes.as_mut() {
-                    changes[*destinations.as_ref()?.get(slot)?]=Some(source);
-                } else {
-                    match source {
-                        ParallelScalarSource::Copy(axis) => continuation.append_alias(axis,Rc::clone(continuation.get(axis)?)),
-                        ParallelScalarSource::Literal(value) => continuation.cells.push(value),
-                        ParallelScalarSource::Affine(axis,transform) => {
-                            let plan=continuation.prepare_affine(axis,continuation.get(axis)?,&transform,work)?;
-                            continuation.append_affine(plan);
-                        }
-                    }
+            let mut transferred=apply_grouped_lane(&row,&operands,destinations.as_deref(),
+                group.bindings.len(),roots.axes.len(),lane,work)?;
+            if let Some(((tracker,_),(_,returned,_)))=history.zip(boundaries.as_ref()) {
+                for continuation in &mut transferred.0 {
+                    tracker.borrow_mut().append(continuation,returned.clone());
                 }
             }
-            if let Some(((tracker,_),(_,returned,_)))=history.zip(boundaries.as_ref()) {
-                tracker.borrow_mut().append(&mut continuation,returned.clone());
-            }
-            let mut transferred=IntegerInputs(vec![continuation]);
-            if let Some(changes)=changes { transferred=transferred.parallel_overwrite(&changes,work)?; }
             cursor.path.0.append(&mut transferred.0);
         }
     }
@@ -732,6 +899,33 @@ pub(super) fn resume_grouped_requirements<'a>(
     roots.ordinary_comparison_work.get_or_insert(0);
     if cursor.path.0.iter().any(|row| row.affine.is_some()) { roots.affine_work.get_or_insert(0); }
     Some(active)
+}
+
+/// Execute one already exact physical activation through the same finite
+/// grouped graph used for symbolic roots, then assign all receiver outputs.
+pub(super) fn resume_observed_grouped_call<'a>(
+    caller:&FunctionCallSites,callee:&FunctionCallSites,
+    group:&'a super::super::reference::CheckerIntegerCallGroup, signature:&CheckedCallSignature,
+    roots:&mut IntegerRoots<'a>,cursor:&mut IntegerBlockCursor,
+    execute:&mut dyn FnMut(&[&BigInt])->Option<Option<Vec<BigInt>>>,
+) -> Option<bool> {
+    let PreparedGroupedArguments{operands,destinations}=prepare_grouped_arguments(caller,callee,group,signature,roots,&cursor.path)?;
+    if cursor.path.0.len()>1 {return None;}
+    for row in std::mem::take(&mut cursor.path.0) {
+        let work=roots.ordinary_local_work.get_or_insert(0);
+        let entry=project_grouped_parent(&row,&operands,&signature.parameters,work)?;
+        let args=entry.cells.iter().map(|value|value.singleton_value()).collect::<Option<Vec<_>>>()?;
+        let Some(values)=execute(&args)? else {continue;};
+        if values.len()!=callee.boundary.results.len() {return None;}
+        let lane=GroupedReturnLane{entry:entry.cells,values:values.into_iter().map(GroupResultOrigin::Literal).collect(),
+            history:row.callable_history};
+        let mut result=apply_grouped_lane(&row,&operands,destinations.as_deref(),group.bindings.len(),roots.axes.len(),lane,work)?;
+        cursor.path.0.append(&mut result.0);
+    }
+    if destinations.is_none() { for (binding,ty) in &group.bindings {roots.add(binding,ty);} }
+    roots.ordinary_comparison_work.get_or_insert(0);
+    if cursor.path.0.iter().any(|row|row.affine.is_some()) {roots.affine_work.get_or_insert(0);}
+    Some(!cursor.path.is_unreachable())
 }
 
 /// A pure direct tuple of checked formals and literals has no callee
