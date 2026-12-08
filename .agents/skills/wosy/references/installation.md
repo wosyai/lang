@@ -26,7 +26,7 @@ If the Windows executable reports a missing MSVC runtime DLL, install the [Micro
 
 | Task | Install only if needed |
 | --- | --- |
-| Parse or check without Git dependencies | No compiler toolchain beyond Wosy and its host runtime |
+| Parse without Git dependencies | No compiler toolchain beyond Wosy and its host runtime |
 | Fetch or sync Git dependencies | Git on a supported host; see [Git dependencies by host](cli.md#git-dependencies-by-host) |
 | Build native programs | Clang, system linker and development SDK |
 | Build WASM | Clang and `wasm-ld` |
@@ -35,7 +35,7 @@ If the Windows executable reports a missing MSVC runtime DLL, install the [Micro
 
 On Ubuntu 24.04, install native tools with `sudo apt install clang build-essential`; add `git` or `lld` only if needed. On macOS, use `xcode-select --install` for Clang, the linker, and SDK. On Windows, use LLVM Clang and Visual Studio C++ Build Tools with a Windows SDK.
 
-The Windows x64 and macOS arm64 candidates passed offline installation and a native `init` ÔåÆ `build` ÔåÆ `run` smoke. Their generated scripts use PowerShell and `sh`, respectively, without Python. These checks do not qualify WASM or publish a release.
+The earlier Windows x64 and macOS arm64 parity candidates passed offline installation and a native smoke test (`init`, `build`, and `run`). Their generated scripts use PowerShell and `sh`, respectively, without Python. That evidence does not qualify WASM or the Dev2 port on either host, and no release was published.
 
 ## Release assets
 
