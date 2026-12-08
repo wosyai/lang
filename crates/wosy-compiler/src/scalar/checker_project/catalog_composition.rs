@@ -231,6 +231,8 @@ fn run_capped_typed_walk<E: OrderedRunEvidence>(
     };
     trace.proof_free_scalar_initializers=true;
     trace.typed_named_call_stack=true;
+    let startup_count=project.initialization_order.len();
+    trace.named_cross_source=startup_count>1;
     if let Some(arrays) = arrays {
         arrays.enroll_local_capped_startup(project, calls, root, &mut trace)?;
         trace.retain_typed_boundary_walk();
@@ -242,10 +244,9 @@ fn run_capped_typed_walk<E: OrderedRunEvidence>(
     let mut trace=Rc::try_unwrap(effects.startup_search.take().ok_or(ProjectCheck::Unsupported)?)
         .map_err(|_|ProjectCheck::Unsupported)?.into_inner();
     let initialization=outcome?;
-    // This route has a single local startup owner. An unfinished walk
-    // that successfully returns has a typed empty lane, so enrolled
-    // initializer occurrences beyond the narrowing were never entered.
-    let pruned=matches!(initialization.visits.as_slice(),[InitializationVisit::Started]);
+    // An unfinished *successful* walk has a typed empty lane, so no
+    // enrolled occurrence after that narrowing was entered.
+    let pruned=initialization.visits.iter().any(|visit|*visit==InitializationVisit::Started);
     if trace.invalid() || (trace.pending_proof_sites() && !pruned) {
         return Err(ProjectCheck::Unsupported);
     }
@@ -255,15 +256,15 @@ fn run_capped_typed_walk<E: OrderedRunEvidence>(
     let symbolic=if scope==ScalarCheckerScope::CurrentPackage {
         let mut proof=evidence.symbolic();
         if trace.remaining()>0 {
-            let (_,mut authored)=package_obligation_roots(&owner.prepared,scope,1,root)?;
+            let (_,mut authored)=package_obligation_roots(&owner.prepared,scope,startup_count,root)?;
             for (&module,items) in &mut authored {
                 items.retain(|&item| !initialization.reached.contains(&(module,item))
                     || owner.prepared.may_enter_independently((module,item)));
             }
             authored.retain(|_,items| !items.is_empty());
-            let (roots,_,_)=plan_closed_authored_roots(&owner.prepared,root,1,&ordinals,authored,true)?;
+            let (roots,_,_)=plan_closed_authored_roots(&owner.prepared,root,startup_count,&ordinals,authored,true)?;
             let (end,reported)=collect_unreached_authored_paths(
-                &owner.prepared,1,&initialization,&roots,true,&mut trace,&mut effects,
+                &owner.prepared,startup_count,&initialization,&roots,true,&mut trace,&mut effects,
             )?;
             active|=reported;
             completion=end;

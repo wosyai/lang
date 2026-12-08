@@ -9071,6 +9071,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     || ((caller == &owner.source || qualified_rectangle) && search.multi_scalar_bare.contains(&target)
                         && signature.parameters.len() >= 2 && signature.parameters.iter().all(is_integer_type)))
                 && ordered.scalar_initializer.is_some();
+            let watched_namespace_leaf=caller!=&owner.source && search.named_cross_source
+                && search.typed_named_call_stack && proof_site.is_some()
+                && self.observer.named_exact_watch(target).is_some_and(|watch|
+                    watch.qualified_leaf && watch.literal_leaf.is_none() && !watch.result_pair)
+                && qualified_integer_proof_leaf(body,expected)
+                && completed_namespace_owner(caller,&owner.source,target.0,ordered.visits);
             let plain_scalar_wrapper = search.proof_free_scalar_initializers && caller == &owner.source
                 && closed_startup_qualified_scalar_wrapper(body, &owner.source);
             let follows_named_value = search.proof_free_scalar_initializers && caller == &owner.source
@@ -9087,7 +9093,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty();
             let matches_plain_scalar = search.proof_free_scalar_initializers
                 && ordered.startup_site.is_some()
-                && (ordinary_result_pair || ordinary_result_vector || follows_named_value
+                && (watched_namespace_leaf || ordinary_result_pair || ordinary_result_vector || follows_named_value
                     || (is_integer_type(expected) || (module_bool_initializer && *expected == ScalarType::Bool))
                     && closed_startup_scalar_history(body)
                     || (is_integer_type(expected) && caller == &owner.source
@@ -9162,7 +9168,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && signature.parameters.iter().any(|ty| *ty == ScalarType::Bool)
                 && signature.parameters.iter().all(|ty| is_integer_type(ty) || *ty == ScalarType::Bool)
                 && (body.checker_named_route_frame() || scoped_context);
-            let cross_proof = matches_aggregate || matches_ranked
+            let cross_proof = watched_namespace_leaf || matches_aggregate || matches_ranked
                 || (matches_named && search.allows_qualified_scalar_proof(caller, call, target)
                     && (qualified_integer_proof_leaf(body, expected) || qualified_rectangle));
             let cross_authorized = caller != &owner.source && if cross_proof {
@@ -9197,7 +9203,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             }
             // Admission to the startup selector must not drop the named
             // observer from its already authenticated typed call stack.
-            (matches_named, matches_plain_scalar && !follows_named_value, matches_ranked,
+            (matches_named, matches_plain_scalar && !follows_named_value && !watched_namespace_leaf, matches_ranked,
                 matches_cited, matches_wide_rank, plain_unit_tree && !follows_named_value)
         } else { (false, false, false, false, false, false) };
         #[cfg(feature = "internal-checker")]
@@ -20968,8 +20974,13 @@ fn run_private_named_after_startup(
             proof_source, name.text(), selected, *is_provider || local_quantifier || local_result_pair,
         )?;
         let body = plan.typed.body;
-        if project.modules.get(plan.target.0).map(|module| &module.source) != Some(proof_source)
-            || &plan.typed.target.source != proof_source
+        let typed_owner=&plan.typed.target.source;
+        let qualified_leaf=qualified && expected.is_none() && !has_dormant && proof_source==root
+            && ordinals.contains_key(typed_owner) && typed_owner.project==root.project
+            && typed_owner.package==root.package && plan.has_no_authored_steps()
+            && qualified_integer_proof_leaf(body,plan.typed.result_type);
+        if project.modules.get(plan.target.0).map(|module| &module.source) != Some(typed_owner)
+            || (typed_owner!=proof_source && !qualified_leaf)
             || !(is_integer_type(plan.typed.result_type)
                 || (!qualified && !has_dormant && expected.is_none()
                     && closed_capped_value_proof(&plan)))
@@ -21034,11 +21045,22 @@ fn run_private_named_after_startup(
                     plan.typed.body,plan.typed.result_type)
                     || (qualified_integer_proof_leaf(plan.typed.body,plan.typed.result_type)
                         && closed_literal_proof_body(plan.typed.body)))));
-    if !qualified && !has_dormant && expected.is_none() && ranked.is_none()
-        && (closed_value_catalog || exact_integer_catalog || exact_case_catalog || exact_citation_catalog)
+    let exact_qualified_catalog = qualified && !foreign_catalog && arrays.is_empty()
+        && plans.iter().any(|plan|&plan.typed.target.source!=plan.proof_source)
+        && plans.iter().all(|plan| plan.proof_source==root && plan.has_no_authored_steps()
+            && qualified_integer_proof_leaf(plan.typed.body,plan.typed.result_type))
+        && package_obligation_roots(&owner.prepared,ScalarCheckerScope::CurrentPackage,startup_count,root)?.1.is_empty();
+    if !has_dormant && expected.is_none() && ranked.is_none()
+        && ((!qualified && (closed_value_catalog || exact_integer_catalog || exact_case_catalog || exact_citation_catalog))
+            || exact_qualified_catalog)
     {
         let cohort=if arrays.is_empty() { None } else { Some(array_quantifier::Cohort::new(arrays, Some(calls))?) };
         return run_private_typed_result_catalog(owner,scope,cap,&plans,cohort.as_ref());
+    }
+    if plans.iter().any(|plan|&plan.typed.target.source!=plan.proof_source) {
+        // Legacy integer plans index calls by the theorem's own source.
+        // They cannot stand in for an explicitly qualified callable.
+        return Err(ProjectCheck::Unsupported);
     }
     if plans.iter().any(|plan| ProofLiteralType::of(plan.typed.result_type).is_some()) {
         // The integer/catalog continuation below cannot observe literal
