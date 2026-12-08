@@ -325,7 +325,7 @@ against its retained data for each target layout and requires warm Build
 and Run to leave the prior committed executable intact. That transport
 case has not been executed in the restricted Linux environment.
 
-The installed WOSY CLI and its pinned owner now use the same v11 framed
+The installed WOSY CLI and its pinned owner now use the same v12 framed
 request protocol. The control envelope has an explicit length. Authored
 payloads, canonical Check coordination and typed deliveries use bounded
 chunks and an integrity seal, with no new cap on the total report. Build and
@@ -344,3 +344,9 @@ payload serialization uses a bounded admission buffer. The storage fixture
 can be run on real disk using `WOSY_STORAGE_FIXTURE_PARENT`; its exact test
 reports process peak RSS, publication latency, compaction I/O and observed
 engine write stalls, without assuming bytes physically shrink during one pass.
+
+The installed authored exchange decodes the incoming token sequence directly
+into one verified canonical tree rather than allocating a second vector of all
+token strings. Transport reads and hashes complete bounded chunks. The fixture
+checks a 512 KiB exact CST, malformed event sequences, corrupted seals, and
+Native64/WASIp1 configured Check, including mixed-target dependencies.

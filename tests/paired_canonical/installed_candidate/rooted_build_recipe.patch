@@ -2372,10 +2372,10 @@ index a4d17d6..d2894c3 100644
 +pub use signer::{PreparedSignedCatalogue, SelectedLockedArtifact};
 diff --git b/crates/wosy-cli/src/authored_cst_wire.rs b/crates/wosy-cli/src/authored_cst_wire.rs
 new file mode 100644
-index 0000000..cf97800
+index 0000000..7b1e085
 --- /dev/null
 +++ b/crates/wosy-cli/src/authored_cst_wire.rs
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,168 @@
 +//! A private streaming encoding for one already authenticated authored CST.
 +//! Each token occurs once; an ancestor never repeats its descendants' text.
 +use rowan::{GreenNodeBuilder, NodeOrToken, WalkEvent};
@@ -2415,7 +2415,7 @@ index 0000000..cf97800
 +
 +#[derive(Deserialize)]
 +#[serde(rename_all = "snake_case")]
-+pub(crate) enum RecvEvent {
++enum RecvEvent {
 +    Start(SyntaxKind),
 +    Token(SyntaxKind, String),
 +    End,
@@ -2436,50 +2436,95 @@ index 0000000..cf97800
 +    }
 +}
 +
-+pub(crate) fn decode(source: SourceIdentity, wire: Vec<RecvEvent>) -> Result<CanonicalCstRoot, &'static str> {
-+    let mut depth = 0_usize;
-+    let mut closed = false;
-+    let mut builder = GreenNodeBuilder::new();
-+    let mut content = blake3::Hasher::new();
-+    let mut length = 0_u32;
-+    for event in wire {
-+        if closed { return Err("authored CST has extra events after its root"); }
-+        match event {
-+            RecvEvent::Start(kind) => {
-+                // The parser emits an outer transport root and a nested
-+                // Root for the source grammar production. Both are real.
-+                if (depth == 0 && kind != SyntaxKind::Root) || kind == SyntaxKind::Error {
-+                    return Err("invalid root or recovered syntax in authored CST");
-+                }
-+                depth += 1;
-+                builder.start_node(rowan::SyntaxKind(kind as u16));
++/// The owned transport tree and a rolling source digest. The decoder
++/// never creates a second vector containing all token strings.
++pub(crate) struct ReceivedCst {
++    tree: rowan::GreenNode,
++    revision: blake3::Hash,
++}
++
++impl<'de> Deserialize<'de> for ReceivedCst {
++    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
++        struct CstVisitor;
++        impl<'de> serde::de::Visitor<'de> for CstVisitor {
++            type Value = ReceivedCst;
++            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++                formatter.write_str("one complete authored CST event sequence")
 +            }
-+            RecvEvent::Token(kind, text) => {
-+                if depth == 0 || kind == SyntaxKind::Root || kind == SyntaxKind::Error {
-+                    return Err("invalid authored CST token");
++            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut events: A) -> Result<Self::Value, A::Error> {
++                use serde::de::Error;
++                let mut depth = 0_usize;
++                let mut closed = false;
++                let mut builder = GreenNodeBuilder::new();
++                let mut content = blake3::Hasher::new();
++                let mut length = 0_u32;
++                while let Some(event) = events.next_element::<RecvEvent>()? {
++                    if closed { return Err(A::Error::custom("authored CST has extra events after its root")); }
++                    match event {
++                        RecvEvent::Start(kind) => {
++                            // The parser emits an outer transport root and a nested
++                            // Root for the source grammar production. Both are real.
++                            if (depth == 0 && kind != SyntaxKind::Root) || kind == SyntaxKind::Error {
++                                return Err(A::Error::custom("invalid root or recovered syntax in authored CST"));
++                            }
++                            depth += 1;
++                            builder.start_node(rowan::SyntaxKind(kind as u16));
++                        }
++                        RecvEvent::Token(kind, text) => {
++                            if depth == 0 || kind == SyntaxKind::Root || kind == SyntaxKind::Error {
++                                return Err(A::Error::custom("invalid authored CST token"));
++                            }
++                            // Rowan spans have a u32 extent, not a separate policy cap.
++                            length = u32::try_from(text.len()).ok().and_then(|size| length.checked_add(size))
++                                .ok_or_else(|| A::Error::custom("authored CST text exceeds the parser's source extent"))?;
++                            content.update(text.as_bytes());
++                            builder.token(rowan::SyntaxKind(kind as u16), &text);
++                        }
++                        RecvEvent::End => {
++                            depth = depth.checked_sub(1).ok_or_else(|| A::Error::custom("unbalanced authored CST"))?;
++                            builder.finish_node();
++                            closed = depth == 0;
++                        }
++                    }
 +                }
-+                // Rowan spans have a u32 extent, not a separate policy cap.
-+                length = u32::try_from(text.len()).ok().and_then(|size| length.checked_add(size))
-+                    .ok_or("authored CST text exceeds the parser's source extent")?;
-+                content.update(text.as_bytes());
-+                builder.token(rowan::SyntaxKind(kind as u16), &text);
-+            }
-+            RecvEvent::End => {
-+                depth = depth.checked_sub(1).ok_or("unbalanced authored CST")?;
-+                builder.finish_node();
-+                closed = depth == 0;
++                if !closed { return Err(A::Error::custom("truncated authored CST")); }
++                Ok(ReceivedCst { tree: builder.finish(), revision: content.finalize() })
 +            }
 +        }
++        input.deserialize_seq(CstVisitor)
 +    }
-+    if !closed || content.finalize().to_hex().as_str() != source.revision {
++}
++
++pub(crate) fn decode(source: SourceIdentity, wire: ReceivedCst) -> Result<CanonicalCstRoot, &'static str> {
++    if wire.revision.to_hex().as_str() != source.revision {
 +        return Err("retained authored CST does not match the exact current source revision");
 +    }
-+    Ok(CanonicalCstRoot::new(source, CstNode::new_root(builder.finish())))
++    Ok(CanonicalCstRoot::new(source, CstNode::new_root(wire.tree)))
 +}
 +
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn streamed_cst_rejects_malformed_events_and_preserves_a_large_root() {
++        for invalid in [&b"[]"[..], &br#"["end"]"#[..], &br#"[{"start":"root"}]"#[..],
++            &br#"[{"start":"root"},"end","end"]"#[..]] {
++            assert!(serde_json::from_slice::<ReceivedCst>(invalid).is_err());
++        }
++        let text = "%%start\n".to_owned() + &" ".repeat(1 << 19) + "i32 value = 5 + 7;\n%%end\n";
++        let source = SourceIdentity::new("/project".into(), "pkg".into(), "src/large.w".into(),
++            blake3::hash(text.as_bytes()).to_hex().to_string());
++        let parsed = wosy_syntax::parse(source.clone(), text.clone(), &[]);
++        assert!(parsed.is_valid());
++        let syntax = parsed.canonical_cst();
++        let mut wire = Vec::new();
++        wosy_protocol::installed_owner_wire::write_payload(&mut wire, &CompactCst(&syntax.root)).unwrap();
++        let received = wosy_protocol::installed_owner_wire::read_payload(&mut wire.as_slice()).unwrap();
++        assert_eq!(decode(source, received).unwrap().root.text().to_string(), text);
++        *wire.last_mut().unwrap() ^= 1;
++        assert!(wosy_protocol::installed_owner_wire::read_payload::<ReceivedCst, _>(&mut wire.as_slice()).is_err());
++    }
 +
 +    #[test]
 +    fn one_token_pass_preserves_the_exact_configured_cst_and_source() {
@@ -2574,7 +2619,7 @@ index 0000000..0a1c974
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..0a07541
+index 0000000..15c0151
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
 @@ -0,0 +1,457 @@
@@ -2631,14 +2676,15 @@ index 0000000..0a07541
 +#[serde(deny_unknown_fields)]
 +struct FreshAuthored {
 +    source: wosy_syntax::SourceIdentity,
-+    cst: Vec<super::authored_cst_wire::RecvEvent>,
++    cst: super::authored_cst_wire::ReceivedCst,
 +    comments: Vec<wosy_syntax::TypedComment>,
 +}
 +
 +#[derive(Deserialize)]
-+#[serde(untagged)]
++#[serde(rename_all = "snake_case")]
 +enum DuringPreparation {
-+    Disposition(String),
++    Cancel,
++    Select,
 +    Authored(AuthoredQuery),
 +    Fresh(FreshAuthored),
 +}
@@ -2763,12 +2809,11 @@ index 0000000..0a07541
 +    let mut admitted = std::collections::BTreeMap::new();
 +    loop {
 +        match read::<DuringPreparation>(r)? {
-+            DuringPreparation::Disposition(value) if value == "cancel" => return Ok(None),
-+            DuringPreparation::Disposition(value) if value == "select" => {
++            DuringPreparation::Cancel => return Ok(None),
++            DuringPreparation::Select => {
 +                if missing.is_some() { return Err("selected Check before completing its authored miss".into()); }
 +                break;
 +            }
-+            DuringPreparation::Disposition(_) => return Err("invalid canonical Check preparation disposition".into()),
 +            DuringPreparation::Authored(query) => {
 +                if missing.is_some() { return Err("previous identical file receipt was not completed".into()); }
 +                if query.file.project != query.source.project || query.file.package != query.source.package
@@ -4835,7 +4880,7 @@ index 0000000..151a9c1
 +}
 diff --git b/crates/wosy-cli/src/daemon_authored_exchange.rs b/crates/wosy-cli/src/daemon_authored_exchange.rs
 new file mode 100644
-index 0000000..cbe079f
+index 0000000..cd1830a
 --- /dev/null
 +++ b/crates/wosy-cli/src/daemon_authored_exchange.rs
 @@ -0,0 +1,156 @@
@@ -4847,7 +4892,7 @@ index 0000000..cbe079f
 +use wosy_protocol::ParserPolicy;
 +use wosy_syntax::{SourceIdentity, TypedComment};
 +use wosy_cli::local_build_daemon::SourceStoreCustody;
-+use super::{authored_cst_wire::{CompactCst, RecvEvent}, canonical_check_owner::{read, send, Result}};
++use super::{authored_cst_wire::{CompactCst, ReceivedCst}, canonical_check_owner::{read, send, Result}};
 +
 +#[derive(Deserialize)]
 +#[serde(deny_unknown_fields)]
@@ -4858,15 +4903,15 @@ index 0000000..cbe079f
 +}
 +
 +#[derive(Deserialize)]
-+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
++#[serde(rename_all = "snake_case", deny_unknown_fields)]
 +enum AuthoredRequest {
 +    Read { expected: FileDemand },
-+    Retain { expected: FileDemand, cst: Vec<RecvEvent>, comments: Vec<TypedComment> },
++    Retain { expected: FileDemand, cst: ReceivedCst, comments: Vec<TypedComment> },
 +    Commit,
 +}
 +
 +#[derive(Serialize)]
-+#[serde(tag = "op", rename_all = "snake_case")]
++#[serde(rename_all = "snake_case")]
 +enum AuthoredReply<'a> {
 +    Found { node: wosy_protocol::NodeId, cst: CompactCst<'a>, comments: &'a [TypedComment] },
 +    Absent,
@@ -6131,10 +6176,10 @@ index ae9c58c..8fadf20 100644
 +the policy never deletes the filesystem executable or changes the program.
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..a84705e
+index 0000000..989f1d4
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2061 @@
+@@ -0,0 +1,2067 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6359,10 +6404,13 @@ index 0000000..a84705e
 +        file: &'a wosy_project::SourceIdentity,
 +        source: &'a wosy_syntax::SourceIdentity,
 +    }
++    #[derive(serde::Serialize)]
++    #[serde(rename_all = "snake_case")]
++    enum Preparation<'a> { Authored(AuthoredQuery<'a>), Fresh(FreshAuthored<'a>) }
 +    #[derive(serde::Deserialize)]
 +    #[serde(deny_unknown_fields)]
 +    struct AuthoredReply {
-+        cst: Option<Vec<crate::authored_cst_wire::RecvEvent>>,
++        cst: Option<crate::authored_cst_wire::ReceivedCst>,
 +    }
 +    #[derive(serde::Serialize)]
 +    struct FreshAuthored<'a> {
@@ -6397,23 +6445,26 @@ index 0000000..a84705e
 +            let wire = std::cell::RefCell::new((&mut *channel, &mut *inbox));
 +            prepare(&mut |file, source| {
 +                let mut wire = wire.borrow_mut();
-+                send(wire.0, &AuthoredQuery { target, policy: policy.clone(), file, source })?;
++                send(wire.0, &Preparation::Authored(AuthoredQuery { target, policy: policy.clone(), file, source }))?;
 +                let reply: AuthoredReply = read(wire.1)?;
 +                #[cfg(feature = "installed-cache-fixture")]
 +                if let Some(path) = std::env::var_os("WOSY_TEST_AUTHORED_CST_RECEIPTS") {
 +                    let mut stream = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
-+                    send(&mut stream, &(&source.path, reply.cst.is_some()))?;
++                    // The fixture receives JSONL, not the installed protocol.
++                    serde_json::to_writer(&mut stream, &(&source.path, reply.cst.is_some()))
++                        .map_err(|e| e.to_string())?;
++                    stream.write_all(b"\n").map_err(|e| e.to_string())?;
 +                }
 +                reply.cst.map(|events| crate::authored_cst_wire::decode(source.clone(), events))
 +                    .transpose().map_err(str::to_owned)
 +            }, &mut |_, fresh| {
 +                let result = fresh.result();
 +                let mut wire = wire.borrow_mut();
-+                send(wire.0, &FreshAuthored {
++                send(wire.0, &Preparation::Fresh(FreshAuthored {
 +                    source: &result.source,
 +                    cst: crate::authored_cst_wire::CompactCst(&result.canonical_cst().root),
 +                    comments: &result.comments,
-+                })?;
++                }))?;
 +                if read::<String>(wire.1)? != "retained" { return Err("fresh authored state was not retained".into()); }
 +                Ok(())
 +            }).map_err(|error| crate::format_configured_check_error(error, demand.limit))?
@@ -6512,7 +6563,7 @@ index 0000000..a84705e
 +        struct Demand<'a> { file: &'a SourceIdentity, source: &'a CompilerSource, policy: &'a ParserPolicy }
 +        #[derive(Serialize)]
 +        struct Submit<'a> {
-+            op: &'static str, expected: Demand<'a>, cst: crate::authored_cst_wire::CompactCst<'a>,
++            expected: Demand<'a>, cst: crate::authored_cst_wire::CompactCst<'a>,
 +            comments: &'a [wosy_syntax::TypedComment],
 +        }
 +        let file = SourceIdentity::new(source.project.clone(), source.package.clone(),
@@ -6529,14 +6580,14 @@ index 0000000..a84705e
 +            let mut reader = BufReader::new(client.try_clone().unwrap());
 +            use crate::canonical_check_owner::{read, send};
 +            assert_eq!(read::<String>(&mut reader).unwrap(),"ready");
-+            send(&mut client, &Submit {
-+                op: "retain", expected: Demand { file: &file, source, policy },
++            send(&mut client, &std::collections::BTreeMap::from([("retain", Submit {
++                expected: Demand { file: &file, source, policy },
 +                cst: crate::authored_cst_wire::CompactCst(&fresh.canonical_cst().root),
 +                comments: &fresh.comments,
-+            }).unwrap();
-+            assert_eq!(read::<serde_json::Value>(&mut reader).unwrap()["op"], "retained");
-+            send(&mut client, &serde_json::json!({"op": "commit"})).unwrap();
-+            assert_eq!(read::<serde_json::Value>(&mut reader).unwrap()["op"], "committed");
++            })])).unwrap();
++            assert_eq!(read::<String>(&mut reader).unwrap(), "retained");
++            send(&mut client, &"commit").unwrap();
++            assert_eq!(read::<String>(&mut reader).unwrap(), "committed");
 +            task.join().unwrap();
 +        });
 +        assert!(store.independently_retained_authored_file(&file, source, policy).unwrap().is_some());
@@ -7089,7 +7140,7 @@ index 0000000..a84705e
 +                    } else {
 +                        assert!(store.independently_retained_authored_file(&file, &source, &policy).unwrap().is_some());
 +                    }
-+                    send(&mut data, &serde_json::json!({"target": target, "policy": policy, "file": file, "source": source})).unwrap();
++                    send(&mut data, &serde_json::json!({"authored": {"target": target, "policy": policy, "file": file, "source": source}})).unwrap();
 +                }
 +                send(&mut data, &"select").unwrap();
 +                send(&mut data, &serde_json::json!({
@@ -7228,7 +7279,7 @@ index 0000000..a84705e
 +        let (file, source, node, delta) = admitted.unwrap();
 +        runtime.block_on(store.retain_fresh_authored_file_from_bound_compiler(node, &delta, &policy)).unwrap();
 +        let mut requests = Vec::new();
-+        send(&mut requests, &serde_json::json!({ "target": "app", "policy": policy, "file": file, "source": source })).unwrap();
++        send(&mut requests, &serde_json::json!({"authored": { "target": "app", "policy": policy, "file": file, "source": source }})).unwrap();
 +        send(&mut requests, &"select").unwrap();
 +        send(&mut requests, &serde_json::json!({
 +            "target": "app", "profile": "dev", "layout": layout, "categories": [],
@@ -7354,7 +7405,7 @@ index 0000000..a84705e
 +
 +            let mut requests = Vec::new();
 +            send(&mut requests, &serde_json::json!({
-+                "target": "app", "policy": policy, "file": file, "source": source,
++                "authored": {"target": "app", "policy": policy, "file": file, "source": source},
 +            })).unwrap();
 +            send(&mut requests, &"select").unwrap();
 +            send(&mut requests, &serde_json::json!({
@@ -11033,7 +11084,7 @@ index 0000000..bc4b17b
 +}
 diff --git b/crates/wosy-cli/src/retained_authored_client.rs b/crates/wosy-cli/src/retained_authored_client.rs
 new file mode 100644
-index 0000000..2d49359
+index 0000000..6337094
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_authored_client.rs
 @@ -0,0 +1,149 @@
@@ -11048,7 +11099,7 @@ index 0000000..2d49359
 +use wosy_protocol::{NodeId, ParserPolicy};
 +use wosy_project::PackageRelativePath;
 +use wosy_syntax::{FreshParseResult, SourceIdentity, TypedComment};
-+use crate::authored_cst_wire::{CompactCst, RecvEvent};
++use crate::authored_cst_wire::{CompactCst, ReceivedCst};
 +
 +#[derive(Serialize)]
 +struct FileDemand<'a> {
@@ -11068,7 +11119,7 @@ index 0000000..2d49359
 +}
 +
 +#[derive(Serialize)]
-+#[serde(tag = "op", rename_all = "snake_case")]
++#[serde(rename_all = "snake_case")]
 +enum Request<'a> {
 +    Read { expected: FileDemand<'a> },
 +    Retain { expected: FileDemand<'a>, cst: CompactCst<'a>, comments: &'a [TypedComment] },
@@ -11076,9 +11127,9 @@ index 0000000..2d49359
 +}
 +
 +#[derive(Deserialize)]
-+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
++#[serde(rename_all = "snake_case", deny_unknown_fields)]
 +enum Response {
-+    Found { node: NodeId, cst: Vec<RecvEvent>, comments: Vec<TypedComment> },
++    Found { node: NodeId, cst: ReceivedCst, comments: Vec<TypedComment> },
 +    Absent,
 +    Retained,
 +    Committed,
@@ -34360,10 +34411,10 @@ index a7c2a89..ee68525 100644
 +}
 diff --git b/crates/wosy-protocol/src/installed_owner_wire.rs b/crates/wosy-protocol/src/installed_owner_wire.rs
 new file mode 100644
-index 0000000..72afb9f
+index 0000000..93f26b8
 --- /dev/null
 +++ b/crates/wosy-protocol/src/installed_owner_wire.rs
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,181 @@
 +//! Stable framing shared by the pinned installed compiler and its owner.
 +//! Control commands are bounded independently from potentially large
 +//! typed payloads. A payload consists of bounded length-prefixed chunks
@@ -34373,7 +34424,7 @@ index 0000000..72afb9f
 +
 +const CHUNK: usize = super::main_flow_check::MAIN_FLOW_CHECK_CHUNK_BYTES;
 +const CONTROL_BYTES: usize = 32768;
-+pub const VERSION: u8 = 11;
++pub const VERSION: u8 = 12;
 +
 +/// The small control envelope has the same admission limit as the prior
 +/// owner request. Large authored packets do not use this function.
@@ -34421,7 +34472,7 @@ index 0000000..72afb9f
 +}
 +
 +pub fn read_payload<T: DeserializeOwned, R: Read>(wire: &mut R) -> io::Result<T> {
-+    let mut framed = ChunkReader { wire, remaining: 0, digest: blake3::Hasher::new(), sealed: false };
++    let mut framed = ChunkReader { wire, buffer: Vec::new(), offset: 0, digest: blake3::Hasher::new(), sealed: false };
 +    let message = serde_json::from_reader(&mut framed)?;
 +    if !framed.sealed { return Err(io::Error::other("installed owner payload was not sealed")); }
 +    Ok(message)
@@ -34457,7 +34508,8 @@ index 0000000..72afb9f
 +
 +struct ChunkReader<'a, R> {
 +    wire: &'a mut R,
-+    remaining: usize,
++    buffer: Vec<u8>,
++    offset: usize,
 +    digest: blake3::Hasher,
 +    sealed: bool,
 +}
@@ -34465,14 +34517,14 @@ index 0000000..72afb9f
 +impl<R: Read> Read for ChunkReader<'_, R> {
 +    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
 +        if output.is_empty() || self.sealed { return Ok(0); }
-+        if self.remaining == 0 {
++        if self.offset == self.buffer.len() {
 +            let mut count = [0; 4];
 +            self.wire.read_exact(&mut count)?;
-+            self.remaining = u32::from_be_bytes(count) as usize;
-+            if self.remaining > CHUNK {
++            let length = u32::from_be_bytes(count) as usize;
++            if length > CHUNK {
 +                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid installed owner payload chunk length"));
 +            }
-+            if self.remaining == 0 {
++            if length == 0 {
 +                let mut expected = [0; 32];
 +                self.wire.read_exact(&mut expected)?;
 +                if self.digest.finalize().as_bytes() != &expected {
@@ -34481,11 +34533,16 @@ index 0000000..72afb9f
 +                self.sealed = true;
 +                return Ok(0);
 +            }
++            // JSON's generic reader may ask for one byte at a time.
++            // Limit I/O and hashing to one bounded batch per input chunk.
++            self.buffer.resize(length, 0);
++            self.wire.read_exact(&mut self.buffer)?;
++            self.digest.update(&self.buffer);
++            self.offset = 0;
 +        }
-+        let take = self.remaining.min(output.len());
-+        self.wire.read_exact(&mut output[..take])?;
-+        self.digest.update(&output[..take]);
-+        self.remaining -= take;
++        let take = (self.buffer.len() - self.offset).min(output.len());
++        output[..take].copy_from_slice(&self.buffer[self.offset..self.offset + take]);
++        self.offset += take;
 +        Ok(take)
 +    }
 +}
@@ -34498,11 +34555,11 @@ index 0000000..72afb9f
 +    #[test]
 +    fn control_framing_rejects_oversized_before_reading_and_does_not_steal_payload() {
 +        let mut wire = Vec::new();
-+        write_control(&mut wire, &["version", "11"]).unwrap();
++        write_control(&mut wire, &["version", "12"]).unwrap();
 +        write_control(&mut wire, "ready").unwrap();
 +        wire.extend(b"not control");
 +        let mut bytes = wire.as_slice();
-+        assert_eq!(read_control::<Vec<String>, _>(&mut bytes).unwrap(), ["version", "11"]);
++        assert_eq!(read_control::<Vec<String>, _>(&mut bytes).unwrap(), ["version", "12"]);
 +        assert_eq!(read_control::<String, _>(&mut bytes).unwrap(), "ready");
 +        assert_eq!(bytes, b"not control");
 +        assert!(write_control(&mut Vec::new(), &"x".repeat(CONTROL_BYTES)).is_err());
@@ -34520,10 +34577,18 @@ index 0000000..72afb9f
 +        assert!(wire.len() > CHUNK);
 +        let mut extra = wire.clone();
 +        write_control(&mut extra, "ready").unwrap();
-+        let mut bytes = extra.as_slice();
++        struct CountReads<'a> { input: &'a [u8], calls: usize }
++        impl Read for CountReads<'_> {
++            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
++                self.calls += 1;
++                self.input.read(output)
++            }
++        }
++        let mut bytes = CountReads { input: &extra, calls: 0 };
 +        assert_eq!(read_payload::<Vec<String>, _>(&mut bytes).unwrap(), payload);
++        assert!(bytes.calls <= 2 * wire.len().div_ceil(CHUNK) + 2);
 +        assert_eq!(read_control::<String, _>(&mut bytes).unwrap(), "ready");
-+        assert!(bytes.is_empty());
++        assert!(bytes.input.is_empty());
 +        for missing in [1, 32, CHUNK] {
 +            assert!(read_payload::<Vec<String>, _>(&mut &wire[..wire.len() - missing]).is_err());
 +        }
