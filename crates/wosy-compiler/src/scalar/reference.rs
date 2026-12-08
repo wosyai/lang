@@ -10999,6 +10999,11 @@ impl StructuralWalker<'_, '_> {
             if !is_integer_type(parameter) { return None; }
             let origin = match expression {
                 ScalarExpression::Integer { value, .. } => CheckerIntegerCallArgument::Literal(value.clone()),
+                #[cfg(feature = "internal-checker")]
+                ScalarExpression::Unary { operator: super::UnaryOperator::Negate, .. }
+                    if matches!(signature.outputs.outputs.as_slice(),[output] if output.ty==ScalarType::Bool) =>
+                    CheckerIntegerCallArgument::Literal(self.structure.checker_ordinary_call_integer_literals.get(argument)
+                        .filter(|value|super::typecheck::integer_literal_fits_type(value,parameter))?.clone()),
                 ScalarExpression::Name { .. } => CheckerIntegerCallArgument::PlainName,
                 ScalarExpression::Contextual { .. } if arguments.len() == 1 =>
                     CheckerIntegerCallArgument::ContextualValue,

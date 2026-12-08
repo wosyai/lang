@@ -8043,7 +8043,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             && closed_exact_integer_self_history(self.calls,frame.body);
                         let local_scalar = trace.borrow().proof_free_scalar_initializers
                             && frame.source == child.source && !std::ptr::eq(frame.body, child.body)
-                            && closed_local_startup_scalar_edge(frame.body, frame.source,
+                            && closed_local_startup_scalar_edge(self.calls, frame.body, frame.source,
                                 frame.plain_unit_frame, child.body, call, Observer::EXACT_INTEGER_LOCAL_WRITES);
                         if local_scalar && frame.plain_unit_frame {
                             trace.borrow_mut().charge_plain_history_frame(child.body).ok_or(ProjectCheck::Unsupported)?;
@@ -8245,7 +8245,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             && self.enrolled_citation_helper(&trace_state, collection, parent.body, effect.occurrence(), target);
                         let local_scalar = trace_state.proof_free_scalar_initializers
                             && parent.source == completed.source && !std::ptr::eq(parent.body, completed.body)
-                            && closed_local_startup_scalar_edge(parent.body, parent.source,
+                            && closed_local_startup_scalar_edge(self.calls, parent.body, parent.source,
                                 parent.plain_unit_frame, completed.body, effect, Observer::EXACT_INTEGER_LOCAL_WRITES);
                         let exact_scalar_pruned = match effect {
                             ExactCallEffect::Scalar { binding: Some(_), ty: ScalarType::Bool, .. } =>
@@ -17123,6 +17123,13 @@ fn plan_closed_authored_roots(
             }
         }
     }
+    if allow_startup_scalars && !owner.has_outside_dispatch()
+        && startup_count==project.modules.len()
+    {
+        if let Some(roots)=prepared_unit_startup_ranked_roots(owner,root_module) {
+            ranked_startup_candidates.extend(roots);
+        }
+    }
     let mut planned_histories = HashSet::new();
     let mut history_work = 0;
     for (module, item) in ordered {
@@ -17464,9 +17471,79 @@ pub struct PreparedStartupAuthoredCheck {
     proven_joins: Vec<wosy_syntax::SourceSpan>,
 }
 
+/// Admit a concrete ranked activation from a real Unit startup call. The
+/// source census must authenticate both the module call and the literal
+/// binding edge; the ordinary live cursor still evaluates every return,
+/// check, branch, and descent under the selected diagnostic quota.
+#[cfg(feature = "internal-checker")]
+fn prepared_unit_startup_ranked_roots(owner:&PreparedCheckerProject,root:usize)->Option<HashSet<PreparedCallable>> {
+    use source_call_census::{SourceCallCensus,SourceOwner,SourceUseKind};
+    use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
+    let (project,calls)=owner.parts();
+    let module=project.modules.get(root)?;
+    let region=calls.initialization_region(root)?;
+    let ModuleInitializationDetail::Occurrences(topology)=&region.detail else {return None;};
+    let decls=module.items.iter().enumerate().filter_map(|(item,decl)|
+        match decl {ScalarItem::Function(function)=>Some((function.name_span,(root,item))),_=>None})
+        .collect::<HashMap<_,_>>();
+    let mut admissions=Vec::new();
+    for item in &topology.structure.blocks.get(topology.structure.root.0)?.items {
+        let BlockItemKind::Evaluation {expression}=item.kind else {continue;};
+        let Some(signature)=topology.checked_call_signatures.get(&expression) else {continue;};
+        let Some(ModuleInitializationCallTarget::Direct {declaration,concrete:ConcreteCallSelection::Declaration})=
+            topology.call_targets.get(&expression) else {continue;};
+        if declaration.source!=module.source || !signature.parameters.is_empty()
+            || !matches!(signature.outputs.outputs.as_slice(),[output] if output.ty==ScalarType::Unit) {continue;}
+        let Some(&launch)=decls.get(&declaration.range) else {continue;};
+        if owner.may_enter_independently(launch) {continue;}
+        let Some(body)=calls.function_body(root,launch.1,None) else {continue;};
+        if !closed_actual_unit_with_scalar_history_frame(body) || !body.boundary.parameters.is_empty() {continue;}
+        let Some(first)=body.structure.blocks.get(body.structure.root.0).and_then(|block|block.items.first())
+            else {continue;};
+        let BlockItemKind::Binding(binding)=&first.kind else {continue;};
+        let ([receiver],BindingInitialization::Outputs(outputs))=(binding.receivers(),&binding.initialization)
+            else {continue;};
+        if receiver.contextual_storage.is_some() || !is_integer_type(&receiver.ty) || !outputs.secondary.is_empty()
+            || !body.structure.checker_integer_call_locals.get(&(body.structure.root,first.position))
+                .is_some_and(|local|local.call==outputs.primary) {continue;}
+        let site=outputs.primary;
+        let Some(signature)=body.checked_call_signatures.get(&site) else {continue;};
+        let [ty]=signature.parameters.as_slice() else {continue;};
+        let Some(OccurrenceNode::Expression(arg))=body.structure.edges.get(&(
+            OccurrenceParent::Expression(site),OccurrenceEdge::CallArgument(0),
+        )) else {continue;};
+        if !body.structure.prepared_range_literals.get(arg).is_some_and(|value|
+            value.sign()!=num_bigint::Sign::Minus && integer_literal_fits_type(value,ty)) {continue;}
+        let Some(child)=authenticate_prepared_direct_edge(project,calls,root,body,site,signature) else {continue;};
+        if child==launch || child.0!=root || owner.may_enter_independently(child) {continue;}
+        let Some(leaf)=calls.function_body(root,child.1,None) else {continue;};
+        if !closed_exact_integer_self_history(calls,leaf) || leaf.structure.checker_directives.is_empty() {continue;}
+        admissions.push((child,launch,site,expression));
+    }
+    if admissions.is_empty() {return Some(HashSet::new());}
+    let census=SourceCallCensus::build(project,calls,admissions.iter().flat_map(|&(child,launch,_,_)|[child,launch]))?;
+    if census.foreign_or_indirect!=0 {return None;}
+    Some(admissions.into_iter().filter_map(|(child,launch,entry,startup)| {
+        let launcher=census.uses.get(&launch)?;
+        let checked=census.uses.get(&child)?;
+        if !launcher.escapes.is_empty() || !checked.escapes.is_empty() || launcher.sites.len()!=1
+            || !launcher.sites.iter().all(|use_| use_.kind==SourceUseKind::Direct && use_.site==Some(startup)
+                && matches!(&use_.owner,SourceOwner::Initialization(module) if *module==root))
+            || !checked.sites.iter().all(|use_| use_.kind==SourceUseKind::Direct &&
+                matches!(&use_.owner,SourceOwner::Function {declaration,arms} if arms.is_empty()
+                    && (*declaration==child || (*declaration==launch && use_.site==Some(entry)))))
+        {return None;}
+        Some(child)
+    }).collect())
+}
+
 #[cfg(feature = "internal-checker")]
 fn closed_exact_integer_self_history(calls: &ProjectCallSiteResults, body: &FunctionCallSites) -> bool {
-    body.checker_pure_calling_frame() && body.contextual_formal().is_none()
+    let authored_requirements = body.call_occurrences.len() == 1
+        && body.structure.checker_directives.values().all(|directive|directive.operation==CheckerOperation::Require)
+        && witness_history_directives_mode(body,true,false,false);
+    (body.checker_pure_calling_frame() || (body.checker_closed_calling_frame() && authored_requirements))
+        && body.contextual_formal().is_none()
         && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
         && body.structure.blocks.iter().all(|block|!block.unsafe_context)
         && matches!(body.boundary.parameters.as_slice(),[slot] if is_integer_type(&slot.ty))
@@ -17476,7 +17553,9 @@ fn closed_exact_integer_self_history(calls: &ProjectCallSiteResults, body: &Func
             (body.self_tail_candidates.contains(&site.ordinal)
                 || body.structure.checker_integer_call_locals.values().any(|local|local.call==site.ordinal))
             && body.structure.checker_direct_targets.get(&site.ordinal).is_some_and(|&(module,item)|
-                calls.function_body(module,item,None).is_some_and(|prepared|std::ptr::eq(prepared,body))))
+                calls.function_body(module,item,None).is_some_and(|prepared|std::ptr::eq(prepared,body))
+                    && (body.structure.checker_directives.is_empty()
+                        || stateful_provider::structural_advancing_range(body,(module,item)).is_some())))
 }
 
 #[cfg(feature = "internal-checker")]
@@ -18916,7 +18995,7 @@ fn is_authored_typed_guard_call(body: &FunctionCallSites, site: OccurrenceOrdina
 /// authentication. Admit only a typed scalar result in that live trace.
 #[cfg(feature = "internal-checker")]
 fn closed_local_startup_scalar_edge(
-    parent: &FunctionCallSites, source: &SourceIdentity, plain_unit: bool,
+    calls: &ProjectCallSiteResults, parent: &FunctionCallSites, source: &SourceIdentity, plain_unit: bool,
     child: &FunctionCallSites, effect: ExactCallEffect<'_>, exact_local_writes: bool,
 ) -> bool {
     let pure_integer_parent = || closed_pure_integer_chain_frame(parent, source);
@@ -18945,7 +19024,7 @@ fn closed_local_startup_scalar_edge(
     let reached_unit = plain_unit && closed_actual_unit_with_scalar_history_frame(parent);
     if is_integer_type(ty) {
         binding.is_some()
-            && ((reached_unit && closed_startup_scalar_history(child))
+            && ((reached_unit && (closed_startup_scalar_history(child) || closed_exact_integer_self_history(calls,child)))
                 || (pure_integer_parent() && pure_leaf())
                 || (closed_startup_integer_chain_frame(parent, source)
                     && (closed_startup_scalar_history(child) || closed_startup_integer_chain_frame(child, source)))
@@ -19215,6 +19294,26 @@ pub(super) fn direct_history_boolean_inputs(parameters:&[ScalarType])->bool {
     }
 }
 
+/// A fixed signed companion does not require two independently varying
+/// values. Restrict this admission to the actual typed literal operand.
+#[cfg(feature = "internal-checker")]
+pub(super) fn checked_boolean_history_inputs(body:&FunctionCallSites,site:OccurrenceOrdinal,parameters:&[ScalarType])->bool {
+    use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent};
+    if direct_history_boolean_inputs(parameters) {return true;}
+    let [left,right]=parameters else {return false;};
+    if !is_integer_type(left) || !is_integer_type(right) || left!=right
+        || !has_bound_startup_bool_return(body,site) {return false;}
+    parameters.iter().enumerate().any(|(slot,ty)| {
+        let Some(OccurrenceNode::Expression(operand))=body.structure.edges.get(&(
+            OccurrenceParent::Expression(site),OccurrenceEdge::CallArgument(slot),
+        )) else {return false;};
+        body.structure.checked_types.expressions.get(operand)==Some(ty)
+            && body.structure.checker_integer_literals.get(operand)
+                .or_else(||body.structure.checker_ordinary_call_integer_literals.get(operand))
+                .is_some_and(|value|integer_literal_fits_type(value,ty))
+    })
+}
+
 /// An independently entered Boolean function still checks its statements
 /// after a typed Boolean call. Its discarded return is not an analysis gap.
 #[cfg(feature = "internal-checker")]
@@ -19276,7 +19375,7 @@ fn symbolic_history_call_target(
         return authenticate_prepared_direct_edge(project, calls, module, body, site, signature);
     }
     let [output] = signature.outputs.outputs.as_slice() else { return None; };
-    let boolean_guard = output.ty == ScalarType::Bool && direct_history_boolean_inputs(&signature.parameters)
+    let boolean_guard = output.ty == ScalarType::Bool && checked_boolean_history_inputs(body,site,&signature.parameters)
         && ((closed_projected_unit_guard_root(body)
                 && (is_authored_unit_guard_call(body, site) || has_bound_startup_bool_return(body, site)))
             || (closed_terminal_boolean_history(body) && is_authored_typed_guard_call(body, site, &ScalarType::Bool))
