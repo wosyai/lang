@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "888b41c151fadfa52da73dd71102d7f56b02820bc50a9676bf3d5229d4c1039b",
+  "patch_sha256": "c7e0e48218b51140df3b32a2d04b2d720d05d4da941f348b78f726232dd4b9c0",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -794,7 +794,7 @@
       "path": "crates/wosy-compiler/Cargo.toml",
       "base": "dev3",
       "base_sha256": "6cf974296f8c14e7b9b9d6dc79f84a6d4e3601794eae1ac66e762153f9dfe700",
-      "sha256": "e129bb47e761ccf1a0a703d08787c042c453c89e7ae01118be1703e0cdb7879a"
+      "sha256": "1b826fab354fd23222e9007ed2bbf9674922269d32effba02f6af1e22c2777ff"
     },
     {
       "path": "crates/wosy-compiler/runtime/native64.ll",

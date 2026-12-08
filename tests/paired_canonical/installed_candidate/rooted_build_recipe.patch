@@ -19431,9 +19431,22 @@ index 7edddfa..c282dbc 100644
      assert!(!cli(&root.0, "run", false).status.success());
  }
 diff --git a/crates/wosy-compiler/Cargo.toml b/crates/wosy-compiler/Cargo.toml
-index 88ad9c6..b4661d6 100644
+index 88ad9c6..82e01b2 100644
 --- a/crates/wosy-compiler/Cargo.toml
 +++ b/crates/wosy-compiler/Cargo.toml
+@@ -5,10 +5,10 @@ edition.workspace = true
+ license.workspace = true
+ 
+ [features]
+-internal-checker = ["wosy-syntax/internal-checker", "dep:blake3"]
++internal-checker = ["wosy-syntax/internal-checker"]
+ 
+ [dependencies]
+-blake3 = { workspace = true, optional = true }
++blake3.workspace = true
+ codespan-reporting.workspace = true
+ inkwell.workspace = true
+ num-bigint.workspace = true
 @@ -16,6 +16,7 @@ serde.workspace = true
  serde_json.workspace = true
  rowan.workspace = true
