@@ -111,7 +111,7 @@ impl Overlap {
 
     pub(super) fn project_complete_groups(
         &self,row:&IntegerRow,facts:&[&Fact],aliases:&HashMap<usize,usize>,work:&mut usize,
-    )->Option<Option<Vec<Fact>>> {
+    )->Option<Option<Vec<Vec<Fact>>>> {
         let seen=|basis:&[(usize,bool)]| basis.iter().any(|(axis,_)|aliases.contains_key(axis));
         let complete=|basis:&[(usize,bool)]| basis.iter().all(|(axis,_)|aliases.contains_key(axis));
         if self.groups.iter().any(|basis|seen(basis)&&!complete(basis)) {return Some(None);}
@@ -119,8 +119,7 @@ impl Overlap {
         let selected=self.groups.iter().enumerate().filter(|(_,basis)|complete(basis))
             .map(|(slot,_)|(slot,slot,&zero)).collect::<Vec<_>>();
         if selected.len()<2 {return Some(None);}
-        let mut result=None;
-        let mut incompatible=false;
+        let mut alternatives=Vec::new();
         self.visit(row,facts,work,|proof,work| {
             let hull=proof.hull();
             let mut projected=Vec::new();
@@ -141,15 +140,10 @@ impl Overlap {
                 }
                 projected.push(canonical_fact(terms,IntegerSet::closed_interval(min,relation.limit)?)?);
             }
-            if result.as_ref().is_some_and(|previous|previous!=&projected) {
-                // One row stores one closed region, never the union's hull.
-                incompatible=true;
-                return Some(true);
-            }
-            result=Some(projected);
+            if !alternatives.contains(&projected) { alternatives.push(projected); }
             Some(false)
         })?;
-        Some(if incompatible {None} else {result})
+        Some((!alternatives.is_empty()).then_some(alternatives))
     }
 
     pub(super) fn partial_group(

@@ -195,7 +195,7 @@ impl CrossingRegion {
 
     pub(super) fn project_two_visible_groups(
         &self,row:&IntegerRow,facts:&[Fact],aliases:&HashMap<usize,usize>,work:&mut usize,
-    )->Option<Option<Vec<Fact>>> {
+    )->Option<Option<Vec<Vec<Fact>>>> {
         let pair=match self {
             Self::Pair(pair)=>pair,
             Self::Group{indices,order}=>{
@@ -211,12 +211,12 @@ impl CrossingRegion {
         if visible(&cut.shared) && visible(&cut.left) && hidden(&cut.right) {
             let omitted=group_sum(row,&cut.right,work)?;
             let allowed=minus(&right.domain,&omitted,work)?.affine_unit(cut.reflect_shared,&BigInt::default(),false);
-            return Some(Some(vec![left.clone(),canonical_fact(cut.shared.clone(),allowed)?]));
+            return Some(Some(vec![vec![left.clone(),canonical_fact(cut.shared.clone(),allowed)?]]));
         }
         if visible(&cut.shared) && visible(&cut.right) && hidden(&cut.left) {
             let omitted=group_sum(row,&cut.left,work)?;
             let allowed=minus(&left.domain,&omitted,work)?;
-            return Some(Some(vec![right.clone(),canonical_fact(cut.shared.clone(),allowed)?]));
+            return Some(Some(vec![vec![right.clone(),canonical_fact(cut.shared.clone(),allowed)?]]));
         }
         if !visible(&cut.left) || !visible(&cut.right) || !hidden(&cut.shared) {
             return Some(None);
@@ -224,9 +224,8 @@ impl CrossingRegion {
         let shared=group_sum(row,&cut.shared,work)?;
         let normalize_right=right.domain.affine_unit(cut.reflect_shared,&BigInt::default(),false);
         if [left.domain.as_ref(),&normalize_right,&shared].iter().any(|part|part.interval_count()!=1) {
-            // These overlapping unions require a union of projected
-            // faces, not their independent hull. Do not drop the pairing.
-            return Some(None);
+            let order=overlap_octagons::Overlap::new(&[left.basis.as_slice(),right.basis.as_slice()])?;
+            return order.project_complete_groups(row,&[left,right],aliases,work);
         }
         let (a,b)=left.domain.extremes()?;
         let (c,d)=normalize_right.extremes()?;
@@ -238,11 +237,11 @@ impl CrossingRegion {
         // S is feasible exactly when its three closed intervals intersect.
         // The first two constraints compare each source face with S; the
         // third compares the two faces to each other, preserving dependency.
-        Some(Some(vec![
+        Some(Some(vec![vec![
             canonical_fact(cut.left.clone(),IntegerSet::closed_interval(a-q,b-p)?)?,
             canonical_fact(right_basis,IntegerSet::closed_interval(c-q,d-p)?)?,
             canonical_fact(difference,IntegerSet::closed_interval(a-d,b-c)?)?,
-        ]))
+        ]]))
     }
 
     pub(super) fn partial_group(

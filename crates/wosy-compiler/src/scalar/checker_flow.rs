@@ -4661,7 +4661,7 @@ pub(super) enum IntegerRequirementEntry<'a> {
 }
 
 #[cfg(feature = "internal-checker")]
-pub(super) struct CallableHistoryEntry(IntegerRow);
+pub(super) struct CallableHistoryEntry(IntegerInputs);
 
 pub(super) enum IntegerRequirementContinuation {
     Feasible,
@@ -6674,7 +6674,7 @@ impl<'a> NestedIntegerArgument<'a> {
             domains.push(domain);
         }
         work.set(charged);
-        Some(CallableHistoryEntry(IntegerRow::new(domains)))
+        Some(CallableHistoryEntry(IntegerInputs(vec![IntegerRow::new(domains)])))
     }
 }
 
@@ -6737,12 +6737,12 @@ impl ProjectedUnitHistory<'_> {
             if closed.len()!=1 {return None;}
             row=closed.pop()?;
         }
-        if self.row.additive_sum_facts.is_some() {
+        let rows=if self.row.additive_sum_facts.is_some() {
             if !export_order { return None; }
-            additive_rows::sum_call_entry(self.row, &mut row, &aliases, &mut charged)?;
-        }
+            additive_rows::sum_call_entry(self.row,row,&aliases,&mut charged)?
+        } else {vec![row]};
         work.set(charged);
-        Some(CallableHistoryEntry(row))
+        Some(CallableHistoryEntry(IntegerInputs(rows)))
     }
 }
 

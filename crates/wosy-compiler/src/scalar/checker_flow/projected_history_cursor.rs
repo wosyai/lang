@@ -68,7 +68,7 @@ impl<'a> Machine<'a> {
             for (id,formal) in ids.iter().zip(&body.boundary.parameters) {roots.add(id,&formal.ty);}
             roots.parameters=roots.axes.len();
             let mut row=match entry {
-                Some(CallableHistoryEntry(row)) if row.len()==roots.parameters=>row,
+                Some(CallableHistoryEntry(IntegerInputs(mut rows))) if rows.len()==1&&rows[0].len()==roots.parameters=>rows.pop()?,
                 Some(_)=>return None,
                 None=>roots.axes.iter().map(|(_,ty)| ordinary_parameter_set(ty,false).map(Rc::new))
                     .collect::<Option<IntegerRow>>()?,
@@ -79,7 +79,9 @@ impl<'a> Machine<'a> {
         }
         if !body.checker_returns_unit() {
             let [result] = body.boundary.results.as_slice() else { return None; };
-            let CallableHistoryEntry(mut row) = entry?;
+            let CallableHistoryEntry(IntegerInputs(mut rows))=entry?;
+            if rows.len()!=1 {return None;}
+            let mut row=rows.pop()?;
             let pair_order=symbolic && super::super::checker_project::closed_pure_pair_order_scalar(body);
             if row.symbolic_order() && row.len()==2 && !pair_order {return None;}
             if pair_order {row.allow_wide_order=true;}
@@ -127,11 +129,12 @@ impl<'a> Machine<'a> {
             if !matches!(formal.ty, ScalarType::F32 | ScalarType::F64) { roots.add(id, &formal.ty); }
         }
         roots.parameters = roots.axes.len();
-        let mut row = match entry {
-            Some(CallableHistoryEntry(row)) if row.len() == roots.parameters && row.iter().all(|d| !d.is_empty()) => row,
+        let mut entry = match entry {
+            Some(CallableHistoryEntry(rows)) if !rows.0.is_empty() && rows.0.iter().all(|row|row.len()==roots.parameters&&row.iter().all(|d|!d.is_empty()))=>rows,
             Some(_) => return None,
-            None => roots.axes.iter().map(|(_, ty)| ordinary_parameter_set(ty, body.checker_has_authored_match_history()).map(Rc::new)).collect::<Option<IntegerRow>>()?,
+            None=>IntegerInputs(vec![roots.axes.iter().map(|(_,ty)|ordinary_parameter_set(ty,body.checker_has_authored_match_history()).map(Rc::new)).collect::<Option<IntegerRow>>()?]),
         };
+        for row in &mut entry.0 {
         if row.symbolic_order() && !body.assignments.is_empty() {return None;}
         if additive { row.additive_parameter_count = roots.parameters; }
         if symbolic && body.assignments.is_empty() && roots.parameters>1
@@ -140,7 +143,7 @@ impl<'a> Machine<'a> {
             row.allow_wide_order=true;
             roots.ordinary_comparison_work.get_or_insert(0);
         }
-        let mut entry=IntegerInputs(vec![row]);
+        }
         if additive && super::super::checker_project::closed_ordinary_linear_writes(body)
         {
             roots.prepare_original_parameter_places(body,&mut entry)?;
@@ -245,12 +248,12 @@ pub(in super::super) fn drive_finite_history<'p>(
                 .then(||Rc::new(IntegerSet::singleton(value)))
         }).collect::<Option<_>>()?;
         exact.reached.push(root);
-        Some(CallableHistoryEntry(IntegerRow::new(cells)))
+        Some(CallableHistoryEntry(IntegerInputs(vec![IntegerRow::new(cells)])))
     } else if let Some((storage, _)) = actual_storage.as_ref() {
         if !body.boundary.parameters.is_empty() || !body.checker_returns_unit() { return None; }
         let mut row = IntegerRow::new(Vec::new());
         row.storage = Some(Rc::clone(storage));
-        Some(CallableHistoryEntry(row))
+        Some(CallableHistoryEntry(IntegerInputs(vec![row])))
     } else { None };
     let mut machine = if discard_root_scalar {
         let [result] = body.boundary.results.as_slice() else { return None; };
@@ -334,7 +337,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                         pending.row+=1;
                         if let Some(exact)=&mut exact_group {exact.reached.push(provider);}
                         stack.push(Frame { target:provider, machine:Machine::enter(callee,&histories,
-                            Some(CallableHistoryEntry(entry)),actual_storage.is_none(),field_read,array_read,
+                            Some(CallableHistoryEntry(IntegerInputs(vec![entry]))),actual_storage.is_none(),field_read,array_read,
                             math_call,scalar_getter,provider_call)?, pending:None });
                         continue;
                     }
@@ -443,8 +446,10 @@ pub(in super::super) fn drive_finite_history<'p>(
                     _ => return None,
                 };
                 let caller_row = path.0.first()?;
-                entry.0.callable_history = caller_row.callable_history;
-                entry.0.storage = caller_row.storage.clone();
+                for row in &mut entry.0.0 {
+                    row.callable_history = caller_row.callable_history;
+                    row.storage = caller_row.storage.clone();
+                }
                 drop(tracker);
                 let child_body = body_of(child)?;
                 if is_unit && caller_row.has_projected_storage() {
@@ -452,7 +457,9 @@ pub(in super::super) fn drive_finite_history<'p>(
                     if ids.len() != signature.parameters.len().checked_sub(offset)? { return None; }
                     for (slot,value) in floats {
                         if signature.parameters.get(slot)? != &ScalarType::F32 { return None; }
-                        entry.0.install_observed_float(ids.get(slot.checked_sub(offset)?)?.clone(), value)?;
+                        for row in &mut entry.0.0 {
+                            row.install_observed_float(ids.get(slot.checked_sub(offset)?)?.clone(), value)?;
+                        }
                     }
                 }
                 if !computed.is_empty() { pending.computed.push_back((pending.row,computed)); }
@@ -460,7 +467,8 @@ pub(in super::super) fn drive_finite_history<'p>(
                 if is_unit && provider_units.is_some_and(|units| units.contains(&child)) {
                     use super::super::checker_project::ObservedExactValue;
                     let ids=child_body.boundary.checker_parameter_bindings.as_ref()?;
-                    let mut integer=entry.0.cells.iter();
+                    let [row] = entry.0.0.as_mut_slice() else { return None; };
+                    let mut integer=row.cells.iter();
                     let args=ids.iter().zip(&signature.parameters).map(|(id,ty)| {
                         match ty {
                             ty if is_integer_type(ty) => {
@@ -468,12 +476,11 @@ pub(in super::super) fn drive_finite_history<'p>(
                                 super::super::typecheck::integer_literal_fits_type(value,ty)
                                     .then(|| ObservedExactValue::Integer(ty.clone(),value.clone()))
                             }
-                            ScalarType::F32=>Some(ObservedExactValue::F32(entry.0.read_observed_float(id)?)),
+                            ScalarType::F32=>Some(ObservedExactValue::F32(row.read_observed_float(id)?)),
                             _=>None,
                         }
                     }).collect::<Option<Vec<_>>>()?;
                     if integer.next().is_some() || ids.len()!=signature.parameters.len() { return None; }
-                    let row=&mut entry.0;
                     let node=row.callable_history;
                     let ordered_prefix=|| histories.borrow().steps(node);
                     let (None,trace,cost)=provider_call?(body,site,args,Rc::make_mut(row.storage.as_mut()?),Some(&ordered_prefix))?
@@ -807,8 +814,11 @@ fn project_grouped_parent(row:&IntegerRow, operands:&[Atom],
         });
     }
     let cost=Cell::new(0);
-    let mut child=ProjectedUnitHistory { operands:&operands_in_frame, row:&materialized }
-        .entry_with_orders(parameters,&cost,false)?.0;
+    let CallableHistoryEntry(IntegerInputs(mut rows))=
+        ProjectedUnitHistory { operands:&operands_in_frame, row:&materialized }
+            .entry_with_orders(parameters,&cost,false)?;
+    if rows.len()!=1 {return None;}
+    let mut child=rows.pop()?;
     charge_call_work(work,cost.get())?;
     child.callable_history=row.callable_history;
     if row.symbolic_order() {

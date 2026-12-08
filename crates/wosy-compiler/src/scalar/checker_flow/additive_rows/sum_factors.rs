@@ -391,23 +391,37 @@ fn attach(row: &mut IntegerRow, fact: Fact, work: &mut usize) -> Option<bool> {
 }
 
 pub(in super::super) fn project_to_formals(
-    source: &IntegerRow, child: &mut IntegerRow, aliases: &HashMap<usize,usize>, work: &mut usize,
-) -> Option<()> {
-    let Some(facts) = &source.additive_sum_facts else { return Some(()); };
+    source: &IntegerRow, mut child: IntegerRow, aliases: &HashMap<usize,usize>, work: &mut usize,
+) -> Option<Vec<IntegerRow>> {
+    let Some(facts) = &source.additive_sum_facts else { return Some(vec![child]); };
     child.additive_parameter_count = child.len();
     let (_,regions)=crossing_parts::separate(facts,work)?;
     let mut transferred=HashSet::new();
+    let mut children=vec![child];
     for region in regions {
         let indices=region.indices();
         let any=indices.iter().any(|&index|facts[index].basis.iter().any(|(axis,_)|aliases.contains_key(axis)));
         let all=indices.iter().all(|&index|facts[index].basis.iter().all(|(axis,_)|aliases.contains_key(axis)));
         if !any || all {continue;}
         if let Some(projected)=region.project_two_visible_groups(source,facts,aliases,work)? {
-            for fact in projected {
-                let slots=fact.basis.iter().map(|&(axis,sign)|
-                    aliases.get(&axis).map(|&slot|(child.canonical_axis(slot),sign))).collect::<Option<Vec<_>>>()?;
-                if !attach(child,canonical_fact(slots,fact.domain.as_ref().clone())?,work)? {return None;}
+            let mut states=Vec::new();
+            for prior in children {
+                for alternative in &projected {
+                    charge_call_work(work,prior.len().saturating_add(alternative.len()))?;
+                    let mut next=prior.clone();
+                    let mut feasible=true;
+                    for fact in alternative {
+                        let slots=fact.basis.iter().map(|&(axis,sign)|
+                            aliases.get(&axis).map(|&slot|(next.canonical_axis(slot),sign))).collect::<Option<Vec<_>>>()?;
+                        if !attach(&mut next,canonical_fact(slots,fact.domain.as_ref().clone())?,work)? {
+                            feasible=false;
+                            break;
+                        }
+                    }
+                    if feasible {states.push(next);}
+                }
             }
+            children=states;
             transferred.extend(indices);
             continue;
         }
@@ -416,7 +430,7 @@ pub(in super::super) fn project_to_formals(
         let mut omitted=Vec::new();
         for (axis,sign) in selected {
             if let Some(&formal)=aliases.get(&axis) {
-                retained.push((child.canonical_axis(formal),sign));
+                retained.push((children.first()?.canonical_axis(formal),sign));
             } else {omitted.push((axis,sign));}
         }
         // A single complete aggregate group is projected exactly from
@@ -425,7 +439,8 @@ pub(in super::super) fn project_to_formals(
         let outside=components(source,&omitted,work)?;
         let permitted=suffix(&outside,work)?.into_iter().next()?;
         let allowed=add_domains(&domain,&permitted.affine_unit(true,&BigInt::default(),false),work)?;
-        if !attach(child,canonical_fact(retained,allowed)?,work)? {return None;}
+        let fact=canonical_fact(retained,allowed)?;
+        for child in &mut children {if !attach(child,fact.clone(),work)? {return None;}}
         transferred.extend(indices);
     }
     for (index,fact) in facts.iter().enumerate() {
@@ -433,7 +448,7 @@ pub(in super::super) fn project_to_formals(
         let mut basis=Vec::new();
         for &(axis, sign) in fact.basis.iter() {
             if let Some(&formal) = aliases.get(&axis) {
-                basis.push((child.canonical_axis(formal), sign));
+                basis.push((children.first()?.canonical_axis(formal), sign));
             }
         }
         if basis.is_empty() { continue; }
@@ -451,11 +466,11 @@ pub(in super::super) fn project_to_formals(
             add_domains(&fact.domain,&range.affine_unit(true,&BigInt::default(),false),work)?
         };
         let relation = canonical_fact(basis, domain)?;
-        if !attach(child, relation, work)? { return None; }
+        for child in &mut children { if !attach(child,relation.clone(),work)? {return None;} }
     }
-    let Some(projected)=close(child.clone(),work)? else { return None; };
-    *child=projected;
-    Some(())
+    let mut output=Vec::new();
+    for child in children { if let Some(exact)=close(child,work)? { output.push(exact); } }
+    (!output.is_empty()).then_some(output)
 }
 
 pub(in super::super) fn merge_returned(
