@@ -25781,9 +25781,72 @@ index df53c57..61a0339 100644
  #[derive(Debug)]
  pub(super) enum BuildRequestRejection {
      Version,
+diff --git a/crates/wosy-daemon/src/canonical_check_queries.rs b/crates/wosy-daemon/src/canonical_check_queries.rs
+index a05f946..28d65d5 100644
+--- a/crates/wosy-daemon/src/canonical_check_queries.rs
++++ b/crates/wosy-daemon/src/canonical_check_queries.rs
+@@ -126,7 +126,7 @@ impl SourceStorageWorker {
+     pub async fn load_canonical_check_query(
+         &self, query: CanonicalCheckQuery,
+     ) -> Result<Option<CanonicalCheckQueryResult>> {
+-        let slot = self.try_slot()?;
++        let slot = self.foreground_slot(None).await?;
+         self.spawn_reserved(slot, move |store| store.canonical_check_query(&query)).await?
+     }
+ 
+@@ -145,7 +145,7 @@ impl SourceStorageWorker {
+         let fact_id = fact.map(|value| value.node(query.epoch)
+             .map(|record| Node::id(&record.encode()))
+             .ok_or("invalid typed scalar observation")).transpose()?;
+-        let slot = self.try_slot()?;
++        let slot = self.foreground_slot(None).await?;
+         let node = self.spawn_reserved_query(slot, None, move |worker| async move {
+             publish(QueryPhases::new(&worker.store, Some(&worker), None), query, proof, fact).await
+         }).await??;
+@@ -210,6 +210,40 @@ mod tests {
+     use super::*;
+     use std::sync::atomic::{AtomicUsize, Ordering};
+ 
++    #[tokio::test]
++    async fn foreground_check_waits_for_a_busy_storage_slot_then_restores_exact_proof() -> Result<()> {
++        let root = std::env::temp_dir().join(format!("wosy-check-admission-{}", std::process::id()));
++        std::fs::create_dir(&root)?;
++        struct Scratch(std::path::PathBuf);
++        impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
++        let scratch = Scratch(root);
++        let store = std::sync::Arc::new(SourceStore::open(&scratch.0, 1 << 20)?);
++        let one = std::num::NonZeroUsize::MIN;
++        let worker = SourceStorageWorker::new(store.clone(), tokio::runtime::Handle::current(), one, one, one)?;
++        let first = CanonicalCheckQuery { epoch: NodeId([11; 32]), input: NodeId([41; 32]), dependencies: vec![] };
++        let held = worker.try_slot()?;
++        {
++            let save = worker.save_canonical_check_query(first.clone(), b"semantic result".to_vec());
++            tokio::pin!(save);
++            tokio::select! {
++                biased;
++                early = &mut save => panic!("foreground proof publication did not wait: {early:?}"),
++                _ = tokio::task::yield_now() => {},
++            }
++            drop(held);
++            let proof = save.await?;
++            let restored = worker.load_canonical_check_query(first).await?.ok_or("missing proof result")?;
++            assert_eq!((restored.node, restored.proof), (proof, b"semantic result".to_vec()));
++        }
++        let held = worker.try_slot()?;
++        let cutoff = std::time::Instant::now();
++        assert!(worker.foreground_slot(Some(cutoff)).await.is_err());
++        drop(held);
++        assert!(worker.try_slot().is_ok(), "timed-out contender did not consume a slot");
++        drop(worker);
++        std::sync::Arc::into_inner(store).ok_or("storage holder did not release")?.close().await
++    }
++
+     #[tokio::test]
+     async fn immutable_query_results_share_only_equal_typed_support() -> Result<()> {
+         static NEXT: AtomicUsize = AtomicUsize::new(0);
 diff --git b/crates/wosy-daemon/src/canonical_check_selection.rs b/crates/wosy-daemon/src/canonical_check_selection.rs
 new file mode 100644
-index 0000000..9e3baf5
+index 0000000..977d13d
 --- /dev/null
 +++ b/crates/wosy-daemon/src/canonical_check_selection.rs
 @@ -0,0 +1,127 @@
@@ -25845,7 +25908,7 @@ index 0000000..9e3baf5
 +    pub async fn retain_canonical_check_selection(
 +        &self, basis: SelectionBasis, files: Vec<NodeId>, checks: Vec<NodeId>,
 +    ) -> Result<NodeId> {
-+        let slot = self.try_slot()?;
++        let slot = self.foreground_slot(None).await?;
 +        self.spawn_reserved_query(slot, None, move |worker| async move {
 +            let phases = QueryPhases::new(&worker.store, Some(&worker), None);
 +            let index = basis.index()?;
@@ -26099,7 +26162,7 @@ index 0000000..6a6a2af
 +}
 diff --git b/crates/wosy-daemon/src/command_snapshot.rs b/crates/wosy-daemon/src/command_snapshot.rs
 new file mode 100644
-index 0000000..a66e4e2
+index 0000000..771b931
 --- /dev/null
 +++ b/crates/wosy-daemon/src/command_snapshot.rs
 @@ -0,0 +1,560 @@
@@ -26629,10 +26692,10 @@ index 0000000..a66e4e2
 +    ) -> Result<Option<SemanticSnapshotRoot>> {
 +        let cutoff = std::time::Instant::now().checked_add(lifetime).ok_or("invalid command composition deadline")?;
 +        let selected = BuildSourceSelection { project: scope.project.clone(), target: scope.target.clone(), root: scope.authored };
-+        let slot = self.try_slot()?;
++        let slot = self.foreground_slot(Some(cutoff)).await?;
 +        let Some(lease) = self.spawn_reserved(slot, move |store| store.lease_check_source_until(selected, cutoff)).await??
 +            else { return Ok(None); };
-+        let slot = self.try_slot()?;
++        let slot = self.foreground_slot(Some(cutoff)).await?;
 +        let Some(staged) = self.spawn_reserved(slot, move |store| store.stage_compatible_command_roots(
 +            Arc::new(lease), scope, build, check)).await?? else { return Ok(None); };
 +        tokio::time::timeout_at(tokio::time::Instant::from_std(cutoff), staged.publish()).await?
@@ -26653,11 +26716,11 @@ index 0000000..a66e4e2
 +    ) -> Result<Option<SemanticSnapshotRoot>> {
 +        let cutoff = std::time::Instant::now().checked_add(lifetime).ok_or("invalid Check retention cutoff")?;
 +        let selected = BuildSourceSelection { project: scope.project.clone(), target: scope.target.clone(), root: scope.authored };
-+        let slot = self.try_slot()?;
++        let slot = self.foreground_slot(Some(cutoff)).await?;
 +        let Some(lease) = self.spawn_reserved(slot, move |store| store.lease_check_source_until(selected, cutoff)).await??
 +            else { return Ok(None); };
 +        let lease = Arc::new(lease);
-+        let slot = self.try_slot()?;
++        let slot = self.foreground_slot(Some(cutoff)).await?;
 +        let Some(staged) = self.spawn_reserved(slot, move |store| store.stage_authenticated_check_root(lease, scope, receipt, typed)).await??
 +            else { return Ok(None); };
 +        tokio::time::timeout_at(tokio::time::Instant::from_std(cutoff), staged.publish()).await?
@@ -31101,7 +31164,7 @@ index 0000000..33673a0
 +    Ok(())
 +}
 diff --git a/crates/wosy-daemon/src/storage_worker.rs b/crates/wosy-daemon/src/storage_worker.rs
-index ca07e31..f0073db 100644
+index ca07e31..020d9a7 100644
 --- a/crates/wosy-daemon/src/storage_worker.rs
 +++ b/crates/wosy-daemon/src/storage_worker.rs
 @@ -55,6 +55,15 @@ pub struct SourceStorageWorker {
@@ -31120,6 +31183,26 @@ index ca07e31..f0073db 100644
      #[cfg(target_os = "linux")]
      pub(super) fn owned_source_store(&self) -> &SourceStore { self.store.as_ref() }
  
+@@ -100,6 +109,19 @@ impl SourceStorageWorker {
+         Arc::clone(&self.slots).try_acquire_owned().map_err(|_| StorageAdmissionError::Busy)
+     }
+ 
++    /// Normal compiler requests already own a bounded admitted session.
++    /// Waiting here applies backpressure to that session's one outstanding
++    /// query; it cannot accumulate the request's remaining compiler work.
++    /// Explicit speculative/framed probes still use their refusal contract.
++    pub(super) async fn foreground_slot(&self, cutoff: Option<Instant>) -> Result<OwnedSemaphorePermit> {
++        let admission = Arc::clone(&self.slots).acquire_owned();
++        let slot = match cutoff {
++            Some(cutoff) => tokio::time::timeout_at(tokio::time::Instant::from_std(cutoff), admission).await?,
++            None => admission.await,
++        };
++        slot.map_err(|_| StorageAdmissionError::Busy.into())
++    }
++
+     pub(super) fn spawn_reserved<T: Send + 'static>(
+         &self, slot: OwnedSemaphorePermit, job: impl FnOnce(&SourceStore) -> T + Send + 'static,
+     ) -> JoinHandle<T> {
 diff --git b/crates/wosy-daemon/src/typed_fragment_receipts.rs b/crates/wosy-daemon/src/typed_fragment_receipts.rs
 new file mode 100644
 index 0000000..6f84ce2

@@ -356,3 +356,9 @@ image. The daemon and client now reuse a bounded BLAKE3 receipt for the same
 already-open, unchanged Linux executable, avoiding repeated full-image
 reads within the lifetime of that process. The exact test checks rehashing
 after editing or replacing the file and preservation of the open-file offset.
+
+An admitted ordinary Check waits for its current proof read or publication
+slot rather than failing simply because another project is using storage.
+Each session can have only one outstanding compiler-owner request, and final
+snapshot publication keeps its existing deadline. The capacity contract of
+speculative Build probes is unchanged.
