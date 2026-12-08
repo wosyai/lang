@@ -15738,24 +15738,27 @@ fn run_configured_ordered_check<const LOCAL_CATALOGS: bool>(
             return run_closed_without_named_proofs(&owner, scope, startup_count),
         PreparedConfiguredCheck::Mixed { owner, ordinary_source, headers, startup_count, configured_root } =>
             return run_mixed_scalar_contextual(&owner, &ordinary_source, headers, startup_count, scope, configured_root),
-        PreparedConfiguredCheck::Contextual { owner, effects, startup_count } => {
-            let mut report = run_contextual_check(&owner, effects, startup_count, scope, false)?;
-            let mut rest = ordered_contextual_diagnostics(report.contextual_proofs)?.into_iter();
-            let contextual_diagnostic = rest.next();
-            if contextual_diagnostic.is_some() {
-                // Preserve the existing contextual diagnostic priority over buffered ordinary directives.
-                report.directives.clear();
-            }
-            return Ok(MainFlowProofReceipt {
-                mixed_context_after_scalar: None,
-                active: report.active, directives: report.directives, diagnostics: Vec::new(), contextual_diagnostic,
-                additional_contextual_diagnostics: rest.collect(), pointer_effect_diagnostic: None, aggregate_diagnostics: Vec::new(),
-                symbolic_diagnostic: None, additional_symbolic_diagnostics: Vec::new(), entry_evidence: None,
-            });
-        }
+        PreparedConfiguredCheck::Contextual { owner, effects, startup_count } =>
+            return contextual_ordered_receipt(run_contextual_check(&owner, effects, startup_count, scope, false)?),
         PreparedConfiguredCheck::Named { owner, startup_count } => (owner, startup_count),
     };
     run_named_configured_check::<LOCAL_CATALOGS>(&prepared, scope, startup_count)
+}
+
+#[cfg(feature = "internal-checker")]
+fn contextual_ordered_receipt(mut report:PreparedOrderedRun<ProofFreeOrderedEvidence>)->Result<MainFlowProofReceipt,ProjectCheck> {
+    let mut rest = ordered_contextual_diagnostics(report.contextual_proofs)?.into_iter();
+    let contextual_diagnostic = rest.next();
+    if contextual_diagnostic.is_some() {
+        // Preserve the existing contextual diagnostic priority over buffered ordinary directives.
+        report.directives.clear();
+    }
+    Ok(MainFlowProofReceipt {
+        mixed_context_after_scalar: None,
+        active: report.active, directives: report.directives, diagnostics: Vec::new(), contextual_diagnostic,
+        additional_contextual_diagnostics: rest.collect(), pointer_effect_diagnostic: None, aggregate_diagnostics: Vec::new(),
+        symbolic_diagnostic: None, additional_symbolic_diagnostics: Vec::new(), entry_evidence: None,
+    })
 }
 
 #[cfg(feature = "internal-checker")]
@@ -19971,6 +19974,19 @@ fn run_private_contextual_startup(
     let region = calls.initialization_region(root_ordinal).ok_or(ProjectCheck::MissingRootOccurrences)?;
     let ModuleInitializationDetail::Occurrences(topology) = &region.detail
         else { return Err(ProjectCheck::MissingRootOccurrences); };
+    if cap.is_some() && topology.call_targets.is_empty()
+        && !package_obligation_roots(prepared,scope,startup_count,root)?.0
+        && (0..startup_count).all(|ordinal|calls.initialization_region(ordinal).is_some_and(|region|
+            matches!(&region.detail,ModuleInitializationDetail::Occurrences(topology) if topology.call_targets.is_empty())))
+    {
+        // The same dormant-proof verifier is used after a closed census;
+        // there is no ordinary authored path to run and then truncate.
+        let report=run_contextual_check(prepared,effects,startup_count,scope,false)?;
+        if !report.directives.is_empty() {return Err(ProjectCheck::Unsupported);}
+        let receipt=contextual_ordered_receipt(report)?;
+        let end=receipt.contextual_diagnostic.is_none().then_some(StartupAuthoredCompletion::Exhausted);
+        return Ok((receipt,end));
+    }
     let mut startup = topology.call_targets.iter();
     let Some((&root_site, ModuleInitializationCallTarget::Direct {
         declaration, concrete: ConcreteCallSelection::Declaration,
