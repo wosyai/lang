@@ -1,5 +1,5 @@
 %%start
-data = namespace local "data.w";
+data = namespace dynamic_element_fixture "src/data.w";
 u64 count = 2;
 data.Record[count] rows;
 data.Record payload = { .answer = 42 };
