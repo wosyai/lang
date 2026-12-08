@@ -1844,6 +1844,7 @@ pub(super) fn assignment_type_in_module(
                 module,
                 modules,
                 diagnostics,
+                unsafe_context,
                 overloads,
                 inference,
             )
@@ -1999,6 +2000,7 @@ fn assignment_target_type_in_module(
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
     diagnostics: &mut Vec<super::Diagnostic>,
+    unsafe_context: bool,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> Option<ScalarType> {
@@ -2070,6 +2072,7 @@ fn assignment_target_type_in_module(
             module,
             modules,
             diagnostics,
+            unsafe_context,
             overloads,
             inference,
         )),
@@ -4496,7 +4499,7 @@ fn check_expression_type_in_module(
             inference,
         ),
         ScalarExpression::IndexedRead { place, .. } => projected_path_type_in_module(
-            ProjectedAccess::Read, place,
+            ProjectedAccess::read(unsafe_context), place,
             scope,
             module,
             modules,
@@ -4505,7 +4508,7 @@ fn check_expression_type_in_module(
             inference,
         ),
         ScalarExpression::IndexedCall { place, arguments, span } => {
-            let callable = projected_path_type_in_module(ProjectedAccess::Read, place, scope, module, modules, diagnostics, overloads, inference);
+            let callable = projected_path_type_in_module(ProjectedAccess::read(unsafe_context), place, scope, module, modules, diagnostics, overloads, inference);
             inference.record_place_type(place, &callable);
             validate_indexed_callable_arguments(
                 expression, &callable, arguments, *span, scope, visible_names, folded_names,
@@ -6317,7 +6320,7 @@ fn is_supported_checked_address_place(place: &ScalarPlace) -> bool {
     match place {
         ScalarPlace::Name { .. } => true,
         ScalarPlace::Field { base, .. } => matches!(base.as_ref(), ScalarPlace::Name { .. }),
-        ScalarPlace::Dereference { .. } => true,
+        ScalarPlace::Dereference { raw_explicit, .. } => !*raw_explicit,
         ScalarPlace::Index { base, .. } => is_supported_checked_address_place(base),
     }
 }
@@ -6521,6 +6524,7 @@ fn writable_place_type(
     scope: &BTreeMap<String, ScalarType>,
     program: &ScalarProgramTyping<'_>,
     diagnostics: &mut Vec<super::Diagnostic>,
+    unsafe_context: bool,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
@@ -6545,7 +6549,7 @@ fn writable_place_type(
         ));
         return ScalarType::Error;
     }
-    let ty = projected_path_type(ProjectedAccess::Write, place, scope, program, diagnostics, overloads, inference);
+    let ty = projected_path_type(ProjectedAccess::write(unsafe_context), place, scope, program, diagnostics, overloads, inference);
     ty
 }
 
@@ -6556,6 +6560,7 @@ fn writable_place_type_in_module(
     module: &ScalarModuleTyping<'_>,
     modules: &[ScalarModuleTyping<'_>],
     diagnostics: &mut Vec<super::Diagnostic>,
+    unsafe_context: bool,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
@@ -6582,7 +6587,7 @@ fn writable_place_type_in_module(
         return ScalarType::Error;
     }
     let ty = projected_path_type_in_module(
-        ProjectedAccess::Write, place,
+        ProjectedAccess::write(unsafe_context), place,
         scope,
         module,
         modules,
@@ -6613,6 +6618,7 @@ fn writable_place_contains_raw_dereference(
                 inference,
             )
         }
+        ScalarPlace::Dereference { raw_explicit: true, .. } => false,
         ScalarPlace::Dereference { pointer, .. } => inference.probe_raw_dereference(|inference| {
             expression_type(
                 pointer,
@@ -6651,6 +6657,7 @@ fn writable_place_contains_raw_dereference_in_module(
                 inference,
             )
         }
+        ScalarPlace::Dereference { raw_explicit: true, .. } => false,
         ScalarPlace::Dereference { pointer, .. } => inference.probe_raw_dereference(|inference| {
             expression_type_in_module(
                 pointer,
@@ -6669,7 +6676,15 @@ fn writable_place_contains_raw_dereference_in_module(
 }
 
 #[derive(Clone, Copy)]
-enum ProjectedAccess { Read, Write }
+struct ProjectedAccess {
+    writable: bool,
+    unsafe_context: bool,
+}
+
+impl ProjectedAccess {
+    fn read(unsafe_context: bool) -> Self { Self { writable: false, unsafe_context } }
+    fn write(unsafe_context: bool) -> Self { Self { writable: true, unsafe_context } }
+}
 
 fn projected_path_type(
     access: ProjectedAccess,
@@ -6690,26 +6705,31 @@ fn projected_path_type(
             inference,
             false,
         ),
-        ScalarPlace::Dereference { pointer, span } => match expression_type(
+        ScalarPlace::Dereference { pointer, span, raw_explicit } => match expression_type(
             pointer,
             scope,
             &BTreeSet::new(),
             &BTreeMap::new(),
             program,
             diagnostics,
-            false,
+            access.unsafe_context,
             overloads,
             inference,
         ) {
+            ScalarType::RawPointer(inner) if *raw_explicit && access.unsafe_context => *inner,
+            ScalarType::RawPointer(_) if *raw_explicit => {
+                diagnostics.push(diagnostic(program, "B0012", "raw pointer dereference requires an unsafe block", *span));
+                ScalarType::Error
+            }
             ScalarType::CheckedReference {
                 mutability, inner,
-            } if matches!(access, ProjectedAccess::Read) || mutability == ScalarReferenceMutability::Mutable => *inner,
+            } if !*raw_explicit && (!access.writable || mutability == ScalarReferenceMutability::Mutable) => *inner,
             ScalarType::Error => ScalarType::Error,
             _ => {
                 diagnostics.push(diagnostic(
                     program,
                     "B0003",
-                    match access { ProjectedAccess::Read => "indexed dereference requires a checked reference", ProjectedAccess::Write => "assignment dereference requires a mutable checked reference" },
+                    if access.writable { "assignment dereference requires a mutable checked reference" } else { "indexed dereference requires a checked reference" },
                     *span,
                 ));
                 ScalarType::Error
@@ -6754,7 +6774,7 @@ fn projected_path_type(
                 &BTreeMap::new(),
                 program,
                 diagnostics,
-                false,
+                access.unsafe_context,
                 overloads,
                 inference,
             );
@@ -6768,6 +6788,11 @@ fn projected_path_type(
             match base_type {
                 ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } => {
                     *element
+                }
+                ScalarType::RawPointer(inner) if access.unsafe_context => *inner,
+                ScalarType::RawPointer(_) => {
+                    diagnostics.push(diagnostic(program, "B0012", "raw pointer indexing requires an unsafe block", *span));
+                    ScalarType::Error
                 }
                 ScalarType::Error => ScalarType::Error,
                 _ => {
@@ -6806,7 +6831,7 @@ fn check_namespace_place_in_module(
         diagnostics.push(unknown_member_diagnostic(module, *span, target.source));
         return Some(ScalarType::Error);
     };
-    if matches!(access, ProjectedAccess::Write) && is_const_binding_name(name) {
+    if access.writable && is_const_binding_name(name) {
         diagnostics.push(module_diagnostic(module, "B0007",
             "assignment targets a SCREAMING_SNAKE_CASE const binding", *span));
         return Some(ScalarType::Error);
@@ -6840,7 +6865,7 @@ fn projected_path_type_in_module(
             inference,
             false,
         ),
-        ScalarPlace::Dereference { pointer, span } => match expression_type_in_module(
+        ScalarPlace::Dereference { pointer, span, raw_explicit } => match expression_type_in_module(
             pointer,
             scope,
             &BTreeSet::new(),
@@ -6848,19 +6873,24 @@ fn projected_path_type_in_module(
             module,
             modules,
             diagnostics,
-            false,
+            access.unsafe_context,
             overloads,
             inference,
         ) {
+            ScalarType::RawPointer(inner) if *raw_explicit && access.unsafe_context => *inner,
+            ScalarType::RawPointer(_) if *raw_explicit => {
+                diagnostics.push(module_diagnostic(module, "B0012", "raw pointer dereference requires an unsafe block", *span));
+                ScalarType::Error
+            }
             ScalarType::CheckedReference {
                 mutability, inner,
-            } if matches!(access, ProjectedAccess::Read) || mutability == ScalarReferenceMutability::Mutable => *inner,
+            } if !*raw_explicit && (!access.writable || mutability == ScalarReferenceMutability::Mutable) => *inner,
             ScalarType::Error => ScalarType::Error,
             _ => {
                 diagnostics.push(module_diagnostic(
                     module,
                     "B0003",
-                    match access { ProjectedAccess::Read => "indexed dereference requires a checked reference", ProjectedAccess::Write => "assignment dereference requires a mutable checked reference" },
+                    if access.writable { "assignment dereference requires a mutable checked reference" } else { "indexed dereference requires a checked reference" },
                     *span,
                 ));
                 ScalarType::Error
@@ -6934,7 +6964,7 @@ fn projected_path_type_in_module(
                 module,
                 modules,
                 diagnostics,
-                false,
+                access.unsafe_context,
                 overloads,
                 inference,
             );
@@ -6948,6 +6978,11 @@ fn projected_path_type_in_module(
             match base_type {
                 ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } => {
                     *element
+                }
+                ScalarType::RawPointer(inner) if access.unsafe_context => *inner,
+                ScalarType::RawPointer(_) => {
+                    diagnostics.push(module_diagnostic(module, "B0012", "raw pointer indexing requires an unsafe block", *span));
+                    ScalarType::Error
                 }
                 ScalarType::Error => ScalarType::Error,
                 _ => {
@@ -7038,7 +7073,7 @@ fn check_place_type(
             };
             resolved_field.ty.clone()
         }
-        ScalarPlace::Dereference { pointer, span } => match expression_type(
+        ScalarPlace::Dereference { pointer, span, raw_explicit } => match expression_type(
             pointer,
             scope,
             &BTreeSet::new(),
@@ -7050,7 +7085,7 @@ fn check_place_type(
             inference,
         ) {
             ScalarType::RawPointer(inner) => *inner,
-            ScalarType::CheckedReference { inner, .. } if raw_address => *inner,
+            ScalarType::CheckedReference { inner, .. } if raw_address && !*raw_explicit => *inner,
             _ => {
                 diagnostics.push(diagnostic(
                     program,
@@ -7094,6 +7129,7 @@ fn check_place_type(
                 ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } => {
                     *element
                 }
+                ScalarType::RawPointer(inner) if raw_address => *inner,
                 ScalarType::Error => ScalarType::Error,
                 _ => {
                     diagnostics.push(diagnostic(
@@ -7143,7 +7179,7 @@ fn check_place_type_in_module(
     raw_address: bool,
 ) -> ScalarType {
     if let Some(ty) = check_namespace_place_in_module(
-        place, module, modules, diagnostics, inference, ProjectedAccess::Read,
+        place, module, modules, diagnostics, inference, ProjectedAccess::read(false),
     ) {
         return ty;
     }
@@ -7152,7 +7188,7 @@ fn check_place_type_in_module(
             diagnostics.push(module_diagnostic(module, "B0001", "unknown name", *span));
             ScalarType::Error
         }),
-        ScalarPlace::Dereference { pointer, span } => match expression_type_in_module(
+        ScalarPlace::Dereference { pointer, span, raw_explicit } => match expression_type_in_module(
             pointer,
             scope,
             &BTreeSet::new(),
@@ -7165,7 +7201,7 @@ fn check_place_type_in_module(
             inference,
         ) {
             ScalarType::RawPointer(inner) => *inner,
-            ScalarType::CheckedReference { inner, .. } if raw_address => *inner,
+            ScalarType::CheckedReference { inner, .. } if raw_address && !*raw_explicit => *inner,
             _ => {
                 diagnostics.push(module_diagnostic(
                     module,
@@ -7293,6 +7329,7 @@ fn check_place_type_in_module(
                 ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } => {
                     *element
                 }
+                ScalarType::RawPointer(inner) if raw_address => *inner,
                 ScalarType::Error => ScalarType::Error,
                 _ => {
                     diagnostics.push(module_diagnostic(
@@ -7311,6 +7348,7 @@ fn check_place_type_in_module(
 fn checked_dereference_target_type(
     pointer: &ScalarExpression,
     span: ByteSpan,
+    raw_explicit: bool,
     scope: &BTreeMap<String, ScalarType>,
     program: &ScalarProgramTyping<'_>,
     diagnostics: &mut Vec<super::Diagnostic>,
@@ -7329,7 +7367,7 @@ fn checked_dereference_target_type(
         overloads,
         inference,
     ) {
-        ScalarType::CheckedReference { inner, .. } => match inner.as_ref() {
+        ScalarType::CheckedReference { inner, .. } if !raw_explicit => match inner.as_ref() {
             ScalarType::Unit => {
                 diagnostics.push(diagnostic(
                     program,
@@ -7341,6 +7379,14 @@ fn checked_dereference_target_type(
             }
             _ => *inner,
         },
+        ScalarType::RawPointer(inner) if raw_explicit && unsafe_context => *inner,
+        ScalarType::RawPointer(_) if raw_explicit => {
+            diagnostics.push(diagnostic(
+                program, "B0012", "raw pointer dereference requires an unsafe block", span,
+            ));
+            ScalarType::Error
+        }
+        ScalarType::Error => ScalarType::Error,
         ScalarType::RawPointer(_) => {
             diagnostics.push(diagnostic(
                 program,
@@ -7373,9 +7419,10 @@ fn checked_dereference_type(
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
     let ty = match place {
-        ScalarPlace::Dereference { pointer, span } => checked_dereference_target_type(
+        ScalarPlace::Dereference { pointer, span, raw_explicit } => checked_dereference_target_type(
             pointer,
             *span,
+            *raw_explicit,
             scope,
             program,
             diagnostics,
@@ -7388,7 +7435,7 @@ fn checked_dereference_type(
             field,
             span: field_span,
         } => {
-            let ScalarPlace::Dereference { pointer, span } = base.as_ref() else {
+            let ScalarPlace::Dereference { pointer, span, raw_explicit } = base.as_ref() else {
                 diagnostics.push(diagnostic(
                     program,
                     "B0003",
@@ -7400,6 +7447,7 @@ fn checked_dereference_type(
             let base_type = checked_dereference_target_type(
                 pointer,
                 *span,
+                *raw_explicit,
                 scope,
                 program,
                 diagnostics,
@@ -7488,8 +7536,8 @@ fn checked_dereference_type_in_module(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
-    let (dereference, pointer, dereference_span, field) = match place {
-        ScalarPlace::Dereference { pointer, span } => (place, pointer, *span, None),
+    let (dereference, pointer, dereference_span, raw_explicit, field) = match place {
+        ScalarPlace::Dereference { pointer, span, raw_explicit } => (place, pointer, *span, *raw_explicit, None),
         ScalarPlace::Field {
             base,
             field,
@@ -7498,6 +7546,7 @@ fn checked_dereference_type_in_module(
             let ScalarPlace::Dereference {
                 pointer,
                 span: dereference_span,
+                raw_explicit,
             } = base.as_ref()
             else {
                 diagnostics.push(module_diagnostic(
@@ -7512,6 +7561,7 @@ fn checked_dereference_type_in_module(
                 base.as_ref(),
                 pointer,
                 *dereference_span,
+                *raw_explicit,
                 Some((field, *field_span)),
             )
         }
@@ -7546,7 +7596,7 @@ fn checked_dereference_type_in_module(
         overloads,
         inference,
     ) {
-        ScalarType::CheckedReference { inner, .. } => match inner.as_ref() {
+        ScalarType::CheckedReference { inner, .. } if !raw_explicit => match inner.as_ref() {
             ScalarType::Unit => {
                 diagnostics.push(module_diagnostic(
                     module,
@@ -7558,6 +7608,14 @@ fn checked_dereference_type_in_module(
             }
             _ => *inner,
         },
+        ScalarType::RawPointer(inner) if raw_explicit && unsafe_context => *inner,
+        ScalarType::RawPointer(_) if raw_explicit => {
+            diagnostics.push(module_diagnostic(
+                module, "B0012", "raw pointer dereference requires an unsafe block", dereference_span,
+            ));
+            ScalarType::Error
+        }
+        ScalarType::Error => ScalarType::Error,
         ScalarType::RawPointer(_) => {
             diagnostics.push(module_diagnostic(
                 module,
@@ -9179,7 +9237,7 @@ pub(super) fn assignment_type(
         .targets
         .iter()
         .map(|target| {
-            assignment_target_type(target, scope, program, diagnostics, overloads, inference)
+            assignment_target_type(target, scope, program, diagnostics, unsafe_context, overloads, inference)
         })
         .collect::<Vec<_>>();
     if let Some(compound) = &assignment.compound {
@@ -9343,6 +9401,7 @@ fn assignment_target_type(
     scope: &BTreeMap<String, ScalarType>,
     program: &ScalarProgramTyping<'_>,
     diagnostics: &mut Vec<super::Diagnostic>,
+    unsafe_context: bool,
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> Option<ScalarType> {
@@ -9368,6 +9427,7 @@ fn assignment_target_type(
             scope,
             program,
             diagnostics,
+            unsafe_context,
             overloads,
             inference,
         )),
@@ -9609,10 +9669,10 @@ fn check_expression_type(
             inference,
         ),
         ScalarExpression::IndexedRead { place, .. } => {
-            projected_path_type(ProjectedAccess::Read, place, scope, program, diagnostics, overloads, inference)
+            projected_path_type(ProjectedAccess::read(unsafe_context), place, scope, program, diagnostics, overloads, inference)
         }
         ScalarExpression::IndexedCall { place, arguments, span } => {
-            let callable = projected_path_type(ProjectedAccess::Read, place, scope, program, diagnostics, overloads, inference);
+            let callable = projected_path_type(ProjectedAccess::read(unsafe_context), place, scope, program, diagnostics, overloads, inference);
             inference.record_place_type(place, &callable);
             validate_indexed_callable_arguments(
                 expression, &callable, arguments, *span, scope, visible_names, folded_names,

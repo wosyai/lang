@@ -6055,7 +6055,7 @@ fn assignment_place_type<'ctx, 'module>(
             pointer_target_type(state, pointer, None)
         }
         crate::ScalarPlace::Index { base, .. } => match assignment_place_type(state, base)? {
-            ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } => {
+            ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } | ScalarType::RawPointer(element) => {
                 Some(*element)
             }
             _ => None,

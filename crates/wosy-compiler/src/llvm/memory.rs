@@ -463,7 +463,7 @@ pub(super) fn qualified_projected_place_type<'ctx>(
     }
     if let crate::ScalarPlace::Index { base, .. } = place {
         return Ok(match qualified_projected_place_type(state, base, project)? {
-            Some(ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. }) => Some(*element),
+            Some(ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } | ScalarType::RawPointer(element)) => Some(*element),
             _ => None,
         });
     }
@@ -518,6 +518,19 @@ pub(super) fn place_pointer<'ctx, 'module>(
             let base_pointer = place_pointer(context, state, base, project)?;
             let base_type = qualified_projected_place_type(state, base, project)?
                 .ok_or_else(|| "unknown LLVM indexed place type".to_owned())?;
+            if let ScalarType::RawPointer(element) = base_type {
+                let address = state.builder.build_load(
+                    context.ptr_type(AddressSpace::default()), base_pointer, "raw_index_base",
+                ).map_err(builder_error)?.into_pointer_value();
+                let offset = emit_place_index(context, state, index, project)?;
+                let offset = state.builder.build_int_cast_sign_flag(
+                    offset, pointer_integer_type(context, state.target_layout), false, "raw_index_offset",
+                ).map_err(builder_error)?;
+                let element = storage_type(context, &element, state.layouts, state.target_layout)?;
+                return unsafe {
+                    state.builder.build_gep(element, address, &[offset], "raw_index_address")
+                }.map_err(builder_error);
+            }
             if !matches!(
                 base_type,
                 ScalarType::Array { .. } | ScalarType::RuntimeArray { .. }

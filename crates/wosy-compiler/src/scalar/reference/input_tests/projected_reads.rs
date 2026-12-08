@@ -129,6 +129,7 @@ fn prepared_projected_reads_use_frozen_roots_places_and_pointers_on_both_routes_
                                     ..
                                 } if point.source_span.range == span => {
                                     *place = ScalarPlace::Dereference {
+                                        raw_explicit: false,
                                         pointer: pointer.clone(),
                                         span,
                                     };
@@ -141,6 +142,7 @@ fn prepared_projected_reads_use_frozen_roots_places_and_pointers_on_both_routes_
                                     place, candidates, ..
                                 } if point.source_span.range == span => {
                                     *place = ScalarPlace::Dereference {
+                                        raw_explicit: false,
                                         pointer: pointer.clone(),
                                         span,
                                     };

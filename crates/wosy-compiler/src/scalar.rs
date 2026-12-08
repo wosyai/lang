@@ -964,6 +964,7 @@ pub enum ScalarPlace {
     },
     Dereference {
         pointer: Box<ScalarExpression>,
+        raw_explicit: bool,
         span: ByteSpan,
     },
     Index {
@@ -5153,6 +5154,9 @@ fn derive_place(node: &CstNode) -> ScalarPlace {
             }
         }
         SyntaxKind::Dereference => ScalarPlace::Dereference {
+            raw_explicit: node.children_with_tokens().any(|element| {
+                matches!(element, NodeOrToken::Token(token) if token.text() == "*?")
+            }),
             pointer: Box::new(derive_expression(
                 &direct_nodes(node)
                     .into_iter()

@@ -3113,13 +3113,13 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     })
             }
             ScalarPlace::Index { base, span, .. } => match self.raw_indexed_move_type(base)? {
-                ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } => {
+                ScalarType::Array { element, .. } | ScalarType::RuntimeArray { element, .. } | ScalarType::RawPointer(element) => {
                     Ok(*element)
                 }
                 _ => Err(self
                     .missing_context(*span, ReferenceAnalysisErrorReason::MissingResolvedBinding)),
             },
-            ScalarPlace::Dereference { pointer, span } => {
+            ScalarPlace::Dereference { pointer, span, .. } => {
                 let pointer_type = match pointer.as_ref() {
                     ScalarExpression::Name { name, .. } => {
                         self.raw_indexed_move_type(&ScalarPlace::Name {

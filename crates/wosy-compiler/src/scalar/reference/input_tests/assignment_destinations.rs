@@ -640,6 +640,7 @@ fn grouped_projected_writes_consume_saved_previous_origins_including_empty_sets(
                 if through {
                     CfgPointKind::AssignThrough {
                         place: ScalarPlace::Dereference {
+                            raw_explicit: false,
                             pointer: Box::new(ScalarExpression::Name {
                                 name: "selector".into(),
                                 span: ByteSpan::new(58, 59),
