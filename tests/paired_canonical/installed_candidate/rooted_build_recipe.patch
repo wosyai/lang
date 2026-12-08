@@ -6497,10 +6497,10 @@ index 0000000..f9d3703
 +}
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..371d272
+index 0000000..6e093fc
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,2268 @@
+@@ -0,0 +1,2303 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -7018,6 +7018,34 @@ index 0000000..371d272
 +        fs::write(root.join("src/main.w"), "%%start\ni32 value = 3;\n%%end\n").unwrap();
 +        public_check(&root, &store, &worker, &runtime, [91;32]);
 +        assert_ne!(observe().0, before.0);
++        drop(worker);
++        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
++    }
++
++    #[test]
++    fn typed_check_reads_an_exact_acknowledged_source_while_build_holds_custody() {
++        use wosy_cli::{local_build_daemon::SourceStoreCustody, source_recovery::ClientSourceLimits, source_state::SqliteSourceState};
++        let fixture = super::local_daemon_socket::TestScratch::new().unwrap();
++        let root = fixture.path().join("project");
++        fs::create_dir(&root).unwrap();
++        wosy_project::packages::init_project(&root, &crate::compiler_references()).unwrap();
++        let entry = root.join("src/main.w");
++        fs::write(&entry, "%%start\ni32 value = 2;\n%%end\n").unwrap();
++        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
++        let store = Arc::new(runtime.block_on(async { SourceStore::open(&root.join("owner"), 2 << 20).unwrap() }));
++        let one = NonZeroUsize::MIN;
++        let worker = SourceStorageWorker::new(Arc::clone(&store), runtime.handle().clone(), one, one, one).unwrap();
++        public_check(&root, &store, &worker, &runtime, [92;32]);
++        let limits = ClientSourceLimits { nodes: 4096, encoded_bytes: 1 << 20 };
++        let original = fs::read(root.join(".wosy/client.sqlite")).unwrap();
++        let build = SourceStoreCustody::try_acquire(&root).unwrap().unwrap();
++        let (observer, exact) = SqliteSourceState::readonly_current_typed_check_source(&root,"app","dev",limits).unwrap().unwrap();
++        assert_eq!(exact.selection(), observer.capture_acknowledged_source("app").unwrap().unwrap().selection());
++        drop(observer);
++        assert_eq!(fs::read(root.join(".wosy/client.sqlite")).unwrap(),original);
++        fs::write(entry, "%%start\ni32 value = 3;\n%%end\n").unwrap();
++        assert!(SqliteSourceState::readonly_current_typed_check_source(&root,"app","dev",limits).unwrap().is_none());
++        drop(build);
 +        drop(worker);
 +        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
 +    }
@@ -7766,7 +7794,11 @@ index 0000000..371d272
 +        let proposal = state.replay("app", ReplaySource::Pending).unwrap().unwrap();
 +        runtime.block_on(store.publish(stage.root, &proposal.source.delta)).unwrap();
 +        assert!(state.acknowledge("app", stage.pending.unwrap()).unwrap());
-+        let selected = state.capture_acknowledged_source("app").unwrap().unwrap();
++        let build_custody = wosy_cli::local_build_daemon::SourceStoreCustody::try_acquire(root).unwrap().unwrap();
++        let before = fs::read(root.join(".wosy/client.sqlite")).unwrap();
++        let (mut read_state, selected) = SqliteSourceState::readonly_current_typed_check_source(
++            root, "app", "dev", ClientSourceLimits { nodes: 25_000, encoded_bytes: 16 << 20 },
++        ).unwrap().unwrap();
 +        let limits = wosy_daemon::BaseCstAdmissionLimits { records: 25_000, record_bytes: 16 << 20,
 +            graph_edges: 25_000, expanded_record_bytes: 16 << 20, cst_occurrences: 100_000,
 +            cst_depth: 512, authored_bytes: 1 << 20 };
@@ -7775,7 +7807,7 @@ index 0000000..371d272
 +            let session = worker.open_build_diagnostics(selected.selection().clone(), duration).await.unwrap().unwrap();
 +            session.retain_typed_inputs_for_configured_check("dev".into(), limits, 1 << 20, |offered| async {
 +                let observed = wosy_cli::typed_comptime_execution::execute_selected_typed_offer(
-+                    &mut state, &selected, offered, "dev", root, NodeId([14; 32]),
++                    &mut read_state, &selected, offered, "dev", root, NodeId([14; 32]),
 +                    ComptimeWatchLimits { entries: 32, files: 32, content_bytes: 1 << 20 },
 +                    1 << 20, 1 << 20, 1 << 20,
 +                    std::time::Instant::now().checked_add(duration),
@@ -7784,6 +7816,9 @@ index 0000000..371d272
 +                Ok(observed.terminals)
 +            }).await.unwrap().unwrap()
 +        });
++        drop(read_state);
++        assert_eq!(fs::read(root.join(".wosy/client.sqlite")).unwrap(), before);
++        drop(build_custody);
 +        let (configuration, manifest) = ProjectConfiguration::load_with_manifest(root).unwrap();
 +        let project = ProjectContext::from_manifest(root, "app", manifest.as_table()).unwrap();
 +        let layout = configuration.artifact_profile("app", "dev").unwrap().2.target_layout().unwrap();
@@ -11655,10 +11690,10 @@ index df9c9fd..091f432 100644
      })
 diff --git b/crates/wosy-cli/src/project_scripts.rs b/crates/wosy-cli/src/project_scripts.rs
 new file mode 100644
-index 0000000..1081ecc
+index 0000000..741150a
 --- /dev/null
 +++ b/crates/wosy-cli/src/project_scripts.rs
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,453 @@
 +//! Project scripts schedule the existing compiler commands, not a second pipeline.
 +use std::{
 +    collections::{BTreeMap, BTreeSet},
@@ -11686,6 +11721,7 @@ index 0000000..1081ecc
 +    id: String,
 +    argv: Vec<String>,
 +    after: Vec<usize>,
++    compiler_scope: Option<(String, String)>,
 +}
 +
 +fn scalar(table: &dyn TableLike, key: &str) -> Result<Option<String>> {
@@ -11811,6 +11847,10 @@ index 0000000..1081ecc
 +        let command = scalar(entry, "command")?.ok_or("script step command is missing")?;
 +        let profile = scalar(entry, "profile")?.map(|v|expand(v,&args)).transpose()?;
 +        let target = scalar(entry, "target")?.map(|v|expand(v,&args)).transpose()?;
++        let compiler_scope = matches!(command.as_str(), "build" | "check").then(|| (
++            target.clone().unwrap_or_else(|| default_target.into()),
++            profile.clone().unwrap_or_else(|| "dev".into()),
++        ));
 +        let mut argv = vec![command.clone()];
 +        let parameters = entry.get("params").map(|item| item.as_inline_table()
 +            .ok_or("script step params must be an inline table")).transpose()?;
@@ -11841,15 +11881,15 @@ index 0000000..1081ecc
 +            }
 +            _ => return Err(format!("unsupported compiler command {command} in step {id}")),
 +        }
-+        raw.push((id, argv, list(entry, "after")?));
++        raw.push((id, argv, list(entry, "after")?, compiler_scope));
 +    }
-+    let steps = raw.into_iter().map(|(id, argv, after)| {
++    let steps = raw.into_iter().map(|(id, argv, after, compiler_scope)| {
 +        let mut dependencies = BTreeSet::new();
 +        for prerequisite in after {
 +            let index = *positions.get(&prerequisite).ok_or_else(|| format!("step {id} depends on unknown step {prerequisite}"))?;
 +            if !dependencies.insert(index) { return Err(format!("step {id} repeats prerequisite {prerequisite}")); }
 +        }
-+        Ok(Step { id, argv, after: dependencies.into_iter().collect() })
++        Ok(Step { id, argv, after: dependencies.into_iter().collect(), compiler_scope })
 +    }).collect::<Result<Vec<_>>>()?;
 +    let mut done = BTreeSet::new();
 +    while done.len() < steps.len() {
@@ -11882,10 +11922,17 @@ index 0000000..1081ecc
 +    }
 +}
 +
-+fn execute<J: Job>(script: &Script, mut launch: impl FnMut(&Step) -> Result<J>) -> Vec<(State, Option<String>)> {
++fn execute<J: Job>(
++    script: &Script, mut prepare: impl FnMut(&[&Step]), mut launch: impl FnMut(&Step) -> Result<J>,
++) -> Vec<(State, Option<String>)> {
 +    let mut statuses = vec![(State::Pending, None); script.steps.len()];
 +    let mut jobs: Vec<Option<J>> = (0..script.steps.len()).map(|_|None).collect();
 +    while statuses.iter().any(|(status, _)| *status == State::Pending) {
++        let ready = script.steps.iter().enumerate().filter(|(index, step)| {
++            statuses[*index].0 == State::Pending && jobs[*index].is_none()
++                && step.after.iter().all(|dep| statuses[*dep].0 == State::Succeeded)
++        }).map(|(_, step)| step).collect::<Vec<_>>();
++        if !ready.is_empty() { prepare(&ready); }
 +        for (index, step) in script.steps.iter().enumerate() {
 +            if statuses[index].0 != State::Pending || jobs[index].is_some() { continue; }
 +            if step.after.iter().any(|dep| matches!(statuses[*dep].0, State::Failed | State::Skipped)) {
@@ -11953,6 +12000,35 @@ index 0000000..1081ecc
 +    Ok(results)
 +}
 +
++fn shared_script_sources<'a>(ready: &[&'a Step]) -> BTreeSet<(&'a str, &'a str)> {
++    let builds: BTreeSet<_> = ready.iter().filter(|step| step.argv[0] == "build")
++        .filter_map(|step| step.compiler_scope.as_ref().map(|scope|scope.0.as_str())).collect();
++    ready.iter().filter(|step| step.argv[0] == "check")
++        .filter_map(|step| step.compiler_scope.as_ref().map(|(target, profile)|(target.as_str(),profile.as_str())))
++        .filter(|(target,_)| builds.contains(target)).collect()
++}
++
++fn prepare_script_sources(root: &Path, ready: &[&Step]) {
++    #[cfg(any(feature = "installed-retained-owner", feature = "installed-cache-fixture"))]
++    {
++        if !crate::installed_main_flow::retained_owner_selected() { return; }
++        let shared = shared_script_sources(ready);
++        if shared.is_empty() { return; }
++        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return; };
++        runtime.block_on(async {
++            for (target, profile) in shared {
++                if wosy_project::SelectedComptimeTools::load(root, target, profile).is_ok_and(|tools|tools.is_some()) {
++                    // Common input preparation does not choose or compute either
++                    // terminal. The actual Check/Build still owns its diagnostics.
++                    let _ = crate::installed_main_flow::retained_builder_client::prepare_check_retention_source(root, target, profile).await;
++                }
++            }
++        });
++    }
++    #[cfg(not(any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
++    let _ = (root, ready);
++}
++
 +pub(super) fn run(argv: Vec<OsString>) -> Result<u8> {
 +    let args = argv.into_iter().map(|arg|arg.into_string().map_err(|_|"script arguments must be UTF-8".to_owned()))
 +        .collect::<Result<Vec<_>>>()?;
@@ -11964,7 +12040,7 @@ index 0000000..1081ecc
 +    let script = configure_script(manifest.raw(), name, rest, &default_target)?;
 +    let executable = std::env::current_exe().map_err(|error|error.to_string())?;
 +    let before = emitted(&root, &script.output)?;
-+    let outcomes = execute(&script, |step| {
++    let outcomes = execute(&script, |ready| prepare_script_sources(&root, ready), |step| {
 +        Command::new(&executable).args(&step.argv).current_dir(&root)
 +            .env(wosy_cli::SCRIPT_OUTPUT_DIR, &script.output)
 +            .env("WOSY_SCRIPT_SHOW_DIFF", if script.show_diff { "1" } else { "0" })
@@ -12057,12 +12133,16 @@ index 0000000..1081ecc
 +"#;
 +        let plan = configure_script(txt, "plan", &[], "app").unwrap();
 +        let events = Rc::new(RefCell::new(Vec::new()));
-+        let result = execute(&plan, |step| {
++        let result = execute(&plan, |ready| {
++            for (target, profile) in shared_script_sources(ready) {
++                events.borrow_mut().push(format!("shared:{target}:{profile}"));
++            }
++        }, |step| {
 +            events.borrow_mut().push(format!("start:{}",step.id));
 +            Ok(FakeJob { name: step.id.clone(), events: events.clone() })
 +        });
 +        assert_eq!(&*events.borrow(),
-+            &["start:build","start:failing","done:build","done:failing","start:successful","done:successful"]);
++            &["shared:app:dev","start:build","start:failing","done:build","done:failing","start:successful","done:successful"]);
 +        assert_eq!(result.iter().map(|entry|entry.0).collect::<Vec<_>>(),
 +            [State::Succeeded,State::Failed,State::Skipped,State::Succeeded]);
 +    }
@@ -12710,10 +12790,10 @@ index 0000000..3d7a8ce
 +}
 diff --git b/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..2e11fff
+index 0000000..0a575a7
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,579 @@
+@@ -0,0 +1,596 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -13077,7 +13157,7 @@ index 0000000..2e11fff
 +#[cfg(feature = "internal-checker")]
 +/// Use the same authored-only pipeline as Build; this does not start
 +/// resolution of any backend, compiler emitter or configured builder.
-+pub(super) async fn prepare_check_retention_source(root: &std::path::Path, target: &str, profile: &str)
++pub(crate) async fn prepare_check_retention_source(root: &std::path::Path, target: &str, profile: &str)
 +    -> Result<()> {
 +    use wosy_cli::{local_build_daemon::SourceStoreCustody, source_recovery::ClientSourceLimits};
 +    let Some(_custody) = SourceStoreCustody::try_acquire(root)? else { return Ok(()); };
@@ -13090,7 +13170,7 @@ index 0000000..2e11fff
 +    root: &std::path::Path, target: &str, profile: &str, overrides: &wosy_project::ComptimeOverrides,
 +) -> Result<Option<wosy_protocol::TypedCheckInputAuthority>> {
 +    use std::io::{Seek, SeekFrom};
-+    use wosy_cli::source_recovery::ClientSourceLimits;
++    use wosy_cli::{local_build_daemon::SourceStoreCustody, source_recovery::ClientSourceLimits};
 +    use wosy_project::packages::ComptimeWatchLimits;
 +    use crate::typed_comptime_delivery::{Scope, TypedCheckOutput};
 +    if wosy_project::SelectedComptimeTools::load(root, target, profile)?.is_none() {
@@ -13098,8 +13178,25 @@ index 0000000..2e11fff
 +    }
 +    let lifetime = Duration::from_secs(120);
 +    let deadline = std::time::Instant::now().checked_add(lifetime).ok_or("typed Check tool deadline overflow")?;
-+    let mut state = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })?;
-+    let (mut owner, source, mut sequence) = prepare_source(&mut state, root, target, profile, lifetime).await?;
++    let limits = ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX };
++    let (mut state, mut owner, source, mut sequence) =
++        if let Some(custody) = SourceStoreCustody::try_acquire(root)? {
++            let mut state = SqliteSourceState::open(root, limits)?;
++            let (owner, source, sequence) = prepare_source(&mut state, root, target, profile, lifetime).await?;
++            drop(state);
++            drop(custody);
++            let (readonly, current) = SqliteSourceState::readonly_current_typed_check_source(root, target, profile, limits)?
++                .ok_or("typed Check authored source changed after preparation")?;
++            if current.selection() != source.selection() || current.generation() != source.generation() {
++                return Err("typed Check authored source was superseded after preparation".into());
++            }
++            (readonly, owner, current, sequence)
++        } else {
++            let (readonly, source) = SqliteSourceState::readonly_current_typed_check_source(root, target, profile, limits)?
++                .ok_or("another compiler command has not acknowledged the exact typed Check source yet")?;
++            let digest = super::PACKAGED_OWNER_BLAKE3.ok_or("typed Check requires the installed companion")?;
++            (readonly, super::open_packaged_owner(digest)?, source, 0)
++        };
 +    let limit = wosy_protocol::CstExpansionBudget::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX);
 +    let (_, sites) = source.selected_typed_site_authority(&mut state, limit)?.ok_or("typed Check source was superseded")?;
 +    if sites.is_empty() { return Ok(None); }
@@ -14356,10 +14453,10 @@ index 08efbcc..e2e5843 100644
          current.delta.nodes.retain(|id, _| closure.nodes.contains(id));
          Ok(Self { current, files, usage: closure.usage(), limits })
 diff --git a/crates/wosy-cli/src/source_state/current_view.rs b/crates/wosy-cli/src/source_state/current_view.rs
-index dbdd1a0..405520a 100644
+index dbdd1a0..d47b5d0 100644
 --- a/crates/wosy-cli/src/source_state/current_view.rs
 +++ b/crates/wosy-cli/src/source_state/current_view.rs
-@@ -10,6 +10,132 @@ use std::{io::{self, Write}, path::Path};
+@@ -10,6 +10,145 @@ use std::{io::{self, Write}, path::Path};
  use wosy_protocol::{walk_cst, CstEvent, CstExpansionBudget, CstKindEncoding, FileEntry, Kind, NodeId};
  use wosy_syntax::{typed_comment_from_token, CstNode, SourceIdentity, SyntaxKind, TypedComment};
  
@@ -14478,6 +14575,19 @@ index dbdd1a0..405520a 100644
 +
 +    }
 +
++    /// Open the exact acknowledged source needed by an installed typed Check
++    /// without writing the client catalogue. A different source, dependency
++    /// resolution, target profile, or stale configuration is a genuine miss.
++    #[doc(hidden)]
++    pub fn readonly_current_typed_check_source(
++        project: &Path, target: &str, profile: &str, limits: ClientSourceLimits,
++    ) -> Result<Option<(Self, AcknowledgedSourceGeneration)>> {
++        let Some(mut state) = Self::readonly_source_store(project, limits)? else { return Ok(None); };
++        let Some(source) = state.capture_acknowledged_source(target)? else { return Ok(None); };
++        if !state.semantic_pin_source_is_live(&source, profile)? { return Ok(None); }
++        Ok(Some((state, source)))
++    }
++
 +    /// Observe an acknowledged selection without migrations, new stores or a
 +    /// writer reservation. The daemon independently leases the returned root.
 +    #[doc(hidden)]
@@ -14492,7 +14602,7 @@ index dbdd1a0..405520a 100644
  /// A local named pin and its authored entry view. Neither the bytes nor the
  /// pin returned here can confer compiler, replay, or daemon authority.
  pub struct PinnedEntryCst {
-@@ -49,6 +175,79 @@ impl AcknowledgedSourceGeneration {
+@@ -49,6 +188,79 @@ impl AcknowledgedSourceGeneration {
      pub fn entry_cst_current_json(
          &self, local: &mut SqliteSourceState, budget: CstExpansionBudget, json_bytes: usize,
      ) -> Result<Option<Vec<u8>>> {
@@ -14572,7 +14682,7 @@ index dbdd1a0..405520a 100644
          let selected = self.selection();
          if local.project.to_str() != Some(selected.project.as_str()) { return Ok(None); }
          let tx = local.db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-@@ -56,20 +255,22 @@ impl AcknowledgedSourceGeneration {
+@@ -56,20 +268,22 @@ impl AcknowledgedSourceGeneration {
          let entry = load_entry(&tx, &local.project, &selected.target, selected.root,
              SourceHeaderRead::Active, local.limits, budget, json_bytes)?;
          tx.commit()?;
@@ -14599,7 +14709,7 @@ index dbdd1a0..405520a 100644
          let mut encoded = BoundedJson { bytes: Vec::new(), limit: json_bytes };
          serde_json::to_writer_pretty(&mut encoded, &projected)?;
          encoded.write_all(b"\n")?;
-@@ -97,14 +298,13 @@ fn load_entry(
+@@ -97,14 +311,13 @@ fn load_entry(
      }
      let entry = entry.ok_or("persisted entry file is missing")?;
      let path = entry.metadata.source.path.as_path().to_str().ok_or("source path is not UTF-8")?;
@@ -14618,7 +14728,7 @@ index dbdd1a0..405520a 100644
  }
  
  fn read_authored_entry(
-@@ -187,3 +387,253 @@ impl Write for BoundedJson {
+@@ -187,3 +400,253 @@ impl Write for BoundedJson {
  
      fn flush(&mut self) -> io::Result<()> { Ok(()) }
  }

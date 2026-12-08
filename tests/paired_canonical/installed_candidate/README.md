@@ -437,3 +437,10 @@ received from the client. Reuse compares its compiler projection instead.
 An actual configured Check retained the exact authored root, source generation,
 and proved semantic snapshot after changing only its script's report directory;
 changing source code then produced a different authored root.
+
+For a script wave requesting both Build and a typed Check of the same target,
+the frontend prepares their common authored inputs without computing either
+terminal. Typed Check reads an acknowledged exact source while Build holds
+client write custody; changed live input is refused rather than substituted.
+A real declared WASI evaluator ran using that read-only cut, returned its
+verified value, and Check emitted the requested effect without a final Build.
