@@ -12183,7 +12183,7 @@ fn linked_checked_access_guards_keep_comparison_and_panic_without_parameter_spil
         let unit = context.void_type();
         module.add_function(super::CHECKED_NON_NULL, unit.fn_type(&[context.ptr_type(inkwell::AddressSpace::default()).into()], false), None);
         module.add_function(super::CHECKED_IN_EXTENT, unit.fn_type(&[context.i64_type().into(), context.i64_type().into()], false), None);
-        super::link_checked_access_stdlib(&context, &module, target).unwrap();
+        super::link_checked_access_stdlib(&context, &module, target, super::PartitionMetadata::ExternsOnly).unwrap();
         for (symbol, predicate) in [
             (super::CHECKED_NON_NULL, inkwell::IntPredicate::EQ),
             (super::CHECKED_IN_EXTENT, inkwell::IntPredicate::UGE),
