@@ -47,6 +47,7 @@ fn checked_tail_conditional_publishes_one_producer_with_ordered_outputs() {
             initial_points: Vec::new(),
             allocations: BTreeSet::new(),
             array_receiver_release_candidates: BTreeSet::new(),
+            unwritten_raw_bindings: BTreeSet::new(),
             specialized_policies: Vec::new(),
         },
     };
@@ -224,6 +225,7 @@ fn check_detached_tail_conditional(text: &str, check: impl Fn(&ScalarReferenceCf
                 initial_points: Vec::new(),
                 allocations: BTreeSet::new(),
                 array_receiver_release_candidates: BTreeSet::new(),
+                unwritten_raw_bindings: BTreeSet::new(),
                 specialized_policies: Vec::new(),
             },
         };

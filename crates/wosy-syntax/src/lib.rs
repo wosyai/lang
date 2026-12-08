@@ -928,8 +928,8 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::indexed_call => SyntaxKind::IndexedCall,
         Rule::binding_decl => SyntaxKind::BindingDecl,
         Rule::local_binding => SyntaxKind::LocalBinding,
-        Rule::allocation_binding => SyntaxKind::ReceiverList,
-        Rule::runtime_receiver => SyntaxKind::Receiver,
+        Rule::allocation_binding | Rule::raw_declaration_binding => SyntaxKind::ReceiverList,
+        Rule::runtime_receiver | Rule::raw_declaration_receiver => SyntaxKind::Receiver,
         Rule::allocator_qualifier => SyntaxKind::AllocatorQualifier,
         Rule::namespace_decl => SyntaxKind::NamespaceDecl,
         Rule::item => SyntaxKind::Item,
@@ -2130,6 +2130,19 @@ mod tests {
             .expect("exact qualifier of first field");
         assert_eq!(qualifier.text(), "$heap");
         assert!(fields[1].children().all(|child| child.kind() != SyntaxKind::AllocatorQualifier));
+    }
+
+    #[test]
+    fn raw_pointer_storage_declaration_does_not_contain_an_initializer() {
+        let text = "%%start\n*?u8 storage;\nunsafe { storage = core.alloc(1, 1, core.global_region()); };\n%%end";
+        let result = parse(identity(), text.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        assert_eq!(result.reconstruct(), text);
+        let binding = result.root.descendants()
+            .find(|node| node.kind() == SyntaxKind::BindingDecl)
+            .expect("authored declaration");
+        assert!(binding.descendants().any(|node| node.kind() == SyntaxKind::RawPointerType));
+        assert!(binding.descendants().all(|node| node.kind() != SyntaxKind::OutputList));
     }
 
     #[test]

@@ -187,6 +187,7 @@ fn projected_checked_return(independent_scalar_if: bool) -> ScalarFunction {
             initial_points: Vec::new(),
             allocations: BTreeSet::new(),
             array_receiver_release_candidates: BTreeSet::new(),
+            unwritten_raw_bindings: BTreeSet::new(),
             specialized_policies: Vec::new(),
         },
     }

@@ -488,6 +488,7 @@ pub(super) struct BindingOutputs {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum BindingInitialization {
+    UninitializedRaw,
     Outputs(BindingOutputs),
     Allocation {
         lengths: Vec<BindingAllocationLengthSlot>,

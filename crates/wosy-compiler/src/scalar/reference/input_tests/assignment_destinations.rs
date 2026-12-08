@@ -671,6 +671,7 @@ fn grouped_projected_writes_consume_saved_previous_origins_including_empty_sets(
                 initial_points: Vec::new(),
                 allocations: BTreeSet::new(),
                 array_receiver_release_candidates: BTreeSet::new(),
+                unwritten_raw_bindings: BTreeSet::new(),
                 specialized_policies: Vec::new(),
             };
             let mut per_write = grouped.clone();

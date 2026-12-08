@@ -678,6 +678,8 @@ pub struct ScalarReferenceCfg {
     // Codegen's exact result provenance distinguishes those from aliases.
     #[serde(default)]
     pub(crate) array_receiver_release_candidates: BTreeSet<ReferenceBindingId>,
+    #[serde(default)]
+    pub(crate) unwritten_raw_bindings: BTreeSet<ReferenceBindingId>,
     #[serde(skip)]
     pub specialized_policies: Vec<SpecializedCopyPolicy>,
     #[serde(skip)]
@@ -694,6 +696,7 @@ impl PartialEq for ScalarReferenceCfg {
             && self.initial_points == other.initial_points
             && self.allocations == other.allocations
             && self.array_receiver_release_candidates == other.array_receiver_release_candidates
+            && self.unwritten_raw_bindings == other.unwritten_raw_bindings
             && self.specialized_policies == other.specialized_policies
     }
 }
@@ -736,6 +739,7 @@ pub enum ReferenceAnalysisErrorReason {
     MissingCheckedCallSignature { ordinal: usize },
     MissingCheckedReferenceOrigin,
     MissingRequiredDereferenceOrigin,
+    UnwrittenRawPointerRead,
     MoveFromArrayElement,
     MovedPlace,
     AssignmentValueOwnershipNotImplemented,
@@ -752,6 +756,7 @@ impl ReferenceAnalysisErrorReason {
             Self::MissingCheckedCallSignature { .. } => "missing checked call signature",
             Self::MissingCheckedReferenceOrigin => "missing checked-reference origin",
             Self::MissingRequiredDereferenceOrigin => "missing required dereference origin",
+            Self::UnwrittenRawPointerRead => "raw pointer read before an assignment on this path",
             Self::MoveFromArrayElement => "array elements cannot be moved individually",
             Self::MovedPlace => "read or move of unavailable place",
             Self::AssignmentDestinationsOverlap => "assignment targets require a distinctness proof",
@@ -2310,6 +2315,11 @@ pub(crate) enum ScalarBindingOutput<'a> {
 }
 
 impl ScalarBinding {
+    pub(crate) fn is_raw_uninitialized(&self) -> bool {
+        self.is_allocation && matches!(&self.declared_type, ScalarType::RawPointer(_))
+            && self.receivers.iter().all(|receiver| receiver.allocation_length.is_none())
+    }
+
     pub(crate) fn output_source(&self, position: usize) -> ScalarBindingOutput<'_> {
         if position == 0 {
             return ScalarBindingOutput::Evaluate(&self.value);
@@ -3624,7 +3634,7 @@ fn derive_binding(node: &CstNode) -> ScalarBinding {
                 || {
                     let ty_node = direct_nodes(&receiver)
                         .into_iter()
-                        .find(|child| child.kind() == SyntaxKind::TypeSpec)
+                        .find(|child| matches!(child.kind(), SyntaxKind::TypeSpec | SyntaxKind::RawPointerType))
                         .expect("receiver type");
                     derive_type(&ty_node)
                 },
@@ -4068,6 +4078,7 @@ fn derive_function(node: &CstNode) -> ScalarFunction {
             initial_points: Vec::new(),
             allocations: BTreeSet::new(),
             array_receiver_release_candidates: BTreeSet::new(),
+            unwritten_raw_bindings: BTreeSet::new(),
             specialized_policies: Vec::new(),
         },
     }
@@ -4145,6 +4156,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
                     initial_points: Vec::new(),
                     allocations: BTreeSet::new(),
                     array_receiver_release_candidates: BTreeSet::new(),
+                    unwritten_raw_bindings: BTreeSet::new(),
                     specialized_policies: Vec::new(),
                 },
             }
@@ -4175,6 +4187,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
             initial_points: Vec::new(),
             allocations: BTreeSet::new(),
             array_receiver_release_candidates: BTreeSet::new(),
+            unwritten_raw_bindings: BTreeSet::new(),
             specialized_policies: Vec::new(),
         },
     }

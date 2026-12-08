@@ -489,6 +489,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 initial_points: Vec::new(),
                 allocations: BTreeSet::new(),
                 array_receiver_release_candidates: BTreeSet::new(),
+                unwritten_raw_bindings: BTreeSet::new(),
                 specialized_policies: Vec::new(),
             },
             next_scope: 0,
@@ -2742,12 +2743,24 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 root_binding,
             )?,
             ScalarPlace::Index { base, index, .. } => {
-                self.place_expressions_with_binding(
-                    base,
-                    scope,
-                    self.place_ordinal(parent, OccurrenceEdge::PlaceBase),
-                    root_binding,
-                )?;
+                let base_ordinal = self.place_ordinal(parent, OccurrenceEdge::PlaceBase);
+                if let ScalarPlace::Name { name, span } = base.as_ref() {
+                    let raw_base = if let Some(binding) = root_binding {
+                        Some(binding.clone())
+                    } else {
+                        match self.prepared_place_root(base_ordinal, *span)? {
+                            Some(PreparedPlaceRoot::Lexical(binding)) => Some(binding.clone()),
+                            Some(PreparedPlaceRoot::NonLexical) => None,
+                            None => self.names.get(name).cloned(),
+                        }
+                    };
+                    if let Some(binding) = raw_base.filter(|binding| self.cfg.unwritten_raw_bindings.contains(binding)) {
+                        // In an indexed raw place, the base pointer is read
+                        // even when the indexed pointee is a write destination.
+                        self.point(CfgPointKind::Read { binding }, *span, scope, BTreeSet::new());
+                    }
+                }
+                self.place_expressions_with_binding(base, scope, base_ordinal, root_binding)?;
                 self.expression_child(index, scope, parent, OccurrenceEdge::PlaceIndex)?;
             }
         }
@@ -2898,7 +2911,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 if matches!(inner.as_ref(), ScalarType::Struct(_) | ScalarType::Array { .. }));
         if !reads_checked_value
             && !reads_checked_aggregate
-            && matches!(root, ScalarPlace::Dereference { pointer, .. } if !matches!(pointer.as_ref(), ScalarExpression::Name { .. }))
+            && (matches!(pointer_type, Some(ScalarType::RawPointer(_)))
+                || matches!(root, ScalarPlace::Dereference { pointer, .. }
+                    if !matches!(pointer.as_ref(), ScalarExpression::Name { .. })))
         {
             self.read_place_expressions(place, scope, source)?;
             self.point(
@@ -3670,6 +3685,36 @@ impl<'a> ReferenceFlowBuilder<'a> {
             return Ok(ReferenceAssignmentDestination::EvaluationOnly);
         }
         self.place_expressions(&target.place, scope, ordinal)?;
+        if let ScalarPlace::Dereference { pointer, raw_explicit: true, .. } = root.place {
+            let direct_raw = match &self.call_sites.named_place_roots {
+                NamedPlaceRootFacts::Prepared(_) => {
+                    let expression = self.expression_ordinal(OccurrenceParent::Place(root.ordinal),
+                        OccurrenceEdge::DereferencePointer);
+                    matches!(self.call_sites.structure.checked_types.expressions.get(&expression),
+                        Some(ScalarType::RawPointer(_)))
+                }
+                NamedPlaceRootFacts::Raw => {
+                    matches!(self.raw_indexed_move_type(root.place), Ok(ty)
+                        if !matches!(ty, ScalarType::CheckedReference { .. }))
+                        && matches!(pointer.as_ref(), ScalarExpression::Name { name, .. }
+                            if self.names.get(name).and_then(|id| self.binding_types.get(id))
+                                .is_some_and(|ty| matches!(ty, ScalarType::RawPointer(_))))
+                }
+            };
+            let checked_storage = match &self.call_sites.named_place_roots {
+                NamedPlaceRootFacts::Prepared(_) => matches!(
+                    self.prepared_read_place_type(ordinal, &target.place)?,
+                    ScalarType::CheckedReference { .. }
+                ),
+                NamedPlaceRootFacts::Raw => matches!(self.raw_indexed_move_type(&target.place),
+                    Ok(ScalarType::CheckedReference { .. })),
+            };
+            if direct_raw && !checked_storage {
+                // The raw pointer value is read above; type checking already
+                // enforces explicit unsafe access. It is not a checked loan.
+                return Ok(ReferenceAssignmentDestination::EvaluationOnly);
+            }
+        }
         let pointer_point = *self.dereference_points.get(&root.ordinal).ok_or_else(|| {
             self.missing_context(
                 target.target_span,
@@ -3784,6 +3829,21 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 ) => {
                     let receiver = &binding_region.receivers()[0];
                     let outputs = match &binding_region.initialization {
+                        BindingInitialization::UninitializedRaw => {
+                            let id = ReferenceBindingId {
+                                source: self.source.clone(),
+                                function_span: self.function_span,
+                                declaration_span: receiver.span,
+                                block_span: block.span,
+                                kind: ReferenceBindingKind::Declared,
+                            };
+                            let old = self.names.insert(receiver.name.clone(), id.clone());
+                            self.binding_types.insert(id.clone(), receiver.ty.clone());
+                            self.cfg.unwritten_raw_bindings.insert(id.clone());
+                            self.point(CfgPointKind::Bind { binding: id.clone() }, receiver.span, scope, BTreeSet::new());
+                            declared.push((receiver.name.clone(), id, old));
+                            continue;
+                        }
                         BindingInitialization::Outputs(outputs) => outputs,
                         BindingInitialization::Allocation { .. } => {
                             &calls.query_allocation_outputs[&(ordinal, item_index)]
@@ -5174,6 +5234,7 @@ struct ReferenceTransferCfg<'a> {
     facts: &'a mut Vec<ReferenceOrigin>,
     allocations: &'a BTreeSet<ReferenceBindingId>,
     array_receiver_release_candidates: &'a BTreeSet<ReferenceBindingId>,
+    unwritten_raw_bindings: &'a BTreeSet<ReferenceBindingId>,
 }
 
 impl<'a> From<&'a mut ScalarReferenceCfg> for ReferenceTransferCfg<'a> {
@@ -5184,6 +5245,7 @@ impl<'a> From<&'a mut ScalarReferenceCfg> for ReferenceTransferCfg<'a> {
             facts: &mut cfg.facts,
             allocations: &cfg.allocations,
             array_receiver_release_candidates: &cfg.array_receiver_release_candidates,
+            unwritten_raw_bindings: &cfg.unwritten_raw_bindings,
         }
     }
 }
@@ -5982,9 +6044,25 @@ fn transfer_reference_facts(
                     state.point_values.get(*value_point).cloned()
                 }
                 CfgPointKind::ReadPlace {
+                    candidates,
                     reads_origin: false,
                     ..
-                } => None,
+                } => {
+                    // The preceding value of an explicitly observed assignment
+                    // is a real read. Bare statement writes do not produce it.
+                    for candidate in candidates.iter().filter(|candidate| candidate.projections.is_empty()) {
+                        if cfg.unwritten_raw_bindings.contains(&candidate.binding)
+                            && state.uninitialized.contains(&candidate.binding)
+                        {
+                            errors.push(ReferenceAnalysisError::MissingOrigin {
+                                source_span: point.source_span.clone(),
+                                binding_id: candidate.binding.clone(),
+                                reason: ReferenceAnalysisErrorReason::UnwrittenRawPointerRead,
+                            });
+                        }
+                    }
+                    None
+                }
                 CfgPointKind::ReadPlace {
                     candidates,
                     reads_origin: true,
@@ -6018,6 +6096,13 @@ fn transfer_reference_facts(
                     }
                 }
                 CfgPointKind::Read { binding } => {
+                    if cfg.unwritten_raw_bindings.contains(binding) && state.uninitialized.contains(binding) {
+                        errors.push(ReferenceAnalysisError::MissingOrigin {
+                            source_span: point.source_span.clone(),
+                            binding_id: binding.clone(),
+                            reason: ReferenceAnalysisErrorReason::UnwrittenRawPointerRead,
+                        });
+                    }
                     if state
                         .moved
                         .iter()
@@ -6062,6 +6147,10 @@ fn transfer_reference_facts(
                             }
                         }
                     }
+                }
+                CfgPointKind::Bind { binding } if cfg.unwritten_raw_bindings.contains(binding) => {
+                    state.uninitialized.insert(binding.clone());
+                    None
                 }
                 CfgPointKind::Bind { binding }
                     if point.possible_origins.is_none()
@@ -8988,7 +9077,9 @@ impl StructuralWalker<'_, '_> {
                     })?;
             }
         }
-        let initialization = if binding.is_allocation {
+        let initialization = if binding.is_raw_uninitialized() {
+            BindingInitialization::UninitializedRaw
+        } else if binding.is_allocation {
             if matches!(&self.mode, WalkMode::Callable(_)) {
                 let outputs = self.binding_outputs(binding, position, scope)?;
                 let WalkMode::Callable(callable) = &mut self.mode else {
@@ -10585,6 +10676,7 @@ fn derive_function_specialized_copy_policies(
                         facts: &mut facts,
                         allocations: &template_cfg.allocations,
                         array_receiver_release_candidates: &template_cfg.array_receiver_release_candidates,
+                        unwritten_raw_bindings: &template_cfg.unwritten_raw_bindings,
                     },
                     &deferred,
                     &HashMap::new(),

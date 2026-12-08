@@ -2278,6 +2278,25 @@ fn emit_binding_value<'ctx, 'module>(
     }
 }
 
+fn install_unwritten_raw_local<'ctx>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, '_>,
+    binding: &crate::ScalarBinding,
+) -> Result<(), String> {
+    let [receiver] = binding.receivers.as_slice() else {
+        return Err("raw declaration requires one receiver".into());
+    };
+    let token = Some(receiver.name_span);
+    let promoted = reserve_declared_capture(context, state, token, &receiver.ty)?;
+    let slot = match promoted {
+        Some(node) => node.payload,
+        None => entry_storage_alloca(context, state, &receiver.ty, &receiver.name)?,
+    };
+    publish_declared_capture(context, state, promoted, &receiver.ty)?;
+    state.storage.insert_with_token(receiver.name.clone(), (slot, receiver.ty.clone()), token);
+    Ok(())
+}
+
 fn install_local_runtime_array<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -3332,6 +3351,9 @@ fn emit_main<'ctx, 'module>(
     for step in &initialization_region.steps {
         match (&step.kind, &items[step.item]) {
             (ModuleInitializationStepKind::BindingInitialization, ScalarItem::Binding(binding)) => {
+                if binding.is_raw_uninitialized() {
+                    continue;
+                }
                 if aggregate_transfer::emit_initializer_binding(context, &mut state, binding, None)? {
                     continue;
                 }
@@ -3885,6 +3907,9 @@ fn initialize_project_module<'ctx, 'module>(
                 )?;
             }
             (ModuleInitializationStepKind::BindingInitialization, ScalarItem::Binding(binding)) => {
+                if binding.is_raw_uninitialized() {
+                    continue;
+                }
                 if aggregate_transfer::emit_initializer_binding(context, state, binding, Some((module, modules)))? {
                     continue;
                 }
@@ -6559,6 +6584,10 @@ fn emit_block_item<'ctx, 'module>(
     match item {
         ScalarBlockItem::LocalFunction(declaration) => closure_cells::emit_declaration(context, state, declaration),
         ScalarBlockItem::LocalBinding(binding) => {
+            if binding.is_raw_uninitialized() {
+                install_unwritten_raw_local(context, state, binding)?;
+                return Ok(EmitValue::Unit);
+            }
             let value = emit_binding_value(context, state, binding)?;
             store_binding_outputs(context, state, binding, value)?;
             Ok(EmitValue::Unit)
@@ -6585,6 +6614,10 @@ fn emit_project_block_item<'ctx, 'module>(
     match item {
         ScalarBlockItem::LocalFunction(_) => return Err("frontend-only closure test: LLVM emission is not enabled".into()),
         ScalarBlockItem::LocalBinding(binding) => {
+            if binding.is_raw_uninitialized() {
+                install_unwritten_raw_local(context, state, binding)?;
+                return Ok(EmitValue::Unit);
+            }
             if binding.is_allocation {
                 let receiver = binding
                     .receivers
