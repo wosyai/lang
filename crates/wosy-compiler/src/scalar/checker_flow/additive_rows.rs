@@ -82,6 +82,25 @@ impl IntegerRow {
         let factor=BigInt::from(if transform.reflected {-1} else {1});
         let mut current=old.clone().scale(&factor);
         current.constant+=&transform.offset;
+        self.install_contextual_additive(axis,current,min,max,work)?;
+        Some(true)
+    }
+
+    pub(super) fn write_contextual_lexical_amount(
+        &mut self, axis:usize, amount:usize, operation:AuthoredIntegerOperation,
+        min:&BigInt,max:&BigInt,work:&mut usize,
+    )->Option<()> {
+        let subtract=match operation {
+            AuthoredIntegerOperation::Add=>false,AuthoredIntegerOperation::Subtract=>true,_=>return None,
+        };
+        if self.entry.is_some() || self.has_closed_radix() {return None;}
+        let current=self.additive_form(axis)?.binary(self.additive_form(amount)?,subtract);
+        self.install_contextual_additive(axis,current,min,max,work)
+    }
+
+    fn install_contextual_additive(
+        &mut self,axis:usize,current:AdditiveForm,min:&BigInt,max:&BigInt,work:&mut usize,
+    )->Option<()> {
         let (lo,hi)=checked_additive_bounds(self,&current,min,max,work)?;
         let image=Rc::new(IntegerSet::closed_interval(lo,hi)?);
         let (equal,affine)=self.prepare_affine_overwrite(axis,false,work)?;
@@ -90,7 +109,7 @@ impl IntegerRow {
             self.replace_affine_component(old_anchor,component);
         }
         Rc::make_mut(self.additive_forms.get_or_insert_with(Default::default)).insert(axis,current);
-        Some(true)
+        Some(())
     }
 
     fn additive_form(&self, axis: usize) -> Option<AdditiveForm> {

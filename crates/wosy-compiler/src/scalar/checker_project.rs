@@ -7477,6 +7477,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             cursor.allow_named_exact_bool_parameters().ok_or(ProjectCheck::Unsupported)?;
         }
         #[cfg(feature = "internal-checker")]
+        if ACTUAL_STARTUP && collection.is_some() && *expected==ScalarType::Unit
+            && closed_scoped_contextual_additive_counter(body)
+        {
+            cursor.allow_scoped_exact_counter_amount();
+        }
+        #[cfg(feature = "internal-checker")]
         if ACTUAL_STARTUP && collection.is_some() && *expected == ScalarType::Unit && Observer::EXACT_CONTEXTUAL_BOOLEAN_UNIT
             && body.structure.checker_has_bool_contextual_declaration
         {
@@ -8909,6 +8915,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         #[cfg(feature = "internal-checker")]
         if (NAMED && !ordinary_named) || named_mixed_pair {
             cursor.allow_named_exact_bool_parameters().ok_or(ProjectCheck::Unsupported)?;
+        }
+        #[cfg(feature = "internal-checker")]
+        if ACTUAL_STARTUP && collection.is_some() && *expected==ScalarType::Unit
+            && closed_scoped_contextual_additive_counter(body)
+        {
+            cursor.allow_scoped_exact_counter_amount();
         }
         #[cfg(feature = "internal-checker")]
         if ACTUAL_STARTUP && collection.is_some() && *expected == ScalarType::Unit && Observer::EXACT_CONTEXTUAL_BOOLEAN_UNIT
@@ -18213,7 +18225,9 @@ fn closed_scoped_contextual_integer_counter(body: &FunctionCallSites) -> bool {
                 .is_some_and(|(_, ty, rhs, destination)| is_integer_type(ty)
                     && structure.checker_contextual_occurrences.contains(&destination)
                     && structure.checker_contextual_counter_updates.get(&(block, item)).is_some_and(|update|
-                        update.rhs == rhs && matches!(update.amount, CheckerContextualCounterOperand::Literal(_))))
+                        update.rhs == rhs && (matches!(update.amount, CheckerContextualCounterOperand::Literal(_))
+                            || (matches!(update.amount,CheckerContextualCounterOperand::Lexical(_))
+                                && matches!(update.operator,BinaryOperator::Add|BinaryOperator::Subtract)))))
         })
         && (witness_history_directives(body, true)
             || witness_history_directives_projection(body,true,false,false,true))
@@ -18225,7 +18239,9 @@ fn closed_scoped_contextual_additive_counter(body:&FunctionCallSites)->bool {
     closed_scoped_contextual_integer_counter(body)
         && body.structure.checker_contextual_counter_updates.values().all(|update|
             matches!(update.operator,BinaryOperator::Add|BinaryOperator::Subtract))
-        && (super::checker_flow::has_checked_additive_local_tree(body)
+        && (body.structure.checker_contextual_counter_updates.values().any(|update|
+            matches!(update.amount,super::reference::CheckerContextualCounterOperand::Lexical(_)))
+            || super::checker_flow::has_checked_additive_local_tree(body)
             || body.structure.checker_ordinary_scalar_locals.values().any(|local|
                 matches!(local.kind,Local::Arithmetic {operator:BinaryOperator::Add|BinaryOperator::Subtract,..})))
 }

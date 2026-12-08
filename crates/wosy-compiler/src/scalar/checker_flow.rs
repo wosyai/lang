@@ -12443,6 +12443,17 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         let amount = match &update.amount {
                             Literal(value) => value,
                             Lexical(binding) => {
+                                if roots.closed_additive_guards {
+                                    let (argument,actual_ty)=roots.lookup(binding)?;
+                                    if actual_ty!=ty || argument==axis {return None;}
+                                    let operation=AuthoredIntegerOperation::checked(&update.operator)?;
+                                    let (min,max)=super::typecheck::integer_bounds(ty)?;
+                                    let work=roots.ordinary_local_work.get_or_insert(0);
+                                    for row in &mut path.0 {
+                                        row.write_contextual_lexical_amount(axis,argument,operation,&min,&max,work)?;
+                                    }
+                                    continue;
+                                }
                                 if roots.symbolic_context_entry_amount {
                                     let (argument, actual_ty) = roots.lookup(binding)?;
                                     if actual_ty != ty || argument == axis { return None; }
@@ -14215,6 +14226,12 @@ impl<'a> ExactCallCursor<'a> {
         debug_assert!(self.projected_slot.is_none() && self.projected_pair.is_none());
         debug_assert!(self.tail.is_some_and(is_integer_type));
         self.roots.exact_returning_local_writes = true;
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn allow_scoped_exact_counter_amount(&mut self) {
+        debug_assert!(self.tail.is_none() && self.projected_slot.is_none() && self.projected_pair.is_none());
+        self.roots.allow_exact_contextual_counter_argument=true;
     }
 
     #[cfg(feature = "internal-checker")]
