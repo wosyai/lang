@@ -15373,7 +15373,7 @@ index da71c3e..dcba417 100644
 +    assert any(record["comptime"]["observed_evaluators"][0]["terminal"])
      subprocess.run(["wasmtime", "run", "-C", "cache=n", "--invoke", "observe_fixture", record["executable"]], check=True)
 diff --git a/crates/wosy-cli/tests/main_flow_input.rs b/crates/wosy-cli/tests/main_flow_input.rs
-index 31ce44b..5abf3d6 100644
+index 31ce44b..21e0c6a 100644
 --- a/crates/wosy-cli/tests/main_flow_input.rs
 +++ b/crates/wosy-cli/tests/main_flow_input.rs
 @@ -1305,12 +1305,9 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
@@ -15442,7 +15442,12 @@ index 31ce44b..5abf3d6 100644
      let scratch = project();
      let root = &scratch.0;
      fs::write(root.join("main.w"), "%%start\nu32() draw = fn { 7 };\n%%end\n").unwrap();
-@@ -1513,12 +1524,27 @@ panel_draw = "draw"
+@@ -1509,17 +1520,32 @@ panel_draw = "draw"
+         let mut client = client(root);
+         select(&mut client, &store).await;
+         let first = client.acknowledged_build_source("app").unwrap().unwrap();
+-        let observe = |selected, alias: &'static str, check_ordinary, origin| {
++        let observe = |case: &'static str, selected, alias: &'static str, check_ordinary, origin| {
              let worker = Arc::clone(&worker);
              async move {
                  let session = worker.open_build_diagnostics(selected, Duration::from_secs(10)).await.unwrap().unwrap();
@@ -15460,6 +15465,7 @@ index 31ce44b..5abf3d6 100644
                  assert_eq!((&*main.manifest_key, &*main.artifact_identity, &*main.output), ("main", "Main", "native"));
                  assert_eq!((&*panel.manifest_key, &*panel.artifact_identity, &*panel.output), ("panel", "Panel", "wasm-wasip1"));
                  assert_eq!(main.partition.source_root, panel.partition.source_root);
+-                assert_eq!((main.partition.origin, panel.partition.origin), origin);
 +                let total = main.partition.bytes.len() + panel.partition.bytes.len();
 +                let RootedDeclaredArtifacts::Selected { root: exact_root, variants: exact, .. } =
 +                    session.project_declared_root_artifacts("dev".into(), limits, total).await.unwrap()
@@ -15469,10 +15475,11 @@ index 31ce44b..5abf3d6 100644
 +                let short = session.project_declared_root_artifacts("dev".into(), limits, total - 1)
 +                    .await.expect_err("a joint budget one byte short must fail");
 +                assert!(short.to_string().contains("budget"), "{short}");
-                 assert_eq!((main.partition.origin, panel.partition.origin), origin);
++                assert_eq!((main.partition.origin, panel.partition.origin), origin, "origin for {case} source {}", root.hex());
                  let bytes = std::str::from_utf8(&panel.partition.bytes).unwrap();
                  assert!(bytes.contains(&format!("@{alias}(")), "{bytes}");
-@@ -1527,14 +1553,16 @@ panel_draw = "draw"
+                 assert!(matches!(pick("other").await.unwrap(),
+@@ -1527,22 +1553,25 @@ panel_draw = "draw"
                  if check_ordinary {
                      let RootedLlvmProjection::Emitted(default) = session.project_ordinary_llvm(
                          "dev".into(), limits, usize::MAX).await.unwrap() else { panic!("ordinary native projection"); };
@@ -15487,24 +15494,117 @@ index 31ce44b..5abf3d6 100644
          };
          let derived = RootedLlvmOrigin::Derived;
 -        let warm = RootedLlvmOrigin::LiveNamedAuthoredReceipt;
+-        let old = observe(first.clone(), "panel_draw", true, (derived, derived)).await;
 +        let warm = RootedLlvmOrigin::PersistentExecutableReceipt;
-         let old = observe(first.clone(), "panel_draw", true, (derived, derived)).await;
++        let old = observe("first Build", first.clone(), "panel_draw", true, (derived, derived)).await;
          assert_ne!(old.0, old.1);
  
-@@ -1558,6 +1586,12 @@ panel_draw = "draw"
+         fs::write(root.join("wosy.toml"), variant.replace("panel_draw =", "panel_render =")).unwrap();
+         select(&mut client, &store).await;
+         let second = client.acknowledged_build_source("app").unwrap().unwrap();
+         assert_ne!(first.root, second.root);
+-        let new = observe(second, "panel_render", false, (warm, derived)).await;
++        let new = observe("export rename", second, "panel_render", false, (warm, derived)).await;
++
+         assert_eq!(old.0, new.0, "one artifact's export change cannot change its sibling LLVM");
+         assert_ne!(old.1, new.1);
+         assert_eq!(old.2, new.2);
+@@ -1556,14 +1585,93 @@ panel_draw = "draw"
+             .replace("fixture-must-not-run", "different-runner-only")).unwrap();
+         select(&mut client, &store).await;
          let runtime_only = client.acknowledged_build_source("app").unwrap().unwrap();
-         assert_eq!(new, observe(runtime_only, "panel_render", false, (warm, warm)).await,
+-        assert_eq!(new, observe(runtime_only, "panel_render", false, (warm, warm)).await,
++        assert_eq!(new, observe("Run-only edit", runtime_only, "panel_render", false, (warm, warm)).await,
              "runner configuration is not source or code generation identity");
 +        fs::write(root.join("main.w"), "%%start\n# WHY: revised tool metadata\nu32() draw = fn { 7 };\n%%end\n").unwrap();
 +        select(&mut client, &store).await;
 +        let annotation_only = client.acknowledged_build_source("app").unwrap().unwrap();
 +        assert_ne!(first.root, annotation_only.root);
-+        assert_eq!(new, observe(annotation_only, "panel_render", false, (warm, warm)).await,
++        assert_eq!(new, observe("annotation-only edit", annotation_only, "panel_render", false, (warm, warm)).await,
 +            "typed comments never change executable variant identities or digests");
          assert!(!root.join(".wosy/artifacts").exists(), "opaque builders never launched by this projection");
          drop(worker);
          Arc::into_inner(store).unwrap().close().await.unwrap();
-@@ -2176,12 +2210,38 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure()
+     });
+ }
+ 
++#[cfg(target_os = "linux")]
++#[test]
++fn semantic_build_root_holds_native_and_wasi_without_any_check() {
++    use wosy_daemon::{BaseCstAdmissionLimits, RootedDeclaredArtifacts, RootedNamedArtifactProjection};
++    use wosy_protocol::SemanticSnapshotScope;
++    let scratch = project();
++    let root = &scratch.0;
++    fs::write(root.join("main.w"), "%%start\nu32() draw = fn { 7 };\n%%end\n").unwrap();
++    let manifest = format!("{MANIFEST}{}", r#"
++[targets.app.artifacts.panel]
++artifact = "Panel"
++[targets.app.artifacts.panel.profiles.dev]
++backend = "llvm"
++output = "wasm-wasip1"
++builder = "nominal"
++run_runner = "nominal"
++[targets.app.artifacts.panel.profiles.dev.exports]
++panel_draw = "draw"
++"#);
++    fs::write(root.join("wosy.toml"), &manifest).unwrap();
++    let limits = BaseCstAdmissionLimits { records: usize::MAX, record_bytes: usize::MAX,
++        graph_edges: usize::MAX, expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX,
++        cst_depth: usize::MAX, authored_bytes: usize::MAX };
++    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
++    rt.block_on(async {
++        let path = root.join("retained");
++        let store = Arc::new(SourceStore::open(&path, 8 << 20).unwrap());
++        let worker = storage(&store);
++        let mut client = client(root);
++        select(&mut client, &store).await;
++        let first = client.acknowledged_build_source("app").unwrap().unwrap();
++        let snapshot = |selected: wosy_protocol::BuildSourceSelection| {
++            let worker = worker.clone();
++            async move {
++                let session = worker.open_build_diagnostics(selected.clone(), Duration::from_secs(10))
++                    .await.unwrap().unwrap();
++                let input = || SemanticSnapshotScope { authored: selected.root, project: selected.project.clone(),
++                    target: selected.target.clone(), profile: "dev".to_owned() };
++                let RootedDeclaredArtifacts::Selected { variants, .. } =
++                    session.project_declared_root_artifacts("dev".into(), limits, usize::MAX).await.unwrap()
++                    else { panic!("native/WASI artifact roster must be selected"); };
++                let expected: std::collections::BTreeMap<String, NodeId> = variants.into_iter().map(|(name, variant)| {
++                    let RootedNamedArtifactProjection::Emitted(item) = variant else { panic!("artifact projection") };
++                    (name, item.partition.digest)
++                }).collect();
++                let built = session.persist_retained_named_build_root(input(), limits, usize::MAX)
++                    .await.unwrap().expect("Build owns its semantic root independently of Check");
++                assert_eq!(session.persist_retained_named_build_root(input(), limits, usize::MAX)
++                    .await.unwrap().unwrap(), built);
++                (built, expected)
++            }
++        };
++        let (previous, old_digests) = snapshot(first.clone()).await;
++        assert_eq!(store.verified_installed_build_digests(&first, "dev", previous).unwrap(), Some(old_digests.clone()));
++        assert!(store.is_pinnable_semantic_snapshot(previous).unwrap());
++        fs::write(root.join("wosy.toml"), manifest.replace("panel_draw =", "panel_render =")).unwrap();
++        select(&mut client, &store).await;
++        let second = client.acknowledged_build_source("app").unwrap().unwrap();
++        let (edited, new_digests) = snapshot(second.clone()).await;
++        assert_ne!(previous, edited);
++        assert_eq!(old_digests["main"], new_digests["main"]);
++        assert_ne!(old_digests["panel"], new_digests["panel"]);
++        assert!(store.verified_installed_build_snapshot(&second, "dev", previous).is_err());
++        assert!(!root.join(".wosy/artifacts").exists(), "semantic BuildRoot retention never launches an external builder");
++        drop(worker);
++        Arc::into_inner(store).unwrap().close().await.unwrap();
++        let restored = SourceStore::open(&path, 8 << 20).unwrap();
++        assert_eq!(restored.verified_installed_build_digests(&first, "dev", previous).unwrap(), Some(old_digests));
++        assert_eq!(restored.verified_installed_build_digests(&second, "dev", edited).unwrap(), Some(new_digests));
++        restored.close().await.unwrap();
++    });
++}
++
+ #[test]
+ #[ignore = "large authored LLVM fixture; run separately from routine tests"]
+ fn selected_comptime_honors_the_explicit_ir_budget_and_long_authored_identifier() {
+@@ -2176,12 +2284,38 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure()
          assert!(store.snapshot(first.root).unwrap().is_none());
          let after = store.plan_source_retention(second.root, &[], &[], 20_000).unwrap();
          assert_eq!(released.nodes_visited - after.nodes_visited, released.candidate_only_nodes);
@@ -15545,7 +15645,7 @@ index 31ce44b..5abf3d6 100644
          Arc::into_inner(store).unwrap().close().await.unwrap();
      });
  }
-@@ -2867,3 +2927,25 @@ fn official_provider_child() {
+@@ -2867,3 +3001,25 @@ fn official_provider_child() {
          println!("{result:?}; output={}", String::from_utf8(out).unwrap());
      });
  }
@@ -22683,7 +22783,7 @@ index 1f659ed..42f7b31 100644
      let (temp, mut file) = loop {
          let serial = NONCE.fetch_add(1, Ordering::Relaxed);
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..8d447d9 100644
+index df53c57..bc5318e 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -14,7 +14,7 @@ use super::{
@@ -22932,12 +23032,10 @@ index df53c57..8d447d9 100644
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
  
-@@ -751,10 +966,577 @@ impl BuildDiagnosticSession<'_> {
-     pub async fn project_named_root_artifact(
-         &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
+@@ -753,8 +968,597 @@ impl BuildDiagnosticSession<'_> {
      ) -> Result<super::RootedNamedArtifactProjection> {
-+        let slot = self.worker.try_slot()?;
-+        let lease = Arc::clone(&self.lease);
+         let slot = self.worker.try_slot()?;
+         let lease = Arc::clone(&self.lease);
 +        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
 +        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
 +            let leasing = lease.clone();
@@ -23111,7 +23209,8 @@ index df53c57..8d447d9 100644
 +    ) -> Result<Option<(NodeId, Vec<u8>)>> {
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
-+        self.worker.spawn_reserved(slot, move |store| {
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            let Some(cut) = store.typed_project_llvm_cut(&lease, &target, &profile, &observation)? else {
 +                return Ok(None);
 +            };
@@ -23479,11 +23578,32 @@ index df53c57..8d447d9 100644
 +    pub async fn load_inspected_declared_artifact(
 +        &self, selected: super::RetainedDeclaredArtifact,
 +    ) -> Result<Vec<u8>> {
-         let slot = self.worker.try_slot()?;
-         let lease = Arc::clone(&self.lease);
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
++        self.worker.spawn_reserved(slot, move |store| {
 +            store.load_declared_body_for_lease(&lease, &selected)
++        }).await?
++    }
++
++    /// Persist the canonical BuildRoot of the current restored roster
++    /// without starting Check or sending/copying any retained IR bodies.
++    pub async fn persist_retained_named_build_root(
++        &self, scope: wosy_protocol::SemanticSnapshotScope, limits: BaseCstAdmissionLimits,
++        bytes: usize,
++    ) -> Result<Option<wosy_protocol::SemanticSnapshotRoot>> {
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
++        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
++        let deadline = self.hard_deadline();
++        self.worker.spawn_reserved_query(slot, Some(cancellation), move |worker| async move {
++            let staged = worker.phase(None, move |store| {
++                store.stage_retained_named_build(lease, scope, limits, bytes)
++            }).await?;
++            let Some(staged) = staged else { return Ok(None); };
++            match deadline {
++                Some(cut) => tokio::time::timeout_at(tokio::time::Instant::from_std(cut), staged.publish()).await?,
++                None => staged.publish().await,
++            }
 +        }).await?
 +    }
 +
@@ -23511,7 +23631,7 @@ index df53c57..8d447d9 100644
          }).await?
      }
  
-@@ -798,6 +1580,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1602,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
  
@@ -23541,7 +23661,7 @@ index df53c57..8d447d9 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1702,119 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1724,119 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
  
@@ -23661,7 +23781,7 @@ index df53c57..8d447d9 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +1992,21 @@ mod tests {
+@@ -1074,6 +2014,21 @@ mod tests {
      }
  }
  
@@ -23974,6 +24094,220 @@ index 0000000..9490f58
 +        assert!(unrecognized.is_file());
 +        assert!(!store.blob_path(orphan).exists());
 +        store.close().await
++    }
++}
+diff --git b/crates/wosy-daemon/src/command_snapshot.rs b/crates/wosy-daemon/src/command_snapshot.rs
+new file mode 100644
+index 0000000..cf6101c
+--- /dev/null
++++ b/crates/wosy-daemon/src/command_snapshot.rs
+@@ -0,0 +1,208 @@
++//! Real installed phase results over one source and graph. An unrequested
++//! phase is a distinct closed node, never a proof, a successful result or
++//! authority to run the other compiler phase on the caller's behalf.
++use super::{key, read_verified_node_with, retention_plan::SourceLease, semantic_snapshot,
++    BaseCstAdmissionLimits, Kind, Node, NodeId, Result, SourceStore, SNAPSHOT_ROOTS};
++use serde::{Deserialize, Serialize};
++use std::sync::Arc;
++use surrealkv::{Durability, Mode, Transaction};
++use wosy_protocol::{source_preparation_parts, BuildSourceSelection, ComptimeResultRoot,
++    SemanticSnapshotChildren, SemanticSnapshotRoot, SemanticSnapshotScope};
++
++const ROSTER: u8 = 1;
++const ABSENT: &[u8] = &[0];
++
++#[derive(Debug, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Member {
++    name: String,
++    compiler: NodeId,
++    dependency_cut: NodeId,
++    emitted_bytes: u64,
++    emitted_digest: NodeId,
++}
++
++fn body(data: &[u8]) -> Result<Vec<Member>> {
++    if data.first() != Some(&ROSTER) { return Err("invalid semantic Build roster marker".into()); }
++    let members: Vec<Member> = serde_json::from_slice(&data[1..])?;
++    if members.is_empty() || members.iter().any(|row| row.name.is_empty() || row.emitted_bytes == 0)
++        || members.windows(2).any(|pair| pair[0].name >= pair[1].name)
++        || serde_json::to_vec(&members)?.as_slice() != &data[1..]
++    { return Err("invalid canonical semantic Build roster".into()); }
++    Ok(members)
++}
++
++pub(super) fn phase_component_layout(node: &Node, source: NodeId) -> Result<Option<Vec<NodeId>>> {
++    if node.children.first() != Some(&source) { return Err("command snapshot projection lost its source".into()); }
++    match node.kind {
++        Kind::SemanticCheck if node.data == ABSENT && node.children.len() == 1 => Ok(Some(Vec::new())),
++        Kind::SemanticBuild if node.data.first() == Some(&ROSTER) => {
++            let rows = body(&node.data)?;
++            if node.children.len() != rows.len() + 1 {
++                return Err("semantic Build snapshot roster differs from its graph edges".into());
++            }
++            Ok(Some(node.children[1..].to_vec()))
++        }
++        _ if node.children.len() == 1 => Ok(None),
++        _ => Err("invalid canonical semantic snapshot projection".into()),
++    }
++}
++
++fn read_phase(
++    tx: &Transaction, scope: &SemanticSnapshotScope, parts: &SemanticSnapshotChildren,
++) -> Result<Option<Vec<Member>>> {
++    let build = read_verified_node_with(tx, parts.build, |_| Ok(()))?;
++    if build.kind != Kind::SemanticBuild { return Err("semantic Build snapshot has incompatible edge".into()); }
++    let Some(attachments) = phase_component_layout(&build, scope.authored)? else { return Ok(None); };
++    let check = read_verified_node_with(tx, parts.check, |_| Ok(()))?;
++    if check.kind != Kind::SemanticCheck || check.data != ABSENT
++        || phase_component_layout(&check, scope.authored)?.is_none()
++    {
++        return Err("independent semantic Build names a nonempty or invalid Check projection".into());
++    }
++
++    let source = read_verified_node_with(tx, scope.authored, |_| Ok(()))?;
++    let section = source_preparation_parts(&source).ok_or("invalid semantic Build source structure")?;
++    if [section.config, section.executable, section.annotation, section.dependencies]
++        != [parts.configuration, parts.executable, parts.annotations, parts.dependencies]
++    { return Err("semantic Build source children do not match authored snapshot".into()); }
++    let authored = tx.get(&key(SNAPSHOT_ROOTS, scope.authored))?.ok_or("semantic Build lost source authority")?;
++    super::check_source_marker(scope.authored, &authored)?;
++    let expected = ComptimeResultRoot::identify(scope.authored, &scope.target, &scope.profile, [])?;
++    let terminal = read_verified_node_with(tx, parts.comptime, |_| Ok(()))?;
++    if terminal.kind != Kind::SemanticComptime || terminal.data != expected.identity().0
++        || terminal.children != [scope.authored] {
++        return Err("semantic Build without planned comptime has inconsistent terminal selection".into());
++    }
++    let values = body(&build.data)?;
++    for (value, id) in values.iter().zip(attachments) {
++        let record = read_verified_node_with(tx, id, |_| Ok(()))?;
++        if record.kind != Kind::RetainedExecutableLlvm || record.data.len() != 73
++            || record.data[..32] != value.dependency_cut.0 || record.data[32..64] != value.emitted_digest.0
++            || u64::from_be_bytes(record.data[64..72].try_into()?) != value.emitted_bytes
++            || record.data[72] != 1 || record.children.len() != 3
++        { return Err("BuildRoot does not point to the actual retained compiler IR descriptor".into()); }
++        let bytes = read_verified_node_with(tx, record.children[2], |count| {
++            let exact = usize::try_from(value.emitted_bytes)?;
++            if count.saturating_sub(9) <= exact { Ok(()) }
++            else { Err("retained BuildRoot IR body exceeds its observed bytes".into()) }
++        })?;
++        if bytes.kind != Kind::RetainedExecutableLlvmBody || !bytes.children.is_empty()
++            || *blake3::hash(&bytes.data).as_bytes() != value.emitted_digest.0 {
++            return Err("retained BuildRoot IR no longer matches its derived bytes".into());
++        }
++    }
++    Ok(Some(values))
++}
++
++pub(super) struct StagedCommandSnapshot {
++    root: SemanticSnapshotRoot,
++    tx: Transaction,
++    lease: Arc<SourceLease>,
++    _source: super::retention_plan::SourceRead,
++}
++
++impl StagedCommandSnapshot {
++    pub(super) async fn publish(mut self) -> Result<Option<SemanticSnapshotRoot>> {
++        // The scope remains receipted only while the selecting source lease
++        // is current. A closed lease cannot grant a SQLite activation.
++        use std::{future::{poll_fn, Future}, task::Poll};
++        let mut commit = std::pin::pin!(self.tx.commit());
++        let mut started = false;
++        let outcome = poll_fn(|cx| {
++            if started { return commit.as_mut().poll(cx).map(Some); }
++            self.lease.finish_current(|| {
++                started = true;
++                commit.as_mut().poll(cx).map(Some)
++            }).unwrap_or(Poll::Ready(None))
++        }).await;
++        let Some(outcome) = outcome else { return Ok(None); };
++        match outcome {
++            Ok(()) => Ok(self.lease.finish_current(|| self.root)),
++            Err(surrealkv::Error::TransactionWriteConflict) => Ok(None),
++            Err(error) => Err(error.into()),
++        }
++    }
++}
++
++impl SourceStore {
++    pub(super) fn stage_retained_named_build(
++        &self, lease: Arc<SourceLease>, scope: SemanticSnapshotScope,
++        limits: BaseCstAdmissionLimits, bytes: usize,
++    ) -> Result<Option<StagedCommandSnapshot>> {
++        if scope.authored != lease.grant().root { return Ok(None); }
++        let Some(roster) = self.inspect_declared_ll_for_lease(&lease, scope.profile.clone(), limits, bytes)? else {
++            return Ok(None);
++        };
++        if !roster.missing.is_empty() || roster.variants.is_empty() { return Ok(None); }
++        let Some((mut tx, _revision)) = self.begin_leased_source(lease.grant(), Mode::ReadWrite)?
++            else { return Ok(None); };
++        let Some(marker) = tx.get_for_update(&key(SNAPSHOT_ROOTS, scope.authored))? else { return Ok(None); };
++        super::check_source_marker(scope.authored, &marker)?;
++        let (top, config) = super::source_reconciliation::checked_published_source_header_with_top(&tx, scope.authored)?;
++        let selected = BuildSourceSelection { root: scope.authored, project: scope.project.clone(), target: scope.target.clone() };
++        if !super::source_proposal::matches_source_scope(&config, &selected) || !config.profiles.contains_key(&scope.profile) {
++            return Err("installed BuildRoot scope differs from the authenticated source".into());
++        }
++
++        let mut attachments = vec![scope.authored];
++        let mut members = Vec::with_capacity(roster.variants.len());
++        let mut remaining = bytes;
++        for (name, artifact) in roster.variants {
++            let Some((id, compiler)) = artifact.semantic_attachment(&tx, remaining)? else { return Ok(None); };
++            remaining = remaining.checked_sub(artifact.bytes).ok_or("BuildRoot exceeds negotiated bytes")?;
++            attachments.push(id);
++            members.push(Member { name, compiler, dependency_cut: artifact.retained_partition,
++                emitted_bytes: u64::try_from(artifact.bytes)?, emitted_digest: artifact.digest });
++        }
++        let mut payload = vec![ROSTER];
++        serde_json::to_writer(&mut payload, &members)?;
++        let build = Node { kind: Kind::SemanticBuild, data: payload, children: attachments };
++        let absent = Node { kind: Kind::SemanticCheck, data: ABSENT.to_vec(), children: vec![scope.authored] };
++        let terminal = ComptimeResultRoot::identify(scope.authored, &scope.target, &scope.profile, [])?;
++        let comptime = Node { kind: Kind::SemanticComptime, data: terminal.identity().0.to_vec(), children: vec![scope.authored] };
++        let mut intern = |node: Node| -> Result<NodeId> {
++            let id = Node::id(&node.encode());
++            semantic_snapshot::intern(&mut tx, id, &node)?;
++            Ok(id)
++        };
++        let (build, check, comptime) = (intern(build)?, intern(absent)?, intern(comptime)?);
++        let pieces = source_preparation_parts(&top).ok_or("invalid source cut for named BuildRoot")?;
++        let (root, node) = SemanticSnapshotRoot::encode(&scope, &pieces, comptime, build, check)?;
++        semantic_snapshot::intern(&mut tx, root.identity(), &node)?;
++        tx.set(&key(semantic_snapshot::SEMANTIC_ROOTS, root.identity()), &root.identity().0)?;
++        self.tree.flush_wal(true)?;
++        tx.set_durability(Durability::Immediate);
++        Ok(Some(StagedCommandSnapshot { root, tx, lease, _source: _revision }))
++    }
++
++    pub fn verified_installed_build_snapshot(
++        &self, scope: &BuildSourceSelection, profile: &str, id: SemanticSnapshotRoot,
++    ) -> Result<bool> {
++        Ok(self.verified_installed_build_digests(scope, profile, id)?.is_some())
++    }
++
++    #[doc(hidden)]
++    pub fn verified_installed_build_digests(
++        &self, scope: &BuildSourceSelection, profile: &str, id: SemanticSnapshotRoot,
++    ) -> Result<Option<std::collections::BTreeMap<String, NodeId>>> {
++        let Some((tx, _read)) = self.begin_source_read(scope.root)? else { return Ok(None); };
++        let Some((actual, children)) = semantic_snapshot::semantic_catalog_row(&tx, id)? else { return Ok(None); };
++        if actual.authored != scope.root || actual.project != scope.project
++            || actual.target != scope.target || actual.profile != profile {
++            return Err("selected command snapshot belongs to a different authored revision".into());
++        }
++        Ok(read_phase(&tx, &actual, &children)?.map(|members| members.into_iter().map(|m| (m.name, m.emitted_digest)).collect()))
++    }
++
++    pub fn is_pinnable_semantic_snapshot(&self, id: SemanticSnapshotRoot) -> Result<bool> {
++        let phase_scope = {
++            let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
++            let Some((scope, _)) = semantic_snapshot::semantic_catalog_row(&tx, id)? else { return Ok(false); };
++            scope
++        };
++        let selected = BuildSourceSelection { root: phase_scope.authored, project: phase_scope.project, target: phase_scope.target };
++        if self.verified_installed_build_snapshot(&selected, &phase_scope.profile, id)? { return Ok(true); }
++        Ok(self.read_semantic_snapshot(id)?.is_some())
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/derivation_image.rs b/crates/wosy-daemon/src/derivation_image.rs
@@ -24639,7 +24973,7 @@ index 0000000..d76072f
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..fc06cd3 100644
+index 3398902..242b861 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,7 @@ use wosy_syntax::{
@@ -24761,8 +25095,13 @@ index 3398902..fc06cd3 100644
          };
          if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
      }
-@@ -404,6 +426,18 @@ fn validate_shape(node: &Node) -> Result<()> {
-         SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
+@@ -401,9 +423,22 @@ fn validate_shape(node: &Node) -> Result<()> {
+         BuildDiagnosticReceipt => count == 4,
+         SavedBuildDiagnostic => count == 1,
+         SemanticSnapshot => wosy_protocol::SemanticSnapshotRoot::decode(node).is_some(),
+-        SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
++        SemanticComptime | SemanticCheck => count == 1,
++        SemanticBuild => count >= 1,
          SemanticCheckPartial => count == 3,
          SemanticCheckModulePartial => count == 2,
 +        SemanticCheckSelection => count == 2 && canonical_check_selection::SelectionBasis::decode(&node.data).is_some(),
@@ -24780,7 +25119,7 @@ index 3398902..fc06cd3 100644
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +476,12 @@ enum Edge {
+@@ -442,6 +477,12 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -24793,7 +25132,7 @@ index 3398902..fc06cd3 100644
  }
  
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -454,6 +494,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -454,6 +495,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Syntax)),
              _ => (Edge::Annotation, Exact(Annotations)),
          },
@@ -24808,10 +25147,15 @@ index 3398902..fc06cd3 100644
          ExecutableFile => (Edge::Executable, Exact(Syntax)),
          AnnotationFile => (Edge::Annotation, Exact(Annotations)),
          Executables => (Edge::ProjectionEntry, Exact(ExecutableFile)),
-@@ -502,11 +550,20 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -500,13 +549,24 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+             1 => (Edge::Executable, Exact(Executables)),
+             _ => (Edge::Dependencies, Exact(Dependencies)),
          },
-         SemanticComptime | SemanticBuild | SemanticCheck =>
+-        SemanticComptime | SemanticBuild | SemanticCheck =>
++        SemanticComptime | SemanticCheck =>
              (Edge::SemanticSource, Exact(SourcePreparation)),
++        SemanticBuild if i == 0 => (Edge::SemanticSource, Exact(SourcePreparation)),
++        SemanticBuild => (Edge::ProjectionEntry, Exact(RetainedExecutableLlvm)),
 +        SemanticCheckSelection if i == 0 => (Edge::CheckSelectionFiles, Exact(CheckSelectionFiles)),
 +        SemanticCheckSelection => (Edge::CheckSelectionQueries, Exact(CheckSelectionQueries)),
 +        CheckSelectionFiles => (Edge::Files, Exact(File)),
@@ -24830,7 +25174,7 @@ index 3398902..fc06cd3 100644
      }
  }
  
-@@ -939,6 +996,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +999,7 @@ struct ConfiguredSourceView {
  }
  
  pub struct AuthoredFile {
@@ -24838,7 +25182,7 @@ index 3398902..fc06cd3 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1128,7 @@ impl SourceView {
+@@ -1070,6 +1131,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -24846,7 +25190,7 @@ index 3398902..fc06cd3 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1139,7 @@ mod main_flow_check_wire;
+@@ -1080,5 +1142,9 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
  
  
@@ -24854,12 +25198,14 @@ index 3398902..fc06cd3 100644
 +pub use canonical_check_selection::SelectionBasis as CanonicalCheckSelection;
  mod canonical_check_queries;
  pub use canonical_check_queries::{CanonicalCheckQuery, CanonicalCheckQueryResult};
++
++mod command_snapshot;
 diff --git b/crates/wosy-daemon/src/persisted_executable_llvm.rs b/crates/wosy-daemon/src/persisted_executable_llvm.rs
 new file mode 100644
-index 0000000..6ad44f5
+index 0000000..54649f9
 --- /dev/null
 +++ b/crates/wosy-daemon/src/persisted_executable_llvm.rs
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,287 @@
 +//! Recomputable executable LLVM derivation. Publication never selects an
 +//! artifact, runs a tool, or retains an authored workspace generation.
 +use crate::{key, read_verified_node_with, Kind, Node, NodeId, Result};
@@ -24941,6 +25287,17 @@ index 0000000..6ad44f5
 +    pub(super) fn inspect(self, tx: &Transaction, limit: usize) -> Result<Option<RetainedLlvmDescriptor>> {
 +        let Some(node) = self.read_indexed(tx, limit)? else { return Ok(None); };
 +        Self::descriptor(&node, limit)
++    }
++
++    /// Immutable already-persisted compiler projection backing a BuildRoot.
++    /// Return only the node authority and checked metadata, never copy IR
++    /// bytes into the new aggregate or admit client-supplied IR data.
++    pub(super) fn semantic_attachment(self, tx: &Transaction, limit: usize)
++        -> Result<Option<(NodeId, RetainedLlvmDescriptor)>>
++    {
++        let Some(node) = self.read_indexed(tx, limit)? else { return Ok(None); };
++        let Some(metadata) = Self::descriptor(&node, limit)? else { return Ok(None); };
++        Ok(Some((Node::id(&node.encode()), metadata)))
 +    }
 +
 +    pub(super) fn load(self, tx: &Transaction, limit: usize) -> Result<Option<Arc<ExecutableLlvmReceipt>>> {
@@ -25189,7 +25546,7 @@ index df78df5..a89f7ac 100644
          entry: &FileKey, modules: BTreeMap<FileKey, NodeId>, mut files: BTreeMap<FileKey, FileEntry>,
          mut module_edges: BTreeMap<FileKey, Vec<NodeId>>,
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..750e6ab 100644
+index 5c3b482..454927f 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
 @@ -73,7 +73,7 @@ impl Drop for PreparedAllocation {
@@ -25385,7 +25742,29 @@ index 5c3b482..750e6ab 100644
          // Lease admission and the census cut share one short gate. Reads and
          // filesystem inspection never hold it during graph traversal.
          let (tx, active) = {
-@@ -1030,6 +1162,17 @@ impl SourceStore {
+@@ -974,9 +1106,20 @@ impl SourceStore {
+                 }
+                 if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
+                 let payload = reader.verified(id)?;
+-                if payload.kind != kind || payload.children != [selected.authored] {
++                if payload.kind != kind || payload.children.first() != Some(&selected.authored) {
+                     return Err("invalid retained semantic snapshot component ownership".into());
+                 }
++                if let Some(attachments) = super::command_snapshot::phase_component_layout(&payload, selected.authored)? {
++                    for &id in &attachments {
++                        let attachment = reader.verified(id)?;
++                        if attachment.kind != Kind::RetainedExecutableLlvm || attachment.children.len() != 3 {
++                            return Err("invalid retained named Build attachment".into());
++                        }
++                    }
++                    walk(&mut reader,
++                        attachments.into_iter().map(|node| (node, WalkOrigin::Graph(CstKindEncoding::Current))),
++                        None, PROTECTED, limit, &mut marks)?;
++                }
+                 if let Some(digest) = super::semantic_snapshot::component_payload_digest(&payload)? {
+                     *marks.cas.entry(digest).or_default() |= PROTECTED;
+                 }
+@@ -1030,6 +1173,17 @@ impl SourceStore {
              Ok(())
          })?;
  
@@ -25403,7 +25782,7 @@ index 5c3b482..750e6ab 100644
          let mut candidates = BTreeSet::new();
          for &root in &nominated {
              let candidate_owner = reader.root_owner(root)?;
-@@ -1041,11 +1184,100 @@ impl SourceStore {
+@@ -1041,11 +1195,100 @@ impl SourceStore {
              }
          }
  
@@ -25504,7 +25883,7 @@ index 5c3b482..750e6ab 100644
          // Independently derived Check projections share the owning source's
          // retention class, unless also referenced by a full historical root.
          rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
-@@ -1125,7 +1357,7 @@ impl SourceStore {
+@@ -1125,7 +1368,7 @@ impl SourceStore {
                  _ => {}
              }
          }
@@ -25707,7 +26086,7 @@ index 0193c85..4d90568 100644
  pub(super) enum SiteScope {
      AuthoredFile,
 diff --git a/crates/wosy-daemon/src/rooted_llvm.rs b/crates/wosy-daemon/src/rooted_llvm.rs
-index 2f4e297..bdfd621 100644
+index 2f4e297..0a513f7 100644
 --- a/crates/wosy-daemon/src/rooted_llvm.rs
 +++ b/crates/wosy-daemon/src/rooted_llvm.rs
 @@ -9,7 +9,7 @@ use super::{
@@ -25755,7 +26134,7 @@ index 2f4e297..bdfd621 100644
  /// One explicit declared root artifact variant. These are LLVM bytes,
  /// not evidence of a completed external builder or sufficient cache key.
  #[derive(Debug)]
-@@ -89,6 +102,36 @@ pub struct RootedNamedArtifact {
+@@ -89,6 +102,49 @@ pub struct RootedNamedArtifact {
      pub output: String,
      pub partition: RootedLlvmPartition,
      source_input: NamedArtifactSourceInput,
@@ -25782,6 +26161,19 @@ index 2f4e297..bdfd621 100644
 +    owner: super::retention_plan::LeaseGrant,
 +}
 +
++impl RetainedDeclaredArtifact {
++    pub(super) fn semantic_attachment(&self, tx: &surrealkv::Transaction, limit: usize)
++        -> Result<Option<(NodeId, NodeId)>>
++    {
++        let Some((node, metadata)) = self.cut.semantic_attachment(tx, limit)? else { return Ok(None); };
++        if !metadata.comptime_absent || metadata.digest != self.digest || metadata.bytes != self.bytes
++            || self.retained_partition != self.cut.identity {
++            return Err("retained artifact attachment differs from its compiler-derived inputs".into());
++        }
++        Ok(Some((node, self.compiler_image)))
++    }
++}
++
 +pub struct RetainedDeclaredRoster {
 +    pub root: NodeId,
 +    pub profile: String,
@@ -25792,7 +26184,7 @@ index 2f4e297..bdfd621 100644
  }
  
  /// Authority observed inside the same source lease and compiler plan as
-@@ -100,6 +143,7 @@ pub struct NamedArtifactSourceInput {
+@@ -100,6 +156,7 @@ pub struct NamedArtifactSourceInput {
      pub dependency_routes: NodeId,
      pub locked_inputs_and_patches: NodeId,
      pub selected_codegen: NodeId,
@@ -25800,7 +26192,7 @@ index 2f4e297..bdfd621 100644
  }
  
  impl RootedNamedArtifact {
-@@ -130,6 +174,9 @@ pub struct RootedLlvmPartition {
+@@ -130,6 +187,9 @@ pub struct RootedLlvmPartition {
      pub grammar_verified_files: usize,
      pub grammar_reparsed_files: usize,
      pub grammar_verification: Duration,
@@ -25810,7 +26202,7 @@ index 2f4e297..bdfd621 100644
  }
  
  #[derive(Clone, Copy, PartialEq, Eq)]
-@@ -145,19 +192,49 @@ struct ProjectionEvidence {
+@@ -145,19 +205,49 @@ struct ProjectionEvidence {
  }
  
  
@@ -25862,7 +26254,7 @@ index 2f4e297..bdfd621 100644
          ))?;
          serde_json::to_writer(&mut routes, &(
              &metadata.source.package, &metadata.source.path, metadata.imports.len(), module.imports.len(),
-@@ -170,18 +247,19 @@ fn named_artifact_source_input(
+@@ -170,18 +260,19 @@ fn named_artifact_source_input(
              routes.update(&(ordinal.0 as u64).to_le_bytes());
          }
      }
@@ -25891,7 +26283,7 @@ index 2f4e297..bdfd621 100644
      })
  }
  
-@@ -192,6 +270,7 @@ pub(super) enum ScalarPlanning {
+@@ -192,6 +283,7 @@ pub(super) enum ScalarPlanning {
  
  pub(super) struct ScalarPlan {
      named_artifact: Option<(String, String, NamedArtifactSourceInput)>,
@@ -25899,7 +26291,7 @@ index 2f4e297..bdfd621 100644
      root: NodeId,
      profile: String,
      exports: Option<BTreeMap<String, String>>,
-@@ -205,6 +284,9 @@ pub(super) struct ScalarPlan {
+@@ -205,6 +297,9 @@ pub(super) struct ScalarPlan {
      order: RootedOrder,
      receipt_key: Option<ExecutableLlvmKey>,
      stable_symbols: bool,
@@ -25909,7 +26301,7 @@ index 2f4e297..bdfd621 100644
  }
  
  pub(super) struct ScalarObservation<T> {
-@@ -216,6 +298,7 @@ pub(super) struct ScalarObservation<T> {
+@@ -216,6 +311,7 @@ pub(super) struct ScalarObservation<T> {
      module_count: usize,
      grammar_reparsed_files: usize,
      grammar_verification: Duration,
@@ -25917,7 +26309,7 @@ index 2f4e297..bdfd621 100644
  }
  
  pub(super) enum ScalarOutcome<T> {
-@@ -360,6 +443,64 @@ impl SourceStore {
+@@ -360,6 +456,64 @@ impl SourceStore {
          Ok((answer, builder))
      }
  
@@ -25982,7 +26374,7 @@ index 2f4e297..bdfd621 100644
      fn finish_ll(
          &self, lease: &SourceLease, result: &RootedLlvmProjection, evidence: ProjectionEvidence,
      ) -> Result<Option<Arc<ExecutableLlvmReceipt>>> {
-@@ -395,6 +536,190 @@ impl SourceStore {
+@@ -395,6 +549,190 @@ impl SourceStore {
          Ok(admitted.and_then(|(receipt, retired)| { drop(retired); receipt }))
      }
  
@@ -26173,7 +26565,7 @@ index 2f4e297..bdfd621 100644
      pub(super) fn project_named_ll_for_lease(
          &self, lease: &SourceLease, profile: String, requested: String,
          limits: BaseCstAdmissionLimits, output_bytes: usize,
-@@ -402,8 +727,8 @@ impl SourceStore {
+@@ -402,8 +740,8 @@ impl SourceStore {
          use RootedNamedArtifactProjection as Projection;
          let (tx, _read) = self.begin_leased_source(lease.grant(), Mode::ReadOnly)?
              .ok_or(BuildRequestRejection::Expired)?;
@@ -26184,7 +26576,7 @@ index 2f4e297..bdfd621 100644
              &tx, lease.grant().root, profile, Some(&requested), limits, version,
              ExecutableReceiptPolicy::Derivation,
          )? {
-@@ -413,15 +738,28 @@ impl SourceStore {
+@@ -413,15 +751,28 @@ impl SourceStore {
                  return Ok(Projection::Unsupported(reason));
              }
          };
@@ -26216,7 +26608,7 @@ index 2f4e297..bdfd621 100644
              RootedLlvmProjection::Unsupported(reason) => Projection::Unsupported(reason),
              RootedLlvmProjection::Rejected(reason) => Projection::Rejected(reason),
          })
-@@ -470,14 +808,14 @@ impl SourceStore {
+@@ -470,14 +821,14 @@ impl SourceStore {
          if !config.profiles.contains_key(&profile) {
              return Ok(ScalarPlanning::Unsupported(Unsupported::ProfileNotSelected));
          }
@@ -26234,7 +26626,7 @@ index 2f4e297..bdfd621 100644
          };
          let layout = match artifact.target_layout() {
              Ok(layout) => layout,
-@@ -492,14 +830,35 @@ impl SourceStore {
+@@ -492,14 +843,35 @@ impl SourceStore {
          // The admitted index fixes the same first-discovery order and
          // ordered destinations as the ordinary project source loader.
          let order = RootedOrder::from_parts(&config.entry, index.modules, index.files, index.module_edges);
@@ -26271,7 +26663,7 @@ index 2f4e297..bdfd621 100644
          } else if identity == RootedLlvmIdentity::Executable {
              Some(ExecutableLlvmKey::new(image, config_id, executable, dependencies, &profile, &order))
          } else {
-@@ -507,8 +866,8 @@ impl SourceStore {
+@@ -507,8 +879,8 @@ impl SourceStore {
          };
          let layout = ScalarTargetLayout { pointer_size: layout.pointer_size, pointer_alignment: layout.pointer_alignment };
          Ok(ScalarPlanning::Ready(ScalarPlan {
@@ -26282,7 +26674,7 @@ index 2f4e297..bdfd621 100644
          }))
      }
  
-@@ -519,7 +878,9 @@ impl SourceStore {
+@@ -519,7 +891,9 @@ impl SourceStore {
          use RootedLlvmProjection as Projection;
          let exports = plan.exports.take();
          let identity = plan.identity;
@@ -26293,7 +26685,7 @@ index 2f4e297..bdfd621 100644
              else { RootedLlvmOrigin::LiveExecutableReceipt };
          let receipt_key = plan.receipt_key;
          let ordinary = self.observe_planned_scalar(tx, plan, limits,
-@@ -532,12 +893,16 @@ impl SourceStore {
+@@ -532,12 +906,16 @@ impl SourceStore {
                          Ok(partition) => partition,
                          Err(error) => return Ok(Err(error)),
                      };
@@ -26311,7 +26703,7 @@ index 2f4e297..bdfd621 100644
          });
          match ordinary.outcome {
              ScalarOutcome::Unsupported(reason) => Ok(Projection::Unsupported(reason)),
-@@ -566,13 +931,15 @@ impl SourceStore {
+@@ -566,13 +944,15 @@ impl SourceStore {
          use RootedLlvmRejection as Rejection;
          use RootedLlvmUnsupported as Unsupported;
  
@@ -26329,7 +26721,7 @@ index 2f4e297..bdfd621 100644
          });
          let cache_hit = llvm_memo.as_ref().is_some_and(|(receipt, _)| receipt.is_some());
          let compile_modules = if !cache_hit { module_count } else { 0 };
-@@ -586,10 +953,16 @@ impl SourceStore {
+@@ -586,10 +966,16 @@ impl SourceStore {
              if module.file.metadata.source.path.as_path().to_str().is_none_or(|path| path.contains('\\')) {
                  // Legacy ordinary Build rewrites the display path. This is
                  // not the same identity as the rooted native path.
@@ -26348,7 +26740,7 @@ index 2f4e297..bdfd621 100644
                  owners.push(owner);
                  original_owners.extend(authored);
              }
-@@ -600,7 +973,17 @@ impl SourceStore {
+@@ -600,7 +986,17 @@ impl SourceStore {
          let mut authored_sources = HashMap::new();
          let mut original_owners = original_owners.into_iter();
          for (ordinal, module) in order.modules.into_iter().enumerate() {
@@ -26367,7 +26759,7 @@ index 2f4e297..bdfd621 100644
              let trees = match (cache_hit, grammar_known) {
                  (true, true) => FileTree::None,
                  (true, false) => FileTree::Authored,
-@@ -615,10 +998,14 @@ impl SourceStore {
+@@ -615,10 +1011,14 @@ impl SourceStore {
              if !grammar_known {
                  let verification = Instant::now();
                  let Some(present) = verified_authored_comptime(&module.file, &parser.categories, &checked)? else {
@@ -26383,7 +26775,7 @@ index 2f4e297..bdfd621 100644
                  if let Some((_, grammar)) = llvm_memo.as_mut() { grammar.verified(&module.file, present); }
              }
              if cache_hit { continue; }
-@@ -663,7 +1050,7 @@ impl SourceStore {
+@@ -663,7 +1063,7 @@ impl SourceStore {
              };
              input.push((declarations, bindings));
          }
@@ -26392,7 +26784,7 @@ index 2f4e297..bdfd621 100644
          if cache_hit {
              // This branch never prepares compiler state and is available
              // only to LLVM projection, not to historical diagnostics.
-@@ -722,6 +1109,26 @@ mod tests {
+@@ -722,6 +1122,26 @@ mod tests {
      use std::task::Poll;
      use wosy_protocol::BuildSourceSelection;
  
@@ -26464,10 +26856,20 @@ index 0da7fd3..01df5c1 100644
      }
  }
 diff --git a/crates/wosy-daemon/src/semantic_snapshot.rs b/crates/wosy-daemon/src/semantic_snapshot.rs
-index 58a6831..5b0ddb8 100644
+index 58a6831..7d547bf 100644
 --- a/crates/wosy-daemon/src/semantic_snapshot.rs
 +++ b/crates/wosy-daemon/src/semantic_snapshot.rs
-@@ -214,26 +214,119 @@ pub(super) fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
+@@ -160,6 +160,9 @@ struct CheckProjection {
+ }
+ 
+ pub(super) fn component_payload_digest(node: &Node) -> Result<Option<NodeId>> {
++    if let Some(&owner) = node.children.first() {
++        if super::command_snapshot::phase_component_layout(node, owner)?.is_some() { return Ok(None); }
++    }
+     let payload = match node.kind {
+         Kind::SemanticBuild => serde_json::from_slice::<BuildProjection>(&node.data)?.payload,
+         Kind::SemanticCheck => serde_json::from_slice::<CheckProjection>(&node.data)?.payload,
+@@ -214,26 +217,119 @@ pub(super) fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
  // or permission to skip the external tools.
  const TYPED_COMPTIME_BY_SOURCE: u8 = 24;
  
@@ -26604,7 +27006,7 @@ index 58a6831..5b0ddb8 100644
      }
      Ok(())
  }
-@@ -264,12 +357,22 @@ impl SourceStore {
+@@ -264,12 +360,22 @@ impl SourceStore {
  
      pub(super) async fn retain_exact_typed_comptime(&self, lease: &SourceLease, data: Vec<u8>)
          -> Result<Option<bool>> {
@@ -26628,7 +27030,7 @@ index 58a6831..5b0ddb8 100644
          loop {
              let Some((mut tx, _owner)) = self.begin_leased_source(grant, surrealkv::Mode::ReadWrite)?
                  else { return Ok(None); };
-@@ -281,8 +384,10 @@ impl SourceStore {
+@@ -281,8 +387,10 @@ impl SourceStore {
                  return Ok(lease.finish_current(|| true));
              }
              tx.set_durability(Durability::Immediate);
@@ -26639,7 +27041,7 @@ index 58a6831..5b0ddb8 100644
              let mut commit = std::pin::pin!(tx.commit());
              let mut started = false;
              let committed = poll_fn(|context| {
-@@ -299,6 +404,255 @@ impl SourceStore {
+@@ -299,6 +407,255 @@ impl SourceStore {
              }
          }
      }
@@ -26895,7 +27297,7 @@ index 58a6831..5b0ddb8 100644
  }
  
  fn child(tx: &mut Transaction, source: NodeId, kind: Kind, data: Vec<u8>) -> Result<NodeId> {
-@@ -841,7 +1195,7 @@ pub(super) fn semantic_catalog_row(
+@@ -841,7 +1198,7 @@ pub(super) fn semantic_catalog_row(
      Ok(Some((scope, children)))
  }
  
@@ -26904,7 +27306,7 @@ index 58a6831..5b0ddb8 100644
      use surrealkv::LSMIterator;
      if tx.get(&key(INTERN, id))?.is_none_or(|row| row.as_slice() != id.0) {
          return Err("semantic component has inconsistent interning authority".into());
-@@ -857,7 +1211,7 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
+@@ -857,7 +1214,7 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
          let mut seen = std::collections::BTreeSet::new();
          let mut rows = tx.range(prefix.as_slice(), upper.as_slice())?;
          rows.seek_first()?;
@@ -26913,7 +27315,7 @@ index 58a6831..5b0ddb8 100644
              let row: [u8; 66] = rows.key().user_key().try_into().map_err(|_| "invalid semantic edge key")?;
              if !expected.contains(&row) || !rows.value_ref()?.as_ref().is_empty() || !seen.insert(row) {
                  return Err("semantic component has inconsistent outgoing edge".into());
-@@ -866,10 +1220,9 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
+@@ -866,10 +1223,9 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
          }
          if seen != expected { return Err("semantic component is missing an outgoing edge".into()); }
      }
@@ -26927,7 +27329,7 @@ index 58a6831..5b0ddb8 100644
          if tx.get(&reverse)?.is_none_or(|row| !row.as_slice().is_empty()) {
              return Err("semantic component is missing an exact incoming edge".into());
          }
-@@ -958,4 +1311,5 @@ mod partial_owner_tests {
+@@ -958,4 +1314,5 @@ mod partial_owner_tests {
          assert!(owner.verify(id(80), Kind::SemanticCheckModulePartial, &[id(90), id(2)], &mut read).is_err());
          assert_eq!(reads, BTreeMap::from([(id(70), 1), (id(71), 1), (id(80), 1), (id(81), 1)]));
      }
