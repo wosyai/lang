@@ -1383,24 +1383,56 @@ impl<'ctx> NamedObjectStorage<'ctx> {
     }
 }
 
+fn default_object_release<'ctx>(context: &'ctx Context, state: &EmitState<'ctx, '_>)
+    -> Result<runtime_array::AllocatorRelease<'ctx>, String>
+{
+    declare_core_runtime(context, state.module);
+    let pointer = context.ptr_type(AddressSpace::default());
+    let callback = |name: &str, parameters: &[BasicMetadataTypeEnum<'ctx>], free_storage: bool| {
+        if let Some(found) = state.module.get_function(name) { return Ok::<_, String>(found); }
+        let routine = state.module.add_function(name, context.void_type().fn_type(parameters, false), Some(Linkage::Internal));
+        let builder = context.create_builder();
+        builder.position_at_end(context.append_basic_block(routine, "entry"));
+        if free_storage {
+            let free = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing default object release")?;
+            let address = routine.get_first_param().ok_or("default release has no backing operand")?;
+            builder.build_call(free, &[address.into()], "").map_err(builder_error)?;
+        }
+        builder.build_return(None).map_err(builder_error)?;
+        Ok(routine)
+    };
+    let release = callback("__wosy_retire_default_materialized_object", &[pointer.into(), pointer.into()], true)?;
+    let view = callback("__wosy_default_object_has_no_retained_view", &[pointer.into()], false)?;
+    Ok(runtime_array::AllocatorRelease {
+        code: release.as_global_value().as_pointer_value(),
+        environment: pointer.const_null(),
+        drop_view: view.as_global_value().as_pointer_value(),
+    })
+}
+
 pub(super) fn materialize_named_object<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     ty: &ScalarType,
-    selection: ArrayAllocatorSelection<'ctx>,
+    selection: Option<ArrayAllocatorSelection<'ctx>>,
     fallible: bool,
 ) -> Result<NamedObjectStorage<'ctx>, String> {
     let mode = if fallible { AllocationFailure::Nullable } else { AllocationFailure::Panic };
     let (pointer, release) = emit_physical_backing(
-        context, state, ty, context.i64_type().const_int(1, false), Some(selection), mode,
+        context, state, ty, context.i64_type().const_int(1, false), selection, mode,
     )?;
-    Ok(NamedObjectStorage { pointer, release: release.ok_or("named storage lost its selected release")? })
+    let release = match (selection, release) {
+        (Some(_), Some(release)) => release,
+        (None, None) => default_object_release(context, state)?,
+        _ => return Err("physical materialization lost its validated release contract".into()),
+    };
+    Ok(NamedObjectStorage { pointer, release })
 }
 
 /// Install a record in the selected physical storage only after allocation
 /// succeeds. Passing the final place to the literal lowering leaves the
 /// record's fields in that storage, not in a temporary copied into it.
-pub(super) fn install_named_record<'ctx, 'module>(
+pub(super) fn install_materialized_binding<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     receiver: &crate::ScalarOutputReceiver,
@@ -1408,13 +1440,23 @@ pub(super) fn install_named_record<'ctx, 'module>(
     path: super::expression::ExpressionPath<'_>,
     fallible: bool,
 ) -> Result<(), String> {
-    let selection = select_array_allocator(state, receiver.allocator.as_ref())?
-        .ok_or("named record has no checked allocator selection")?;
+    let selection = select_array_allocator(state, receiver.allocator.as_ref())?;
     let storage = materialize_named_object(context, state, &receiver.ty, selection, fallible)?;
     let live = storage.live_flag(context, state)?;
     let initialize = |state: &mut EmitState<'ctx, 'module>| -> Result<(), String> {
         if let ScalarExpression::StructLiteral { fields, .. } = value {
             return memory::emit_struct_literal_at(context, state, &receiver.ty, fields, path, storage.pointer);
+        }
+        if let (ScalarType::Array { element, length, .. }, ScalarExpression::ArrayLiteral { elements, .. }) =
+            (&receiver.ty, value)
+        {
+            if *length != elements.len() as u64 { return Err("materialized fixed array length mismatch".into()); }
+            return memory::initialize_runtime_array_literal(context, state, storage.pointer, element, elements, path);
+        }
+        if let (ScalarType::Array { .. }, ScalarExpression::GeneratedArray { factory, count, span }) =
+            (&receiver.ty, value)
+        {
+            return memory::emit_generated_array_at(context, state, &receiver.ty, factory, count, *span, path, storage.pointer);
         }
         let contents = match path {
             super::expression::ExpressionPath::Single =>

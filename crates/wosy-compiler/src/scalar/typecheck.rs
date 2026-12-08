@@ -895,8 +895,10 @@ impl TailConditionalTyping<'_> {
             let valid = matches!(binding.receivers.as_slice(), [receiver] if
                 (matches!(receiver.ty, ScalarType::RuntimeArray { .. }) &&
                     matches!(&binding.value, ScalarExpression::ArrayLiteral { .. } | ScalarExpression::GeneratedArray { .. })) ||
-                (receiver.allocator.is_some() && matches!(receiver.ty, ScalarType::Struct(_)) &&
-                    matches!(&binding.value, ScalarExpression::StructLiteral { .. })));
+                (matches!(receiver.ty, ScalarType::Struct(_)) &&
+                    matches!(&binding.value, ScalarExpression::StructLiteral { .. } | ScalarExpression::Call { .. })) ||
+                (matches!(receiver.ty, ScalarType::Array { .. }) &&
+                    matches!(&binding.value, ScalarExpression::ArrayLiteral { .. } | ScalarExpression::GeneratedArray { .. })));
             if !valid {
                 diagnostics.push(self.diagnostic("B0003",
                     "fallible allocation requires one materializing destination and its initializer", span));
@@ -1068,7 +1070,7 @@ impl TailConditionalTyping<'_> {
     ) {
         let Some(allocator @ ScalarExpression::Name { name, span }) = qualifier else { return };
         if !matches!(destination, ScalarType::RuntimeArray { .. })
-            && !(records && matches!(destination, ScalarType::Struct(_)))
+            && !(records && matches!(destination, ScalarType::Struct(_) | ScalarType::Array { .. }))
         {
             diagnostics.push(self.diagnostic("B0003",
                 "qualified materialization needs an independent physical destination", *span));

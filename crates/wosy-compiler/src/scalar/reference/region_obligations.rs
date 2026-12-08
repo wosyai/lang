@@ -36,11 +36,16 @@ pub(super) enum Error {
     RetiringRegionMember,
 }
 
-#[derive(Default)]
-pub(super) struct RegionPlan {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RegionPlan {
     pub(super) local_owners: BTreeMap<ReferenceBindingId, ReferenceScopeId>,
     pub(super) members: BTreeMap<ReferenceBindingId, ReferenceBindingId>,
     pub(super) retire: BTreeMap<CfgPointId, ReferenceBindingId>,
+    pub(super) call_receivers: BTreeMap<CfgPointId, BTreeMap<usize, ReferenceBindingId>>,
+    pub(super) transfers: BTreeMap<CfgPointId, BTreeSet<ReferenceBindingId>>,
+    pub(super) incoming_owners: BTreeMap<CfgPointId, BTreeSet<ReferenceBindingId>>,
+    pub(super) deferred_allocator_uses: BTreeSet<ReferenceBindingId>,
+
 }
 
 /// A resolved output may carry the arena itself, a member backed by that
@@ -57,7 +62,26 @@ pub(super) enum UntransferableRegion {
     DuplicateOwnerOutput(ReferenceBindingId),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DirectRegionReturn {
+    pub(super) terminal: CfgPointId,
+    pub(super) owners: Vec<(usize, ReferenceBindingId)>,
+    pub(super) members: Vec<RegionalOutput>,
+}
+
 impl RegionPlan {
+    pub(super) fn has_facts(&self) -> bool {
+        !(self.local_owners.is_empty() && self.members.is_empty()
+            && self.call_receivers.is_empty() && self.retire.is_empty())
+    }
+
+    pub(super) fn record_call_receiver(
+        &mut self, call: CfgPointId, output: usize, binding: ReferenceBindingId,
+    ) {
+        let previous = self.call_receivers.entry(call).or_default().insert(output, binding);
+        assert!(previous.is_none(), "each resolved call output has one receiver");
+    }
+
     /// Build the output-side proof from the stabilized exact returned binding
     /// receipts. Callers can use the output *positions*, not these callee-local
     /// declaration IDs, to establish their own arena and member places.
@@ -83,16 +107,63 @@ impl RegionPlan {
         Ok((owners.into_keys().collect(), members))
     }
 
+    /// Bind transfer to the typed value producer for an authored output,
+    /// rather than to a type, spelling, storage address, or source span.
+    /// A scope-exit event comes after all ReturnOutput receipts have been
+    /// evaluated, so hand-over is checked at the last receipt, not when
+    /// the first member or allocator value was read.
+    pub(super) fn direct_return_proof(
+        &self, cfg: &ScalarReferenceCfg,
+    ) -> Result<Option<DirectRegionReturn>, UntransferableRegion> {
+        let mut terminal = None;
+        let mut outputs = Vec::new();
+        for point in &cfg.points {
+            let CfgPointKind::ReturnOutput { output, value_point, .. } = point.kind else { continue; };
+            terminal = Some(point.id);
+            if let Some(binding) = self.direct_value_binding(cfg, value_point) {
+                outputs.push((output, binding));
+            }
+        }
+        let Some(terminal) = terminal else { return Ok(None); };
+        let (_, members) = self.output_relations(&outputs)?;
+        let owners = outputs.into_iter()
+            .filter(|(_, binding)| self.local_owners.contains_key(binding))
+            .collect::<Vec<_>>();
+        if owners.is_empty() && members.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(DirectRegionReturn { terminal, owners, members }))
+        }
+    }
+
+    fn direct_value_binding(
+        &self, cfg: &ScalarReferenceCfg, original: CfgPointId,
+    ) -> Option<ReferenceBindingId> {
+        let mut value = original;
+        loop {
+            let point = cfg.points.get(value.0).filter(|point| point.id == value)?;
+            value = match &point.kind {
+                CfgPointKind::Read { binding } => return Some(binding.clone()),
+                CfgPointKind::ProjectedOutputForward { captured } if captured.0 < value.0 => *captured,
+                _ => return None,
+            };
+        }
+    }
+
     /// Closure-free local owner fact assembly. All keys above are resolved
     /// compiler bindings, not source strings; reference projections arrive
     /// with the canonical CFG's resolved origin candidates.
     pub(super) fn events(&self, cfg: &ScalarReferenceCfg) -> BTreeMap<CfgPointId, Vec<Event>> {
         let mut events = BTreeMap::<CfgPointId, Vec<Event>>::new();
+        let already_received = self.incoming_owners.values().flatten().collect::<BTreeSet<_>>();
         for point in &cfg.points {
             let row = events.entry(point.id).or_default();
+            if let Some(owners) = self.incoming_owners.get(&point.id) {
+                row.extend(owners.iter().cloned().map(Event::EnterOwned));
+            }
             match &point.kind {
                 CfgPointKind::Bind { binding } => {
-                    if self.local_owners.contains_key(binding) {
+                    if self.local_owners.contains_key(binding) && !already_received.contains(binding) {
                         row.push(Event::EnterOwned(binding.clone()));
                     }
                     if let Some(owner) = self.members.get(binding) {
@@ -149,8 +220,11 @@ impl RegionPlan {
                 }
                 _ => {}
             }
-            if let Some(owner) = self.retire.get(&point.id) {
+            if let Some(owner) = self.retire.get(&point.id).filter(|owner| self.local_owners.contains_key(*owner)) {
                 row.push(Event::Retire(owner.clone()));
+            }
+            if let Some(owners) = self.transfers.get(&point.id) {
+                row.extend(owners.iter().cloned().map(Event::Transfer));
             }
         }
         events.retain(|_, row| !row.is_empty());

@@ -1054,7 +1054,7 @@ pub(super) fn emit_fallible_array_literal<'ctx, 'module>(
     Ok(EmitValue::Basic(descriptor.into()))
 }
 
-fn initialize_runtime_array_literal<'ctx, 'module>(
+pub(super) fn initialize_runtime_array_literal<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
     data: PointerValue<'ctx>,
@@ -1393,6 +1393,34 @@ pub(super) fn emit_generated_array_attempt<'ctx, 'module>(
     allocator: Option<super::ownership::ArrayAllocatorSelection<'ctx>>,
     fallible: bool,
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_generated_array_storage(context, state, ty, factory, count, site, path, allocator, fallible, None)
+}
+
+pub(super) fn emit_generated_array_at<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    ty: &ScalarType,
+    factory: &ScalarExpression,
+    count: &ScalarExpression,
+    site: wosy_syntax::ByteSpan,
+    path: ExpressionPath<'_>,
+    fixed_storage: PointerValue<'ctx>,
+) -> Result<(), String> {
+    emit_generated_array_storage(context, state, ty, factory, count, site, path, None, false, Some(fixed_storage)).map(|_| ())
+}
+
+fn emit_generated_array_storage<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    ty: &ScalarType,
+    factory: &ScalarExpression,
+    count: &ScalarExpression,
+    site: wosy_syntax::ByteSpan,
+    path: ExpressionPath<'_>,
+    allocator: Option<super::ownership::ArrayAllocatorSelection<'ctx>>,
+    fallible: bool,
+    selected_storage: Option<PointerValue<'ctx>>,
+) -> Result<EmitValue<'ctx>, String> {
     let (element, fixed) = match ty {
         ScalarType::Array { element, .. } => (element.as_ref(), true),
         ScalarType::RuntimeArray { element, .. } => (element.as_ref(), false),
@@ -1430,7 +1458,11 @@ pub(super) fn emit_generated_array_attempt<'ctx, 'module>(
         if fallible {
             return Err("fallible generated array lacks a runtime length descriptor".into());
         }
-        (entry_storage_alloca(context, state, ty, "generated_array")?, None, extent)
+        let storage = match selected_storage {
+            Some(storage) => storage,
+            None => entry_storage_alloca(context, state, ty, "generated_array")?,
+        };
+        (storage, None, extent)
     } else if fallible {
         let (data, descriptor) = super::ownership::emit_fallible_array_backing(context, state, element, extent, allocator)?;
         let materialized = state.builder.build_is_not_null(data, "generated_storage_present").map_err(builder_error)?;

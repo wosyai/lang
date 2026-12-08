@@ -267,6 +267,7 @@ struct EmitState<'ctx, 'module> {
     // A constructed aggregate's extractvalue is not the original pointer
     // SSA instruction. Keep exact producer places for allocator provenance.
     selected_return_places: HashMap<(StructValue<'ctx>, usize), PointerValue<'ctx>>,
+    regional_receiving_pairs: Vec<(wosy_syntax::ByteSpan, usize, usize)>,
     runtime_array_owners: BTreeMap<String, bool>,
     assignment_array_receipts: HashMap<(u32, u32, usize), bool>,
     assignment_checked_receipts: HashMap<(u32, u32, usize), Option<inkwell::values::IntValue<'ctx>>>,
@@ -2619,8 +2620,16 @@ fn store_binding_outputs<'ctx, 'module>(
         install_local_runtime_array(context, state, binding, receiver, element, length)?;
         return Ok(());
     }
+    if let ScalarExpression::Call { span, .. } = &binding.value {
+        let receiver_tokens = state.regional_receiving_pairs.iter().filter(|(call, _, _)| call == span)
+            .flat_map(|(_, owner, member)| [*owner, *member])
+            .map(|position| binding.receivers.get(position).map(|receiver| receiver.name_span)
+                .ok_or("typed region result has no matched receiver declaration"))
+            .collect::<Result<Vec<_>, _>>()?;
+        state.storage.track_capture_declarations(receiver_tokens);
+    }
     if aggregate_transfer::store_received_binding(state, binding, &value)? {
-        return Ok(());
+        return register_received_region_bindings(state, binding);
     }
     let receivers = binding_receivers(binding);
     for (position, (name, ty)) in receivers.iter().enumerate() {
@@ -2668,6 +2677,7 @@ fn store_binding_outputs<'ctx, 'module>(
             position,
         )?;
     }
+    register_received_region_bindings(state, binding)?;
     if matches!(&binding.value, ScalarExpression::Assignment(_)) {
         if let EmitValue::Aggregate { outputs, .. } = &value {
             for (position, ty) in outputs.iter().enumerate().skip(receivers.len()) {
@@ -2675,6 +2685,30 @@ fn store_binding_outputs<'ctx, 'module>(
                 release_discarded_assignment_output(context, state, &binding.value, position, ty, previous)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn register_received_region_bindings<'ctx>(
+    state: &mut EmitState<'ctx, '_>, binding: &crate::ScalarBinding,
+) -> Result<(), String> {
+    let ScalarExpression::Call { span, .. } = &binding.value else { return Ok(()); };
+    if binding.output_origin != ScalarBindingOutputOrigin::SingleExpression {
+        return Ok(());
+    }
+    for &(_, owner, member) in state.regional_receiving_pairs.iter().filter(|(call, _, _)| call == span) {
+        let slot = |position| -> Result<_, String> {
+            let receiver: &crate::ScalarOutputReceiver = binding.receivers.get(position)
+                .ok_or("received region has no authored receiver")?;
+            let token = state.storage.authored_tokens.get(&receiver.name);
+            if token != Some(&receiver.name_span) {
+                return Err("received region place lost its declaration identity".into());
+            }
+            state.storage.get(&receiver.name).cloned().ok_or_else(|| "received region place has no storage".into())
+        };
+        let (owner, _) = slot(owner)?;
+        let (member, ty) = slot(member)?;
+        state.storage.region_members.push((member, owner, ty));
     }
     Ok(())
 }
@@ -3198,6 +3232,7 @@ fn emit_function<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         selected_return_places: HashMap::new(),
+        regional_receiving_pairs: reference_cfg.regional_receiving_pairs.clone(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
@@ -3419,6 +3454,7 @@ fn emit_main<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         selected_return_places: HashMap::new(),
+        regional_receiving_pairs: Vec::new(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
@@ -3603,6 +3639,7 @@ fn emit_project_function<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         selected_return_places: HashMap::new(),
+        regional_receiving_pairs: reference_cfg.regional_receiving_pairs.clone(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
@@ -3850,6 +3887,7 @@ fn emit_project_main<'ctx, 'module>(
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         selected_return_places: HashMap::new(),
+        regional_receiving_pairs: Vec::new(),
         runtime_array_owners: BTreeMap::new(),
         assignment_array_receipts: HashMap::new(),
         assignment_checked_receipts: HashMap::new(),
@@ -6695,8 +6733,10 @@ fn emit_block_item<'ctx, 'module>(
                 return Ok(EmitValue::Unit);
             }
             if let [receiver] = binding.receivers.as_slice() {
-                if receiver.allocator.is_some() && matches!(receiver.ty, ScalarType::Struct(_)) {
-                    ownership::install_named_record(context, state, receiver, &binding.value,
+                if matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
+                    && (receiver.allocator.is_some() || binding.fallible_allocation_span.is_some())
+                {
+                    ownership::install_materialized_binding(context, state, receiver, &binding.value,
                         expression::ExpressionPath::Single, binding.fallible_allocation_span.is_some())?;
                     return Ok(EmitValue::Unit);
                 }
@@ -6732,8 +6772,10 @@ fn emit_project_block_item<'ctx, 'module>(
                 return Ok(EmitValue::Unit);
             }
             if let [receiver] = binding.receivers.as_slice() {
-                if receiver.allocator.is_some() && matches!(receiver.ty, ScalarType::Struct(_)) {
-                    ownership::install_named_record(context, state, receiver, &binding.value,
+                if matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
+                    && (receiver.allocator.is_some() || binding.fallible_allocation_span.is_some())
+                {
+                    ownership::install_materialized_binding(context, state, receiver, &binding.value,
                         expression::ExpressionPath::Project { module, modules }, binding.fallible_allocation_span.is_some())?;
                     return Ok(EmitValue::Unit);
                 }

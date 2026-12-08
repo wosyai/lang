@@ -24,7 +24,7 @@ pub(super) mod self_tail;
 mod input_tests;
 mod callable_provenance;
 mod closure_placement;
-mod region_obligations;
+pub(crate) mod region_obligations;
 
 #[cfg(test)]
 pub(super) mod call_site_comparisons {
@@ -203,7 +203,13 @@ pub(super) fn analyze_program_references(
         ));
     }
     let startup_lexical = if errors.is_empty() {
-        derive_initializer_lexical_flows(&call_sites.initialization, &program.items, &program.structs, &program.enums, &mut errors)
+        let contracts = collect_region_contracts(&[ModuleReferenceView {
+            source: &program.source, items: &program.items, results: &mut updates,
+        }]);
+        validate_initializer_region_returns(&call_sites.initialization, &contracts, &mut errors);
+        let mut roots = derive_initializer_lexical_flows(&call_sites.initialization, &program.items, &program.structs, &program.enums, &mut errors);
+        for root in &mut roots { finalize_lexical_regions(root, &contracts, &mut errors); }
+        roots
     } else { Vec::new() };
     ProgramReferenceResults { updates, errors, startup_lexical }
 }
@@ -493,6 +499,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 allocations: BTreeSet::new(),
                 array_receiver_release_candidates: BTreeSet::new(),
                 nominal_qualified_owners: BTreeSet::new(),
+                kinded_region_plan: None,
+                regional_receiving_pairs: Vec::new(),
                 unwritten_raw_bindings: BTreeSet::new(),
                 fallible_array_declarations: Vec::new(),
                 fallible_array_guards: Vec::new(),
@@ -501,6 +509,17 @@ impl<'a> ReferenceFlowBuilder<'a> {
             next_scope: 0,
             cursor: None,
         }
+    }
+
+    fn region_allocator_type(&self, ty: &ScalarType) -> bool {
+        matches!(ty, ScalarType::Struct(id) if self.structs.iter().find(|record| &record.id == id)
+            .and_then(super::allocator_protocol)
+            .is_some_and(|protocol| matches!(protocol.release, super::AllocatorReleaseMode::Region(_))))
+    }
+
+    fn owns_region_output_shape(&self, occurrence: OccurrenceOrdinal) -> bool {
+        self.call_sites.checked_call_signatures.get(&occurrence).is_some_and(|signature|
+            signature.outputs.outputs.iter().any(|output| self.region_allocator_type(&output.ty)))
     }
 
     fn exact_local_region(
@@ -512,7 +531,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
             None => self.names.get(name),
             _ => None,
         };
-        Ok(binding.filter(|id| self.region_plan.local_owners.contains_key(*id)).cloned())
+        Ok(binding.filter(|id|
+            self.binding_types.get(*id).is_some_and(|ty| self.region_allocator_type(ty))
+        ).cloned())
     }
 
     fn assignment_output_types(
@@ -3584,6 +3605,16 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     BTreeSet::new(),
                 );
             }
+            if let (Some(call), BindingOutput::ProjectPrimary { output }) =
+                (call_producer, &secondary[receiver.position - 1])
+            {
+                if self.owns_region_output_shape(primary) {
+                    let CfgPointKind::Bind { binding } = &self.cfg.points[self.cursor.expect("receiver bind").0].kind else {
+                        unreachable!("regional receiving place has exact bind point");
+                    };
+                    self.region_plan.record_call_receiver(call, *output, binding.clone());
+                }
+            }
             self.record_binding_definition(position, receiver.position, false, initializer);
         }
         Ok(())
@@ -3944,6 +3975,24 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             }
                         }
                     }
+                    let id = ReferenceBindingId {
+                        source: self.source.clone(),
+                        function_span: self.function_span,
+                        declaration_span: receiver.span,
+                        block_span: block.span,
+                        kind: ReferenceBindingKind::Declared,
+                    };
+                    // A literal/call initializer is not evaluated if storage
+                    // failed. The kind pins this branch to the exact new
+                    // declaration, not to a second source-level condition.
+                    let attempt = binding.fallible_allocation_span.filter(|_| !matches!(
+                        (&receiver.ty, primary), (ScalarType::RuntimeArray { .. }, ScalarExpression::GeneratedArray { .. })))
+                        .map(|operator| {
+                            let branch = self.point(CfgPointKind::FallibleMaterialization { binding: id.clone() },
+                                operator, scope, BTreeSet::new());
+                            self.cfg.fallible_array_guards.push((branch, id.clone(), true));
+                            branch
+                        });
                     let (raw_null, prepared_raw_null) = match primary {
                         ScalarExpression::Name { name, span }
                             if matches!(receiver.ty, ScalarType::RawPointer(_)) =>
@@ -4010,14 +4059,10 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             .insert(primary_ordinal, initializer.expect("raw null evaluation"));
                     }
                     self.move_value(primary, scope, primary_ordinal)?;
-                    let id = ReferenceBindingId {
-                        source: self.source.clone(),
-                        function_span: self.function_span,
-                        declaration_span: receiver.span,
-                        block_span: block.span,
-                        kind: ReferenceBindingKind::Declared,
-                    };
                     self.binding_types.insert(id.clone(), receiver.ty.clone());
+                    if let Some(call) = call_producer.filter(|_| self.owns_region_output_shape(primary_ordinal)) {
+                        self.region_plan.record_call_receiver(call, 0, id.clone());
+                    }
                     if let ScalarType::Struct(structure) = &receiver.ty {
                         if matches!(primary, ScalarExpression::StructLiteral { .. }) && self.structs.iter()
                             .find(|record| &record.id == structure)
@@ -4032,6 +4077,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             OccurrenceEdge::BindingAllocator { item: item_index, position: 0 });
                         if let Some(OccurrenceNode::Expression(occurrence)) = calls.structure.edges.get(&key) {
                             if let Some(owner) = self.exact_local_region(qualifier, *occurrence)? {
+                                if !self.region_plan.local_owners.contains_key(&owner) {
+                                    self.region_plan.deferred_allocator_uses.insert(owner.clone());
+                                }
                                 self.region_plan.members.insert(id.clone(), owner);
                             } else if let Some(ScalarType::Struct(structure)) = calls.structure.checked_types.expressions.get(occurrence) {
                                 if self.structs.iter().find(|record| &record.id == structure)
@@ -4056,8 +4104,9 @@ impl<'a> ReferenceFlowBuilder<'a> {
                             }
                         }
                     }
-                    let nominal_owner = matches!(receiver.ty, ScalarType::Struct(_))
-                        && binding.receivers.first().is_some_and(|authored| authored.allocator.is_some());
+                    let nominal_owner = matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
+                        && (binding.fallible_allocation_span.is_some()
+                            || binding.receivers.first().is_some_and(|authored| authored.allocator.is_some()));
                     if nominal_owner {
                         self.cfg.nominal_qualified_owners.insert(id.clone());
                     }
@@ -4069,6 +4118,22 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     if let Some(operator) = binding.fallible_allocation_span {
                         let null = self.intern(ReferenceOrigin::Null { span: operator });
                         self.cfg.fallible_array_declarations.push((id.clone(), null));
+                    }
+                    if let Some(attempt) = attempt {
+                        // Remember any checked fields only in the arm which
+                        // ran the physical initializer, not on failure.
+                        if let Some(fields) = self.checked_literal_fields.remove(&primary_ordinal) {
+                            for (field, rhs_point) in fields {
+                                let place = synthetic_member_place(&receiver.name, receiver.span,
+                                    &field, self.cfg.points[rhs_point.0].source_span.range);
+                                let target = self.reference_place(&place, id.clone(), None);
+                                self.uncomputed_point(CfgPointKind::Assign {
+                                    target, rhs_point, previous_origins: BTreeSet::new(), previous_loans: Vec::new(),
+                                }, receiver.span, scope);
+                            }
+                        }
+                        let join = self.point(CfgPointKind::Join, receiver.span, scope, BTreeSet::new());
+                        self.cfg.points[attempt.0].successors.push(join);
                     }
                     let origins = match value {
                         ReferenceValue::Checked(origins) => Some(origins),
@@ -6333,7 +6398,7 @@ fn transfer_reference_facts(
                 CfgPointKind::Bind { binding }
                     if cfg.fallible_array_declarations.iter().any(|(id, _)| id == binding) =>
                 {
-                    state.fallible_status.insert(binding.clone(), None);
+                    state.fallible_status.entry(binding.clone()).or_insert(None);
                     None
                 }
                 CfgPointKind::Bind { binding } if cfg.unwritten_raw_bindings.contains(binding) => {
@@ -6755,7 +6820,11 @@ fn transfer_reference_facts(
                     } else {
                         !*materialized_in_first
                     };
-                    if let Some(status) = next.fallible_status.get_mut(binding) {
+                    if matches!(point.kind, CfgPointKind::FallibleMaterialization { .. }) {
+                        // A loop can reach this authored site again. This is a
+                        // new physical attempt, never the preceding result.
+                        next.fallible_status.insert(binding.clone(), Some(materialized));
+                    } else if let Some(status) = next.fallible_status.get_mut(binding) {
                         if status.is_some_and(|known| known != materialized) {
                             return false;
                         }
@@ -10255,9 +10324,12 @@ pub(super) fn analyze_project_references_with_call_points(
             .collect::<Vec<_>>();
         errors.extend(specialize_reference_results(&mut views, &structs, &enums));
         if errors.is_empty() {
+            let contracts = collect_region_contracts(&views);
             for (index, module) in modules.iter().enumerate() {
                 let Some(region) = call_sites.initialization_region(index) else { continue; };
-                let roots = derive_initializer_lexical_flows(region, &module.items, &structs, &enums, &mut errors);
+                validate_initializer_region_returns(region, &contracts, &mut errors);
+                let mut roots = derive_initializer_lexical_flows(region, &module.items, &structs, &enums, &mut errors);
+                for root in &mut roots { finalize_lexical_regions(root, &contracts, &mut errors); }
                 if !roots.is_empty() {
                     startup_lexical.insert(index, roots);
                 }
@@ -10669,6 +10741,178 @@ fn transfer_function_output_contracts<'a>(
     }
 }
 
+type RegionCallableKey = (SourceIdentity, ByteSpan, Option<usize>);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RegionCallShape {
+    owners: Vec<usize>,
+    members: Vec<region_obligations::RegionalOutput>,
+}
+
+impl From<&region_obligations::DirectRegionReturn> for RegionCallShape {
+    fn from(proof: &region_obligations::DirectRegionReturn) -> Self {
+        Self {
+            owners: proof.owners.iter().map(|(output, _)| *output).collect(),
+            members: proof.members.clone(),
+        }
+    }
+}
+
+fn validate_initializer_region_returns(
+    initialization: &ModuleInitializationRegion,
+    contracts: &HashMap<RegionCallableKey, RegionCallShape>,
+    errors: &mut Vec<ReferenceAnalysisError>,
+) {
+    if contracts.is_empty() { return; }
+    let ModuleInitializationDetail::Occurrences(topology) = &initialization.detail else { return; };
+    for &call in &topology.calls {
+        let Some(ModuleInitializationCallTarget::Direct { declaration, concrete }) =
+            initialization.call_target(call) else { continue; };
+        let arm = match concrete {
+            ConcreteCallSelection::Declaration => None,
+            ConcreteCallSelection::Overload(selection) => Some(selection.arm_index),
+        };
+        if contracts.contains_key(&(declaration.source.clone(), declaration.range, arm)) {
+            errors.push(ReferenceAnalysisError::MissingContext {
+                source_span: SourceSpan::new(initialization.source.clone(), topology.occurrences[call.0].span),
+                reason: ReferenceAnalysisErrorReason::RegionOwnerOutsideFlow,
+            });
+        }
+    }
+}
+
+fn attach_received_regions(
+    cfg: &ScalarReferenceCfg,
+    plan: &mut region_obligations::RegionPlan,
+    contracts: &HashMap<RegionCallableKey, RegionCallShape>,
+) -> (Vec<(ByteSpan, usize, usize)>, Vec<ReferenceAnalysisError>) {
+    if contracts.is_empty() { return (Vec::new(), Vec::new()); }
+    let mut receipts = Vec::new();
+    let mut errors = Vec::new();
+    for point in &cfg.points {
+        let CfgPointKind::Call {
+            output: 0, target: ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete }, ..
+        } = &point.kind else { continue; };
+        let arm = match concrete {
+            ConcreteCallSelection::Declaration => None,
+            ConcreteCallSelection::Overload(selection) => Some(selection.arm_index),
+        };
+        let Some(shape) = contracts.get(&(source.clone(), *declaration_span, arm)) else { continue; };
+        let bindings = plan.call_receivers.get(&point.id);
+        let owner_for = |output| bindings.and_then(|binding| binding.get(&output));
+        for &output in &shape.owners {
+            if let Some(owner) = owner_for(output) {
+                let Some(scope) = cfg.points.iter().find_map(|p| {
+                    matches!(&p.kind, CfgPointKind::Bind { binding } if binding == owner).then_some(p.scope)
+                }) else { continue; };
+                plan.local_owners.insert(owner.clone(), scope);
+                // All projected outputs emerge from this one evaluation;
+                // user ordering of the destination bindings is immaterial.
+                plan.incoming_owners.entry(point.id).or_default().insert(owner.clone());
+            } else {
+                errors.push(ReferenceAnalysisError::MissingContext {
+                    source_span: point.source_span.clone(),
+                    reason: ReferenceAnalysisErrorReason::RegionOwnerOutsideFlow,
+                });
+            }
+        }
+        for relation in &shape.members {
+            if let (Some(owner), Some(member)) = (owner_for(relation.owner_output), owner_for(relation.member_output)) {
+                plan.members.insert(member.clone(), owner.clone());
+                receipts.push((point.source_span.range, relation.owner_output, relation.member_output));
+            }
+        }
+    }
+    (receipts, errors)
+}
+
+fn finalized_region_validation(
+    cfg: &mut ScalarReferenceCfg,
+    contracts: &HashMap<RegionCallableKey, RegionCallShape>,
+) -> Vec<ReferenceAnalysisError> {
+    if cfg.kinded_region_plan.is_none() && contracts.is_empty() { return Vec::new(); }
+    let mut plan = cfg.kinded_region_plan.as_deref().cloned().unwrap_or_default();
+    let (receipts, mut errors) = attach_received_regions(cfg, &mut plan, contracts);
+    if !plan.has_facts() { return errors; }
+    match plan.direct_return_proof(cfg) {
+        Ok(Some(proof)) => {
+            plan.transfers.insert(proof.terminal, proof.owners.into_iter().map(|(_, owner)| owner).collect());
+        }
+        Ok(None) => {},
+        Err(region_obligations::UntransferableRegion::MissingOwnerOutput(owner)
+            | region_obligations::UntransferableRegion::DuplicateOwnerOutput(owner)) => {
+            errors.push(ReferenceAnalysisError::MissingContext {
+                source_span: SourceSpan::new(owner.source, owner.declaration_span),
+                reason: ReferenceAnalysisErrorReason::RegionOwnerOutsideFlow,
+            });
+        }
+    }
+    let events = plan.events(cfg);
+    if !events.is_empty() {
+        errors.extend(region_obligations::analyze(cfg, &events).into_iter().map(|(point, error)| {
+            let reason = match error {
+                region_obligations::Error::MissingRetirement => ReferenceAnalysisErrorReason::RegionReleaseMissing,
+                region_obligations::Error::ReleasedOrTransferred => ReferenceAnalysisErrorReason::RegionReleaseRepeated,
+                region_obligations::Error::RetiringRegionMember => ReferenceAnalysisErrorReason::RegionMemberRequiresFreeAll,
+                _ => ReferenceAnalysisErrorReason::RegionOwnerOutsideFlow,
+            };
+            ReferenceAnalysisError::MissingContext { source_span: cfg.points[point.0].source_span.clone(), reason }
+        }));
+    }
+    if errors.is_empty() {
+        cfg.regional_receiving_pairs = receipts;
+    }
+    errors
+}
+
+fn collect_region_contracts(modules: &[ModuleReferenceView<'_>]) -> HashMap<RegionCallableKey, RegionCallShape> {
+    let mut contracts = HashMap::new();
+    // Each proven return can be used by its callers on subsequent iterations.
+    // The index only grows: unavailable contracts never invent received arenas.
+    loop {
+        let mut discovered = Vec::new();
+        for module in modules.iter() {
+            for (index, result) in module.results.iter() {
+                let ScalarItem::Function(function) = &module.items[*index] else { unreachable!() };
+                for (arm, body) in std::iter::once((None, result)).chain(result.arms.iter().enumerate().map(|(i, body)| (Some(i), body))) {
+                    let key = (module.source.clone(), function.name_span, arm);
+                    let Some(mut plan) = body.cfg.kinded_region_plan.as_deref().cloned() else { continue; };
+                    attach_received_regions(&body.cfg, &mut plan, &contracts);
+                    if let Ok(Some(proof)) = plan.direct_return_proof(&body.cfg) {
+                        let candidate = RegionCallShape::from(&proof);
+                        if contracts.get(&key) != Some(&candidate) {
+                            discovered.push((key, candidate));
+                        }
+                    }
+                }
+            }
+        }
+        if discovered.is_empty() { break; }
+        contracts.extend(discovered);
+    }
+    contracts
+}
+
+fn finalize_lexical_regions(body: &mut PreparedLexicalFlow, contracts: &HashMap<RegionCallableKey, RegionCallShape>, errors: &mut Vec<ReferenceAnalysisError>) {
+        errors.extend(finalized_region_validation(&mut body.cfg, contracts));
+        for child in &mut body.children { finalize_lexical_regions(child, contracts, errors); }
+    }
+fn resolve_region_obligations(modules: &mut [ModuleReferenceView<'_>]) -> Vec<ReferenceAnalysisError> {
+    let contracts = collect_region_contracts(modules);
+    fn validate(body: &mut FunctionReferenceResult, contracts: &HashMap<RegionCallableKey, RegionCallShape>, errors: &mut Vec<ReferenceAnalysisError>) {
+        errors.extend(finalized_region_validation(&mut body.cfg, contracts));
+        for inner in &mut body.lexical { finalize_lexical_regions(inner, contracts, errors); }
+        for arm in &mut body.arms { validate(arm, contracts, errors); }
+    }
+    let mut errors = Vec::new();
+    for module in modules {
+        for (_, body) in module.results.iter_mut() {
+            validate(body, &contracts, &mut errors);
+        }
+    }
+    errors
+}
+
 fn resolve_reference_output_contracts(
     modules: &mut [ModuleReferenceView<'_>],
 ) -> Vec<ReferenceAnalysisError> {
@@ -10704,7 +10948,11 @@ fn resolve_reference_output_contracts(
             }
         }
         if next == contracts.rows {
-            return replays.into_iter().flat_map(|replay| replay.errors).collect();
+            let mut errors = replays.into_iter().flat_map(|replay| replay.errors).collect::<Vec<_>>();
+            if errors.is_empty() {
+                errors.extend(resolve_region_obligations(modules));
+            }
+            return errors;
         }
         previous = std::mem::replace(&mut contracts, ReferenceOutputContracts::new(next));
     }
@@ -11465,20 +11713,8 @@ fn build_reference_body_cfg(
             &mut aggregate,
         ));
         let provisional = transfer_reference_facts((&mut builder.cfg).into(), &BTreeMap::new(), &HashMap::new(), flow, None);
-        let region_events = builder.region_plan.events(&builder.cfg);
-        if !region_events.is_empty() {
-            errors.extend(region_obligations::analyze(&builder.cfg, &region_events).into_iter().map(|(point, error)| {
-                let reason = match error {
-                    region_obligations::Error::MissingRetirement => ReferenceAnalysisErrorReason::RegionReleaseMissing,
-                    region_obligations::Error::ReleasedOrTransferred => ReferenceAnalysisErrorReason::RegionReleaseRepeated,
-                    region_obligations::Error::RetiringRegionMember => ReferenceAnalysisErrorReason::RegionMemberRequiresFreeAll,
-                    _ => ReferenceAnalysisErrorReason::RegionOwnerOutsideFlow,
-                };
-                ReferenceAnalysisError::MissingContext {
-                    source_span: builder.cfg.points[point.0].source_span.clone(),
-                    reason,
-                }
-            }));
+        if builder.region_plan.has_facts() {
+            builder.cfg.kinded_region_plan = Some(Box::new(std::mem::take(&mut builder.region_plan)));
         }
         if provisional.is_empty() {
             for &(end, _) in &builder.aggregate_facts.checked_producer_arms {

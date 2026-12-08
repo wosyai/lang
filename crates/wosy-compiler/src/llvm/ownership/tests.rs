@@ -188,6 +188,8 @@ fn projected_checked_return(independent_scalar_if: bool) -> ScalarFunction {
             allocations: BTreeSet::new(),
             array_receiver_release_candidates: BTreeSet::new(),
             nominal_qualified_owners: BTreeSet::new(),
+            kinded_region_plan: None,
+            regional_receiving_pairs: Vec::new(),
             unwritten_raw_bindings: BTreeSet::new(),
             fallible_array_declarations: Vec::new(),
             fallible_array_guards: Vec::new(),
