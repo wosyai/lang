@@ -184,7 +184,7 @@ fn projected_checked_return(independent_scalar_if: bool) -> ScalarFunction {
 #[test]
 fn projected_checked_returns_classify_exact_arm_points_by_slot() {
     let function = projected_checked_return(false);
-    let (fresh, branches) = fresh_return_outputs(&function.signature, &function.body, function.span, &function.reference_cfg).unwrap();
+    let (fresh, branches) = fresh_return_outputs(&function.signature, &function.body, function.span, &function.reference_cfg, &function.parameters).unwrap();
     assert!(fresh.is_empty());
     assert_eq!(
         branches,
@@ -212,7 +212,7 @@ fn projected_checked_returns_classify_exact_arm_points_by_slot() {
 #[test]
 fn independent_scalar_if_retains_second_projected_owner_slot() {
     let function = projected_checked_return(true);
-    let (fresh, branches) = fresh_return_outputs(&function.signature, &function.body, function.span, &function.reference_cfg).unwrap();
+    let (fresh, branches) = fresh_return_outputs(&function.signature, &function.body, function.span, &function.reference_cfg, &function.parameters).unwrap();
     assert!(fresh.is_empty());
     assert_eq!(branches[&(8, 20)].local, BTreeSet::from([0]));
     assert_eq!(branches[&(8, 20)].covered, BTreeSet::from([0]));
@@ -238,7 +238,7 @@ fn projected_checked_returns_reject_malformed_arm_link() {
     };
     *else_point = CfgPointId(100);
     assert_eq!(
-        fresh_return_outputs(&function.signature, &function.body, function.span, &function.reference_cfg).unwrap_err(),
+        fresh_return_outputs(&function.signature, &function.body, function.span, &function.reference_cfg, &function.parameters).unwrap_err(),
         "invalid return output 0 value link CfgPointId(8) -> CfgPointId(100)"
     );
 }

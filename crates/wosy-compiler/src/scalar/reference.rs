@@ -9184,6 +9184,7 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         && super::typecheck::guarded_fixed_payload(&receiver.ty,
                             &|id| self.structs.iter().find(|row| &row.id == id)))),
                     runtime_literal_length, runtime_returned,
+                    allocator_qualified: binding.receivers.get(receiver.position).is_some_and(|local| local.allocator.is_some()),
                     discardable_literal: !binding.is_allocation
                         && matches!(binding.receivers.as_slice(), [local] if local.allocation_length.is_none())
                         && !runtime_returned && runtime_literal_length.is_none()
@@ -21323,7 +21324,7 @@ fn root_array_accessor(
 
 #[cfg(test)]
 pub(super) fn resolve_project_call_sites(modules: &[ScalarModule]) -> ProjectCallSiteResults {
-    resolve_project_call_sites_impl(modules, OccurrenceTypingInputs::StructuralOnly, None, &[])
+    resolve_project_call_sites_impl(modules, OccurrenceTypingInputs::StructuralOnly, None)
 }
 
 pub(super) fn resolve_project_call_sites_with_occurrences(
@@ -27083,7 +27084,7 @@ fn seal_guarded_scalar_allocations(
             binding: binding.clone(), span: release.source_span.range, named_alias: Some(alias.declaration_span),
         });
     }
-    owners.into_iter().map(|(binding, mut guards, mut accesses)| {
+    let planned: Option<Vec<Option<GuardedScalarAllocation>>> = owners.into_iter().map(|(binding, mut guards, mut accesses)| {
         let declared = bindings.get(binding)?;
         let scope = points.guarded_allocation_scopes.get(&declared.scope.0)?;
         let (entry, exit) = (cfg.points.get(scope.entry.0)?, cfg.points.get(scope.exit.0)?);
@@ -27100,19 +27101,26 @@ fn seal_guarded_scalar_allocations(
         }
         accesses.sort_unstable();
         accesses.dedup();
-        Some(GuardedScalarAllocation {
+        let omit_backing = declared.discardable_literal && discard_only.contains(binding)
+            && guards.is_empty() && accesses.is_empty()
+            && !moves_by_owner.contains_key(binding) && !inputs_by_owner.contains_key(binding)
+            && !releases_by_owner.contains_key(binding);
+        // A materialized qualified object retains the selected callback and
+        // exact release receipt. The default guarded plan must not own it.
+        if declared.allocator_qualified && !omit_backing {
+            return Some(None);
+        }
+        Some(Some(GuardedScalarAllocation {
             binding: binding.clone(), ty: declared.ty.clone(), runtime_literal_length: declared.runtime_literal_length,
             runtime_returned: declared.runtime_returned,
-            discard_only: declared.discardable_literal && discard_only.contains(binding)
-                && guards.is_empty() && accesses.is_empty()
-                && !moves_by_owner.contains_key(binding) && !inputs_by_owner.contains_key(binding)
-                && !releases_by_owner.contains_key(binding),
+            discard_only: omit_backing,
             guards: guards.into_boxed_slice(), alias_accesses: accesses.into_boxed_slice(),
             runtime_moves: moves_by_owner.remove(binding).unwrap_or_default().into_boxed_slice(),
             owning_inputs: inputs_by_owner.remove(binding).unwrap_or_default().into_boxed_slice(),
             releases: releases_by_owner.remove(binding).unwrap_or_default().into_boxed_slice(),
-        })
-    }).collect()
+        }))
+    }).collect();
+    Some(planned?.into_iter().flatten().collect::<Vec<_>>().into_boxed_slice())
 }
 
 // Record only a prepared exact unary template identity. Generic output

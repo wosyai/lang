@@ -1169,6 +1169,8 @@ pub(super) mod tests {
     fn prepared() -> FunctionCallSites {
         let span = ByteSpan::new(0, 100);
         FunctionCallSites {
+            capture_cells: None, captures: None, closure_bodies: HashMap::new(), lexical_body_identity: None,
+            fallible_module_storage: HashMap::new(), owned_fallible_nominals: HashSet::new(),
             boundary: CallableBoundary { parameters: vec![], results: vec![], root_outputs: vec![], generics: vec![] },
             sites: vec![], arms: vec![], occurrences: vec![], call_occurrences: vec![],
             imported_shared_readers: HashMap::new(),
@@ -1200,6 +1202,7 @@ pub(super) mod tests {
             reference_cfg: ScalarReferenceCfg {
                 facts: vec![], points: vec![], initial_points: vec![], allocations: BTreeSet::new(),
                 specialized_policies: vec![], primary_call_points: HashMap::new(), runtime_array_read_sites: HashMap::new(), runtime_array_child_sites: Vec::new(), runtime_array_exclusive_sites: HashMap::new(), runtime_array_field_sites: HashMap::new(), checked_retirement: None, raw_indexed_array_roots: Default::default(), observed_runtime_allocations: None, guarded_scalar_allocation: None,
+                ..Default::default()
             },
         }
     }
@@ -1481,6 +1484,7 @@ pub(super) mod tests {
         builder.cfg.initial_points = builder.cfg.points.clone();
         FunctionReferenceResult {
             cfg: builder.cfg, build_facts: FunctionBuildFacts::default(), proof_points: builder.proof_points, inline_checked_origins: vec![],
+            lexical: Vec::new(), indirect_providers: HashMap::new(),
             checked_contract_returns: vec![], whole_generic_formal: None, aggregate: aggregate::AggregateFlowResult::default(), arms: vec![],
         }
     }
@@ -1489,7 +1493,7 @@ pub(super) mod tests {
         let contracts = ReferenceOutputContracts::default();
         let mut replays = Vec::new();
         transfer_function_output_contracts(
-            result, &contracts, &contracts, &mut HashMap::new(), &mut replays, &mut 0,
+            result, &contracts, &contracts, &mut HashMap::new(), &mut replays, &mut 0, &ModuleRetirementEffects::default(),
         );
         replays.pop().expect("definitive replay").errors
     }
@@ -2303,7 +2307,7 @@ unit(bool, bool) examine = fn(a, b) {
             let mut caller = results.into_iter().nth(1).unwrap().1;
             ADMITTED_IDENTITY_REPLAYS.with(|count| count.set(0));
             transfer_function_output_contracts(&mut caller, &ReferenceOutputContracts::default(), &mismatched_contracts,
-                &mut HashMap::new(), &mut Vec::new(), &mut 0);
+                &mut HashMap::new(), &mut Vec::new(), &mut 0, &ModuleRetirementEffects::default());
             assert_eq!(ADMITTED_IDENTITY_REPLAYS.with(|count| count.get()), 0, "mismatched solved contract cannot use the candidate");
             let _ = definitive(&mut caller);
             assert_eq!(ADMITTED_IDENTITY_REPLAYS.with(|count| count.get()), 0, "unresolved replay cannot use the candidate");
@@ -2491,7 +2495,8 @@ unit(bool, bool) examine = fn(a, b) {
             }
             let mut result = FunctionReferenceResult {
                 cfg: builder.cfg, build_facts: FunctionBuildFacts::default(), proof_points: builder.proof_points, inline_checked_origins: vec![],
-                checked_contract_returns: vec![], whole_generic_formal: None, aggregate: aggregate::AggregateFlowResult::default(), arms: vec![],
+                lexical: Vec::new(), indirect_providers: HashMap::new(),
+            checked_contract_returns: vec![], whole_generic_formal: None, aggregate: aggregate::AggregateFlowResult::default(), arms: vec![],
             };
             Some(definitive(&mut result))
         };

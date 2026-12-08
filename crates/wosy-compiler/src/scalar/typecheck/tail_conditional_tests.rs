@@ -42,6 +42,7 @@ fn assert_conditional_types(
         members: &scope,
         inferred_storage: &BTreeMap::new(),
         namespace_bindings: &[],
+        struct_index: Default::default(),
         structs: &[],
         enums: &[],
         target_layout: ScalarTargetLayout::NATIVE64,

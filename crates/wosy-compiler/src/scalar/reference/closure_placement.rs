@@ -226,14 +226,14 @@ mod tests {
         use wosy_syntax::SourceSpan;
         let id = |i| CfgPointId(i);
         let successors: &[&[usize]] = &[&[1, 2], &[3], &[4], &[], &[5], &[2]];
-        let cfg = successors.iter().enumerate().map(|(i, edges)| ReferenceFlowPoint {
+        let cfg = successors.iter().enumerate().map(|(i, edges)| ReferenceFlowPoint::from_fields(crate::scalar::ReferenceFlowPointWire {
             id: id(i),
             kind: if i == 4 { CfgPointKind::ScopeExit } else { CfgPointKind::Join },
             source_span: SourceSpan::new(cell(20, &[]).binding.source, ByteSpan::new(2, 3)),
             scope: ReferenceScopeId(0),
             possible_origins: None,
             successors: edges.iter().copied().map(id).collect(),
-        }).collect::<Vec<_>>();
+        })).collect::<Vec<_>>();
         let end = BTreeSet::from([4]);
         let safe = DescriptorDemands::from([
             (9, vec![DescriptorDemand::Forward(id(1), 10)]),

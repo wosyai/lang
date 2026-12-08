@@ -53,6 +53,7 @@ pub(super) struct GuardedAllocationBinding {
     pub(super) runtime_literal_length: Option<u64>,
     pub(super) runtime_returned: bool,
     pub(super) discardable_literal: bool,
+    pub(super) allocator_qualified: bool,
 }
 
 impl GuardedAllocationBinding {

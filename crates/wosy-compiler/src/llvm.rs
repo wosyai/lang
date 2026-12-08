@@ -9494,10 +9494,10 @@ fn emit_block_item<'ctx, 'module>(
             }
             if let [receiver] = binding.receivers.as_slice() {
                 if matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-                    && (receiver.allocator.is_some() && binding.fallible_assignment.is_none())
+                    && (receiver.allocator.is_some() || binding.fallible_allocation_span.is_some())
                 {
                     ownership::install_materialized_binding(context, state, receiver, &binding.value,
-                        expression::ExpressionPath::Single, binding.fallible_assignment.is_some())?;
+                        expression::ExpressionPath::Single, binding.fallible_assignment.is_some() || binding.fallible_allocation_span.is_some())?;
                     return Ok(EmitValue::Unit);
                 }
             }
@@ -9551,10 +9551,10 @@ fn emit_project_block_item<'ctx, 'module>(
             }
             if let [receiver] = binding.receivers.as_slice() {
                 if matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
-                    && (receiver.allocator.is_some() && binding.fallible_assignment.is_none())
+                    && (receiver.allocator.is_some() || binding.fallible_allocation_span.is_some())
                 {
                     ownership::install_materialized_binding(context, state, receiver, &binding.value,
-                        expression::ExpressionPath::Project { module, modules }, binding.fallible_assignment.is_some())?;
+                        expression::ExpressionPath::Project { module, modules }, binding.fallible_assignment.is_some() || binding.fallible_allocation_span.is_some())?;
                     return Ok(EmitValue::Unit);
                 }
             }

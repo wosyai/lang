@@ -842,7 +842,7 @@ fn checked_ordinary_join_preserves_null_and_missing_provenance_on_separate_arms(
         let contracts = ReferenceOutputContracts::default();
         let mut replays = Vec::new();
         transfer_function_output_contracts(
-            result, &contracts, &contracts, &mut HashMap::new(), &mut replays, &mut 0,
+            result, &contracts, &contracts, &mut HashMap::new(), &mut replays, &mut 0, &ModuleRetirementEffects::default(),
         );
         let selected_span = text.find("selected =").unwrap() as u32;
         assert!(replays[0].errors.iter().any(|error| matches!(error,

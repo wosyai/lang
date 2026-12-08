@@ -411,7 +411,7 @@ unit(Pair) inspect = fn(owner) {
     child.origin_place.place = ScalarPlace::Field {
         base: Box::new(ScalarPlace::Dereference {
             pointer: Box::new(ScalarExpression::Name { name: "parent".into(), span }),
-            span,
+            raw_explicit: false, span,
         }),
         field,
         span,

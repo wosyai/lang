@@ -838,7 +838,7 @@ pub(crate) struct CheckedRetirementFlow {
 }
 
 #[cfg_attr(not(test), derive(Clone))]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ScalarReferenceCfg {
     #[serde(skip)]
     pub(crate) checked_retirement: Option<Box<CheckedRetirementFlow>>,
@@ -941,6 +941,7 @@ impl ScalarReferenceCfg {
             runtime_array_field_sites: HashMap::new(),
             checked_retirement: None,
             raw_indexed_array_roots: Default::default(),
+            ..Default::default()
         }
     }
 
