@@ -2,7 +2,7 @@
   "version": 1,
   "dev3_commit": "1cdb997c5ebfa74049b260376d039bcf9c38bc61",
   "dev6_commit": "bfdda4814e7aca6f85b111a023d99f6e1ccadafb",
-  "patch_sha256": "1d8e89be8a0ba387947e4f652fb1ad96a5e5930b04efc29753e19c9608cfcafb",
+  "patch_sha256": "bde23770df00cd3e84eae8dca1fb67d524dd60a0efd51179769fef8d663949fe",
   "files": [
     {
       "path": ".cargo/config.toml",
@@ -236,7 +236,7 @@
       "path": "crates/wosy-cli/src/canonical_check_queries.rs",
       "base": "new",
       "base_sha256": null,
-      "sha256": "4167bbc9a5a5890f65862e01b6d2fded1e68f0e1ac3f2c9754caf29f39090c2e"
+      "sha256": "a730b667c1dac7c4127cb5da6bace5b9233289e26114d6f92b551fe2f04e5e67"
     },
     {
       "path": "crates/wosy-cli/src/canonical_loader.rs",
@@ -1034,7 +1034,7 @@
       "path": "crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs",
       "base": "dev3",
       "base_sha256": "4410866da52bc7154842ea83949bb6e5eef873668c8899ecb0efcaa62a58f066",
-      "sha256": "7c75d9bbf1ac49d299b3bd92cc5c63297383265e952abe941ee267e4cd639e2a"
+      "sha256": "e4bde6b3c555503260c66ee05a1062aa09045334579a0737c868564360dc8811"
     },
     {
       "path": "crates/wosy-compiler/src/scalar/checker_project/independent_guard.rs",
@@ -1616,7 +1616,7 @@
       "path": "crates/wosy-daemon/src/canonical_check_queries.rs",
       "base": "dev6",
       "base_sha256": "f5140bf88cbbc33646d67a78fce273e1c5ca22f2d45f66222cb463ab17d08916",
-      "sha256": "83004e2449fffa92f645457c179bbb8199567067071d49d60dda5896cf8693fb"
+      "sha256": "6c9f4827c15174ce6aebbe5d984414d4602ca284c4f5fc43712a36156e0e5957"
     },
     {
       "path": "crates/wosy-daemon/src/canonical_check_selection.rs",
@@ -1676,7 +1676,7 @@
       "path": "crates/wosy-daemon/src/lib.rs",
       "base": "dev6",
       "base_sha256": "ee3d44de5a13b6567f7df42563d2391e92e60736f0e569e674b0784df328a6dc",
-      "sha256": "5319a374218427d110e4163e5a12306ae903d5352dde69f4ebfa85887ba381c1"
+      "sha256": "d16d956193baa3a7cfc0e5c384341f57d9f087f1fba53a461ab08bd7acc19308"
     },
     {
       "path": "crates/wosy-daemon/src/llvm_capacity_trim.rs",

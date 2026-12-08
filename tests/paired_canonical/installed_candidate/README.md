@@ -362,3 +362,10 @@ slot rather than failing simply because another project is using storage.
 Each session can have only one outstanding compiler-owner request, and final
 snapshot publication keeps its existing deadline. The capacity contract of
 speculative Build probes is unchanged.
+
+Concurrent canonical Check owners now elect one evaluator for an exact
+missing query input. A waiter reloads the committed result after the maker
+publishes, and still has to confirm that the canonical evaluator accepted
+it. A query that produces no retainable proof explicitly releases the
+election. Distinct typed inputs can proceed independently; no database
+worker is held while a compiler derives a missing result.

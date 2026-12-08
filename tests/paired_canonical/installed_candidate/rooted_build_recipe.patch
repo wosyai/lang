@@ -3082,14 +3082,14 @@ index 0000000..15c0151
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_queries.rs b/crates/wosy-cli/src/canonical_check_queries.rs
 new file mode 100644
-index 0000000..4e4e128
+index 0000000..d3976be
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_queries.rs
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,334 @@
 +//! The daemon-owned evaluator supplies typed query identities to its
 +//! internal storage worker, never to or from the external command peer.
 +use std::collections::BTreeMap;
-+use wosy_daemon::{CanonicalCheckQuery, CanonicalCheckSelection, SourceStorageWorker};
++use wosy_daemon::{CanonicalCheckFlight, CanonicalCheckQuery, CanonicalCheckSelection, SourceStorageWorker};
 +use wosy_protocol::{NodeId, canonical_check_value::ScalarFact};
 +use super::canonical_check_owner::Result;
 +
@@ -3132,6 +3132,7 @@ index 0000000..4e4e128
 +enum Request {
 +    Load { query: Query },
 +    Restore { query: Query },
++    Abandon { query: Query },
 +    Save { query: Query, proof: Vec<u8>, scalar_fact: Option<ScalarFact> },
 +}
 +
@@ -3145,12 +3146,13 @@ index 0000000..4e4e128
 +    files: Vec<NodeId>,
 +    // An offered proof is not evidence of reuse.
 +    offered: BTreeMap<Query, ConfirmedQuery>,
++    deriving: BTreeMap<Query, CanonicalCheckFlight>,
 +    confirmed: BTreeMap<[u8; 32], ConfirmedQuery>,
 +}
 +
 +impl OwnerQueries {
 +    pub(super) fn new(selection: CanonicalCheckSelection, files: Vec<NodeId>) -> Self {
-+        Self { selection, files, offered: BTreeMap::new(), confirmed: BTreeMap::new() }
++        Self { selection, files, offered: BTreeMap::new(), deriving: BTreeMap::new(), confirmed: BTreeMap::new() }
 +    }
 +
 +    fn canonical_query(&self, query: &Query) -> Result<CanonicalCheckQuery> {
@@ -3163,11 +3165,19 @@ index 0000000..4e4e128
 +    async fn answer(&mut self, storage: &SourceStorageWorker, request: Request) -> Result<Reply> {
 +        Ok(match request {
 +            Request::Load { query } => {
-+                let result = storage.load_canonical_check_query(self.canonical_query(&query)?).await?;
-+                let proof = result.map(|result| {
-+                    self.offered.insert(query, ConfirmedQuery { proof: result.node, scalar_fact: result.scalar_fact });
-+                    result.proof
-+                });
++                if self.deriving.contains_key(&query) {
++                    return Err("canonical Check re-entered an unfinished query".into());
++                }
++                let canonical = self.canonical_query(&query)?;
++                let flight = storage.reserve_canonical_check_query(&canonical).await;
++                let result = storage.load_canonical_check_query(canonical).await?;
++                let proof = match result {
++                    Some(result) => {
++                        self.offered.insert(query, ConfirmedQuery { proof: result.node, scalar_fact: result.scalar_fact });
++                        Some(result.proof)
++                    }
++                    None => { self.deriving.insert(query, flight); None }
++                };
 +                Reply::Loaded { proof }
 +            }
 +            Request::Restore { query } => {
@@ -3176,10 +3186,16 @@ index 0000000..4e4e128
 +                confirm(&mut self.confirmed, query.id, node)?;
 +                Reply::Recorded
 +            }
++            Request::Abandon { query } => {
++                self.deriving.remove(&query);
++                self.offered.remove(&query);
++                Reply::Recorded
++            }
 +            Request::Save { query, proof, scalar_fact } => {
 +                let (proof, scalar_fact) = storage.save_canonical_check_query_with_fact(self.canonical_query(&query)?, proof, scalar_fact).await?;
 +                let node = ConfirmedQuery { proof, scalar_fact };
 +                self.offered.remove(&query);
++                self.deriving.remove(&query);
 +                confirm(&mut self.confirmed, query.id, node)?;
 +                Reply::Recorded
 +            }
@@ -3279,6 +3295,10 @@ index 0000000..4e4e128
 +            self.save_exact(Self::typed(id, dependencies), proof, Some(scalar));
 +        }
 +
++        fn abandoned_typed(&self, id: [u8; 32], dependencies: &[CheckMemoDependency]) {
++            let _ = self.request(Request::Abandon { query: Self::typed(id, dependencies) });
++        }
++
 +        fn restored_typed(&self, id: [u8; 32], dependencies: &[CheckMemoDependency]) {
 +            let _ = self.request(Request::Restore { query: Self::typed(id, dependencies) });
 +        }
@@ -3336,6 +3356,48 @@ index 0000000..4e4e128
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[tokio::test]
++    async fn two_check_owners_share_one_confirmed_derivation_and_release_abandoned_election() -> Result<()> {
++        let project = std::env::temp_dir().join(format!("wosy-check-owner-election-{}", std::process::id()));
++        std::fs::create_dir(&project)?;
++        struct Scratch(std::path::PathBuf);
++        impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
++        let cleanup = Scratch(project);
++        let store = std::sync::Arc::new(wosy_daemon::SourceStore::open(&cleanup.0, 1 << 20)?);
++        let one = std::num::NonZeroUsize::MIN;
++        let storage = SourceStorageWorker::new(store.clone(), tokio::runtime::Handle::current(), one, one, one)?;
++        let basis = CanonicalCheckSelection {
++            project: "shared package".into(), target: "app".into(), profile: "dev".into(),
++            main_flow_only: false, graph: NodeId([1;32]), configuration: NodeId([2;32]),
++            epoch: NodeId([3;32]), comptime: None,
++        };
++        let mut first = OwnerQueries::new(basis.clone(), vec![]);
++        let mut second = OwnerQueries::new(basis, vec![]);
++        let query = Query { id: [4;32], dependencies: vec![] };
++        assert!(matches!(first.answer(&storage, Request::Load { query: query.clone() }).await?, Reply::Loaded { proof: None }));
++        assert!(first.answer(&storage, Request::Load { query: query.clone() }).await.is_err());
++        {
++            let wait = second.answer(&storage, Request::Load { query: query.clone() });
++            tokio::pin!(wait);
++            tokio::select! {
++                biased;
++                _ = &mut wait => panic!("second evaluator acquired the same query before the first committed"),
++                _ = tokio::task::yield_now() => {},
++            }
++            first.answer(&storage, Request::Save { query: query.clone(), proof: b"memo exact".to_vec(), scalar_fact: Some(ScalarFact::Bool(true)) }).await?;
++            assert!(matches!(wait.await?, Reply::Loaded { proof: Some(proof) } if proof == b"memo exact"));
++        }
++        assert!(!second.confirmed.contains_key(&query.id));
++        second.answer(&storage, Request::Restore { query: query.clone() }).await?;
++        assert_eq!(first.confirmed.get(&query.id), second.confirmed.get(&query.id));
++        let other = Query { id: [5;32], dependencies: vec![] };
++        first.answer(&storage, Request::Load { query: other.clone() }).await?;
++        first.answer(&storage, Request::Abandon { query: other.clone() }).await?;
++        assert!(matches!(second.answer(&storage, Request::Load { query: other }).await?, Reply::Loaded { proof: None }));
++        drop((first, second, storage));
++        std::sync::Arc::into_inner(store).ok_or("storage holder did not release")?.close().await
++    }
 +
 +    #[test]
 +    fn scalar_dependency_requires_current_confirmed_producer_not_merely_value() {
@@ -19230,7 +19292,7 @@ index c611291..324d1f2 100644
                  }
                  ActualCallResult::PartitionedInteger(pieces)
 diff --git a/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs b/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
-index 97f6103..32743fb 100644
+index 97f6103..3f4573f 100644
 --- a/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
 +++ b/crates/wosy-compiler/src/scalar/checker_project/incremental_query.rs
 @@ -4,10 +4,26 @@
@@ -19261,7 +19323,7 @@ index 97f6103..32743fb 100644
  /// Trusted, compiler-owned cache storage. A load is an offer; only
  /// `restored` means the checker accepted and consumed it.
  pub trait ScalarCheckQueryStore {
-@@ -15,6 +31,21 @@ pub trait ScalarCheckQueryStore {
+@@ -15,6 +31,22 @@ pub trait ScalarCheckQueryStore {
      fn save(&self, query: [u8; 32], dependencies: &[[u8; 32]], bytes: &[u8]);
      fn restored(&self, _query: [u8; 32], _dependencies: &[[u8; 32]]) {}
      fn evaluated(&self, _query: [u8; 32], _dependencies: &[[u8; 32]]) {}
@@ -19277,13 +19339,14 @@ index 97f6103..32743fb 100644
 +    fn restored_typed(&self, query: [u8; 32], deps: &[CheckMemoDependency]) {
 +        self.restored(query, &deps.iter().map(|dep| dep.producer).collect::<Vec<_>>())
 +    }
++    fn abandoned_typed(&self, _query: [u8; 32], _deps: &[CheckMemoDependency]) {}
 +    fn evaluated_typed(&self, query: [u8; 32], deps: &[CheckMemoDependency]) {
 +        self.evaluated(query, &deps.iter().map(|dep| dep.producer).collect::<Vec<_>>())
 +    }
  }
  
  #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-@@ -29,6 +60,7 @@ pub(super) struct Session {
+@@ -29,6 +61,7 @@ pub(super) struct Session {
      // Spans are used only to look up previously proven definitions in the
      // current preparation, never serialized or fed to the key.
      outputs: RefCell<HashMap<(String, String, String), HashMap<ByteSpan, ([u8;32], BigInt)>>>,
@@ -19291,7 +19354,7 @@ index 97f6103..32743fb 100644
  }
  
  fn owner(source: &SourceIdentity) -> (String, String, String) {
-@@ -37,7 +69,7 @@ fn owner(source: &SourceIdentity) -> (String, String, String) {
+@@ -37,7 +70,7 @@ fn owner(source: &SourceIdentity) -> (String, String, String) {
  
  impl Session {
      pub(super) fn new(store: Rc<dyn ScalarCheckQueryStore>) -> Self {
@@ -19300,7 +19363,7 @@ index 97f6103..32743fb 100644
      }
  
      pub(super) fn work(&self) -> ScalarCheckQueryWork { self.work.get() }
-@@ -50,20 +82,20 @@ impl Session {
+@@ -50,21 +83,29 @@ impl Session {
          let Some((key, dependencies)) = self.identity(source, layout, name, ty, tape, storage, reads)
              else { return evaluate(); };
          let mut work = self.work.get();
@@ -19317,15 +19380,25 @@ index 97f6103..32743fb 100644
              work.evaluated = work.evaluated.saturating_add(1);
              self.work.set(work);
 -            self.store.evaluated(key, &dependencies);
+-            let value = evaluate()?;
 +            self.store.evaluated_typed(key, &dependencies);
-             let value = evaluate()?;
++            let Some(value) = evaluate() else {
++                self.store.abandoned_typed(key, &dependencies);
++                return None;
++            };
              if let Some(bytes) = encode(key, ty, &value) {
 -                self.store.save(key, &dependencies, &bytes);
-+                self.store.save_typed(key, &dependencies, &bytes, scalar_integer(ty, &value)?);
++                let Some(scalar) = scalar_integer(ty, &value) else {
++                    self.store.abandoned_typed(key, &dependencies);
++                    return None;
++                };
++                self.store.save_typed(key, &dependencies, &bytes, scalar);
              } else {
++                self.store.abandoned_typed(key, &dependencies);
                  return Some(value);
              }
-@@ -73,11 +105,223 @@ impl Session {
+             value
+@@ -73,11 +114,226 @@ impl Session {
          Some(value)
      }
  
@@ -19377,7 +19450,10 @@ index 97f6103..32743fb 100644
 +            work.evaluated = work.evaluated.saturating_add(1);
 +            self.work.set(work);
 +            self.store.evaluated_typed(key, dependencies);
-+            let value = evaluate()?;
++            let Some(value) = evaluate() else {
++                self.store.abandoned_typed(key, dependencies);
++                return None;
++            };
 +            self.store.save_typed(key, dependencies, &encode_bool(key, value), ProducedCheckScalar::Bool(value));
 +            Some(value)
 +        }
@@ -19550,7 +19626,7 @@ index 97f6103..32743fb 100644
          let mut h = blake3::Hasher::new_derive_key("wosy.check.typed-startup-integer.v1");
          hash_owner(&mut h, source);
          string(&mut h, name);
-@@ -101,7 +345,9 @@ impl Session {
+@@ -101,7 +357,9 @@ impl Session {
              let mut dependency = |source: &SourceIdentity, span, value: &BigInt| {
                  if let Some((key, _)) = outputs.get(&owner(source)).and_then(|values| values.get(&span))
                      .filter(|(_, proven)| proven == value)
@@ -19561,7 +19637,7 @@ index 97f6103..32743fb 100644
              };
              match step {
                  Step::Operand(_, Operand::Literal(value)) => hash_value(&mut h, value),
-@@ -123,10 +369,7 @@ impl Session {
+@@ -123,10 +381,7 @@ impl Session {
                  Step::Operation(_, operator) => { h.update(&[operator_code(operator)?]); }
              }
          }
@@ -19573,7 +19649,7 @@ index 97f6103..32743fb 100644
          Some((*h.finalize().as_bytes(), dependencies))
      }
  }
-@@ -164,6 +407,24 @@ fn integer_type(ty: &ScalarType) -> Option<u8> {
+@@ -164,6 +419,24 @@ fn integer_type(ty: &ScalarType) -> Option<u8> {
      })
  }
  
@@ -19598,7 +19674,7 @@ index 97f6103..32743fb 100644
  fn operator_code(op: &BinaryOperator) -> Option<u8> {
      use BinaryOperator::*;
      Some(match op {
-@@ -206,3 +467,21 @@ fn restore(key: [u8; 32], ty: &ScalarType, record: &[u8]) -> Option<BigInt> {
+@@ -206,3 +479,21 @@ fn restore(key: [u8; 32], ty: &ScalarType, record: &[u8]) -> Option<BigInt> {
      let value = BigInt::from_bytes_le(sign, magnitude);
      integer_literal_fits_type(&value, ty).then_some(value)
  }
@@ -25782,10 +25858,26 @@ index df53c57..61a0339 100644
  pub(super) enum BuildRequestRejection {
      Version,
 diff --git a/crates/wosy-daemon/src/canonical_check_queries.rs b/crates/wosy-daemon/src/canonical_check_queries.rs
-index a05f946..28d65d5 100644
+index a05f946..ac7b0a8 100644
 --- a/crates/wosy-daemon/src/canonical_check_queries.rs
 +++ b/crates/wosy-daemon/src/canonical_check_queries.rs
-@@ -126,7 +126,7 @@ impl SourceStorageWorker {
+@@ -120,13 +120,23 @@ impl SourceStore {
+     }
+ }
+ 
++/// Process-local election for one exact typed compiler query. No storage
++/// slot is held while the canonical evaluator derives the missing result.
++#[must_use]
++pub struct CanonicalCheckFlight { _guard: tokio::sync::OwnedMutexGuard<()> }
++
+ impl SourceStorageWorker {
++    pub async fn reserve_canonical_check_query(&self, query: &CanonicalCheckQuery) -> CanonicalCheckFlight {
++        let gate = self.retained_store().check_flights.acquire(query.index());
++        CanonicalCheckFlight { _guard: gate.lock_owned().await }
++    }
++
+     /// Copy neither the store nor a proof payload back onto the protocol
+     /// worker while the immutable record is being fetched and validated.
      pub async fn load_canonical_check_query(
          &self, query: CanonicalCheckQuery,
      ) -> Result<Option<CanonicalCheckQueryResult>> {
@@ -25794,7 +25886,7 @@ index a05f946..28d65d5 100644
          self.spawn_reserved(slot, move |store| store.canonical_check_query(&query)).await?
      }
  
-@@ -145,7 +145,7 @@ impl SourceStorageWorker {
+@@ -145,7 +155,7 @@ impl SourceStorageWorker {
          let fact_id = fact.map(|value| value.node(query.epoch)
              .map(|record| Node::id(&record.encode()))
              .ok_or("invalid typed scalar observation")).transpose()?;
@@ -25803,10 +25895,49 @@ index a05f946..28d65d5 100644
          let node = self.spawn_reserved_query(slot, None, move |worker| async move {
              publish(QueryPhases::new(&worker.store, Some(&worker), None), query, proof, fact).await
          }).await??;
-@@ -210,6 +210,40 @@ mod tests {
+@@ -210,6 +220,79 @@ mod tests {
      use super::*;
      use std::sync::atomic::{AtomicUsize, Ordering};
  
++    #[tokio::test]
++    async fn identical_check_flights_share_one_result_and_abandonment_releases_waiters() -> Result<()> {
++        let root = std::env::temp_dir().join(format!("wosy-check-flight-{}", std::process::id()));
++        std::fs::create_dir(&root)?;
++        struct Scratch(std::path::PathBuf);
++        impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
++        let scratch = Scratch(root);
++        let store = std::sync::Arc::new(SourceStore::open(&scratch.0, 1 << 20)?);
++        let one = std::num::NonZeroUsize::MIN;
++        let worker = SourceStorageWorker::new(store.clone(), tokio::runtime::Handle::current(), one, one, one)?;
++        let exact = CanonicalCheckQuery { epoch: NodeId([9;32]), input: NodeId([82;32]), dependencies: vec![] };
++        let different = CanonicalCheckQuery { epoch: exact.epoch, input: NodeId([83;32]), dependencies: vec![] };
++        let ticket = worker.reserve_canonical_check_query(&exact).await;
++        assert!(worker.load_canonical_check_query(exact.clone()).await?.is_none());
++        let other = worker.reserve_canonical_check_query(&different).await;
++        drop(other);
++        {
++            let waiter = worker.reserve_canonical_check_query(&exact);
++            tokio::pin!(waiter);
++            tokio::select! {
++                biased;
++                _ = &mut waiter => panic!("equal input received two concurrent reservations"),
++                _ = tokio::task::yield_now() => {},
++            }
++            let saved = worker.save_canonical_check_query(exact.clone(), b"once".to_vec()).await?;
++            drop(ticket);
++            let follower = waiter.await;
++            assert_eq!(worker.load_canonical_check_query(exact.clone()).await?.map(|result| result.node), Some(saved));
++            drop(follower);
++        }
++        let abandon = worker.reserve_canonical_check_query(&different).await;
++        drop(abandon);
++        let next = worker.reserve_canonical_check_query(&different).await;
++        assert!(worker.load_canonical_check_query(different).await?.is_none());
++        drop(next);
++        drop(worker);
++        std::sync::Arc::into_inner(store).ok_or("storage holder did not release")?.close().await
++    }
++
 +    #[tokio::test]
 +    async fn foreground_check_waits_for_a_busy_storage_slot_then_restores_exact_proof() -> Result<()> {
 +        let root = std::env::temp_dir().join(format!("wosy-check-admission-{}", std::process::id()));
@@ -27553,7 +27684,7 @@ index 0000000..c2a1f1b
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..384251a 100644
+index 3398902..1e46c2b 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,21 @@ use wosy_syntax::{
@@ -27631,7 +27762,7 @@ index 3398902..384251a 100644
  pub use source_impact::{SourceFileChange, SourceImpact, SourceImpactLimits};
  pub use source_proposal::{
      AuthoredComptimeCoverage, BaseCstAdmission, BaseCstAdmissionLimits, PendingEntryComptimeProjection,
-@@ -130,6 +160,14 @@ pub struct SourceStore {
+@@ -130,7 +160,16 @@ pub struct SourceStore {
      diagnostic_job_epoch: tokio::sync::OnceCell<u64>,
      tree: Tree,
      blobs: PathBuf,
@@ -27644,9 +27775,11 @@ index 3398902..384251a 100644
 +    #[cfg(target_os = "linux")]
 +    authored_retirement_after: Option<NodeId>,
      base_flights: base_declarations::Flights,
++    check_flights: base_declarations::Flights,
      project_commit: tokio::sync::Mutex<()>,
      prepared_projects: prepared_project::PreparationCache,
-@@ -170,14 +208,35 @@ enum SourcePayload<'a> {
+     source_reads: retention_plan::SourceReads,
+@@ -170,14 +209,35 @@ enum SourcePayload<'a> {
  
  impl SourceStore {
      pub fn open(dir: &Path, block_cache_bytes: u64) -> Result<Self> {
@@ -27673,7 +27806,8 @@ index 3398902..384251a 100644
 +        }
 +        let tree = builder.build()?;
          Ok(Self {
-             tree, blobs: dir.join("cas"), base_flights: Default::default(),
+-            tree, blobs: dir.join("cas"), base_flights: Default::default(),
++            tree, blobs: dir.join("cas"), base_flights: Default::default(), check_flights: Default::default(),
 +            #[cfg(target_os = "linux")]
 +            cas_sweep_due: std::sync::atomic::AtomicBool::new(true),
 +            #[cfg(target_os = "linux")]
@@ -27685,7 +27819,7 @@ index 3398902..384251a 100644
              diagnostic_job_epoch: Default::default(),
              project_commit: Default::default(),
              prepared_projects: Default::default(), source_reads: Default::default(),
-@@ -189,6 +248,15 @@ impl SourceStore {
+@@ -189,6 +249,15 @@ impl SourceStore {
          })
      }
  
@@ -27701,7 +27835,7 @@ index 3398902..384251a 100644
      pub async fn close(self) -> Result<()> {
          self.tree.close().await?;
          Ok(())
-@@ -235,7 +303,7 @@ impl SourceStore {
+@@ -235,7 +304,7 @@ impl SourceStore {
                      }
                  }
              };
@@ -27710,7 +27844,7 @@ index 3398902..384251a 100644
                  added.and_then(|delta| delta.nodes.get(&id))
                      .or_else(|| base.and_then(|delta| delta.nodes.get(&id))).map(Vec::as_slice)
              })?;
-@@ -256,13 +324,17 @@ impl SourceStore {
+@@ -256,13 +325,17 @@ impl SourceStore {
          if view.files.is_empty() { return Ok(false); }
          let config = view.source_config()?;
          for (key, file) in &view.files {
@@ -27731,7 +27865,7 @@ index 3398902..384251a 100644
              let authored = view.authored(key)?;
              let fresh = wosy_syntax::parse_with_snapshot(
                  file_source(file)?, authored.cst.root.text().to_string(), &config.parser.categories,
-@@ -319,9 +391,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
+@@ -319,9 +392,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
  }
  
  fn intern_closure<'a>(
@@ -27743,7 +27877,7 @@ index 3398902..384251a 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -371,6 +443,7 @@ enum Expected {
+@@ -371,6 +444,7 @@ enum Expected {
      Cst,
      Exact(Kind),
      CheckInput,
@@ -27751,7 +27885,7 @@ index 3398902..384251a 100644
  }
  
  impl Expected {
-@@ -379,6 +452,7 @@ impl Expected {
+@@ -379,6 +453,7 @@ impl Expected {
              Self::Cst => matches!(actual, Kind::Syntax | Kind::Token),
              Self::Exact(kind) => kind == actual,
              Self::CheckInput => matches!(actual, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact | Kind::SemanticCheckScalarFact),
@@ -27759,7 +27893,7 @@ index 3398902..384251a 100644
          };
          if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
      }
-@@ -401,9 +475,23 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -401,9 +476,23 @@ fn validate_shape(node: &Node) -> Result<()> {
          BuildDiagnosticReceipt => count == 4,
          SavedBuildDiagnostic => count == 1,
          SemanticSnapshot => wosy_protocol::SemanticSnapshotRoot::decode(node).is_some(),
@@ -27784,7 +27918,7 @@ index 3398902..384251a 100644
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +530,12 @@ enum Edge {
+@@ -442,6 +531,12 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -27797,7 +27931,7 @@ index 3398902..384251a 100644
  }
  
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -454,6 +548,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -454,6 +549,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Syntax)),
              _ => (Edge::Annotation, Exact(Annotations)),
          },
@@ -27812,7 +27946,7 @@ index 3398902..384251a 100644
          ExecutableFile => (Edge::Executable, Exact(Syntax)),
          AnnotationFile => (Edge::Annotation, Exact(Annotations)),
          Executables => (Edge::ProjectionEntry, Exact(ExecutableFile)),
-@@ -500,13 +602,26 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -500,13 +603,26 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Executables)),
              _ => (Edge::Dependencies, Exact(Dependencies)),
          },
@@ -27842,7 +27976,7 @@ index 3398902..384251a 100644
      }
  }
  
-@@ -766,7 +881,7 @@ fn finish_namespace_authority(
+@@ -766,7 +882,7 @@ fn finish_namespace_authority(
          report.namespace_derived += 1;
          (id, imports)
      };
@@ -27851,7 +27985,7 @@ index 3398902..384251a 100644
      if imports != file.metadata.imports {
          return Err("source namespace hints differ from canonical declarations".into());
      }
-@@ -775,11 +890,11 @@ fn finish_namespace_authority(
+@@ -775,11 +891,11 @@ fn finish_namespace_authority(
      Ok(())
  }
  
@@ -27865,7 +27999,7 @@ index 3398902..384251a 100644
      for import in imports {
          let span = authored.project(wosy_syntax::ByteSpan::new(import.span.start, import.span.end));
          import.span = wosy_project::ByteSpan::new(span.start, span.end);
-@@ -819,6 +934,15 @@ fn validate_file_using(
+@@ -819,6 +935,15 @@ fn validate_file_using(
          work.file(file.metadata.bytes as usize)?;
      }
      let comments: Vec<TypedComment> = serde_json::from_slice(&read(file.annotation, work.as_deref_mut())?.data)?;
@@ -27881,7 +28015,7 @@ index 3398902..384251a 100644
      let mut position = 0u32;
      let mut hasher = blake3::Hasher::new();
      let mut next_comment = comments.iter();
-@@ -850,7 +974,46 @@ fn validate_file_using(
+@@ -850,7 +975,46 @@ fn validate_file_using(
                  if !matches!(record.kind, Kind::Syntax | Kind::Token) { return Err("invalid authored CST child".into()); }
                  let kind = syntax_kind(&record)?;
                  if !encoding.allows(kind) { return Err("authored syntax kind is outside its parser epoch".into()); }
@@ -27929,7 +28063,7 @@ index 3398902..384251a 100644
                      None
                  } else {
                      Some(projected.next().ok_or("incomplete executable syntax projection")?)
-@@ -887,13 +1050,13 @@ fn validate_file_using(
+@@ -887,13 +1051,13 @@ fn validate_file_using(
                  if bounded && end > file.metadata.bytes {
                      return Err("CST exceeds its admitted authored byte range".into());
                  }
@@ -27945,7 +28079,7 @@ index 3398902..384251a 100644
                      return Err("executable token differs from authored source".into());
                  }
                  if authored_builder.is_some() || (projection.is_some() && executable_builder.is_some()) {
-@@ -910,7 +1073,7 @@ fn validate_file_using(
+@@ -910,7 +1074,7 @@ fn validate_file_using(
          }
      }
      if position != file.metadata.bytes || hasher.finalize().as_bytes() != &file.metadata.revision.0
@@ -27954,7 +28088,7 @@ index 3398902..384251a 100644
      {
          return Err("file observation does not match its authored CST".into());
      }
-@@ -939,6 +1102,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +1103,7 @@ struct ConfiguredSourceView {
  }
  
  pub struct AuthoredFile {
@@ -27962,7 +28096,7 @@ index 3398902..384251a 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1234,7 @@ impl SourceView {
+@@ -1070,6 +1235,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -27970,14 +28104,15 @@ index 3398902..384251a 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1245,9 @@ mod main_flow_check_wire;
+@@ -1080,5 +1246,9 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
  
  
 +mod canonical_check_selection;
 +pub use canonical_check_selection::SelectionBasis as CanonicalCheckSelection;
  mod canonical_check_queries;
- pub use canonical_check_queries::{CanonicalCheckQuery, CanonicalCheckQueryResult};
+-pub use canonical_check_queries::{CanonicalCheckQuery, CanonicalCheckQueryResult};
++pub use canonical_check_queries::{CanonicalCheckFlight, CanonicalCheckQuery, CanonicalCheckQueryResult};
 +
 +mod command_snapshot;
 diff --git b/crates/wosy-daemon/src/llvm_capacity_trim.rs b/crates/wosy-daemon/src/llvm_capacity_trim.rs
