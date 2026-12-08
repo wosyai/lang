@@ -5239,7 +5239,22 @@ impl<'a> ReferenceFlowBuilder<'a> {
                 .filter(|owner| owner.has_indexed_extent());
             if let Some(owner) = guarded_array {
                 let exact = match source {
-                    CheckedReadSource::Place(ordinal) => self.exact_guarded_index(place, ordinal, binding, owner).is_some(),
+                    CheckedReadSource::Place(mut ordinal) => {
+                        let mut checked = place;
+                        // For a fixed inline layout, a resolved field path may
+                        // follow the already checked array index. Keep both the
+                        // selected index and each exact declared field.
+                        while let ScalarPlace::Field { base, field: ScalarFieldReference::Resolved(field), .. } = checked {
+                            if !matches!(owner.ty, ScalarType::Array { .. }) { break; }
+                            let parent = self.place_ordinal(OccurrenceParent::Place(ordinal), OccurrenceEdge::PlaceBase);
+                            if !matches!(self.call_sites.structure.checked_types.places.get(&parent),
+                                Some(ScalarType::Struct(id)) if id == &field.structure)
+                            { break; }
+                            ordinal = parent;
+                            checked = base.as_ref();
+                        }
+                        self.exact_guarded_index(checked, ordinal, binding, owner).is_some()
+                    }
                     _ => false,
                 };
                 if !exact {
