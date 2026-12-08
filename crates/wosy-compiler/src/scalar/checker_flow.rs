@@ -13655,7 +13655,10 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 };
                             }
                             super::reference::CheckerOrdinaryScalarLocalKind::BoolCall(call) => {
-                                if receiver.ty != ScalarType::Bool || !SUSPEND_CALL || !suspend_integer { return None; }
+                                if receiver.ty != ScalarType::Bool
+                                    || !(SUSPEND_CALL && suspend_integer
+                                        || roots.allow_projected_guard_calls && roots.callable_history.is_some())
+                                { return None; }
                                 *cursor = IntegerBlockCursor { block, next, depth, path, branches, terminal,
                             #[cfg(feature = "internal-checker")] guard,
                             #[cfg(feature = "internal-checker")] assignment_call: None,

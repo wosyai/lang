@@ -102,6 +102,8 @@ impl<'a> Machine<'a> {
             if result.ty==ScalarType::Bool {
                 cursor.roots.ordinary_comparison_work=Some(0);
                 cursor.roots.allow_extended_scalar_locals=true;
+                cursor.roots.allow_projected_guard_calls = symbolic
+                    && super::super::checker_project::closed_terminal_boolean_history(body);
             }
             if pair_order {
                 cursor.roots.ordinary_comparison_work=Some(0);
@@ -125,7 +127,7 @@ impl<'a> Machine<'a> {
             allow_symbolic_history_locals: symbolic,
             closed_additive_guards: additive,
             allow_ordinary_integer_locals: additive,
-            allow_extended_scalar_locals: additive || typed_boolean || snapshots,
+            allow_extended_scalar_locals: additive || typed_boolean || snapshots || projected_guards,
             ordinary_local_work: additive.then_some(0),
             allow_projected_guard_calls: projected_guards,
             ordinary_comparison_work: (additive || projected_guards || typed_boolean || snapshots
@@ -509,13 +511,32 @@ pub(in super::super) fn drive_finite_history<'p>(
                 continue;
             }
             if pending.row != cursor.path.0.len() || pending.receipts.len() != pending.row { return None; }
-            if matches!(pending.effect, ExactCallEffect::Scalar { binding: None, ty, .. } if *ty == ScalarType::Bool) {
-                if !roots.allow_projected_guard_calls || !pending.computed.is_empty()
-                    || pending.route.as_ref()?.scalar_offset() != 0
-                { return None; }
-                resume_boolean_guard(body, site, signature, roots, cursor, std::mem::take(&mut pending.receipts), &histories)?;
-                frame.pending = None;
-                continue;
+            if let ExactCallEffect::Scalar { binding, ty, .. } = pending.effect {
+                if *ty == ScalarType::Bool {
+                    if !roots.allow_projected_guard_calls || !pending.computed.is_empty()
+                        || pending.route.as_ref()?.scalar_offset() != 0
+                    { return None; }
+                    let receipts = std::mem::take(&mut pending.receipts);
+                    if binding.is_none() {
+                        let guard = cursor.guard.as_ref()?;
+                        if guard.next.is_some() || guard.returned.is_some() { return None; }
+                    } else if cursor.guard.is_some() || roots.lookup(binding?).is_some() {
+                        return None;
+                    }
+                    let [mut rejected, mut accepted] = resume_boolean_lanes(
+                        body, site, signature, roots, &mut cursor.path, receipts, &histories)?;
+                    if let Some(binding) = binding {
+                        roots.add(binding, ty);
+                        rejected.append_local(IntegerSet::singleton(&BigInt::default()));
+                        accepted.append_local(IntegerSet::singleton(&BigInt::from(1u8)));
+                        rejected.0.extend(accepted.0);
+                        cursor.path = rejected;
+                    } else {
+                        cursor.guard.as_mut()?.returned = Some([rejected, accepted]);
+                    }
+                    frame.pending = None;
+                    continue;
+                }
             }
             // The call item was parked before evaluating a row or emitting an effect.
             // Visit that item once with the now-owned receipts, then continue normally.
@@ -1170,23 +1191,21 @@ pub(super) fn resume_plain_result_group<'a>(
     Some(selected)
 }
 
-fn resume_boolean_guard(
+fn resume_boolean_lanes(
     body: &FunctionCallSites, site: OccurrenceOrdinal, signature: &CheckedCallSignature,
-    roots: &mut IntegerRoots<'_>, cursor: &mut IntegerBlockCursor,
+    roots: &mut IntegerRoots<'_>, path: &mut IntegerInputs,
     receipts: VecDeque<CallableHistoryCall>, histories: &RefCell<CallableHistories<'_>>,
-) -> Option<()> {
-    let guard = cursor.guard.as_mut()?;
-    if guard.next.is_some() || guard.returned.is_some() { return None; }
+) -> Option<[IntegerInputs; 2]> {
+    if path.0.len() != receipts.len() { return None; }
     if let [left,right]=signature.parameters.as_slice() {
-        let lanes=resume_pair_boolean_lanes(body,site,[left,right],roots,&mut cursor.path,receipts,histories)?;
+        let lanes=resume_pair_boolean_lanes(body,site,[left,right],roots,path,receipts,histories)?;
         roots.ordinary_comparison_work=Some(roots.ordinary_comparison_work?.max(histories.borrow().work.get()));
-        guard.returned=Some(lanes);
-        return Some(());
+        return Some(lanes);
     }
     let [input_ty] = signature.parameters.as_slice() else { return None; };
     let span = body.occurrences.get(site.0)?.span;
     let mut lanes = [IntegerInputs::default(), IntegerInputs::default()];
-    for (row, receipt) in std::mem::take(&mut cursor.path.0).into_iter().zip(receipts) {
+    for (row, receipt) in std::mem::take(&mut path.0).into_iter().zip(receipts) {
         let original = IntegerInputs(vec![row]);
         let arguments = actual_nested_argument(body, site, roots, &original, true, *input_ty==ScalarType::Bool, None);
         let [Some(argument), None] = arguments.callable_history_operands(false)? else { return None; };
@@ -1234,8 +1253,7 @@ fn resume_boolean_guard(
         }
     }
     roots.ordinary_comparison_work = Some(roots.ordinary_comparison_work?.max(histories.borrow().work.get()));
-    guard.returned = Some(lanes);
-    Some(())
+    Some(lanes)
 }
 
 

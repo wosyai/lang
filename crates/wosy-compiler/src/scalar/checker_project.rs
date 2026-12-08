@@ -18533,19 +18533,25 @@ fn parent_exact_predicate(
 #[cfg(feature = "internal-checker")]
 pub(super) fn closed_projected_unit_guard_root(body: &FunctionCallSites) -> bool {
     body.checker_returns_unit() && body.checker_closed_calling_frame()
-        && !body.structure.checker_ordinary_call_guards.is_empty()
+        && (!body.structure.checker_ordinary_call_guards.is_empty() || body.call_occurrences.iter()
+            .any(|call| has_bound_startup_bool_return(body, call.ordinal)))
         && body.structure.checker_ordinary_directive_calls.is_empty()
         && closed_actual_unit_with_scalar_history_frame(body)
 }
 
 #[cfg(feature = "internal-checker")]
 fn is_authored_unit_guard_call(body: &FunctionCallSites, site: OccurrenceOrdinal) -> bool {
+    is_authored_typed_guard_call(body, site, &ScalarType::Unit)
+}
+
+#[cfg(feature = "internal-checker")]
+fn is_authored_typed_guard_call(body: &FunctionCallSites, site: OccurrenceOrdinal, result: &ScalarType) -> bool {
     use super::reference::CheckerOrdinaryBoolean as B;
     body.conditionals.iter().any(|(expression, region)| {
         let condition = match region {
-            ConditionalRegion::Unit { condition, .. } => condition,
+            ConditionalRegion::Unit { condition, .. } if *result == ScalarType::Unit => condition,
             ConditionalRegion::Value { condition, .. }
-                if body.structure.checked_types.expressions.get(expression) == Some(&ScalarType::Unit) => condition,
+                if body.structure.checked_types.expressions.get(expression) == Some(result) => condition,
             _ => return false,
         };
         if !body.structure.checker_ordinary_call_guards.contains_key(condition) { return false; }
@@ -18866,6 +18872,21 @@ pub(super) fn direct_history_boolean_inputs(parameters:&[ScalarType])->bool {
     }
 }
 
+/// Terminal Boolean guards carry typed choices through the same finite call
+/// plan as Unit guards. Cycles and unknown edges are still refused by the planner.
+#[cfg(feature = "internal-checker")]
+pub(super) fn closed_terminal_boolean_history(body: &FunctionCallSites) -> bool {
+    body.checker_pure_calling_frame() && body.contextual_formal().is_none()
+        && body.callable_escapes.is_empty() && body.structure.module_storage_uses.is_empty()
+        && body.structure.checker_directives.is_empty()
+        && matches!(body.boundary.results.as_slice(), [output] if output.ty == ScalarType::Bool)
+        && !body.call_occurrences.is_empty() && direct_history_boolean_inputs(
+            &body.boundary.parameters.iter().map(|parameter| parameter.ty.clone()).collect::<Vec<_>>())
+        && body.call_occurrences.iter().all(|site|
+            body.structure.checker_direct_targets.contains_key(&site.ordinal)
+                && is_authored_typed_guard_call(body, site.ordinal, &ScalarType::Bool))
+}
+
 #[cfg(feature = "internal-checker")]
 fn symbolic_history_call_target(
     project: &ScalarProject, calls: &ProjectCallSiteResults, module: usize, caller: usize,
@@ -18880,10 +18901,13 @@ fn symbolic_history_call_target(
     }
     let [output] = signature.outputs.outputs.as_slice() else { return None; };
     let boolean_guard = output.ty == ScalarType::Bool && direct_history_boolean_inputs(&signature.parameters)
-        && closed_projected_unit_guard_root(body) && is_authored_unit_guard_call(body, site)
+        && ((closed_projected_unit_guard_root(body)
+                && (is_authored_unit_guard_call(body, site) || has_bound_startup_bool_return(body, site)))
+            || (closed_terminal_boolean_history(body) && is_authored_typed_guard_call(body, site, &ScalarType::Bool)))
         && calls.function_body(owner, item, None).is_some_and(|child|
-            closed_independent_boolean_root(child) && child.structure.checker_directives.values()
-                .all(|directive| directive.operation == CheckerOperation::Require));
+            closed_terminal_boolean_history(child)
+                || (closed_independent_boolean_root(child) && child.structure.checker_directives.values()
+                    .all(|directive| directive.operation == CheckerOperation::Require)));
     if (owner == module && caller == item)
         || !(output.ty == ScalarType::Unit || is_integer_type(&output.ty) || boolean_guard)
         || (output.ty != ScalarType::Unit && !(1..=2).contains(&signature.parameters.len()))
@@ -19077,6 +19101,13 @@ fn projected_history_children(
             super::checker_flow::charge_call_work(work, body.occurrences.len())?;
             return Some(Vec::new());
         }
+        if closed_terminal_boolean_history(body) {
+            super::checker_flow::charge_call_work(work, body.occurrences.len())?;
+            return body.call_occurrences.iter().map(|site| {
+                let signature=body.checked_call_signatures.get(&site.ordinal)?;
+                symbolic_history_call_target(project,calls,target.0,target.1,body,site.ordinal,signature)
+            }).collect();
+        }
         return projected_scalar_history_children(project, calls, target, work);
     }
     super::checker_flow::charge_call_work(work, body.occurrences.len()
@@ -19095,7 +19126,8 @@ fn projected_history_children(
         let [out] = signature.outputs.outputs.as_slice() else { return None; };
         if out.ty != ScalarType::Unit && !scalar_sites.contains(&site)
             && !parallel_scalar_call_use(body, site)
-            && !(out.ty == ScalarType::Bool && is_authored_unit_guard_call(body, site)) { return None; }
+            && !(out.ty == ScalarType::Bool && (is_authored_unit_guard_call(body, site)
+                || has_bound_startup_bool_return(body, site))) { return None; }
         if let Some(route) = callbacks.and_then(|graph| graph.callback_route(target,site)) {
             return Some(route.callback);
         }
