@@ -2,6 +2,10 @@ use std::{borrow::Cow, collections::HashMap, rc::Rc};
 #[cfg(feature = "internal-checker")]
 pub(super) mod ordinary_scalar_arithmetic;
 #[cfg(feature = "internal-checker")]
+mod difference_bounds;
+#[cfg(feature = "internal-checker")]
+mod relational_rows;
+#[cfg(feature = "internal-checker")]
 use std::collections::HashSet;
 
 use num_bigint::BigInt;
@@ -592,7 +596,7 @@ impl<'a, const EXACT_COMPOUND: bool, const ORDINARY_LOCALS: bool> ScopedAuthored
             (IntegerRelation::from_operator(right_operator)?, &right_bound), (&min, &max),
         );
         let (yes, no) = path.split_partition(axis, &accepted);
-        Some((yes, no, Some(axis)))
+        Some((yes.refresh_order_domains()?, no.refresh_order_domains()?, Some(axis)))
     }
 }
 
@@ -2227,10 +2231,16 @@ struct IntegerRow {
     closed_radix: Option<Rc<ClosedRadixAxes>>,
     #[cfg(feature = "internal-checker")]
     runtime_array_extents: Option<Rc<HashMap<ReferenceBindingId, RuntimeArrayExtent>>>,
+    #[cfg(feature = "internal-checker")]
+    order_facts: Option<Rc<Vec<difference_bounds::Arc>>>,
+    #[cfg(feature = "internal-checker")]
+    allow_wide_order: bool,
 }
 
 impl IntegerRow {
-    fn new(cells: Vec<Rc<IntegerSet>>) -> Self { Self { cells, equal_axes: None, affine: None, entry: None, projected_from: 0,
+    fn new(cells: Vec<Rc<IntegerSet>>) -> Self { Self { cells,
+        #[cfg(feature = "internal-checker")] order_facts: None,
+        #[cfg(feature = "internal-checker")] allow_wide_order: false, equal_axes: None, affine: None, entry: None, projected_from: 0,
         #[cfg(feature = "internal-checker")]
         callable_history: 0,
         #[cfg(feature = "internal-checker")]
@@ -2371,6 +2381,13 @@ impl IntegerRow {
             }
         }
         self.replace_equal_group(canonical, set);
+    }
+
+    fn has_joint_orders(&self) -> bool {
+        #[cfg(feature = "internal-checker")]
+        { self.symbolic_order() }
+        #[cfg(not(feature = "internal-checker"))]
+        { false }
     }
 
     fn has_closed_radix(&self) -> bool {
@@ -2654,6 +2671,13 @@ impl IntegerRow {
                 matches!(extent, RuntimeArrayExtent::ImmutableAxis(axis) | RuntimeArrayExtent::ImmutableAffine(axis, _) if *axis >= depth);
             if extents.values().any(retired) {
                 Rc::make_mut(extents).retain(|_,extent| !retired(extent));
+            }
+        }
+        #[cfg(feature = "internal-checker")]
+        if let Some(edges)=&mut self.order_facts {
+            if edges.iter().any(|edge|edge.left>=depth || edge.right>=depth) {
+                Rc::make_mut(edges).retain(|edge|edge.left<depth && edge.right<depth);
+                if edges.is_empty() {self.order_facts=None;}
             }
         }
         self.cells.truncate(depth);
@@ -3234,6 +3258,13 @@ impl IntegerInputs {
                 let mut alternate = row.clone();
                 row.replace_domain(index, Rc::new(yes));
                 alternate.replace_domain(index, Rc::new(no));
+                #[cfg(feature = "internal-checker")]
+                if row.symbolic_order() {
+                    let mut work=0;
+                    passing.0.extend(row.normalize_orders(&[],&mut work)?.0);
+                    failing.0.extend(alternate.normalize_orders(&[],&mut work)?.0);
+                    continue;
+                }
                 passing.0.push(row);
                 failing.0.push(alternate);
             }
@@ -3296,10 +3327,24 @@ impl IntegerInputs {
                 if rejected != **axis {
                     row.replace_domain(index, Rc::new(rejected));
                 }
+                #[cfg(feature = "internal-checker")]
+                if row.symbolic_order() {
+                    failing.0.extend(row.normalize_orders(&[],&mut 0)?.0);
+                    continue;
+                }
                 failing.0.push(row);
             }
         }
         Some(failing)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    fn refresh_order_domains(self) -> Option<Self> {
+        if !self.0.iter().any(IntegerRow::symbolic_order) {return Some(self);}
+        let mut rows=Vec::new();
+        let mut work=0;
+        for row in self.0 {rows.extend(row.normalize_orders(&[],&mut work)?.0);}
+        Some(Self(rows))
     }
 
     #[cfg(feature = "internal-checker")]
@@ -3320,6 +3365,7 @@ impl IntegerInputs {
             let right = &other.0[0];
             let canonical = left.canonical_axis(axis);
             if !left.has_projected_storage() && !right.has_projected_storage()
+                && !left.has_joint_orders() && !right.has_joint_orders()
                 && left.affine.is_none() && right.affine.is_none() && !left.has_closed_radix() && !right.has_closed_radix()
                 && left.projected_from == right.projected_from && left.entry_key() == right.entry_key() && left.equal_axes() == right.equal_axes() && left.iter().zip(right.iter()).enumerate().all(|(index, (a, b))| {
                 left.canonical_axis(index) == canonical || Rc::ptr_eq(a, b)
@@ -3379,8 +3425,8 @@ impl IntegerInputs {
         let mut joined = Self::default();
         let mut representatives = HashMap::new();
         for row in rows {
-            if row.has_projected_storage() || row.affine.is_some() || row.has_closed_radix() {
-                // Keep a value row attached to its exact storage version.
+            if row.has_projected_storage() || row.affine.is_some() || row.has_closed_radix() || row.has_joint_orders() {
+                // Keep the exact storage version and joint relation of this row.
                 joined.0.push(row);
                 continue;
             }
@@ -7751,6 +7797,8 @@ enum GroupResultOrigin {
 #[cfg(feature = "internal-checker")]
 fn grouped_entry<'a>(roots:&mut IntegerRoots<'a>, body:&'a FunctionCallSites,
     row:&mut IntegerRow) -> Option<()> {
+    row.allow_wide_order = roots.parameters > 1
+        && !body.structure.checker_ordinary_integer_comparisons.is_empty();
     let captures=&body.boundary.checker_group_entry_captures;
     if captures.is_empty() {return Some(());}
     let mut entry=(0..roots.parameters).collect::<Vec<_>>();
@@ -7767,6 +7815,7 @@ fn grouped_entry<'a>(roots:&mut IntegerRoots<'a>, body:&'a FunctionCallSites,
 
 #[cfg(feature = "internal-checker")]
 struct GroupedReturnLane {
+    orders: Vec<difference_bounds::Arc>,
     entry: Vec<Rc<IntegerSet>>,
     values: Vec<GroupResultOrigin>,
     history: usize,
@@ -7853,7 +7902,13 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
                     ComputedRowInteger::Affine(axis,map) => axis_origin(axis,Some(&map)),
                 }
             }).collect::<Option<Vec<_>>>()?;
+            let orders = if row.symbolic_order() {
+                let axes=(0..roots.parameters).map(|index|(entry_axis(index),index,BigInt::default()))
+                    .collect::<Vec<_>>();
+                row.project_orders(&axes,&mut 0)?
+            } else { Vec::new() };
             receipts.push(GroupedReturnLane {
+                orders,
                 entry: (0..roots.parameters).map(|index| row.get(entry_axis(index)).cloned()).collect::<Option<_>>()?,
                 values: outputs,
                 history: row.callable_history,
@@ -9338,6 +9393,12 @@ impl IntegerInputs {
             OrdinaryComparisonCut::Bound { axis, relation, bound } =>
                 Self::visit_ordinary_bound(row, axis, relation, &bound, None, selected, work, accept),
             OrdinaryComparisonCut::Independent { axes, relation } => {
+                if row.symbolic_order() || (row.allow_wide_order && !STOP_EARLY
+                    && comparison_domain_size(&row[axes[0]],MAX_INDEPENDENT_COMPARISON_POINTS,work)?.is_none()
+                    && comparison_domain_size(&row[axes[1]],MAX_INDEPENDENT_COMPARISON_POINTS,work)?.is_none())
+                {
+                    return relational_rows::visit_lexical_difference(row,axes,relation,selected,work,accept);
+                }
                 if let Some(uniform) = independent_uniform(&row[axes[0]], &row[axes[1]], relation, work)? {
                     if selected[uniform as usize] { accept(Cow::Borrowed(row), uniform as usize, work) } else { Some(false) }
                 } else {
@@ -9425,7 +9486,11 @@ impl IntegerInputs {
                 // the two axes have already been proven independent in this row.
                 retained.replace_domain(fixed, Rc::new(IntegerSet::singleton(bound)));
             }
-            if accept(Cow::Owned(retained), lane, work)? { return Some(true); }
+            if retained.symbolic_order() {
+                for row in retained.normalize_orders(&[],work)?.0 {
+                    if accept(Cow::Owned(row),lane,work)? {return Some(true);}
+                }
+            } else if accept(Cow::Owned(retained), lane, work)? { return Some(true); }
         }
         Some(false)
     }
@@ -11817,6 +11882,11 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
             }
             BlockItemKind::Assignment { group } => {
+                if path.0.iter().any(IntegerRow::has_joint_orders) {
+                    // A write must retain the old values before detaching
+                    // their edges. Do not broaden a joint row into a witness.
+                    return None;
+                }
                 #[cfg(feature = "internal-checker")]
                 if let Some(group) = structure.checker_integer_call_groups.get(&(group.block, group.item))
                     .filter(|group| group.assignment)

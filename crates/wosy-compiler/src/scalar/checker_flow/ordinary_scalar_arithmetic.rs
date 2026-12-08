@@ -3,8 +3,7 @@
 //! The envelope can prove a universal result. It cannot refute one unless an
 //! exact admitted tuple produces an actual disagreeing value.
 use super::*;
-mod difference_bounds;
-use difference_bounds::{Arc as OrderArc, DifferenceBounds};
+use super::difference_bounds::{comparison_alternatives, Arc as OrderArc, DifferenceBounds};
 
 pub(in crate::scalar) fn has_checked_recipe(body: &FunctionCallSites, expected: &ScalarType) -> bool {
     ordered_recipe(body, expected).is_some()
@@ -201,39 +200,20 @@ fn expand_orders(
     orders: &[(usize, IntegerRelation, usize, BigInt)], dimensions: &[usize], work: &mut usize,
 ) -> Option<Vec<Vec<OrderArc>>> {
     let mut result = vec![Vec::new()];
-    let less = IntegerRelation::from_operator(&BinaryOperator::Less)?;
-    let less_equal = IntegerRelation::from_operator(&BinaryOperator::LessEqual)?;
-    let greater = IntegerRelation::from_operator(&BinaryOperator::Greater)?;
-    let greater_equal = IntegerRelation::from_operator(&BinaryOperator::GreaterEqual)?;
-    let distinct = IntegerRelation::from_operator(&BinaryOperator::NotEqual)?;
-    let equal = IntegerRelation::from_operator(&BinaryOperator::Equal)?;
-    for (left, relation, right, offset) in orders {
-        let left = *dimensions.get(*left)?;
-        let right = *dimensions.get(*right)?;
-        let upper = |limit| OrderArc { left, right, limit };
-        let lower = |limit| OrderArc { left: right, right: left, limit };
-        charge_call_work(work, result.len())?;
-        if *relation == distinct {
-            let forward = upper(offset - 1u8);
-            let reverse = lower(-offset - 1u8);
-            result = result.into_iter().flat_map(|mut forward_state| {
-                let mut reverse_state = forward_state.clone();
-                forward_state.push(forward.clone());
-                reverse_state.push(reverse.clone());
-                [forward_state, reverse_state]
-            }).collect();
-        } else if *relation == equal {
-            for state in &mut result {
-                state.push(upper(offset.clone()));
-                state.push(lower(-offset));
-            }
+    for (left,relation,right,offset) in orders {
+        let left=*dimensions.get(*left)?;
+        let right=*dimensions.get(*right)?;
+        let alternatives=comparison_alternatives(left,right,offset,*relation);
+        charge_call_work(work,result.len().checked_mul(alternatives.len())?)?;
+        if alternatives.len()==1 {
+            let [only]=alternatives.as_slice() else {return None;};
+            for state in &mut result {state.extend(only.iter().cloned());}
         } else {
-            let arc = if *relation == less { upper(offset - 1u8) }
-                else if *relation == less_equal { upper(offset.clone()) }
-                else if *relation == greater { lower(-offset - 1u8) }
-                else if *relation == greater_equal { lower(-offset) }
-                else { return None; };
-            for state in &mut result { state.push(arc.clone()); }
+            result=result.into_iter().flat_map(|state|alternatives.iter().map(move |edges| {
+                let mut result=state.clone();
+                result.extend(edges.iter().cloned());
+                result
+            })).collect();
         }
     }
     Some(result)

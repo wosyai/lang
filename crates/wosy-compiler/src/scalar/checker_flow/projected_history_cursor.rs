@@ -368,6 +368,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                 continue;
             }
             if let Some(row) = cursor.path.0.get(pending.row) {
+                if row.symbolic_order() {return None;}
                 if pending.route.is_none() {
                     pending.route = Some(resolve(target,body,site,signature)?);
                 }
@@ -772,13 +773,28 @@ fn project_grouped_parent(row:&IntegerRow, operands:&[Atom],
         .entry(parameters,&cost)?.0;
     charge_call_work(work,cost.get())?;
     child.callable_history=row.callable_history;
+    if row.symbolic_order() {
+        let mut axes=Vec::new();
+        for (slot,operand) in operands.iter().enumerate() {
+            match operand {
+                Atom::Axis(axis)=>axes.push((*axis,slot,BigInt::default())),
+                Atom::Affine(axis,map) if !map.reflected=>axes.push((*axis,slot,map.offset.clone())),
+                Atom::Affine(..)=>return None,
+                Atom::Literal(..)=>{},
+            }
+        }
+        let orders=row.project_orders(&axes,work)?;
+        let mut projected=child.normalize_orders(&orders,work)?.0;
+        if projected.len()!=1 {return None;}
+        child=projected.pop()?;
+    }
     Some(child)
 }
 
 fn apply_grouped_lane(row:&IntegerRow, operands:&[Atom], destinations:Option<&[usize]>,
     output_count:usize, axis_count:usize, lane:GroupedReturnLane, work:&mut usize,
 ) -> Option<IntegerInputs> {
-    let GroupedReturnLane {entry,values,history:ending}=lane;
+    let GroupedReturnLane {entry,values,history:ending,orders}=lane;
     if entry.len()!=operands.len() { return None; }
     let mut continuation=row.clone();
     for (operand,selected) in operands.iter().zip(&entry) {
@@ -826,7 +842,22 @@ fn apply_grouped_lane(row:&IntegerRow, operands:&[Atom], destinations:Option<&[u
             }
         }
     }
-    let mut transferred=IntegerInputs(vec![continuation]);
+    let actual = |index| -> Option<Option<(usize,BigInt)>> {
+        match operands.get(index)? {
+            Atom::Axis(axis)=>Some(Some((*axis,BigInt::default()))),
+            Atom::Affine(axis,map) if !map.reflected=>Some(Some((*axis,map.offset.clone()))),
+            Atom::Affine(..)=>None,
+            Atom::Literal(..)=>Some(None),
+        }
+    };
+    let mut mapped=Vec::new();
+    for edge in orders {
+        let (Some((left,delta_left)),Some((right,delta_right)))=(actual(edge.left)?,actual(edge.right)?)
+            else { continue; };
+        mapped.push(difference_bounds::Arc {left,right,limit:edge.limit-delta_left+delta_right});
+    }
+    if changes.is_some() && (continuation.symbolic_order() || !mapped.is_empty()) {return None;}
+    let mut transferred=continuation.normalize_orders(&mapped,work)?;
     if let Some(changes)=changes { transferred=transferred.parallel_overwrite(&changes,work)?; }
     Some(transferred)
 }
@@ -918,7 +949,7 @@ pub(super) fn resume_observed_grouped_call<'a>(
         let args=entry.cells.iter().map(|value|value.singleton_value()).collect::<Option<Vec<_>>>()?;
         let Some(values)=execute(&args)? else {continue;};
         if values.len()!=callee.boundary.results.len() {return None;}
-        let lane=GroupedReturnLane{entry:entry.cells,values:values.into_iter().map(GroupResultOrigin::Literal).collect(),
+        let lane=GroupedReturnLane{orders:Vec::new(),entry:entry.cells,values:values.into_iter().map(GroupResultOrigin::Literal).collect(),
             history:row.callable_history};
         let mut result=apply_grouped_lane(&row,&operands,destinations.as_deref(),group.bindings.len(),roots.axes.len(),lane,work)?;
         cursor.path.0.append(&mut result.0);

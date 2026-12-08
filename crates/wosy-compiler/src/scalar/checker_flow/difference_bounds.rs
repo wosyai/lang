@@ -1,7 +1,7 @@
 //! Exact finite feasibility for integer differences within one typed box.
-use super::{charge_call_work, BigInt};
+use super::{charge_call_work, BigInt, IntegerRelation};
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Arc {
     pub(super) left: usize,
     pub(super) right: usize,
@@ -61,5 +61,51 @@ impl DifferenceBounds {
     pub(super) fn sample(&self, pivot: usize) -> Option<Vec<BigInt>> {
         let zero = self.greatest.get(self.constant)?.get(pivot)?;
         (0..self.constant).map(|axis| Some(self.greatest.get(axis)?.get(pivot)? - zero)).collect()
+    }
+}
+
+// Interpret an authored comparison over two already-authenticated integer
+// coordinates without enumerating values. BigInt offsets are proof arithmetic;
+// checked source operations have already established their typed domain.
+pub(super) fn comparison_alternatives(
+    left:usize,right:usize,offset:&BigInt,relation:IntegerRelation,
+) -> Vec<Vec<Arc>> {
+    use std::cmp::Ordering::{Less,Equal,Greater};
+    let forward=|strict:bool| Arc {left,right,limit:if strict {offset-1u8} else {offset.clone()}};
+    let reverse=|strict:bool| Arc {left:right,right:left,limit:if strict {-offset-1u8} else {-offset}};
+    match [relation.accepts(Less),relation.accepts(Equal),relation.accepts(Greater)] {
+        [false,false,false]=>Vec::new(),
+        [true,false,false]=>vec![vec![forward(true)]],
+        [true,true,false]=>vec![vec![forward(false)]],
+        [false,false,true]=>vec![vec![reverse(true)]],
+        [false,true,true]=>vec![vec![reverse(false)]],
+        [false,true,false]=>vec![vec![forward(false),reverse(false)]],
+        [true,false,true]=>vec![vec![forward(true)],vec![reverse(true)]],
+        [true,true,true]=>vec![Vec::new()],
+    }
+}
+
+impl DifferenceBounds {
+    // Existential projection of a closed integer difference system keeps
+    // the closed submatrix for retained coordinates. Translations of these
+    // original values apply to recorded edges, not merely their marginal bounds.
+    pub(super) fn project(&self, source:&[(usize,usize,&BigInt)],
+        work:&mut usize,
+    ) -> Option<Vec<Arc>> {
+        charge_call_work(work,source.len().checked_mul(source.len())?)?;
+        let hull=self.hull();
+        let mut relations=Vec::new();
+        for &(source_left,left,left_offset) in source {
+            for &(source_right,right,right_offset) in source {
+                if left==right {continue;}
+                let (_,upper)=self.difference(source_left,source_right)?;
+                // A bound entailed by independently projected unary ranges
+                // need not occupy storage in the returned constraint graph.
+                if upper < &hull.get(source_left)?.1 - &hull.get(source_right)?.0 {
+                    relations.push(Arc {left,right,limit:upper+left_offset-right_offset});
+                }
+            }
+        }
+        Some(relations)
     }
 }
