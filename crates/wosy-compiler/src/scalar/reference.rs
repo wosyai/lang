@@ -8025,6 +8025,7 @@ pub(super) struct CheckerLocalIntegerArray {
     pub(super) cells: BTreeMap<usize, ReferenceBindingId>,
     pub(super) observed_cells: BTreeMap<usize, [ReferenceBindingId; 2]>,
     pub(super) uses_sparse_cells: bool,
+    pub(super) dynamic_returned_cell_identity: Option<ReferenceBindingId>,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -13870,7 +13871,7 @@ impl StructuralWalker<'_, '_> {
                             self.structure.checker_local_integer_array_roots.insert((position.block,position.item),owner.clone());
                             self.structure.checker_local_integer_arrays.insert(owner,CheckerLocalIntegerArray {
                                 element:element.clone(),extent,initializer,cells:BTreeMap::new(),
-                                observed_cells:BTreeMap::new(),uses_sparse_cells:false,
+                                observed_cells:BTreeMap::new(),uses_sparse_cells:false,dynamic_returned_cell_identity:None,
                             });
                         }
                     }
@@ -14026,8 +14027,11 @@ impl StructuralWalker<'_, '_> {
                 // positions are admitted from its checked returned shape.
                 let returned = self.structure.checker_returned_array_bindings.values()
                     .any(|(binding, call, _)| binding == owner && *call == initializer);
-                if returned {return None;}
-                if roster.cells.len()!=extent {
+                if returned {
+                    // No declared-width enumeration here. The original
+                    // provider must supply the checked, materialized shape.
+                    roster.dynamic_returned_cell_identity.get_or_insert_with(||coordinate(usize::MAX));
+                } else if roster.cells.len()!=extent {
                     for index in 0..extent {
                         if !self.structure.edges.contains_key(&(OccurrenceParent::Expression(initializer),
                             OccurrenceEdge::AggregateElement(index))) {return None;}

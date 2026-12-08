@@ -338,12 +338,12 @@ pub(in super::super) fn drive_finite_history<'p>(
                 body.structure.checker_directives.get(&site)?.call_signature.as_ref()?
             } else { body.checked_call_signatures.get(&site)? };
             let (roots, cursor) = frame.machine.parts();
-            if let Some(cells)=projected_array_result::returned_array_cells(body,cursor,pending.effect) {
+            if let Some((binding,array))=projected_array_result::returned_array_cells(body,cursor,pending.effect) {
                 let FiniteHistoryCall::Direct(provider)=resolve(target,body,site,signature,None)? else {return None;};
                 let callee=body_of(provider)?;
                 let owner=(provider.0!=root.0).then_some(provider.0);
                 projected_array_result::apply_direct_closed_array(body,callee,roots,&mut cursor.path,site,
-                    pending.effect.expected_for_frame()?,cells,None,Some(owner))?;
+                    pending.effect.expected_for_frame()?,binding,array,None,Some(owner))?;
                 if let Some(exact)=&mut exact_group { exact.reached.push(provider); }
                 frame.pending=None;
                 continue;

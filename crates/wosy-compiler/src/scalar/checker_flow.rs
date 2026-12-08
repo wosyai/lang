@@ -2830,7 +2830,11 @@ fn select_local_integer_cells<'a>(
     let bindings=&roots.by_binding;
     let axes=&roots.axes;
     let axis=|position| {
-        let axis=*bindings.get(owner.cells.get(&position)?)?;
+        let axis=if let Some(shape)=roots.returned_integer_cell_axes.get(&cell.owner) {
+            shape.start.checked_add(position).filter(|axis|*axis<shape.end)?
+        } else {
+            *bindings.get(owner.cells.get(&position)?)?
+        };
         (axes.get(axis)?.1==&owner.element).then_some(axis)
     };
     match &cell.index {
@@ -2855,18 +2859,20 @@ fn select_local_integer_cells<'a>(
             if *ty!=ScalarType::U64 || owner.initializer.is_none() {return None;}
             let extent=owner.extent?;
             let allowed=IntegerSet::closed_interval(0u8.into(),BigInt::from(extent.checked_sub(1)?))?;
-            if u64::try_from(owner.cells.len()).ok()?!=extent {return None;}
+            let positions=roots.returned_integer_cell_axes.get(&cell.owner)
+                .map_or(owner.cells.len(),std::ops::Range::len);
+            if u64::try_from(positions).ok()?!=extent {return None;}
             let work=roots.ordinary_local_work.get_or_insert(0);
             let equality=IntegerRelation::from_operator(&BinaryOperator::Equal)?;
             let mut result=Vec::new();
             for row in path.0 {
                 let domain=row.get(coordinate)?;
-                charge_call_work(work,domain.interval_count().saturating_add(owner.cells.len()))?;
+                charge_call_work(work,domain.interval_count().saturating_add(positions))?;
                 // A split cannot hide an invalid index. All admitted
                 // coordinates must be real cells of this same instance.
                 if domain.first_uncovered_from(&allowed).is_some() {return None;}
                 let row=IntegerInputs(vec![row]);
-                for &position in owner.cells.keys() {
+                for position in 0..positions {
                     let point=BigInt::from(position);
                     let selected=row.ordinary_atom(OrdinaryIntegerAtom::Literal(coordinate,equality,&point),
                         [false,true],work)?;
@@ -3031,6 +3037,8 @@ struct IntegerRoots<'a> {
     observed_provider_call: Option<&'a ObservedProviderCall<'a>>,
     axes: Vec<(&'a ReferenceBindingId, &'a ScalarType)>,
     by_binding: HashMap<&'a ReferenceBindingId, usize>,
+    #[cfg(feature = "internal-checker")]
+    returned_integer_cell_axes: HashMap<ReferenceBindingId,std::ops::Range<usize>>,
     parameters: usize,
     projected_entry_axis: Option<usize>,
     #[cfg(feature = "internal-checker")]
@@ -3174,6 +3182,8 @@ impl<'a> IntegerRoots<'a> {
     }
 
     fn truncate(&mut self, depth: usize) {
+        #[cfg(feature = "internal-checker")]
+        self.returned_integer_cell_axes.retain(|_,range|range.end<=depth);
         for (binding, _) in self.axes.drain(depth..) {
             self.by_binding.remove(binding);
         }
@@ -15434,9 +15444,9 @@ impl<'a> ExactCallCursor<'a> {
         &mut self, caller: &'a FunctionCallSites, callee: &'a FunctionCallSites, effect: ExactCallEffect<'a>,
         owner: &'a wosy_syntax::SourceIdentity,
     ) -> Option<()> {
-        let cells = projected_array_result::returned_array_cells(caller,&self.block,effect)?;
+        let (binding,array)=projected_array_result::returned_array_cells(caller,&self.block,effect)?;
         projected_array_result::apply_direct_closed_array(caller,callee,&mut self.roots,&mut self.block.path,
-            effect.occurrence(),effect.expected_for_frame()?,cells,Some(owner),None)
+            effect.occurrence(),effect.expected_for_frame()?,binding,array,Some(owner),None)
     }
 
     #[cfg(feature = "internal-checker")]

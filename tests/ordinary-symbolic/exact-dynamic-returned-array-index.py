@@ -1,0 +1,45 @@
+"""Dynamic fixed-array read preserves the original provider relation."""
+from itertools import product
+from pathlib import Path
+import json
+import subprocess
+import sys
+import tempfile
+
+cli=Path(sys.argv[1]).resolve(strict=True)
+manifest=Path(__file__).with_name("exact-local-array-cells-quota.py").read_text().split('manifest = """',1)[1].split('"""',1)[0]
+narrow='{.stdout="";.stderr="RESULT-INDEX";.code=91;.files=[];}'
+demand='{.stdout="";.stderr="RESULT-CELL";.code=92;.files=[{.path="v.json";.state=v;}];}'
+count=0
+for target,reached,coordinate,fail,scope,quota in product(
+    ("native","wasm-wasip1"),(False,True),(0,1),(False,True),
+    ((),("--main-flow-only",),("--declared-package",)),((),("--max-errors","2"),("--all-errors",)),
+):
+    start=f"audit(7,{coordinate});" if reached else ""
+    compare="!=" if fail else "=="
+    arm_value="n" if coordinate==0 else "5"
+    expected=7 if coordinate==0 else 5
+    with tempfile.TemporaryDirectory(prefix="dev3-dynamic-returned-cell-") as d:
+        p=Path(d); (p/"src").mkdir()
+        (p/"wosy.toml").write_text(manifest.format(output=target))
+        (p/"src/main.w").write_text(f"""%%start
+i8[2](i8) build=fn(n){{[n,5]}};
+unit(i8,u64) audit=fn(n,i){{
+    core.narrow(i<2,{narrow});
+    i8[2] data=build(n);
+    i8 v=data[i];
+    if(n==7){{if(i=={coordinate}){{core.require(v{compare}{arm_value},{demand});}};}};
+}};
+{start}
+%%end""")
+        r=subprocess.run([cli,"check",*scope,*quota],cwd=p,capture_output=True,timeout=20)
+        rejected=fail and (reached or scope!=("--main-flow-only",))
+        result=(92,b"",b"RESULT-CELL") if rejected else (0,b"",b"")
+        assert (r.returncode,r.stdout,r.stderr)==result,(target,reached,coordinate,fail,scope,quota,r)
+        value=p/".wosy/outputs/check/v.json"
+        assert value.is_file()==rejected,r
+        if rejected:
+            assert json.loads(value.read_text())=={"type":{"kind":"i8"},"value":expected},r
+        assert not list(p.rglob("artifact-manifest.json"))
+        count+=1
+print(f"{count} dynamic indices use original producer cell and exact authored failures")

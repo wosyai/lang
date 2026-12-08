@@ -1,6 +1,6 @@
 //! Collect paired entry/array cells from the real typed terminal.
 use super::*;
-use crate::scalar::{checker_directive::CheckerSnapshotNode, reference::CheckerArrayReturn};
+use crate::scalar::{checker_directive::CheckerSnapshotNode, reference::{CheckerArrayReturn,CheckerLocalIntegerArray}};
 use std::cell::RefCell;
 
 #[derive(Clone, Copy)]
@@ -54,12 +54,12 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureArrayResult<'_> {
 
 pub(super) fn returned_array_cells<'a>(
     calls:&'a FunctionCallSites, cursor:&IntegerBlockCursor, effect:ExactCallEffect<'a>,
-) -> Option<&'a std::collections::BTreeMap<usize, ReferenceBindingId>> {
+) -> Option<(&'a ReferenceBindingId,&'a CheckerLocalIntegerArray)> {
     let ExactCallEffect::FixedArray {call, owner:binding, ty}=effect else {return None;};
     let (owner,typed_site,typed_ty)=calls.structure.checker_returned_array_bindings
         .get(&(cursor.block,cursor.next.checked_sub(1)?))?;
     if call != *typed_site || binding != owner || ty != typed_ty { return None; }
-    Some(&calls.structure.checker_local_integer_arrays.get(owner)?.cells)
+    Some((owner,calls.structure.checker_local_integer_arrays.get(owner)?))
 }
 
 pub(in crate::scalar) fn closed_readonly_array_provider(body:&FunctionCallSites) -> bool {
@@ -79,7 +79,7 @@ pub(super) fn apply_direct_closed_array<'a>(
     caller: &'a FunctionCallSites, body: &'a FunctionCallSites,
     roots: &mut IntegerRoots<'a>, path: &mut IntegerInputs,
     call: OccurrenceOrdinal, output: &'a ScalarType,
-    observed: &'a std::collections::BTreeMap<usize, ReferenceBindingId>,
+    owner:&'a ReferenceBindingId, array:&'a CheckerLocalIntegerArray,
     provider_source: Option<&'a wosy_syntax::SourceIdentity>, provider_owner: Option<Option<usize>>,
 ) -> Option<()> {
     use super::projected_history_cursor::{apply_grouped_lane, project_grouped_parent, Atom};
@@ -93,8 +93,11 @@ pub(super) fn apply_direct_closed_array<'a>(
         if crate::scalar::scalar_type_equal(&slot.ty, output))
         || !signature.parameters.iter().all(is_integer_type)
         || !body.boundary.parameters.iter().map(|slot| &slot.ty).eq(&signature.parameters)
-        || observed.keys().any(|&index| u64::try_from(index).map_or(true, |index| index >= *length))
+        || array.cells.keys().any(|&index| u64::try_from(index).map_or(true, |index| index >= *length))
     { return None; }
+    let start=roots.axes.len();
+    let dynamic=array.dynamic_returned_cell_identity.as_ref();
+    let observed=&array.cells;
     let original = std::mem::take(path);
     let mut fuel = roots.ordinary_local_work.unwrap_or_default();
     for original in original.0 {
@@ -152,8 +155,15 @@ pub(super) fn apply_direct_closed_array<'a>(
         if !matches!(progress?, IntegerControl::Returned) || child.reached_obligation { return None; }
         let mut resumed = IntegerInputs::default();
         for mut lane in captured.into_inner() {
-            lane.values = observed.keys().map(|&index| lane.values.get(index).cloned()).collect::<Option<Vec<_>>>()?;
-            resumed.0.append(&mut apply_grouped_lane(&parent, &operands, None, observed.len(),
+            let width=if dynamic.is_some() {
+                if u64::try_from(lane.values.len()).ok()?!=*length {return None;}
+                charge_call_work(&mut fuel,lane.values.len())?;
+                lane.values.len()
+            } else {
+                lane.values = observed.keys().map(|&index| lane.values.get(index).cloned()).collect::<Option<Vec<_>>>()?;
+                observed.len()
+            };
+            resumed.0.append(&mut apply_grouped_lane(&parent, &operands, None, width,
                 roots.axes.len(), lane, &mut fuel)?.0);
         }
         if resumed.is_unreachable() { return None; }
@@ -169,7 +179,23 @@ pub(super) fn apply_direct_closed_array<'a>(
         }
         path.0.append(&mut resumed.0);
     }
-    for binding in observed.values() { roots.add(binding, element); }
+    if let Some(hidden)=dynamic {
+        let width=usize::try_from(*length).ok()?;
+        let end=start.checked_add(width)?;
+        if !path.0.iter().all(|r|r.len()==end) || roots.returned_integer_cell_axes.contains_key(owner) {return None;}
+        for position in 0..width {
+            if let Some(binding)=observed.get(&position) {
+                roots.add(binding,element);
+            } else {
+                // This position has no source-level name. The array's
+                // position map, not a fabricated binding, locates its axis.
+                roots.axes.push((hidden,element));
+            }
+        }
+        roots.returned_integer_cell_axes.insert(owner.clone(),start..end);
+    } else {
+        for binding in observed.values() { roots.add(binding, element); }
+    }
     roots.ordinary_local_work = Some(fuel);
     if path.0.iter().any(|row| row.affine.is_some()) { roots.affine_work.get_or_insert(0); }
     Some(())
