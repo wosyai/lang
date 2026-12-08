@@ -13552,7 +13552,10 @@ impl Iterator for ReferenceStateBatch {
 
 enum ReferenceIncomingStates {
     Linear { destination: CfgPointId, states: Vec<ReferenceEdgeState> },
-    Indexed(Vec<Vec<ReferenceEdgeState>>),
+    Indexed {
+        slots: Vec<Vec<ReferenceEdgeState>>,
+        spare: Vec<ReferenceEdgeState>,
+    },
 }
 
 impl ReferenceIncomingStates {
@@ -13560,7 +13563,7 @@ impl ReferenceIncomingStates {
         if linear {
             Self::Linear { destination: CfgPointId(0), states: Vec::new() }
         } else {
-            Self::Indexed(vec![Vec::new(); point_count])
+            Self::Indexed { slots: vec![Vec::new(); point_count], spare: Vec::new() }
         }
     }
 
@@ -13570,18 +13573,37 @@ impl ReferenceIncomingStates {
                 debug_assert!(states.is_empty() || destination.0 >= cursor);
                 (!states.is_empty()).then_some(*destination)
             }
-            Self::Indexed(slots) => slots[cursor..].iter().position(|slot| !slot.is_empty())
+            Self::Indexed { slots, .. } => slots[cursor..].iter().position(|slot| !slot.is_empty())
                 .map(|offset| CfgPointId(cursor + offset)),
         }
     }
 
     fn take(&mut self, id: CfgPointId) -> ReferenceStateBatch {
-        let linear = matches!(self, Self::Linear { .. });
-        let slot = self.slot(id);
-        if linear && slot.len() == 1 {
-            ReferenceStateBatch::Single(slot.pop())
-        } else {
-            ReferenceStateBatch::Many(std::mem::take(slot).into_iter())
+        match self {
+            Self::Linear { destination, states } => {
+                debug_assert_eq!(*destination, id);
+                if states.len() == 1 {
+                    ReferenceStateBatch::Single(states.pop())
+                } else {
+                    ReferenceStateBatch::Many(std::mem::take(states).into_iter())
+                }
+            }
+            Self::Indexed { slots, spare } => {
+                let mut states = std::mem::take(&mut slots[id.0]);
+                if states.len() == 1 {
+                    let state = states.pop();
+                    // Most points in a branched graph still carry just one
+                    // reaching state. Move it into the batch and keep one
+                    // ordinary-size buffer for the next queued successor.
+                    // Do not pin the capacity of an unusually wide join.
+                    if states.capacity() <= 4 && spare.capacity() == 0 {
+                        *spare = states;
+                    }
+                    ReferenceStateBatch::Single(state)
+                } else {
+                    ReferenceStateBatch::Many(states.into_iter())
+                }
+            }
         }
     }
 
@@ -13592,7 +13614,13 @@ impl ReferenceIncomingStates {
                 *destination = id;
                 states
             }
-            Self::Indexed(slots) => &mut slots[id.0],
+            Self::Indexed { slots, spare } => {
+                let slot = &mut slots[id.0];
+                if slot.capacity() == 0 {
+                    *slot = std::mem::take(spare);
+                }
+                slot
+            }
         }
     }
 }
@@ -13625,6 +13653,37 @@ fn linear_incoming_slot_preserves_gaps_and_distinct_ordered_states() {
     assert_eq!(incoming.next_forward(5), None);
     incoming.slot(CfgPointId(7)).push(ReferenceEdgeState::default());
     assert_eq!(incoming.next_forward(5), Some(CfgPointId(7)));
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_incoming_recycles_single_states_without_mixing_branch_slots() {
+    let mut incoming = ReferenceIncomingStates::new(8, false);
+    let entry = CfgPointId(0);
+    let left = CfgPointId(2);
+    let right = CfgPointId(4);
+    let join = CfgPointId(7);
+    let state = |origin| ReferenceEdgeState {
+        value: Some(BTreeSet::from([ReferenceOriginId(origin)])),
+        ..Default::default()
+    };
+
+    incoming.slot(entry).push(state(0));
+    let buffer = incoming.slot(entry).as_ptr();
+    let first = incoming.take(entry);
+    assert!(first.as_slice() == &[state(0)]);
+    incoming.slot(right).push(state(2));
+    assert_eq!(incoming.slot(right).as_ptr(), buffer);
+    incoming.slot(left).push(state(1));
+    assert_eq!(incoming.next_forward(1), Some(left));
+    assert!(incoming.take(left).as_slice() == &[state(1)]);
+    assert_eq!(incoming.next_forward(3), Some(right));
+    assert!(incoming.take(right).as_slice() == &[state(2)]);
+
+    incoming.slot(join).push(state(1));
+    incoming.slot(join).push(state(2));
+    assert!(incoming.take(join).as_slice() == &[state(1), state(2)]);
+    assert_eq!(incoming.next_forward(1), None);
 }
 
 fn require_available_fallible_read(
