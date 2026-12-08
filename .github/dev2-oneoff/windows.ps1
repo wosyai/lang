@@ -299,8 +299,17 @@ switch ($Phase) {
         if (!$match.Success) { throw 'Exact HTTPS Git revision not locked' }
         $pin = $match.Groups[1].Value
         $selected = Join-Path $consumer 'deps/std/wosy.toml'
-        $sourceHash = (Get-FileHash -LiteralPath $selected -Algorithm SHA256).Hash
         $lockHash = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
+        if (Test-Path -LiteralPath $selected) { throw 'dep add materialized dependency before dep sync' }
+        # Verify the manifest independently against the public, immutable Git object
+        # named by the exact lock. This is never used as input to the product.
+        $rawManifest = Join-Path $scratch 'https-reference-wosy.toml'
+        $rawUrl = "https://raw.githubusercontent.com/wosyai/lang/$pin/$package"
+        Run-Native 'curl.exe' @('--disable','--fail','--silent','--show-error','--proto','=https','--max-time','45','--output',$rawManifest,$rawUrl)
+        $sourceHash = (Get-FileHash -LiteralPath $rawManifest -Algorithm SHA256).Hash
+        Run-Native $wosy @('dep','sync')
+        if ((Get-FileHash -LiteralPath $selected -Algorithm SHA256).Hash -cne $sourceHash) { throw 'HTTPS sync did not install the pinned Git manifest' }
+        if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash -cne $lockHash) { throw 'HTTPS sync changed authored lock bytes' }
         foreach ($name in 'wosy.toml','wosy.lock') {
             Copy-Item -LiteralPath (Join-Path $consumer $name) -Destination (Join-Path $fresh $name)
         }
@@ -312,7 +321,9 @@ switch ($Phase) {
         if ((Get-FileHash -LiteralPath (Join-Path $fresh 'wosy.lock') -Algorithm SHA256).Hash -cne $lockHash) { throw 'HTTPS sync changed authored lock bytes' }
         if (!(Test-Path -LiteralPath (Join-Path $fresh 'deps/.wosy-pins/std') -PathType Leaf)) { throw 'HTTPS provenance receipt absent' }
         if (Test-Path -LiteralPath (Join-Path $fresh 'deps/std/Cargo.toml')) { throw 'Restore copied the enclosing repository' }
-        Write-Host "PASS HTTPS add + clean exact restore + repeat for $pin"
+        Run-Native $wosy @('dep','update')
+        if (-not (Test-Path -LiteralPath (Join-Path $fresh 'deps/std/wosy.toml') -PathType Leaf)) { throw 'HTTPS update lost the selected package' }
+        Write-Host "PASS HTTPS add + clean exact restore + repeat + update; original pin $pin"
     }
 }
 Write-Host "PASS phase $Phase for $exact"
