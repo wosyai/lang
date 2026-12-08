@@ -2557,7 +2557,7 @@ index 0000000..0a1c974
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..ca2e044
+index 0000000..0b8cdda
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
 @@ -0,0 +1,452 @@
@@ -2839,7 +2839,7 @@ index 0000000..ca2e044
 +    let store=Arc::new(custody.open_store()?);
 +    let one=NonZeroUsize::MIN;
 +    let storage=SourceStorageWorker::new(Arc::clone(&store),tokio::runtime::Handle::current(),one,one,one)?;
-+    let result = run_on_store(root, target, profile, demand, image, &store, &storage, true, false, r, w).await;
++    let result = run_on_store(root, target, profile, demand, image, &store, &storage, true, false, &custody, r, w).await;
 +    drop(storage);
 +    Arc::try_unwrap(store).map_err(|_| "canonical Check storage worker still owns the store")?.close().await?;
 +    result
@@ -2853,14 +2853,14 @@ index 0000000..ca2e044
 +    store: &wosy_daemon::SourceStore, storage: &SourceStorageWorker,
 +    r: &mut impl BufRead, w: &mut impl Write,
 +) -> Result<()> {
-+    let _client = SourceStoreCustody::try_acquire(root)?.ok_or("Check client state is already reserved")?;
-+    run_on_store(root, target, profile, demand, image, store, storage, true, true, r, w).await
++    let client = SourceStoreCustody::try_acquire(root)?.ok_or("Check client state is already reserved")?;
++    run_on_store(root, target, profile, demand, image, store, storage, true, true, &client, r, w).await
 +}
 +
 +#[cfg(not(feature = "internal-checker"))]
 +async fn run_on_store(
 +    _: &Path, _: Option<&str>, _: &str, _: CheckDemand, _: [u8; 32],
-+    _: &wosy_daemon::SourceStore, _: &SourceStorageWorker, _: bool, _: bool,
++    _: &wosy_daemon::SourceStore, _: &SourceStorageWorker, _: bool, _: bool, _: &SourceStoreCustody,
 +    _: &mut impl BufRead, _: &mut impl Write,
 +) -> Result<()> {
 +    Err("the installed companion does not contain the configured Check compiler".into())
@@ -2869,7 +2869,7 @@ index 0000000..ca2e044
 +#[cfg(feature = "internal-checker")]
 +async fn run_on_store(
 +    root: &Path, target: Option<&str>, profile: &str, demand: CheckDemand, image: [u8; 32],
-+    store: &wosy_daemon::SourceStore, storage: &SourceStorageWorker, shares_build_client: bool, retained_mode: bool,
++    store: &wosy_daemon::SourceStore, storage: &SourceStorageWorker, shares_build_client: bool, retained_mode: bool, custody: &SourceStoreCustody,
 +    r: &mut impl BufRead, w: &mut impl Write,
 +) -> Result<()> {
 +    use super::{
@@ -2963,7 +2963,7 @@ index 0000000..ca2e044
 +    let primary_typed = accepted.typed.take();
 +    let (owner, mut captured) = admit(accepted, project, configuration, layout, opaque, exports,
 +        demand.main_flow_only, declared.as_ref(), None)?;
-+    bind_inputs(storage, &primary_selection, primary_typed, &mut captured, manifest.raw()).await?;
++    bind_inputs(storage, &primary_selection, primary_typed.clone(), &mut captured, manifest.raw()).await?;
 +    let mut states = vec![owner];
 +    let mut contexts = vec![captured];
 +    for dependency in dependencies {
@@ -3004,8 +3004,8 @@ index 0000000..ca2e044
 +    }
 +    if retained_mode && published == "published" {
 +        if let Some(receipt) = receipt {
-+            if let Err(error) = wosy_cli::semantic_check_owner::after_published(
-+                root, &primary_target, profile, receipt, store, storage,
++            if let Err(error) = wosy_cli::semantic_check_owner::after_published_with_comptime(
++                root, &primary_target, profile, receipt, custody, primary_typed, store, storage,
 +            ).await {
 +                eprintln!("check: results published; semantic graph activation not confirmed: {error}");
 +            }
@@ -5013,6 +5013,81 @@ index 0000000..4f7ca25
 +        }
 +    }
 +}
+diff --git b/crates/wosy-cli/src/daemon_limits.rs b/crates/wosy-cli/src/daemon_limits.rs
+new file mode 100644
+index 0000000..7a43dfd
+--- /dev/null
++++ b/crates/wosy-cli/src/daemon_limits.rs
+@@ -0,0 +1,69 @@
++//! Resource settings belong to the installed owner, not project commands.
++//! The launcher forwards only the exact keys accepted by this parser.
++use std::{ffi::OsString, io, num::NonZeroUsize};
++
++const CACHE: &str = "WOSY_DAEMON_BLOCK_CACHE_BYTES";
++const TABLE: &str = "WOSY_DAEMON_MEMTABLE_BYTES";
++const BACKLOG: &str = "WOSY_DAEMON_MEMTABLE_BACKLOG";
++const READERS: &str = "WOSY_DAEMON_STORAGE_SLOTS";
++pub const ENV_KEYS: [&str; 4] = [CACHE, TABLE, BACKLOG, READERS];
++
++pub struct DaemonLimits {
++    pub block_cache_bytes: u64,
++    pub memtables: Option<(NonZeroUsize, NonZeroUsize)>,
++    pub storage_slots: NonZeroUsize,
++}
++
++impl DaemonLimits {
++    pub fn load() -> io::Result<Self> {
++        Self::read(|name| std::env::var_os(name),
++            std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
++    }
++
++    fn read(mut env: impl FnMut(&str) -> Option<OsString>, cpus: NonZeroUsize) -> io::Result<Self> {
++        fn integer<T: std::str::FromStr>(value: Option<OsString>, name: &'static str) -> io::Result<Option<T>> {
++            value.map(|value| {
++                value.as_os_str().to_str().filter(|text| !text.is_empty()
++                    && text.as_bytes().iter().all(u8::is_ascii_digit))
++                    .and_then(|text| text.parse::<T>().ok())
++                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid daemon setting {name}")))
++            }).transpose()
++        }
++        let block_cache_bytes = integer(env(CACHE), CACHE)?.unwrap_or(8 << 20);
++        let bytes = integer::<NonZeroUsize>(env(TABLE), TABLE)?;
++        let backlog = integer::<NonZeroUsize>(env(BACKLOG), BACKLOG)?;
++        let memtables = match (bytes, backlog) {
++            (None, None) => None,
++            (Some(bytes), Some(backlog)) if bytes.get().checked_mul(backlog.get()).is_some() =>
++                Some((bytes, backlog)),
++            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput,
++                "configure both daemon memtable size and backlog with a representable combined budget")),
++        };
++        let storage_slots = integer(env(READERS), READERS)?.unwrap_or(cpus);
++        if storage_slots.get() > tokio::sync::Semaphore::MAX_PERMITS {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, "WOSY_DAEMON_STORAGE_SLOTS exceeds the worker limit"));
++        }
++        Ok(Self { block_cache_bytes, memtables, storage_slots })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn daemon_budgets_keep_default_and_reject_ambiguous_configuration() {
++        let cpus = NonZeroUsize::new(8).unwrap();
++        let default = DaemonLimits::read(|_| None, cpus).unwrap();
++        assert_eq!(default.block_cache_bytes, 8 << 20);
++        assert_eq!(default.storage_slots, cpus);
++        assert_eq!(default.memtables, None);
++        let settings = [(CACHE, "4194304"), (TABLE, "1048576"), (BACKLOG, "2"), (READERS, "3")];
++        let selected = DaemonLimits::read(|key| settings.iter().find(|(name, _)| *name == key)
++            .map(|(_, value)| OsString::from(value)), cpus).unwrap();
++        assert_eq!(selected.block_cache_bytes, 4194304);
++        assert_eq!(selected.memtables.map(|(a,b)| a.get() * b.get()), Some(2_097_152));
++        assert_eq!(selected.storage_slots.get(), 3);
++        assert!(DaemonLimits::read(|key| (key == TABLE).then(|| "99".into()), cpus).is_err());
++        assert!(DaemonLimits::read(|key| (key == READERS).then(|| "0".into()), cpus).is_err());
++    }
++}
 diff --git b/crates/wosy-cli/src/declared_artifact_delivery.rs b/crates/wosy-cli/src/declared_artifact_delivery.rs
 new file mode 100644
 index 0000000..c7aa428
@@ -5903,7 +5978,7 @@ index 0000000..c7aa428
 +    }
 +}
 diff --git a/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md b/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
-index ae9c58c..e5f0ee8 100644
+index ae9c58c..e8ff22a 100644
 --- a/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
 +++ b/crates/wosy-cli/src/embedded_check/INSTALLATION_CONTRACT.md
 @@ -2,11 +2,10 @@
@@ -5947,12 +6022,27 @@ index ae9c58c..e5f0ee8 100644
  
  The two-pin integration patch and reproduction instructions live in
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
+@@ -85,3 +79,14 @@ restoring independent providers, with exactly the cold diagnostics. This
+ is observed for typed startup integer queries and admitted pure Boolean
+ queries, not for every preparation step, named proof, or Check mode. Parse, Build, Check, and Run
+ do not yet share one fully incremental preparation graph.
++
++
++### Local daemon storage budgets
++
++The next daemon startup reads positive decimal values for
++`WOSY_DAEMON_MEMTABLE_BYTES`, `WOSY_DAEMON_MEMTABLE_BACKLOG`, and
++`WOSY_DAEMON_STORAGE_SLOTS`. The two memtable settings are supplied together;
++omitting both keeps the storage engine defaults. Omitting slots uses available
++parallelism. `WOSY_DAEMON_BLOCK_CACHE_BYTES` defaults to 8 MiB and can be zero
++to disable that pool. These settings are not a cap on compiler RSS and do not
++alter what any Check proves. They do not change an already-running daemon.
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..4b5588b
+index 0000000..75acbd8
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1767 @@
+@@ -0,0 +1,1787 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6932,6 +7022,26 @@ index 0000000..4b5588b
 +                assert_eq!(files.len(), 1);
 +                assert!(!store.verified_installed_build_snapshot(source.selection(), &profile, snapshot).unwrap());
 +                assert!(store.is_pinnable_semantic_snapshot(snapshot).unwrap());
++                runtime.block_on(async {
++                    let limits = wosy_daemon::BaseCstAdmissionLimits { records: usize::MAX, record_bytes: usize::MAX,
++                        graph_edges: usize::MAX, expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX,
++                        cst_depth: usize::MAX, authored_bytes: usize::MAX };
++                    let cutoff = std::time::Duration::from_secs(12);
++                    let owner = source.selection();
++                    let session = worker.open_build_diagnostics(owner.clone(), cutoff).await.unwrap().unwrap();
++                    let scope = wosy_protocol::SemanticSnapshotScope { authored: owner.root, project: owner.project.clone(),
++                        target: owner.target.clone(), profile: profile.clone() };
++                    assert!(matches!(session.project_declared_root_artifacts(profile.clone(), limits, usize::MAX).await.unwrap(),
++                        wosy_daemon::RootedDeclaredArtifacts::Selected { .. }));
++                    let built = session.persist_retained_named_build_root(scope.clone(), limits, usize::MAX).await.unwrap().unwrap();
++                    assert!(store.installed_check_authored_files(owner, &profile, built).unwrap().is_none());
++                    let joined = worker.compose_completed_command_roots(scope, built, snapshot, cutoff).await.unwrap().unwrap();
++                    assert_ne!(joined, snapshot);
++                    assert_ne!(joined, built);
++                    assert!(store.verified_installed_build_snapshot(owner, &profile, joined).unwrap());
++                    assert!(store.installed_check_authored_files(owner, &profile, joined).unwrap().is_some());
++                });
++                assert!(!root.join(".wosy/artifacts").exists(), "composing observed projections does not launch a builder");
 +                fs::write(root.join("src/main.w"), "# changed after actual Check").unwrap();
 +                assert!(state.capture_current_semantic_selection().unwrap().is_none());
 +            }
@@ -7853,7 +7963,7 @@ index 0000000..fda738d
 +    }
 +}
 diff --git a/crates/wosy-cli/src/lib.rs b/crates/wosy-cli/src/lib.rs
-index d9d73f3..ebaea9b 100644
+index d9d73f3..eb4a455 100644
 --- a/crates/wosy-cli/src/lib.rs
 +++ b/crates/wosy-cli/src/lib.rs
 @@ -1,3 +1,5 @@
@@ -7862,7 +7972,7 @@ index d9d73f3..ebaea9b 100644
  pub mod artifact_inputs;
  pub mod comptime_fragment;
  pub mod diagnostic_output;
-@@ -10,3 +12,33 @@ pub mod source_state;
+@@ -10,3 +12,36 @@ pub mod source_state;
  pub mod artifact_reuse;
  
  pub mod local_build_daemon;
@@ -7884,6 +7994,9 @@ index d9d73f3..ebaea9b 100644
 +pub mod semantic_pin_delivery;
 +
 +#[cfg(target_os = "linux")]
++#[doc(hidden)]
++pub mod daemon_limits;
++#[cfg(target_os = "linux")]
 +mod semantic_worktree;
 +
 +#[cfg(target_os = "linux")]
@@ -7897,10 +8010,21 @@ index d9d73f3..ebaea9b 100644
 +#[doc(hidden)]
 +pub mod semantic_check_owner;
 diff --git a/crates/wosy-cli/src/local_build_daemon/owned_child.rs b/crates/wosy-cli/src/local_build_daemon/owned_child.rs
-index 9983f23..aa4d3bc 100644
+index 9983f23..a2ef748 100644
 --- a/crates/wosy-cli/src/local_build_daemon/owned_child.rs
 +++ b/crates/wosy-cli/src/local_build_daemon/owned_child.rs
-@@ -356,8 +356,8 @@ async fn child_main(socket: StdUnixStream, reservation: File) -> Result<Outcome>
+@@ -98,6 +98,10 @@ pub struct SourceStoreCustody {
+ 
+ impl SourceStoreCustody {
+     pub(crate) fn descriptor(&self) -> &File { &self.owner }
++    pub(crate) fn verify_project(&self, project: &Path) -> Result<()> {
++        if self.project != project { return Err("project source-store custody is scoped to another workspace".into()); }
++        self.verify_path()
++    }
+     pub(crate) fn verify_owned_path(&self) -> Result<()> { self.verify_path() }
+     pub(crate) fn inherited(project: PathBuf, owner: File) -> Result<Self> {
+         let custody=Self{project,owner};
+@@ -356,8 +360,8 @@ async fn child_main(socket: StdUnixStream, reservation: File) -> Result<Outcome>
  
  /// Hidden trampoline, not a daemon command. A script or normal invocation
  /// cannot enter without the inherited connected socket and same-image parent.
@@ -9357,7 +9481,7 @@ index 9974f86..bb4ffd2 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..b6be131 100644
+index 17d97ab..bc7984b 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,69 @@
@@ -9447,7 +9571,7 @@ index 17d97ab..b6be131 100644
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +97,171 @@ mod linux {
+@@ -63,10 +97,173 @@ mod linux {
          let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
@@ -9520,10 +9644,12 @@ index 17d97ab..b6be131 100644
 +        let Some(daemon) = LocalDaemonLocation::discover()?.claim()? else { return Ok(ExitCode::SUCCESS); };
 +        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
 +        let _guard = runtime.enter();
-+        let graph = Arc::new(wosy_daemon::SourceStore::open(daemon.store_path(), 8 << 20)?);
++        let limits = wosy_cli::daemon_limits::DaemonLimits::load()?;
++        let graph = Arc::new(wosy_daemon::SourceStore::open_with_memtables(
++            daemon.store_path(), limits.block_cache_bytes, limits.memtables)?);
 +        let workers = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
 +        let storage = wosy_daemon::SourceStorageWorker::new(Arc::clone(&graph), runtime.handle().clone(),
-+            workers, workers, workers)?;
++            limits.storage_slots, workers, workers)?;
 +        drop(_guard);
 +        // The accept queue, active compiler clients, and storage worker
 +        // pool have independent admission; none grows with request count.
@@ -9622,7 +9748,7 @@ index 17d97ab..b6be131 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..c3f6914 100644
+index df9c9fd..ab8d701 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -9835,7 +9961,7 @@ index df9c9fd..c3f6914 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,376 @@ pub(super) fn build(
+@@ -157,6 +222,375 @@ pub(super) fn build(
      Ok(())
  }
  
@@ -9894,7 +10020,6 @@ index df9c9fd..c3f6914 100644
 +            &mut state, root, target, profile, &output, usize::MAX, overrides,
 +        )).map_err(|error| error.to_string())?
 +    } else { None };
-+    let independent_named = typed.is_none();
 +    if let Some(plan) = typed {
 +        complete_typed_declared_plan(root, &mut state, profile, roster, plan)?;
 +    } else {
@@ -9925,7 +10050,7 @@ index df9c9fd..c3f6914 100644
 +    drop(custody);
 +    // An ordinary Build is already published. Graph activation cannot
 +    // change it, force a Check or launch a builder a second time.
-+    if independent_named {
++    {
 +        use wosy_cli::semantic_build_delivery::{Activation, ExpectedBuild};
 +        let activation = worktree_before_build.and_then(|earlier_worktree| {
 +            let source = expected.ok_or("published Build has no acknowledged source generation")?;
@@ -10212,7 +10337,7 @@ index df9c9fd..c3f6914 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -346,6 +781,8 @@ pub(super) fn try_selected_comptime(
+@@ -346,6 +780,8 @@ pub(super) fn try_selected_comptime(
              let result = state.prepare_selected_typed_ordinary_inputs(&exact, target, profile, &store_path,
                  &paths.output, budget()).map_err(|error| error.to_string())?
                  .ok_or("selected project comptime did not produce a current builder input")?;
@@ -10221,7 +10346,7 @@ index df9c9fd..c3f6914 100644
              (state, result)
          }
          Preparation::Finished(state, inputs) => (state, inputs),
-@@ -363,6 +800,58 @@ pub(super) fn try_selected_comptime(
+@@ -363,6 +799,58 @@ pub(super) fn try_selected_comptime(
          false, Some(compiler_partition))
  }
  
@@ -10280,7 +10405,7 @@ index df9c9fd..c3f6914 100644
  fn publish_generation(
      root: &Path, profile: &str, ordinary_paths: &BuilderInputPaths,
      mut pending: PendingBuilderInputs, partition: Option<&[u8]>,
-@@ -382,7 +871,7 @@ fn publish_generation(
+@@ -382,7 +870,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -10289,7 +10414,7 @@ index df9c9fd..c3f6914 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +888,10 @@ fn publish_generation(
+@@ -399,7 +887,10 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -10301,7 +10426,7 @@ index df9c9fd..c3f6914 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +948,11 @@ fn selected_source(
+@@ -456,9 +947,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -10318,10 +10443,10 @@ index df9c9fd..c3f6914 100644
      })
 diff --git b/crates/wosy-cli/src/published_build_semantics.rs b/crates/wosy-cli/src/published_build_semantics.rs
 new file mode 100644
-index 0000000..462b06c
+index 0000000..bc4b17b
 --- /dev/null
 +++ b/crates/wosy-cli/src/published_build_semantics.rs
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,97 @@
 +//! A local Build publication witness over actual selected artifacts.
 +//! This records what was successfully published; it does not select a
 +//! builder, regenerate a binary, authorize Run or claim a Check proof.
@@ -10345,10 +10470,13 @@ index 0000000..462b06c
 +    id: NodeId,
 +    _held: Vec<SelectedArtifactGeneration>,
 +    partitions: BTreeMap<String, NodeId>,
++    comptime: Option<NodeId>,
 +}
 +
 +impl HeldBuildReceipt {
 +    pub(crate) fn identity(&self) -> NodeId { self.id }
++
++    pub(crate) fn comptime(&self) -> Option<NodeId> { self.comptime }
 +
 +    pub(crate) fn matches_llvm(&self, digests: &BTreeMap<String, NodeId>) -> bool {
 +        self.partitions == *digests
@@ -10408,9 +10536,13 @@ index 0000000..462b06c
 +            comptime: manifest.comptime.as_ref().map(|terminal| terminal.result_root) });
 +        held.push(artifact);
 +    }
++    let result = members.first().and_then(|member| member.comptime);
++    if members.iter().any(|member| member.comptime != result) {
++        return Err("published Build roster combines different evaluator results".into());
++    }
 +    let mut hash = blake3::Hasher::new_derive_key("WOSY published complete named Build receipt v1");
 +    serde_json::to_writer(&mut hash, &(selected.root, &selected.target, profile, members))?;
-+    Ok(Some(HeldBuildReceipt { id: NodeId(*hash.finalize().as_bytes()), _held: held, partitions: artifact_partitions }))
++    Ok(Some(HeldBuildReceipt { id: NodeId(*hash.finalize().as_bytes()), _held: held, partitions: artifact_partitions, comptime: result.map(NodeId) }))
 +}
 diff --git b/crates/wosy-cli/src/retained_authored_client.rs b/crates/wosy-cli/src/retained_authored_client.rs
 new file mode 100644
@@ -11520,7 +11652,7 @@ index 0000000..1bffa29
 +}
 diff --git b/crates/wosy-cli/src/retained_daemon_client.rs b/crates/wosy-cli/src/retained_daemon_client.rs
 new file mode 100644
-index 0000000..a5657eb
+index 0000000..22c7ef7
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_daemon_client.rs
 @@ -0,0 +1,58 @@
@@ -11577,17 +11709,17 @@ index 0000000..a5657eb
 +fn start(owner: &File) -> io::Result<Child> {
 +    let mut child = Command::new(format!("/proc/self/fd/{}", owner.as_raw_fd()));
 +    child.arg("local-compiler-daemon").env_clear();
-+    for key in ["HOME", "XDG_CACHE_HOME"] {
++    for key in ["HOME", "XDG_CACHE_HOME"].into_iter().chain(wosy_cli::daemon_limits::ENV_KEYS) {
 +        if let Some(value) = std::env::var_os(key) { child.env(key, value); }
 +    }
 +    child.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
 +}
 diff --git b/crates/wosy-cli/src/semantic_build_delivery.rs b/crates/wosy-cli/src/semantic_build_delivery.rs
 new file mode 100644
-index 0000000..fb7de6b
+index 0000000..d0b0978
 --- /dev/null
 +++ b/crates/wosy-cli/src/semantic_build_delivery.rs
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,133 @@
 +//! Authenticate semantic activation for a completed ordinary Build. The
 +//! installed front supplies an earlier worktree witness and confirms its
 +//! expected source generation. The owning daemon takes both actual selected
@@ -11674,7 +11806,14 @@ index 0000000..fb7de6b
 +    let limits = BaseCstAdmissionLimits { records: usize::MAX, record_bytes: usize::MAX,
 +        graph_edges: usize::MAX, expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX,
 +        cst_depth: usize::MAX, authored_bytes: usize::MAX };
-+    let Some(snapshot) = session.persist_retained_named_build_root(scope, limits, usize::MAX).await? else {
++    let selected = match artifact.comptime() {
++        #[cfg(target_os = "linux")]
++        Some(result) => graph.selected_retained_typed_build(authored, profile, result)?,
++        #[cfg(not(target_os = "linux"))]
++        Some(_) => None,
++        None => session.persist_retained_named_build_root(scope.clone(), limits, usize::MAX).await?,
++    };
++    let Some(snapshot) = selected else {
 +        return Ok(Activation::NotRetained);
 +    };
 +    let Some(digests) = graph.verified_installed_build_digests(authored, profile, snapshot)? else {
@@ -11685,6 +11824,12 @@ index 0000000..fb7de6b
 +    }
 +    if !client.semantic_pin_source_is_live(&source, profile)? || semantic_worktree::observe(root)? != worktree {
 +        return Ok(Activation::WorkspaceChanged);
++    }
++    let mut snapshot = snapshot;
++    if let Some(old_snapshot) = client.acknowledged_semantic_snapshot(&source, profile)? {
++        if let Some(composed) = storage.compose_completed_command_roots(scope, snapshot, old_snapshot, lease).await? {
++            snapshot = composed;
++        }
 +    }
 +    let Some(intents) = client.activate_semantic_build(&source, profile, snapshot,
 +        worktree.as_ref().map(semantic_worktree::WorktreeWitness::retention).unwrap_or(CompiledWorktree::Dirty))?
@@ -11702,6 +11847,9 @@ index 0000000..fb7de6b
 +                SemanticPinReflection::Superseded => return Ok(Activation::WorkspaceChanged),
 +            }
 +        }
++    }
++    if let Err(error) = client.retire_superseded_semantic_snapshots(graph, &source, cutoff).await {
++        eprintln!("cache: semantic snapshot selected; could not finish obsolete-root collection: {error}");
 +    }
 +    Ok(Activation::Durable)
 +}
@@ -11809,13 +11957,13 @@ index 6c812bf..0e7b2d6 100644
 +
 diff --git b/crates/wosy-cli/src/semantic_check_owner.rs b/crates/wosy-cli/src/semantic_check_owner.rs
 new file mode 100644
-index 0000000..0ca9845
+index 0000000..b4705c7
 --- /dev/null
 +++ b/crates/wosy-cli/src/semantic_check_owner.rs
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,107 @@
 +//! Bind published canonical Check results to an admitted source selection.
 +//! This never opens backend code generation, a builder or a runtime phase.
-+use crate::{project_sources::LiveSourceReader, semantic_worktree,
++use crate::{local_build_daemon::SourceStoreCustody, project_sources::LiveSourceReader, semantic_worktree,
 +    source_recovery::ClientSourceLimits, source_state::{SqliteSourceState, semantic_pins::CompiledWorktree}};
 +use std::{io, path::Path, time::Duration};
 +use wosy_daemon::{SemanticPinReflection, SourceStorageWorker, SourceStore};
@@ -11854,9 +12002,9 @@ index 0000000..0ca9845
 +}
 +
 +#[doc(hidden)]
-+pub async fn after_published(
-+    root: &Path, target: &str, profile: &str, receipt: NodeId,
-+    graph: &SourceStore, storage: &SourceStorageWorker,
++pub async fn after_published_with_comptime(
++    root: &Path, target: &str, profile: &str, receipt: NodeId, custody: &SourceStoreCustody,
++    typed: Option<wosy_protocol::TypedCheckInputAuthority>, graph: &SourceStore, storage: &SourceStorageWorker,
 +) -> Result<bool> {
 +    let database = root.join(".wosy/client.sqlite");
 +    match std::fs::symlink_metadata(&database) {
@@ -11865,6 +12013,7 @@ index 0000000..0ca9845
 +        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
 +        Err(error) => return Err(error.into()),
 +    }
++    custody.verify_project(root)?;
 +    let mut state = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })?;
 +    let Some(source) = state.capture_acknowledged_source(target)? else { return Ok(false); };
 +    let selection = source.selection();
@@ -11873,7 +12022,11 @@ index 0000000..0ca9845
 +        target: selection.target.clone(), profile: profile.to_owned(),
 +    };
 +    let lifetime = Duration::from_secs(12);
-+    let Some(snapshot) = storage.persist_canonical_check_root(scope, receipt, lifetime).await? else {
++    if typed.as_ref().is_some_and(|input| input.project != scope.project || input.source_root != scope.authored
++        || input.target != scope.target || input.profile != scope.profile) {
++        return Ok(false);
++    }
++    let Some(snapshot) = storage.persist_configured_check_root(scope.clone(), receipt, typed.map(|input| input.result), lifetime).await? else {
 +        return Ok(false);
 +    };
 +    let Some(files) = graph.installed_check_authored_files(selection, profile, snapshot)? else {
@@ -11888,6 +12041,12 @@ index 0000000..0ca9845
 +        None | Some(CompiledWorktree::Dirty) => CompiledWorktree::Dirty,
 +        _ => CompiledWorktree::CleanDetached,
 +    };
++    let mut snapshot = snapshot;
++    if let Some(old_snapshot) = state.acknowledged_semantic_snapshot(&source, profile)? {
++        if let Some(composed) = storage.compose_completed_command_roots(scope, old_snapshot, snapshot, lifetime).await? {
++            snapshot = composed;
++        }
++    }
 +    let Some(intents) = state.activate_semantic_build(&source, profile, snapshot, worktree)? else {
 +        return Ok(false);
 +    };
@@ -11903,6 +12062,9 @@ index 0000000..0ca9845
 +                SemanticPinReflection::MissingSnapshot | SemanticPinReflection::Superseded => return Ok(false),
 +            }
 +        }
++    }
++    if let Err(error) = state.retire_superseded_semantic_snapshots(graph, &source, cutoff).await {
++        eprintln!("cache: semantic snapshot selected; could not finish obsolete-root collection: {error}");
 +    }
 +    Ok(true)
 +}
@@ -13438,6 +13600,76 @@ index a5174dc..c6c714c 100644
      #[test]
      fn identities_and_tombstones_remain_separate_under_aba_and_failed_selection() {
          let mut db = Connection::open_in_memory().unwrap();
+diff --git a/crates/wosy-cli/src/source_state/semantic_selection.rs b/crates/wosy-cli/src/source_state/semantic_selection.rs
+index 27f148b..9fee976 100644
+--- a/crates/wosy-cli/src/source_state/semantic_selection.rs
++++ b/crates/wosy-cli/src/source_state/semantic_selection.rs
+@@ -13,6 +13,20 @@ impl SqliteSourceState {
+         if self.project.to_str() != Some(chosen.project.as_str()) { return Ok(false); }
+         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+         if !source.matches(read_selection(&tx, &chosen.target)?) { return Ok(false); }
++        tx.execute_batch(
++            "CREATE TABLE IF NOT EXISTS superseded_semantic_snapshots (
++                 snapshot BLOB PRIMARY KEY NOT NULL,
++                 source BLOB NOT NULL,
++                 target TEXT NOT NULL
++             ) WITHOUT ROWID",
++        )?;
++        tx.execute(
++            "INSERT OR IGNORE INTO superseded_semantic_snapshots(snapshot,source,target)
++             SELECT snapshot,source,target FROM selected_semantic_snapshots
++             WHERE target=?1 AND profile=?2 AND snapshot<>?3",
++            params![chosen.target, profile, snapshot.identity().0],
++        )?;
++        tx.execute("DELETE FROM superseded_semantic_snapshots WHERE snapshot=?1", [snapshot.identity().0])?;
+         tx.execute(
+             "INSERT INTO selected_semantic_snapshots(target, profile, source, generation, snapshot)
+              VALUES (?1, ?2, ?3, ?4, ?5)
+@@ -33,6 +47,44 @@ impl SqliteSourceState {
+         authorize(tx)
+     }
+ 
++    /// Called under the project custody after selecting a replacement.
++    /// Historical rows remain candidates across interruption and retries;
++    /// ordinary Check and Build are never dependent on completing a sweep.
++    #[cfg(target_os = "linux")]
++    pub(crate) async fn retire_superseded_semantic_snapshots(
++        &mut self, graph: &wosy_daemon::SourceStore, owner: &AcknowledgedSourceGeneration,
++        deadline: tokio::time::Instant,
++    ) -> Result<usize> {
++        if !owner.matches(read_selection(&self.db, &owner.selection().target)?) { return Ok(0); }
++        let candidates = {
++            let mut query = self.db.prepare(
++                "SELECT retired.source,retired.snapshot FROM superseded_semantic_snapshots AS retired
++                 WHERE retired.target=?1 AND retired.source<>?2
++                   AND retired.source NOT IN (SELECT selected FROM source_targets WHERE selected IS NOT NULL)
++                   AND retired.source NOT IN (SELECT pending FROM source_targets WHERE pending IS NOT NULL)
++                   AND retired.source NOT IN (SELECT root FROM source_pins WHERE root IS NOT NULL)
++                   AND retired.snapshot NOT IN (SELECT snapshot FROM selected_semantic_snapshots)
++                   AND retired.snapshot NOT IN (SELECT snapshot FROM semantic_pin_intents WHERE retained=1)
++                 ORDER BY retired.snapshot",
++            )?;
++            let rows = query.query_map(params![owner.selection().target, owner.selection().root.0], |row| {
++                Ok((NodeId(row.get::<_,[u8;32]>(0)?), NodeId(row.get::<_,[u8;32]>(1)?)))
++            })?;
++            rows.collect::<rusqlite::Result<Vec<_>>>()?
++        };
++        let mut retired = 0;
++        for (source, snapshot) in candidates {
++            if tokio::time::Instant::now() >= deadline { break; }
++            if graph.evict_inactive_owned_semantic_snapshot(owner.selection(), source,
++                SemanticSnapshotRoot::from_identity(snapshot)).await?.is_some() {
++                self.db.execute("DELETE FROM superseded_semantic_snapshots WHERE snapshot=?1 AND source=?2",
++                    params![snapshot.0, source.0])?;
++                retired += 1;
++            }
++        }
++        Ok(retired)
++    }
++
+     /// The row is a local reference only. It is meaningful for this exact
+     /// acknowledgement, not a claim that external files have not changed or
+     /// that the remote store still holds the referenced historical graph.
 diff --git a/crates/wosy-cli/src/source_state.rs b/crates/wosy-cli/src/source_state.rs
 index fff169d..d9054cd 100644
 --- a/crates/wosy-cli/src/source_state.rs
@@ -13563,10 +13795,10 @@ index fff169d..d9054cd 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git b/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..408f0fb
+index 0000000..624e198
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,1667 @@
+@@ -0,0 +1,1686 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -15010,8 +15242,8 @@ index 0000000..408f0fb
 +            "run_runner = \"ordinary_alias\"\nrun_permissions = [\"filesystem:runtime_schemas\"]\nrun_mounts = [{ host_path = \"schemas\", guest_path = \"/runtime-schemas\", access = \"read\" }]")
 +            .replace("comptime_runner = \"evaluator\"", "comptime_runner = \"evaluator_alias\"")
 +            + "\n[runners.ordinary_alias]\ncommand = [\"python3\", \"-B\", \"final.py\", \"run\"]\n[runners.evaluator_alias]\ncommand = [\"python3\", \"-B\", \"evaluator.py\", \"run\"]\n";
-+        let namespace = root.join(".wosy").join("typed_test_roster");
-+        std::fs::DirBuilder::new().mode(0o700).create(&namespace)?;
++        let namespace = root.join(".wosy/artifacts/app/dev/named-rosters");
++        std::fs::DirBuilder::new().mode(0o700).recursive(true).create(&namespace)?;
 +        let mut first = None;
 +        let mut first_executable = None;
 +        let mut last_result = None;
@@ -15133,6 +15365,25 @@ index 0000000..408f0fb
 +            let result = publish_selected_typed_artifact(&root, &mut client_state, "dev",
 +                roster, selection, &out, &evidence)?;
 +            assert_eq!(result.binary_reused, warm);
++            use crate::semantic_build_delivery::{self, Activation, ExpectedBuild};
++            let exact = client_state.capture_acknowledged_source("app")?.ok_or("missing completed typed source")?;
++            let archived = store.selected_retained_typed_build(exact.selection(), "dev", result_id)?
++                .ok_or("compiler did not retain the physical typed Build graph")?;
++            assert!(store.selected_retained_typed_build(exact.selection(), "dev", NodeId([255;32]))?.is_none());
++            let (mut wire, mut daemon) = tokio::io::duplex(16 * 1024);
++            let witness = ExpectedBuild { source: exact.selection().root, generation: exact.generation(),
++                earlier_worktree: semantic_build_delivery::capture_worktree(&root)? };
++            let (activated, served) = tokio::join!(semantic_build_delivery::request(&mut wire, witness),
++                semantic_build_delivery::serve(&mut daemon, &root, "app", "dev", &store, &worker));
++            served?;
++            assert_eq!(activated?, Activation::Durable);
++            assert_eq!(client_state.acknowledged_semantic_snapshot(&exact, "dev")?, Some(archived));
++            let retained = store.verified_installed_build_digests(exact.selection(), "dev", archived)?
++                .ok_or("typed published graph lost its verified LLVM body")?;
++            assert_eq!(retained, std::collections::BTreeMap::from([
++                ("also".to_owned(), out.output().digest), ("main".to_owned(), out.output().digest),
++            ]));
++
 +            let names = std::collections::BTreeSet::from(["main".to_owned(), "also".to_owned()]);
 +            let (published, current) = wosy_project::StagedArtifactRoster::open_variant(
 +                &namespace, "app", "dev", "main", &names,
@@ -15804,7 +16055,7 @@ index da71c3e..dcba417 100644
 +    assert any(record["comptime"]["observed_evaluators"][0]["terminal"])
      subprocess.run(["wasmtime", "run", "-C", "cache=n", "--invoke", "observe_fixture", record["executable"]], check=True)
 diff --git a/crates/wosy-cli/tests/main_flow_input.rs b/crates/wosy-cli/tests/main_flow_input.rs
-index 31ce44b..61e0c33 100644
+index 31ce44b..be71f6d 100644
 --- a/crates/wosy-cli/tests/main_flow_input.rs
 +++ b/crates/wosy-cli/tests/main_flow_input.rs
 @@ -1305,12 +1305,9 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
@@ -15940,7 +16191,7 @@ index 31ce44b..61e0c33 100644
          assert_eq!(old.0, new.0, "one artifact's export change cannot change its sibling LLVM");
          assert_ne!(old.1, new.1);
          assert_eq!(old.2, new.2);
-@@ -1556,14 +1585,93 @@ panel_draw = "draw"
+@@ -1556,14 +1585,108 @@ panel_draw = "draw"
              .replace("fixture-must-not-run", "different-runner-only")).unwrap();
          select(&mut client, &store).await;
          let runtime_only = client.acknowledged_build_source("app").unwrap().unwrap();
@@ -15989,7 +16240,8 @@ index 31ce44b..61e0c33 100644
 +        let worker = storage(&store);
 +        let mut client = client(root);
 +        select(&mut client, &store).await;
-+        let first = client.acknowledged_build_source("app").unwrap().unwrap();
++        let first_generation = client.capture_acknowledged_source("app").unwrap().unwrap();
++        let first = first_generation.selection().clone();
 +        let snapshot = |selected: wosy_protocol::BuildSourceSelection| {
 +            let worker = worker.clone();
 +            async move {
@@ -16027,6 +16279,20 @@ index 31ce44b..61e0c33 100644
 +        Arc::into_inner(store).unwrap().close().await.unwrap();
 +        let restored = SourceStore::open(&path, 8 << 20).unwrap();
 +        assert_eq!(restored.verified_installed_build_digests(&first, "dev", previous).unwrap(), Some(old_digests));
++        assert_eq!(restored.verified_installed_build_digests(&second, "dev", edited).unwrap(), Some(new_digests.clone()));
++        use wosy_daemon::{SemanticPinIntent, SemanticPinKey, SemanticPinReflection};
++        let pin = SemanticPinIntent {
++            key: SemanticPinKey::Named("kept-build".into()), project: first.project.clone(),
++            target: first.target.clone(), profile: "dev".to_owned(), source: first.root,
++            source_generation: first_generation.generation(), snapshot: previous.identity(), generation: 1, retained: true,
++        };
++        assert_eq!(restored.reflect_semantic_pin(&pin).await.unwrap(), SemanticPinReflection::Durable);
++        assert!(restored.evict_inactive_owned_semantic_snapshot(&second, first.root, previous).await.unwrap().is_none());
++        assert!(restored.verified_installed_build_snapshot(&first, "dev", previous).unwrap());
++        let released = SemanticPinIntent { retained: false, ..pin };
++        assert_eq!(restored.reflect_semantic_pin(&released).await.unwrap(), SemanticPinReflection::Durable);
++        assert!(restored.evict_inactive_owned_semantic_snapshot(&second, first.root, previous).await.unwrap().is_some());
++        assert!(!restored.verified_installed_build_snapshot(&first, "dev", previous).unwrap());
 +        assert_eq!(restored.verified_installed_build_digests(&second, "dev", edited).unwrap(), Some(new_digests));
 +        restored.close().await.unwrap();
 +    });
@@ -16035,7 +16301,7 @@ index 31ce44b..61e0c33 100644
  #[test]
  #[ignore = "large authored LLVM fixture; run separately from routine tests"]
  fn selected_comptime_honors_the_explicit_ir_budget_and_long_authored_identifier() {
-@@ -2176,12 +2284,38 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure()
+@@ -2176,12 +2299,38 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure()
          assert!(store.snapshot(first.root).unwrap().is_none());
          let after = store.plan_source_retention(second.root, &[], &[], 20_000).unwrap();
          assert_eq!(released.nodes_visited - after.nodes_visited, released.candidate_only_nodes);
@@ -16076,7 +16342,7 @@ index 31ce44b..61e0c33 100644
          Arc::into_inner(store).unwrap().close().await.unwrap();
      });
  }
-@@ -2867,3 +3001,118 @@ fn official_provider_child() {
+@@ -2867,3 +3016,118 @@ fn official_provider_child() {
          println!("{result:?}; output={}", String::from_utf8(out).unwrap());
      });
  }
@@ -23316,7 +23582,7 @@ index 1f659ed..691c9a7 100644
      let (temp, mut file) = loop {
          let serial = NONCE.fetch_add(1, Ordering::Relaxed);
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..bc5318e 100644
+index df53c57..61a0339 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -14,7 +14,7 @@ use super::{
@@ -23565,10 +23831,12 @@ index df53c57..bc5318e 100644
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
  
-@@ -753,8 +968,597 @@ impl BuildDiagnosticSession<'_> {
+@@ -751,10 +966,624 @@ impl BuildDiagnosticSession<'_> {
+     pub async fn project_named_root_artifact(
+         &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
      ) -> Result<super::RootedNamedArtifactProjection> {
-         let slot = self.worker.try_slot()?;
-         let lease = Arc::clone(&self.lease);
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
 +        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
 +        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
 +            let leasing = lease.clone();
@@ -23742,8 +24010,7 @@ index df53c57..bc5318e 100644
 +    ) -> Result<Option<(NodeId, Vec<u8>)>> {
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        self.worker.spawn_reserved(slot, move |store| {
 +            let Some(cut) = store.typed_project_llvm_cut(&lease, &target, &profile, &observation)? else {
 +                return Ok(None);
 +            };
@@ -23920,7 +24187,8 @@ index df53c57..bc5318e 100644
 +                primary.ok_or("selected typed compiler did not emit its primary artifact")?;
 +            Ok(lease.finish_current(|| (RootedTypedCompilerOutput {
 +                root: plan.source_root, configuration: plan.configuration, authored_cst: plan.authored_cst,
-+                profile, members, llvm, digest, graph_restored, codegen_cut, artifacts: plan.artifacts, primary_names, primary_exports, alternates,
++                profile, members, llvm, digest, graph_restored, codegen_cut,
++                artifacts: plan.artifacts, primary_names, primary_exports, alternates,
 +            }, plan.target, results.proof.map(|proof| (proof, results.sites)), plan.fresh_evaluators)))
 +        });
 +        let drive = async move {
@@ -23938,7 +24206,7 @@ index df53c57..bc5318e 100644
 +                let lease = self.lease.clone();
 +                let (terminal_target, terminal_profile, terminal_proof) = (target.clone(), compiled.profile.clone(), proof.clone());
 +                let slot = self.worker.try_slot()?;
-+                self.worker.spawn_reserved_query(slot, None, move |worker| async move {
++                let terminal = self.worker.spawn_reserved_query(slot, None, move |worker| async move {
 +                    worker.store.retain_validated_typed_terminals(&lease, terminal_target, terminal_profile,
 +                        image, terminal_proof, bodies).await
 +                }).await??.ok_or(BuildRequestRejection::Expired)?;
@@ -23952,6 +24220,30 @@ index df53c57..bc5318e 100644
 +                    let representative = output.names.first().ok_or("typed alternate has no selected artifact")?;
 +                    self.retain_typed_named_llvm(target.clone(), compiled.profile.clone(), Some(representative.clone()),
 +                        proof.clone(), output.bytes.clone(), output.digest).await?.ok_or(BuildRequestRejection::Expired)?;
++                }
++                if !compiled.artifacts.is_empty() {
++                    let mut members = std::collections::BTreeMap::new();
++                    for name in &compiled.primary_names {
++                        members.insert(name.clone(), (None, compiled.digest, compiled.llvm.len()));
++                    }
++                    for output in &compiled.alternates {
++                        for name in &output.names {
++                            members.insert(name.clone(), (output.names.first().cloned(), output.digest, output.bytes.len()));
++                        }
++                    }
++                    let profile = compiled.profile.clone();
++                    let lease = self.lease.clone();
++                    let slot = self.worker.try_slot()?;
++                    let stage = self.worker.spawn_reserved(slot, move |store| -> Result<_> {
++                        let Some(view) = store.leased_source_snapshot(lease.grant())? else { return Ok(None); };
++                        let (_, config) = super::source_reconciliation::checked_published_source_header_with_top(&view.tx, lease.grant().root)?;
++                        let scope = wosy_protocol::SemanticSnapshotScope {
++                            authored: lease.grant().root, project: super::pins::workspace_of_source_config(&config)?.to_owned(), target, profile,
++                        };
++                        drop(view);
++                        store.stage_retained_typed_build(lease, scope, terminal, members)
++                    }).await??;
++                    if let Some(stage) = stage { stage.publish().await?; }
 +                }
 +            }
 +            Ok(Some(compiled))
@@ -24091,9 +24383,10 @@ index df53c57..bc5318e 100644
 +    pub async fn signed_artifact_candidates(
 +        &self, requests: Vec<wosy_protocol::LockedArtifactCatalogueRequest>, max_bytes: usize,
 +    ) -> Result<Vec<Vec<wosy_protocol::ArtifactCatalogueOffer>>> {
-+        let slot = self.worker.try_slot()?;
-+        let lease = Arc::clone(&self.lease);
-+        self.worker.spawn_reserved(slot, move |store| {
+         let slot = self.worker.try_slot()?;
+         let lease = Arc::clone(&self.lease);
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            store.locked_artifact_roster_candidates_for_lease(&lease, requests, max_bytes)
 +        }).await?
 +    }
@@ -24164,7 +24457,7 @@ index df53c57..bc5318e 100644
          }).await?
      }
  
-@@ -798,6 +1602,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1627,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
  
@@ -24194,7 +24487,7 @@ index df53c57..bc5318e 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1724,119 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1749,119 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
  
@@ -24314,7 +24607,7 @@ index df53c57..bc5318e 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +2014,21 @@ mod tests {
+@@ -1074,6 +2039,21 @@ mod tests {
      }
  }
  
@@ -24631,10 +24924,10 @@ index 0000000..9490f58
 +}
 diff --git b/crates/wosy-daemon/src/command_snapshot.rs b/crates/wosy-daemon/src/command_snapshot.rs
 new file mode 100644
-index 0000000..544afd4
+index 0000000..600b469
 --- /dev/null
 +++ b/crates/wosy-daemon/src/command_snapshot.rs
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,555 @@
 +//! Real installed phase results over one source and graph. An unrequested
 +//! phase is a distinct closed node, never a proof, a successful result or
 +//! authority to run the other compiler phase on the caller's behalf.
@@ -24647,16 +24940,23 @@ index 0000000..544afd4
 +    SemanticSnapshotChildren, SemanticSnapshotRoot, SemanticSnapshotScope};
 +
 +const ROSTER: u8 = 1;
++const TYPED_BUILD_FOR_RESULT: u8 = 43;
 +const ABSENT: &[u8] = &[0];
 +
 +#[derive(Debug, Serialize, Deserialize)]
 +#[serde(deny_unknown_fields)]
-+struct Member {
++pub(super) struct Member {
 +    name: String,
 +    compiler: NodeId,
 +    dependency_cut: NodeId,
 +    emitted_bytes: u64,
 +    emitted_digest: NodeId,
++}
++
++pub(super) fn typed_build_index(scope: &SemanticSnapshotScope, result: NodeId) -> Result<[u8; 33]> {
++    let mut hash = blake3::Hasher::new_derive_key("WOSY typed semantic Build index v1");
++    serde_json::to_writer(&mut hash, &(scope, result))?;
++    Ok(key(TYPED_BUILD_FOR_RESULT, NodeId(*hash.finalize().as_bytes())))
 +}
 +
 +fn body(data: &[u8]) -> Result<Vec<Member>> {
@@ -24676,6 +24976,8 @@ index 0000000..544afd4
 +            if node.data == ABSENT && node.children.len() == 1 => Ok(Some(Vec::new())),
 +        Kind::SemanticCheck if node.data == [ROSTER] && node.children.len() == 2 =>
 +            Ok(Some(vec![node.children[1]])),
++        Kind::SemanticComptime if node.data.len() == 32 && node.children.len() == 2 =>
++            Ok(Some(vec![node.children[1]])),
 +        Kind::SemanticBuild if node.data.first() == Some(&ROSTER) => {
 +            let rows = body(&node.data)?;
 +            if node.children.len() != rows.len() + 1 {
@@ -24688,18 +24990,17 @@ index 0000000..544afd4
 +    }
 +}
 +
-+fn read_phase(
-+    tx: &Transaction, scope: &SemanticSnapshotScope, parts: &SemanticSnapshotChildren,
++pub(super) fn read_phase(
++    store: &SourceStore, tx: &Transaction, scope: &SemanticSnapshotScope, parts: &SemanticSnapshotChildren,
 +) -> Result<Option<Vec<Member>>> {
 +    let build = read_verified_node_with(tx, parts.build, |_| Ok(()))?;
 +    if build.kind != Kind::SemanticBuild { return Err("semantic Build snapshot has incompatible edge".into()); }
 +    if build.data == ABSENT { return Ok(None); }
 +    let Some(attachments) = phase_component_layout(&build, scope.authored)? else { return Ok(None); };
 +    let check = read_verified_node_with(tx, parts.check, |_| Ok(()))?;
-+    if check.kind != Kind::SemanticCheck || check.data != ABSENT
-+        || phase_component_layout(&check, scope.authored)?.is_none()
++    if check.kind != Kind::SemanticCheck || phase_component_layout(&check, scope.authored)?.is_none()
 +    {
-+        return Err("independent semantic Build names a nonempty or invalid Check projection".into());
++        return Err("semantic Build has no valid Check projection".into());
 +    }
 +
 +    let source = read_verified_node_with(tx, scope.authored, |_| Ok(()))?;
@@ -24709,19 +25010,33 @@ index 0000000..544afd4
 +    { return Err("semantic Build source children do not match authored snapshot".into()); }
 +    let authored = tx.get(&key(SNAPSHOT_ROOTS, scope.authored))?.ok_or("semantic Build lost source authority")?;
 +    super::check_source_marker(scope.authored, &authored)?;
-+    let expected = ComptimeResultRoot::identify(scope.authored, &scope.target, &scope.profile, [])?;
 +    let terminal = read_verified_node_with(tx, parts.comptime, |_| Ok(()))?;
-+    if terminal.kind != Kind::SemanticComptime || terminal.data != expected.identity().0
-+        || terminal.children != [scope.authored] {
-+        return Err("semantic Build without planned comptime has inconsistent terminal selection".into());
++    if terminal.kind != Kind::SemanticComptime || terminal.children.first() != Some(&scope.authored) {
++        return Err("semantic Build has inconsistent terminal selection".into());
 +    }
++    let typed = match terminal.children.as_slice() {
++        [_] => {
++            let expected = ComptimeResultRoot::identify(scope.authored, &scope.target, &scope.profile, [])?;
++            if terminal.data != expected.identity().0 {
++                return Err("empty semantic comptime selection is inconsistent".into());
++            }
++            false
++        }
++        #[cfg(target_os = "linux")]
++        [_, receipt] => {
++            let (expected, _) = store.semantic_typed_terminal(tx, scope, *receipt)?;
++            if terminal.data != expected.0 { return Err("typed semantic comptime selection is inconsistent".into()); }
++            true
++        }
++        _ => return Err("semantic Build has malformed terminal edges".into()),
++    };
 +    let values = body(&build.data)?;
 +    for (value, id) in values.iter().zip(attachments) {
 +        let record = read_verified_node_with(tx, id, |_| Ok(()))?;
 +        if record.kind != Kind::RetainedExecutableLlvm || record.data.len() != 73
 +            || record.data[..32] != value.dependency_cut.0 || record.data[32..64] != value.emitted_digest.0
 +            || u64::from_be_bytes(record.data[64..72].try_into()?) != value.emitted_bytes
-+            || record.data[72] != 1 || record.children.len() != 3
++            || record.data[72] != u8::from(!typed) || record.children.len() != 3
 +        { return Err("BuildRoot does not point to the actual retained compiler IR descriptor".into()); }
 +        let bytes = read_verified_node_with(tx, record.children[2], |count| {
 +            let exact = usize::try_from(value.emitted_bytes)?;
@@ -24729,7 +25044,7 @@ index 0000000..544afd4
 +            else { Err("retained BuildRoot IR body exceeds its observed bytes".into()) }
 +        })?;
 +        if bytes.kind != Kind::RetainedExecutableLlvmBody || !bytes.children.is_empty()
-+            || *blake3::hash(&bytes.data).as_bytes() != value.emitted_digest.0 {
++            || bytes.data.len() as u64 != value.emitted_bytes || *blake3::hash(&bytes.data).as_bytes() != value.emitted_digest.0 {
 +            return Err("retained BuildRoot IR no longer matches its derived bytes".into());
 +        }
 +    }
@@ -24789,8 +25104,8 @@ index 0000000..544afd4
 +    Ok(observed.into_values().collect())
 +}
 +
-+fn read_phase_check(
-+    tx: &Transaction, scope: &SemanticSnapshotScope, parts: &SemanticSnapshotChildren,
++pub(super) fn read_phase_check(
++    store: &SourceStore, tx: &Transaction, scope: &SemanticSnapshotScope, parts: &SemanticSnapshotChildren,
 +) -> Result<Option<Vec<wosy_protocol::FileEntry>>> {
 +    let check = read_verified_node_with(tx, parts.check, |_| Ok(()))?;
 +    if check.kind != Kind::SemanticCheck { return Err("semantic selection has no accepted Check projection".into()); }
@@ -24798,8 +25113,8 @@ index 0000000..544afd4
 +    let Some(attachments) = phase_component_layout(&check, scope.authored)? else { return Ok(None); };
 +    let [selected] = attachments.as_slice() else { return Err("semantic Check selection edge is missing".into()); };
 +    let build = read_verified_node_with(tx, parts.build, |_| Ok(()))?;
-+    if build.kind != Kind::SemanticBuild || build.data != ABSENT || build.children != [scope.authored] {
-+        return Err("independent Check snapshot contains a claimed Build result".into());
++    if build.kind != Kind::SemanticBuild || phase_component_layout(&build, scope.authored)?.is_none() {
++        return Err("semantic Check has no valid Build projection".into());
 +    }
 +    let source = read_verified_node_with(tx, scope.authored, |_| Ok(()))?;
 +    let authored = wosy_protocol::retained_source_preparation_metadata(&source).ok_or("invalid semantic Check source structure")?;
@@ -24808,11 +25123,16 @@ index 0000000..544afd4
 +        return Err("Check SnapshotRoot source children changed".into());
 +    }
 +    let terminal = read_verified_node_with(tx, parts.comptime, |_| Ok(()))?;
-+    let empty = ComptimeResultRoot::identify(scope.authored, &scope.target, &scope.profile, [])?;
-+    if terminal.kind != Kind::SemanticComptime || terminal.children != [scope.authored]
-+        || terminal.data != empty.identity().0 {
-+        return Err("untyped Check snapshot has a different comptime root".into());
++    if terminal.kind != Kind::SemanticComptime || terminal.children.first() != Some(&scope.authored) {
++        return Err("Check snapshot has no verified comptime projection".into());
 +    }
++    let expected = match terminal.children.as_slice() {
++        [_] => ComptimeResultRoot::identify(scope.authored, &scope.target, &scope.profile, [])?.identity(),
++        #[cfg(target_os = "linux")]
++        [_, retained] => store.semantic_typed_terminal(tx, scope, *retained)?.0,
++        _ => return Err("Check snapshot has invalid comptime projection edges".into()),
++    };
++    if terminal.data != expected.0 { return Err("Check snapshot has a different comptime result".into()); }
 +    Ok(Some(check_sources(tx, scope, &source, *selected)?))
 +}
 +
@@ -24847,6 +25167,39 @@ index 0000000..544afd4
 +}
 +
 +impl SourceStore {
++    // Composition is storage-only: inspect independently authenticated outputs;
++    // match the exact authored/profile/terminal cut, then share existing edges.
++    // An unrelated or stale counterpart is not evidence to reuse anything.
++    pub(super) fn stage_compatible_command_roots(
++        &self, lease: Arc<SourceLease>, scope: SemanticSnapshotScope,
++        build: SemanticSnapshotRoot, check: SemanticSnapshotRoot,
++    ) -> Result<Option<StagedCommandSnapshot>> {
++        if lease.grant().root != scope.authored { return Ok(None); }
++        let Some((mut tx, held)) = self.begin_leased_source(lease.grant(), Mode::ReadWrite)? else { return Ok(None); };
++        let Some(marker) = tx.get_for_update(&key(SNAPSHOT_ROOTS, scope.authored))? else { return Ok(None); };
++        super::check_source_marker(scope.authored, &marker)?;
++        let Some((build_scope, build_parts)) = semantic_snapshot::semantic_catalog_row(&tx, build)? else { return Ok(None); };
++        let Some((check_scope, check_parts)) = semantic_snapshot::semantic_catalog_row(&tx, check)? else { return Ok(None); };
++        if build_scope != scope || check_scope != scope
++            || read_phase(self, &tx, &scope, &build_parts)?.is_none()
++            || read_phase_check(self, &tx, &scope, &check_parts)?.is_none()
++        { return Ok(None); }
++        let build_terminal = read_verified_node_with(&tx, build_parts.comptime, |_| Ok(()))?;
++        let check_terminal = read_verified_node_with(&tx, check_parts.comptime, |_| Ok(()))?;
++        if build_terminal.data != check_terminal.data
++            || build_terminal.children.len() != check_terminal.children.len() {
++            return Ok(None);
++        }
++        let authored = read_verified_node_with(&tx, scope.authored, |_| Ok(()))?;
++        let pieces = source_preparation_parts(&authored).ok_or("composed command phases have no authored source tree")?;
++        let (root, node) = SemanticSnapshotRoot::encode(&scope, &pieces,
++            build_parts.comptime, build_parts.build, check_parts.check)?;
++        semantic_snapshot::intern(&mut tx, root.identity(), &node)?;
++        tx.set(&key(semantic_snapshot::SEMANTIC_ROOTS, root.identity()), &root.identity().0)?;
++        tx.set_durability(Durability::Eventual);
++        Ok(Some(StagedCommandSnapshot { root, tx, lease, _source: held }))
++    }
++
 +    pub(super) fn stage_retained_named_build(
 +        &self, lease: Arc<SourceLease>, scope: SemanticSnapshotScope,
 +        limits: BaseCstAdmissionLimits, bytes: usize,
@@ -24892,17 +25245,113 @@ index 0000000..544afd4
 +        let (root, node) = SemanticSnapshotRoot::encode(&scope, &pieces, comptime, build, check)?;
 +        semantic_snapshot::intern(&mut tx, root.identity(), &node)?;
 +        tx.set(&key(semantic_snapshot::SEMANTIC_ROOTS, root.identity()), &root.identity().0)?;
-+        self.tree.flush_wal(true)?;
-+        tx.set_durability(Durability::Immediate);
++        tx.set_durability(Durability::Eventual);
 +        Ok(Some(StagedCommandSnapshot { root, tx, lease, _source: _revision }))
 +    }
 +
++    #[cfg(target_os = "linux")]
++    pub(super) fn stage_retained_typed_build(
++        &self, lease: Arc<SourceLease>, scope: SemanticSnapshotScope, terminal_receipt: NodeId,
++        emitted: std::collections::BTreeMap<String, (Option<String>, NodeId, usize)>,
++    ) -> Result<Option<StagedCommandSnapshot>> {
++        if scope.authored != lease.grant().root || emitted.is_empty() { return Ok(None); }
++        let Some((view, _held)) = self.begin_leased_source(lease.grant(), Mode::ReadOnly)? else { return Ok(None); };
++        let (result, proof) = self.semantic_typed_terminal(&view, &scope, terminal_receipt)?;
++        let (top, config) = super::source_reconciliation::checked_published_source_header_with_top(&view, scope.authored)?;
++        let selected = BuildSourceSelection { root: scope.authored, project: scope.project.clone(), target: scope.target.clone() };
++        if !super::source_proposal::matches_source_scope(&config, &selected) {
++            return Err("typed Build snapshot scope crosses its authored provenance".into());
++        }
++        let Some(variants) = config.artifact_variants.get(&scope.profile) else { return Ok(None); };
++        if !variants.keys().eq(emitted.keys()) { return Err("typed Build result omitted a declared artifact".into()); }
++        let mut links = vec![scope.authored];
++        let mut members = Vec::with_capacity(variants.len());
++        let compiler = self.derivation_image().ok_or("typed Build lost its compiler runtime identity")?;
++        for (name, (representative, observed_digest, emitted_bytes)) in emitted {
++            let dependency = variants.get(&name).ok_or("typed Build variant does not exist")?;
++            let chosen = match representative.as_deref() {
++                Some(variant) => &variants.get(variant).ok_or("typed Build representative is not declared")?.profile,
++                None => config.profiles.get(&scope.profile).ok_or("typed Build profile is not declared")?,
++            };
++            let layout = |profile: &wosy_project::ArtifactProfile| -> Result<_> {
++                let bits = profile.target_layout()?;
++                Ok((bits.pointer_size, bits.pointer_alignment))
++            };
++            if layout(&dependency.profile)? != layout(chosen)? || dependency.profile.exports != chosen.exports {
++                return Err("typed Build representative does not own the exact artifact projection".into());
++            }
++            let Some(cut) = self.typed_artifact_llvm_cut(&lease, &scope.target, &scope.profile, representative.as_deref(), &proof)?
++                else { return Ok(None); };
++            let Some((attachment, verified)) = cut.semantic_attachment(&view, emitted_bytes)? else { return Ok(None); };
++            if verified.digest != observed_digest || verified.bytes != emitted_bytes || verified.comptime_absent {
++                return Err("typed Build has no matching retained LLVM body".into());
++            }
++            links.push(attachment);
++            members.push(Member { name, compiler, dependency_cut: cut.identity,
++                emitted_bytes: emitted_bytes.try_into()?, emitted_digest: observed_digest });
++        }
++        drop(view);
++        let Some((mut tx, held)) = self.begin_leased_source(lease.grant(), Mode::ReadWrite)? else {
++            return Ok(None);
++        };
++        let Some(marker) = tx.get_for_update(&key(SNAPSHOT_ROOTS, scope.authored))? else { return Ok(None); };
++        super::check_source_marker(scope.authored, &marker)?;
++        let prior = typed_build_index(&scope, result)?;
++        if let Some(old) = tx.get_for_update(&prior)? {
++            let old = SemanticSnapshotRoot::from_identity(NodeId(old.as_slice().try_into()?));
++            let Some((actual, children)) = semantic_snapshot::semantic_catalog_row(&tx, old)? else {
++                return Err("typed Build archive index has no semantic graph".into());
++            };
++            if actual != scope || read_phase(self, &tx, &actual, &children)?.is_none() {
++                return Err("typed Build archive index belongs to another projection".into());
++            }
++            return Ok(Some(StagedCommandSnapshot { root: old, tx, lease, _source: held }));
++        }
++        let mut payload = vec![ROSTER];
++        serde_json::to_writer(&mut payload, &members)?;
++        let build = Node { kind: Kind::SemanticBuild, data: payload, children: links };
++        let absent = Node { kind: Kind::SemanticCheck, data: ABSENT.to_vec(), children: vec![scope.authored] };
++        let comptime = Node { kind: Kind::SemanticComptime, data: result.0.to_vec(),
++            children: vec![scope.authored, terminal_receipt] };
++        let mut intern = |node: Node| -> Result<NodeId> {
++            let id = Node::id(&node.encode());
++            semantic_snapshot::intern(&mut tx, id, &node)?;
++            Ok(id)
++        };
++        let (build, check, comptime) = (intern(build)?, intern(absent)?, intern(comptime)?);
++        let pieces = source_preparation_parts(&top).ok_or("invalid source cut for typed BuildRoot")?;
++        let (root, node) = SemanticSnapshotRoot::encode(&scope, &pieces, comptime, build, check)?;
++        semantic_snapshot::intern(&mut tx, root.identity(), &node)?;
++        tx.set(&key(semantic_snapshot::SEMANTIC_ROOTS, root.identity()), &root.identity().0)?;
++        tx.set(&prior, &root.identity().0)?;
++        tx.set_durability(Durability::Eventual);
++        Ok(Some(StagedCommandSnapshot { root, tx, lease, _source: held }))
++    }
++
++    #[cfg(target_os = "linux")]
++    pub fn selected_retained_typed_build(
++        &self, owner: &BuildSourceSelection, profile: &str, result: NodeId,
++    ) -> Result<Option<SemanticSnapshotRoot>> {
++        let expected = SemanticSnapshotScope { authored: owner.root, project: owner.project.clone(),
++            target: owner.target.clone(), profile: profile.to_owned() };
++        let Some((tx, _held)) = self.begin_source_read(owner.root)? else { return Ok(None); };
++        let Some(value) = tx.get(&typed_build_index(&expected, result)?)? else { return Ok(None); };
++        let identity = SemanticSnapshotRoot::from_identity(NodeId(value.as_slice().try_into()?));
++        let Some((actual, children)) = semantic_snapshot::semantic_catalog_row(&tx, identity)? else {
++            return Err("typed Build selection has lost its immutable graph".into());
++        };
++        if expected != actual || read_phase(self, &tx, &actual, &children)?.is_none() {
++            return Err("typed Build selection crosses its original compiler projection".into());
++        }
++        Ok(Some(identity))
++    }
++
 +    pub(super) fn stage_authenticated_check_root(
-+        &self, lease: Arc<SourceLease>, scope: SemanticSnapshotScope, receipt: NodeId,
++        &self, lease: Arc<SourceLease>, scope: SemanticSnapshotScope, receipt: NodeId, typed: Option<NodeId>,
 +    ) -> Result<Option<StagedCommandSnapshot>> {
 +        if scope.authored != lease.grant().root { return Ok(None); }
 +        let Some(view) = self.leased_source_snapshot(lease.grant())? else { return Ok(None); };
-+        if !self.ordinary_view_has_no_comptime(&view)? {
++        if typed.is_none() && !self.ordinary_view_has_no_comptime(&view)? {
 +            return Ok(None); // typed result must be supplied by the actual evaluator, never synthesized
 +        }
 +        drop(view);
@@ -24919,8 +25368,19 @@ index 0000000..544afd4
 +        check_sources(&tx, &scope, &top, receipt)?;
 +        let proof = Node { kind: Kind::SemanticCheck, data: vec![ROSTER], children: vec![scope.authored, receipt] };
 +        let absent = Node { kind: Kind::SemanticBuild, data: ABSENT.to_vec(), children: vec![scope.authored] };
-+        let terminal = ComptimeResultRoot::identify(scope.authored, &scope.target, &scope.profile, [])?;
-+        let comptime = Node { kind: Kind::SemanticComptime, data: terminal.identity().0.to_vec(), children: vec![scope.authored] };
++        let mut sources = vec![scope.authored];
++        let terminal = match typed {
++            #[cfg(target_os = "linux")]
++            Some(result) => {
++                let Some(receipt) = self.selected_semantic_typed_terminal(&tx, &scope, result)? else { return Ok(None); };
++                sources.push(receipt);
++                result
++            }
++            #[cfg(not(target_os = "linux"))]
++            Some(_) => return Ok(None),
++            None => ComptimeResultRoot::identify(scope.authored, &scope.target, &scope.profile, [])?.identity(),
++        };
++        let comptime = Node { kind: Kind::SemanticComptime, data: terminal.0.to_vec(), children: sources };
 +        let mut intern = |node: Node| -> Result<NodeId> {
 +            let id = Node::id(&node.encode());
 +            semantic_snapshot::intern(&mut tx, id, &node)?;
@@ -24931,8 +25391,7 @@ index 0000000..544afd4
 +        let (root, node) = SemanticSnapshotRoot::encode(&scope, &parts, comptime, build, check)?;
 +        semantic_snapshot::intern(&mut tx, root.identity(), &node)?;
 +        tx.set(&key(semantic_snapshot::SEMANTIC_ROOTS, root.identity()), &root.identity().0)?;
-+        self.tree.flush_wal(true)?;
-+        tx.set_durability(Durability::Immediate);
++        tx.set_durability(Durability::Eventual);
 +        Ok(Some(StagedCommandSnapshot { root, tx, lease, _source: source_lease }))
 +    }
 +
@@ -24946,7 +25405,7 @@ index 0000000..544afd4
 +            || actual.target != scope.target || actual.profile != profile {
 +            return Err("selected Check snapshot belongs to a different authored revision".into());
 +        }
-+        read_phase_check(&tx, &actual, &children)
++        read_phase_check(self, &tx, &actual, &children)
 +    }
 +
 +    pub fn verified_installed_build_snapshot(
@@ -24965,7 +25424,7 @@ index 0000000..544afd4
 +            || actual.target != scope.target || actual.profile != profile {
 +            return Err("selected command snapshot belongs to a different authored revision".into());
 +        }
-+        Ok(read_phase(&tx, &actual, &children)?.map(|members| members.into_iter().map(|m| (m.name, m.emitted_digest)).collect()))
++        Ok(read_phase(self, &tx, &actual, &children)?.map(|members| members.into_iter().map(|m| (m.name, m.emitted_digest)).collect()))
 +    }
 +
 +    pub fn is_pinnable_semantic_snapshot(&self, id: SemanticSnapshotRoot) -> Result<bool> {
@@ -24983,11 +25442,34 @@ index 0000000..544afd4
 +
 +
 +impl super::SourceStorageWorker {
++    #[doc(hidden)]
++    pub async fn compose_completed_command_roots(
++        &self, scope: SemanticSnapshotScope, build: SemanticSnapshotRoot, check: SemanticSnapshotRoot,
++        lifetime: std::time::Duration,
++    ) -> Result<Option<SemanticSnapshotRoot>> {
++        let cutoff = std::time::Instant::now().checked_add(lifetime).ok_or("invalid command composition deadline")?;
++        let selected = BuildSourceSelection { project: scope.project.clone(), target: scope.target.clone(), root: scope.authored };
++        let slot = self.try_slot()?;
++        let Some(lease) = self.spawn_reserved(slot, move |store| store.lease_check_source_until(selected, cutoff)).await??
++            else { return Ok(None); };
++        let slot = self.try_slot()?;
++        let Some(staged) = self.spawn_reserved(slot, move |store| store.stage_compatible_command_roots(
++            Arc::new(lease), scope, build, check)).await?? else { return Ok(None); };
++        tokio::time::timeout_at(tokio::time::Instant::from_std(cutoff), staged.publish()).await?
++    }
++
 +    /// Attach the particular graph that the canonical Check evaluator
 +    /// finished. This independently leases source and never opens any
 +    /// artifact-projection, backend lowering or builder phase.
 +    pub async fn persist_canonical_check_root(
 +        &self, scope: SemanticSnapshotScope, receipt: NodeId, lifetime: std::time::Duration,
++    ) -> Result<Option<SemanticSnapshotRoot>> {
++        self.persist_configured_check_root(scope, receipt, None, lifetime).await
++    }
++
++    #[doc(hidden)]
++    pub async fn persist_configured_check_root(
++        &self, scope: SemanticSnapshotScope, receipt: NodeId, typed: Option<NodeId>, lifetime: std::time::Duration,
 +    ) -> Result<Option<SemanticSnapshotRoot>> {
 +        let cutoff = std::time::Instant::now().checked_add(lifetime).ok_or("invalid Check retention cutoff")?;
 +        let selected = BuildSourceSelection { project: scope.project.clone(), target: scope.target.clone(), root: scope.authored };
@@ -24996,7 +25478,7 @@ index 0000000..544afd4
 +            else { return Ok(None); };
 +        let lease = Arc::new(lease);
 +        let slot = self.try_slot()?;
-+        let Some(staged) = self.spawn_reserved(slot, move |store| store.stage_authenticated_check_root(lease, scope, receipt)).await??
++        let Some(staged) = self.spawn_reserved(slot, move |store| store.stage_authenticated_check_root(lease, scope, receipt, typed)).await??
 +            else { return Ok(None); };
 +        tokio::time::timeout_at(tokio::time::Instant::from_std(cutoff), staged.publish()).await?
 +    }
@@ -25668,7 +26150,7 @@ index 0000000..c2a1f1b
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..07e8c97 100644
+index 3398902..d958616 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,7 @@ use wosy_syntax::{
@@ -25732,7 +26214,36 @@ index 3398902..07e8c97 100644
  pub use source_impact::{SourceFileChange, SourceImpact, SourceImpactLimits};
  pub use source_proposal::{
      AuthoredComptimeCoverage, BaseCstAdmission, BaseCstAdmissionLimits, PendingEntryComptimeProjection,
-@@ -235,7 +251,7 @@ impl SourceStore {
+@@ -170,12 +186,25 @@ enum SourcePayload<'a> {
+ 
+ impl SourceStore {
+     pub fn open(dir: &Path, block_cache_bytes: u64) -> Result<Self> {
+-        let tree = TreeBuilder::new()
++        Self::open_with_memtables(dir, block_cache_bytes, None)
++    }
++
++    /// Installed daemon storage budgets are scoped to the persistent
++    /// engine. Prepared compiler state and worker admission are separate.
++    pub fn open_with_memtables(
++        dir: &Path, block_cache_bytes: u64,
++        memtables: Option<(std::num::NonZeroUsize, std::num::NonZeroUsize)>,
++    ) -> Result<Self> {
++        let mut builder = TreeBuilder::new()
+             .with_path(dir.to_owned())
+             .with_block_cache_capacity(block_cache_bytes)
+             .with_versioning(false, 0)
+-            .with_enable_vlog(false)
+-            .build()?;
++            .with_enable_vlog(false);
++        if let Some((bytes, stalled_tables)) = memtables {
++            builder = builder.with_max_memtable_size(bytes.get())
++                .with_memtable_stall_threshold(stalled_tables.get());
++        }
++        let tree = builder.build()?;
+         Ok(Self {
+             tree, blobs: dir.join("cas"), base_flights: Default::default(),
+             diagnostic_job_epoch: Default::default(),
+@@ -235,7 +264,7 @@ impl SourceStore {
                      }
                  }
              };
@@ -25741,7 +26252,7 @@ index 3398902..07e8c97 100644
                  added.and_then(|delta| delta.nodes.get(&id))
                      .or_else(|| base.and_then(|delta| delta.nodes.get(&id))).map(Vec::as_slice)
              })?;
-@@ -256,13 +272,17 @@ impl SourceStore {
+@@ -256,13 +285,17 @@ impl SourceStore {
          if view.files.is_empty() { return Ok(false); }
          let config = view.source_config()?;
          for (key, file) in &view.files {
@@ -25762,7 +26273,7 @@ index 3398902..07e8c97 100644
              let authored = view.authored(key)?;
              let fresh = wosy_syntax::parse_with_snapshot(
                  file_source(file)?, authored.cst.root.text().to_string(), &config.parser.categories,
-@@ -319,9 +339,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
+@@ -319,9 +352,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
  }
  
  fn intern_closure<'a>(
@@ -25774,7 +26285,7 @@ index 3398902..07e8c97 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -371,6 +391,7 @@ enum Expected {
+@@ -371,6 +404,7 @@ enum Expected {
      Cst,
      Exact(Kind),
      CheckInput,
@@ -25782,7 +26293,7 @@ index 3398902..07e8c97 100644
  }
  
  impl Expected {
-@@ -379,6 +400,7 @@ impl Expected {
+@@ -379,6 +413,7 @@ impl Expected {
              Self::Cst => matches!(actual, Kind::Syntax | Kind::Token),
              Self::Exact(kind) => kind == actual,
              Self::CheckInput => matches!(actual, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact | Kind::SemanticCheckScalarFact),
@@ -25790,12 +26301,12 @@ index 3398902..07e8c97 100644
          };
          if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
      }
-@@ -401,9 +423,23 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -401,9 +436,23 @@ fn validate_shape(node: &Node) -> Result<()> {
          BuildDiagnosticReceipt => count == 4,
          SavedBuildDiagnostic => count == 1,
          SemanticSnapshot => wosy_protocol::SemanticSnapshotRoot::decode(node).is_some(),
 -        SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
-+        SemanticComptime => count == 1,
++        SemanticComptime => matches!(count, 1 | 2),
 +        SemanticCheck => matches!(count, 1 | 2),
 +        SemanticBuild => count >= 1,
          SemanticCheckPartial => count == 3,
@@ -25815,7 +26326,7 @@ index 3398902..07e8c97 100644
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +478,12 @@ enum Edge {
+@@ -442,6 +491,12 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -25828,7 +26339,7 @@ index 3398902..07e8c97 100644
  }
  
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -454,6 +496,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -454,6 +509,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Syntax)),
              _ => (Edge::Annotation, Exact(Annotations)),
          },
@@ -25843,13 +26354,14 @@ index 3398902..07e8c97 100644
          ExecutableFile => (Edge::Executable, Exact(Syntax)),
          AnnotationFile => (Edge::Annotation, Exact(Annotations)),
          Executables => (Edge::ProjectionEntry, Exact(ExecutableFile)),
-@@ -500,13 +550,25 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -500,13 +563,26 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Executables)),
              _ => (Edge::Dependencies, Exact(Dependencies)),
          },
 -        SemanticComptime | SemanticBuild | SemanticCheck =>
 -            (Edge::SemanticSource, Exact(SourcePreparation)),
-+        SemanticComptime => (Edge::SemanticSource, Exact(SourcePreparation)),
++        SemanticComptime if i == 0 => (Edge::SemanticSource, Exact(SourcePreparation)),
++        SemanticComptime => (Edge::ProjectionEntry, Exact(RetainedTypedTerminals)),
 +        SemanticCheck if i == 0 => (Edge::SemanticSource, Exact(SourcePreparation)),
 +        SemanticCheck => (Edge::ProjectionEntry, Exact(SemanticCheckSelection)),
 +        SemanticBuild if i == 0 => (Edge::SemanticSource, Exact(SourcePreparation)),
@@ -25872,7 +26384,7 @@ index 3398902..07e8c97 100644
      }
  }
  
-@@ -766,7 +828,7 @@ fn finish_namespace_authority(
+@@ -766,7 +842,7 @@ fn finish_namespace_authority(
          report.namespace_derived += 1;
          (id, imports)
      };
@@ -25881,7 +26393,7 @@ index 3398902..07e8c97 100644
      if imports != file.metadata.imports {
          return Err("source namespace hints differ from canonical declarations".into());
      }
-@@ -775,11 +837,11 @@ fn finish_namespace_authority(
+@@ -775,11 +851,11 @@ fn finish_namespace_authority(
      Ok(())
  }
  
@@ -25895,7 +26407,7 @@ index 3398902..07e8c97 100644
      for import in imports {
          let span = authored.project(wosy_syntax::ByteSpan::new(import.span.start, import.span.end));
          import.span = wosy_project::ByteSpan::new(span.start, span.end);
-@@ -819,6 +881,15 @@ fn validate_file_using(
+@@ -819,6 +895,15 @@ fn validate_file_using(
          work.file(file.metadata.bytes as usize)?;
      }
      let comments: Vec<TypedComment> = serde_json::from_slice(&read(file.annotation, work.as_deref_mut())?.data)?;
@@ -25911,7 +26423,7 @@ index 3398902..07e8c97 100644
      let mut position = 0u32;
      let mut hasher = blake3::Hasher::new();
      let mut next_comment = comments.iter();
-@@ -850,7 +921,46 @@ fn validate_file_using(
+@@ -850,7 +935,46 @@ fn validate_file_using(
                  if !matches!(record.kind, Kind::Syntax | Kind::Token) { return Err("invalid authored CST child".into()); }
                  let kind = syntax_kind(&record)?;
                  if !encoding.allows(kind) { return Err("authored syntax kind is outside its parser epoch".into()); }
@@ -25959,7 +26471,7 @@ index 3398902..07e8c97 100644
                      None
                  } else {
                      Some(projected.next().ok_or("incomplete executable syntax projection")?)
-@@ -887,13 +997,13 @@ fn validate_file_using(
+@@ -887,13 +1011,13 @@ fn validate_file_using(
                  if bounded && end > file.metadata.bytes {
                      return Err("CST exceeds its admitted authored byte range".into());
                  }
@@ -25975,7 +26487,7 @@ index 3398902..07e8c97 100644
                      return Err("executable token differs from authored source".into());
                  }
                  if authored_builder.is_some() || (projection.is_some() && executable_builder.is_some()) {
-@@ -910,7 +1020,7 @@ fn validate_file_using(
+@@ -910,7 +1034,7 @@ fn validate_file_using(
          }
      }
      if position != file.metadata.bytes || hasher.finalize().as_bytes() != &file.metadata.revision.0
@@ -25984,7 +26496,7 @@ index 3398902..07e8c97 100644
      {
          return Err("file observation does not match its authored CST".into());
      }
-@@ -939,6 +1049,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +1063,7 @@ struct ConfiguredSourceView {
  }
  
  pub struct AuthoredFile {
@@ -25992,7 +26504,7 @@ index 3398902..07e8c97 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1181,7 @@ impl SourceView {
+@@ -1070,6 +1195,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -26000,7 +26512,7 @@ index 3398902..07e8c97 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1192,9 @@ mod main_flow_check_wire;
+@@ -1080,5 +1206,9 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
  
  
@@ -26380,7 +26892,7 @@ index df78df5..ccd8192 100644
          Ok(UnpublishedDeclarations {
              entry_projection, modules, unique_bodies: bodies.len(), declaration_bytes: body_bytes - remaining,
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..4bd8638 100644
+index 5c3b482..35fc16a 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
 @@ -73,7 +73,7 @@ impl Drop for PreparedAllocation {
@@ -26624,7 +27136,7 @@ index 5c3b482..4bd8638 100644
              });
              for (id, kind) in [(components.comptime, Kind::SemanticComptime),
                  (components.build, Kind::SemanticBuild), (components.check, Kind::SemanticCheck)] {
-@@ -974,13 +1107,27 @@ impl SourceStore {
+@@ -974,13 +1107,28 @@ impl SourceStore {
                  }
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
                  let payload = reader.verified(id)?;
@@ -26638,6 +27150,7 @@ index 5c3b482..4bd8638 100644
 +                        let valid = match kind {
 +                            Kind::SemanticBuild => attachment.kind == Kind::RetainedExecutableLlvm && attachment.children.len() == 3,
 +                            Kind::SemanticCheck => attachment.kind == Kind::SemanticCheckSelection && attachment.children.len() == 2,
++                            Kind::SemanticComptime => attachment.kind == Kind::RetainedTypedTerminals && attachment.children.first() == Some(&selected.authored),
 +                            _ => false,
 +                        };
 +                        if !valid { return Err("invalid retained semantic phase attachment".into()); }
@@ -26654,7 +27167,7 @@ index 5c3b482..4bd8638 100644
                      encoded_bytes: payload.encoded_len(), is_projection: false });
              }
              framed_hash(&mut epoch, catalog_key);
-@@ -1019,7 +1166,7 @@ impl SourceStore {
+@@ -1019,7 +1167,7 @@ impl SourceStore {
                              }
                              attachment.insert(root);
                              marks.nodes.insert(record, Mark {
@@ -26663,7 +27176,7 @@ index 5c3b482..4bd8638 100644
                              });
                          }
                      }
-@@ -1030,6 +1177,17 @@ impl SourceStore {
+@@ -1030,6 +1178,17 @@ impl SourceStore {
              Ok(())
          })?;
  
@@ -26681,7 +27194,7 @@ index 5c3b482..4bd8638 100644
          let mut candidates = BTreeSet::new();
          for &root in &nominated {
              let candidate_owner = reader.root_owner(root)?;
-@@ -1041,11 +1199,100 @@ impl SourceStore {
+@@ -1041,11 +1200,100 @@ impl SourceStore {
              }
          }
  
@@ -26782,7 +27295,7 @@ index 5c3b482..4bd8638 100644
          // Independently derived Check projections share the owning source's
          // retention class, unless also referenced by a full historical root.
          rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
-@@ -1065,7 +1312,7 @@ impl SourceStore {
+@@ -1065,7 +1313,7 @@ impl SourceStore {
                  existing.classes |= classes;
              } else {
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
@@ -26791,7 +27304,7 @@ index 5c3b482..4bd8638 100644
                      encoded_bytes: node.encoded_len(), is_projection: false });
              }
              framed_hash(&mut epoch, catalog);
-@@ -1091,7 +1338,7 @@ impl SourceStore {
+@@ -1091,7 +1339,7 @@ impl SourceStore {
                  existing.classes |= classes;
              } else {
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
@@ -26800,7 +27313,7 @@ index 5c3b482..4bd8638 100644
                      encoded_bytes: node.encoded_len(), is_projection: false });
              }
              framed_hash(&mut epoch, catalog);
-@@ -1125,7 +1372,7 @@ impl SourceStore {
+@@ -1125,7 +1373,7 @@ impl SourceStore {
                  _ => {}
              }
          }
@@ -27780,7 +28293,7 @@ index 0da7fd3..01df5c1 100644
      }
  }
 diff --git a/crates/wosy-daemon/src/semantic_snapshot.rs b/crates/wosy-daemon/src/semantic_snapshot.rs
-index 58a6831..a89366a 100644
+index 58a6831..90b0a4b 100644
 --- a/crates/wosy-daemon/src/semantic_snapshot.rs
 +++ b/crates/wosy-daemon/src/semantic_snapshot.rs
 @@ -160,6 +160,9 @@ struct CheckProjection {
@@ -27965,7 +28478,7 @@ index 58a6831..a89366a 100644
              let mut commit = std::pin::pin!(tx.commit());
              let mut started = false;
              let committed = poll_fn(|context| {
-@@ -299,6 +407,255 @@ impl SourceStore {
+@@ -299,6 +407,303 @@ impl SourceStore {
              }
          }
      }
@@ -28039,7 +28552,7 @@ index 58a6831..a89366a 100644
 +    pub(super) async fn retain_validated_typed_terminals(
 +        &self, lease: &SourceLease, target: String, profile: String, runtime: NodeId,
 +        observation: wosy_project::ArtifactComptimeObservation, values: Vec<super::RootedTypedEvaluatorTerminal>,
-+    ) -> Result<Option<bool>> {
++    ) -> Result<Option<NodeId>> {
 +        let source = lease.grant().root;
 +        if observation.source_root != source.0
 +            || !wosy_protocol::ComptimeResultRoot::matches_decoded_typed_artifact(&observation, &target, &profile)?
@@ -28084,7 +28597,55 @@ index 58a6831..a89366a 100644
 +        // value. Keep their physical evidence separately. The per-key
 +        // candidate lookup rejects those as an ambiguous replay choice.
 +        index.extend_from_slice(&id.0);
-+        self.retain_typed_comptime_indexed(lease, node, id, index, bodies.into_iter().collect()).await
++        self.retain_typed_comptime_indexed(lease, node, id, index, bodies.into_iter().collect())
++            .await.map(|admitted| admitted.map(|_| id))
++    }
++
++    /// Read only the actual immutable selected typed terminal observation.
++    /// The retained row and its payloads must have been indexed together
++    /// under the same source, profile, target and compiler runtime.
++    pub(super) fn semantic_typed_terminal(
++        &self, tx: &Transaction, scope: &SemanticSnapshotScope, id: NodeId,
++    ) -> Result<(NodeId, wosy_project::ArtifactComptimeObservation)> {
++        let node = read_verified_node_with(tx, id, |_| Ok(()))?;
++        if node.kind != Kind::RetainedTypedTerminals || node.children.first() != Some(&scope.authored) {
++            return Err("typed semantic projection has a foreign terminal receipt".into());
++        }
++        let observation: TypedTerminalRecord = serde_json::from_slice(&node.data)?;
++        if observation.target != scope.target || observation.profile != scope.profile
++            || observation.observation.source_root != scope.authored.0
++            || !ComptimeResultRoot::matches_decoded_typed_artifact(&observation.observation, &scope.target, &scope.profile)?
++        {
++            return Err("typed semantic terminal disagrees with its selected source and profile".into());
++        }
++        let result = NodeId(observation.observation.result_root);
++        let mut index = typed_terminal_index(scope.authored, &scope.target, &scope.profile, result, observation.runtime)?;
++        index.extend_from_slice(&id.0);
++        if tx.get(&index)?.as_deref() != Some(id.0.as_slice()) {
++            return Err("typed semantic result has no durable evaluator terminal index".into());
++        }
++        let bodies: std::collections::BTreeSet<_> = observation.parts.iter().map(|part| part.4)
++            .chain(observation.modules.iter().flatten().map(|module| module.1)).collect();
++        if node.children[1..].iter().copied().ne(bodies.iter().copied()) {
++            return Err("typed semantic terminal no longer points to its exact output blobs".into());
++        }
++        Ok((result, observation.observation))
++    }
++
++    pub(super) fn selected_semantic_typed_terminal(
++        &self, tx: &Transaction, scope: &SemanticSnapshotScope, result: NodeId,
++    ) -> Result<Option<NodeId>> {
++        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
++        let prefix = typed_terminal_index(scope.authored, &scope.target, &scope.profile, result, runtime)?;
++        let mut rows = tx.range(prefix.as_slice(), [TYPED_TERMINALS_BY_RESULT + 1].as_slice())?;
++        rows.seek_first()?;
++        if !rows.valid() || !rows.key().user_key().starts_with(&prefix) { return Ok(None); }
++        let value = rows.value_ref()?;
++        let id = NodeId(value.as_ref().try_into()?);
++        if rows.key().user_key().get(prefix.len()..) != Some(id.0.as_slice())
++            || self.semantic_typed_terminal(tx, scope, id)?.0 != result
++        { return Err("configured Check terminal index is not the exact observed result".into()); }
++        Ok(Some(id))
 +    }
 +
 +    pub(super) fn restore_validated_typed_terminals(
@@ -28221,7 +28782,89 @@ index 58a6831..a89366a 100644
  }
  
  fn child(tx: &mut Transaction, source: NodeId, kind: Kind, data: Vec<u8>) -> Result<NodeId> {
-@@ -801,7 +1158,7 @@ impl SourceStore {
+@@ -751,31 +1156,58 @@ impl SourceStore {
+         }
+         super::pins::exclude_named_source_roots(&tx, &owner.project, &mut nominated)?;
+         if nominated.is_empty() { return Ok(None); }
+-        let Some(row) = self.read_semantic_snapshot_in(&tx, id)? else { return Ok(None); };
+-        if row.scope.project != owner.project || row.scope.target != owner.target || row.scope.authored != obsolete_source {
++        let Some((scope, children)) = semantic_catalog_row(&tx, id)? else { return Ok(None); };
++        if scope.project != owner.project || scope.target != owner.target || scope.authored != obsolete_source {
+             return Err("semantic eviction crosses its selected scope".into());
+         }
+         let identity = id.identity();
+         if super::semantic_pins::is_retained(&tx, identity)? { return Ok(None); }
+-        let query = query_identity(&row.scope, row.compiler_image, row.checker_epoch, row.check_input)?;
+-        if tx.get_for_update(&key(SEMANTIC_QUERIES, query))?.is_none_or(|stored| stored.as_slice() != identity.0)
+-            || tx.get_for_update(&key(SEMANTIC_ROOTS, identity))?.is_none_or(|stored| stored.as_slice() != identity.0)
+-        {
+-            return Err("semantic eviction found a contradictory marker or query index".into());
++        if tx.get_for_update(&key(SEMANTIC_ROOTS, identity))?.is_none_or(|stored| stored.as_slice() != identity.0) {
++            return Err("semantic eviction found a contradictory snapshot marker".into());
+         }
+         let node = read_verified_node_with(&tx, identity, |_| Ok(()))?;
+         if other_semantic_parent(&tx, identity, None)? { return Ok(None); }
+-        let mut protected = other_catalog_components(&tx, identity, &row.children)?;
+-        let independent = independent_check_key(&row.scope, row.checker_epoch, row.check_input)?;
+-        if let Some(bound) = tx.get_for_update(&independent)? {
+-            let (independent, _) = read_check_attachment(&tx, row.scope.authored, bound.as_slice())?;
+-            if independent != row.children.check {
+-                return Err("independent and combined snapshots disagree about the exact Check result".into());
++        let mut protected = other_catalog_components(&tx, identity, &children)?;
++        let build = read_verified_node_with(&tx, children.build, |_| Ok(()))?;
++        let check = read_verified_node_with(&tx, children.check, |_| Ok(()))?;
++        if super::command_snapshot::phase_component_layout(&build, scope.authored)?.is_some()
++            && super::command_snapshot::phase_component_layout(&check, scope.authored)?.is_some()
++        {
++            if super::command_snapshot::read_phase(self, &tx, &scope, &children)?.is_none()
++                && super::command_snapshot::read_phase_check(self, &tx, &scope, &children)?.is_none() {
++                return Err("semantic eviction found no authenticated command projection".into());
++            }
++            let terminal = read_verified_node_with(&tx, children.comptime, |_| Ok(()))?;
++            if let [_, retained] = terminal.children.as_slice() {
++                #[cfg(target_os = "linux")]
++                {
++                    let (result, _) = self.semantic_typed_terminal(&tx, &scope, *retained)?;
++                    let index = super::command_snapshot::typed_build_index(&scope, result)?;
++                    if tx.get_for_update(&index)?.is_some_and(|prior| prior.as_slice() == identity.0) {
++                        tx.delete(&index)?;
++                    }
++                }
++                #[cfg(not(target_os = "linux"))]
++                { let _ = retained; return Ok(None); }
++            }
++        } else {
++            let Some(row) = self.read_semantic_snapshot_in(&tx, id)? else { return Ok(None); };
++            let query = key(SEMANTIC_QUERIES, query_identity(&scope, row.compiler_image, row.checker_epoch, row.check_input)?);
++            if tx.get_for_update(&query)?.is_none_or(|stored| stored.as_slice() != identity.0) {
++                return Err("semantic eviction found a contradictory query index".into());
++            }
++            tx.delete(&query)?;
++            let independent = independent_check_key(&scope, row.checker_epoch, row.check_input)?;
++            if let Some(bound) = tx.get_for_update(&independent)? {
++                let (independent, _) = read_check_attachment(&tx, scope.authored, bound.as_slice())?;
++                if independent != children.check {
++                    return Err("independent and combined snapshots disagree about the exact Check result".into());
++                }
++                protected.insert(independent);
+             }
+-            protected.insert(independent);
+         }
+         let mut removed_components = 0;
+-        for child in [row.children.comptime, row.children.build, row.children.check] {
++        for child in [children.comptime, children.build, children.check] {
+             if protected.contains(&child) || other_semantic_parent(&tx, child, Some(identity))? { continue; }
+             let component = read_verified_node_with(&tx, child, |_| Ok(()))?;
+             delete_semantic_node(&mut tx, child, &component)?;
+@@ -783,7 +1215,6 @@ impl SourceStore {
+         }
+         delete_semantic_node(&mut tx, identity, &node)?;
+         tx.delete(&key(SEMANTIC_ROOTS, identity))?;
+-        tx.delete(&key(SEMANTIC_QUERIES, query))?;
+         tx.set_durability(Durability::Immediate);
+         match tx.commit().await {
+             Ok(()) => Ok(Some(removed_components)),
+@@ -801,7 +1232,7 @@ impl SourceStore {
              .ok_or("semantic snapshot's authored marker is missing")?;
          super::check_source_marker(scope.authored, &authored)?;
          let source = read_verified_node_with(tx, scope.authored, |_| Ok(()))?;
@@ -28230,7 +28873,7 @@ index 58a6831..a89366a 100644
          if [parts.config, parts.executable, parts.annotation, parts.dependencies]
              != [children.configuration, children.executable, children.annotations, children.dependencies] {
              return Err("semantic snapshot source children differ from its admitted authored graph".into());
-@@ -841,7 +1198,7 @@ pub(super) fn semantic_catalog_row(
+@@ -841,7 +1272,7 @@ pub(super) fn semantic_catalog_row(
      Ok(Some((scope, children)))
  }
  
@@ -28239,7 +28882,7 @@ index 58a6831..a89366a 100644
      use surrealkv::LSMIterator;
      if tx.get(&key(INTERN, id))?.is_none_or(|row| row.as_slice() != id.0) {
          return Err("semantic component has inconsistent interning authority".into());
-@@ -857,7 +1214,7 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
+@@ -857,7 +1288,7 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
          let mut seen = std::collections::BTreeSet::new();
          let mut rows = tx.range(prefix.as_slice(), upper.as_slice())?;
          rows.seek_first()?;
@@ -28248,7 +28891,7 @@ index 58a6831..a89366a 100644
              let row: [u8; 66] = rows.key().user_key().try_into().map_err(|_| "invalid semantic edge key")?;
              if !expected.contains(&row) || !rows.value_ref()?.as_ref().is_empty() || !seen.insert(row) {
                  return Err("semantic component has inconsistent outgoing edge".into());
-@@ -866,10 +1223,9 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
+@@ -866,10 +1297,9 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
          }
          if seen != expected { return Err("semantic component is missing an outgoing edge".into()); }
      }
@@ -28262,7 +28905,7 @@ index 58a6831..a89366a 100644
          if tx.get(&reverse)?.is_none_or(|row| !row.as_slice().is_empty()) {
              return Err("semantic component is missing an exact incoming edge".into());
          }
-@@ -958,4 +1314,5 @@ mod partial_owner_tests {
+@@ -958,4 +1388,5 @@ mod partial_owner_tests {
          assert!(owner.verify(id(80), Kind::SemanticCheckModulePartial, &[id(90), id(2)], &mut read).is_err());
          assert_eq!(reads, BTreeMap::from([(id(70), 1), (id(71), 1), (id(80), 1), (id(81), 1)]));
      }
@@ -32156,6 +32799,19 @@ index acc34ef..d7d6222 100644
 +    pub profile: String,
 +    pub result: NodeId,
 +}
+diff --git a/crates/wosy-protocol/src/semantic_snapshot.rs b/crates/wosy-protocol/src/semantic_snapshot.rs
+index 84a165a..a5c79e0 100644
+--- a/crates/wosy-protocol/src/semantic_snapshot.rs
++++ b/crates/wosy-protocol/src/semantic_snapshot.rs
+@@ -10,7 +10,7 @@ const VERSION: u16 = 1;
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub struct SemanticSnapshotRoot(NodeId);
+ 
+-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub struct SemanticSnapshotScope {
+     pub authored: NodeId,
 diff --git a/crates/wosy-syntax/Cargo.toml b/crates/wosy-syntax/Cargo.toml
 index 18a7c04..4b58610 100644
 --- a/crates/wosy-syntax/Cargo.toml
