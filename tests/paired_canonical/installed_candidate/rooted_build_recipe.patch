@@ -9047,7 +9047,7 @@ index 0000000..6ea7244
 +    }
 +}
 diff --git a/crates/wosy-cli/src/main.rs b/crates/wosy-cli/src/main.rs
-index 9974f86..601602f 100644
+index 9974f86..c74d352 100644
 --- a/crates/wosy-cli/src/main.rs
 +++ b/crates/wosy-cli/src/main.rs
 @@ -14,8 +14,6 @@ use std::io::{BufWriter, Write};
@@ -9090,7 +9090,17 @@ index 9974f86..601602f 100644
  #[derive(Parser)]
  #[command(name = "wosy")]
  struct Arguments {
-@@ -50,6 +61,9 @@ enum Command {
+@@ -45,11 +56,19 @@ struct Arguments {
+ enum Command {
+     /// Create a base-language project in the current directory
+     Init,
++    /// Regenerate read-only project documentation for the installed compiler.
++    References {
++        #[command(subcommand)]
++        command: ReferencesCommand,
++    },
+     /// Manage project dependencies
+     Dep {
          #[command(subcommand)]
          command: DepCommand,
      },
@@ -9100,7 +9110,7 @@ index 9974f86..601602f 100644
      Parse {
          target: Option<String>,
      },
-@@ -57,6 +71,8 @@ enum Command {
+@@ -57,6 +76,8 @@ enum Command {
          target: Option<String>,
          #[arg(long, default_value = "dev")]
          profile: String,
@@ -9109,7 +9119,7 @@ index 9974f86..601602f 100644
      },
      /// Check the selected target and unused functions in the current package
      #[cfg(feature = "internal-checker")]
-@@ -65,6 +81,8 @@ enum Command {
+@@ -65,6 +86,8 @@ enum Command {
          target: Option<String>,
          #[arg(long, default_value = "dev")]
          profile: String,
@@ -9118,7 +9128,7 @@ index 9974f86..601602f 100644
          #[arg(long, help = "Check only the selected target's main flow")]
          main_flow_only: bool,
          #[arg(long, help = "Check the current package (the default scope)")]
-@@ -88,6 +106,14 @@ enum Command {
+@@ -88,6 +111,31 @@ enum Command {
      },
  }
  
@@ -9130,10 +9140,27 @@ index 9974f86..601602f 100644
 +    List,
 +}
 +
++#[derive(Subcommand)]
++enum ReferencesCommand {
++    /// Regenerate the installed toolchain's compiler reference tree.
++    Sync,
++}
++
++fn compiler_references() -> wosy_project::packages::CompilerReferenceCatalog {
++    // Phase 6 compiles authored Base Wosy directly. The high-to-base Rust
++    // rule table arrives with the Phase 7 lowering engine; nothing is
++    // generated for rules that are not implemented by this compiler.
++    wosy_project::packages::CompilerReferenceCatalog {
++        compiler_version: env!("CARGO_PKG_VERSION"),
++        language_version: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()).hex(),
++        lowering_rules: &[],
++    }
++}
++
  #[derive(Subcommand)]
  enum DepCommand {
      /// Add a local package or resolve and lock a Git package
-@@ -105,6 +131,10 @@ enum DepCommand {
+@@ -105,11 +153,15 @@ enum DepCommand {
  }
  
  fn main() -> ExitCode {
@@ -9144,7 +9171,28 @@ index 9974f86..601602f 100644
      let arguments = Arguments::parse();
      match arguments.command {
          Command::Init => match env::current_dir()
-@@ -134,6 +164,14 @@ fn main() -> ExitCode {
+             .map_err(|error| error.to_string())
+-            .and_then(|root| wosy_project::packages::init_project(&root))
++            .and_then(|root| wosy_project::packages::init_project(&root, &compiler_references()))
+         {
+             Ok(()) => ExitCode::SUCCESS,
+             Err(error) => {
+@@ -117,6 +169,14 @@ fn main() -> ExitCode {
+                 ExitCode::from(1)
+             }
+         },
++        Command::References { command: ReferencesCommand::Sync } =>
++            match dep_command(|root| wosy_project::packages::sync_compiler_references(root, &compiler_references())) {
++                Ok(()) => ExitCode::SUCCESS,
++                Err(error) => {
++                    eprintln!("wosy: {error}");
++                    ExitCode::from(1)
++                }
++            },
+         Command::Dep { command } => {
+             let result = match command {
+                 DepCommand::Add { source, path } => dep_command(|root| {
+@@ -134,6 +194,14 @@ fn main() -> ExitCode {
                  }
              }
          }
@@ -9159,7 +9207,7 @@ index 9974f86..601602f 100644
          Command::Parse { target } => match parse_command(target.as_deref()) {
              Ok(valid) => {
                  if valid {
-@@ -147,7 +185,8 @@ fn main() -> ExitCode {
+@@ -147,7 +215,8 @@ fn main() -> ExitCode {
                  ExitCode::from(1)
              }
          },
@@ -9169,7 +9217,7 @@ index 9974f86..601602f 100644
              Ok(()) => ExitCode::SUCCESS,
              Err(error) => {
                  eprintln!("wosy: {error}");
-@@ -157,7 +196,7 @@ fn main() -> ExitCode {
+@@ -157,7 +226,7 @@ fn main() -> ExitCode {
          #[cfg(feature = "internal-checker")]
          Command::Check {
              target, profile, main_flow_only, dependencies,
@@ -9178,7 +9226,7 @@ index 9974f86..601602f 100644
              ..
          } => {
              // Clap rejects both scope flags. An omitted scope is exactly the explicit package scope.
-@@ -166,15 +205,21 @@ fn main() -> ExitCode {
+@@ -166,15 +235,21 @@ fn main() -> ExitCode {
              } else {
                  ScalarCheckerScope::CurrentPackage
              };
@@ -9205,7 +9253,7 @@ index 9974f86..601602f 100644
                  check_and_publish(scope, dependencies, Some(limit), |root| {
                      let load = if dependencies {
                          configured_check::check_targets_with_private_authored_limit
-@@ -220,7 +265,7 @@ fn dep_command(action: impl FnOnce(&std::path::Path) -> Result<(), String>) -> R
+@@ -220,7 +295,7 @@ fn dep_command(action: impl FnOnce(&std::path::Path) -> Result<(), String>) -> R
  fn parse_command(target: Option<&str>) -> Result<bool, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
@@ -9214,7 +9262,7 @@ index 9974f86..601602f 100644
      let source_path = project.source_path();
      let text = fs::read_to_string(&source_path)
          .map_err(|error| format!("failed to read {}: {error}", source_path.display()))?;
-@@ -236,7 +281,24 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -236,7 +311,24 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
          relative,
          revision,
      );
@@ -9239,7 +9287,7 @@ index 9974f86..601602f 100644
      persist_cst(
          &root,
          &fresh.result().source.revision,
-@@ -246,13 +308,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -246,13 +338,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
          result: fresh.into_result(),
          diagnostics,
      };
@@ -9254,7 +9302,7 @@ index 9974f86..601602f 100644
      render_diagnostics(
          &output.result.text,
          &output.diagnostics,
-@@ -261,7 +317,53 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
+@@ -261,7 +347,122 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
      Ok(output.diagnostics.is_empty())
  }
  
@@ -9278,6 +9326,75 @@ index 9974f86..601602f 100644
 +    {
 +        fs::write(&output_path, format!("{json}\n")).map_err(|error| error.to_string())
 +    }
++}
++
++#[test]
++#[cfg(target_os = "linux")]
++fn compiler_references_init_and_sync_only_replace_generated_readonly_catalog() {
++    use std::os::unix::fs::{MetadataExt, symlink};
++    use wosy_project::packages::{CompilerReferenceCatalog, CompilerLoweringReference};
++    let temp = std::env::temp_dir().join(format!("wosy-compiler-references-{}-{}", std::process::id(),
++        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
++    fs::create_dir(&temp).unwrap();
++    let root = temp.join("project");
++    fs::create_dir_all(&root).unwrap();
++    let generated = root.join("references/wosy");
++    let manifest = generated.join("manifest.json");
++    let lowering = generated.join("lowering");
++
++    assert!(matches!(Arguments::try_parse_from(["wosy", "references", "sync"]).unwrap().command,
++        Command::References { command: ReferencesCommand::Sync }));
++    let installed = compiler_references();
++    wosy_project::packages::init_project(&root, &installed).unwrap();
++    let original = fs::read(&manifest).unwrap();
++    let body: serde_json::Value = serde_json::from_slice(&original).unwrap();
++    assert_eq!(body["compiler_version"], env!("CARGO_PKG_VERSION"));
++    assert_eq!(body["language_version"], wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()).hex());
++    assert!(body["rule_hashes"].as_object().unwrap().is_empty());
++    assert_eq!(fs::read_dir(&lowering).unwrap().count(), 0);
++    assert_eq!(fs::metadata(&manifest).unwrap().mode() & 0o222, 0);
++    assert!(fs::read_to_string(root.join(".gitignore")).unwrap().contains("references/wosy/"));
++    assert!(!root.join(".wosy").exists());
++    let original_directory = fs::metadata(&generated).unwrap().ino();
++    wosy_project::packages::sync_compiler_references(&root, &installed).unwrap();
++    assert_eq!(fs::metadata(&generated).unwrap().ino(), original_directory);
++    assert_eq!(fs::read(&manifest).unwrap(), original);
++
++    static FIXTURE_RULE: [CompilerLoweringReference; 1] = [CompilerLoweringReference {
++        identity: "fixture_rule", phase: "test", preconditions: &["fixture only"],
++        source_scenarios: &["source case"], lowered_scenarios: &["lowered case"], rust_rule: "test driver",
++    }];
++    let previous = CompilerReferenceCatalog {
++        compiler_version: "fixture-version", language_version: "fixture-grammar".into(), lowering_rules: &FIXTURE_RULE,
++    };
++    let sibling = root.join("references/personal");
++    fs::write(&sibling, b"preserve").unwrap();
++    wosy_project::packages::sync_compiler_references(&root, &previous).unwrap();
++    let rule = lowering.join("fixture_rule.json");
++    let exported = fs::read(&rule).unwrap();
++    let contents: serde_json::Value = serde_json::from_slice(&exported).unwrap();
++    assert_eq!(contents["source_scenarios"][0], "source case");
++    assert_eq!(contents["lowered_scenarios"][0], "lowered case");
++    assert_eq!(contents["preconditions"][0], "fixture only");
++    assert_eq!(fs::metadata(&rule).unwrap().mode() & 0o222, 0);
++    let prior: serde_json::Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
++    assert_eq!(prior["rule_hashes"]["fixture_rule"], blake3::hash(&exported).to_hex().to_string());
++    wosy_project::packages::sync_compiler_references(&root, &installed).unwrap();
++    assert_eq!(fs::read(&manifest).unwrap(), original);
++    assert!(!rule.exists());
++    assert_eq!(fs::read(&sibling).unwrap(), b"preserve");
++
++    let extra = generated.join("my_notes");
++    fs::write(&extra, b"local work").unwrap();
++    assert!(wosy_project::packages::sync_compiler_references(&root, &previous).is_err());
++    assert_eq!(fs::read(&extra).unwrap(), b"local work");
++    assert_eq!(fs::read(&manifest).unwrap(), original);
++    fs::rename(&generated, root.join("unlinked_references")).unwrap();
++    symlink(root.join("unlinked_references"), &generated).unwrap();
++    assert!(wosy_project::packages::sync_compiler_references(&root, &previous).is_err());
++    assert!(fs::symlink_metadata(&generated).unwrap().file_type().is_symlink());
++    assert_eq!(fs::read(&manifest).unwrap(), original);
++    fs::remove_dir_all(temp).unwrap();
 +}
 +
 +#[test]
@@ -9309,7 +9426,7 @@ index 9974f86..601602f 100644
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
      let (configuration, document) = ProjectConfiguration::load_with_manifest(&root)?;
-@@ -272,68 +374,74 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
+@@ -272,68 +473,74 @@ fn build_command(target: Option<&str>, profile: &str) -> Result<(), String> {
      let target_layout = artifact_profile.target_layout().map(scalar_target_layout)?;
      let configuration_identity = project_configuration_identity(document.raw().as_bytes(), &configuration)?;
      drop(document);
@@ -9439,7 +9556,7 @@ index 9974f86..601602f 100644
      Ok(())
  }
  
-@@ -365,62 +473,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
+@@ -365,62 +572,6 @@ fn write_llvm_partition(path: &std::path::Path, llvm: &LlvmPartition) -> Result<
      Ok(writer.get_ref().identity.finalize().to_hex().to_string())
  }
  
@@ -9502,7 +9619,7 @@ index 9974f86..601602f 100644
  fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Result<u8, String> {
      let current = env::current_dir().map_err(|error| error.to_string())?;
      let root = discover_root(&current)?;
-@@ -432,11 +484,81 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -432,11 +583,81 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
      drop(document);
      let manifest_path =
          artifact_manifest_path(&root, &target_name, profile, &target_profile.main_artifact);
@@ -9586,7 +9703,7 @@ index 9974f86..601602f 100644
      let current_observations = manifest
          .source_observations
          .iter()
-@@ -473,16 +595,17 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -473,16 +694,17 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
          .runners
          .get(&artifact_profile.run_runner)
          .ok_or_else(|| format!("runner {} is missing", artifact_profile.run_runner))?;
@@ -9607,7 +9724,7 @@ index 9974f86..601602f 100644
          || identity.llvm_identity != llvm_identity()
          || identity.builder_toolchain_identity != builder.toolchain_identity
      {
-@@ -494,13 +617,27 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
+@@ -494,13 +716,27 @@ fn run_command(target: Option<&str>, profile: &str, arguments: &[String]) -> Res
              manifest.executable.display()
          ));
      }
@@ -9642,7 +9759,7 @@ index 9974f86..601602f 100644
  }
  
  fn source_observation_path(observation: &SourceObservation) -> std::path::PathBuf {
-@@ -521,13 +658,36 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
+@@ -521,13 +757,36 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
  }
  
  mod canonical_loader;
@@ -9679,7 +9796,7 @@ index 9974f86..601602f 100644
  #[cfg(feature = "internal-checker")]
  use configured_check::{InternalCheckEffect, InternalCheckStatus, OrderedCheckEffects};
  
-@@ -859,6 +1019,29 @@ fn compile_project_with_persistence(
+@@ -859,6 +1118,29 @@ fn compile_project_with_persistence(
      target_layout: ScalarTargetLayout,
      persist: Option<canonical_loader::PersistCst>,
      root_exports: Option<&BTreeMap<String, String>>,
@@ -9709,7 +9826,7 @@ index 9974f86..601602f 100644
  ) -> Result<(LlvmPartition, Vec<SourceObservation>), String> {
      let CanonicalProjectInputs {
          declarations,
-@@ -866,7 +1049,11 @@ fn compile_project_with_persistence(
+@@ -866,7 +1148,11 @@ fn compile_project_with_persistence(
          graph,
          texts,
          ..
@@ -9722,7 +9839,7 @@ index 9974f86..601602f 100644
          .map_err(|failure| failure.report("build"))?;
      #[cfg(test)]
      routing_observations::record(|counts| counts.preparations += 1);
-@@ -941,75 +1128,7 @@ fn persist_fresh_cst(
+@@ -941,75 +1227,7 @@ fn persist_fresh_cst(
      root: &std::path::Path,
      fresh: &wosy_syntax::FreshParseResult,
  ) -> Result<(), String> {
@@ -9799,7 +9916,7 @@ index 9974f86..601602f 100644
  }
  
  #[cfg(test)]
-@@ -1186,11 +1305,21 @@ fn check_and_publish(
+@@ -1186,11 +1404,21 @@ fn check_and_publish(
      scope: ScalarCheckerScope, dependencies: bool, limit: Option<std::num::NonZeroUsize>,
      load: impl FnOnce(&std::path::Path) -> Result<Vec<configured_check::ConfiguredCheckReceipt>, configured_check::ConfiguredCheckLoadError>,
  ) -> Result<u8, String> {
@@ -9824,7 +9941,7 @@ index 9974f86..601602f 100644
              LoadError::Canonical(failure) | LoadError::Dormant(failure) => failure.report_check(limit),
              LoadError::Root => "check: invalid project root".to_owned(),
              LoadError::Manifest(error) => format!("check: invalid manifest: {error}"),
-@@ -1200,11 +1329,7 @@ fn check_and_publish(
+@@ -1200,11 +1428,7 @@ fn check_and_publish(
              LoadError::Dependency(error) => format!("check: {error}"),
              LoadError::PackageSourceRoot(error) => format!("check: {error}"),
              LoadError::DormantPath => "check: invalid declared source path".to_owned(),
@@ -9837,7 +9954,7 @@ index 9974f86..601602f 100644
  }
  
  #[cfg(all(test, feature = "internal-checker"))]
-@@ -1217,31 +1342,7 @@ fn publish_configured_check_receipts(
+@@ -1217,31 +1441,7 @@ fn publish_configured_check_receipts(
  }
  
  #[cfg(feature = "internal-checker")]
@@ -9870,7 +9987,7 @@ index 9974f86..601602f 100644
  
  #[cfg(feature = "internal-checker")]
  fn publish_configured_check_receipts_with_limit(
-@@ -1307,378 +1408,6 @@ fn publish_configured_check_receipts_with_limit(
+@@ -1307,378 +1507,6 @@ fn publish_configured_check_receipts_with_limit(
      Ok(if authored_status != 0 { authored_status } else { u8::from(has_failure) })
  }
  
@@ -10249,7 +10366,7 @@ index 9974f86..601602f 100644
  
  fn invoke_direct_with_arguments(
      root: &std::path::Path,
-@@ -1796,6 +1525,11 @@ mod routing_observations {
+@@ -1796,6 +1624,11 @@ mod routing_observations {
  mod tests {
      use super::*;
  
@@ -10261,7 +10378,7 @@ index 9974f86..601602f 100644
      fn snapshot_test_path(name: &str) -> std::path::PathBuf {
          let current_thread = std::thread::current();
          let thread_name = current_thread.name().expect("named test thread");
-@@ -1889,6 +1623,33 @@ mod tests {
+@@ -1889,6 +1722,33 @@ mod tests {
          (project, configuration)
      }
  
@@ -10295,7 +10412,7 @@ index 9974f86..601602f 100644
      fn compile_project_text(
          root: &std::path::Path,
          project: &ProjectContext,
-@@ -6054,6 +5815,33 @@ source_root = "src"
+@@ -6054,6 +5914,33 @@ source_root = "src"
          fs::remove_dir_all(root).unwrap();
      }
  
@@ -33883,6 +34000,164 @@ index 7f7dada..b9d9af4 100644
          }
      }
  
+diff --git b/crates/wosy-project/src/packages/compiler_references.rs b/crates/wosy-project/src/packages/compiler_references.rs
+new file mode 100644
+index 0000000..1980485
+--- /dev/null
++++ b/crates/wosy-project/src/packages/compiler_references.rs
+@@ -0,0 +1,152 @@
++//! Generated toolchain documentation, never a package or compilation input.
++
++/// A Rust lowering rule owned by the installed compiler. The same declaration
++/// that defines its transform supplies the scenarios exported here.
++#[derive(serde::Serialize)]
++pub struct CompilerLoweringReference {
++    pub identity: &'static str,
++    pub phase: &'static str,
++    pub preconditions: &'static [&'static str],
++    pub source_scenarios: &'static [&'static str],
++    pub lowered_scenarios: &'static [&'static str],
++    /// The exact Rust rule used by this toolchain.
++    pub rust_rule: &'static str,
++}
++
++pub struct CompilerReferenceCatalog {
++    pub compiler_version: &'static str,
++    /// Exact installed grammar identity, not the project package's version.
++    pub language_version: String,
++    pub lowering_rules: &'static [CompilerLoweringReference],
++}
++
++#[cfg(target_os = "linux")]
++mod linux {
++    use super::*;
++    use crate::packages::{git_sync::Staging, GitDirectory, ProjectSnapshot};
++    use serde::{Deserialize, Serialize};
++    use std::{collections::BTreeMap, fs, io::{self, Read}, os::unix::fs::{MetadataExt, PermissionsExt}, path::Path};
++
++    #[derive(Serialize, Deserialize)]
++    #[serde(deny_unknown_fields)]
++    struct Manifest {
++        format: String,
++        compiler_version: String,
++        language_version: String,
++        rule_hashes: BTreeMap<String, String>,
++    }
++
++    fn valid_identity(id: &str) -> bool {
++        !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
++    }
++
++    fn json(value: &impl Serialize) -> Result<Vec<u8>, String> {
++        let mut bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
++        bytes.push(b'\n');
++        Ok(bytes)
++    }
++
++    fn write_reference(path: &Path, bytes: &[u8]) -> Result<(), String> {
++        fs::write(path, bytes).map_err(|error| error.to_string())?;
++        fs::set_permissions(path, fs::Permissions::from_mode(0o444)).map_err(|error| error.to_string())
++    }
++
++    impl CompilerReferenceCatalog {
++        pub(crate) fn generate(&self, root: &Path) -> Result<(), String> {
++            fs::create_dir(root).map_err(|error| error.to_string())?;
++            let lowering = root.join("lowering");
++            fs::create_dir(&lowering).map_err(|error| error.to_string())?;
++            let mut manifest = Manifest { format: "wosy-compiler-references-v1".into(),
++                compiler_version: self.compiler_version.into(), language_version: self.language_version.clone(),
++                rule_hashes: BTreeMap::new() };
++            for rule in self.lowering_rules {
++                if !valid_identity(rule.identity) || manifest.rule_hashes.contains_key(rule.identity) {
++                    return Err("compiler lowering reference has an invalid or repeated identity".into());
++                }
++                let bytes = json(rule)?;
++                manifest.rule_hashes.insert(rule.identity.into(), blake3::hash(&bytes).to_hex().to_string());
++                write_reference(&lowering.join(format!("{}.json", rule.identity)), &bytes)?;
++            }
++            write_reference(&root.join("manifest.json"), &json(&manifest)?)
++        }
++    }
++
++    fn read_reference(dir: &GitDirectory, name: &Path) -> Result<Vec<u8>, String> {
++        let file = dir.open(name)?.ok_or("generated compiler reference disappeared")?;
++        let info = file.metadata().map_err(|error| error.to_string())?;
++        if !info.is_file() || info.nlink() != 1 || info.mode() & 0o222 != 0 || info.len() > 16 * 1024 * 1024 {
++            return Err("compiler reference destination contains an unmanaged file".into());
++        }
++        let mut bytes = Vec::new();
++        file.take(info.len() + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
++        if bytes.len() as u64 != info.len() { return Err("compiler reference changed during validation".into()); }
++        Ok(bytes)
++    }
++
++    fn generated_tree(dir: &GitDirectory) -> Result<[u8; 32], String> {
++        let inspect = || -> Result<_, String> {
++            let mut entries = dir.entries().map_err(|error| error.to_string())?;
++            entries.sort_unstable();
++            if entries != ["lowering", "manifest.json"] { return Err("directory has unexpected entries".into()); }
++            let bytes = read_reference(dir, Path::new("manifest.json"))?;
++            let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
++            if manifest.format != "wosy-compiler-references-v1" { return Err("unknown generated manifest".into()); }
++            let rules = dir.directory(Path::new("lowering"))?.ok_or("lowering references are missing")?;
++            let paths = rules.entries().map_err(|error| error.to_string())?;
++            if paths.len() != manifest.rule_hashes.len() { return Err("lowering directory has unexpected entries".into()); }
++            for (rule, hash) in manifest.rule_hashes {
++                if !valid_identity(&rule) { return Err("invalid lowering rule identity".into()); }
++                let path = format!("{rule}.json");
++                if blake3::hash(&read_reference(&rules, Path::new(&path))?).to_hex().as_str() != hash {
++                    return Err("lowering reference digest differs from the generated manifest".into());
++                }
++            }
++            Ok(*blake3::hash(&bytes).as_bytes())
++        };
++        inspect().map_err(|error| format!("cannot regenerate compiler references over unmanaged contents: {error}"))
++    }
++
++    pub(super) fn sync(root: &Path, catalog: &CompilerReferenceCatalog) -> Result<(), String> {
++        let snapshot = ProjectSnapshot::writer(root)?;
++        let project = snapshot.git_project()?;
++        let references = Path::new("references");
++        let tool = Path::new("wosy");
++        let mut staging = Staging::default();
++        let stage = staging.workspace(&project)?;
++        catalog.generate(&stage.path.join(tool))?;
++        let generated = stage.handle.directory(tool)?.ok_or("new compiler reference tree disappeared")?;
++        match project.directory.mkdir(references) {
++            Ok(()) => (),
++            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
++            Err(error) => return Err(error.to_string()),
++        }
++        let destination = project.directory.directory(references)?.ok_or("project references directory disappeared")?;
++        let Some(old) = destination.directory(tool)? else {
++            return stage.handle.rename(tool, &destination, tool).map_err(|error| error.to_string());
++        };
++        let previous = generated_tree(&old)?;
++        if generated_tree(&generated)? == previous { return Ok(()); }
++        stage.handle.exchange(tool, &destination, tool).map_err(|error| error.to_string())?;
++        let transferred = stage.handle.directory(tool);
++        if transferred.as_ref().ok().and_then(Option::as_ref) == Some(&old)
++            && generated_tree(&old).ok() == Some(previous)
++        {
++            return Ok(());
++        }
++        stage.preserve.set(true);
++        if destination.directory(tool).ok().flatten().as_ref() == Some(&generated) {
++            return match stage.handle.exchange(tool, &destination, tool) {
++                Ok(()) => Err("compiler references changed during sync; prior contents restored".into()),
++                Err(error) => Err(format!("compiler references changed during sync: {error}; recovery at {}", stage.display.display())),
++            };
++        }
++        Err(format!("compiler references changed during sync; recovery at {}", stage.display.display()))
++    }
++}
++
++pub fn sync_compiler_references(root: &std::path::Path, catalog: &CompilerReferenceCatalog) -> Result<(), String> {
++    #[cfg(target_os = "linux")]
++    { linux::sync(root, catalog) }
++    #[cfg(not(target_os = "linux"))]
++    { let _ = (root, catalog); Err("wosy references sync currently requires Linux".into()) }
++}
 diff --git b/crates/wosy-project/src/packages/comptime_caps.rs b/crates/wosy-project/src/packages/comptime_caps.rs
 new file mode 100644
 index 0000000..27fdc2c
@@ -34673,10 +34948,72 @@ index 7c4d56e..11e6c27 100644
  
  fn copy_hashed(mut source: impl Read, mut output: impl Write) -> std::io::Result<blake3::Hash> {
 diff --git a/crates/wosy-project/src/packages/init.rs b/crates/wosy-project/src/packages/init.rs
-index 59cbd80..19f3da5 100644
+index 59cbd80..4a6b6de 100644
 --- a/crates/wosy-project/src/packages/init.rs
 +++ b/crates/wosy-project/src/packages/init.rs
-@@ -88,10 +88,18 @@ fn write_scaffold(stage: &Stage, name: &str) -> Result<(), String> {
+@@ -1,4 +1,5 @@
+ use std::path::Path;
++use super::CompilerReferenceCatalog;
+ 
+ #[cfg(target_os = "linux")]
+ use super::{
+@@ -16,14 +17,14 @@ use std::{
+ 
+ /// Write the supported base-language project scaffold into an existing
+ /// directory, with no implicit package resolution or tooling invocation.
+-pub fn init_project(root: &Path) -> Result<(), String> {
++pub fn init_project(root: &Path, references: &CompilerReferenceCatalog) -> Result<(), String> {
+     #[cfg(target_os = "linux")]
+     {
+-        init_linux(root)
++        init_linux(root, references)
+     }
+     #[cfg(not(target_os = "linux"))]
+     {
+-        let _ = root;
++        let _ = (root, references);
+         Err("wosy init currently requires Linux".to_owned())
+     }
+ }
+@@ -32,6 +33,7 @@ pub fn init_project(root: &Path) -> Result<(), String> {
+ const ROOT_ENTRIES: &[&str] = &[
+     "src",
+     "scripts",
++    "references",
+     ".gitignore",
+     LOCKFILE,
+     "wosy.meta.json",
+@@ -39,7 +41,7 @@ const ROOT_ENTRIES: &[&str] = &[
+ ];
+ 
+ #[cfg(target_os = "linux")]
+-fn init_linux(root: &Path) -> Result<(), String> {
++fn init_linux(root: &Path, references: &CompilerReferenceCatalog) -> Result<(), String> {
+     let snapshot = ProjectSnapshot::writer(root)?;
+     let name = snapshot
+         .root()
+@@ -66,16 +68,18 @@ fn init_linux(root: &Path) -> Result<(), String> {
+     // discover a project before all of its inputs have been put in place.
+     let mut staging = Staging::default();
+     let stage = staging.workspace(&project)?;
+-    write_scaffold(stage, name)?;
++    write_scaffold(stage, name, references)?;
+     publish_scaffold(stage, &project.directory, |_| {})
+ }
+ 
+ #[cfg(target_os = "linux")]
+-fn write_scaffold(stage: &Stage, name: &str) -> Result<(), String> {
++fn write_scaffold(stage: &Stage, name: &str, references: &CompilerReferenceCatalog) -> Result<(), String> {
+     for directory in ["src", "scripts"] {
+         fs::create_dir(stage.path.join(directory))
+             .map_err(|error| format!("cannot stage {directory}: {error}"))?;
+     }
++    fs::create_dir(stage.path.join("references")).map_err(|error| error.to_string())?;
++    references.generate(&stage.path.join("references/wosy"))?;
+     let manifest = include_str!("init_templates/project.toml").replace("@package@", name);
+     let lock = PackageLock::default().render();
+     for (path, text) in [
+@@ -88,10 +92,18 @@ fn write_scaffold(stage: &Stage, name: &str) -> Result<(), String> {
          ("scripts/run-native", include_str!("init_templates/run-native")),
          ("scripts/build-wasm", include_str!("init_templates/build-wasm")),
          ("scripts/run-wasmtime", include_str!("init_templates/run-wasmtime")),
@@ -34696,7 +35033,27 @@ index 59cbd80..19f3da5 100644
      }
      Ok(())
  }
-@@ -338,3 +346,10 @@ mod tests {
+@@ -127,7 +139,7 @@ impl EntryReceipt {
+             let files = names
+                 .into_iter()
+                 .map(|name| {
+-                    let receipt = Self::capture(&directory, Path::new(&name), false)?;
++                    let receipt = Self::capture(&directory, Path::new(&name), true)?;
+                     Ok((name, receipt))
+                 })
+                 .collect::<Result<Vec<_>, String>>()?;
+@@ -282,7 +294,9 @@ mod tests {
+         let project = snapshot.git_project().unwrap();
+         let mut staging = Staging::default();
+         let stage = staging.workspace(&project).unwrap();
+-        write_scaffold(stage, "test_app").unwrap();
++        write_scaffold(stage, "test_app", &CompilerReferenceCatalog {
++            compiler_version: "test", language_version: "test-base".into(), lowering_rules: &[],
++        }).unwrap();
+         let display = stage.display.clone();
+         action(&root.0, stage, &project.directory);
+         drop(staging);
+@@ -338,3 +352,10 @@ mod tests {
          });
      }
  }
@@ -34885,7 +35242,7 @@ index c564c6a..ba80eb4 100644
          let output = self.check(self.repo_command()?.arg("write-tree").output(), "write patch tree")?;
          GitTreeOid::from_write_tree(&output.stdout)
 diff --git a/crates/wosy-project/src/packages.rs b/crates/wosy-project/src/packages.rs
-index 4dddf29..ea5f347 100644
+index 4dddf29..b7ee286 100644
 --- a/crates/wosy-project/src/packages.rs
 +++ b/crates/wosy-project/src/packages.rs
 @@ -7,10 +7,22 @@ use toml_edit::{Item, Table};
@@ -34911,7 +35268,7 @@ index 4dddf29..ea5f347 100644
  mod lifecycle;
  mod patches;
  mod snapshot;
-@@ -19,10 +31,25 @@ pub(crate) use snapshot::ProjectSnapshot;
+@@ -19,10 +31,27 @@ pub(crate) use snapshot::ProjectSnapshot;
  
  pub use add::add_dependency;
  pub use anchored::GitDirectory;
@@ -34930,6 +35287,8 @@ index 4dddf29..ea5f347 100644
 +pub use comptime_watches::{compiler_source_configuration_identity, observe_comptime_watches, observe_local_comptime_inputs,
 +    observe_owned_local_comptime_inputs, OwnedLocalComptimeInputs, ComptimeWatchLimits,
 +    LocalComptimeInputScope, WatchedComptimeFile, WatchRoot};
++mod compiler_references;
++pub use compiler_references::{CompilerReferenceCatalog, CompilerLoweringReference, sync_compiler_references};
  pub use init::init_project;
  pub use lifecycle::{snapshot_dependencies, update_dependencies};
  pub use patches::PatchStackId;

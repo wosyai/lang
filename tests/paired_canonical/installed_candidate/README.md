@@ -408,3 +408,9 @@ receipt after releasing project source-state custody. The public-client
 fixture immediately reacquires the project reservation, without joining the
 owner thread first, and covers cold and interrupted source recovery on Native
 and WASI. Releasing the reservation is not a claim of durable artifact output.
+
+The Phase 6 compiler also generates the read-only compiler reference catalog
+during project initialization and regenerates it with `wosy references sync`.
+The manifest identifies the installed compiler and exact base grammar. No
+high-to-base lowering rule is advertised before its Rust implementation exists.
+Unmanaged contents are refused, not deleted.
