@@ -1,5 +1,6 @@
 use super::*;
 use crate::scalar::ScalarReferenceMutability;
+use crate::ScalarPlace;
 
 pub(super) struct PresenceOnly<'a> {
     argument: &'a ScalarExpression,
