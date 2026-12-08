@@ -1170,7 +1170,6 @@ struct GuardedScalarSite {
     ty: ScalarType,
     runtime_literal_length: Option<u64>,
     runtime_returned: bool,
-    discard_only: bool,
     movable: bool,
 }
 
@@ -1218,7 +1217,6 @@ impl<'ctx> GuardedScalarSites<'ctx> {
             scope: proof.binding().block_span, ty: proof.ty().clone(),
             runtime_literal_length: proof.runtime_literal_length(),
             runtime_returned: proof.runtime_returned(),
-            discard_only: proof.discard_only(),
             movable: live_sources.contains(&(proof.binding().declaration_span.start, proof.binding().declaration_span.end)),
         }).collect::<Vec<_>>();
         let mut runtime_moves = HashMap::new();
@@ -1244,7 +1242,7 @@ impl<'ctx> GuardedScalarSites<'ctx> {
                 }
                 sites.push(GuardedScalarSite { scope: receipt.target.block_span, ty: receipt.target_ty.clone(),
                     runtime_literal_length: None, runtime_returned: matches!(&receipt.target_ty, ScalarType::RuntimeArray { .. }),
-                    discard_only: false, movable: live_sources.contains(&declaration) });
+                    movable: live_sources.contains(&declaration) });
             }
         }
         for proof in proofs {
@@ -1581,25 +1579,6 @@ enum GuardedAggregateInitializer<'ctx, 'module, 'literal> {
     Struct(memory::PreparedStructLiteral<'ctx, 'module>),
     Array(Vec<EmitValue<'ctx>>),
     Inline(Vec<memory::GuardedInlineWrite<'ctx, 'literal>>),
-}
-
-pub(super) fn omits_unobservable_guarded_binding(state: &EmitState<'_, '_>, binding: &crate::ScalarBinding) -> bool {
-    if binding.fallible_assignment.is_none() { return false; }
-    let [receiver] = binding.receivers.as_slice() else { return false; };
-    let span = receiver.name_span;
-    state.guarded_scalar.as_ref().and_then(|sites|
-        sites.declarations.get(&(span.start, span.end)).map(|&index| &sites.sites[index]))
-        .is_some_and(|site| site.discard_only)
-}
-
-pub(super) fn omits_discarded_guarded_address(state: &EmitState<'_, '_>, expression: &ScalarExpression) -> bool {
-    let ScalarExpression::CheckedAddress {
-        place, mutability: crate::scalar::ScalarReferenceMutability::Shared, ..
-    } = expression else { return false; };
-    let Some(span) = state.body_call_nodes.and_then(|nodes| nodes.lexical_place_declaration(place)) else { return false; };
-    state.guarded_scalar.as_ref().and_then(|sites|
-        sites.declarations.get(&(span.start, span.end)).map(|&index| &sites.sites[index]))
-        .is_some_and(|site| site.discard_only)
 }
 
 pub(super) fn bind_guarded_scalar<'ctx>(

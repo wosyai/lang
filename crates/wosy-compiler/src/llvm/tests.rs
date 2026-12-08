@@ -24401,7 +24401,7 @@ if (inspect(true) != 7 || inspect(false) != 9) { core.system_panic(); };
 }
 
 #[test]
-fn guarded_discard_omits_only_unobserved_automatic_storage() {
+fn discarded_guarded_address_preserves_the_allocator_effect() {
     let program = r#"%%start
 struct Pair { u8 left; u8 right; }
 u8() unused_scalar = fn() {
@@ -24415,8 +24415,9 @@ u8() unused_pair = fn() {
     17
 };
 u8() observed = fn() {
+    Pair earlier =? { .left = 1; .right = 2; };
+    &earlier;
     u8 value =? 7;
-    &value;
     if (&value == null) { 0 } else { value }
 };
 if (unused_scalar() != 17 || unused_pair() != 17 || observed() != 7) { core.system_panic(); };
@@ -24428,8 +24429,10 @@ if (unused_scalar() != 17 || unused_pair() != 17 || observed() != 7) { core.syst
         for artifact in [emit_scalar_build_single_module_llvm(&checked),
             emit_scalar_build_project_llvm(&checked)] {
             let llvm = artifact.unwrap().to_text();
-            assert_eq!(llvm.matches("call ptr @__wosy_core_alloc(").count(), 1, "{llvm}");
-            assert_eq!(llvm.matches("call void @__wosy_release_proven_owner(").count(), 1, "{llvm}");
+            // Even a bare discarded address must not remove allocator activity:
+            // the earlier allocation remains live when the later allocation is attempted.
+            assert_eq!(llvm.matches("call ptr @__wosy_core_alloc(").count(), 4, "{llvm}");
+            assert_eq!(llvm.matches("call void @__wosy_release_proven_owner(").count(), 4, "{llvm}");
         }
     }
 }
