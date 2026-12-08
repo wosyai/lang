@@ -20091,7 +20091,8 @@ pub(super) fn closed_selected_callable_history(body: &FunctionCallSites) -> bool
     let known = locals.values().chain(closures.values().map(|entry| &entry.0)).collect::<HashSet<_>>();
     for ((_, _), (_, _, span)) in closures {
         let Some((callee, captures)) = body.checked_lexical_descriptor(*span) else { return false; };
-        if !super::checker_flow::selected_callable::closed_read_only_body(callee)
+        if !(super::checker_flow::selected_callable::closed_read_only_body(callee)
+                || super::checker_flow::selected_callable::closed_lexical_capture_writes(callee,captures))
             || captures.iter().any(|cell| !is_integer_type(&cell.ty))
         { return false; }
     }

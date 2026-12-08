@@ -8924,6 +8924,11 @@ pub(crate) struct PreparedCaptureCell {
     uses: BTreeSet<CaptureUse>,
 }
 
+#[cfg(feature = "internal-checker")]
+impl PreparedCaptureCell {
+    pub(super) fn replaced_by_body(&self)->bool { self.uses.contains(&CaptureUse::Replace) }
+}
+
 #[cfg(test)]
 impl PreparedCaptureCell {
     pub(crate) fn frame_fixture(

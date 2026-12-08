@@ -98,10 +98,16 @@ pub(super) fn exact_lexical_result<'a>(
     for original in &path.0 {
         let Value::Lexical(span) = selection(caller, original, site)? else { return None; };
         let (body, captures) = caller.checked_lexical_descriptor(*span)?;
-        if !closed_read_only_body(body)
+        let writes=closed_lexical_capture_writes(body,captures);
+        if (!writes && !closed_read_only_body(body))
             || !body.boundary.parameters.iter().map(|formal| &formal.ty).eq(signature.parameters.iter())
             || !matches!(body.boundary.results.as_slice(), [out] if &out.ty == result_ty)
         { return None; }
+        if writes {
+            let returned=super::projected_closure::project_result(caller,body,captures,roots,original,site,true)?;
+            output_rows.extend(returned.0);
+            continue;
+        }
         let entry = IntegerInputs(vec![original.clone()]);
         let concrete = (|| {
             let arguments = signature.parameters.iter().enumerate().map(|(i, ty)| {
@@ -119,7 +125,7 @@ pub(super) fn exact_lexical_result<'a>(
             Some((arguments, values))
         })();
         let Some((exact, values)) = concrete else {
-            let returned = super::projected_closure::read_only_result(caller, body, captures, roots, original, site)?;
+            let returned = super::projected_closure::project_result(caller, body, captures, roots, original, site,false)?;
             output_rows.extend(returned.0);
             continue;
         };
@@ -145,6 +151,29 @@ pub(super) fn exact_lexical_result<'a>(
     roots.add(receiver, result_ty);
     path.0 = output_rows;
     Some(true)
+}
+
+/// Admit only original typed scalar capture places. A borrowing or opaque
+/// effect is not treated as an ordinary lexical assignment.
+pub(in crate::scalar) fn closed_lexical_capture_writes(
+    body:&FunctionCallSites,captures:&[crate::scalar::reference::PreparedCaptureCell],
+)->bool {
+    !body.assignments.is_empty()
+        && captures.iter().any(|cell|cell.replaced_by_body())
+        && body.structure.checker_directives.is_empty()
+        && !body.structure.has_ordinary_contextual_places()
+        && !body.structure.checker_has_bool_contextual_declaration
+        && body.contextual_formal().is_none() && body.arms.is_empty()
+        && body.call_occurrences.is_empty() && body.callable_escapes.is_empty()
+        && body.allocation_length_calls.is_empty() && body.structure.module_storage_uses.is_empty()
+        && body.structure.blocks.iter().all(|block| !block.unsafe_context)
+        && body.boundary.parameters.iter().all(|formal|is_integer_type(&formal.ty))
+        && matches!(body.boundary.results.as_slice(),[result] if is_integer_type(&result.ty))
+        && body.assignments.keys().all(|&(block,item)| {
+            checked_scalar_assignment(body,crate::scalar::control::BlockPosition {block,item})
+                .is_some_and(|(binding,ty,_,_)|captures.iter().any(|capture|
+                    capture.replaced_by_body() && &capture.identity==binding && &capture.ty==ty && is_integer_type(ty)))
+        })
 }
 
 pub(in crate::scalar) fn closed_read_only_body(body: &FunctionCallSites) -> bool {
