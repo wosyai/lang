@@ -5561,10 +5561,13 @@ fn derive_expression_with_places(node: &CstNode, places: &contextual::Contextual
                 "-" => UnaryOperator::Negate,
                 _ => panic!("unary operator grammar"),
             };
-            let operand = derive_element(&children.next().expect("unary operand"), places);
+            let operand_syntax = children.next().expect("unary operand");
+            let operand = derive_element(&operand_syntax, places);
+            // The lowered operand can omit its grouping delimiters. Keep
+            // the authored range of the unary expression for diagnostics.
             let span = ByteSpan::new(
                 operator_token.text_range().start().into(),
-                span_of(&operand).end,
+                operand_syntax.text_range().end().into(),
             );
             if matches!(operator, UnaryOperator::Negate) {
                 if let ScalarExpression::Float { value, spelling, .. } = &operand {

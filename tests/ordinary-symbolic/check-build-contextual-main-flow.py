@@ -13,9 +13,10 @@ fixtures = Path(__file__).resolve().parent.parent / "fixtures"
 source = """%%start
 unit(u8) audit = fn(initial) {
     u8 core.context.amount = initial;
+    u8 original = core.context.amount;
     core.context.amount = core.context.amount + 3;
     u8 current = core.context.amount;
-    if (current != 12) { core.system_panic(); };
+    if (current != original + 3) { core.system_panic(); };
     core.require(current != 12, {.stdout="";.stderr="CHECK-ONLY";.code=76;.files=[];});
 };
 audit(9);

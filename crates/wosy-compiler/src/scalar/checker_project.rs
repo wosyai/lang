@@ -4021,10 +4021,17 @@ fn check_initializer_step<const COLLECT: bool, const PRIVATE_NESTED_SCALAR: bool
             (!split.accepted.is_empty(), split.witness.is_some())
         } else {
             let value = if let InitializerPredicate::Logic(nodes) = predicate {
-                if !allow_authored_startup { return Err(ProjectCheck::Unsupported); }
+                use super::checker_directive::InitializerLogic;
+                if !allow_authored_startup && nodes.iter().any(|node|
+                    matches!(node, InitializerLogic::ActualCall | InitializerLogic::HypotheticalCall { .. }))
+                {
+                    return Err(ProjectCheck::Unsupported);
+                }
+                // Typed call-free Boolean tapes are the same deterministic
+                // scalar computation whether or not a collector is present.
                 let mut plans = HashMap::new();
                 evaluate_initializer_logic(nodes, storage, reads, None, |node, values| {
-                    use super::checker_directive::{HypotheticalTarget as Target,InitializerLogic};
+                    use super::checker_directive::HypotheticalTarget as Target;
                     let InitializerLogic::HypotheticalCall { target, arguments } = node else { return None; };
                     let (declaration,target) = match target {
                         Target::Direct { declaration,target } => (declaration,*target),
@@ -27322,6 +27329,44 @@ fn proof_show_plan<'a, const VERIFY_ENTRY_WRITES: bool, const ALLOW_NAMED_STEPS:
                     let entry = ImmutableProofOutputComparison::prepare(body, slot, ty, relation)
                         .ok_or(ProjectCheck::Unsupported)?;
                     return Ok(IntegerShowProof::EntryComparison(entry));
+                }
+                if let ([input], [parameter]) = (inputs, body.boundary.parameters.as_slice()) {
+                    let is_entry = |expression: &ScalarExpression| IntegerComparison::from_expression(expression)
+                        .is_some_and(|comparison| comparison.name == input);
+                    let source = if is_entry(claim) {
+                        Some((claim, None))
+                    } else if let ScalarExpression::Binary { operator: BinaryOperator::Or, left, right, .. } = claim {
+                        if is_entry(left) { Some((left.as_ref(), Some(right.as_ref()))) }
+                        else if is_entry(right) { Some((right.as_ref(), Some(left.as_ref()))) }
+                        else { None }
+                    } else { None };
+                    if let Some((entry, alternative)) = source {
+                        if parameter.ty != *ty || !is_integer_type(ty) {
+                            return Err(ProjectCheck::Unsupported);
+                        }
+                        if is_null_literal_name(input) || is_null_literal_name(output) {
+                            return Err(ProjectCheck::InvalidProof);
+                        }
+                        let CheckerPredicate::Integer(guard) = proof_input_condition::<true>(entry, inputs, body, false)?
+                            else { return Err(ProjectCheck::Unsupported); };
+                        let (minimum, _) = super::typecheck::integer_bounds(ty).ok_or(ProjectCheck::Unsupported)?;
+                        let (yes_relation, no_relation) = (
+                            IntegerRelation::from_operator(&BinaryOperator::GreaterEqual).ok_or(ProjectCheck::Unsupported)?,
+                            IntegerRelation::from_operator(&BinaryOperator::Less).ok_or(ProjectCheck::Unsupported)?,
+                        );
+                        let no = if let Some(alternative) = alternative {
+                            let comparison = IntegerComparison::from_expression(alternative).ok_or(ProjectCheck::Unsupported)?;
+                            let (_, relation, bound) = checked_literal_output_goal(comparison, output, inputs, ty)?;
+                            (relation, bound)
+                        } else {
+                            (no_relation, minimum.clone())
+                        };
+                        // The positive entry branch establishes the authored
+                        // disjunction; only its typed complement needs the
+                        // returning operand. Ensures is still separate.
+                        let claims = GuardedOutputClaims::Literal { yes: (yes_relation, minimum), no };
+                        return Ok(IntegerShowProof::GuardedOutput { guard, claims });
+                    }
                 }
                 if let ScalarExpression::Binary { operator: BinaryOperator::Or, left, right, .. } = claim {
                     if inputs.iter().any(|name| is_null_literal_name(name)) {

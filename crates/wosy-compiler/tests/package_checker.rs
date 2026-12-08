@@ -160,7 +160,8 @@ fn internal_checker_keeps_pass_invalid_unsupported_and_no_checks_distinct() {
         check(&format!("unit() unused = fn {{ if (false) {{ core.require(false, {OUTPUT}); }}; }};")),
         ScalarCheckerOutcome::NoChecks,
     );
-    assert_eq!(check(&format!("core.require(!(true), {OUTPUT});")), ScalarCheckerOutcome::Unsupported);
+    assert!(matches!(check(&format!("core.require(!(true), {OUTPUT});")),
+        ScalarCheckerOutcome::Failed(failure) if failure.operation == ScalarCheckerOperation::Require && failure.code == num_bigint::BigInt::from(23)));
     let narrowed = check(&format!("unit(u8) selected = fn(value) {{ core.narrow(value > 7, {OUTPUT}); }}; selected(7);"));
     assert!(matches!(narrowed, ScalarCheckerOutcome::Failed(failure) if failure.operation == ScalarCheckerOperation::Narrow));
 }
@@ -358,9 +359,10 @@ fn direct_initializer_failure_across_namespace_dispatch_keeps_its_own_source() {
 
 
 #[test]
-fn main_initializer_compares_only_canonical_typed_integer_literals() {
+fn main_initializer_compares_canonical_typed_integer_expressions() {
     for condition in [
         "2 == 2", "-3 != -2", "-2147483648 < -1", "4 <= 4", "7 > 6", "2147483647 >= 0",
+        "1 + 1 == 2", "!(2 < 1)",
     ] {
         assert_eq!(
             check_scoped(&format!("core.require({condition}, {OUTPUT});"), ScalarCheckerScope::MainFlowOnly),
@@ -368,7 +370,7 @@ fn main_initializer_compares_only_canonical_typed_integer_literals() {
             "true condition {condition}",
         );
     }
-    for condition in ["-3 == 4", "2 != 2", "7 < 6", "4 <= 3", "-9 > -8", "6 >= 7"] {
+    for condition in ["-3 == 4", "2 != 2", "7 < 6", "4 <= 3", "-9 > -8", "6 >= 7", "1 + 1 == 3", "!(1 < 2)"] {
         let text = format!("core.narrow({condition}, {OUTPUT});");
         let ScalarCheckerOutcome::Failed(failure) = check(&text) else {
             panic!("expected first failure for {condition}");
@@ -377,7 +379,7 @@ fn main_initializer_compares_only_canonical_typed_integer_literals() {
         let canonical = format!("%%start\n{text}\n%%end");
         assert_eq!(&canonical[failure.condition.start as usize..failure.condition.end as usize], condition);
     }
-    for condition in ["1 + 1 == 2", "1.0 < 2.0", "!(1 < 2)"] {
+    for condition in ["1.0 < 2.0"] {
         match check(&format!("core.require({condition}, {OUTPUT});")) {
             ScalarCheckerOutcome::Unsupported => (),
             ScalarCheckerOutcome::Invalid(diagnostics) => {
@@ -618,7 +620,7 @@ fn explicit_unused_module_proof_where_filters_typed_entry_only() {
 }
 
 #[test]
-fn reached_initializer_cycles_and_depth_fail_closed_when_there_are_obligations() {
+fn reached_initializer_cycles_remain_fail_closed_and_finite_calls_have_no_depth_cutoff() {
     assert_eq!(
         check("unit() cycle = fn { cycle(); }; cycle();"),
         ScalarCheckerOutcome::NoChecks,
@@ -627,16 +629,20 @@ fn reached_initializer_cycles_and_depth_fail_closed_when_there_are_obligations()
         check(&format!("unit() cycle = fn {{ core.require(true, {OUTPUT}); cycle(); }}; cycle();")),
         ScalarCheckerOutcome::Unsupported,
     );
-    let chain = |count| {
-        let mut text = format!("unit() f0 = fn {{ core.require(true, {OUTPUT}); }};");
+    let chain = |count, proposition: bool| {
+        let mut text = format!("unit() f0 = fn {{ core.require({proposition}, {OUTPUT}); }};");
         for index in 1..count {
             text.push_str(&format!("\nunit() f{index} = fn {{ f{}(); }};", index - 1));
         }
         text.push_str(&format!("\nf{}();", count - 1));
         text
     };
-    assert_eq!(check(&chain(64)), ScalarCheckerOutcome::Passed);
-    assert_eq!(check(&chain(65)), ScalarCheckerOutcome::Unsupported);
+    // checker-model: finite paths do not have a semantic call depth limit.
+    for depth in [64, 65, 128, 256] {
+        assert_eq!(check(&chain(depth, true)), ScalarCheckerOutcome::Passed, "depth {depth}");
+        assert!(matches!(check(&chain(depth, false)), ScalarCheckerOutcome::Failed(failure)
+            if failure.operation == ScalarCheckerOperation::Require), "depth {depth}");
+    }
 }
 
 #[test]
@@ -966,11 +972,13 @@ fn named_proof_show_disjunction_checks_the_entire_return_domain() {
     }
     assert_eq!(check("echo", "input != 0", "out < 0", nonzero, ""), ScalarModuleProofOutcome::Refuted);
     assert_eq!(check("echo", "false", "out <= 32767", nonzero, ""), ScalarModuleProofOutcome::NoApplicableInputs);
-    assert_eq!(check("echo", "input != 0", "out <= 32767", "input < 0 || out > 0", ""), ScalarModuleProofOutcome::Unsupported);
+    assert_eq!(check("echo", "input != 0", "out <= 32767", "input < 0 || out > 0", ""), ScalarModuleProofOutcome::Proved);
     assert!(matches!(check("echo", "input != 0", "out <= 32767", "out < 0 || out > 32768", ""),
         ScalarModuleProofOutcome::Invalid(_)));
     assert_eq!(check("echo", "input != 0", "out <= 32767", nonzero, "i16 live = echo(7);"),
-        ScalarModuleProofOutcome::Unsupported);
+        ScalarModuleProofOutcome::Proved);
+    assert_eq!(check("echo", "input != 0", "out <= 32767", nonzero, "i16 live = echo(0);"),
+        ScalarModuleProofOutcome::NoApplicableInputs);
 }
 
 #[test]
@@ -1001,9 +1009,10 @@ fn named_proof_show_relation_checks_the_typed_bound_without_replacing_ensures() 
     assert_eq!(check("input != 0", "out != 0", "out != 0", ""), ScalarModuleProofOutcome::Proved);
     assert_eq!(check("input == 5", "out < 5", "out <= 5", ""), ScalarModuleProofOutcome::Refuted);
     assert_eq!(check("false", "out >= 5", "out <= 5", ""), ScalarModuleProofOutcome::NoApplicableInputs);
-    assert_eq!(check("input == 5", "out >= 5", "input <= 5", ""), ScalarModuleProofOutcome::Unsupported);
+    assert_eq!(check("input == 5", "out >= 5", "input <= 5", ""), ScalarModuleProofOutcome::Proved);
     assert!(matches!(check("input == 5", "out >= 5", "out < 32768", ""), ScalarModuleProofOutcome::Invalid(_)));
-    assert_eq!(check("input == 5", "out >= 5", "out <= 5", "i16 actual = echo(5);"), ScalarModuleProofOutcome::Unsupported);
+    assert_eq!(check("input == 5", "out >= 5", "out <= 5", "i16 actual = echo(5);"), ScalarModuleProofOutcome::Proved);
+    assert_eq!(check("input == 5", "out >= 5", "out < 5", "i16 actual = echo(5);"), ScalarModuleProofOutcome::Refuted);
 }
 
 #[test]
@@ -1081,7 +1090,7 @@ fn named_proof_show_old_checks_immutable_entry_and_independent_output_bound() {
     assert_eq!(check("changed", "original <= 7", "out <= 7", compare, ""), ScalarModuleProofOutcome::Unsupported);
     assert_eq!(check("width", "original <= 7", "out <= 7", "out >= core.old(tag)", ""), ScalarModuleProofOutcome::Unsupported);
     assert!(matches!(check("echo", "true", "out <= 7", "out >= core.old(null)", ""), ScalarModuleProofOutcome::Invalid(_)));
-    assert_eq!(check("echo", "original <= 7", "out <= 7", compare, "i16 live = echo(0, 7);"), ScalarModuleProofOutcome::Unsupported);
+    assert_eq!(check("echo", "original <= 7", "out <= 7", compare, "i16 live = echo(0, 7);"), ScalarModuleProofOutcome::Proved);
 }
 
 #[test]
@@ -2577,7 +2586,7 @@ fn unused_module_proof_old_uses_only_immutable_entry_authority() {
     };
     assert_eq!(check("echo", "out == core.old(original)", "true"), ScalarModuleProofOutcome::Proved);
     assert_eq!(check("echo", "out < core.old(original)", "true"), ScalarModuleProofOutcome::Refuted);
-    assert_eq!(check("echo", "out == core.old(tag)", "true"), ScalarModuleProofOutcome::Unsupported);
+    assert_eq!(check("echo", "out == core.old(tag)", "true"), ScalarModuleProofOutcome::Refuted);
     assert_eq!(check("constant", "out > core.old(original)", "original < 7"), ScalarModuleProofOutcome::Proved);
     assert_eq!(check("constant", "out > core.old(original)", "original <= 7"), ScalarModuleProofOutcome::Refuted);
     assert_eq!(check("constant", "out > core.old(original)", "original == 7"), ScalarModuleProofOutcome::Refuted);
@@ -2585,7 +2594,7 @@ fn unused_module_proof_old_uses_only_immutable_entry_authority() {
         ScalarModuleProofOutcome::NoApplicableInputs);
     assert_eq!(check("changed", "out == core.old(original)", "true"), ScalarModuleProofOutcome::Unsupported);
     for target in ["literal_then_other", "other_then_literal"] {
-        assert_eq!(check(target, "out > core.old(original)", "original == 7"), ScalarModuleProofOutcome::Unsupported);
+        assert_eq!(check(target, "out > core.old(original)", "original == 7"), ScalarModuleProofOutcome::Refuted);
     }
 }
 
@@ -2909,8 +2918,8 @@ fn named_proof_where_disjunction_admits_the_exact_domain_in_actual_and_unused_co
     assert_eq!(check(guard, goal, "i16 a = echo(-4); i16 b = echo(0); i16 c = echo(4);", ""), ScalarModuleProofOutcome::Proved);
     assert_eq!(check(guard, "out < 4", "i16 a = echo(0); i16 b = echo(4);", ""), ScalarModuleProofOutcome::Refuted);
     assert_eq!(check("(input < -2 || input > 2) && input == 0", goal, "", ""), ScalarModuleProofOutcome::NoApplicableInputs);
-    assert_eq!(check("input == -3 || true", goal, "", ""), ScalarModuleProofOutcome::Unsupported);
-    assert_eq!(check("input == -3 || input == 3 || input == 4", goal, "", ""), ScalarModuleProofOutcome::Unsupported);
+    assert_eq!(check("input == -3 || true", goal, "", ""), ScalarModuleProofOutcome::Refuted);
+    assert_eq!(check("input == -3 || input == 3 || input == 4", goal, "", ""), ScalarModuleProofOutcome::Proved);
     assert!(matches!(check("input < 0 || input == 32768", goal, "", ""), ScalarModuleProofOutcome::Invalid(_)));
     assert_eq!(check(guard, "out <= 4", "", "core.show(out == 0);"), ScalarModuleProofOutcome::Unsupported);
 }
@@ -3198,7 +3207,7 @@ fn named_repeated_forall_combines_independent_exact_domains_without_cross_binder
     assert_eq!(check(domains, "lower <= upper && out < upper", "true", ""), Unsupported);
     assert_eq!(check(domains, "out < upper && out != 0", "true", ""), Unsupported);
     assert!(matches!(check("forall (i16 k where k >= 0) forall (i16 k where k <= 1)", "out >= k && out <= k", "true", ""), Invalid(_)));
-    assert_eq!(check("forall (i16 lower where false) forall (i16 upper where upper >= 8)", bounded, "true", ""), Unsupported);
+    assert_eq!(check("forall (i16 lower where false) forall (i16 upper where upper >= 8)", bounded, "true", ""), Proved);
     assert!(matches!(check("forall (i16 lower where false) forall (i16 upper where upper <= 32768)", bounded, "true", ""), Invalid(_)));
     assert_eq!(check("forall (u16 lower) forall (i16 upper)", bounded, "true", ""), Unsupported);
 }
@@ -3222,7 +3231,7 @@ fn named_repeated_forall_folds_exact_equality_and_multiple_forbidden_domains() {
             vec![identity.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
         )
     };
-    use ScalarModuleProofOutcome::{Invalid, NoApplicableInputs, Proved, Refuted, Unsupported};
+    use ScalarModuleProofOutcome::{Invalid, NoApplicableInputs, Proved, Refuted};
     let union = "forall (i16 a where a >= -8 && a <= -6 && a != -7) forall (i16 b where b >= -6 && b <= -4 && b != -5)";
     let goal = "out != a && out != b && out >= -9 && out != -9";
     assert_eq!(check(union, goal, "input >= -7 && input <= -5 && input != -6", ""), Proved);
@@ -3240,7 +3249,7 @@ fn named_repeated_forall_folds_exact_equality_and_multiple_forbidden_domains() {
     assert_eq!(check(union, "out <= a && out != a && out != b", "input == -8", ""), Refuted);
     assert_eq!(check(union, "out == a && out != b", "false", ""), NoApplicableInputs);
     assert_eq!(check("forall (i16 a where a >= -8) forall (i16 b where false)",
-        "out == a && out != b", "true", ""), Unsupported);
+        "out == a && out != b", "true", ""), Proved);
     assert!(matches!(check("forall (i16 a where a >= -8) forall (i16 b where b <= 32768)",
         "out == a && out != b", "true", ""), Invalid(_)));
 }
@@ -3358,7 +3367,7 @@ fn named_dependent_existential_witness_checks_each_universal_candidate_exactly()
     assert_eq!(check(domain, too_small, "out < k", "i", "input <= -9", ""), Unsupported);
     assert_eq!(check(domain, too_small, "out < k", "i", "false", "i16 a = echo(-9);"), NoApplicableInputs);
     assert_eq!(check(domain, matching, "out < k", "input", "input <= -9", ""), Unsupported);
-    assert_eq!(check("forall (i16 i where false)", matching, "out < k", "i", "true", ""), Unsupported);
+    assert_eq!(check("forall (i16 i where false)", matching, "out < k", "i", "true", ""), Proved);
     assert!(matches!(check("forall (i16 i where false)", "i16 k where k <= 32768", "out < k", "i", "true", ""), Invalid(_)));
     assert!(matches!(check(domain, "i16 i", "out < i", "i", "true", ""), Invalid(_)));
     assert_eq!(check(domain, "u16 k", "out < k", "i", "true", ""), Unsupported);
@@ -3392,7 +3401,7 @@ fn named_dependent_existential_witness_checks_each_universal_candidate_exactly()
     assert_eq!(check(&repeated, matching, "out != i && out < j", "i", "input == -7", ""), Unsupported);
     assert_eq!(check(&repeated, matching, "out != k && j < k", "i", "input == -7", ""), Unsupported);
     assert_eq!(check(&repeated, matching, joint, "input", "input == -7", ""), Unsupported);
-    assert_eq!(check(&format!("{domain} forall (i16 j where false)"), matching, joint, "i", "input == -7", ""), Unsupported);
+    assert_eq!(check(&format!("{domain} forall (i16 j where false)"), matching, joint, "i", "input == -7", ""), Proved);
     assert!(matches!(check(&repeated, "i16 j", "out != j && out < i", "i", "input == -7", ""), Invalid(_)));
     assert!(matches!(check(&format!("{repeated} forall (i16 i)"), matching, joint, "i", "input == -7", ""), Invalid(_)));
     assert!(matches!(check(&format!("{repeated} forall (i16 z where z <= 32768)"), too_small,

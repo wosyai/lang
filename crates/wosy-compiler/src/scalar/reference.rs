@@ -11835,6 +11835,21 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             } else if let Some(comparison) = self.ordinary_integer_comparison(expression, names, Some(ordinal), false) {
                 self.structure.checker_ordinary_integer_comparisons.insert(ordinal, comparison);
             }
+            if self.structure.has_ordinary_contextual_places() {
+                // Preserve the emitted operand syntax and checked widths.
+                // Local arithmetic inside a condition is not a new binding.
+                if let (ScalarExpression::Binary { left, right, .. }, Some(&(lhs, ref operator, rhs))) =
+                    (expression, self.structure.prepared_range_binary.get(&ordinal))
+                {
+                    if super::symbolic_integer::IntegerRelation::from_operator(operator).is_some() {
+                        for (operand, node) in [(lhs, left.as_ref()), (rhs, right.as_ref())] {
+                            if let Some(recipe) = self.exact_integer_value_recipe(operand, node) {
+                                self.structure.checker_exact_integer_values.insert(operand, recipe);
+                            }
+                        }
+                    }
+                }
+            }
         }
         #[cfg(feature = "internal-checker")]
         if checker_enabled && matches!(self.mode, WalkMode::Callable(_))

@@ -10328,6 +10328,47 @@ impl IntegerInputs {
         Some(Some(rows))
     }
 
+    fn exact_contextual_arithmetic_branch(
+        &self, calls: &FunctionCallSites, condition: OccurrenceOrdinal, roots: &mut IntegerRoots<'_>,
+    ) -> Option<Option<[Self; 2]>> {
+        let structure = &calls.structure;
+        if !roots.allow_ordinary_contextual_places
+            || structure.checker_ordinary_booleans.contains_key(&condition)
+            || structure.checker_ordinary_integer_comparisons.contains_key(&condition)
+            || structure.checker_branches.contains_key(&condition)
+        { return Some(None); }
+        let Some((left, operator, right)) = structure.prepared_range_binary.get(&condition) else {
+            return Some(None);
+        };
+        let Some(relation) = IntegerRelation::from_operator(operator) else { return Some(None); };
+        if ![left, right].iter().any(|site| structure.checker_exact_integer_values.contains_key(site)) {
+            return Some(None);
+        }
+        let ty = structure.checked_types.expressions.get(left)?;
+        if !is_integer_type(ty) || structure.checked_types.expressions.get(right) != Some(ty)
+            || structure.checked_types.expressions.get(&condition) != Some(&ScalarType::Bool)
+        { return None; }
+        let mut partition = [Self::default(), Self::default()];
+        for row in &self.0 {
+            let mut value = |site| {
+                if let Some(recipe) = structure.checker_exact_integer_values.get(&site) {
+                    return exact_row_integer_read(calls, roots, row, ty, recipe);
+                }
+                if let Some(literal) = scalar_call_literal(structure, site, ty, true) {
+                    return Some(literal.clone());
+                }
+                let PlainNameIdentity::Lexical(binding) = calls.prepared_plain_name(site)? else { return None; };
+                let (axis, declared) = roots.lookup(binding)?;
+                if declared != ty { return None; }
+                row.get(axis)?.singleton_value().cloned()
+            };
+            let left = value(*left)?;
+            let right = value(*right)?;
+            partition[usize::from(relation.accepts(left.cmp(&right)))].0.push(row.clone());
+        }
+        Some(Some(partition))
+    }
+
     fn ordinary_predicate_at(
         &self, structure: &OccurrenceStructure, condition: OccurrenceOrdinal, roots: &mut IntegerRoots<'_>,
         selected: [bool; 2],
@@ -12165,12 +12206,17 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     let observed_call_guard = evaluated_guard.0.is_some()
                         && structure.checker_ordinary_call_guards.contains_key(condition);
                     #[cfg(feature = "internal-checker")]
+                    let exact_arithmetic = path.exact_contextual_arithmetic_branch(calls, *condition, roots)?;
+                    #[cfg(feature = "internal-checker")]
+                    let arithmetic_recorded = exact_arithmetic.is_some();
+                    #[cfg(feature = "internal-checker")]
                     let exact_compound = path.exact_startup_compound_branch(calls,*condition,roots)?;
                     #[cfg(feature = "internal-checker")]
                     let compound_recorded = exact_compound.is_some();
                     #[cfg(feature = "internal-checker")]
                     let ordinary = {
-                        let comparison = if exact_compound.is_some() { exact_compound }
+                        let comparison = if exact_arithmetic.is_some() { exact_arithmetic }
+                        else if exact_compound.is_some() { exact_compound }
                         else if let Some(projected) = path.observed_boolean_guard(calls, *condition, roots)? {
                             Some(projected)
                         } else if let Some(projected) = path.observed_float_guard(calls, *condition, roots)? {
@@ -12220,7 +12266,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 || (roots.allow_exact_contextual_bool
                                     && exact_startup_contextual_boolean_atom(structure, *condition))
                                 || structure.checker_ordinary_integer_comparisons.contains_key(condition)
-                                || observed_call_guard || compound_recorded);
+                                || observed_call_guard || compound_recorded || arithmetic_recorded);
                         if evaluated_guard.1.is_some()
                             || !(ordinary_exact_guard || matches!(structure.checker_branches.get(condition),
                                 Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
@@ -17854,8 +17900,18 @@ fn exact_row_integer_value(
     calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, row: &IntegerRow, ty: &ScalarType,
     recipe: &[super::reference::CheckerExactIntegerStep],
 ) -> Option<BigInt> {
-    use super::reference::CheckerExactIntegerStep as Step;
     if row.affine.is_some() || row.entry.is_some() { return None; }
+    exact_row_integer_read(calls, roots, row, ty, recipe)
+}
+
+#[cfg(feature = "internal-checker")]
+fn exact_row_integer_read(
+    calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, row: &IntegerRow, ty: &ScalarType,
+    recipe: &[super::reference::CheckerExactIntegerStep],
+) -> Option<BigInt> {
+    use super::reference::CheckerExactIntegerStep as Step;
+    // Read current singleton cells only. Retained affine and entry evidence
+    // belongs to the unchanged path and is never rewritten by comparison.
     charge_call_work(roots.ordinary_local_work.get_or_insert(0), recipe.len())?;
     let (min, max) = super::typecheck::integer_bounds(ty)?;
     let mut stack: Vec<BigInt> = Vec::new();
