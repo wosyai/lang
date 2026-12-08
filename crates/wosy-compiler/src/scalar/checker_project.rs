@@ -10967,8 +10967,11 @@ pub(crate) fn derive_configured_scalar_proof_declarations_from_cst(canonical: &C
     }
     if contextual_proofs.is_empty() && ordinary_count == 0 {
         let mut definitions = Vec::new();
+        // A secondary module may consume a context whose type is only
+        // known at the project boundary. Keep the pending typed position
+        // for the graph; no local storage is supplied by extraction.
         let declarations = super::derive_scalar_declarations(
-            canonical, true, false, false, None, Some(&mut definitions), true,
+            canonical, true, true, false, None, Some(&mut definitions), true,
         );
         return ScalarProofDeclarations {
             declarations, definitions, contextual_proofs, configured_mixed_catalog: false, configured_contextual_root: false,
