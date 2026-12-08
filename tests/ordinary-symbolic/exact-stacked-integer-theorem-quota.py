@@ -35,7 +35,13 @@ def source(kind, refute, prior):
     prefix = 'core.require(false, {.stdout="";.stderr="PREFIX";.code=0;.files=[];});' if prior else ""
     leaf = "<" if refute else "<="
     taken = "300" if refute else "42"
-    if kind == "entry":
+    boolean = kind in ("bool-true", "bool-false")
+    tag_type = "bool" if boolean else "i8"
+    if boolean:
+        guard = "sel" if kind == "bool-true" else "!sel"
+        proof = f"proof keep for leaf(sel, before)->(out) where({guard}) ensures(out==core.old(before)) {{}}\n"
+        proof += f"proof bounded for wrapper(sel, before)->(out) where({guard}) ensures(out<=42) {{}}\n"
+    elif kind == "entry":
         proof = """
 proof keep for leaf(sel, before)->(out) where(sel>0) ensures(out==core.old(before)) {}
 proof bounded for wrapper(sel, before)->(out) where(sel>0) ensures(out<=42) {}
@@ -47,9 +53,17 @@ proof bounded for wrapper(sel, before)->(out) where(sel<=4 && before<=8) ensures
     branch = "42" if kind == "entry" else "before"
     otherwise = "if(before==300) {9} else {before}" if kind=="entry" else "7"
     calls = f"i16 ignored=wrapper(-1,300); i16 chosen=wrapper(1,{taken});" if kind=="entry" else "i16 chosen=wrapper(0,3);"
+    test = "tag" if boolean else "tag>0"
+    if boolean:
+        branch, otherwise = "42", "if(before==300) {9} else {before}"
+        if kind == "bool-true":
+            chosen = f"wrapper(true,{taken})"
+        else:
+            chosen = f"wrapper(false,{300 if refute else 9})"
+        calls = f"i16 chosen={chosen};"
     return f"""%%start
-i16(i8,i16) leaf=fn(tag,before) {{if(tag>0) {{{branch}}} else {{{otherwise}}}}};
-i16(i8,i16) wrapper=fn(tag,before) {{i16 r=leaf(tag,before);r}};
+i16({tag_type},i16) leaf=fn(tag,before) {{if({test}) {{{branch}}} else {{{otherwise}}}}};
+i16({tag_type},i16) wrapper=fn(tag,before) {{i16 r=leaf(tag,before);r}};
 {proof}
 {prefix}
 {calls}
@@ -59,7 +73,7 @@ i16(i8,i16) wrapper=fn(tag,before) {{i16 r=leaf(tag,before);r}};
 with tempfile.TemporaryDirectory(prefix="dev3-stacked-integer-theorem") as stage:
     count=0
     for target,kind,refute,prior in product(("native","wasm-wasip1"),
-            ("entry","bound"),(False,True),(False,True)):
+            ("entry","bound","bool-true","bool-false"),(False,True),(False,True)):
         root=Path(stage)/str(count)
         (root/"src").mkdir(parents=True)
         (root/"wosy.toml").write_text(manifest.format(output=target))

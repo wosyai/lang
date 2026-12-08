@@ -17580,9 +17580,16 @@ fn closed_startup_integer_chain_frame(body: &FunctionCallSites, owner: &SourceId
 
 #[cfg(feature = "internal-checker")]
 fn closed_integer_chain_arguments(body: &FunctionCallSites, owner: &SourceIdentity, same_source: bool) -> bool {
+    closed_scalar_integer_result_chain_arguments(body, owner, same_source)
+        && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
+}
+
+#[cfg(feature = "internal-checker")]
+fn closed_scalar_integer_result_chain_arguments(body: &FunctionCallSites, owner: &SourceIdentity, same_source: bool) -> bool {
     body.contextual_formal().is_none()
         && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
-        && body.boundary.parameters.iter().all(|parameter| is_integer_type(&parameter.ty))
+        && body.boundary.parameters.iter().all(|parameter|
+            parameter.ty == ScalarType::Bool || is_integer_type(&parameter.ty))
         && matches!(body.boundary.results.as_slice(), [output] if is_integer_type(&output.ty))
         && body.structure.checker_direct_targets.len() == body.call_occurrences.len()
         && body.call_occurrences.iter().all(|call|
@@ -20930,10 +20937,13 @@ fn run_private_named_after_startup(
         matches!(plan.typed.body.boundary.parameters.as_slice(),[_]|[_,_])
             && !plan.typed.body.structure.checker_integer_call_locals.is_empty())
         && plans.iter().all(|plan| is_integer_type(plan.typed.result_type)
-            && plan.typed.body.boundary.parameters.iter().all(|parameter|is_integer_type(&parameter.ty))
+            && plan.typed.body.boundary.parameters.iter().all(|parameter| parameter.ty == ScalarType::Bool || is_integer_type(&parameter.ty))
             && plan.typed.body.structure.checker_directives.is_empty()
             && plan.has_no_authored_steps() && plan.public_calling_citation().is_none()
-            && closed_startup_integer_chain_frame(plan.typed.body, root))
+            && plan.typed.body.checker_closed_calling_frame()
+            && plan.typed.body.structure.checker_ordinary_directive_calls.is_empty()
+            && witness_history_directives_mode(plan.typed.body, true, false, false)
+            && closed_scalar_integer_result_chain_arguments(plan.typed.body, root, true))
         // Standalone symbolic consumers need the verified return-partition
         // plan below, not just the exact observer for reached initializer calls.
         && package_obligation_roots(&owner.prepared, ScalarCheckerScope::CurrentPackage, startup_count, root)?.1.is_empty();
