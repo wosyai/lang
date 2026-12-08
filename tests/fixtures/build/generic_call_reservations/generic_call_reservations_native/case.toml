@@ -945,3 +945,18 @@ exit = 0
 source = "../runtime-array-assignment-retires-overwritten-owner.w"
 command = ["wosy", "run", "app"]
 exit = 0
+
+[[steps]]
+source = "../ordered-match-prefix-executes-discarded-result.w"
+command = ["wosy", "parse", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-match-prefix-executes-discarded-result.w"
+command = ["wosy", "build", "app"]
+exit = 0
+
+[[steps]]
+source = "../ordered-match-prefix-executes-discarded-result.w"
+command = ["wosy", "run", "app"]
+exit = 0
