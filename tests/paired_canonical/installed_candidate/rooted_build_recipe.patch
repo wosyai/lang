@@ -971,10 +971,10 @@ index 0000000..929763e
 +}
 diff --git a/crates/wosy-cli/src/artifact_reuse/signer.rs b/crates/wosy-cli/src/artifact_reuse/signer.rs
 new file mode 100644
-index 0000000..18b659f
+index 0000000..f1e6ce4
 --- /dev/null
 +++ b/crates/wosy-cli/src/artifact_reuse/signer.rs
-@@ -0,0 +1,1208 @@
+@@ -0,0 +1,1239 @@
 +//! Compare before accepting a signed dependency artifact. Authorization
 +//! comes only from the verified locked Git revision, not the candidate.
 +use std::collections::BTreeMap;
@@ -2039,6 +2039,37 @@ index 0000000..18b659f
 +        assert!(recovered.selected_source(&relative, &mut 1).is_err());
 +        assert!(std::fs::read_to_string(consumer_b.join("deps/leaf/src/leaf.w")).unwrap().contains("value = 5"));
 +        drop(recovered);
++        // A second empty SurrealKV store encounters the patch first. It
++        // must independently recover the same immutable base, never change
++        // live source, then serve the pristine CST to another checkout.
++        runtime.block_on(async {
++            let cold = std::sync::Arc::new(wosy_daemon::SourceStore::open(&root.join("patch-first"), 1 << 20).unwrap());
++            cold.publish(patched.root, &replay.source.delta).await.unwrap();
++            let worker = wosy_daemon::SourceStorageWorker::new(cold.clone(), runtime.handle().clone(), one, one, one).unwrap();
++            let lease = worker.open_build_diagnostics(patched_selection.clone(), std::time::Duration::from_secs(10))
++                .await.unwrap().unwrap();
++            let limits = wosy_daemon::BaseCstAdmissionLimits {
++                records: 100_000, record_bytes: 16 << 20, graph_edges: 100_000,
++                expanded_record_bytes: 16 << 20, cst_occurrences: 100_000, cst_depth: 1024,
++                authored_bytes: 1 << 20,
++            };
++            let policy = wosy_protocol::ParserPolicy { categories: Vec::new(), schema: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()) };
++            assert!(!cold.has_verified_installed_package(overlay.locked(), policy.id()).unwrap());
++            lease.seed_package_bases_with_compiler(&consumer_b, limits,
++                Some(crate::source_preparation::pack_restored_git_member)).await.unwrap();
++            assert!(cold.has_verified_installed_package(overlay.locked(), policy.id()).unwrap());
++            let original_checkout = wosy_project::packages::capture_installed_git_inventory(&consumer, "leaf").unwrap().unwrap();
++            let found = wosy_syntax::SourceIdentity::new(original_checkout.checkout_path().to_str().unwrap().into(),
++                "leaf".into(), "src/leaf.w".into(), wosy_protocol::NodeId(revision).hex());
++            let file = cold.retained_installed_package_file(&original_checkout, &found, &policy).unwrap().unwrap();
++            assert_eq!(file.cst.root.text().to_string(), original);
++            assert!(std::fs::read_to_string(consumer_b.join("deps/leaf/src/leaf.w")).unwrap().contains("value = 5"));
++            let held = lease.retain_installed_package_overlay(&overlay, limits).await.unwrap().unwrap();
++            assert!(held.changed.contains_key(&relative));
++            drop(lease);
++            drop(worker);
++            std::sync::Arc::into_inner(cold).unwrap_or_else(|| panic!("patched-first fixture leaked a source owner")).close().await.unwrap();
++        });
 +        runtime.block_on(async {
 +            let worker = wosy_daemon::SourceStorageWorker::new(graph.clone(), runtime.handle().clone(), one, one, one).unwrap();
 +            let lease = worker.open_build_diagnostics(patched_selection, std::time::Duration::from_secs(10)).await.unwrap().unwrap();
@@ -11076,10 +11107,10 @@ index 6f302a6..715cabf 100644
                  ObservationError::Source(message) => message,
                  ObservationError::LiveRead(_) | ObservationError::Changed =>
 diff --git a/crates/wosy-cli/src/source_preparation.rs b/crates/wosy-cli/src/source_preparation.rs
-index 264d2e9..8140b73 100644
+index 264d2e9..24e7990 100644
 --- a/crates/wosy-cli/src/source_preparation.rs
 +++ b/crates/wosy-cli/src/source_preparation.rs
-@@ -117,11 +117,41 @@ fn parse_file(
+@@ -117,11 +117,57 @@ fn parse_file(
          Some(checked) => checked,
          None => imports_from_cst(&result.canonical_cst().root)?,
      };
@@ -11122,10 +11153,26 @@ index 264d2e9..8140b73 100644
 +    let mut delta = Delta::default();
 +    let file = pack_file(metadata, &cst.root, comments, &mut delta);
 +    Ok((file.file, delta))
++}
++
++/// Canonical parser adapter for a selected verified pristine Git member.
++#[doc(hidden)]
++pub fn pack_restored_git_member(
++    file: &wosy_project::SourceIdentity, policy: &wosy_protocol::ParserPolicy, source: String, revision: [u8; 32],
++) -> Result<(NodeId, Delta), String> {
++    if blake3::hash(source.as_bytes()).as_bytes() != &revision {
++        return Err("restored Git member bytes changed before parsing".into());
++    }
++    let identity = wosy_syntax::SourceIdentity::new(file.project.clone(), file.package.clone(),
++        file.path.as_path().to_str().ok_or("restored Git member path is not UTF-8")?.into(), NodeId(revision).hex());
++    let parsed = wosy_syntax::parse_with_snapshot(identity, source, &policy.categories);
++    let result = parsed.result();
++    if !result.is_valid() { return Err("selected verified pristine Git member does not parse".into()); }
++    pack_authenticated_authored_file(file, policy, &result.canonical_cst(), &result.comments)
  }
 
  /// The compiler's resolved module graph has already established reachability,
-@@ -215,7 +245,7 @@ impl WatchSelection<'_> {
+@@ -215,7 +261,7 @@ impl WatchSelection<'_> {
                  ComptimeInputKind::Closed => {
                      let profile = input.selected_profile.as_ref().expect("observed selected profile");
                      derive_closed_comptime_fragment(fresh, self.id, input.layout, |name| {
@@ -11134,7 +11181,7 @@ index 264d2e9..8140b73 100644
                      }).map(ObservedComptimePlan::Closed)
                  }
                  ComptimeInputKind::Forwarded => derive_forwarded_pair_startup_comptime_plan(fresh, self.id, input.layout)
-@@ -260,7 +290,7 @@ pub fn prepare_comptime_watches(
+@@ -260,7 +306,7 @@ pub fn prepare_comptime_watches(
      root: &Path, target: &str, profile: &str, owner: &str, id: &str, limits: ComptimeWatchLimits,
  ) -> Result<(PreparedSources, PreparedComptimeWatches), String> {
      let selected = WatchSelection { profile, owner: Some(owner), id, limits, site: None, input: None };
@@ -11143,7 +11190,7 @@ index 264d2e9..8140b73 100644
          Ok((prepared, _, _, Some(ComptimeAttachment::Watches(watches)))) => Ok((prepared, watches)),
          Ok(_) => unreachable!("successful selection produces watch observation"),
          Err(ObservationError::Source(error)) => Err(error),
-@@ -282,7 +312,7 @@ pub fn prepare_closed_comptime_input_facts(
+@@ -282,7 +328,7 @@ pub fn prepare_closed_comptime_input_facts(
              selected_profile: None, observed: None,
          }),
      };
@@ -11152,7 +11199,7 @@ index 264d2e9..8140b73 100644
          Ok((prepared, _, _, Some(ComptimeAttachment::Closed(facts)))) => Ok((prepared, facts)),
          Ok(_) => unreachable!("successful attachment produces closed input facts"),
          Err(ObservationError::Source(error)) => Err(error),
-@@ -328,7 +358,7 @@ fn prepare_startup_comptime_inputs(
+@@ -328,7 +374,7 @@ fn prepare_startup_comptime_inputs(
              kind, layout: scope.evaluator_layout, ir_limit: scope.max_ir_bytes, selected_profile: None, observed: None,
          }),
      };
@@ -11161,7 +11208,7 @@ index 264d2e9..8140b73 100644
          Ok((prepared, _, _, Some(facts))) => Ok((prepared, facts)),
          Ok(_) => unreachable!("successful startup observation produces input facts"),
          Err(ObservationError::Source(error)) => Err(error),
-@@ -340,7 +370,33 @@ fn prepare_startup_comptime_inputs(
+@@ -340,7 +386,33 @@ fn prepare_startup_comptime_inputs(
  pub(crate) fn prepare_with_files(
      root: &Path, target: Option<&str>, base: Option<&Files>,
  ) -> Result<(PreparedSources, Files), String> {
@@ -11196,7 +11243,7 @@ index 264d2e9..8140b73 100644
          Ok((prepared, files, _, _)) => Ok((prepared, files)),
          Err(ObservationError::Source(error)) => Err(error),
          Err(ObservationError::LiveRead(_)) => unreachable!("fresh preparation uses the ordinary reader"),
-@@ -358,7 +414,7 @@ pub(crate) fn verify_live_source(
+@@ -358,7 +430,7 @@ pub(crate) fn verify_live_source(
      root: &Path, target: &str, base: &Files, selected: NodeId, reader: LiveSourceReader,
      observe_builder: bool,
  ) -> Result<Option<LiveSourceVerification>, Box<dyn std::error::Error + Send + Sync>> {
@@ -11205,7 +11252,7 @@ index 264d2e9..8140b73 100644
          Ok((observed, _, builder, _)) if observed.root == selected => Ok(Some(LiveSourceVerification { builder })),
          Ok(_) | Err(ObservationError::Changed) => Ok(None),
          Err(ObservationError::Source(error)) => Err(error.into()),
-@@ -384,6 +440,7 @@ fn prepare_from_observation(
+@@ -384,6 +456,7 @@ fn prepare_from_observation(
      root: &Path, target: Option<&str>, base: Option<&Files>, mut live: Option<LiveSourceReader>,
      builder_source: Option<NodeId>, mut watch: Option<WatchSelection<'_>>,
      wasip1: Option<Wasip1ComptimeInputSelection<'_>>,
@@ -11213,7 +11260,7 @@ index 264d2e9..8140b73 100644
  ) -> Result<(PreparedSources, Files, Option<ObservedBuilderBasis>, Option<ComptimeAttachment>), ObservationError> {
      let check_time = |live: &Option<LiveSourceReader>| {
          live.as_ref().map_or(Ok(()), LiveSourceReader::check_time).map_err(ObservationError::LiveRead)
-@@ -486,15 +543,28 @@ fn prepare_from_observation(
+@@ -486,15 +559,28 @@ fn prepare_from_observation(
              reused += 1;
              old.clone()
          } else if let Some(text) = text {
@@ -11248,7 +11295,7 @@ index 264d2e9..8140b73 100644
          } else {
              return Err(ObservationError::Changed);
          };
-@@ -521,12 +591,18 @@ fn prepare_from_observation(
+@@ -521,12 +607,18 @@ fn prepare_from_observation(
      let artifact_variants = cfg.targets[&target].profiles.keys().filter_map(|profile| {
          let variants: BTreeMap<_, _> = cfg.targets[&target].artifacts.iter().filter_map(|(key, artifact)| {
              artifact.profiles.get(profile).map(|selected| (key.clone(),
@@ -12217,10 +12264,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..d710e65
+index 0000000..e452aa9
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,1649 @@
+@@ -0,0 +1,1663 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -12979,7 +13026,7 @@ index 0000000..d710e65
 +            fs::write(&path, bytes)?;
 +            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
 +        }
-+        fs::write(root.join("src/main.w"), "%%start\nhelper = namespace helper \"helper.w\";\nu32 a = comptime first { u32 n = core.comp_param(\"fixture.value\", 5); n };\nu32() read = fn { a + helper.b };\n%%end\n")?;
++        fs::write(root.join("src/main.w"), "%%start\nhelper = namespace helper \"helper.w\";\nu32 a = comptime first { u32 n = core.comp_param(\"fixture.value\", 5); u32 incremented = n + 1; incremented = incremented - 1; incremented };\nu32() read = fn { a + helper.b };\n%%end\n")?;
 +        fs::write(root.join("first.input"), "first")?;
 +        fs::write(root.join("consumer.second.input"), "consumer's addition")?;
 +        let manifest = r#"
@@ -13673,8 +13720,13 @@ index 0000000..d710e65
 +            let stage = choose(&mut client_state, config)?;
 +            if let Some(pending) = stage.pending {
 +                let replay = client_state.replay("app", ReplaySource::Pending)?.ok_or("missing current sample delta")?;
-+                store.publish(stage.root, &replay.source.delta).await?;
 +                assert!(client_state.acknowledge("app", pending)?);
++                let selection = client_state.capture_acknowledged_source("app")?.ok_or("missing selected test project")?;
++                let one = NonZeroUsize::MIN;
++                let admission = wosy_daemon::SourceStorageWorker::new(store.clone(), tokio::runtime::Handle::current(), one, one, one)?;
++                assert!(matches!(admission.reconcile_acknowledged_source(selection.selection().clone(),
++                    Some(replay.source.delta), limits).await?,
++                    wosy_daemon::SourceReconciliation::Restored { .. }));
 +            }
 +            let selection = client_state.capture_acknowledged_source("app")?.ok_or("missing selected test project")?;
 +            let one = NonZeroUsize::MIN;
@@ -13831,6 +13883,15 @@ index 0000000..d710e65
 +        let selection = client_state.capture_acknowledged_source("app")?.ok_or("last Build source was not acknowledged")?;
 +        let owner = worker.open_build_diagnostics(selection.selection().clone(), Duration::from_secs(10)).await?
 +            .ok_or("reopened graph lacks the selected compiler source")?;
++        let seen = std::sync::atomic::AtomicBool::new(false);
++        let probe = owner.run_rooted_typed_comptime("dev".into(), limits, 1 << 20, 1 << 20, |offer| {
++            assert_eq!(offer.grammar_reparsed_files, 0,
++                "the reopened store must retain exact admitted grammar observations");
++            seen.store(true, std::sync::atomic::Ordering::Relaxed);
++            std::future::ready(Err("reopen probe stops before any evaluator execution".into()))
++        }).await;
++        assert!(seen.load(std::sync::atomic::Ordering::Relaxed), "reopened graph did not offer its typed plan");
++        assert!(probe.is_err());
 +        let bodies = owner.retained_typed_terminal_bodies("app".into(), "dev".into(),
 +            last_result.ok_or("fixture ran no Build")?, 1 << 20).await?
 +            .ok_or("reopened graph lacks its exact durable terminal")?;
@@ -17546,7 +17607,7 @@ index 2a81090..37d78d6 100644
                  LiteralItem::Delimiter(byte) => writer.write_all(&[*byte])?,
              }
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..5cba47a 100644
+index 2666134..465eff0 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -17557,6 +17618,15 @@ index 2666134..5cba47a 100644
      derive_block, prepare_scalar_project, root_receiver_and_initializer, single_binding_type, span_of,
      BoundedStartupWasip1Evaluator, ClosedComptimeFragment, ClosedComptimeRejection, RootInitializer,
      ScalarBlockItem, ScalarExpression,
+@@ -8,7 +8,7 @@ use super::{
+     FUNCTION,
+ };
+ use super::super::{
+-    derive_scalar_declarations_from_cst, derive_scalar_declarations_with_embedding, derive_scalar_declarations_with_embeddings,
++    derive_scalar_declarations_from_cst, derive_scalar_declarations_with_embeddings,
+     typecheck::is_null_expression, EmbeddedComptimeExpression, ScalarNamespaceBinding, ScalarProject,
+     ScalarStruct, ScalarStructFieldId, ScalarStructId, ScalarStructLiteralField,
+ };
 @@ -32,6 +32,7 @@ pub struct PreparedComptimeStdout {
      shape: ShapePlan,
      literal: Option<LiteralStdout>,
@@ -18037,7 +18107,7 @@ index 2666134..5cba47a 100644
      let qualify = |span| SourceSpan::new(parsed.source.clone(), span);
      let mut occurrences = parsed.root.descendants().filter_map(|node| {
          let site = ComptimeCst::from_node(&node)?;
-@@ -297,7 +556,7 @@ fn prepare(
+@@ -297,22 +556,27 @@ fn prepare(
      if let Some((_, repeated)) = occurrences.next() { return Err(Error::RepeatedSite(qualify(repeated.span))); }
      let scope = qualify(site.span);
      let unsupported = |feature| Error::Unsupported { site: scope.clone(), feature };
@@ -18046,7 +18116,12 @@ index 2666134..5cba47a 100644
          .ok_or_else(|| unsupported("expected one explicit root binding"))?;
      for child in site.block.descendants() {
          match child.kind() {
-@@ -308,11 +567,16 @@ fn prepare(
+-            SyntaxKind::ComptimeExpr | SyntaxKind::Assignment =>
+-                return Err(unsupported("nested comptime or assignments are not admitted in this preparation")),
++            SyntaxKind::ComptimeExpr =>
++                return Err(unsupported("nested comptime has no independent compile-time value yet")),
+             SyntaxKind::LocalBinding if single_binding_type(&child).is_none() =>
+                 return Err(unsupported("a comptime local binding must have one typed value")),
              _ => {}
          }
      }
@@ -18113,7 +18188,7 @@ index 2666134..5cba47a 100644
      }, llvm, occurrence))
  }
 
-@@ -467,37 +737,119 @@ struct ClosedBodyFacts {
+@@ -467,37 +737,135 @@ struct ClosedBodyFacts {
      imports: BTreeSet<(String, String)>,
  }
 
@@ -18197,12 +18272,26 @@ index 2666134..5cba47a 100644
 +                if block.unsafe_context { return None; }
 +                let (ScalarBlockItem::Expression(tail), locals) = block.items.split_last()? else { return None; };
 +                for item in locals {
-+                    let ScalarBlockItem::LocalBinding(binding) = item else { return None; };
-+                    facts.allocates |= binding.is_allocation;
-+                    work.push(Input::Value(&binding.value, scope));
-+                    for receiver in &binding.receivers {
-+                        names.push((receiver.name.as_str(), scope));
-+                        scope = Some(names.len() - 1);
++                    match item {
++                        ScalarBlockItem::LocalBinding(binding) => {
++                            facts.allocates |= binding.is_allocation;
++                            work.push(Input::Value(&binding.value, scope));
++                            for receiver in &binding.receivers {
++                                names.push((receiver.name.as_str(), scope));
++                                scope = Some(names.len() - 1);
++                            }
++                        }
++                        ScalarBlockItem::Assignment(assignment) if allow_imports => {
++                            // Only already-bound local names. Do not let
++                            // writes escape to the owning runtime module,
++                            // a borrowed pointer or an imported namespace.
++                            if assignment.targets.is_empty() || !assignment.targets.iter().all(|target|
++                                matches!(&target.place, super::super::ScalarPlace::Name { name, .. }
++                                    if local(&names, scope, name))
++                            ) { return None; }
++                            for value in &assignment.values { work.push(Input::Value(value, scope)); }
++                        }
++                        _ => return None,
 +                    }
 +                }
 +                work.push(Input::Value(tail, scope));
@@ -18216,10 +18305,10 @@ index 2666134..5cba47a 100644
              ScalarExpression::Name { .. } => {},
 -            ScalarExpression::Member { receiver, name, .. }
 -                if allow_imports && !local_names.contains(receiver.as_str()) => {
--                    facts.imports.insert((receiver.clone(), name.clone()));
--                }
-+            ScalarExpression::Member { receiver, name, .. } if allow_imports && !local(&names, scope, receiver.as_str()) => {
-+                facts.imports.insert((receiver.clone(), name.clone()));
++            ScalarExpression::Member { receiver, name, .. } if allow_imports => {
++                if !local(&names, scope, receiver.as_str()) {
+                     facts.imports.insert((receiver.clone(), name.clone()));
+                 }
 +            }
              ScalarExpression::Utf8 { value, .. } =>
                  facts.max_text_bytes = facts.max_text_bytes.max(u32::try_from(value.len()).ok()?),
@@ -18253,7 +18342,7 @@ index 2666134..5cba47a 100644
              _ => return None,
          }
      }
-@@ -509,10 +861,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+@@ -509,10 +877,28 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
  #[derive(Debug)]
  struct ShapePlan {
      nodes: Vec<Shape>,
@@ -18283,7 +18372,7 @@ index 2666134..5cba47a 100644
  impl ShapePlan {
      fn scalar(shape: Shape) -> Self {
          Self { nodes: vec![shape], nominal: vec![None], root: 0 }
-@@ -524,7 +894,7 @@ impl ShapePlan {
+@@ -524,7 +910,7 @@ impl ShapePlan {
          fn length(out: &mut impl Write, value: usize) -> io::Result<()> {
              out.write_all(&(value as u64).to_le_bytes())
          }
@@ -18292,7 +18381,7 @@ index 2666134..5cba47a 100644
          length(out, self.nodes.len())?;
          length(out, self.root)?;
          for (shape, nominal) in self.nodes.iter().zip(&self.nominal) {
-@@ -533,6 +903,8 @@ impl ShapePlan {
+@@ -533,6 +919,8 @@ impl ShapePlan {
                  Shape::Bool => out.write_all(b"b")?,
                  Shape::I32 => out.write_all(b"i")?,
                  Shape::U32 => out.write_all(b"u")?,
@@ -18301,7 +18390,7 @@ index 2666134..5cba47a 100644
                  Shape::Utf8 => out.write_all(b"t")?,
                  Shape::Array { count, element } => {
                      out.write_all(b"a")?;
-@@ -604,7 +976,7 @@ fn shape_for<'a>(
+@@ -604,7 +992,7 @@ fn shape_for<'a>(
                                  if let Some(fields) = text_fields {
                                      fields.insert(id.clone(), [&data.id, &length.id]);
                                  }
@@ -18310,7 +18399,7 @@ index 2666134..5cba47a 100644
                              } else {
                                  memo.insert(&structure.id, Visit::Active);
                                  tasks.push(Task::Struct(structure));
-@@ -624,12 +996,12 @@ fn shape_for<'a>(
+@@ -624,12 +1012,12 @@ fn shape_for<'a>(
                  let first = results.len().checked_sub(structure.fields.len())?;
                  let fields = structure.fields.iter().zip(results.drain(first..))
                      .map(|(field, index)| (Arc::from(field.name.as_str()), index)).collect();
@@ -18326,7 +18415,7 @@ index 2666134..5cba47a 100644
          nodes.push(shape);
          results.push(index);
      }
-@@ -662,6 +1034,7 @@ impl PreparedComptimeStdout {
+@@ -662,6 +1050,7 @@ impl PreparedComptimeStdout {
      pub fn site(&self) -> &SourceSpan { &self.site }
      pub fn result_type(&self) -> &ScalarType { &self.result_type }
      pub fn captured_scalars(&self) -> &[ComptimeCapturedScalar] { &self.captures }
@@ -18334,7 +18423,7 @@ index 2666134..5cba47a 100644
 
      /// Write the exact compiler-observed ordinary literal when the whole
      /// selected body is that value. A computed body still needs the evaluator.
-@@ -718,6 +1091,8 @@ enum DecodedItem {
+@@ -718,6 +1107,8 @@ enum DecodedItem {
      Bool(bool),
      I32(i32),
      U32(u32),
@@ -18343,7 +18432,7 @@ index 2666134..5cba47a 100644
      Utf8(Vec<u8>),
      EndCollection(usize),
  }
-@@ -733,8 +1108,10 @@ impl DecodedRecord<'_> {
+@@ -733,8 +1124,10 @@ impl DecodedRecord<'_> {
          for item in self.items {
              let value = match item {
                  DecodedItem::Bool(value) => ScalarExpression::Boolean { value, span },
@@ -18355,7 +18444,7 @@ index 2666134..5cba47a 100644
                  DecodedItem::Utf8(value) => ScalarExpression::Utf8 { value, span },
                  DecodedItem::EndCollection(index) => match &self.plan.nodes[index] {
                      Shape::Array { count, .. } => {
-@@ -784,6 +1161,8 @@ fn decode<'plan>(shape: &'plan ShapePlan, stdout: &[u8], budget: usize) -> Resul
+@@ -784,6 +1177,8 @@ fn decode<'plan>(shape: &'plan ShapePlan, stdout: &[u8], budget: usize) -> Resul
                      }
                      Shape::I32 => DecodedItem::I32(i32::try_from(parser.decimal(true)?).map_err(|_| Error::OutOfRange)?),
                      Shape::U32 => DecodedItem::U32(u32::try_from(parser.decimal(false)?).map_err(|_| Error::OutOfRange)?),
@@ -18364,7 +18453,7 @@ index 2666134..5cba47a 100644
                      Shape::Utf8 => DecodedItem::Utf8(parser.text()?),
                      Shape::Array { .. } | Shape::Struct(_) => {
                          parser.eat(b"[")?;
-@@ -824,7 +1203,7 @@ impl Parser<'_> {
+@@ -824,7 +1219,7 @@ impl Parser<'_> {
          Ok(())
      }
 
@@ -18373,7 +18462,7 @@ index 2666134..5cba47a 100644
          use ComptimeStdoutError as Error;
          let negative = signed && self.input.starts_with(b"-");
          if negative { self.eat(b"-")?; }
-@@ -832,10 +1211,10 @@ impl Parser<'_> {
+@@ -832,10 +1227,10 @@ impl Parser<'_> {
          self.input = rest;
          if first == b'0' && !negative { return Ok(0); }
          if !(b'1'..=b'9').contains(&first) { return Err(Error::NonCanonical); }
@@ -18386,7 +18475,7 @@ index 2666134..5cba47a 100644
                  .ok_or(Error::OutOfRange)?;
              self.input = tail;
          }
-@@ -944,7 +1323,7 @@ mod continuation_tests {
+@@ -944,7 +1339,7 @@ mod continuation_tests {
                  let embedding = (index == 0).then_some(EmbeddedComptimeExpression {
                      site: &owner.occurrence.site, expression: &owner.occurrence.initializer, value: &value,
                  });
@@ -21412,7 +21501,7 @@ index 1f659ed..42f7b31 100644
      let (temp, mut file) = loop {
          let serial = NONCE.fetch_add(1, Ordering::Relaxed);
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..d3d2811 100644
+index df53c57..1222707 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -14,7 +14,7 @@ use super::{
@@ -21518,7 +21607,7 @@ index df53c57..d3d2811 100644
  /// Borrowed exact committed source owner. Dropping the parent session
  /// releases authority; this is neither a pending source nor a tool result.
  #[cfg(target_os = "linux")]
-@@ -492,6 +579,74 @@ impl SourceStorageWorker {
+@@ -492,6 +579,111 @@ impl SourceStorageWorker {
  }
 
  impl BuildDiagnosticSession<'_> {
@@ -21530,9 +21619,19 @@ index df53c57..d3d2811 100644
 +    pub async fn seed_verified_package_bases(
 +        &self, root: &std::path::Path, limits: BaseCstAdmissionLimits,
 +    ) -> Result<()> {
++        self.seed_package_bases_with_compiler(root, limits, None).await
++    }
++
++    #[doc(hidden)]
++    #[cfg(target_os = "linux")]
++    pub async fn seed_package_bases_with_compiler(
++        &self, root: &std::path::Path, limits: BaseCstAdmissionLimits,
++        parse: Option<fn(&wosy_project::SourceIdentity, &wosy_protocol::ParserPolicy, String, [u8; 32])
++            -> std::result::Result<(NodeId, Delta), String>>,
++    ) -> Result<()> {
 +        use std::{collections::BTreeMap, path::Path};
 +        use wosy_project::{PackageRelativePath, packages::{LockedInputId, PatchStackId,
-+            match_installed_git_base_files, match_installed_git_overlay_files}};
++            match_installed_git_base_files, match_installed_git_overlay_files, restore_git_overlay_base}};
 +        let store = self.worker.owned_source_store();
 +        let (policy, groups) = {
 +            let Some(view) = store.leased_source_snapshot(self.lease.grant())? else { return Ok(()) };
@@ -21547,24 +21646,51 @@ index df53c57..d3d2811 100644
 +                        .2.insert(path.path.clone(), file.metadata.revision.0);
 +                }
 +            }
-+            (config.parser.id(), groups)
++            (config.parser, groups)
 +        };
 +        for (package, (pin, patches, files)) in groups {
 +            if !self.source_is_current() { return Ok(()); }
 +            let root = root.to_owned();
++            let parser = policy.id();
 +            if patches.is_pristine() {
-+                if store.installed_package_has_members(&pin, policy, &files)? { continue; }
++                if store.installed_package_has_members(&pin, parser, &files)? { continue; }
 +                let witness = tokio::task::spawn_blocking(move || match_installed_git_base_files(&root, &package, files.iter()))
 +                    .await?.map_err(|error| format!("verified Git base observation failed: {error}"))?;
 +                if let Some(base) = witness.filter(|seen| seen.locked() == &pin) {
 +                    self.retain_installed_package_base(&base, limits).await?;
 +                }
 +            } else {
-+                if !store.has_verified_installed_package(&pin, policy)?
-+                    || store.has_installed_package_overlay(&pin, patches, policy, &files)? { continue; }
-+                let witness = tokio::task::spawn_blocking(move || match_installed_git_overlay_files(&root, &package, files.iter()))
-+                    .await?.map_err(|error| format!("verified Git overlay observation failed: {error}"))?;
-+                if let Some(overlay) = witness.filter(|seen| seen.locked() == &pin && seen.patches() == patches) {
++                let already_verified = store.has_verified_installed_package(&pin, parser)?;
++                if store.has_installed_package_overlay(&pin, patches, parser, &files)? { continue; }
++                if !already_verified && parse.is_none() { continue; }
++                let policy = policy.clone();
++                let witnessed = tokio::task::spawn_blocking(move || -> std::result::Result<_, String> {
++                    let Some(overlay) = match_installed_git_overlay_files(&root, &package, files.iter())?
++                        .filter(|seen| seen.locked() == &pin && seen.patches() == patches)
++                    else { return Ok(None); };
++                    let base = if let Some(parse) = parse.filter(|_| !already_verified) {
++                        let recovered = restore_git_overlay_base(&overlay)?;
++                        let inventory = recovered.pristine_inventory()?;
++                        let originals = overlay.admit_pristine_inventory(inventory.clone())?;
++                        let checkout = overlay.checkout_path().to_str().ok_or("verified installed checkout is not UTF-8")?;
++                        let mut budget = limits.authored_bytes;
++                        let mut packets = Vec::new();
++                        for (path, live) in overlay.visited_files() {
++                            let Some(pristine) = originals.revision(path).filter(|pristine| *pristine != live) else { continue; };
++                            let (source, revision) = recovered.selected_source(path, &mut budget)?
++                                .ok_or("verified original package source disappeared")?;
++                            if &revision != pristine { return Err("reconstructed package source changed".into()); }
++                            let identity = wosy_project::SourceIdentity::new(checkout.to_owned(), package.clone(), path.clone());
++                            packets.push(parse(&identity, &policy, source, revision)?);
++                        }
++                        Some((inventory, packets))
++                    } else { None };
++                    Ok(Some((overlay, base)))
++                }).await?.map_err(|error| format!("verified Git overlay observation failed: {error}"))?;
++                if let Some((overlay, base)) = witnessed {
++                    if let Some((inventory, packets)) = base {
++                        store.retain_restored_package_base(&self.lease, &overlay, inventory, &packets, limits).await?;
++                    }
 +                    self.retain_installed_package_overlay(&overlay, limits).await?;
 +                }
 +            }
@@ -21593,7 +21719,7 @@ index df53c57..d3d2811 100644
      /// Reserve the existing requested diagnostic projection under this
      /// live lease. Admission is not permission to schedule from a disk
      /// row, and does not run Build or a configured tool.
-@@ -536,6 +691,11 @@ impl BuildDiagnosticSession<'_> {
+@@ -536,6 +728,11 @@ impl BuildDiagnosticSession<'_> {
          self.lease.finish_current(apply)
      }
 
@@ -21605,12 +21731,10 @@ index df53c57..d3d2811 100644
      /// An expired or released lease cannot be renewed.
      pub fn renew(&self) -> bool { self.lease.renew() }
 
-@@ -751,10 +911,561 @@ impl BuildDiagnosticSession<'_> {
-     pub async fn project_named_root_artifact(
-         &self, profile: String, artifact: String, limits: BaseCstAdmissionLimits, output_bytes: usize,
+@@ -753,8 +950,559 @@ impl BuildDiagnosticSession<'_> {
      ) -> Result<super::RootedNamedArtifactProjection> {
-+        let slot = self.worker.try_slot()?;
-+        let lease = Arc::clone(&self.lease);
+         let slot = self.worker.try_slot()?;
+         let lease = Arc::clone(&self.lease);
 +        let (_observer, cancellation) = QueryCancellation::observe_before(self.hard_deadline());
 +        self.worker.spawn_reserved_query(slot, Some(cancellation.clone()), move |worker| async move {
 +            let leasing = lease.clone();
@@ -21716,7 +21840,8 @@ index df53c57..d3d2811 100644
 +        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
-+        self.worker.spawn_reserved(slot, move |store| {
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget, false)? else {
 +                return Ok(None);
 +            };
@@ -22116,10 +22241,9 @@ index df53c57..d3d2811 100644
 +    pub async fn signed_artifact_candidates(
 +        &self, requests: Vec<wosy_protocol::LockedArtifactCatalogueRequest>, max_bytes: usize,
 +    ) -> Result<Vec<Vec<wosy_protocol::ArtifactCatalogueOffer>>> {
-         let slot = self.worker.try_slot()?;
-         let lease = Arc::clone(&self.lease);
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        let slot = self.worker.try_slot()?;
++        let lease = Arc::clone(&self.lease);
++        self.worker.spawn_reserved(slot, move |store| {
 +            store.locked_artifact_roster_candidates_for_lease(&lease, requests, max_bytes)
 +        }).await?
 +    }
@@ -22168,7 +22292,7 @@ index df53c57..d3d2811 100644
          }).await?
      }
 
-@@ -798,6 +1509,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1546,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -22198,7 +22322,7 @@ index df53c57..d3d2811 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1631,118 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1668,118 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
 
@@ -22317,7 +22441,7 @@ index df53c57..d3d2811 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +1920,21 @@ mod tests {
+@@ -1074,6 +1957,21 @@ mod tests {
      }
  }
 
@@ -22470,6 +22594,28 @@ index 0000000..9caebe7
 +        }).await?
 +    }
 +}
+diff --git a/crates/wosy-daemon/src/derivation_image.rs b/crates/wosy-daemon/src/derivation_image.rs
+index bf9cd3d..3edb9fe 100644
+--- a/crates/wosy-daemon/src/derivation_image.rs
++++ b/crates/wosy-daemon/src/derivation_image.rs
+@@ -9,11 +9,15 @@ impl SourceStore {
+         #[cfg(test)]
+         if self.test_without_derivation_image { return None; }
+
+-        static IMAGE: OnceLock<Option<NodeId>> = OnceLock::new();
+-        *IMAGE.get_or_init(current_image)
++        running_compiler_image()
+     }
+ }
+
++pub(super) fn running_compiler_image() -> Option<NodeId> {
++    static IMAGE: OnceLock<Option<NodeId>> = OnceLock::new();
++    *IMAGE.get_or_init(current_image)
++}
++
+ #[cfg(target_os = "linux")]
+ fn current_image() -> Option<NodeId> {
+     // Open the running executable's inode, not its replaceable pathname or
 diff --git a/crates/wosy-daemon/src/framed_session.rs b/crates/wosy-daemon/src/framed_session.rs
 index dc22c3a..f3664c5 100644
 --- a/crates/wosy-daemon/src/framed_session.rs
@@ -22579,12 +22725,71 @@ index dc22c3a..f3664c5 100644
                              partition: String::from_utf8(partition.bytes)?,
                          }},
                      Ok(Completed::OrdinaryLlvm(..)) => Reply::Refused { reason: Refusal::OrdinaryLlvmUnavailable },
+diff --git a/crates/wosy-daemon/src/grammar_receipts.rs b/crates/wosy-daemon/src/grammar_receipts.rs
+index 1d49efd..5182164 100644
+--- a/crates/wosy-daemon/src/grammar_receipts.rs
++++ b/crates/wosy-daemon/src/grammar_receipts.rs
+@@ -1,4 +1,7 @@
+-//! Process-local evidence for the canonical authored grammar check only.
++//! Exact evidence for the canonical authored grammar check only.
++use surrealkv::Transaction;
++
++const GRAMMAR_BY_FILE: u8 = 40;
+ use std::{collections::{HashMap, VecDeque}, sync::{Mutex, MutexGuard}};
+ use wosy_protocol::{FileEntry, NodeId};
+
+@@ -42,10 +45,44 @@ pub(super) struct VerifiedGrammarBatch(Vec<VerifiedFileGrammar>);
+ impl VerifiedGrammarBatch {
+     pub fn is_empty(&self) -> bool { self.0.is_empty() }
+
++    // Never reconstruct a positive receipt from the published source marker.
++    // The validator commits its observed parser result with the accepted CST.
++    pub fn stage(&self, tx: &mut Transaction) -> super::Result<()> {
++        if self.is_empty() { return Ok(()); }
++        let Some(image) = super::derivation_image::running_compiler_image() else { return Ok(()); };
++        for VerifiedFileGrammar { key, authored_comptime } in &self.0 {
++            let index = super::key(GRAMMAR_BY_FILE, key.file);
++            let mut record = [0u8; 65];
++            record[..32].copy_from_slice(&image.0);
++            record[32..64].copy_from_slice(&key.parser.0);
++            record[64] = u8::from(*authored_comptime);
++            let prior = tx.get_for_update(&index)?;
++            if prior.as_ref().is_some_and(|bytes| bytes.as_slice() == record) { continue; }
++            if prior.as_ref().is_some_and(|bytes| bytes.get(..64) == Some(&record[..64])) {
++                return Err("conflicting verified authored grammar observation".into());
++            }
++            tx.set(&index, &record)?;
++        }
++        Ok(())
++    }
++
+     /// Only after the real canonical grammar check accepted this file
+     /// and observed its authored syntax in the same equality walk.
+     pub fn verified(&mut self, file: &FileEntry, authored_comptime: bool) {
+-        if self.0.len() < RECEIPTS { self.0.push(VerifiedFileGrammar::for_checked(file, authored_comptime)); }
++        self.0.push(VerifiedFileGrammar::for_checked(file, authored_comptime));
++    }
++}
++
++pub(super) fn persisted(tx: &Transaction, file: &FileEntry) -> super::Result<Option<bool>> {
++    let Some(image) = super::derivation_image::running_compiler_image() else { return Ok(None); };
++    let Some(bytes) = tx.get(&super::key(GRAMMAR_BY_FILE, file.file))? else { return Ok(None); };
++    if bytes.get(..32) != Some(&image.0) || bytes.get(32..64) != Some(&file.metadata.policy.0) {
++        return Ok(None);
++    }
++    match bytes.as_slice().get(64..) {
++        Some([0]) => Ok(Some(false)),
++        Some([1]) => Ok(Some(true)),
++        _ => Err("invalid verified authored grammar observation".into()),
+     }
+ }
+
 diff --git a/crates/wosy-daemon/src/installed_git_scope.rs b/crates/wosy-daemon/src/installed_git_scope.rs
 new file mode 100644
-index 0000000..0f2f677
+index 0000000..1e00d0c
 --- /dev/null
 +++ b/crates/wosy-daemon/src/installed_git_scope.rs
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,454 @@
 +//! Bind a verified installed file subset to the exact selected source lease.
 +use super::{read_verified_node_with, source_proposal::take, BaseCstAdmissionLimits, Result};
 +use std::{collections::{BTreeMap, BTreeSet}, path::Path};
@@ -22794,6 +22999,62 @@ index 0000000..0f2f677
 +    pub(super) async fn retain_installed_package_base(
 +        &self, lease: &super::retention_plan::SourceLease, base: &InstalledGitBase, limits: BaseCstAdmissionLimits,
 +    ) -> Result<Option<InstalledGitPackageBase>> {
++        self.retain_verified_package_members(lease, base.project(), base.locked(), base.tree(), limits,
++            |tx, top, config| admitted_members(tx, top, config, base.into(), limits)).await
++    }
++
++    /// Restore a detached pristine view, not a replacement of authored source.
++    pub(super) async fn retain_restored_package_base(
++        &self, lease: &super::retention_plan::SourceLease, overlay: &InstalledGitOverlay,
++        inventory: wosy_project::packages::PristineGitSourceInventory,
++        incoming: &[(NodeId, wosy_protocol::Delta)], limits: BaseCstAdmissionLimits,
++    ) -> Result<Option<InstalledGitPackageBase>> {
++        let authority = overlay.admit_pristine_inventory(inventory)?;
++        self.retain_verified_package_members(lease, overlay.project(), overlay.locked(), overlay.base_tree(), limits,
++            |tx, top, config| {
++                let live = admitted_members(tx, top, config, overlay.into(), limits)?;
++                let cut = PackageCut::from(overlay);
++                if incoming.len() > cut.files.len() { return Err(InstalledGitScopeRejection::Files.into()); }
++                let mut supplied = 0usize;
++                let mut remaining = limits.record_bytes;
++                let mut paths = BTreeSet::new();
++                let mut members = Vec::with_capacity(live.len());
++                for file in live {
++                    if authority.revision(&file.metadata.source.path) == Some(&file.metadata.revision.0) {
++                        paths.insert(file.metadata.source.path.clone());
++                        members.push(file);
++                    }
++                }
++                for (id, delta) in incoming {
++                    supplied = supplied.checked_add(delta.nodes.len()).ok_or("pristine package record count overflow")?;
++                    if supplied > limits.records { return Err("pristine package records exceed admission limits".into()); }
++                    for bytes in delta.nodes.values() { take(&mut remaining, bytes.len(), "pristine package records exceed byte quota")?; }
++                    let bytes = delta.nodes.get(id).ok_or("pristine packet does not supply its file")?;
++                    if Node::id(bytes) != *id { return Err("pristine packet file digest does not match".into()); }
++                    let record = Node::decode(bytes).ok_or("invalid pristine file record")?;
++                    let file = FileEntry::from_node(*id, record)?;
++                    let source = &file.metadata.source;
++                    if source.package != cut.package || Path::new(&source.project) != cut.checkout
++                        || file.metadata.policy != config.parser.id() || !cut.files.contains_key(&source.path)
++                        || authority.revision(&source.path) != Some(&file.metadata.revision.0)
++                        || !paths.insert(source.path.clone()) {
++                        return Err(InstalledGitScopeRejection::Files.into());
++                    }
++                    super::intern_closure(tx, *id, Kind::File, |id| delta.nodes.get(&id).map(Vec::as_slice))?;
++                    members.push(file);
++                }
++                if cut.files.keys().any(|path| authority.revision(path).is_some() && !paths.contains(path)) {
++                    return Err("pristine package packet drops a selected source".into());
++                }
++                Ok(members)
++            }).await
++    }
++
++    async fn retain_verified_package_members(
++        &self, lease: &super::retention_plan::SourceLease, workspace: &Path,
++        locked: &LockedInputId, tree: &str, limits: BaseCstAdmissionLimits,
++        mut accept: impl FnMut(&mut Transaction, &Node, &SourceConfig) -> Result<Vec<FileEntry>>,
++    ) -> Result<Option<InstalledGitPackageBase>> {
 +        use super::{CstKindEncoding, FileTree, validate_file_using};
 +        use super::source_proposal::verified_authored_parse;
 +        let grant = lease.grant();
@@ -22801,14 +23062,14 @@ index 0000000..0f2f677
 +            let Some((mut tx, _admitted)) = self.begin_leased_source(grant, Mode::ReadWrite)? else { return Ok(None) };
 +            tx.set_durability(Durability::Eventual);
 +            let (top, config) = super::source_reconciliation::checked_published_source_header_with_top(&tx, grant.root)?;
-+            if !config.namespaces.get(&config.entry.package).is_some_and(|owner| Path::new(&owner.project) == base.project()) {
++            if !config.namespaces.get(&config.entry.package).is_some_and(|owner| Path::new(&owner.project) == workspace) {
 +                return Err(InstalledGitScopeRejection::Ownership.into());
 +            }
-+            let incoming = admitted_members(&tx, &top, &config, base.into(), limits)?;
++            let incoming = accept(&mut tx, &top, &config)?;
 +            // LockedInputId already authenticates origin, exact revision,
 +            // selected package directory and source hash. Add the verified
 +            // tree and parser policy; never include checkout or consumer.
-+            let identity_data = serde_json::to_vec(&(base.locked(), base.tree(), config.parser.id()))?;
++            let identity_data = serde_json::to_vec(&(locked, tree, config.parser.id()))?;
 +            let identity = NodeId(blake3::derive_key("Wosy verified Git package base v1", &identity_data));
 +            let index = super::key(INSTALLED_GIT_PACKAGE_ROOTS, identity);
 +            let mut all = BTreeMap::new();
@@ -22842,7 +23103,7 @@ index 0000000..0f2f677
 +                } else {
 +                    // A new checkout and a valid Git witness are not, by
 +                    // themselves, proof of the compiler's canonical tree.
-+                    let checked = validate_file_using(&file, &config.parser.categories, FileTree::Authored,
++                    let checked = validate_file_using(&file, &config.parser.categories, FileTree::Both,
 +                        CstKindEncoding::Current, Some(&mut work), |id, work| {
 +                            read_verified_node_with(&tx, id, |len| work.expect("bounded package grammar work").read(len))
 +                        })?;
@@ -22858,7 +23119,7 @@ index 0000000..0f2f677
 +            let root = Node { kind: Kind::PackageSourceRoot, data: identity_data, children: all.into_values().collect() };
 +            let root_id = Node::id(&root.encode());
 +            let receipt = InstalledGitPackageBase { identity, members };
-+            let lock_policy = installed_lock_policy(base.locked(), config.parser.id());
++            let lock_policy = installed_lock_policy(locked, config.parser.id());
 +            let indexed = tx.get_for_update(&lock_policy)?.is_some_and(|old| old.as_slice() == identity.0);
 +            if previous == Some(root_id) && indexed { return Ok(lease.finish_current(|| receipt)); }
 +            if previous != Some(root_id) {
@@ -22984,7 +23245,7 @@ index 0000000..0f2f677
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..d4707cb 100644
+index 3398902..351eef4 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,7 @@ use wosy_syntax::{
@@ -23048,7 +23309,28 @@ index 3398902..d4707cb 100644
                  added.and_then(|delta| delta.nodes.get(&id))
                      .or_else(|| base.and_then(|delta| delta.nodes.get(&id))).map(Vec::as_slice)
              })?;
-@@ -319,9 +327,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
+@@ -256,13 +264,17 @@ impl SourceStore {
+         if view.files.is_empty() { return Ok(false); }
+         let config = view.source_config()?;
+         for (key, file) in &view.files {
+-            match self.grammar_receipts.authored_comptime(file) {
++            let remembered = match self.grammar_receipts.authored_comptime(file) {
++                found @ Some(_) => found,
++                None => grammar_receipts::persisted(&view.tx, file)?,
++            };
++            match remembered {
+                 Some(true) => return Ok(false),
+                 Some(false) => continue,
+                 None => {}
+             }
+-            // Receipt memory is per process. On a reopened store, verify
+-            // the exact authored tree before relying on its absence proof.
++            // Legacy stores must prove the exact authored tree before relying
++            // on absence; no generic source publication implies this result.
+             let authored = view.authored(key)?;
+             let fresh = wosy_syntax::parse_with_snapshot(
+                 file_source(file)?, authored.cst.root.text().to_string(), &config.parser.categories,
+@@ -319,9 +331,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
  }
 
  fn intern_closure<'a>(
@@ -23060,7 +23342,7 @@ index 3398902..d4707cb 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -371,6 +379,7 @@ enum Expected {
+@@ -371,6 +383,7 @@ enum Expected {
      Cst,
      Exact(Kind),
      CheckInput,
@@ -23068,7 +23350,7 @@ index 3398902..d4707cb 100644
  }
 
  impl Expected {
-@@ -379,6 +388,7 @@ impl Expected {
+@@ -379,6 +392,7 @@ impl Expected {
              Self::Cst => matches!(actual, Kind::Syntax | Kind::Token),
              Self::Exact(kind) => kind == actual,
              Self::CheckInput => matches!(actual, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact | Kind::SemanticCheckScalarFact),
@@ -23076,7 +23358,7 @@ index 3398902..d4707cb 100644
          };
          if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
      }
-@@ -404,6 +414,16 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -404,6 +418,16 @@ fn validate_shape(node: &Node) -> Result<()> {
          SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
          SemanticCheckPartial => count == 3,
          SemanticCheckModulePartial => count == 2,
@@ -23093,7 +23375,7 @@ index 3398902..d4707cb 100644
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +462,12 @@ enum Edge {
+@@ -442,6 +466,12 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -23106,7 +23388,7 @@ index 3398902..d4707cb 100644
  }
 
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -454,6 +480,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -454,6 +484,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Syntax)),
              _ => (Edge::Annotation, Exact(Annotations)),
          },
@@ -23121,7 +23403,7 @@ index 3398902..d4707cb 100644
          ExecutableFile => (Edge::Executable, Exact(Syntax)),
          AnnotationFile => (Edge::Annotation, Exact(Annotations)),
          Executables => (Edge::ProjectionEntry, Exact(ExecutableFile)),
-@@ -502,11 +536,20 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -502,11 +540,20 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
          },
          SemanticComptime | SemanticBuild | SemanticCheck =>
              (Edge::SemanticSource, Exact(SourcePreparation)),
@@ -23143,7 +23425,7 @@ index 3398902..d4707cb 100644
      }
  }
 
-@@ -939,6 +982,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +986,7 @@ struct ConfiguredSourceView {
  }
 
  pub struct AuthoredFile {
@@ -23151,7 +23433,7 @@ index 3398902..d4707cb 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1114,7 @@ impl SourceView {
+@@ -1070,6 +1118,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -23159,7 +23441,7 @@ index 3398902..d4707cb 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1125,7 @@ mod main_flow_check_wire;
+@@ -1080,5 +1129,7 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
 
 
@@ -23644,10 +23926,10 @@ index 5c3b482..079e2bf 100644
          // retention class, unless also referenced by a full historical root.
          rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
 diff --git a/crates/wosy-daemon/src/rooted_comptime.rs b/crates/wosy-daemon/src/rooted_comptime.rs
-index 0193c85..d6317a9 100644
+index 0193c85..e544078 100644
 --- a/crates/wosy-daemon/src/rooted_comptime.rs
 +++ b/crates/wosy-daemon/src/rooted_comptime.rs
-@@ -18,6 +18,158 @@ use wosy_compiler::{
+@@ -18,6 +18,162 @@ use wosy_compiler::{
  use wosy_protocol::{source_preparation_parts, CstKindEncoding, FileKey, NodeId};
  use wosy_syntax::{FreshParseResult, SourceSpan};
 
@@ -23718,7 +24000,11 @@ index 0193c85..d6317a9 100644
 +                CstKindEncoding::Current, Some(&mut work), |id, work| {
 +                    read_verified_node_with(&tx, id, |bytes| work.expect("bounded grammar").read(bytes))
 +                })?;
-+            let present = if let Some(present) = self.grammar_receipts.authored_comptime(&input.file) {
++            let remembered = match self.grammar_receipts.authored_comptime(&input.file) {
++                found @ Some(_) => found,
++                None => super::grammar_receipts::persisted(&tx, &input.file)?,
++            };
++            let present = if let Some(present) = remembered {
 +                present
 +            } else {
 +                let (_, present) = verified_authored_parse(&input.file, &config.parser.categories, &checked)?
@@ -24984,7 +25270,7 @@ index 58a6831..13ca536 100644
 +
  }
 diff --git a/crates/wosy-daemon/src/source_proposal.rs b/crates/wosy-daemon/src/source_proposal.rs
-index 56bd171..43121af 100644
+index 56bd171..ffec67a 100644
 --- a/crates/wosy-daemon/src/source_proposal.rs
 +++ b/crates/wosy-daemon/src/source_proposal.rs
 @@ -327,7 +327,7 @@ pub(super) fn ordered_closed_input_key(
@@ -25145,6 +25431,35 @@ index 56bd171..43121af 100644
 +        Ok(result)
 +    })?;
      Ok(PairDecodedResults { root, members, values, modules, observed_evaluators, evidence })
+ }
+
+@@ -922,6 +952,7 @@ impl SourceStorageWorker {
+                     let mut report = PublishReport::default();
+                     let validated = validate(&mut tx, &binding, &proposal, limits, Some(&mut report),
+                         AdmissionInspection { prepared_changed, ..Default::default() })?;
++                    validated.grammar.stage(&mut tx)?;
+                     if !already_present { super::retention_plan::publish_source_marker(&mut tx, proposal.root)?; }
+                     Ok((tx, read, SourceDeltaCommit {
+                         binding: binding.as_ref().clone(), validated_files: validated.admission.validated_files,
+@@ -1162,7 +1193,11 @@ fn validate(
+         if previous.files.get(&key).is_some_and(|prior| prior.file == file.file) {
+             if authored_comptime != AuthoredComptimeCoverage::Present {
+                 if let Some(memo) = predecessor_grammar {
+-                    authored_comptime.observe(memo.authored_comptime(file));
++                    let observed = match memo.authored_comptime(file) {
++                        found @ Some(_) => found,
++                        None => super::grammar_receipts::persisted(tx, file)?,
++                    };
++                    authored_comptime.observe(observed);
+                 }
+             }
+             return Ok(());
+@@ -1276,6 +1311,7 @@ pub(super) fn stage_reconciled_closure(
+         validated_files += 1;
+         Ok(())
+     })?;
++    grammar.stage(tx)?;
+     Ok((validated_files, grammar))
  }
 
 diff --git a/crates/wosy-daemon/src/storage_worker.rs b/crates/wosy-daemon/src/storage_worker.rs
