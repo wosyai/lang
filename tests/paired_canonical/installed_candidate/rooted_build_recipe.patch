@@ -5938,10 +5938,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..246a9f2
+index 0000000..53453d9
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1666 @@
+@@ -0,0 +1,1711 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -7608,6 +7608,51 @@ index 0000000..246a9f2
 +    }
 +
 +}
++
++#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
++pub(super) fn run_semantic_pin(root: &std::path::Path, mutation: wosy_cli::semantic_pin_delivery::Mutation)
++    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
++    use std::{fs::File, io::{BufRead, BufReader, Read, Write}, path::Path, time::Duration};
++    use serde::Serialize;
++    use wosy_cli::semantic_pin_delivery;
++    if !retained_owner_selected() { return Err("cache pinning requires the installed retained compiler daemon".into()); }
++    #[derive(Serialize)]
++    struct Begin<'a> {
++        operation: &'static str,
++        version: u16,
++        root: &'a Path,
++        target: Option<&'a str>,
++        profile: &'a str,
++        demand: CheckDemand,
++        provider_blake3: String,
++    }
++    let packaged = PACKAGED_OWNER_BLAKE3.ok_or("cache pinning requires the installed compiler daemon")?;
++    let owner = open_packaged_owner(packaged)?;
++    let mut wire = retained_daemon_client::connect(&owner)?;
++    let lifetime = Duration::from_secs(12);
++    wire.set_read_timeout(Some(lifetime))?;
++    wire.set_write_timeout(Some(lifetime))?;
++    let provider = blake3::Hasher::new().update_reader(&mut File::open("/proc/self/exe")?)?.finalize();
++    serde_json::to_writer(&mut wire, &Begin {
++        operation: "semantic_pin", version: 9, root, target: None, profile: "",
++        demand: CheckDemand { main_flow_only: false, limit: None, dependencies: false },
++        provider_blake3: provider.to_hex().to_string(),
++    })?;
++    wire.write_all(b"\n")?;
++    wire.flush()?;
++    let mut reader = BufReader::new(wire.try_clone()?);
++    let mut ready = Vec::new();
++    (&mut reader).take(128).read_until(b'\n', &mut ready)?;
++    if serde_json::from_slice::<String>(&ready)? != "ready" || !reader.buffer().is_empty() {
++        return Err("installed compiler daemon refused semantic pin activation".into());
++    }
++    drop(reader);
++    wire.set_nonblocking(true)?;
++    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
++        let mut wire = tokio::net::UnixStream::from_std(wire)?;
++        tokio::time::timeout(lifetime, semantic_pin_delivery::request(&mut wire, mutation)).await?
++    })
++}
 diff --git b/crates/wosy-cli/src/installed_package_base_delivery.rs b/crates/wosy-cli/src/installed_package_base_delivery.rs
 new file mode 100644
 index 0000000..fda738d
@@ -7741,7 +7786,7 @@ index 0000000..fda738d
 +    }
 +}
 diff --git a/crates/wosy-cli/src/lib.rs b/crates/wosy-cli/src/lib.rs
-index d9d73f3..3bfd569 100644
+index d9d73f3..fa8e16c 100644
 --- a/crates/wosy-cli/src/lib.rs
 +++ b/crates/wosy-cli/src/lib.rs
 @@ -1,3 +1,5 @@
@@ -7750,7 +7795,7 @@ index d9d73f3..3bfd569 100644
  pub mod artifact_inputs;
  pub mod comptime_fragment;
  pub mod diagnostic_output;
-@@ -10,3 +12,15 @@ pub mod source_state;
+@@ -10,3 +12,19 @@ pub mod source_state;
  pub mod artifact_reuse;
  
  pub mod local_build_daemon;
@@ -7766,6 +7811,10 @@ index d9d73f3..3bfd569 100644
 +#[doc(hidden)]
 +#[cfg(target_os = "linux")]
 +pub mod installed_package_base_delivery;
++
++#[cfg(target_os = "linux")]
++#[doc(hidden)]
++pub mod semantic_pin_delivery;
 diff --git a/crates/wosy-cli/src/local_build_daemon/owned_child.rs b/crates/wosy-cli/src/local_build_daemon/owned_child.rs
 index 9983f23..aa4d3bc 100644
 --- a/crates/wosy-cli/src/local_build_daemon/owned_child.rs
@@ -9227,7 +9276,7 @@ index 9974f86..bb4ffd2 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..2c52fa6 100644
+index 17d97ab..bfabecb 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,69 @@
@@ -9273,7 +9322,7 @@ index 17d97ab..2c52fa6 100644
          path::PathBuf, process::ExitCode, time::Duration};
 +    #[derive(Clone, Copy, Default, Deserialize)]
 +    #[serde(rename_all = "snake_case")]
-+    enum Operation { #[default] Check, Authored, BuildAuthored, PrepareBuildDelta, ReplayBuildSource, OrdinaryBuilderInputs, DeclaredArtifactInputs, TypedComptimeInputs, TypedCheckPreparation, SeedInstalledPackageBases }
++    enum Operation { #[default] Check, Authored, BuildAuthored, PrepareBuildDelta, ReplayBuildSource, OrdinaryBuilderInputs, DeclaredArtifactInputs, TypedComptimeInputs, TypedCheckPreparation, SeedInstalledPackageBases, SemanticPin }
 +
      #[derive(Deserialize)]
      #[serde(deny_unknown_fields)]
@@ -9317,7 +9366,7 @@ index 17d97ab..2c52fa6 100644
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +97,136 @@ mod linux {
+@@ -63,10 +97,152 @@ mod linux {
          let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
@@ -9418,6 +9467,22 @@ index 17d97ab..2c52fa6 100644
 +                            Operation::Authored => handle.block_on(super::daemon_authored_exchange::run(
 +                                &request.root, graph, &mut reader, &mut socket,
 +                            )),
++                            Operation::SemanticPin => {
++                                if !reader.buffer().is_empty() || request.target.is_some()
++                                    || !request.profile.is_empty() || request.selected_build.is_some()
++                                { continue; }
++                                let result = (|| -> OwnerResult<()> {
++                                    super::canonical_check_owner::send(&mut socket, &"ready")?;
++                                    socket.set_nonblocking(true)?;
++                                    handle.block_on(async {
++                                        let mut stream = tokio::net::UnixStream::from_std(socket)?;
++                                        tokio::time::timeout(Duration::from_secs(12),
++                                            wosy_cli::semantic_pin_delivery::serve(&mut stream, &request.root, graph)).await?
++                                    })
++                                })();
++                                let _ = result;
++                                continue;
++                            }
 +                            Operation::BuildAuthored => {
 +                                let Some(target) = request.target.as_deref() else { continue; };
 +                                handle.block_on(super::daemon_authored_exchange::run_build_reader(
@@ -11287,6 +11352,202 @@ index 0000000..a5657eb
 +    }
 +    child.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
 +}
+diff --git a/crates/wosy-cli/src/semantic_cache_command.rs b/crates/wosy-cli/src/semantic_cache_command.rs
+index 6c812bf..0e7b2d6 100644
+--- a/crates/wosy-cli/src/semantic_cache_command.rs
++++ b/crates/wosy-cli/src/semantic_cache_command.rs
+@@ -2,11 +2,9 @@
+ //! snapshots only; there is no Build, Check, or source-only pin fallback.
+ 
+ use super::CacheCommand;
+-use std::{env, fs, io::{self, Write}};
+-use wosy_cli::{local_build_daemon::SourceStoreCustody, source_recovery::ClientSourceLimits,
+-    source_state::{AcknowledgedSourceGeneration, SqliteSourceState}};
+-use wosy_daemon::{SemanticPinKey, SemanticPinReflection};
+-use wosy_protocol::SemanticSnapshotRoot;
++use std::{env, io::{self, Write}};
++use wosy_cli::{semantic_pin_delivery::Mutation, source_state::SqliteSourceState};
++use wosy_daemon::SemanticPinKey;
+ 
+ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+ 
+@@ -26,75 +24,14 @@ pub(super) fn run(command: CacheCommand) -> Result<()> {
+         return Ok(());
+     }
+ 
+-    // Invalid operation on a project without a selected root must not
+-    // initialize a cache merely to report the missing selection.
+-    match fs::symlink_metadata(root.join(".wosy/client.sqlite")) {
+-        Ok(metadata) if metadata.is_file() => {}
+-        Ok(_) => return Err("invalid local semantic cache database".into()),
+-        Err(error) if error.kind() == io::ErrorKind::NotFound => return match command {
+-            CacheCommand::Pin { .. } => Err("no active semantic SnapshotRoot to pin".into()),
+-            CacheCommand::Unpin { .. } => Err("no named semantic pin with that name".into()),
+-            CacheCommand::List => unreachable!("list is read-only"),
+-        },
+-        Err(error) => return Err(error.into()),
+-    }
+-    let custody = SourceStoreCustody::try_acquire(&root)?
+-        .ok_or("local semantic cache is busy; retry the command")?;
+-    let mut client = SqliteSourceState::open(&root, ClientSourceLimits {
+-        nodes: usize::MAX, encoded_bytes: usize::MAX,
+-    })?;
+-    enum Mutation {
+-        Pin { name: String, source: AcknowledgedSourceGeneration, profile: String, snapshot: SemanticSnapshotRoot },
+-        Unpin { name: String, generation: i64 },
+-    }
+     let mutation = match command {
+-        CacheCommand::Pin { name } => {
+-            let (source, profile, snapshot) = client.capture_current_semantic_selection()?
+-                .ok_or("no active semantic SnapshotRoot to pin")?;
+-            Mutation::Pin { name, source, profile, snapshot }
+-        }
+-        CacheCommand::Unpin { name } => {
+-            let generation = client.read_named_semantic_generation(&name)?
+-                .ok_or("no named semantic pin with that name")?;
+-            Mutation::Unpin { name, generation }
+-        }
++        CacheCommand::Pin { name } => Mutation::Pin { name },
++        CacheCommand::Unpin { name } => Mutation::Unpin { name },
+         CacheCommand::List => unreachable!("list is read-only"),
+     };
+-    match fs::symlink_metadata(custody.store_path()) {
+-        Ok(metadata) if metadata.is_dir() => {}
+-        Ok(_) => return Err("invalid local daemon graph path".into()),
+-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+-            return Err("the retained local daemon graph is missing".into());
+-        }
+-        Err(error) => return Err(error.into()),
+-    }
+-    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+-    runtime.block_on(async {
+-        let store = custody.open_store()?;
+-        let result: Result<()> = async {
+-            let intent = match mutation {
+-                Mutation::Pin { name, source, profile, snapshot } => {
+-                    if store.read_semantic_snapshot(snapshot)?.is_none() {
+-                        return Err("the selected semantic SnapshotRoot is not retained by the local daemon".into());
+-                    }
+-                    client.retain_current_named_semantic_selection(&source, &profile, snapshot, &name)?
+-                        .ok_or("the current semantic SnapshotRoot changed before the pin")?
+-                }
+-                Mutation::Unpin { name, generation } => {
+-                    client.release_named_semantic_selection(&name, generation)?
+-                        .ok_or("the named semantic pin changed before release")?
+-                }
+-            };
+-            match store.reflect_semantic_pin(&intent).await? {
+-                SemanticPinReflection::Durable => Ok(()),
+-                SemanticPinReflection::MissingSnapshot => Err("semantic pin was not reflected: snapshot is missing".into()),
+-                SemanticPinReflection::Superseded => Err("semantic pin was superseded by a newer local intent".into()),
+-                SemanticPinReflection::RetryAfterConflict => Err("semantic pin has a pending reflection after a storage conflict".into()),
+-            }
+-        }.await;
+-        let close = store.close().await;
+-        result?;
+-        close?;
+-        Ok(())
+-    })
++    #[cfg(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
++    { super::installed_main_flow::run_semantic_pin(&root, mutation) }
++    #[cfg(not(all(feature = "internal-checker", any(feature = "installed-retained-owner", feature = "installed-cache-fixture"))))]
++    { let _ = mutation; Err("cache pinning requires the installed compiler daemon".into()) }
+ }
++
+diff --git b/crates/wosy-cli/src/semantic_pin_delivery.rs b/crates/wosy-cli/src/semantic_pin_delivery.rs
+new file mode 100644
+index 0000000..5eaf6a4
+--- /dev/null
++++ b/crates/wosy-cli/src/semantic_pin_delivery.rs
+@@ -0,0 +1,88 @@
++//! One installed daemon owns graph mutations. The authenticated client asks
++//! for a human-facing pin operation; it cannot submit an arbitrary pin
++//! intent, root digest or compiler-state replacement.
++use crate::{local_build_daemon::SourceStoreCustody, source_recovery::ClientSourceLimits,
++    source_state::SqliteSourceState};
++use serde::{Deserialize, Serialize};
++use std::{fs, io, path::Path};
++use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
++use wosy_daemon::{SemanticPinReflection, SourceStore};
++use wosy_protocol::{SessionFrameReader, encode_session_frame};
++
++type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
++
++#[derive(Deserialize, Serialize)]
++#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
++pub enum Mutation { Pin { name: String }, Unpin { name: String } }
++
++#[derive(Deserialize, Serialize)]
++#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
++enum Receipt { Durable, Refused { reason: String } }
++
++pub async fn request(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), mutation: Mutation,
++) -> Result<()> {
++    wire.write_all(&encode_session_frame(&mutation)?).await?;
++    wire.flush().await?;
++    match SessionFrameReader::default().read(wire).await?
++        .ok_or("installed semantic pin channel did not return its exact outcome")?
++    {
++        Receipt::Durable => Ok(()),
++        Receipt::Refused { reason } => Err(reason.into()),
++    }
++}
++
++pub async fn serve(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), root: &Path, global: &SourceStore,
++) -> Result<()> {
++    let mutation = SessionFrameReader::default().read(wire).await?
++        .ok_or("missing authenticated semantic pin operation")?;
++    let receipt = match apply(root, global, mutation).await {
++        Ok(()) => Receipt::Durable,
++        Err(error) => Receipt::Refused { reason: error.to_string() },
++    };
++    wire.write_all(&encode_session_frame(&receipt)?).await?;
++    wire.flush().await?;
++    Ok(())
++}
++
++async fn apply(root: &Path, global: &SourceStore, mutation: Mutation) -> Result<()> {
++    match fs::symlink_metadata(root.join(".wosy/client.sqlite")) {
++        Ok(metadata) if metadata.is_file() => {}
++        Ok(_) => return Err("invalid local semantic cache database".into()),
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(match mutation {
++            Mutation::Pin { .. } => "no active semantic SnapshotRoot to pin".into(),
++            Mutation::Unpin { .. } => "no named semantic pin with that name".into(),
++        }),
++        Err(error) => return Err(error.into()),
++    }
++    let _custody = SourceStoreCustody::try_acquire(root)?
++        .ok_or("local semantic cache is busy; retry the command")?;
++    let mut client = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })?;
++    let intent = match mutation {
++        Mutation::Pin { name } => {
++            let (source, profile, snapshot) = client.capture_current_semantic_selection()?
++                .ok_or("no active semantic SnapshotRoot to pin")?;
++            if global.read_semantic_snapshot(snapshot)?.is_none() {
++                return Err("the selected semantic SnapshotRoot is not retained by the installed daemon".into());
++            }
++            client.retain_current_named_semantic_selection(&source, &profile, snapshot, &name)?
++                .ok_or("the current semantic SnapshotRoot changed before the pin")?
++        }
++        Mutation::Unpin { name } => {
++            let generation = client.read_named_semantic_generation(&name)?
++                .ok_or("no named semantic pin with that name")?;
++            client.release_named_semantic_selection(&name, generation)?
++                .ok_or("the named semantic pin changed before release")?
++        }
++    };
++    // The intent is local, canonical SQLite custody; peers never choose
++    // the digest, generation or bytes of a retained compiler graph.
++    match global.reflect_semantic_pin(&intent).await? {
++        SemanticPinReflection::Durable => Ok(()),
++        SemanticPinReflection::MissingSnapshot => Err(format!("semantic SnapshotRoot {} absent",
++            intent.snapshot.hex()).into()),
++        SemanticPinReflection::Superseded => Err("semantic pin superseded by a newer local intent".into()),
++        SemanticPinReflection::RetryAfterConflict => Err("semantic pin needs reflection after a storage conflict".into()),
++    }
++}
 diff --git a/crates/wosy-cli/src/source_preparation/wasip1_inputs.rs b/crates/wosy-cli/src/source_preparation/wasip1_inputs.rs
 index 6f302a6..715cabf 100644
 --- a/crates/wosy-cli/src/source_preparation/wasip1_inputs.rs
@@ -12510,7 +12771,7 @@ index fff169d..e445e45 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git b/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..461a52f
+index 0000000..408f0fb
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
 @@ -0,0 +1,1667 @@
@@ -13274,7 +13535,7 @@ index 0000000..461a52f
 +            fs::write(&path, bytes)?;
 +            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
 +        }
-+        fs::write(root.join("src/main.w"), "%%start\nhelper = namespace helper \"helper.w\";\nu32 a = comptime first { u32 n = core.comp_param(\"fixture.value\", 5); u32 incremented = n + 1; incremented = incremented - 1; incremented };\nu32() read = fn { a + helper.b };\n%%end\n")?;
++        fs::write(root.join("src/main.w"), "%%start\nhelper = namespace helper \"helper.w\";\nu32 a = comptime first { u32 n = if (true) { core.comp_param(\"fixture.value\", 5) } else { 0 }; u32 incremented = n + 1; incremented = incremented - 1; incremented };\nu32() read = fn { a + helper.b };\n%%end\n")?;
 +        fs::write(root.join("first.input"), "first")?;
 +        fs::write(root.join("consumer.second.input"), "consumer's addition")?;
 +        let manifest = r#"
@@ -14751,10 +15012,67 @@ index da71c3e..dcba417 100644
 +    assert any(record["comptime"]["observed_evaluators"][0]["terminal"])
      subprocess.run(["wasmtime", "run", "-C", "cache=n", "--invoke", "observe_fixture", record["executable"]], check=True)
 diff --git a/crates/wosy-cli/tests/main_flow_input.rs b/crates/wosy-cli/tests/main_flow_input.rs
-index 31ce44b..26e89d3 100644
+index 31ce44b..dfe3ef1 100644
 --- a/crates/wosy-cli/tests/main_flow_input.rs
 +++ b/crates/wosy-cli/tests/main_flow_input.rs
-@@ -1483,7 +1483,7 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
+@@ -1305,12 +1305,9 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
+     assert!(empty.status.success() && empty.stdout.is_empty());
+     let missing_pin = cli("pin",Some("absent"));
+     assert!(!missing_pin.status.success()
+-        && String::from_utf8_lossy(&missing_pin.stderr).contains("no active semantic SnapshotRoot"));
+-    let missing_release = cli("unpin",Some("absent"));
+-    assert!(!missing_release.status.success()
+-        && String::from_utf8_lossy(&missing_release.stderr).contains("no named semantic pin"));
++        && String::from_utf8_lossy(&missing_pin.stderr).contains("requires the installed compiler daemon"));
+     assert!(!root.join(".wosy").exists(),"cache misses must not initialize a fresh project");
+-    let path = root.join(".wosy/incremental-daemon");
++    let path = root.join("test-global-owner-graph");
+     fs::create_dir_all(&path).unwrap();
+     {
+         use std::os::unix::fs::PermissionsExt;
+@@ -1461,20 +1458,34 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
+         assert!(historical.evict_inactive_owned_semantic_snapshot(&new, selected.root, old).await.unwrap().is_some());
+         assert!(historical.read_semantic_snapshot(old).unwrap().is_none());
+         assert!(historical.read_semantic_snapshot(newer).unwrap().is_some());
+-        Arc::into_inner(historical).unwrap().close().await.unwrap();
+-        let pinned = cli("pin",Some("from-cli"));
+-        assert!(pinned.status.success(),"{}",String::from_utf8_lossy(&pinned.stderr));
++        use wosy_cli::semantic_pin_delivery::Mutation;
++        let mutate = |operation| {
++            let store = historical.clone();
++            let root = root.clone();
++            async move {
++                let (mut wire, mut server) = tokio::io::duplex(16 * 1024);
++                let (request, served) = tokio::join!(
++                    wosy_cli::semantic_pin_delivery::request(&mut wire, operation),
++                    wosy_cli::semantic_pin_delivery::serve(&mut server, &root, &store)
++                );
++                served.unwrap();
++                request
++            }
++        };
++        mutate(Mutation::Pin { name: "from-cli".into() }).await.unwrap();
+         let listed = cli("list",None);
+         assert!(listed.status.success(),"{}",String::from_utf8_lossy(&listed.stderr));
+         assert_eq!(String::from_utf8(listed.stdout).unwrap(),
+             format!("named from-cli app dev {}\n",newer.identity().hex()));
+-        let unpinned = cli("unpin",Some("from-cli"));
+-        assert!(unpinned.status.success(),"{}",String::from_utf8_lossy(&unpinned.stderr));
++        mutate(Mutation::Unpin { name: "from-cli".into() }).await.unwrap();
+         let listed = cli("list",None);
+         assert!(listed.status.success() && listed.stdout.is_empty());
++        assert!(!root.join(".wosy/incremental-daemon").exists(),
++            "the named pin never opens a different workspace-local graph");
+         fs::write(root.join("library.w"), "%%start\ni32 value = 99;\n%%end\n").unwrap();
+-        let stale = cli("pin",Some("obsolete"));
+-        assert!(!stale.status.success() && String::from_utf8_lossy(&stale.stderr).contains("no active semantic SnapshotRoot"));
++        let stale = mutate(Mutation::Pin { name: "obsolete".into() }).await.unwrap_err();
++        assert!(stale.to_string().contains("no active semantic SnapshotRoot"));
++        Arc::into_inner(historical).unwrap().close().await.unwrap();
+         assert!(!root.join(".wosy/artifacts").exists());
+     });
+ }
+@@ -1483,7 +1494,7 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
  #[test]
  fn authored_root_artifacts_select_distinct_exact_partitions_in_one_profile() {
      use wosy_daemon::{BaseCstAdmissionLimits, RootedLlvmOrigin, RootedLlvmProjection, RootedLlvmUnsupported,
@@ -14763,7 +15081,7 @@ index 31ce44b..26e89d3 100644
      let scratch = project();
      let root = &scratch.0;
      fs::write(root.join("main.w"), "%%start\nu32() draw = fn { 7 };\n%%end\n").unwrap();
-@@ -1513,12 +1513,27 @@ panel_draw = "draw"
+@@ -1513,12 +1524,27 @@ panel_draw = "draw"
              let worker = Arc::clone(&worker);
              async move {
                  let session = worker.open_build_diagnostics(selected, Duration::from_secs(10)).await.unwrap().unwrap();
@@ -14793,7 +15111,7 @@ index 31ce44b..26e89d3 100644
                  assert_eq!((main.partition.origin, panel.partition.origin), origin);
                  let bytes = std::str::from_utf8(&panel.partition.bytes).unwrap();
                  assert!(bytes.contains(&format!("@{alias}(")), "{bytes}");
-@@ -1527,14 +1542,16 @@ panel_draw = "draw"
+@@ -1527,14 +1553,16 @@ panel_draw = "draw"
                  if check_ordinary {
                      let RootedLlvmProjection::Emitted(default) = session.project_ordinary_llvm(
                          "dev".into(), limits, usize::MAX).await.unwrap() else { panic!("ordinary native projection"); };
@@ -14812,7 +15130,7 @@ index 31ce44b..26e89d3 100644
          let old = observe(first.clone(), "panel_draw", true, (derived, derived)).await;
          assert_ne!(old.0, old.1);
  
-@@ -1558,6 +1575,12 @@ panel_draw = "draw"
+@@ -1558,6 +1586,12 @@ panel_draw = "draw"
          let runtime_only = client.acknowledged_build_source("app").unwrap().unwrap();
          assert_eq!(new, observe(runtime_only, "panel_render", false, (warm, warm)).await,
              "runner configuration is not source or code generation identity");
@@ -14825,6 +15143,73 @@ index 31ce44b..26e89d3 100644
          assert!(!root.join(".wosy/artifacts").exists(), "opaque builders never launched by this projection");
          drop(worker);
          Arc::into_inner(store).unwrap().close().await.unwrap();
+@@ -2176,12 +2210,38 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure()
+         assert!(store.snapshot(first.root).unwrap().is_none());
+         let after = store.plan_source_retention(second.root, &[], &[], 20_000).unwrap();
+         assert_eq!(released.nodes_visited - after.nodes_visited, released.candidate_only_nodes);
+-        Arc::into_inner(store).unwrap().close().await.unwrap();
++        let mut owned = Arc::into_inner(store).unwrap();
++        let orphan_payload = b"orphaned canonical compiler CAS content";
++        let orphan_id = wosy_protocol::NodeId(*blake3::hash(orphan_payload).as_bytes());
++        let cas = db.join("cas");
++        fs::create_dir_all(&cas).unwrap();
++        let orphan = cas.join(orphan_id.hex());
++        fs::write(&orphan, orphan_payload).unwrap();
++        let unrelated = cas.join("fixture-not-a-canonical-object");
++        fs::write(&unrelated, b"keep").unwrap();
++        let held = owned.snapshot(second.root).unwrap().unwrap();
++        assert!(owned.reclaim_orphaned_compiler_payloads(Duration::ZERO, 100_000, 20_000).unwrap().is_none());
++        assert!(orphan.is_file());
++        assert!(owned.reclaim_withdrawn_source_records(&second, &[first.root], 20_000).await.unwrap().is_none());
++        drop(held);
++        let sweep = owned.reclaim_withdrawn_source_records(&second, &[first.root], 20_000).await.unwrap()
++            .expect("idle exclusive store can reclaim validated withdrawn source");
++        assert_eq!(sweep.retired_roots_reclaimed, 1);
++        assert!(sweep.node_records_reclaimed > 0);
++        assert!(sweep.node_bytes_reclaimed > 0);
++        assert!(owned.snapshot(first.root).unwrap().is_none());
++        assert!(owned.snapshot(second.root).unwrap().is_some());
++        let reclaimed = owned.reclaim_orphaned_compiler_payloads(Duration::ZERO, 100_000, 20_000)
++            .unwrap().expect("idle compiler owns the reclamation cut");
++        assert!(reclaimed.payloads >= 1);
++        assert!(!orphan.exists());
++        assert!(unrelated.is_file());
++        owned.close().await.unwrap();
+ 
+         let store = Arc::new(SourceStore::open(&db, 8 << 20).unwrap());
+         assert_eq!(execute(&store, second, "dev").await,
+             (MainFlowCheckOrigin::Resumed, vec![Some(vec![41]), Some(vec![42])]),
+-            "the continued branch remains reachable under the selected root after producer retirement");
++            "the continued branch remains reachable under the selected root after physical source-record reclamation");
+         Arc::into_inner(store).unwrap().close().await.unwrap();
+     });
+ }
+@@ -2867,3 +2927,25 @@ fn official_provider_child() {
+         println!("{result:?}; output={}", String::from_utf8(out).unwrap());
+     });
+ }
++
++#[test]
++fn nested_comptime_parameter_reuses_ordinary_contextual_types() {
++    use std::collections::BTreeMap;
++    use wosy_compiler::{prepare_wasip1_comptime_continuation_with_parameters, ComptimeParameter};
++    let source = wosy_syntax::SourceIdentity::new("contextual-fixture".into(), "app".into(),
++        "main.w".into(), "exact-fixture".into());
++    let text = "%%start
++u32 value = comptime selected { u32 local = if (true) { core.comp_param(\"fixture.value\", 5) } else { 0 }; local };
++%%end";
++    let derive = |number| {
++        let parsed = wosy_syntax::parse_with_snapshot(source.clone(), text.to_owned(), &[]);
++        prepare_wasip1_comptime_continuation_with_parameters(vec![(parsed, Vec::new())], vec![source.clone()],
++            &source, "selected", BTreeMap::from([("fixture.value".into(), ComptimeParameter::Integer(number))]),
++            1 << 20, 1 << 20).expect("the ordinary typed evaluator admits its nested selected parameter")
++    };
++    let initial = derive(11);
++    let changed = derive(13);
++    assert_eq!(initial.evaluator().output().parameter_names(), &["fixture.value".to_owned()]);
++    assert_eq!(changed.evaluator().output().parameter_names(), &["fixture.value".to_owned()]);
++    assert_ne!(initial.evaluator().llvm(), changed.evaluator().llvm());
++}
 diff --git a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs b/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
 index 7edddfa..c282dbc 100644
 --- a/crates/wosy-cli/tests/ordinary_typed_frontdoor.rs
@@ -17880,7 +18265,7 @@ index 2a81090..4d98188 100644
                  LiteralItem::Delimiter(byte) => writer.write_all(&[*byte])?,
              }
 diff --git a/crates/wosy-compiler/src/scalar/comptime/stdout.rs b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
-index 2666134..c314e68 100644
+index 2666134..fcc7ee1 100644
 --- a/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 +++ b/crates/wosy-compiler/src/scalar/comptime/stdout.rs
 @@ -1,6 +1,6 @@
@@ -18588,7 +18973,7 @@ index 2666134..c314e68 100644
      }, llvm, occurrence))
  }
  
-@@ -467,37 +851,135 @@ struct ClosedBodyFacts {
+@@ -467,37 +851,167 @@ struct ClosedBodyFacts {
      imports: BTreeSet<(String, String)>,
  }
  
@@ -18610,29 +18995,61 @@ index 2666134..c314e68 100644
 +        name.to_owned()
 +    };
 +    let parameter = |name: &str| parameters.get(&resolved(name)).cloned();
-+    let is_parameter = |value: &ScalarExpression| matches!(value, ScalarExpression::Call {
-+        receiver: Some(receiver), name, .. } if receiver == "core" && name == "comp_param");
-+    for item in &mut body.items {
-+        if let ScalarBlockItem::LocalBinding(binding) = item {
-+            if is_parameter(&binding.value) {
-+                if let Some(observed) = super::rewrite_parameter(&mut binding.value, &binding.declared_type, scope, &parameter)? {
-+                    names.insert(resolved(&observed.name));
++    fn visit_value(
++        value: &mut ScalarExpression, expected: &ScalarType,
++        scope: &impl Fn(ByteSpan) -> SourceSpan,
++        parameter: &impl Fn(&str) -> Option<super::ComptimeParameter>,
++        record: &mut impl FnMut(&str),
++    ) -> Result<bool, ClosedComptimeRejection> {
++        if matches!(value, ScalarExpression::Call { receiver: Some(owner), name, .. }
++            if owner == "core" && name == "comp_param")
++        {
++            let Some(observed) = super::rewrite_parameter(value, expected, scope, parameter)? else { return Ok(false); };
++            record(&observed.name);
++            return Ok(true);
++        }
++        Ok(match value {
++            ScalarExpression::Block(block) => visit_block(block, expected, scope, parameter, record)?,
++            ScalarExpression::If { condition, then_branch, else_branch, .. } => {
++                let condition = visit_value(condition, &ScalarType::Bool, scope, parameter, record)?;
++                let yes = visit_block(then_branch, expected, scope, parameter, record)?;
++                let no = visit_block(else_branch, expected, scope, parameter, record)?;
++                condition || yes || no
++            }
++            // Other contextual operators are handled only by their own
++            // ordinary typing. Never guess a numeric type from token text.
++            _ => false,
++        })
++    }
++
++    fn visit_block(
++        body: &mut ScalarBlock, result: &ScalarType,
++        scope: &impl Fn(ByteSpan) -> SourceSpan,
++        parameter: &impl Fn(&str) -> Option<super::ComptimeParameter>,
++        record: &mut impl FnMut(&str),
++    ) -> Result<bool, ClosedComptimeRejection> {
++        let mut rewritten = false;
++        for item in &mut body.items {
++            if let ScalarBlockItem::LocalBinding(binding) = item {
++                if visit_value(&mut binding.value, &binding.declared_type, scope, parameter, record)? {
++                    let [out] = binding.output_values.as_mut_slice() else { return Err(ClosedComptimeRejection::InvalidParse); };
++                    out.value = binding.value.clone();
++                    rewritten = true;
 +                }
-+                binding.output_values[0].value = binding.value.clone();
 +            }
 +        }
-+    }
-+    if let Some(ScalarBlockItem::Expression(value)) = body.items.last_mut() {
-+        if is_parameter(value) {
-+            if let Some(observed) = super::rewrite_parameter(value, result, scope, &parameter)? {
-+                names.insert(resolved(&observed.name));
-+            }
-+            if let [tail] = body.final_output_values.as_mut_slice() {
++        if let Some(ScalarBlockItem::Expression(value)) = body.items.last_mut() {
++            if visit_value(value, result, scope, parameter, record)? {
++                let [tail] = body.final_output_values.as_mut_slice() else { return Err(ClosedComptimeRejection::InvalidParse); };
 +                tail.value = value.clone();
 +                tail.ty = result.clone();
++                rewritten = true;
 +            }
 +        }
++        Ok(rewritten)
 +    }
++
++    visit_block(body, result, scope, &parameter, &mut |name| { names.insert(resolved(name)); })?;
 +    Ok(names.into_iter().collect())
 +}
 +
@@ -18742,7 +19159,7 @@ index 2666134..c314e68 100644
              _ => return None,
          }
      }
-@@ -506,13 +988,31 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
+@@ -506,13 +1020,31 @@ fn closed_evaluator_body(body: &ScalarBlock, allow_imports: bool) -> Option<Clos
  
  /// Nodes own only IDs of earlier nodes, so shared nominal subshapes
  /// need one row and dropping even a deep plan does not recurse.
@@ -18776,7 +19193,7 @@ index 2666134..c314e68 100644
  impl ShapePlan {
      fn scalar(shape: Shape) -> Self {
          Self { nodes: vec![shape], nominal: vec![None], root: 0 }
-@@ -524,7 +1024,7 @@ impl ShapePlan {
+@@ -524,7 +1056,7 @@ impl ShapePlan {
          fn length(out: &mut impl Write, value: usize) -> io::Result<()> {
              out.write_all(&(value as u64).to_le_bytes())
          }
@@ -18785,7 +19202,7 @@ index 2666134..c314e68 100644
          length(out, self.nodes.len())?;
          length(out, self.root)?;
          for (shape, nominal) in self.nodes.iter().zip(&self.nominal) {
-@@ -533,6 +1033,8 @@ impl ShapePlan {
+@@ -533,6 +1065,8 @@ impl ShapePlan {
                  Shape::Bool => out.write_all(b"b")?,
                  Shape::I32 => out.write_all(b"i")?,
                  Shape::U32 => out.write_all(b"u")?,
@@ -18794,7 +19211,7 @@ index 2666134..c314e68 100644
                  Shape::Utf8 => out.write_all(b"t")?,
                  Shape::Array { count, element } => {
                      out.write_all(b"a")?;
-@@ -604,7 +1106,7 @@ fn shape_for<'a>(
+@@ -604,7 +1138,7 @@ fn shape_for<'a>(
                                  if let Some(fields) = text_fields {
                                      fields.insert(id.clone(), [&data.id, &length.id]);
                                  }
@@ -18803,7 +19220,7 @@ index 2666134..c314e68 100644
                              } else {
                                  memo.insert(&structure.id, Visit::Active);
                                  tasks.push(Task::Struct(structure));
-@@ -624,12 +1126,12 @@ fn shape_for<'a>(
+@@ -624,12 +1158,12 @@ fn shape_for<'a>(
                  let first = results.len().checked_sub(structure.fields.len())?;
                  let fields = structure.fields.iter().zip(results.drain(first..))
                      .map(|(field, index)| (Arc::from(field.name.as_str()), index)).collect();
@@ -18819,7 +19236,7 @@ index 2666134..c314e68 100644
          nodes.push(shape);
          results.push(index);
      }
-@@ -662,6 +1164,7 @@ impl PreparedComptimeStdout {
+@@ -662,6 +1196,7 @@ impl PreparedComptimeStdout {
      pub fn site(&self) -> &SourceSpan { &self.site }
      pub fn result_type(&self) -> &ScalarType { &self.result_type }
      pub fn captured_scalars(&self) -> &[ComptimeCapturedScalar] { &self.captures }
@@ -18827,7 +19244,7 @@ index 2666134..c314e68 100644
  
      /// Write the exact compiler-observed ordinary literal when the whole
      /// selected body is that value. A computed body still needs the evaluator.
-@@ -718,6 +1221,8 @@ enum DecodedItem {
+@@ -718,6 +1253,8 @@ enum DecodedItem {
      Bool(bool),
      I32(i32),
      U32(u32),
@@ -18836,7 +19253,7 @@ index 2666134..c314e68 100644
      Utf8(Vec<u8>),
      EndCollection(usize),
  }
-@@ -733,8 +1238,10 @@ impl DecodedRecord<'_> {
+@@ -733,8 +1270,10 @@ impl DecodedRecord<'_> {
          for item in self.items {
              let value = match item {
                  DecodedItem::Bool(value) => ScalarExpression::Boolean { value, span },
@@ -18848,7 +19265,7 @@ index 2666134..c314e68 100644
                  DecodedItem::Utf8(value) => ScalarExpression::Utf8 { value, span },
                  DecodedItem::EndCollection(index) => match &self.plan.nodes[index] {
                      Shape::Array { count, .. } => {
-@@ -784,6 +1291,8 @@ fn decode<'plan>(shape: &'plan ShapePlan, stdout: &[u8], budget: usize) -> Resul
+@@ -784,6 +1323,8 @@ fn decode<'plan>(shape: &'plan ShapePlan, stdout: &[u8], budget: usize) -> Resul
                      }
                      Shape::I32 => DecodedItem::I32(i32::try_from(parser.decimal(true)?).map_err(|_| Error::OutOfRange)?),
                      Shape::U32 => DecodedItem::U32(u32::try_from(parser.decimal(false)?).map_err(|_| Error::OutOfRange)?),
@@ -18857,7 +19274,7 @@ index 2666134..c314e68 100644
                      Shape::Utf8 => DecodedItem::Utf8(parser.text()?),
                      Shape::Array { .. } | Shape::Struct(_) => {
                          parser.eat(b"[")?;
-@@ -824,7 +1333,7 @@ impl Parser<'_> {
+@@ -824,7 +1365,7 @@ impl Parser<'_> {
          Ok(())
      }
  
@@ -18866,7 +19283,7 @@ index 2666134..c314e68 100644
          use ComptimeStdoutError as Error;
          let negative = signed && self.input.starts_with(b"-");
          if negative { self.eat(b"-")?; }
-@@ -832,10 +1341,10 @@ impl Parser<'_> {
+@@ -832,10 +1373,10 @@ impl Parser<'_> {
          self.input = rest;
          if first == b'0' && !negative { return Ok(0); }
          if !(b'1'..=b'9').contains(&first) { return Err(Error::NonCanonical); }
@@ -18879,7 +19296,7 @@ index 2666134..c314e68 100644
                  .ok_or(Error::OutOfRange)?;
              self.input = tail;
          }
-@@ -944,7 +1453,7 @@ mod continuation_tests {
+@@ -944,7 +1485,7 @@ mod continuation_tests {
                  let embedding = (index == 0).then_some(EmbeddedComptimeExpression {
                      site: &owner.occurrence.site, expression: &owner.occurrence.initializer, value: &value,
                  });
@@ -23036,6 +23453,168 @@ index 0000000..9caebe7
 +        }).await?
 +    }
 +}
+diff --git b/crates/wosy-daemon/src/cas_sweep.rs b/crates/wosy-daemon/src/cas_sweep.rs
+new file mode 100644
+index 0000000..9490f58
+--- /dev/null
++++ b/crates/wosy-daemon/src/cas_sweep.rs
+@@ -0,0 +1,156 @@
++//! Exclusive, nondestructive-to-live-state maintenance of the owned CAS.
++//! Graph reclamation and KV compaction are separate operations.
++use super::{Kind, Node, NodeId, Result, SourceStore, NODES};
++use std::{collections::BTreeSet, fs, io, os::unix::fs::MetadataExt, time::{Duration, SystemTime}};
++use surrealkv::{LSMIterator, Mode};
++
++#[derive(Debug, Eq, PartialEq)]
++pub struct OrphanPayloadsReclaimed {
++    pub records_examined: usize,
++    pub files_examined: usize,
++    pub payloads: usize,
++    pub bytes: u64,
++}
++
++impl SourceStore {
++    /// Run on exclusive store custody, never concurrently with compiler
++    /// workers or attached query roots. No manifest, source, pin record,
++    /// arbitrary project path, other filesystem tree or referenced object
++    /// is a deletion target. Budget exhaustion refuses before any unlink.
++    #[doc(hidden)]
++    pub fn reclaim_orphaned_compiler_payloads(
++        &mut self, minimum_age: Duration, record_budget: usize, file_budget: usize,
++    ) -> Result<Option<OrphanPayloadsReclaimed>> {
++        if !self.exclusive_reclamation_cut_is_idle() { return Ok(None); }
++        // A crash must not restore a pre-reclamation graph cut after its
++        // content files have been durably unlinked.
++        self.tree.flush_wal(true)?;
++        let mut report = OrphanPayloadsReclaimed { records_examined: 0, files_examined: 0, payloads: 0, bytes: 0 };
++        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
++        let mut reachable = BTreeSet::new();
++        let mut scan = tx.range([NODES].as_slice(), [NODES + 1].as_slice())?;
++        scan.seek_first()?;
++        while scan.valid() {
++            if report.records_examined == record_budget { return Err("compiler CAS reclamation exceeded the graph census budget".into()); }
++            let row = scan.key().user_key();
++            if row.len() != 33 || row[0] != NODES { return Err("invalid compiler CAS graph census record".into()); }
++            let id = NodeId(row[1..].try_into()?);
++            let value = scan.value_ref()?;
++            if Node::id(value.as_ref()) != id { return Err("compiler CAS graph census digest differs".into()); }
++            let node = Node::decode(value.as_ref()).ok_or("invalid compiler CAS graph census node")?;
++            let referenced = match node.kind {
++                Kind::BaseDeclarations | Kind::RetainedTypedCasBody => super::base_declarations::cas_digest(&node.data)?,
++                Kind::SemanticComptime | Kind::SemanticBuild | Kind::SemanticCheck =>
++                    super::semantic_snapshot::component_payload_digest(&node)?,
++                _ => None,
++            };
++            if let Some(digest) = referenced { reachable.insert(digest); }
++            report.records_examined += 1;
++            scan.next()?;
++        }
++
++        // Retain unrecognized names, staged files, symlinks and external
++        // hard links. Only complete, owned content-addressed files qualify.
++        let first = match fs::symlink_metadata(&self.blobs) {
++            Ok(metadata) if metadata.is_dir() => metadata,
++            Ok(_) => return Err("owned compiler CAS is not a directory".into()),
++            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Some(report)),
++            Err(error) => return Err(error.into()),
++        };
++        let now = SystemTime::now();
++        let mut candidates = Vec::new();
++        for entry in fs::read_dir(&self.blobs)? {
++            if report.files_examined == file_budget { return Err("compiler CAS reclamation exceeded the file census budget".into()); }
++            report.files_examined += 1;
++            let entry = entry?;
++            let name = entry.file_name();
++            let Some(raw) = name.to_str() else { continue; };
++            let Ok(digest) = NodeId::parse_hex(raw) else { continue; };
++            if digest.hex() != raw || reachable.contains(&digest) { continue; }
++            let path = self.blob_path(digest);
++            let entry = fs::symlink_metadata(&path)?;
++            if !entry.is_file() || entry.nlink() != 1 || entry.uid() != first.uid()
++                || now.duration_since(entry.modified()?).map_or(true, |age| age < minimum_age)
++            { continue; }
++            let mut held = wosy_project::packages::GitDirectory::compiler_payload(&self.blobs, std::path::Path::new(raw))?;
++            let resolved = held.metadata()?;
++            if !same_file(&entry, &resolved) || blake3::Hasher::new().update_reader(&mut held)?.finalize().as_bytes() != &digest.0 {
++                return Err("unreferenced compiler CAS file did not verify as its named content".into());
++            }
++            report.bytes = report.bytes.checked_add(resolved.len()).ok_or("compiler CAS reclamation byte-count overflow")?;
++            candidates.push((digest, resolved));
++        }
++
++        let last_dir = fs::symlink_metadata(&self.blobs)?;
++        if !same_file(&first, &last_dir) { return Err("compiler CAS directory changed before reclamation".into()); }
++        for (digest, expected) in &candidates {
++            if !same_file(expected, &fs::symlink_metadata(self.blob_path(*digest))?) {
++                return Err("compiler CAS file changed before reclamation".into());
++            }
++        }
++        for (digest, expected) in candidates {
++            let path = self.blob_path(digest);
++            if !same_file(&expected, &fs::symlink_metadata(&path)?) {
++                return Err("compiler CAS file changed during reclamation".into());
++            }
++            fs::remove_file(path)?;
++            report.payloads += 1;
++        }
++        if report.payloads != 0 { fs::File::open(&self.blobs)?.sync_all()?; }
++        Ok(Some(report))
++    }
++}
++
++fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
++    left.dev() == right.dev() && left.ino() == right.ino() && left.file_type() == right.file_type()
++        && left.len() == right.len() && left.uid() == right.uid() && left.nlink() == right.nlink()
++        && left.mtime() == right.mtime() && left.mtime_nsec() == right.mtime_nsec()
++        && left.ctime() == right.ctime() && left.ctime_nsec() == right.ctime_nsec()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::{AtomicU64, Ordering};
++
++    #[tokio::test]
++    async fn only_verified_orphan_payload_is_reclaimed_after_preparation_releases() -> Result<()> {
++        static COUNTER: AtomicU64 = AtomicU64::new(0);
++        let root = std::env::temp_dir().join(format!("wosy-cas-reclaim-{}-{}", std::process::id(),
++            COUNTER.fetch_add(1, Ordering::Relaxed)));
++        fs::create_dir(&root)?;
++        struct Scratch(std::path::PathBuf);
++        impl Drop for Scratch {
++            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
++        }
++        let scratch = Scratch(root);
++        let mut store = SourceStore::open(&scratch.0, 8 << 20)?;
++        let size = super::super::base_declarations::INLINE_BYTES + 1;
++        let live_content = vec![71; size];
++        let orphan_content = vec![201; size];
++        let live = NodeId(*blake3::hash(&live_content).as_bytes());
++        let orphan = NodeId(*blake3::hash(&orphan_content).as_bytes());
++        let retained = store.pack_typed_body(live_content)?;
++        store.pack_typed_body(orphan_content)?;
++        let mut tx = store.tree.begin_with_mode(Mode::ReadWrite)?;
++        super::super::semantic_snapshot::intern(&mut tx, Node::id(&retained.encode()), &retained)?;
++        tx.commit().await?;
++        let unrecognized = store.blobs.join("not-a-cas-name");
++        fs::write(&unrecognized, b"unrelated")?;
++
++        let held = store.source_reads.reserve_preparation()?;
++        assert_eq!(store.reclaim_orphaned_compiler_payloads(Duration::ZERO, 100, 100)?, None);
++        assert!(store.blob_path(orphan).is_file());
++        drop(held);
++        assert!(store.reclaim_orphaned_compiler_payloads(Duration::ZERO, 100, 1).is_err());
++        assert!(store.blob_path(orphan).is_file());
++        let report = store.reclaim_orphaned_compiler_payloads(Duration::ZERO, 100, 100)?
++            .ok_or("reclamation refused an idle exclusive store")?;
++        assert_eq!(report.payloads, 1);
++        assert_eq!(report.bytes, size as u64);
++        assert!(store.blob_path(live).is_file());
++        assert!(unrecognized.is_file());
++        assert!(!store.blob_path(orphan).exists());
++        store.close().await
++    }
++}
 diff --git a/crates/wosy-daemon/src/derivation_image.rs b/crates/wosy-daemon/src/derivation_image.rs
 index bf9cd3d..3edb9fe 100644
 --- a/crates/wosy-daemon/src/derivation_image.rs
@@ -23168,7 +23747,7 @@ index dc22c3a..f3664c5 100644
                          }},
                      Ok(Completed::OrdinaryLlvm(..)) => Reply::Refused { reason: Refusal::OrdinaryLlvmUnavailable },
 diff --git a/crates/wosy-daemon/src/grammar_receipts.rs b/crates/wosy-daemon/src/grammar_receipts.rs
-index 1d49efd..5182164 100644
+index 1d49efd..51808ae 100644
 --- a/crates/wosy-daemon/src/grammar_receipts.rs
 +++ b/crates/wosy-daemon/src/grammar_receipts.rs
 @@ -1,4 +1,7 @@
@@ -23176,7 +23755,7 @@ index 1d49efd..5182164 100644
 +//! Exact evidence for the canonical authored grammar check only.
 +use surrealkv::Transaction;
 +
-+const GRAMMAR_BY_FILE: u8 = 40;
++pub(super) const GRAMMAR_BY_FILE: u8 = 40;
  use std::{collections::{HashMap, VecDeque}, sync::{Mutex, MutexGuard}};
  use wosy_protocol::{FileEntry, NodeId};
  
@@ -23699,7 +24278,7 @@ index 0000000..d76072f
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..dc6e80f 100644
+index 3398902..fc06cd3 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,7 @@ use wosy_syntax::{
@@ -23710,10 +24289,14 @@ index 3398902..dc6e80f 100644
  mod semantic_pins;
  pub use semantic_pins::{SemanticPinIntent, SemanticPinKey, SemanticPinReflection};
  mod semantic_snapshot;
-@@ -60,11 +61,19 @@ mod native_diagnostics;
+@@ -60,11 +61,23 @@ mod native_diagnostics;
  #[cfg(all(target_os = "linux", feature = "native-diagnostics"))]
  pub use native_diagnostics::{NativeKnownDiagnostics, NativeKnownExecutableInputs};
  mod grammar_receipts;
++#[cfg(target_os = "linux")]
++mod cas_sweep;
++#[cfg(target_os = "linux")]
++pub use cas_sweep::OrphanPayloadsReclaimed;
 +#[cfg(target_os = "linux")]
 +mod typed_fragment_receipts;
 +mod authored_file_cache;
@@ -23730,7 +24313,7 @@ index 3398902..dc6e80f 100644
  pub use derivation_image::current_compiler_runtime_fingerprint;
  mod pins;
  mod project_declarations;
-@@ -79,6 +88,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
+@@ -79,6 +92,7 @@ pub use main_flow_input::{MainFlowAuthoredEdge, MainFlowAuthoredModule, MainFlow
  mod rooted_llvm;
  mod retention_plan;
  mod rooted_llvm_receipts;
@@ -23738,7 +24321,7 @@ index 3398902..dc6e80f 100644
  mod saved_diagnostics;
  pub use saved_diagnostics::{SavedBuildDiagnostic, SavedBuildDiagnosticView, SavedBuildPhase};
  mod source_impact;
-@@ -94,7 +104,7 @@ pub use build_session::{SelectedComptimeContinuation, SelectedComptimePreparatio
+@@ -94,7 +108,7 @@ pub use build_session::{SelectedComptimeContinuation, SelectedComptimePreparatio
  #[cfg(target_os = "linux")]
  pub use rooted_comptime::{RootedExportedComptime, RootedOrderedComptime};
  pub use framed_session::BuildSessionEnd;
@@ -23747,16 +24330,19 @@ index 3398902..dc6e80f 100644
  pub use wosy_protocol::{encode_session_frame, SessionFrameError, SessionFrameReader, MAX_SESSION_FRAME_BYTES};
  pub use pins::{SourcePin, SourcePinPage, SourcePinPageCursor};
  pub use project_declarations::{
-@@ -111,7 +121,7 @@ pub use rooted_comptime::{
+@@ -111,8 +125,10 @@ pub use rooted_comptime::{
      RootedForwardedPairStartupComptimePlan, RootedForwardedPairStartupComptimeProjection,
      RootedPairCallGraphComptimePlan, RootedPairCallGraphComptimeProjection, RootedStartupComptimeEvaluator,
  };
 -pub use rooted_llvm::{NamedArtifactSourceInput, RootedLlvmIdentity, RootedLlvmOrigin, RootedLlvmPartition, RootedLlvmProjection, RootedLlvmRejection, RootedLlvmUnsupported, RootedNamedArtifact, RootedNamedArtifactProjection};
 +pub use rooted_llvm::{RetainedDeclaredArtifact, RetainedDeclaredRoster, selected_named_codegen_identity, NamedArtifactSourceInput, RootedDeclaredArtifacts, RootedLlvmIdentity, RootedLlvmOrigin, RootedLlvmPartition, RootedLlvmProjection, RootedLlvmRejection, RootedLlvmUnsupported, RootedNamedArtifact, RootedNamedArtifactProjection};
  pub use retention_plan::{SourceCasInventory, SourceRetentionInventory, SourceRetentionPlan};
++#[cfg(target_os = "linux")]
++pub use retention_plan::SourceGraphRecordsReclaimed;
  pub use source_impact::{SourceFileChange, SourceImpact, SourceImpactLimits};
  pub use source_proposal::{
-@@ -235,7 +245,7 @@ impl SourceStore {
+     AuthoredComptimeCoverage, BaseCstAdmission, BaseCstAdmissionLimits, PendingEntryComptimeProjection,
+@@ -235,7 +251,7 @@ impl SourceStore {
                      }
                  }
              };
@@ -23765,7 +24351,7 @@ index 3398902..dc6e80f 100644
                  added.and_then(|delta| delta.nodes.get(&id))
                      .or_else(|| base.and_then(|delta| delta.nodes.get(&id))).map(Vec::as_slice)
              })?;
-@@ -256,13 +266,17 @@ impl SourceStore {
+@@ -256,13 +272,17 @@ impl SourceStore {
          if view.files.is_empty() { return Ok(false); }
          let config = view.source_config()?;
          for (key, file) in &view.files {
@@ -23786,7 +24372,7 @@ index 3398902..dc6e80f 100644
              let authored = view.authored(key)?;
              let fresh = wosy_syntax::parse_with_snapshot(
                  file_source(file)?, authored.cst.root.text().to_string(), &config.parser.categories,
-@@ -319,9 +333,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
+@@ -319,9 +339,9 @@ fn source_top(tx: &Transaction, root: NodeId) -> Result<Option<Node>> {
  }
  
  fn intern_closure<'a>(
@@ -23798,7 +24384,7 @@ index 3398902..dc6e80f 100644
      let mut visited = HashMap::new();
      let mut inserted = 0;
      while let Some((id, expected)) = work.pop() {
-@@ -371,6 +385,7 @@ enum Expected {
+@@ -371,6 +391,7 @@ enum Expected {
      Cst,
      Exact(Kind),
      CheckInput,
@@ -23806,7 +24392,7 @@ index 3398902..dc6e80f 100644
  }
  
  impl Expected {
-@@ -379,6 +394,7 @@ impl Expected {
+@@ -379,6 +400,7 @@ impl Expected {
              Self::Cst => matches!(actual, Kind::Syntax | Kind::Token),
              Self::Exact(kind) => kind == actual,
              Self::CheckInput => matches!(actual, Kind::SemanticCheckQuery | Kind::SemanticCheckQueryWithFact | Kind::SemanticCheckScalarFact),
@@ -23814,7 +24400,7 @@ index 3398902..dc6e80f 100644
          };
          if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
      }
-@@ -404,6 +420,18 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -404,6 +426,18 @@ fn validate_shape(node: &Node) -> Result<()> {
          SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
          SemanticCheckPartial => count == 3,
          SemanticCheckModulePartial => count == 2,
@@ -23833,7 +24419,7 @@ index 3398902..dc6e80f 100644
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +470,12 @@ enum Edge {
+@@ -442,6 +476,12 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -23846,7 +24432,7 @@ index 3398902..dc6e80f 100644
  }
  
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -454,6 +488,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -454,6 +494,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Syntax)),
              _ => (Edge::Annotation, Exact(Annotations)),
          },
@@ -23861,7 +24447,7 @@ index 3398902..dc6e80f 100644
          ExecutableFile => (Edge::Executable, Exact(Syntax)),
          AnnotationFile => (Edge::Annotation, Exact(Annotations)),
          Executables => (Edge::ProjectionEntry, Exact(ExecutableFile)),
-@@ -502,11 +544,20 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -502,11 +550,20 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
          },
          SemanticComptime | SemanticBuild | SemanticCheck =>
              (Edge::SemanticSource, Exact(SourcePreparation)),
@@ -23883,7 +24469,7 @@ index 3398902..dc6e80f 100644
      }
  }
  
-@@ -939,6 +990,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +996,7 @@ struct ConfiguredSourceView {
  }
  
  pub struct AuthoredFile {
@@ -23891,7 +24477,7 @@ index 3398902..dc6e80f 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1122,7 @@ impl SourceView {
+@@ -1070,6 +1128,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -23899,7 +24485,7 @@ index 3398902..dc6e80f 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1133,7 @@ mod main_flow_check_wire;
+@@ -1080,5 +1139,7 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
  
  
@@ -24242,7 +24828,7 @@ index df78df5..a89f7ac 100644
          entry: &FileKey, modules: BTreeMap<FileKey, NodeId>, mut files: BTreeMap<FileKey, FileEntry>,
          mut module_edges: BTreeMap<FileKey, Vec<NodeId>>,
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..e40a534 100644
+index 5c3b482..750e6ab 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
 @@ -73,7 +73,7 @@ impl Drop for PreparedAllocation {
@@ -24254,7 +24840,24 @@ index 5c3b482..e40a534 100644
  pub(super) struct LeaseGrant {
      id: u64,
      pub root: NodeId,
-@@ -404,7 +404,7 @@ fn walk(
+@@ -207,6 +207,16 @@ pub struct SourceRetentionInventory {
+     pub candidate_only: SourceCasInventory,
+ }
+ 
++#[cfg(target_os = "linux")]
++#[derive(Debug, Eq, PartialEq)]
++pub struct SourceGraphRecordsReclaimed {
++    pub protection_epoch: NodeId,
++    pub retained_shared_or_attached: usize,
++    pub retired_roots_reclaimed: usize,
++    pub node_records_reclaimed: usize,
++    pub node_bytes_reclaimed: usize,
++}
++
+ struct Mark {
+     classes: u8,
+     graph_classes: [u8; 2],
+@@ -404,7 +414,7 @@ fn walk(
                              }
                          }
                      }
@@ -24263,7 +24866,7 @@ index 5c3b482..e40a534 100644
                          if archive { return Err("compiler body outside the historical source closure".into()); }
                          if let Some(blob) = base_declarations::cas_digest(&node.data)? {
                              *marks.cas.entry(blob).or_default() |= class;
-@@ -806,6 +806,10 @@ impl SourceStore {
+@@ -806,6 +816,10 @@ impl SourceStore {
          // No writer for an exact candidate can enter while this guard is
          // live. Both old direct and mirrored pins use the same reservation.
          pins::exclude_named_source_roots(&tx, &scope.project, &mut marker_changes)?;
@@ -24274,7 +24877,154 @@ index 5c3b482..e40a534 100644
          rows(&tx, super::semantic_snapshot::SEMANTIC_ROOTS, |catalog, value| {
              let id = decode_id(&catalog[1..])?;
              if value != id.0 { return Err("incomplete semantic snapshot marker".into()); }
-@@ -1030,6 +1034,17 @@ impl SourceStore {
+@@ -837,6 +851,124 @@ impl SourceStore {
+         }
+     }
+ 
++    #[cfg(target_os = "linux")]
++    pub(super) fn exclusive_reclamation_cut_is_idle(&mut self) -> bool {
++        let Some(reads) = Arc::get_mut(&mut self.source_reads.0) else { return false; };
++        let Ok(reads) = reads.get_mut() else { return false; };
++        reads.active.is_empty() && reads.sessions.is_empty() && reads.retiring.is_empty()
++            && reads.prepared == 0 && reads.prepared_bytes == 0
++    }
++
++    /// Reclaim only source graph records rooted in an authenticated, already
++    /// withdrawn generation. Exclusive custody prevents another compiler
++    /// worker from changing marks while this short mutation is in flight.
++    /// A surviving referrer protects its entire reachable subgraph, even
++    /// if it is an immutable derivation outside this candidate census.
++    #[doc(hidden)]
++    #[cfg(target_os = "linux")]
++    pub async fn reclaim_withdrawn_source_records(
++        &mut self, scope: &BuildSourceSelection, nominated: &[NodeId], limit: usize,
++    ) -> Result<Option<SourceGraphRecordsReclaimed>> {
++        use super::{FILE_AUTHORITY, EDGES_IN};
++        if !self.exclusive_reclamation_cut_is_idle() { return Ok(None); }
++        let (plan, marks) = self.source_census(scope.root, nominated, &[], limit, true)?;
++        let mut tx = self.tree.begin_with_mode(Mode::ReadWrite)?;
++        tx.set_durability(surrealkv::Durability::Immediate);
++        let (_, config) = checked_published_source_header_with_top(&tx, scope.root)?;
++        if !super::source_proposal::matches_source_scope(&config, scope) {
++            return Err("invalid authenticated reclamation scope".into());
++        }
++        let nominated: BTreeSet<_> = nominated.iter().copied().collect();
++        let mut eligible = BTreeMap::new();
++        for (id, mark) in marks.nodes {
++            if mark.classes != CANDIDATE || mark.is_projection { continue; }
++            let node = read_verified_node_with(&tx, id, |_| Ok(()))?;
++            if matches!(node.kind, Kind::Token | Kind::Syntax | Kind::Annotations | Kind::File
++                | Kind::ExecutableFile | Kind::AnnotationFile | Kind::Executables | Kind::AnnotationTree
++                | Kind::Dependencies | Kind::Module | Kind::Config)
++                || (node.kind == Kind::SourcePreparation && nominated.contains(&id))
++            { eligible.insert(id, node); }
++        }
++        let mut protect = BTreeSet::new();
++        for (&id, node) in &eligible {
++            let ordinary: BTreeSet<_> = node.children.iter().enumerate().map(|(index, &child)| {
++                super::retention_plan::edge_raw(super::EDGES_OUT, id, super::child_edge(node.kind, index).0 as u8, child)
++            }).collect();
++            let outgoing = key(super::EDGES_OUT, id);
++            let mut upper = outgoing.to_vec();
++            while upper.last() == Some(&u8::MAX) { upper.pop(); }
++            *upper.last_mut().expect("edge namespace has a successor") += 1;
++            {
++                let mut rows = tx.range(outgoing.as_slice(), upper.as_slice())?;
++                rows.seek_first()?;
++                while rows.valid() && rows.key().user_key().starts_with(&outgoing) {
++                    let edge: [u8; 66] = rows.key().user_key().try_into()?;
++                    if !rows.value_ref()?.as_ref().is_empty() {
++                        return Err("source reclamation encountered an invalid outgoing relation".into());
++                    }
++                    if !ordinary.contains(&edge) {
++                        // Namespace and other derived authorities have their
++                        // own lifetimes. Structural reclamation may not detach them.
++                        protect.insert(id);
++                        break;
++                    }
++                    rows.next()?;
++                }
++            }
++            let prefix = key(EDGES_IN, id);
++            let mut end = prefix.to_vec();
++            while end.last() == Some(&u8::MAX) { end.pop(); }
++            *end.last_mut().expect("edge namespace has a successor") += 1;
++            let mut rows = tx.range(prefix.as_slice(), end.as_slice())?;
++            rows.seek_first()?;
++            while rows.valid() && rows.key().user_key().starts_with(&prefix) {
++                let row = rows.key().user_key();
++                if row.len() != 66 || !rows.value_ref()?.as_ref().is_empty() {
++                    return Err("source reclamation encountered an invalid incoming relation".into());
++                }
++                if !eligible.contains_key(&decode_id(&row[34..])?) {
++                    protect.insert(id);
++                    break;
++                }
++                rows.next()?;
++            }
++        }
++        let mut visit: Vec<_> = protect.iter().copied().collect();
++        while let Some(id) = visit.pop() {
++            if let Some(node) = eligible.get(&id) {
++                for &child in &node.children {
++                    if eligible.contains_key(&child) && protect.insert(child) { visit.push(child); }
++                }
++            }
++        }
++        let mut report = SourceGraphRecordsReclaimed {
++            protection_epoch: plan.protection_epoch,
++            retained_shared_or_attached: plan.shared_nodes + protect.len(),
++            retired_roots_reclaimed: 0, node_records_reclaimed: 0, node_bytes_reclaimed: 0,
++        };
++        for (id, node) in eligible {
++            if protect.contains(&id) { continue; }
++            if node.kind == Kind::SourcePreparation {
++                let marker = key(RETIRED_SOURCE_ROOTS, id);
++                if tx.get_for_update(&marker)?.as_deref() != Some(id.0.as_slice()) {
++                    return Err("source reclamation lost its withdrawn marker".into());
++                }
++                tx.delete(&marker)?;
++                report.retired_roots_reclaimed += 1;
++            }
++            if node.kind == Kind::File {
++                tx.delete(&super::authority_key(FILE_AUTHORITY, id))?;
++                tx.delete(&key(super::grammar_receipts::GRAMMAR_BY_FILE, id))?;
++            }
++            super::semantic_snapshot::delete_semantic_node(&mut tx, id, &node)?;
++            report.node_records_reclaimed += 1;
++            report.node_bytes_reclaimed = report.node_bytes_reclaimed.checked_add(node.encoded_len())
++                .ok_or("source reclamation byte count overflow")?;
++        }
++        tx.commit().await?;
++        Ok(Some(report))
++    }
++
+     /// Conservative, direct fixture inspection. All other published roots are
+     /// protected by default. The supplied keep list adds fixture read roots;
+     /// direct readers and current process-local session leases are protected
+@@ -853,10 +985,10 @@ impl SourceStore {
+     pub fn inspect_source_retention(
+         &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize,
+     ) -> Result<SourceRetentionInventory> {
+-        let (plan, cas) = self.source_census(scope, nominated, keep, limit, false)?;
++        let (plan, marks) = self.source_census(scope, nominated, keep, limit, false)?;
+         let mut protected = SourceCasInventory::default();
+         let mut candidate_only = SourceCasInventory::default();
+-        for (digest, classes) in cas {
++        for (digest, classes) in marks.cas {
+             let group = if classes & PROTECTED != 0 { &mut protected } else { &mut candidate_only };
+             group.referenced += 1;
+             match std::fs::metadata(self.blob_path(digest)) {
+@@ -880,7 +1012,7 @@ impl SourceStore {
+ 
+     fn source_census(
+         &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize, withdrawn: bool,
+-    ) -> Result<(SourceRetentionPlan, HashMap<NodeId, u8>)> {
++    ) -> Result<(SourceRetentionPlan, Marks)> {
+         // Lease admission and the census cut share one short gate. Reads and
+         // filesystem inspection never hold it during graph traversal.
+         let (tx, active) = {
+@@ -1030,6 +1162,17 @@ impl SourceStore {
              Ok(())
          })?;
  
@@ -24292,7 +25042,7 @@ index 5c3b482..e40a534 100644
          let mut candidates = BTreeSet::new();
          for &root in &nominated {
              let candidate_owner = reader.root_owner(root)?;
-@@ -1041,11 +1056,100 @@ impl SourceStore {
+@@ -1041,11 +1184,100 @@ impl SourceStore {
              }
          }
  
@@ -24393,6 +25143,15 @@ index 5c3b482..e40a534 100644
          // Independently derived Check projections share the owning source's
          // retention class, unless also referenced by a full historical root.
          rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
+@@ -1125,7 +1357,7 @@ impl SourceStore {
+                 _ => {}
+             }
+         }
+-        Ok((report, marks.cas))
++        Ok((report, marks))
+     }
+ }
+ 
 diff --git a/crates/wosy-daemon/src/rooted_comptime.rs b/crates/wosy-daemon/src/rooted_comptime.rs
 index 0193c85..4d90568 100644
 --- a/crates/wosy-daemon/src/rooted_comptime.rs
@@ -25344,7 +26103,7 @@ index 0da7fd3..01df5c1 100644
      }
  }
 diff --git a/crates/wosy-daemon/src/semantic_snapshot.rs b/crates/wosy-daemon/src/semantic_snapshot.rs
-index 58a6831..52cdab2 100644
+index 58a6831..5b0ddb8 100644
 --- a/crates/wosy-daemon/src/semantic_snapshot.rs
 +++ b/crates/wosy-daemon/src/semantic_snapshot.rs
 @@ -214,26 +214,119 @@ pub(super) fn intern(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()
@@ -25775,7 +26534,39 @@ index 58a6831..52cdab2 100644
  }
  
  fn child(tx: &mut Transaction, source: NodeId, kind: Kind, data: Vec<u8>) -> Result<NodeId> {
-@@ -958,4 +1312,5 @@ mod partial_owner_tests {
+@@ -841,7 +1195,7 @@ pub(super) fn semantic_catalog_row(
+     Ok(Some((scope, children)))
+ }
+ 
+-fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()> {
++pub(super) fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result<()> {
+     use surrealkv::LSMIterator;
+     if tx.get(&key(INTERN, id))?.is_none_or(|row| row.as_slice() != id.0) {
+         return Err("semantic component has inconsistent interning authority".into());
+@@ -857,7 +1211,7 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
+         let mut seen = std::collections::BTreeSet::new();
+         let mut rows = tx.range(prefix.as_slice(), upper.as_slice())?;
+         rows.seek_first()?;
+-        while rows.valid() {
++        while rows.valid() && rows.key().user_key().starts_with(&prefix) {
+             let row: [u8; 66] = rows.key().user_key().try_into().map_err(|_| "invalid semantic edge key")?;
+             if !expected.contains(&row) || !rows.value_ref()?.as_ref().is_empty() || !seen.insert(row) {
+                 return Err("semantic component has inconsistent outgoing edge".into());
+@@ -866,10 +1220,9 @@ fn delete_semantic_node(tx: &mut Transaction, id: NodeId, node: &Node) -> Result
+         }
+         if seen != expected { return Err("semantic component is missing an outgoing edge".into()); }
+     }
+-    for (ordinal, &child) in node.children.iter().enumerate() {
+-        let role = child_edge(node.kind, ordinal).0;
+-        let reverse = super::retention_plan::edge_raw(super::EDGES_IN, child, role as u8, id);
+-        let forward = super::retention_plan::edge_raw(super::EDGES_OUT, id, role as u8, child);
++    for forward in expected {
++        let child = NodeId(forward[34..].try_into()?);
++        let reverse = super::retention_plan::edge_raw(super::EDGES_IN, child, forward[33], id);
+         if tx.get(&reverse)?.is_none_or(|row| !row.as_slice().is_empty()) {
+             return Err("semantic component is missing an exact incoming edge".into());
+         }
+@@ -958,4 +1311,5 @@ mod partial_owner_tests {
          assert!(owner.verify(id(80), Kind::SemanticCheckModulePartial, &[id(90), id(2)], &mut read).is_err());
          assert_eq!(reads, BTreeMap::from([(id(70), 1), (id(71), 1), (id(80), 1), (id(81), 1)]));
      }
