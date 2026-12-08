@@ -5,10 +5,10 @@ on:
 permissions:
   contents: read
 jobs:
-  windows:
-    name: Windows x64 / parity stage diagnostics
-    runs-on: windows-2022
-    timeout-minutes: 50
+  macos:
+    name: macOS arm64 / exact standalone
+    runs-on: macos-15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -16,17 +16,41 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 9c10f1237f46e56a30e10159a32bd691eae78cf0
+          ref: 4138996a8e4359f3e6d0613aab32824f191a049b
+          path: exact
+          persist-credentials: false
+      - name: Build and qualify the exact checkout
+        shell: bash
+        env:
+          WOSY_TEST_SHA: 4138996a8e4359f3e6d0613aab32824f191a049b
+          WOSY_TEST_CASE: darwin-git
+        run: bash "$GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/macos.sh"
+  windows:
+    name: Windows x64 / exact standalone
+    runs-on: windows-2022
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: recipe
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4138996a8e4359f3e6d0613aab32824f191a049b
           path: exact
           persist-credentials: false
       - name: Verify source and hosted runner
         timeout-minutes: 3
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" preflight'
-      - name: Verify and extract official LLVM 18.1.8
-        timeout-minutes: 12
+      - name: Download and verify official LLVM 18.1.8
+        timeout-minutes: 8
         shell: pwsh
-        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" llvm'
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" llvm-download'
+      - name: Extract verified LLVM toolchain and check its version
+        timeout-minutes: 24
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" llvm-extract'
       - name: Verify or build the LLVM static XML dependency
         timeout-minutes: 8
         shell: pwsh
@@ -55,3 +79,7 @@ jobs:
         timeout-minutes: 5
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" smoke-wasi'
+      - name: Public Git dependency add and exact sync
+        timeout-minutes: 5
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" git-dependency'

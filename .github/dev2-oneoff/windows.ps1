@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('preflight','llvm','xml','wasmtime','fetch','build','install','smoke-native','smoke-wasi')]
+    [ValidateSet('preflight','llvm-download','llvm-extract','xml','wasmtime','fetch','build','install','smoke-native','smoke-wasi','git-dependency')]
     [string] $Phase
 )
 
@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Expected GitHub-hosted Windows x64' }
-$exact = '9c10f1237f46e56a30e10159a32bd691eae78cf0'
+$exact = '4138996a8e4359f3e6d0613aab32824f191a049b'
 Set-Location (Join-Path $env:GITHUB_WORKSPACE 'exact')
 Write-Host "BEGIN $Phase on GitHub-hosted Windows x64"
 if ((git rev-parse HEAD) -cne $exact -or (git status --porcelain --untracked-files=all)) { throw 'Git checkout differs from exact source' }
@@ -56,10 +56,19 @@ switch ($Phase) {
         Run-Native 'rustc.exe' @('--version')
     }
 
-    'llvm' {
+    'llvm-download' {
         $llvmArchive = Join-Path $scratch "$llvmId.tar.xz"
         Fetch-Verified 'https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang%2Bllvm-18.1.8-x86_64-pc-windows-msvc.tar.xz' $llvmArchive '22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8'
-        Run-Native 'tar.exe' @('-xf',$llvmArchive,'-C',$scratch,"$llvmId/bin","$llvmId/include","$llvmId/lib")
+        Write-Host "LLVM archive verified: $((Get-Item -LiteralPath $llvmArchive).Length) bytes"
+    }
+
+    'llvm-extract' {
+        $llvmArchive = Join-Path $scratch "$llvmId.tar.xz"
+        $size = (Get-Item -LiteralPath $llvmArchive).Length
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Write-Host "Extracting verified LLVM archive: $size bytes"
+        Run-Native "$env:SystemRoot/System32/tar.exe" @('-xf',$llvmArchive,'-C',$scratch,"$llvmId/bin","$llvmId/include","$llvmId/lib")
+        Write-Host "LLVM archive extracted in $([math]::Round($clock.Elapsed.TotalSeconds, 2)) s"
         Remove-Item -LiteralPath $llvmArchive
         if ((& (Join-Path $llvmBin 'llvm-config.exe') --version) -cne '18.1.8') { throw 'LLVM version differs' }
         if (!(Test-Path -LiteralPath (Join-Path $llvmBin 'wasm-ld.exe'))) { throw 'LLVM archive has no wasm-ld' }
@@ -148,10 +157,17 @@ switch ($Phase) {
     { $_ -in 'smoke-native','smoke-wasi' } {
         if ($Phase -eq 'smoke-native') { [void][IO.Directory]::CreateDirectory($stock) }
         Set-Location $stock
-        if ($Phase -eq 'smoke-native') { Use-Msvc; $profile = 'dev' } else { $profile = 'wasm' }
+        $msvcDir = ''
+        if ($Phase -eq 'smoke-native') {
+            Use-Msvc
+            $msvcDir = (Split-Path -Parent (Get-Command cl.exe -ErrorAction Stop).Source) + ';'
+            $profile = 'dev'
+        } else { $profile = 'wasm' }
         $systemPs = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0'
-        $env:PATH = "$llvmBin;$wasmtimeDir;$systemPs;$env:SystemRoot/System32;$env:SystemRoot"
-        if (Get-Command python.exe -ErrorAction SilentlyContinue) { throw 'Expected no Python in stock scaffold PATH' }
+        $env:PATH = "$llvmBin;$wasmtimeDir;$msvcDir$systemPs;$env:SystemRoot/System32;$env:SystemRoot"
+        foreach ($python in 'python.exe','python3.exe','py.exe') {
+            if (Get-Command $python -ErrorAction SilentlyContinue) { throw 'Expected no Python in stock scaffold PATH' }
+        }
         if ($Phase -eq 'smoke-native') {
             Run-Native $wosy @('init')
             Run-Native $wosy @('parse')
@@ -159,6 +175,49 @@ switch ($Phase) {
         Run-Native $wosy @('build','app','--profile',$profile)
         Run-Native $wosy @('run','app','--profile',$profile)
         Write-Host "PASS installed stock init/parse/build/run profile=$profile on exact $exact"
+    }
+    'git-dependency' {
+        $consumer = Join-Path $scratch 'git-consumer'
+        $upstream = Join-Path $scratch 'git-upstream'
+        $package = Join-Path $upstream 'packages/lib'
+        [void][IO.Directory]::CreateDirectory($consumer)
+        [void][IO.Directory]::CreateDirectory((Join-Path $package 'src'))
+        $env:GIT_CONFIG_GLOBAL = Join-Path $scratch 'git-fixture-config'
+        [IO.File]::WriteAllText($env:GIT_CONFIG_GLOBAL, '')
+        $env:GIT_CONFIG_NOSYSTEM = '1'
+        $env:GIT_AUTHOR_NAME = $env:GIT_COMMITTER_NAME = 'WOSY dependency fixture'
+        $env:GIT_AUTHOR_EMAIL = $env:GIT_COMMITTER_EMAIL = 'fixture@example.invalid'
+        Set-Location $upstream
+        Run-Native git.exe @('init','--quiet','--template=')
+        [IO.File]::WriteAllText((Join-Path $package 'wosy.toml'), "[package]`nname = `"lib`"`nsource_root = `"src`"`n")
+        $file = Join-Path $package 'src/library.w'
+        $expected = "%%start`nu8 value = 7;`n%%end`n"
+        [IO.File]::WriteAllText($file, $expected)
+        [IO.File]::WriteAllText((Join-Path $upstream 'outside.txt'), 'outside the selected package')
+        Run-Native git.exe @('add','.')
+        Run-Native git.exe @('-c','commit.gpgSign=false','commit','--quiet','-m','initial package')
+        $pinned = & git.exe rev-parse HEAD
+        if ($LASTEXITCODE -ne 0 -or $pinned -cnotmatch '^[0-9a-f]{40}$') { throw 'Initial fixture revision absent' }
+
+        Set-Location $consumer
+        Run-Native $wosy @('init')
+        Run-Native $wosy @('dep','add','../git-upstream','--path','packages/lib/wosy.toml')
+        $lock = Join-Path $consumer 'wosy.lock'
+        if (![IO.File]::ReadAllText($lock).Contains($pinned)) { throw 'Git package revision not locked' }
+        $lockHash = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
+
+        Set-Location $upstream
+        [IO.File]::WriteAllText($file, "%%start`nu8 value = 9;`n%%end`n")
+        Run-Native git.exe @('add','.')
+        Run-Native git.exe @('-c','commit.gpgSign=false','commit','--quiet','-m','advance upstream HEAD')
+        Set-Location $consumer
+        Run-Native $wosy @('dep','sync')
+        Run-Native $wosy @('dep','sync')
+        if ([IO.File]::ReadAllText((Join-Path $consumer 'deps/lib/src/library.w')) -cne $expected) { throw 'Sync did not install the exact locked source' }
+        if (Test-Path -LiteralPath (Join-Path $consumer 'deps/lib/outside.txt')) { throw 'Sync included files outside selected package' }
+        if (!(Test-Path -LiteralPath (Join-Path $consumer 'deps/.wosy-pins/lib') -PathType Leaf)) { throw 'Installed provenance receipt absent' }
+        if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash -cne $lockHash) { throw 'Sync changed authored lock bytes' }
+        Write-Host 'PASS Git dependency add, exact checkout sync and repeat on hosted Windows'
     }
 }
 Write-Host "PASS phase $Phase for $exact"
