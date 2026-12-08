@@ -16665,7 +16665,7 @@ index da71c3e..dcba417 100644
 +    assert any(record["comptime"]["observed_evaluators"][0]["terminal"])
      subprocess.run(["wasmtime", "run", "-C", "cache=n", "--invoke", "observe_fixture", record["executable"]], check=True)
 diff --git a/crates/wosy-cli/tests/main_flow_input.rs b/crates/wosy-cli/tests/main_flow_input.rs
-index 31ce44b..5a057bf 100644
+index 31ce44b..feca8a1 100644
 --- a/crates/wosy-cli/tests/main_flow_input.rs
 +++ b/crates/wosy-cli/tests/main_flow_input.rs
 @@ -1305,12 +1305,9 @@ fn durable_common_semantic_snapshot_requires_two_exact_owned_projections_and_reo
@@ -16915,7 +16915,48 @@ index 31ce44b..5a057bf 100644
  #[test]
  #[ignore = "large authored LLVM fixture; run separately from routine tests"]
  fn selected_comptime_honors_the_explicit_ir_budget_and_long_authored_identifier() {
-@@ -2176,12 +2303,38 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure()
+@@ -2125,12 +2252,30 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure()
+         ("leaf.w", "%%start\ni32 value = 1;\n%%end\n"),
+     ] { fs::write(source.join(name), text).unwrap(); }
+     let db = source.join("module-partial-store");
+-    let (first, second) = runtime.block_on(async {
++    let (first, second, frontier) = runtime.block_on(async {
+         let mut client = client(source);
+ 
+         let store = Arc::new(SourceStore::open(&db, 8 << 20).unwrap());
+         select(&mut client, &store).await;
+         let first = client.acknowledged_build_source("app").unwrap().unwrap();
++        let owner = source.canonicalize().unwrap().to_str().unwrap().to_owned();
++        let file = wosy_project::SourceIdentity::new(owner.clone(), "app".to_owned(),
++            wosy_project::PackageRelativePath::new("leaf.w".into()).unwrap());
++        let text = fs::read_to_string(source.join("leaf.w")).unwrap();
++        let revision = blake3::hash(text.as_bytes()).to_hex().to_string();
++        let input = wosy_syntax::SourceIdentity::new(owner, "app".to_owned(), "leaf.w".to_owned(), revision);
++        let policy = wosy_protocol::ParserPolicy {
++            schema: wosy_protocol::NodeId(*wosy_syntax::base_cst_schema()), categories: vec!["WHY".to_owned()],
++        };
++        let parsed = wosy_syntax::parse_with_snapshot(input.clone(), text, &policy.categories);
++        let (file_digest, delta) = wosy_cli::source_preparation::pack_authenticated_authored_file(
++            &file, &policy, parsed.result().canonical_cst(), &parsed.result().comments).unwrap();
++        store.retain_fresh_authored_file_from_bound_compiler(file_digest, &delta, &policy).await.unwrap();
++        let lease = store.snapshot(first.root).unwrap().unwrap();
++        assert_eq!(lease.authored_parse_file("app", &wosy_protocol::FileKey::from(&file),
++            &input, &policy).unwrap().unwrap().file, file_digest);
++        drop(lease);
++        let frontier = (file, input, policy, file_digest);
+         assert_eq!(execute(&store, first.clone(), "dev").await, (MainFlowCheckOrigin::Derived, vec![None, None]));
+         Arc::into_inner(store).unwrap().close().await.unwrap();
+ 
+@@ -2149,7 +2294,7 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure()
+         store.pin_source(first.root, "fixture-original").await.unwrap();
+         assert_eq!(store.plan_source_retention(second.root, &[first.root], &[], 20_000).unwrap().candidate_roots, 0);
+         Arc::into_inner(store).unwrap().close().await.unwrap();
+-        (first, second)
++        (first, second, frontier)
+     });
+     let child = std::process::Command::new(std::env::current_exe().unwrap())
+         .env(CHILD_SOURCE, source)
+@@ -2176,12 +2321,41 @@ fn fixture_module_continuation_batch_keeps_only_unaffected_dependency_closure()
          assert!(store.snapshot(first.root).unwrap().is_none());
          let after = store.plan_source_retention(second.root, &[], &[], 20_000).unwrap();
          assert_eq!(released.nodes_visited - after.nodes_visited, released.candidate_only_nodes);
@@ -16943,6 +16984,9 @@ index 31ce44b..5a057bf 100644
 +        assert!(sweep.graph_nodes > 0);
 +        assert!(owned.snapshot(first.root).unwrap().is_none());
 +        assert!(owned.snapshot(second.root).unwrap().is_some());
++        let (identity, source, policy, digest) = &frontier;
++        assert_eq!(owned.independently_retained_authored_file(identity, source, policy)
++            .unwrap().unwrap().file, *digest, "retiring a Build/Check root must not dangle the independent Parse frontier");
 +        assert!(sweep.cas_payloads >= 1);
 +        assert!(!orphan.exists());
 +        assert!(unrelated.is_file());
@@ -16956,7 +17000,7 @@ index 31ce44b..5a057bf 100644
          Arc::into_inner(store).unwrap().close().await.unwrap();
      });
  }
-@@ -2678,6 +2831,7 @@ fn diagnostic_owner_recovers_after_unclean_exit_without_reusing_lease_epoch() {
+@@ -2678,6 +2852,7 @@ fn diagnostic_owner_recovers_after_unclean_exit_without_reusing_lease_epoch() {
  #[cfg(target_os = "linux")]
  #[test]
  fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
@@ -16964,7 +17008,7 @@ index 31ce44b..5a057bf 100644
      use wosy_daemon::BuildAnalysisOrigin;
      let workspace = project();
      for (file, source) in [
-@@ -2691,19 +2845,24 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
+@@ -2691,19 +2866,24 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
      tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
          let mut client = client(&workspace.0);
          let store = SourceStore::open(&path, 8 << 20).unwrap();
@@ -16989,7 +17033,7 @@ index 31ce44b..5a057bf 100644
          let (warm, original_bodies) = {
              let prepared = store.rooted_prepared_project(initial.root, "dev").await.unwrap().unwrap();
              let declared = prepared.declarations();
-@@ -2712,6 +2871,7 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
+@@ -2712,6 +2892,7 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
                  .collect::<std::collections::BTreeMap<_, _>>();
              (prepared.build_analysis().await.unwrap(), bodies)
          };
@@ -16997,7 +17041,7 @@ index 31ce44b..5a057bf 100644
          assert_eq!(warm.origin, BuildAnalysisOrigin::Stored);
          assert_eq!(warm.key, cold.key);
          assert_eq!(warm.diagnostics, cold.diagnostics);
-@@ -2732,9 +2892,12 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
+@@ -2732,9 +2913,12 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
          }
  
          fs::write(workspace.0.join("leaf.w"), "%%start\ni32 value = 91;\n%%end\n").unwrap();
@@ -17010,7 +17054,7 @@ index 31ce44b..5a057bf 100644
          let after_edit = {
              let prepared = store.rooted_prepared_project(changed.root, "dev").await.unwrap().unwrap();
              let declared = prepared.declarations();
-@@ -2746,10 +2909,24 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
+@@ -2746,10 +2930,24 @@ fn rooted_compiler_analysis_reuses_exact_dependency_closure_after_reopen() {
              }
              prepared.build_analysis().await.unwrap()
          };
@@ -17035,7 +17079,7 @@ index 31ce44b..5a057bf 100644
      });
      assert!(!workspace.0.join(".wosy/artifacts").exists());
  }
-@@ -2867,3 +3044,167 @@ fn official_provider_child() {
+@@ -2867,3 +3065,167 @@ fn official_provider_child() {
          println!("{result:?}; output={}", String::from_utf8(out).unwrap());
      });
  }
@@ -24207,20 +24251,29 @@ index 0000000..80f758b
 +}
 diff --git b/crates/wosy-daemon/src/authored_file_cache.rs b/crates/wosy-daemon/src/authored_file_cache.rs
 new file mode 100644
-index 0000000..89936a9
+index 0000000..13459fb
 --- /dev/null
 +++ b/crates/wosy-daemon/src/authored_file_cache.rs
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,68 @@
 +//! An independent authored-file frontier. It cannot publish or replace a
 +//! selected project root: Check and Build retain distinct reachable graphs.
 +use super::*;
 +
 +pub(super) const AUTHORED_LATEST_FILE: u8 = 29;
 +
-+fn index_key(source: &wosy_project::SourceIdentity, policy: &ParserPolicy) -> Result<[u8; 33]> {
++fn index_key(source: &wosy_project::SourceIdentity, policy: NodeId) -> Result<[u8; 33]> {
 +    let mut hash = blake3::Hasher::new_derive_key("WOSY canonical authored file frontier v1");
-+    hash.update(&serde_json::to_vec(&(source, policy.id()))?);
++    hash.update(&serde_json::to_vec(&(source, policy))?);
 +    Ok(key(AUTHORED_LATEST_FILE, NodeId(*hash.finalize().as_bytes())))
++}
++
++/// The independent compiler-authored frontier is a root too, even though it
++/// does not pretend to be a Build or Check snapshot. Historic source GC must
++/// not remove the exact file still selected by this authoritative index.
++pub(super) fn is_current_frontier(tx: &Transaction, file: &FileEntry) -> Result<bool> {
++    let Some(value) = tx.get(&index_key(&file.metadata.source, file.metadata.policy)?)? else { return Ok(false); };
++    let current = NodeId(value.as_slice().try_into()?);
++    Ok(current == file.file)
 +}
 +
 +impl SourceStore {
@@ -24228,7 +24281,7 @@ index 0000000..89936a9
 +        &self, identity: &wosy_project::SourceIdentity, source: &SourceIdentity, policy: &ParserPolicy,
 +    ) -> Result<Option<AuthoredFile>> {
 +        let tx = self.tree.begin()?;
-+        let Some(marker) = tx.get(&index_key(identity, policy)?)? else { return Ok(None); };
++        let Some(marker) = tx.get(&index_key(identity, policy.id())?)? else { return Ok(None); };
 +        let id = NodeId(marker.as_slice().try_into()?);
 +        let file = FileEntry::from_node(id, read_node(&tx, id)?)?;
 +        if &file.metadata.source != identity || file.metadata.policy != policy.id() {
@@ -24261,7 +24314,7 @@ index 0000000..89936a9
 +                return Err("fresh authored file does not match its parser policy".into());
 +            }
 +            admit_namespace_authority(&mut tx, &entry, &policy.categories, &mut PublishReport::default())?;
-+            tx.set(&index_key(&entry.metadata.source, policy)?, &file.0)?;
++            tx.set(&index_key(&entry.metadata.source, policy.id())?, &file.0)?;
 +            match tx.commit().await {
 +                Ok(()) => return Ok(()),
 +                Err(surrealkv::Error::TransactionWriteConflict) => continue,
@@ -28018,7 +28071,7 @@ index df78df5..ccd8192 100644
          Ok(UnpublishedDeclarations {
              entry_projection, modules, unique_bodies: bodies.len(), declaration_bytes: body_bytes - remaining,
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..895b25a 100644
+index 5c3b482..d329136 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
 @@ -19,7 +19,7 @@ const PROTECTED: u8 = 1;
@@ -28154,7 +28207,7 @@ index 5c3b482..895b25a 100644
          rows(&tx, super::semantic_snapshot::SEMANTIC_ROOTS, |catalog, value| {
              let id = decode_id(&catalog[1..])?;
              if value != id.0 { return Err("incomplete semantic snapshot marker".into()); }
-@@ -831,12 +861,134 @@ impl SourceStore {
+@@ -831,12 +861,140 @@ impl SourceStore {
              tx.delete(&key(SNAPSHOT_ROOTS, root))?;
          }
          match tx.commit().await {
@@ -28209,6 +28262,12 @@ index 5c3b482..895b25a 100644
 +        }
 +        let mut protect = BTreeSet::new();
 +        for (&id, node) in &eligible {
++            if node.kind == Kind::File
++                && super::authored_file_cache::is_current_frontier(&tx, &wosy_protocol::FileEntry::from_node(id, node.clone())?)?
++            {
++                protect.insert(id);
++                continue;
++            }
 +            let ordinary: BTreeSet<_> = node.children.iter().enumerate().map(|(index, &child)| {
 +                super::retention_plan::edge_raw(super::EDGES_OUT, id, super::child_edge(node.kind, index).0 as u8, child)
 +            }).collect();
@@ -28290,7 +28349,7 @@ index 5c3b482..895b25a 100644
      /// Conservative, direct fixture inspection. All other published roots are
      /// protected by default. The supplied keep list adds fixture read roots;
      /// direct readers and current process-local session leases are protected
-@@ -853,10 +1005,10 @@ impl SourceStore {
+@@ -853,10 +1011,10 @@ impl SourceStore {
      pub fn inspect_source_retention(
          &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize,
      ) -> Result<SourceRetentionInventory> {
@@ -28303,7 +28362,7 @@ index 5c3b482..895b25a 100644
              let group = if classes & PROTECTED != 0 { &mut protected } else { &mut candidate_only };
              group.referenced += 1;
              match std::fs::metadata(self.blob_path(digest)) {
-@@ -880,7 +1032,7 @@ impl SourceStore {
+@@ -880,7 +1038,7 @@ impl SourceStore {
  
      fn source_census(
          &self, scope: NodeId, nominated: &[NodeId], keep: &[NodeId], limit: usize, withdrawn: bool,
@@ -28312,7 +28371,7 @@ index 5c3b482..895b25a 100644
          // Lease admission and the census cut share one short gate. Reads and
          // filesystem inspection never hold it during graph traversal.
          let (tx, active) = {
-@@ -962,7 +1114,7 @@ impl SourceStore {
+@@ -962,7 +1120,7 @@ impl SourceStore {
              pinned.insert(selected.authored);
              if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
              marks.nodes.insert(id, Mark {
@@ -28321,7 +28380,7 @@ index 5c3b482..895b25a 100644
              });
              for (id, kind) in [(components.comptime, Kind::SemanticComptime),
                  (components.build, Kind::SemanticBuild), (components.check, Kind::SemanticCheck)] {
-@@ -974,13 +1126,28 @@ impl SourceStore {
+@@ -974,13 +1132,28 @@ impl SourceStore {
                  }
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
                  let payload = reader.verified(id)?;
@@ -28352,7 +28411,7 @@ index 5c3b482..895b25a 100644
                      encoded_bytes: payload.encoded_len(), is_projection: false });
              }
              framed_hash(&mut epoch, catalog_key);
-@@ -1019,7 +1186,7 @@ impl SourceStore {
+@@ -1019,7 +1192,7 @@ impl SourceStore {
                              }
                              attachment.insert(root);
                              marks.nodes.insert(record, Mark {
@@ -28361,7 +28420,7 @@ index 5c3b482..895b25a 100644
                              });
                          }
                      }
-@@ -1030,6 +1197,17 @@ impl SourceStore {
+@@ -1030,6 +1203,17 @@ impl SourceStore {
              Ok(())
          })?;
  
@@ -28379,7 +28438,7 @@ index 5c3b482..895b25a 100644
          let mut candidates = BTreeSet::new();
          for &root in &nominated {
              let candidate_owner = reader.root_owner(root)?;
-@@ -1041,11 +1219,100 @@ impl SourceStore {
+@@ -1041,11 +1225,100 @@ impl SourceStore {
              }
          }
  
@@ -28480,7 +28539,7 @@ index 5c3b482..895b25a 100644
          // Independently derived Check projections share the owning source's
          // retention class, unless also referenced by a full historical root.
          rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
-@@ -1065,7 +1332,7 @@ impl SourceStore {
+@@ -1065,7 +1338,7 @@ impl SourceStore {
                  existing.classes |= classes;
              } else {
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
@@ -28489,7 +28548,7 @@ index 5c3b482..895b25a 100644
                      encoded_bytes: node.encoded_len(), is_projection: false });
              }
              framed_hash(&mut epoch, catalog);
-@@ -1091,7 +1358,7 @@ impl SourceStore {
+@@ -1091,7 +1364,7 @@ impl SourceStore {
                  existing.classes |= classes;
              } else {
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
@@ -28498,7 +28557,7 @@ index 5c3b482..895b25a 100644
                      encoded_bytes: node.encoded_len(), is_projection: false });
              }
              framed_hash(&mut epoch, catalog);
-@@ -1125,7 +1392,7 @@ impl SourceStore {
+@@ -1125,7 +1398,7 @@ impl SourceStore {
                  _ => {}
              }
          }
@@ -28507,7 +28566,7 @@ index 5c3b482..895b25a 100644
      }
  }
  
-@@ -1206,6 +1473,22 @@ mod lease_tests {
+@@ -1206,6 +1479,22 @@ mod lease_tests {
          std::fs::remove_dir_all(path).unwrap();
      }
  

@@ -260,7 +260,9 @@ The qualification fixtures cover:
   invalidating the executable partition. CRLF namespace offsets remain exact.
 - Reopening exclusive storage can reclaim withdrawn graph nodes and verified
   orphaned CAS bytes. An active read, a current selection, or a reflected pin
-  remains an independent protection. A runner-only edit can publish a revised
+  remains an independent protection. Old snapshot reclamation also preserves
+  the precise file still serving the independent Parse frontier for its
+  authenticated parser policy. A runner-only edit can publish a revised
   execution manifest during Build without rebuilding the retained binary.
 
 - A temporarily too-young orphan is retried after its grace period without
