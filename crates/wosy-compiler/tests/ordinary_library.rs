@@ -64,7 +64,7 @@ fn namespace(binding: &str, target: &SourceIdentity) -> ScalarNamespaceBinding {
     }
 }
 
-fn direct_calls(module: &Module<'_>, caller: &str) -> Vec<String> {
+fn call_targets(module: &Module<'_>, caller: &str) -> Vec<Option<String>> {
     module
         .get_function(caller)
         .unwrap()
@@ -76,12 +76,14 @@ fn direct_calls(module: &Module<'_>, caller: &str) -> Vec<String> {
             CallSiteValue::try_from(instruction)
                 .unwrap()
                 .get_called_fn_value()
-                .expect("ordinary direct call")
-                .get_name()
-                .to_str()
-                .unwrap()
-                .to_owned()
+                .map(|callee| callee.get_name().to_str().unwrap().to_owned())
         })
+        .collect()
+}
+
+fn direct_calls(module: &Module<'_>, caller: &str) -> Vec<String> {
+    call_targets(module, caller).into_iter()
+        .map(|target| target.unwrap_or_else(|| panic!("unexpected indirect call in {caller}")))
         .collect()
 }
 
@@ -376,16 +378,14 @@ u8 result = drive(2);
             let (before_use, after_use) = post.split_once("load i8, ptr %array_element").unwrap();
             let free = "call void @__wosy_core_free";
             assert!(!prior.contains(free), "{name}: {drive}");
-            assert_eq!(
-                before_use.matches(free).count(),
-                expected_before,
-                "{name}: {drive}"
-            );
-            assert_eq!(
-                after_use.matches(free).count(),
-                if companion { 2 } else { 1 },
-                "{name}: {drive}"
-            );
+            // The receipt's decision block dominates the read, but its release
+            // blocks may be printed *after* that read by LLVM.
+            let route = "br i1 %array_owner_has_backing";
+            assert_eq!(before_use.matches(route).count(), expected_before, "{name}: {drive}");
+            assert_eq!(after_use.matches(route).count(), 1, "{name}: {drive}");
+            assert_eq!(drive.matches(free).count(), expected_before + if companion { 2 } else { 1 }, "{name}: {drive}");
+            assert_eq!(drive.matches("call void %array_release_code").count(), expected_before + 1, "{name}: {drive}");
+            assert_eq!(drive.matches("call void %array_drop_view").count(), expected_before + 1, "{name}: {drive}");
         }
     }
 }
@@ -428,9 +428,12 @@ fn runtime_array_read_line_graph_emits_the_actual_stdlib_ranges() {
         let read = lookup("read_line");
         let allocated = lookup("_read_line_allocated");
         let discard = lookup("_read_line_discard_continue");
-        let calls = direct_calls(&module, &allocated);
-        assert!(direct_calls(&module, "main").contains(&read));
-        assert!(direct_calls(&module, &read).contains(&allocated));
+        // Allocator callbacks can appear in the emitted cleanup blocks. The
+        // recursive calls themselves must remain direct and may not allocate
+        // or release the backing they return.
+        let calls = call_targets(&module, &allocated).into_iter().flatten().collect::<Vec<_>>();
+        assert!(call_targets(&module, "main").into_iter().flatten().any(|call| call == read));
+        assert!(call_targets(&module, &read).into_iter().flatten().any(|call| call == allocated));
         assert!(calls.contains(&discard));
         for (range, step) in [
             ("_read_line_allocated_range", "_read_line_allocated_step"),
@@ -439,14 +442,28 @@ fn runtime_array_read_line_graph_emits_the_actual_stdlib_ranges() {
             let range = lookup(range);
             let step = lookup(step);
             assert!(calls.contains(&range));
-            let range_calls = direct_calls(&module, &range);
-            assert_eq!(range_calls.iter().filter(|call| *call == &range).count(), 2);
-            assert_eq!(range_calls.iter().filter(|call| *call == &step).count(), 1);
+            let range_calls = call_targets(&module, &range);
+            assert_eq!(range_calls.iter().flatten().filter(|call| *call == &range).count(), 2);
+            assert_eq!(range_calls.iter().flatten().filter(|call| *call == &step).count(), 1);
             for symbol in [range, step] {
-                let calls = direct_calls(&module, &symbol);
-                assert!(!calls
-                    .iter()
-                    .any(|call| matches!(call.as_str(), "__wosy_core_alloc" | "__wosy_core_free")));
+                let function = module.get_function(&symbol).unwrap();
+                let calls = call_targets(&module, &symbol);
+                assert!(!calls.iter().flatten().any(|call| call == "__wosy_core_alloc"));
+                // The generic cleanup route is emitted, but must not release the
+                // owner returned by a recursive range/step. Its backing must be
+                // tested only after the exact descriptor slot has been cleared.
+                use inkwell::values::AnyValue;
+                let ir = function.print_to_string().to_string();
+                assert_eq!(calls.iter().flatten().filter(|call| *call == "__wosy_core_free").count(), 1, "{ir}");
+                assert_eq!(calls.iter().filter(|call| call.is_none()).count(), 2, "{ir}");
+                let (before, after) = ir.split_once("%runtime_array_owner = load { ptr, i64, ptr, ptr, ptr }, ptr ").unwrap();
+                let (slot, _) = after.split_once(',').unwrap();
+                let current_block = before.rsplit_once("\n\n").unwrap().1;
+                let cleared = format!("store {{ ptr, i64, ptr, ptr, ptr }} zeroinitializer, ptr {slot},");
+                let (_, after_clear) = current_block.split_once(&cleared).unwrap();
+                assert!(!after_clear.lines().any(|line| line.contains(" call ") || line.trim().starts_with("store ")), "{ir}");
+                assert!(after.contains("icmp ne ptr %runtime_array_owner_data, null"), "{ir}");
+                assert!(after.contains("br i1 %runtime_array_owner_is_live, label %release.live"), "{ir}");
             }
         }
     }
@@ -631,7 +648,8 @@ i32(i32) use_opaque = fn(input) {
             assert!(ir[free..].contains("ret i32"), "{ir}");
             assert!(ir[..free].contains("return_result_owner"), "{ir}");
             if caller == "use_mixed" {
-                assert!(ir[..free].contains("checked_return_owned_0"), "{ir}");
+                assert!(ir[..free].contains("%returned_owner_receipt"), "{ir}");
+                assert!(ir[..free].contains("%returned_is_owned = extractvalue"), "{ir}");
                 assert!(ir[..free].contains("return_result_owned"), "{ir}");
             }
         }
@@ -699,7 +717,7 @@ i32(u64, bool) inspect_checked = fn(count, flag) {
     let overwritten_reader = checked_reader.replace("u8 byte = 0;\n        if (value != null)",
         "value = null; u8 byte = 0;\n        if (value != null)");
     let consuming = passive.replace("byte = core.load<u8>(input.data);",
-        "byte = core.load<u8>(input.data); core.free(input.data);");
+        "byte = core.load<u8>(input.data); core.free(input.data, core.global_region());");
     let nonreturning = passive.replace("byte = core.load<u8>(input.data);",
         "byte = core.load<u8>(input.data); if (byte == 9) { core.system_panic(); };");
     let length_call = passive
@@ -844,7 +862,7 @@ i32(u64, bool) inspect_checked = fn(count, flag) {
             }
             if expected_transport {
                 let producer_ir = producer.print_to_string().to_string();
-                assert_eq!(producer.count_params(), 3);
+                assert_eq!(producer.count_params(), 3, "{target_layout:?}: {text}\n{producer_ir}");
                 assert_eq!(producer.get_linkage(), inkwell::module::Linkage::Internal);
                 let mixed = text == mixed_descriptor || text == wrapper.as_str();
                 let allocation = module.get_function("__wosy_core_alloc").unwrap();
@@ -868,23 +886,52 @@ i32(u64, bool) inspect_checked = fn(count, flag) {
                 let output_slot = producer.get_last_param().expect("hidden backing result");
                 let mut originals = 0;
                 let mut nulls = 0;
+                let mut original_receipt = None;
                 for store in instructions().filter(|instruction| {
                     instruction.get_opcode() == InstructionOpcode::Store
                         && instruction.get_operand(1).unwrap().value() == Some(output_slot)
                 }) {
+                    use inkwell::values::BasicValue;
                     let value = store.get_operand(0).unwrap().value().expect("published backing");
-                    if value == original_base {
-                        originals += 1;
-                    } else {
-                        assert!(value.into_pointer_value().is_null(), "{producer_ir}");
+                    let receipt = value.into_struct_value();
+                    if receipt == receipt.get_type().const_zero() {
                         nulls += 1;
+                        continue;
                     }
+                    // The hidden receipt carries the original data address
+                    // together with extent and allocator information. Walk
+                    // its SSA insertions, not the user's returned record.
+                    let mut current = value;
+                    let data = loop {
+                        let insertion = current.as_instruction_value().expect("authored backing receipt");
+                        assert_eq!(insertion.get_opcode(), InstructionOpcode::InsertValue, "{producer_ir}");
+                        let indices = insertion.get_indices();
+                        let [index] = indices.as_slice() else {
+                            panic!("non-flat backing receipt: {producer_ir}");
+                        };
+                        if *index == 0 {
+                            break insertion.get_operand(1).unwrap().value().unwrap();
+                        }
+                        current = insertion.get_operand(0).unwrap().value().unwrap();
+                    };
+                    assert_eq!(data, original_base, "{producer_ir}");
+                    assert!(original_receipt.replace(value).is_none_or(|previous| previous == value), "{producer_ir}");
+                    originals += 1;
                 }
                 assert_eq!((originals, nulls), if mixed { (1, 1) } else { (2, 0) }, "{producer_ir}");
                 assert_eq!(producer_ir.matches("call void @__wosy_core_free").count(), usize::from(mixed), "{producer_ir}");
                 if mixed {
-                    assert!(producer_ir.contains("call void @__wosy_core_free(ptr %allocation)"), "{producer_ir}");
-                    assert!(producer_ir.contains("store ptr null, ptr"), "{producer_ir}");
+                    use inkwell::values::BasicValue;
+                    let retire = instructions().find(|instruction| {
+                        instruction.get_opcode() == InstructionOpcode::Call
+                            && CallSiteValue::try_from(*instruction).unwrap().get_called_fn_value()
+                                == module.get_function("__wosy_core_free")
+                    }).unwrap();
+                    let pointer = retire.get_operand(0).unwrap().value().unwrap();
+                    let backing = pointer.as_instruction_value().unwrap();
+                    assert_eq!(backing.get_opcode(), InstructionOpcode::ExtractValue, "{producer_ir}");
+                    assert_eq!(backing.get_indices(), vec![0], "{producer_ir}");
+                    assert_eq!(backing.get_operand(0).unwrap().value(), original_receipt, "{producer_ir}");
                     assert!(consumer_ir.contains("icmp ne ptr %checked_backing_base, null"), "{consumer_ir}");
                 }
                 let expected_releases = if text == checked_reader || text == wrapper_checked_reader { 3 } else { 2 };
