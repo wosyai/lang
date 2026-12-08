@@ -11438,7 +11438,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                                 return true;
                             }
                             let [output] = outputs else { return false; };
-                            (&declaration.source == *source && is_integer_type(&output.ty))
+                            (&declaration.source == *source && (is_integer_type(&output.ty)
+                                || (signature.parameters.iter().all(is_integer_type)
+                                    && matches!(&output.ty, ScalarType::Array { element, .. } if is_integer_type(element)))))
                                 || (declarations.checker_proof_targets.contains(&(&declaration.source, declaration.range))
                                     && signature.parameters.iter().all(is_integer_type)
                                     && (is_integer_type(&output.ty) || matches!(&output.ty,
@@ -14765,8 +14767,9 @@ fn walk_callable_source(
         #[cfg(feature = "internal-checker")]
         checker_scalar_route: authored.and_then(|function| declarations.nested_scalar_caller(source, function)),
         #[cfg(feature = "internal-checker")]
-        checker_fixed_array_output: authored.is_some_and(|function| declarations.checker_proof_targets.contains(&(source, function.name_span)))
-            && matches!(signature, ScalarType::Callable { outputs, .. }
+        // Both ordinary startup and named proof consumers use this typed
+        // constructor shape. Recording it supplies no proof fact.
+        checker_fixed_array_output: authored.is_some() && matches!(signature, ScalarType::Callable { outputs, .. }
             if matches!(outputs.outputs.as_slice(), [out]
                 if matches!(out.ty, ScalarType::Array { ref element, .. } if is_integer_type(element)))),
         prepared,

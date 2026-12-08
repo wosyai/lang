@@ -11,6 +11,8 @@ use std::hash::{Hash, Hasher};
 #[cfg(feature = "internal-checker")]
 mod array_quantifier;
 #[cfg(feature = "internal-checker")]
+mod ordinary_fixed_array;
+#[cfg(feature = "internal-checker")]
 mod case_splits;
 #[cfg(feature = "internal-checker")]
 mod catalog_composition;
@@ -531,6 +533,7 @@ struct ProofFreeOrderedEvidence;
 #[cfg(feature = "internal-checker")]
 impl ActualIntegerObserver for ProofFreeOrderedEvidence {
     const ENABLED: bool = false;
+    const ORDINARY_FIXED_ARRAY_INITIALIZERS: bool = true;
     const PROOF_FREE_CONTEXTUAL_LOCAL_TRANSFERS: bool = true;
     const EXACT_SELF_REENTRY: bool = true;
     const EXACT_INTEGER_CALL_CONTINUATIONS: bool = true;
@@ -2545,7 +2548,9 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                             || (search.owns_initialization(source) && search.required_site(source, outputs.primary)
                                 .is_some_and(|(_, role)| *role == failure_search::StartupProofRole::Cited))
                             || (COLLECT && actual.can_initialize_fixed_arrays()
-                                && search.has_aggregate_site(source, outputs.primary))
+                                && (search.has_aggregate_site(source, outputs.primary)
+                                    || actual.can_initialize_ordinary_fixed_arrays()
+                                        && checked.receivers().first().is_some_and(|receiver| matches!(&receiver.ty, ScalarType::Array { .. }))))
                     }))
                 && !(COLLECT && actual.can_initialize_fixed_arrays()
                     && matches!(binding.value, ScalarExpression::IndexedRead { place: super::ScalarPlace::Index { .. }, .. }))
@@ -2701,8 +2706,9 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     if COLLECT && actual.can_initialize_fixed_arrays() =>
                 {
                     let trace = failures.as_deref().and_then(|effects| effects.startup_search.clone());
+                    let named = !actual.can_initialize_ordinary_fixed_arrays();
                     if let Some(trace) = &trace {
-                        if !trace.borrow().has_aggregate_site(source, outputs.primary) { return Err(ProjectCheck::Unsupported); }
+                        if named && !trace.borrow().has_aggregate_site(source, outputs.primary) { return Err(ProjectCheck::Unsupported); }
                         let span = topology.occurrences.get(outputs.primary.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
                         trace.borrow_mut().append(failure_search::PathStep::Call(
                             wosy_syntax::SourceSpan::new(source.clone(), span))).ok_or(ProjectCheck::Unsupported)?;
@@ -2713,8 +2719,10 @@ fn walk_package_initialization<'a, const COLLECT: bool, const PRIVATE_NESTED_SCA
                     )? else { return Err(ProjectCheck::Unsupported); };
                     if let Some(trace) = &trace {
                         let mut trace = trace.borrow_mut();
-                        let (_, role) = trace.take_required_site(source, outputs.primary).ok_or(ProjectCheck::Unsupported)?;
-                        if role != failure_search::StartupProofRole::Aggregate { return Err(ProjectCheck::Unsupported); }
+                        if named {
+                            let (_, role) = trace.take_required_site(source, outputs.primary).ok_or(ProjectCheck::Unsupported)?;
+                            if role != failure_search::StartupProofRole::Aggregate { return Err(ProjectCheck::Unsupported); }
+                        }
                         let span = topology.occurrences.get(outputs.primary.0).ok_or(ProjectCheck::MissingRootOccurrences)?.span;
                         trace.append(failure_search::PathStep::Return(
                             wosy_syntax::SourceSpan::new(source.clone(), span))).ok_or(ProjectCheck::Unsupported)?;
@@ -4637,9 +4645,11 @@ fn run_scalar_initializer_call(
     let sink = failures.as_deref_mut().map(RefCell::new);
     #[cfg(feature = "internal-checker")]
     let collection = sink.as_ref().map(|failures| {
-        let traced = failures.borrow().startup_search.as_ref().is_some_and(|trace|
-            passive_binding || trace.borrow().proof_free_scalar_initializers
-                || (matches!(expected, ScalarType::Array { .. }) && trace.borrow().has_aggregate_site(source, occurrence)));
+        let receiving_array = matches!(expected, ScalarType::Array { .. });
+        let traced = (receiving_array && actual.can_initialize_ordinary_fixed_arrays())
+            || failures.borrow().startup_search.as_ref().is_some_and(|trace|
+                passive_binding || trace.borrow().proof_free_scalar_initializers
+                    || (receiving_array && trace.borrow().has_aggregate_site(source, occurrence)));
         (source, OrderedCallCollection {
             scalar_initializer: passive_binding.then_some(OrderedInitializerCall { topology, occurrence }),
             startup_site: traced.then_some(OrderedInitializerCall { topology, occurrence }),
@@ -4782,7 +4792,8 @@ fn run_initializer_call<'a, Observer: ActualIntegerObserver>(
     let allow_bool = named_literal || named_bool_entry || ((real_input || *expected == ScalarType::Unit)
         && collection.is_some() && Observer::ORDINARY_INTEGER_LOCALS);
     #[cfg(feature = "internal-checker")]
-    let fixed_array = actual.can_initialize_fixed_arrays() && collection.is_some() && proof_site.is_some()
+    let fixed_array = actual.can_initialize_fixed_arrays() && collection.is_some()
+        && (proof_site.is_some() || actual.can_initialize_ordinary_fixed_arrays())
         && matches!(expected, ScalarType::Array { .. });
     #[cfg(not(feature = "internal-checker"))]
     let fixed_array = false;
@@ -6442,6 +6453,8 @@ trait ActualIntegerObserver {
     #[cfg(feature = "internal-checker")]
     const FIXED_ARRAY_INITIALIZERS: bool = false;
     #[cfg(feature = "internal-checker")]
+    const ORDINARY_FIXED_ARRAY_INITIALIZERS: bool = false;
+    #[cfg(feature = "internal-checker")]
     const REAL_BOOLEAN_NARROW_CONTINUATIONS: bool = false;
     #[cfg(feature = "internal-checker")]
     const AUTHORED_STARTUP_SCALARS: bool = false;
@@ -6779,7 +6792,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
 
     #[cfg(feature = "internal-checker")]
     fn can_initialize_fixed_arrays(&self) -> bool {
-        ACTUAL_STARTUP && Observer::FIXED_ARRAY_INITIALIZERS
+        ACTUAL_STARTUP && (Observer::FIXED_ARRAY_INITIALIZERS || Observer::ORDINARY_FIXED_ARRAY_INITIALIZERS)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    fn can_initialize_ordinary_fixed_arrays(&self) -> bool {
+        ACTUAL_STARTUP && Observer::ORDINARY_FIXED_ARRAY_INITIALIZERS
     }
 
     fn named_literal_initializer(
@@ -9126,6 +9144,10 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 && matches!(expected, ScalarType::Array { .. })
                 && self.observer.watches_fixed_array(target) && proof_site.is_some()
                 && body.checker_pure_calling_frame();
+            let matches_ordinary_array = pending.is_none() && caller == &owner.source
+                && search.proof_free_scalar_initializers && self.can_initialize_ordinary_fixed_arrays()
+                && matches!(expected, ScalarType::Array { .. })
+                && ordinary_fixed_array::has_no_callable_obligations(self.project, self.calls, target).is_some();
             let qualified_rectangle = caller != &owner.source && search.multi_scalar_bare.contains(&target)
                 && search.allows_qualified_scalar_proof(caller, call, target)
                 && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, expected);
@@ -9257,14 +9279,14 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             } else {
                 ordinary_qualified && self.completed_namespace_call(caller, owner, target.0, body, signature, expected, ordered.visits)
             };
-            if !ACTUAL_STARTUP || (*expected != ScalarType::Unit && !matches_named && !matches_plain_scalar && !matches_ranked && !matches_aggregate && !matches_cited)
+            if !ACTUAL_STARTUP || (*expected != ScalarType::Unit && !matches_named && !matches_plain_scalar && !matches_ranked && !matches_aggregate && !matches_cited && !matches_ordinary_array)
                 || (caller != &owner.source && !cross_authorized)
                 || ordered.startup_site_source != Some(caller)
                 || !ordered.startup_site.is_some_and(|site|
                     std::ptr::eq(&site.topology.structure, structure) && site.occurrence == call)
                 || (!matches_plain_scalar && !matches_plain_snapshot && !matches_context_entry && !matches_pointee_entry
                     && !plain_unit_tree && !scoped_context && !closed_array_extent_history(body) && !body.checker_named_route_frame()) || (!matches_ranked && !matches_cited && !matches_context_entry && !matches_pointee_entry && !matches_plain_scalar && !plain_scalar_wrapper && !plain_unit_tree
-                    && !scoped_terminal_unit
+                    && !scoped_terminal_unit && !matches_ordinary_array
                     && forwarded_arithmetic.is_none()
                     && !(matches_named && super::checker_flow::ordinary_scalar_arithmetic::has_checked_recipe(body, expected))
                     && (!body.call_occurrences.is_empty()
@@ -9353,8 +9375,15 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         let qualified_integer = named_watch.filter(|watch| watch.qualified_leaf
             && watch.literal_leaf.is_none() && !watch.result_pair);
         #[cfg(feature = "internal-checker")]
+        let ordinary_fixed_array = matches!(expected, ScalarType::Array { .. })
+            && self.can_initialize_ordinary_fixed_arrays()
+            && collection.is_some_and(|(caller, ordered)| caller == &owner.source
+                && ordered.startup_site.is_some_and(|site| std::ptr::eq(&site.topology.structure, structure)
+                    && site.occurrence == call));
+        #[cfg(feature = "internal-checker")]
         let fixed_array = if matches!(expected, ScalarType::Array { .. }) {
-            if !self.can_initialize_fixed_arrays() || !self.observer.watches_fixed_array(target) {
+            if !self.can_initialize_fixed_arrays()
+                || !(ordinary_fixed_array || self.observer.watches_fixed_array(target)) {
                 return Err(ProjectCheck::Unsupported);
             }
             true
@@ -9362,7 +9391,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         #[cfg(not(feature = "internal-checker"))]
         let fixed_array = false;
         #[cfg(feature = "internal-checker")]
-        let proof_call = if named_literal.is_some() || qualified_integer.is_some() || fixed_array {
+        let proof_call = if named_literal.is_some() || qualified_integer.is_some() || fixed_array && !ordinary_fixed_array {
             Some(authorize_direct_proof_initializer(proof_site.as_ref(), structure, call, &owner.source, target.0, collection)?)
         } else { None };
         #[cfg(feature = "internal-checker")]
@@ -9778,12 +9807,17 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
         } else if fixed_array {
             #[cfg(feature = "internal-checker")]
             {
-                proof_call.ok_or(ProjectCheck::Unsupported).and_then(|(caller, span)| {
-                    let trace = collection.and_then(|ordered| ordered.failures.borrow().startup_search.clone());
-                    self.observer.observe_fixed_array_initializer(
-                        target, body, exact, wosy_syntax::SourceSpan::new(caller.clone(), span), trace.as_ref(),
-                    )
-                }).map(ActualCallResult::FixedArray)
+                let trace = collection.and_then(|ordered| ordered.failures.borrow().startup_search.clone());
+                if ordinary_fixed_array {
+                    ordinary_fixed_array::collect(self.project, self.calls, target, expected, exact.to_vec(), trace.as_ref())
+                        .ok_or(ProjectCheck::Unsupported)
+                } else {
+                    proof_call.ok_or(ProjectCheck::Unsupported).and_then(|(caller, span)| {
+                        self.observer.observe_fixed_array_initializer(
+                            target, body, exact, wosy_syntax::SourceSpan::new(caller.clone(), span), trace.as_ref(),
+                        )
+                    })
+                }.map(ActualCallResult::FixedArray)
             }
             #[cfg(not(feature = "internal-checker"))]
             unreachable!()
@@ -17285,6 +17319,9 @@ fn plan_closed_authored_roots_for_scope(
             continue;
         }
         let symbolic_initialized = module < startup_count && !owner.may_enter_independently((module,item));
+        if allow_startup_scalars && ordinary_fixed_array::has_no_callable_obligations(project,calls,(module,item)).is_some() {
+            continue;
+        }
         if allow_startup_scalars && (closed_independent_boolean_root(body) || closed_independent_boolean_unit(body)
             || closed_independent_integer_leaf(body)) {
             // Keep the candidate in declaration order. Authenticated concrete
