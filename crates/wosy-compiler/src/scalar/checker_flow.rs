@@ -6711,7 +6711,8 @@ impl ProjectedUnitHistory<'_> {
         let mut projected_affine:HashMap<usize,(usize,usize)>=HashMap::new();
         for (slot, (operand, parameter)) in self.operands.iter().zip(integer_parameters).enumerate() {
             match *operand {
-                Exact((ty, value)) if ty == parameter && super::typecheck::integer_literal_fits_type(value, ty) => {
+                Exact((ty, value)) if ty == parameter && (super::typecheck::integer_literal_fits_type(value, ty)
+                    || (*ty==ScalarType::Bool && (value==&BigInt::default() || value==&BigInt::from(1)))) => {
                     row.cells.push(Rc::new(IntegerSet::singleton(value)));
                 }
                 Axis(ty, axis) if ty == parameter => {
@@ -6895,14 +6896,14 @@ fn projected_unit_operands<'a>(
             continue;
         }
         if row.has_projected_storage() {
-            let (argument,ty) = checked_scalar_call_argument_at(&calls.structure,expression,slot,false,false)?;
+            let (argument,ty) = checked_scalar_call_argument_at(&calls.structure,expression,slot,*parameter==ScalarType::Bool,false)?;
             if ty != parameter { return None; }
             if let Some(value) = calls.structure.prepared_range_literals.get(&argument) {
                 operands.push(CallableHistoryOperand::Exact((ty,value)));
                 continue;
             }
         }
-        let operand = match nested_integer_operand(calls, expression, slot, roots, path, false, Some(work))? {
+        let operand = match nested_integer_operand(calls, expression, slot, roots, path, *parameter==ScalarType::Bool, Some(work))? {
             NestedIntegerOperand::Exact((ty, value)) if ty == parameter => CallableHistoryOperand::Exact((ty, value)),
             NestedIntegerOperand::Axis(ty, axis) if ty == parameter => CallableHistoryOperand::Axis(ty, axis),
             _ => return None,

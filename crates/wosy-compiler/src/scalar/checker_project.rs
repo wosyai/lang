@@ -17499,7 +17499,8 @@ fn witness_history_directives_projection(body:&FunctionCallSites,compound:bool,b
     conditional_local:bool,lexical_narrow:bool) -> bool {
     use super::checker_directive::{CheckerStateSelection, CheckerStateType};
     use super::reference::CheckerOrdinaryBoolean;
-    let authenticated_boolean_formal = |tree: &CheckerOrdinaryBoolean| {
+    let authenticated_boolean_formal = |mut tree: &CheckerOrdinaryBoolean| {
+        while let CheckerOrdinaryBoolean::Not(inner)=tree { tree=inner; }
         let CheckerOrdinaryBoolean::Binding(binding) = tree else { return false; };
         bool_formal && body.boundary.checker_parameter_bindings.as_deref().is_some_and(|bindings|
             bindings.iter().zip(&body.boundary.parameters).any(|(entry, formal)|
@@ -18330,6 +18331,7 @@ fn closed_startup_contextual_locals(body: &FunctionCallSites) -> bool {
 
 #[cfg(feature = "internal-checker")]
 fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool {
+    let typed_boolean = body.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool);
     let grouped_extents=closed_grouped_array_extent_history(body);
     let scoped_context = body.structure.has_ordinary_contextual_places()
         && body.arms.is_empty() && body.allocation_length_calls.is_empty()
@@ -18374,7 +18376,7 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
                 && !body.structure.checker_ordinary_directive_calls.is_empty()))))
         && body.contextual_formal().is_none() && body.boundary.parameters.iter().all(|parameter|
             is_integer_type(&parameter.ty) || matches!(parameter.ty, ScalarType::F32 | ScalarType::F64)
-            || (parameter.ty == ScalarType::Bool && (actual || body.checker_has_authored_match_history())))
+            || parameter.ty == ScalarType::Bool)
         && body.call_occurrences.iter().all(|call| body.structure.checker_direct_targets.contains_key(&call.ordinal)
             || (grouped_extents && body.array_extent_operand(call.ordinal).is_some())
             || (actual && (retained_bare_requirement_operand(body, call.ordinal)
@@ -18399,14 +18401,16 @@ fn closed_callable_history_shape(body: &FunctionCallSites, actual: bool) -> bool
                     // A previously received Bool is a normal typed branch input.
                     // Execution must still install the authored group receipt
                     // before the cursor can read this lexical identity.
-                    body.structure.checker_integer_call_groups.values().any(|group|
+                    (typed_boolean && body.boundary.checker_parameter_bindings.as_ref().is_some_and(|ids|
+                        ids.iter().zip(&body.boundary.parameters).any(|(id,param)|id==binding && param.ty==ScalarType::Bool)))
+                    || body.structure.checker_integer_call_groups.values().any(|group|
                         group.bindings.iter().any(|(candidate,ty)|
                             candidate==binding && *ty==ScalarType::Bool))
                 })
                 || (actual && (super::checker_flow::exact_startup_ordinary_atom(&body.structure, *condition)
                     || body.structure.checker_ordinary_call_guards.contains_key(condition)))
         })
-        && (witness_history_directives(body, true)
+        && (witness_history_directives_mode(body, true, typed_boolean, false)
             || (body.assignments.is_empty() && body.boundary.parameters.len()>1
                 && body.boundary.parameters.iter().all(|formal| is_integer_type(&formal.ty))
                 && !body.structure.checker_ordinary_integer_comparisons.is_empty()
@@ -18826,7 +18830,7 @@ fn symbolic_history_call_target(
         || !(output.ty == ScalarType::Unit || is_integer_type(&output.ty) || boolean_guard)
         || (output.ty != ScalarType::Unit && !(1..=2).contains(&signature.parameters.len()))
         || !signature.parameters.iter().all(|ty| is_integer_type(ty) || (boolean_guard && *ty == ScalarType::Bool)
-            || (output.ty == ScalarType::Unit && matches!(ty, ScalarType::F32 | ScalarType::F64)))
+            || (output.ty == ScalarType::Unit && matches!(ty, ScalarType::Bool | ScalarType::F32 | ScalarType::F64)))
     { return None; }
     authenticate_prepared_direct_edge(project,calls,module,body,site,signature)
 }

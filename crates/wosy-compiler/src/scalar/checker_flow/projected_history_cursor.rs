@@ -114,16 +114,17 @@ impl<'a> Machine<'a> {
         let ids = body.boundary.checker_parameter_bindings.as_deref()?;
         if ids.len() != body.boundary.parameters.len() { return None; }
         let snapshots = !body.structure.checker_selected_snapshots.is_empty();
+        let typed_boolean=body.boundary.parameters.iter().any(|p|p.ty==ScalarType::Bool);
         let projected_guards = symbolic && super::super::checker_project::closed_projected_unit_guard_root(body);
         let additive = super::super::checker_project::closed_additive_history_unit(body);
         let mut roots = IntegerRoots { callable_history: Some(tracker), observed_float_field_read: field_read, observed_f32_array_read: array_read, observed_float_call: math_call, observed_scalar_getter: scalar_getter, observed_provider_call: provider_call, allow_snapshot_history: snapshots,
             allow_symbolic_history_locals: symbolic,
             closed_additive_guards: additive,
             allow_ordinary_integer_locals: additive,
-            allow_extended_scalar_locals: additive,
+            allow_extended_scalar_locals: additive || typed_boolean,
             ordinary_local_work: additive.then_some(0),
             allow_projected_guard_calls: projected_guards,
-            ordinary_comparison_work: (additive || projected_guards
+            ordinary_comparison_work: (additive || projected_guards || typed_boolean
                 || super::super::checker_project::closed_array_extent_history(body)
                 || super::super::checker_project::closed_grouped_array_extent_history(body)).then_some(0),
             allow_ordinary_affine_overwrites: snapshots,
@@ -136,7 +137,7 @@ impl<'a> Machine<'a> {
         let mut entry = match entry {
             Some(CallableHistoryEntry(rows)) if !rows.0.is_empty() && rows.0.iter().all(|row|row.len()==roots.parameters&&row.iter().all(|d|!d.is_empty()))=>rows,
             Some(_) => return None,
-            None=>IntegerInputs(vec![roots.axes.iter().map(|(_,ty)|ordinary_parameter_set(ty,body.checker_has_authored_match_history()).map(Rc::new)).collect::<Option<IntegerRow>>()?]),
+            None=>IntegerInputs(vec![roots.axes.iter().map(|(_,ty)|ordinary_parameter_set(ty,typed_boolean || body.checker_has_authored_match_history()).map(Rc::new)).collect::<Option<IntegerRow>>()?]),
         };
         for row in &mut entry.0 {
         if row.symbolic_order() && !body.assignments.is_empty() {return None;}
