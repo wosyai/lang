@@ -229,6 +229,11 @@ fn neutral_scalar_evaluation(value: &ScalarExpression) -> bool {
         | ScalarExpression::Integer { .. } | ScalarExpression::Float { .. }
         | ScalarExpression::Member { enum_tag: Some(_), .. }
         | ScalarExpression::Binary { .. } | ScalarExpression::Unary { .. })
+        // Contextual checking retains the resolved constructor for a bare
+        // variant. Only payload-free construction is a scalar tag update.
+        || matches!(value, ScalarExpression::EnumConstructor {
+            resolved: Some(constructor), arguments, ..
+        } if arguments.is_empty() && constructor.payload.is_empty())
 }
 
 pub(super) fn ordinary_formal_outputs(outputs: &[RootOutputType]) -> bool {
