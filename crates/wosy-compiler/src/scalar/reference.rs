@@ -6939,6 +6939,8 @@ pub(super) struct CallableBoundary {
     pub(super) parameters: Vec<ParameterSlot>,
     #[cfg(any(test, feature = "internal-checker"))]
     pub(super) checker_parameter_bindings: Option<Vec<ReferenceBindingId>>,
+    #[cfg(feature = "internal-checker")]
+    pub(super) checker_group_entry_captures: Vec<(usize, ReferenceBindingId)>,
     pub(super) results: Vec<DeclaredResultSlot>,
     pub(super) root_outputs: Vec<RootOutputType>,
     pub(super) generics: Vec<ScalarGenericParameter>,
@@ -12325,6 +12327,8 @@ fn resolve_function_call_sites(
         parameters,
         #[cfg(any(test, feature = "internal-checker"))]
         checker_parameter_bindings,
+        #[cfg(feature = "internal-checker")]
+        checker_group_entry_captures: Vec::new(),
         results: outputs
             .outputs
             .iter()
@@ -12373,6 +12377,20 @@ fn resolve_function_call_sites(
         conditionals: resolver.conditionals,
         short_circuits: resolver.short_circuits,
     };
+    #[cfg(feature = "internal-checker")]
+    if calls.boundary.results.len()>1 && !calls.assignments.is_empty() {
+        let mut captures=Vec::new();
+        for (index,formal) in calls.boundary.checker_parameter_bindings.iter().flatten().enumerate() {
+            if calls.assignments.keys().any(|&(block,item)|
+                super::checker_flow::checked_scalar_assignment(&calls,super::control::BlockPosition {block,item})
+                    .is_some_and(|(destination,..)| destination == formal)) {
+                captures.push((index,ReferenceBindingId {
+                    kind: ReferenceBindingKind::CheckerSnapshotField(0), ..formal.clone()
+                }));
+            }
+        }
+        calls.boundary.checker_group_entry_captures=captures;
+    }
     #[cfg(feature = "internal-checker")]
     if calls.boundary.checker_parameter_bindings.is_some() {
         calls.checker_callback_relay = calls.prepare_callback_relay(source,function.span);

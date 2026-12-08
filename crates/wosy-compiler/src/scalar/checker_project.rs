@@ -18345,15 +18345,10 @@ fn exact_plain_result_vector(body:&FunctionCallSites, args:&[&BigInt]) -> Option
 pub(super) fn closed_direct_grouped_requirements(body: &FunctionCallSites) -> bool {
     let Some(terminal_branches) = super::checker_flow::ordinary_grouped_terminal_branches(body)
         else { return false; };
-    let local_writes = closed_startup_lexical_literal_writes(body)
-        && body.boundary.checker_parameter_bindings.as_deref().is_some_and(|formals|
-            body.assignments.keys().all(|&(block,item)| {
-                super::checker_flow::checked_scalar_assignment(body,super::control::BlockPosition { block,item })
-                    .is_some_and(|(binding,..)| !formals.contains(binding))
-            }));
-    // A provider can change its own lexical values. A formal write needs a
-    // distinct entry receipt; it must not be reinterpreted as narrowing the
-    // caller's original actual value.
+    // Typed structural preparation records separate entry coordinates for
+    // formals written by this provider. Check refinements on their new local
+    // values never get applied to the caller's original input.
+    let local_writes = closed_startup_lexical_literal_writes(body);
     (body.checker_closed_calling_frame() || local_writes) && !body.structure.checker_directives.is_empty()
         && body.contextual_formal().is_none() && body.call_occurrences.is_empty()
         && body.callable_escapes.is_empty() && body.structure.module_storage_uses.is_empty()

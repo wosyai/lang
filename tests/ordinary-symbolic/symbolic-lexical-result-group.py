@@ -701,3 +701,84 @@ unit(i8) audit=fn(input) {{
             for p in out.glob("*.json"): p.unlink()
             count+=1
 print(f"{count} exact grouped receipts preserve typed local writes and the original entry")
+
+# A formal is a local value at the provider. Replacing it must not change
+# what the caller passed or what an ordinary saved copy of the formal holds.
+with tempfile.TemporaryDirectory(prefix="dev3-computed-group-result-") as directory:
+    root=Path(directory); (root/"src").mkdir()
+    out=root/".wosy/outputs/check"
+    count=0
+    for target,transformed,reached in product(("native","wasm-wasip1"),(False,),(None,0,2,120)):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        launcher="" if reached is None else f"audit({reached});"
+        (root/"src/main.w").write_text(f"""%%start
+(i8,i8)(i8) pack=fn(a) {{
+    core.narrow(a > 0, {report(190,"LOWER")});
+    core.narrow(a < 120, {report(191,"UPPER")});
+    i8 old=a;
+    a=4;
+    core.narrow(a == 4, {report(196,"CURRENT-FORMAL")});
+    a,old
+}};
+unit(i8) audit=fn(input) {{
+    i8 first,i8 second=pack(input);
+    core.require(first == 4, {report(194,"STALE-LOCAL")});
+    core.require(input == second, {report(197,"INPUT-CHANGED")});
+    core.require(second <= 0, {report(195,"ATTACHED","second")});
+}};
+{launcher}
+%%end""",encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+            files={p.name:p.read_bytes() for p in out.glob("*.json")}
+            if reached is None and scope==("--main-flow-only",):
+                expected=(0,b"",b"",{})
+            elif reached==0:
+                expected=(190,b"",b"LOWER",{})
+            elif reached==120:
+                expected=(191,b"",b"UPPER",{})
+            else:
+                value=((b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":%d,"maximum":%d}}\n' %
+                        (3,121) if transformed else
+                        b'{"type":{"kind":"i8"},"value":{"kind":"range","minimum":1,"maximum":119}}\n')
+                       if reached is None else
+                       b'{"type":{"kind":"i8"},"value":%d}\n' % (4 if transformed else 2))
+                expected=(195,b"",b"ATTACHED",{"sample.json":value})
+            assert (proc.returncode,proc.stdout,proc.stderr,files)==expected, (target,transformed,reached,scope,quota,proc,files)
+            for p in out.glob("*.json"): p.unlink()
+            count+=1
+print(f"{count} exact grouped receipts preserve formal overwrites and pre-write aliases without rewriting the original entry")
+
+# Module-scope consumers receive the original scalar alongside the replacement.
+with tempfile.TemporaryDirectory(prefix="dev3-module-formal-receipt-") as directory:
+    root=Path(directory); (root/"src").mkdir()
+    out=root/".wosy/outputs/check"
+    count=0
+    for target,point in product(("native","wasm-wasip1"),(-2,2,120)):
+        (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
+        (root/"src/main.w").write_text(f'''%%start
+(i8,i8)(i8) pack=fn(a) {{
+    core.narrow(a > 0, {report(190,"LOWER")});
+    core.narrow(a < 120, {report(191,"UPPER")});
+    i8 old=a;
+    a=4;
+    core.narrow(a == 4, {report(196,"CURRENT-FORMAL")});
+    a,old
+}};
+i8 first,i8 second=pack({point});
+core.require(first == 4, {report(194,"STALE-LOCAL")});
+core.require(second == {point}, {report(197,"INPUT-CHANGED")});
+core.require(second <= 0, {report(195,"ATTACHED","second")});
+%%end''',encoding="utf-8")
+        for scope,quota in product(((),("--main-flow-only",),("--declared-package",)),
+                                   ((),("--max-errors","2"),("--all-errors",))):
+            proc=subprocess.run([cli,"check",*scope,*quota],cwd=root,capture_output=True,timeout=20)
+            files={p.name:p.read_bytes() for p in out.glob("*.json")}
+            if point<0: expected=(190,b"",b"LOWER",{})
+            elif point==120: expected=(191,b"",b"UPPER",{})
+            else: expected=(195,b"",b"ATTACHED",{"sample.json":b'{"type":{"kind":"i8"},"value":2}\n'})
+            assert (proc.returncode,proc.stdout,proc.stderr,files)==expected, (target,point,scope,quota,proc,files)
+            for p in out.glob("*.json"): p.unlink()
+            count+=1
+print(f"{count} exact module-scope formal writes preserve the returned original scalar")

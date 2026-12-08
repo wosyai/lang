@@ -145,8 +145,10 @@ pub(in super::super) fn drive_finite_history<'p>(
             roots.add(identity,&formal.ty);
         }
         roots.parameters=roots.axes.len();
-        let path=IntegerInputs(vec![IntegerRow::new(domains)]);
-        let mut block=IntegerBlockCursor::new(body.structure.root,roots.parameters,path);
+        let mut row=IntegerRow::new(domains);
+        grouped_entry(&mut roots,body,&mut row)?;
+        let path=IntegerInputs(vec![row]);
+        let mut block=IntegerBlockCursor::new(body.structure.root,roots.axes.len(),path);
         let receipts=RefCell::new(Vec::new());
         let mut valid=true;
         let mut sink=|mut failure:IntegerCheckFailure<'_>| {
@@ -649,7 +651,8 @@ pub(super) fn resume_grouped_requirements<'a>(
         };
         for (identity,formal) in identities.iter().zip(formals) {child_roots.add(identity,&formal.ty);}
         child_roots.parameters=child_roots.axes.len();
-        let mut child_cursor = IntegerBlockCursor::new(callee.structure.root,child_roots.parameters,IntegerInputs(vec![child]));
+        grouped_entry(&mut child_roots,callee,&mut child)?;
+        let mut child_cursor = IntegerBlockCursor::new(callee.structure.root,child_roots.axes.len(),IntegerInputs(vec![child]));
         let retained = RefCell::new(Vec::new());
         let mut failures = IntegerFailureCollection { continuation: IntegerRequirementContinuation::Empty,
             projected: None, allow_projected_calls: true, allow_contextual_local_transfers: false,sink };

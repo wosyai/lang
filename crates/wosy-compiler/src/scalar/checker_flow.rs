@@ -2699,6 +2699,8 @@ struct IntegerRoots<'a> {
     by_binding: HashMap<&'a ReferenceBindingId, usize>,
     parameters: usize,
     projected_entry_axis: Option<usize>,
+    #[cfg(feature = "internal-checker")]
+    grouped_entry_axes: Option<Vec<usize>>,
     unit_pair_work: Option<usize>,
     #[cfg(feature = "internal-checker")]
     symbolic_context_work: Option<usize>,
@@ -7745,6 +7747,23 @@ enum GroupResultOrigin {
 }
 
 #[cfg(feature = "internal-checker")]
+fn grouped_entry<'a>(roots:&mut IntegerRoots<'a>, body:&'a FunctionCallSites,
+    row:&mut IntegerRow) -> Option<()> {
+    let captures=&body.boundary.checker_group_entry_captures;
+    if captures.is_empty() {return Some(());}
+    let mut entry=(0..roots.parameters).collect::<Vec<_>>();
+    for (index,id) in captures {
+        let ty=roots.axes.get(*index)?.1;
+        let snapshot=roots.axes.len();
+        roots.add(id,ty);
+        row.append_alias(*index,Rc::clone(row.get(*index)?));
+        *entry.get_mut(*index)?=snapshot;
+    }
+    roots.grouped_entry_axes=Some(entry);
+    Some(())
+}
+
+#[cfg(feature = "internal-checker")]
 struct GroupedReturnLane {
     entry: Vec<Rc<IntegerSet>>,
     values: Vec<GroupResultOrigin>,
@@ -7774,14 +7793,19 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
         if *terminals.first()?.0 != terminal { return None; }
         let mut receipts = self.0.borrow_mut();
         for row in &path.0 {
+            let entry_axis=|index| roots.grouped_entry_axes.as_ref().map_or(index, |axes| axes[index]);
+            let input_origin=|axis| {
+                let canonical=row.canonical_axis(axis);
+                (0..roots.parameters).find(|&index| row.canonical_axis(entry_axis(index))==canonical)
+            };
             let outputs = terminals.iter().map(|(slot,ty)| {
                 let axis_origin = |axis, transform: Option<&IntegerAffineTransform>| {
                     let canonical = row.canonical_axis(axis);
-                    if canonical < roots.parameters {
+                    if let Some(input) = input_origin(canonical) {
                         return Some(match transform {
                             Some(map) if !map.identity_everywhere() =>
-                                GroupResultOrigin::AffineParameter(canonical, Rc::new(IntegerAffineTransform::unit(map.reflected, map.offset.clone()))),
-                            _ => GroupResultOrigin::Parameter(canonical),
+                                GroupResultOrigin::AffineParameter(input, Rc::new(IntegerAffineTransform::unit(map.reflected, map.offset.clone()))),
+                            _ => GroupResultOrigin::Parameter(input),
                         });
                     }
                     if let Some(value) = row.get(axis)?.singleton_value() {
@@ -7792,8 +7816,8 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
                     }
                     let relation = row.affine.as_deref()?;
                     let mapping = relation.member(canonical)?;
-                    (relation.anchor < roots.parameters).then(|| GroupResultOrigin::AffineParameter(
-                        relation.anchor, transform.map_or_else(|| Rc::clone(mapping),
+                    input_origin(relation.anchor).map(|input| GroupResultOrigin::AffineParameter(
+                        input, transform.map_or_else(|| Rc::clone(mapping),
                             |outer| Rc::new(outer.compose(mapping))),
                     ))
                 };
@@ -7828,7 +7852,7 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
                 }
             }).collect::<Option<Vec<_>>>()?;
             receipts.push(GroupedReturnLane {
-                entry: row.cells.get(..roots.parameters)?.to_vec(),
+                entry: (0..roots.parameters).map(|index| row.get(entry_axis(index)).cloned()).collect::<Option<_>>()?,
                 values: outputs,
                 history: row.callable_history,
             });
@@ -7860,8 +7884,10 @@ pub(super) fn capture_exact_grouped_requirements<'a>(
         Some(Rc::new(IntegerSet::singleton(value)))
     }).collect::<Option<Vec<_>>>()?;
     roots.parameters=roots.axes.len();
-    let mut cursor=IntegerBlockCursor::new(body.structure.root,roots.parameters,
-        IntegerInputs(vec![IntegerRow::new(domains)]));
+    let mut row=IntegerRow::new(domains);
+    grouped_entry(&mut roots,body,&mut row)?;
+    let mut cursor=IntegerBlockCursor::new(body.structure.root,roots.axes.len(),
+        IntegerInputs(vec![row]));
     let retained=std::cell::RefCell::new(Vec::new());
     let mut failures=IntegerFailureCollection { continuation:IntegerRequirementContinuation::Empty,
         projected:None,allow_projected_calls:false,allow_contextual_local_transfers:false,sink };
@@ -12097,6 +12123,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                         #[cfg(not(feature = "internal-checker"))]
                         { let _ = work; return None; }
                     }
+                }
+                #[cfg(feature = "internal-checker")]
+                if roots.grouped_entry_axes.as_ref().and_then(|axes| axes.get(axis)).is_some_and(|&entry| entry!=axis)
+                    && structure.checker_integer_literals.contains_key(&rhs)
+                    && !structure.checker_contextual_occurrences.contains(&destination)
+                {
+                    // The hidden input and any authored copies refer to the
+                    // pre-write value; detach the formal without changing them.
+                    path.overwrite_affine(axis,&value,false,roots.ordinary_local_work.get_or_insert(0))?;
+                    continue;
                 }
                 if axis < roots.parameters && !preserve_entry {
                     #[cfg(feature = "internal-checker")]
