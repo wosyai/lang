@@ -1,7 +1,42 @@
 //! Exact ordinary descriptor values of resolved private lexical places.
 use super::*;
 use crate::scalar::reference::PreparedCallableValue;
-use crate::scalar::ResolvedCallTarget;
+use crate::scalar::{ByteSpan, ResolvedCallTarget};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Value {
+    Declaration(PreparedCallableValue),
+    Lexical(ByteSpan),
+}
+
+/// The lexical body itself is resolved by the typed walk. A local
+/// descriptor does not copy captured storage at construction: actual
+/// argument preparation reads the original places in the live caller.
+pub(super) fn construct(
+    calls: &FunctionCallSites, roots: &mut IntegerRoots<'_>, path: &mut IntegerInputs,
+    position: (BlockOrdinal, usize), span: ByteSpan,
+) -> Option<()> {
+    let (slot, _, expected) = calls.structure.projected_lexical_closures.get(&position)?;
+    if *expected != span { return None; }
+    calls.checked_lexical_descriptor(span)?;
+    for row in &mut path.0 {
+        store(roots, row, slot, Value::Lexical(span), false)?;
+    }
+    Some(())
+}
+
+fn store(
+    roots: &mut IntegerRoots<'_>, row: &mut IntegerRow, target: &ReferenceBindingId,
+    value: Value, replace: bool,
+) -> Option<()> {
+    let work = roots.ordinary_local_work.get_or_insert(0);
+    let slots = row.selected_callables.get_or_insert_with(Default::default);
+    if replace && !slots.contains_key(target) { return None; }
+    let clone = if Rc::strong_count(slots) > 1 { slots.len() } else { 0 };
+    charge_call_work(work, clone.saturating_add(1))?;
+    Rc::make_mut(slots).insert(target.clone(), value);
+    Some(())
+}
 
 pub(super) fn install(
     calls: &FunctionCallSites,
@@ -26,23 +61,99 @@ pub(super) fn install(
     } else {
         None
     };
-    let work = roots.ordinary_local_work.get_or_insert(0);
-    charge_call_work(work, path.0.len().saturating_add(1))?;
     for row in &mut path.0 {
-        let value = if let Some(declared) = declared { declared }
-            else { row.selected_callables.as_deref()?.get(lexical?)? };
-        let value = value.clone();
-        let slots = row.selected_callables.get_or_insert_with(Default::default);
-        if replace && !slots.contains_key(target) { return None; }
-        if Rc::strong_count(slots) > 1 { charge_call_work(work, slots.len())?; }
-        Rc::make_mut(slots).insert(target.clone(), value);
+        let value = if let Some(declared) = declared { Value::Declaration(declared.clone()) }
+            else { row.selected_callables.as_deref()?.get(lexical?)?.clone() };
+        store(roots, row, target, value, replace)?;
     }
     Some(())
 }
 
 pub(super) fn selection<'a>(
     calls: &FunctionCallSites, row: &'a IntegerRow, call: OccurrenceOrdinal,
-) -> Option<&'a PreparedCallableValue> {
+) -> Option<&'a Value> {
     let ResolvedCallTarget::LocalCallable(slot) = &calls.resolved_call_site(call)?.target else { return None; };
     row.selected_callables.as_deref()?.get(slot)
+}
+
+/// Materialize a closed integer result only when this particular activation's
+/// formal operands and every referenced outer cell are singletons. Non-exact
+/// environments must go through symbolic capture projection, not this lane.
+pub(super) fn exact_lexical_result<'a>(
+    caller: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, path: &mut IntegerInputs,
+    site: OccurrenceOrdinal, receiver: &'a ReferenceBindingId, result_ty: &'a ScalarType,
+) -> Option<bool> {
+    if !matches!(caller.resolved_call_site(site).map(|call| &call.target),
+        Some(ResolvedCallTarget::LocalCallable(_)))
+    {
+        return Some(false);
+    }
+    let mut selected = path.0.iter().map(|row| selection(caller, row, site));
+    if !selected.any(|value| matches!(value, Some(Value::Lexical(_)))) { return Some(false); }
+    let signature = caller.checked_call_signatures.get(&site)?;
+    if !matches!(signature.outputs.outputs.as_slice(), [result] if &result.ty == result_ty)
+        || !is_integer_type(result_ty) || roots.lookup(receiver).is_some()
+    { return None; }
+    let mut output_rows = Vec::with_capacity(path.0.len());
+    for original in &path.0 {
+        let Value::Lexical(span) = selection(caller, original, site)? else { return None; };
+        let (body, captures) = caller.checked_lexical_descriptor(*span)?;
+        if !closed_read_only_body(body)
+            || !body.boundary.parameters.iter().map(|formal| &formal.ty).eq(signature.parameters.iter())
+            || !matches!(body.boundary.results.as_slice(), [out] if &out.ty == result_ty)
+        { return None; }
+        let entry = IntegerInputs(vec![original.clone()]);
+        let mut exact = Vec::with_capacity(signature.parameters.len());
+        for (i, ty) in signature.parameters.iter().enumerate() {
+            let found = match nested_integer_operand(caller, site, i, roots, &entry, false, None)? {
+                NestedIntegerOperand::Exact((actual, value)) if actual == ty => value,
+                NestedIntegerOperand::Axis(actual, axis) if actual == ty => original.get(axis)?.singleton_value()?,
+                _ => return None,
+            };
+            exact.push(found);
+        }
+        let mut cursor = ExactCallCursor::new(body, &exact, result_ty)?;
+        for cell in captures {
+            let (axis, ty) = roots.lookup(&cell.identity)?;
+            if ty != &cell.ty || !is_integer_type(ty) { return None; }
+            let value = original.get(axis)?.singleton_value()?;
+            cursor.block.path.append_local(IntegerSet::singleton(value));
+            cursor.roots.add(&cell.identity, &cell.ty);
+        }
+        cursor.block.depth = cursor.roots.axes.len();
+        cursor.roots.ordinary_local_work = Some(0);
+        let step = if let Some((source, trace)) = &roots.startup_trace {
+            use crate::scalar::checker_project::failure_search::PathStep;
+            let step = wosy_syntax::SourceSpan::new((*source).clone(), caller.occurrences.get(site.0)?.span);
+            trace.try_borrow_mut().ok()?.append(PathStep::Call(step.clone()))?;
+            cursor.roots.startup_trace = Some((*source, Rc::clone(trace)));
+            Some(step)
+        } else { None };
+        let ExactCallProgress::Done { active: false, result: ActualCallResult::Integer(value) } =
+            cursor.advance::<false>(body, None, false, false, true, true, &mut |_| {})?
+        else { return None; };
+        if !super::super::typecheck::integer_literal_fits_type(&value, result_ty) { return None; }
+        if let Some(step) = step {
+            roots.startup_trace.as_ref()?.1.try_borrow_mut().ok()?
+                .append(crate::scalar::checker_project::failure_search::PathStep::Return(step))?;
+        }
+        if let Some(history) = roots.callable_history {
+            history.borrow().charge(body.occurrences.len().saturating_add(captures.len()).saturating_add(1))?;
+        }
+        let mut resumed = original.clone();
+        resumed.cells.push(Rc::new(IntegerSet::singleton(&value)));
+        output_rows.push(resumed);
+    }
+    roots.add(receiver, result_ty);
+    path.0 = output_rows;
+    Some(true)
+}
+
+pub(in crate::scalar) fn closed_read_only_body(body: &FunctionCallSites) -> bool {
+    body.checker_pure_calling_frame()
+        && body.call_occurrences.is_empty() && body.callable_escapes.is_empty()
+        && body.contextual_formal().is_none() && body.structure.module_storage_uses.is_empty()
+        && body.structure.blocks.iter().all(|block| !block.unsafe_context)
+        && body.boundary.parameters.iter().all(|formal| is_integer_type(&formal.ty))
+        && matches!(body.boundary.results.as_slice(), [result] if is_integer_type(&result.ty))
 }

@@ -19215,6 +19215,7 @@ fn closed_actual_unit_history_frame(body: &FunctionCallSites) -> bool {
 #[cfg(feature = "internal-checker")]
 fn closed_actual_unit_with_scalar_history_frame(body: &FunctionCallSites) -> bool {
     closed_actual_unit_history_shape(body,true)
+        || (!body.structure.projected_lexical_closures.is_empty() && closed_selected_callable_history(body))
 }
 
 #[cfg(feature = "internal-checker")]
@@ -19954,7 +19955,8 @@ pub(super) fn closed_selected_callable_history(body: &FunctionCallSites) -> bool
     use super::reference::PlainNameIdentity;
     let structure = &body.structure;
     let locals = &structure.projected_callable_locals;
-    if locals.is_empty() || !body.checker_returns_unit() || body.contextual_formal().is_some()
+    let closures = &structure.projected_lexical_closures;
+    if (locals.is_empty() && closures.is_empty()) || !body.checker_returns_unit() || body.contextual_formal().is_some()
         || !body.arms.is_empty() || !body.allocation_length_calls.is_empty()
         || !structure.checker_selected_snapshots.is_empty()
         || structure.has_ordinary_contextual_places()
@@ -19967,7 +19969,13 @@ pub(super) fn closed_selected_callable_history(body: &FunctionCallSites) -> bool
     {
         return false;
     }
-    let known = locals.values().collect::<HashSet<_>>();
+    let known = locals.values().chain(closures.values().map(|entry| &entry.0)).collect::<HashSet<_>>();
+    for ((_, _), (_, _, span)) in closures {
+        let Some((callee, captures)) = body.checked_lexical_descriptor(*span) else { return false; };
+        if !super::checker_flow::selected_callable::closed_read_only_body(callee)
+            || captures.iter().any(|cell| !is_integer_type(&cell.ty))
+        { return false; }
+    }
     let mut consumed_values = HashSet::new();
     let mut selected_rhs = |source| {
         if let Some(value) = structure.prepared_callable_value_uses.get(&source) {

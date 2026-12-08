@@ -10,7 +10,7 @@ mod signed_order;
 #[cfg(feature = "internal-checker")]
 mod relational_rows;
 #[cfg(feature = "internal-checker")]
-mod selected_callable;
+pub(super) mod selected_callable;
 #[cfg(feature = "internal-checker")]
 use std::collections::HashSet;
 
@@ -2249,7 +2249,7 @@ struct IntegerRow {
     #[cfg(feature = "internal-checker")]
     storage: Option<Rc<ProjectedStorage>>,
     #[cfg(feature = "internal-checker")]
-    selected_callables: Option<Rc<HashMap<ReferenceBindingId, super::reference::PreparedCallableValue>>>,
+    selected_callables: Option<Rc<HashMap<ReferenceBindingId, selected_callable::Value>>>,
     #[cfg(feature = "internal-checker")]
     observed_floats: Option<Rc<HashMap<ReferenceBindingId, projected_f32::ExactF32>>>,
     #[cfg(feature = "internal-checker")]
@@ -11510,7 +11510,16 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
         };
         match item.kind {
             // Closure construction has no authenticated symbolic transfer yet.
-            BlockItemKind::ClosureConstruction { .. } => return None,
+            BlockItemKind::ClosureConstruction { span } => {
+                #[cfg(feature = "internal-checker")]
+                if roots.allow_selected_callable_locals {
+                    selected_callable::construct(calls, roots, &mut path, (block, item.position), span)?;
+                    continue;
+                }
+                #[cfg(not(feature = "internal-checker"))]
+                let _ = span;
+                return None;
+            },
             BlockItemKind::Evaluation { expression } => {
                 #[cfg(feature = "internal-checker")]
                 if COLLECT && !USE_IMPORTED_BOUND {
@@ -13274,6 +13283,13 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
             BlockItemKind::Binding(ref binding) => {
                 #[cfg(feature = "internal-checker")]
                 if roots.allow_selected_callable_locals {
+                    if let Some(origin) = structure.checker_integer_call_locals.get(&(block, item.position)) {
+                        let [receiver] = binding.receivers() else { return None; };
+                        let identity = structure.projected_integer_locals.get(&(block, item.position))?;
+                        if selected_callable::exact_lexical_result(calls, roots, &mut path, origin.call, identity, &receiver.ty)? {
+                            continue;
+                        }
+                    }
                     if let Some(target) = structure.projected_callable_locals.get(&(block, item.position)) {
                         let [receiver] = binding.receivers() else { return None; };
                         let BindingInitialization::Outputs(outputs) = &binding.initialization else { return None; };
@@ -15637,6 +15653,12 @@ impl<'a> ExactCallCursor<'a> {
                     || calls.structure.checker_has_exact_nested_integer_local
                     || !calls.structure.checker_integer_call_groups.is_empty());
             self.roots.allow_ordinary_affine_overwrites = allow_ordinary_integer_locals;
+            if !calls.structure.projected_lexical_closures.is_empty()
+                && super::checker_project::closed_selected_callable_history(calls)
+            {
+                self.roots.allow_selected_callable_locals = true;
+                self.roots.ordinary_comparison_work.get_or_insert(0);
+            }
             self.roots.allow_ordinary_contextual_places =
                 allow_ordinary_integer_locals && calls.structure.has_ordinary_contextual_places();
             if allow_ordinary_integer_locals && calls.structure.has_ordinary_predicates() {

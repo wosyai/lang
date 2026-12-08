@@ -443,7 +443,8 @@ pub(in super::super) fn drive_finite_history<'p>(
                     // A descriptor can select different targets on adjacent
                     // source paths. The waiting receipt belongs to this
                     // exact row, not to the previous visit of this call site.
-                    let value = selected_callable::selection(body, row, site)?;
+                    let selected_callable::Value::Declaration(value) = selected_callable::selection(body, row, site)?
+                        else { return None; };
                     pending.route = Some(resolve(target, body, site, signature, Some(value))?);
                 } else if pending.route.is_none() {
                     pending.route = Some(resolve(target, body, site, signature, None)?);

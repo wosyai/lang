@@ -8368,6 +8368,8 @@ pub(super) struct OccurrenceStructure {
     #[cfg(feature = "internal-checker")]
     pub(super) projected_callable_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
     #[cfg(feature = "internal-checker")]
+    pub(super) projected_lexical_closures: HashMap<(BlockOrdinal, usize), (ReferenceBindingId, ScalarType, ByteSpan)>,
+    #[cfg(feature = "internal-checker")]
     pub(super) projected_f32_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
     #[cfg(feature = "internal-checker")]
     pub(super) observed_f64_locals: HashMap<(BlockOrdinal, usize), ReferenceBindingId>,
@@ -8665,6 +8667,8 @@ impl OccurrenceStructure {
             projected_integer_locals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             projected_callable_locals: HashMap::new(),
+            #[cfg(feature = "internal-checker")]
+            projected_lexical_closures: HashMap::new(),
             #[cfg(feature = "internal-checker")]
             projected_f32_locals: HashMap::new(),
             #[cfg(feature = "internal-checker")]
@@ -9080,6 +9084,12 @@ impl FunctionCallSites {
         // walk did not establish any lexical invocation/capture facts.
         current.capture_cells.as_ref()?;
         Some(current)
+    }
+
+    #[cfg(feature = "internal-checker")]
+    pub(super) fn checked_lexical_descriptor(&self, span: ByteSpan) -> Option<(&FunctionCallSites, &[PreparedCaptureCell])> {
+        let body = self.lexical_descendant(&[span])?;
+        Some((body, body.capture_cells.as_deref()?))
     }
 
     pub(super) fn lexical_capture_cells(
@@ -14150,6 +14160,16 @@ impl StructuralWalker<'_, '_> {
                     function.span, &function.signature, &function.parameters,
                     &function.parameter_spans, &function.body, names, types,
                 )?;
+                #[cfg(feature = "internal-checker")]
+                if self.occurrence_typing.checker_directives_enabled() {
+                    if let WalkMode::Callable(walk) = &self.mode {
+                        let identity = names.get(&function.name).expect("closure binding registered")
+                            .reference_id(walk.target_resolver.source, walk.target_resolver.function_span);
+                        self.structure.projected_lexical_closures.insert(
+                            (position.block, position.item), (identity, function.signature.clone(), function.span),
+                        );
+                    }
+                }
                 BlockItemKind::ClosureConstruction { span: function.span }
             }
             ScalarBlockItem::LocalBinding(binding) => {
