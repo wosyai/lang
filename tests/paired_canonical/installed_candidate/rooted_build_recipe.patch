@@ -11520,10 +11520,10 @@ index fff169d..7c18478 100644
          // complete hash-checked closure, regardless of this budget receipt.
 diff --git a/crates/wosy-cli/src/typed_comptime_delivery.rs b/crates/wosy-cli/src/typed_comptime_delivery.rs
 new file mode 100644
-index 0000000..7d82cfa
+index 0000000..761a69a
 --- /dev/null
 +++ b/crates/wosy-cli/src/typed_comptime_delivery.rs
-@@ -0,0 +1,824 @@
+@@ -0,0 +1,954 @@
 +//! A selected typed compiler conversation. Framed commitments are received
 +//! before acknowledging any raw bodies; a queued frame therefore cannot
 +//! accidentally absorb bytes from the next stream phase.
@@ -11610,7 +11610,7 @@ index 0000000..7d82cfa
 +
 +#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 +#[serde(rename_all = "snake_case")]
-+enum Phase { EvaluatorIr, EvaluatorStdout, FinalLlvm }
++enum Phase { EvaluatorIr, EvaluatorStdout, FinalLlvm, FinalCheck }
 +
 +#[derive(Serialize, Deserialize)]
 +#[serde(deny_unknown_fields)]
@@ -11735,6 +11735,52 @@ index 0000000..7d82cfa
 +    Ok(())
 +}
 +
++/// Share the initial source-owned evaluator exchange, without deciding
++/// whether the caller will project a Build artifact or a Check delivery.
++async fn exchange_selected_evaluators(
++    exchange: &mut (impl AsyncRead + AsyncWrite + Unpin), active: Scope,
++    offer: RootedTypedEvaluatorOffer, budget: usize, require_fresh_receipt: bool,
++    offered_flag: &std::sync::atomic::AtomicBool,
++) -> Result<RootedTypedEvaluatorTerminals> {
++    if offer.root != active.root || offer.profile != active.profile {
++        return Err("typed compiler worker left its originating activation".into());
++    }
++    let offered = Roster {
++        scope: active.clone(), configuration: offer.configuration, authored_cst: offer.authored_cst,
++        sites: offer.sites.iter().map(|input| (
++            Site { site: input.site.clone(), fragment: input.fragment, shape: input.shape, function: input.function, captures: input.captures.clone() },
++            Body { digest: input.fragment, length: input.ir.len() },
++        )).collect(),
++        proof: None,
++    };
++    admit_roster(&offered, &active, budget)?;
++    // Keep the small typed identities for validating the return; no
++    // caller-negotiated reordering or partial selection is allowed.
++    let expected = offered.sites.iter().map(|(site, _)| site.clone()).collect::<Vec<_>>();
++    offered_flag.store(true, std::sync::atomic::Ordering::Relaxed);
++    send(exchange, &Opening::Evaluators(offered)).await?;
++    expect_ack(exchange, &active, Phase::EvaluatorIr).await?;
++    for site in offer.sites { exchange.write_all(&site.ir).await?; }
++    let submitted: Roster = receive(exchange).await?;
++    admit_roster(&submitted, &active, budget)?;
++    if (require_fresh_receipt && submitted.proof.is_none())
++        || submitted.configuration != offer.configuration || submitted.authored_cst != offer.authored_cst
++        || !submitted.sites.iter().map(|(site, _)| site).eq(expected.iter())
++    {
++        return Err("typed terminal commitment names a different evaluator roster".into());
++    }
++    send(exchange, &Acknowledgement { scope: active.clone(), phase: Phase::EvaluatorStdout }).await?;
++    let mut sites = Vec::with_capacity(submitted.sites.len());
++    for (site, terminal) in submitted.sites {
++        sites.push(RootedTypedEvaluatorTerminal {
++            site: site.site, fragment: site.fragment, shape: site.shape, stdout: body(exchange, &terminal, budget).await?,
++        });
++    }
++    Ok(RootedTypedEvaluatorTerminals {
++        root: active.root, configuration: offer.configuration, authored_cst: offer.authored_cst, profile: active.profile, sites, proof: submitted.proof,
++    })
++}
++
 +pub async fn serve_typed(
 +    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), owner: &wosy_daemon::BuildDiagnosticSession<'_>,
 +    scope: Scope, limits: wosy_daemon::BaseCstAdmissionLimits, budget: usize, require_fresh_receipt: bool,
@@ -11744,43 +11790,7 @@ index 0000000..7d82cfa
 +    let offered_flag = &offered_any;
 +    let active = scope.clone();
 +    let output = owner.run_rooted_typed_comptime(scope.profile.clone(), limits, budget, budget, move |offer| async move {
-+        if offer.root != active.root || offer.profile != active.profile {
-+            return Err("typed compiler worker left its originating activation".into());
-+        }
-+        let offered = Roster {
-+            scope: active.clone(), configuration: offer.configuration, authored_cst: offer.authored_cst,
-+            sites: offer.sites.iter().map(|input| (
-+                Site { site: input.site.clone(), fragment: input.fragment, shape: input.shape, function: input.function, captures: input.captures.clone() },
-+                Body { digest: input.fragment, length: input.ir.len() },
-+            )).collect(),
-+            proof: None,
-+        };
-+        admit_roster(&offered, &active, budget)?;
-+        // Keep the small typed identities for validating the return; no
-+        // caller-negotiated reordering or partial selection is allowed.
-+        let expected = offered.sites.iter().map(|(site, _)| site.clone()).collect::<Vec<_>>();
-+        offered_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-+        send(exchange, &Opening::Evaluators(offered)).await?;
-+        expect_ack(exchange, &active, Phase::EvaluatorIr).await?;
-+        for site in offer.sites { exchange.write_all(&site.ir).await?; }
-+        let submitted: Roster = receive(exchange).await?;
-+        admit_roster(&submitted, &active, budget)?;
-+        if (require_fresh_receipt && submitted.proof.is_none())
-+            || submitted.configuration != offer.configuration || submitted.authored_cst != offer.authored_cst
-+            || !submitted.sites.iter().map(|(site, _)| site).eq(expected.iter())
-+        {
-+            return Err("typed terminal commitment names a different evaluator roster".into());
-+        }
-+        send(exchange, &Acknowledgement { scope: active.clone(), phase: Phase::EvaluatorStdout }).await?;
-+        let mut sites = Vec::with_capacity(submitted.sites.len());
-+        for (site, terminal) in submitted.sites {
-+            sites.push(RootedTypedEvaluatorTerminal {
-+                site: site.site, fragment: site.fragment, shape: site.shape, stdout: body(exchange, &terminal, budget).await?,
-+            });
-+        }
-+        Ok(RootedTypedEvaluatorTerminals {
-+            root: active.root, configuration: offer.configuration, authored_cst: offer.authored_cst, profile: active.profile, sites, proof: submitted.proof,
-+        })
++        exchange_selected_evaluators(exchange, active, offer, budget, require_fresh_receipt, offered_flag).await
 +    }).await?;
 +    if let Some(compiled) = output {
 +        if compiled.root != scope.root || compiled.profile != scope.profile {
@@ -11800,7 +11810,7 @@ index 0000000..7d82cfa
 +        wire.write_all(&compiled.llvm).await?;
 +        for alternate in compiled.alternates { wire.write_all(&alternate.bytes).await?; }
 +    } else {
-+        if offered_any.load(std::sync::atomic::Ordering::Relaxed) {
++        if offered_any.load(std::sync::atomic::Ordering::Relaxed) || !owner.source_is_current() {
 +            return Err("typed compiler source lease expired before final output".into());
 +        }
 +        send(wire, &Opening::NoSites { scope }).await?;
@@ -11815,9 +11825,17 @@ index 0000000..7d82cfa
 +    Ok(())
 +}
 +
-+pub async fn receive_typed<W, Execute, Execution>(
-+    wire: &mut W, scope: Scope, budget: usize, execute: Execute,
-+) -> Result<Output>
++type TerminalMembers = Vec<(String, NodeId, NodeId)>;
++
++enum EvaluatorInputStatus {
++    Selected { configuration: NodeId, authored_cst: NodeId, members: TerminalMembers },
++    NoSites,
++    ReplayRequired,
++}
++
++async fn receive_selected_evaluators<W, Execute, Execution>(
++    wire: &mut W, scope: &Scope, budget: usize, execute: Execute,
++) -> Result<EvaluatorInputStatus>
 +where
 +    W: AsyncRead + AsyncWrite + Unpin,
 +    Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
@@ -11825,8 +11843,8 @@ index 0000000..7d82cfa
 +{
 +    let roster = match receive(wire).await? {
 +        Opening::Evaluators(roster) => roster,
-+        Opening::NoSites { scope: observed } if observed == scope => { end(wire).await?; return Ok(Output::NoSites); }
-+        Opening::ReplayRequired { scope: observed } if observed == scope => { end(wire).await?; return Ok(Output::ReplayRequired); }
++        Opening::NoSites { scope: observed } if &observed == scope => { end(wire).await?; return Ok(EvaluatorInputStatus::NoSites); }
++        Opening::ReplayRequired { scope: observed } if &observed == scope => { end(wire).await?; return Ok(EvaluatorInputStatus::ReplayRequired); }
 +        _ => return Err("typed compiler opening belongs to another activation".into()),
 +    };
 +    admit_roster(&roster, &scope, budget)?;
@@ -11861,9 +11879,28 @@ index 0000000..7d82cfa
 +    send(wire, &advertisement).await?;
 +    expect_ack(wire, &scope, Phase::EvaluatorStdout).await?;
 +    for terminal in results.sites { wire.write_all(&terminal.stdout).await?; }
++
++    Ok(EvaluatorInputStatus::Selected {
++        configuration: roster.configuration, authored_cst: roster.authored_cst,
++        members: advertisement.sites.into_iter().map(|(site, terminal)| (site.site, site.shape, terminal.digest)).collect(),
++    })
++}
++
++pub async fn receive_typed<W, Execute, Execution>(
++    wire: &mut W, scope: Scope, budget: usize, execute: Execute,
++) -> Result<Output>
++where
++    W: AsyncRead + AsyncWrite + Unpin,
++    Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
++    Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
++{
++    let (configuration, authored_cst, expected_members) = match receive_selected_evaluators(wire, &scope, budget, execute).await? {
++        EvaluatorInputStatus::Selected { configuration, authored_cst, members } => (configuration, authored_cst, members),
++        EvaluatorInputStatus::NoSites => return Ok(Output::NoSites),
++        EvaluatorInputStatus::ReplayRequired => return Ok(Output::ReplayRequired),
++    };
 +    let compiled: Final = receive(wire).await?;
-+    let expected_members = advertisement.sites.into_iter().map(|(site, terminal)| (site.site, site.shape, terminal.digest)).collect::<Vec<_>>();
-+    if compiled.scope != scope || compiled.configuration != roster.configuration || compiled.authored_cst != roster.authored_cst || compiled.members != expected_members
++    if compiled.scope != scope || compiled.configuration != configuration || compiled.authored_cst != authored_cst || compiled.members != expected_members
 +        || compiled.llvm.length == 0 || compiled.llvm.length > budget
 +    {
 +        return Err("typed compiler result does not bind the original ordered terminal values".into());
@@ -11896,10 +11933,95 @@ index 0000000..7d82cfa
 +    }
 +    end(wire).await?;
 +    Ok(Output::Compiled(VerifiedTypedCompilerOutput(RootedTypedCompilerOutput {
-+        root: scope.root, profile: scope.profile, configuration: roster.configuration, authored_cst: roster.authored_cst,
++        root: scope.root, profile: scope.profile, configuration: configuration, authored_cst: authored_cst,
 +        members: compiled.members, digest: compiled.llvm.digest, llvm, graph_restored: compiled.graph_restored, codegen_cut: compiled.codegen_cut, artifacts: compiled.artifacts,
 +        primary_names: compiled.primary_names, primary_exports: compiled.primary_exports, alternates,
 +    })))
++}
++
++#[cfg(feature = "internal-checker")]
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct FinalCheck {
++    scope: Scope,
++    configuration: NodeId,
++    authored_cst: NodeId,
++    members: TerminalMembers,
++    report: Body,
++}
++
++pub enum TypedCheckOutput {
++    Checked(Vec<u8>),
++    NoSites,
++    ReplayRequired,
++}
++
++/// Only sends a configured Check projection; never an LLVM artifact.
++/// The owner supplies its own inert diagnostic/report encoder.
++#[cfg(feature = "internal-checker")]
++pub async fn serve_typed_check(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), owner: &wosy_daemon::BuildDiagnosticSession<'_>,
++    scope: Scope, check_scope: wosy_compiler::ScalarCheckerScope,
++    limits: wosy_daemon::BaseCstAdmissionLimits, budget: usize, require_fresh_receipt: bool,
++    project: impl FnOnce(std::result::Result<wosy_compiler::MainFlowProofReceipt,
++        wosy_compiler::ScalarOrderedCheckerOutcome>) -> Result<Vec<u8>> + Send + 'static,
++) -> Result<()> {
++    let active = scope.clone();
++    let exchange = &mut *wire;
++    let mut source = None;
++    let confirmed = &mut source;
++    let offered = std::sync::atomic::AtomicBool::new(false);
++    let offered_flag = &offered;
++    let check = owner.run_rooted_typed_check(scope.profile.clone(), check_scope, limits, budget, move |offer| async move {
++        let terminal = exchange_selected_evaluators(
++            exchange, active, offer, budget, require_fresh_receipt, offered_flag,
++        ).await?;
++        let members = terminal.sites.iter().map(|site| (site.site.clone(), site.shape,
++            NodeId(*blake3::hash(&site.stdout).as_bytes()))).collect();
++        *confirmed = Some((terminal.configuration, terminal.authored_cst, members));
++        Ok(terminal)
++    }, project).await?;
++    if let Some(report) = check {
++        let (configuration, authored_cst, members) = source.ok_or("typed Check has no confirmed source")?;
++        let report = report?;
++        if report.len() > budget { return Err("typed Check report exceeds the admitted output budget".into()); }
++        send(wire, &FinalCheck { scope: scope.clone(), configuration, authored_cst, members,
++            report: Body { digest: NodeId(*blake3::hash(&report).as_bytes()), length: report.len() } }).await?;
++        expect_ack(wire, &scope, Phase::FinalCheck).await?;
++        wire.write_all(&report).await?;
++    } else if offered.load(std::sync::atomic::Ordering::Relaxed) || !owner.source_is_current() {
++        return Err("typed Check source lease expired before report".into());
++    } else {
++        send(wire, &Opening::NoSites { scope }).await?;
++    }
++    wire.shutdown().await?;
++    Ok(())
++}
++
++#[cfg(feature = "internal-checker")]
++pub async fn receive_typed_check<W, Execute, Execution>(
++    wire: &mut W, scope: Scope, budget: usize, execute: Execute,
++) -> Result<TypedCheckOutput>
++where
++    W: AsyncRead + AsyncWrite + Unpin,
++    Execute: FnOnce(RootedTypedEvaluatorOffer) -> Execution,
++    Execution: std::future::Future<Output = Result<RootedTypedEvaluatorTerminals>>,
++{
++    let (configuration, authored_cst, members) = match receive_selected_evaluators(wire, &scope, budget, execute).await? {
++        EvaluatorInputStatus::Selected { configuration, authored_cst, members } => (configuration, authored_cst, members),
++        EvaluatorInputStatus::NoSites => return Ok(TypedCheckOutput::NoSites),
++        EvaluatorInputStatus::ReplayRequired => return Ok(TypedCheckOutput::ReplayRequired),
++    };
++    let checked: FinalCheck = receive(wire).await?;
++    if checked.scope != scope || checked.configuration != configuration
++        || checked.authored_cst != authored_cst || checked.members != members || checked.report.length > budget
++    {
++        return Err("typed Check report does not bind its selected source and terminal values".into());
++    }
++    send(wire, &Acknowledgement { scope, phase: Phase::FinalCheck }).await?;
++    let report = body(wire, &checked.report, budget).await?;
++    end(wire).await?;
++    Ok(TypedCheckOutput::Checked(report))
 +}
 +
 +#[cfg(test)]
@@ -12027,8 +12149,9 @@ index 0000000..7d82cfa
 +            // continuation must still see the typed values on its own.
 +            let check = worker.open_build_diagnostics(published.clone(), std::time::Duration::from_secs(10)).await?
 +                .ok_or("cold typed Check did not admit its authored source")?;
-+            let proof = check.run_rooted_typed_check("dev".into(), wosy_compiler::ScalarCheckerScope::MainFlowOnly,
-+                limits, 256 << 10, |offer| async move {
++            let scope = Scope { root: prepared.root, profile: "dev".into(), sequence: 3 };
++            let (mut owner, mut client) = tokio::io::duplex(64);
++            let drive = receive_typed_check(&mut client, scope.clone(), 256 << 10, |offer| async move {
 +                    assert_eq!(offer.sites.len(), 2);
 +                    let sites = offer.sites.into_iter().map(|input| {
 +                        let stdout = match input.site.as_str() {
@@ -12039,7 +12162,9 @@ index 0000000..7d82cfa
 +                    }).collect();
 +                    Ok(RootedTypedEvaluatorTerminals { root: offer.root, profile: offer.profile,
 +                        configuration: offer.configuration, authored_cst: offer.authored_cst, sites, proof: None })
-+                }, |outcome| match outcome {
++                });
++            let serve = serve_typed_check(&mut owner, &check, scope, wosy_compiler::ScalarCheckerScope::MainFlowOnly,
++                limits, 256 << 10, false, |outcome| Ok(match outcome {
 +                    Ok(receipt) if receipt.active && receipt.directives.is_empty() && receipt.diagnostics.is_empty()
 +                        && receipt.contextual_diagnostic.is_none() && receipt.additional_contextual_diagnostics.is_empty()
 +                        && receipt.pointer_effect_diagnostic.is_none() && receipt.aggregate_diagnostics.is_empty()
@@ -12048,8 +12173,13 @@ index 0000000..7d82cfa
 +                    Ok(receipt) => format!("active={}, directives={}, diagnostics={}", receipt.active,
 +                        receipt.directives.len(), receipt.diagnostics.len()),
 +                    Err(error) => format!("{error:?}"),
-+                }).await?;
-+            assert_eq!(proof.as_deref(), Some("Passed"));
++                }.into_bytes()));
++            let (served, checked) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
++                tokio::join!(serve, drive)
++            }).await?;
++            served?;
++            let TypedCheckOutput::Checked(proof) = checked? else { return Err("cold Check did not deliver an inert proof".into()); };
++            assert_eq!(proof.as_slice(), b"Passed");
 +        }
 +        for (sequence, change, warm) in [(7, false, false), (8, false, true), (9, true, false)] {
 +            let owner = worker.open_build_diagnostics(published.clone(), std::time::Duration::from_secs(10)).await?
@@ -18783,7 +18913,7 @@ index 1f659ed..0fb5a46 100644
 
  struct BoundedDeclarationBytes<'a> {
 diff --git a/crates/wosy-daemon/src/build_session.rs b/crates/wosy-daemon/src/build_session.rs
-index df53c57..9c44a32 100644
+index df53c57..723501a 100644
 --- a/crates/wosy-daemon/src/build_session.rs
 +++ b/crates/wosy-daemon/src/build_session.rs
 @@ -27,6 +27,81 @@ pub struct BuildDiagnosticSession<'a> {
@@ -18868,7 +18998,19 @@ index df53c57..9c44a32 100644
  /// Borrowed exact committed source owner. Dropping the parent session
  /// releases authority; this is neither a pending source nor a tool result.
  #[cfg(target_os = "linux")]
-@@ -753,8 +828,403 @@ impl BuildDiagnosticSession<'_> {
+@@ -536,6 +611,11 @@ impl BuildDiagnosticSession<'_> {
+         self.lease.finish_current(apply)
+     }
+
++    /// See whether a negative compiler result still names a current source
++    /// cut. Does not acquire, renew or extend any request authority.
++    #[doc(hidden)]
++    pub fn source_is_current(&self) -> bool { self.with_live(|| ()).is_some() }
++
+     /// An expired or released lease cannot be renewed.
+     pub fn renew(&self) -> bool { self.lease.renew() }
+
+@@ -753,8 +833,403 @@ impl BuildDiagnosticSession<'_> {
      ) -> Result<super::RootedNamedArtifactProjection> {
          let slot = self.worker.try_slot()?;
          let lease = Arc::clone(&self.lease);
@@ -18939,8 +19081,7 @@ index df53c57..9c44a32 100644
 +        let Some(runtime) = super::current_compiler_runtime_fingerprint() else { return Ok(None); };
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
-         self.worker.spawn_reserved(slot, move |store| {
--            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
++        self.worker.spawn_reserved(slot, move |store| {
 +            let Some(terminals) = store.restore_validated_typed_terminals(&lease, &target, &profile, result, runtime, budget)? else {
 +                return Ok(None);
 +            };
@@ -19021,7 +19162,8 @@ index df53c57..9c44a32 100644
 +    ) -> Result<Option<(NodeId, NodeId, Vec<(String, NodeId, NodeId)>)>> {
 +        let slot = self.worker.try_slot()?;
 +        let lease = self.lease.clone();
-+        self.worker.spawn_reserved(slot, move |store| {
+         self.worker.spawn_reserved(slot, move |store| {
+-            store.project_named_ll_for_lease(&lease, profile, artifact, limits, output_bytes)
 +            let Some(plan) = store.prepare_rooted_typed_comptime_plan(&lease, &profile, limits, max_stdout, super::rooted_comptime::TypedProjection::Build)?
 +                else { return Ok(None); };
 +            let mut room = max_ir;
@@ -19273,7 +19415,7 @@ index df53c57..9c44a32 100644
          }).await?
      }
 
-@@ -798,6 +1268,29 @@ impl BuildDiagnosticSession<'_> {
+@@ -798,6 +1273,29 @@ impl BuildDiagnosticSession<'_> {
          }).await?
      }
 
@@ -19303,7 +19445,7 @@ index df53c57..9c44a32 100644
      pub(super) async fn dispatch_framed(&self, request: BuildDiagnosticRequest) -> Result<BuildDiagnosticResponse<Diagnostic>> {
          self.dispatch(request).await
      }
-@@ -897,6 +1390,108 @@ async fn prepare_leased<'a>(
+@@ -897,6 +1395,108 @@ async fn prepare_leased<'a>(
      worker.store.prepare_configured(snapshot, profile, Some(worker), Some(lease)).await
  }
 
@@ -19412,7 +19554,7 @@ index df53c57..9c44a32 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1074,6 +1669,21 @@ mod tests {
+@@ -1074,6 +1674,21 @@ mod tests {
      }
  }
 
@@ -20226,10 +20368,10 @@ index 5c3b482..e9ff5cd 100644
              image, PROTECTED, limit, &mut marks)?;
          walk(&mut reader, candidates.iter().map(|&root| (root, WalkOrigin::Published)),
 diff --git a/crates/wosy-daemon/src/rooted_comptime.rs b/crates/wosy-daemon/src/rooted_comptime.rs
-index 0193c85..91b1ee3 100644
+index 0193c85..3392c43 100644
 --- a/crates/wosy-daemon/src/rooted_comptime.rs
 +++ b/crates/wosy-daemon/src/rooted_comptime.rs
-@@ -18,6 +18,110 @@ use wosy_compiler::{
+@@ -18,6 +18,112 @@ use wosy_compiler::{
  use wosy_protocol::{source_preparation_parts, CstKindEncoding, FileKey, NodeId};
  use wosy_syntax::{FreshParseResult, SourceSpan};
 
@@ -20265,7 +20407,6 @@ index 0193c85..91b1ee3 100644
 +        let mut records = bounded_source_records(&tx, limits);
 +        let (top, config) = checked_source_header_using(grant.root, &mut records)?;
 +        let selected = config.profiles.get(profile).ok_or("typed compile profile is not selected")?;
-+        if selected.backend != "llvm" || selected.output != "wasm-wasip1" { return Ok(None); }
 +        let mut graph_edges = limits.graph_edges;
 +        let index = read_index_using(top, &mut records, &mut |count| {
 +            take(&mut graph_edges, count, "typed source graph exceeds its adjacency budget")
@@ -20308,6 +20449,9 @@ index 0193c85..91b1ee3 100644
 +        // occurrence order, not from module graph traversal or tool completion.
 +        sites.sort_by(|(left, _, _, _), (right, _, _, _)| (left != &config.entry, left).cmp(&(right != &config.entry, right)));
 +        let Some(((first_key, first_source, first, qualified), rest)) = sites.split_first() else { return Ok(None); };
++        if selected.backend != "llvm" || selected.output != "wasm-wasip1" {
++            return Err("selected authored comptime sites require an explicit evaluator layout supported by this compiler".into());
++        }
 +        let mut artifacts = std::collections::BTreeMap::new();
 +        let mut artifact_exports = std::collections::BTreeMap::new();
 +        if let (TypedProjection::Build, Some(named)) = (projection, config.artifact_variants.get(profile)) {
