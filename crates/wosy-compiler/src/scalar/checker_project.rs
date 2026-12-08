@@ -20588,15 +20588,17 @@ fn run_private_named_after_startup(
             }
         }
     }
-    if expected.is_none() && !has_dormant && (foreign_catalog || local_product)
+    if expected.is_none() && !has_dormant && (foreign_catalog || local_product || cap.is_some())
         && !package_obligation_roots(&owner.prepared, scope, startup_count, root)?.0
         && (0..startup_count).all(|ordinal| {
             calls.initialization_region(ordinal).is_some_and(|region|
                 matches!(&region.detail, ModuleInitializationDetail::Occurrences(topology) if topology.call_targets.is_empty()))
         })
     {
-        // This catalog has no authored paths to consume the cap. Its
-        // dispatch validates the original typed obligations in either mode.
+        // A closed census found no authored path that could consume
+        // this quota, and initialization has no typed calls. Verify the
+        // original typed theorem obligations in either mode. No authored
+        // failure is collected and then truncated.
         let report = run_named_configured_check::<true>(owner, scope, startup_count)?;
         if !report.directives.is_empty() { return Err(ProjectCheck::Unsupported); }
         let end = if cap.is_some() { StartupAuthoredCompletion::Exhausted }
@@ -20760,8 +20762,9 @@ fn run_private_named_after_startup(
             && plan.proof_source==root && plan.has_no_authored_steps()
             && body.boundary.parameters.len()>=2
             && body.boundary.parameters.iter().all(|parameter|is_integer_type(&parameter.ty))
-            && matches!(&plan.typed.goal, TypedProofGoal::EntryComparison { slot, .. } | TypedProofGoal::EntryAffine { slot, .. }
-                if body.boundary.parameters.get(*slot).is_some_and(|p| &p.ty==plan.typed.result_type))
+            && (matches!(&plan.typed.goal,TypedProofGoal::Literal { .. })
+                || matches!(&plan.typed.goal, TypedProofGoal::EntryComparison { slot, .. } | TypedProofGoal::EntryAffine { slot, .. }
+                    if body.boundary.parameters.get(*slot).is_some_and(|p| &p.ty==plan.typed.result_type)))
             && body.assignments.is_empty() && body.allocation_length_calls.is_empty()
             && body.callable_escapes.is_empty() && body.structure.module_storage_uses.is_empty();
         let exact_forwarding = rectangular_bound && dependent_forwarder.as_ref().is_some_and(|(chain, ..)|
