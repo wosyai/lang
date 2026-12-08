@@ -247,7 +247,7 @@ pub(in super::super) fn drive_finite_history<'p>(
         let mut failures=IntegerFailureCollection {continuation:IntegerRequirementContinuation::Empty,
             projected:None,allow_projected_calls:true,allow_contextual_local_transfers:false,sink:&mut sink};
         let result=drive_integer_block::<false,true,_,false>(body,&mut roots,&mut block,None,None,
-            &mut None,&mut Some(&mut failures),&mut &mut [][..],CaptureGroupedReturn(&receipts),false,None,None,None);
+            &mut None,&mut Some(&mut failures),&mut &mut [][..],CaptureGroupedReturn(&receipts, 2),false,None,None,None);
         if !valid { return None; }
         if histories.borrow().stopped { return Some(CallableHistoryCompletion::LimitReached); }
         match result? {
@@ -661,7 +661,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                 };
                 let progress=drive_integer_block::<false,true,_,false>(body,roots,block,None,None,
                     &mut Some(&mut apply),&mut Some(&mut failed),&mut &mut [][..],
-                    CaptureGroupedReturn(returned),false,None,None,None);
+                    CaptureGroupedReturn(returned, 2),false,None,None,None);
                 if unpublishable {return None;}
                 if histories.borrow().stopped {return Some(CallableHistoryCompletion::LimitReached);}
                 match progress? {
@@ -793,7 +793,7 @@ pub(in super::super) fn drive_finite_history<'p>(
 
 
 #[derive(Clone)]
-enum Atom { Literal(BigInt), Axis(usize), Affine(usize,Rc<IntegerAffineTransform>) }
+pub(super) enum Atom { Literal(BigInt), Axis(usize), Affine(usize,Rc<IntegerAffineTransform>) }
 
 fn authenticated_group_arguments(
     caller:&FunctionCallSites, group:&super::super::reference::CheckerIntegerCallGroup,
@@ -877,7 +877,7 @@ fn prepare_grouped_arguments<'a>(
     Some(PreparedGroupedArguments {operands,destinations})
 }
 
-fn project_grouped_parent(row:&IntegerRow, operands:&[Atom],
+pub(super) fn project_grouped_parent(row:&IntegerRow, operands:&[Atom],
     parameters:&[ScalarType], work:&mut usize) -> Option<IntegerRow> {
     let mut materialized=row.clone();
     let mut operands_in_frame=Vec::with_capacity(operands.len());
@@ -917,7 +917,7 @@ fn project_grouped_parent(row:&IntegerRow, operands:&[Atom],
     Some(child)
 }
 
-fn apply_grouped_lane(row:&IntegerRow, operands:&[Atom], destinations:Option<&[usize]>,
+pub(super) fn apply_grouped_lane(row:&IntegerRow, operands:&[Atom], destinations:Option<&[usize]>,
     output_count:usize, axis_count:usize, lane:GroupedReturnLane, work:&mut usize,
 ) -> Option<IntegerInputs> {
     let GroupedReturnLane {entry,values,history:ending,orders}=lane;
@@ -1029,7 +1029,7 @@ pub(super) fn resume_grouped_requirements<'a>(
             projected: None, allow_projected_calls: true, allow_contextual_local_transfers: false,sink };
         if let Some((history,owner))=history { history.borrow_mut().step_owner=owner; }
         let progress = drive_integer_block::<false,true,_,false>(callee,&mut child_roots,&mut child_cursor,
-            None,None,&mut None,&mut Some(&mut failures),&mut &mut [][..], CaptureGroupedReturn(&retained),false,None,None,None);
+            None,None,&mut None,&mut Some(&mut failures),&mut &mut [][..], CaptureGroupedReturn(&retained, 2),false,None,None,None);
         if let Some(((tracker,_),(_,_,caller_owner)))=history.zip(boundaries.as_ref()) {
             tracker.borrow_mut().step_owner=*caller_owner;
             if tracker.borrow().stopped { return Some(true); }

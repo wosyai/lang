@@ -12,6 +12,8 @@ mod relational_rows;
 #[cfg(feature = "internal-checker")]
 pub(super) mod selected_callable;
 #[cfg(feature = "internal-checker")]
+mod projected_closure;
+#[cfg(feature = "internal-checker")]
 use std::collections::HashSet;
 
 use num_bigint::BigInt;
@@ -243,6 +245,9 @@ trait ScopedAuthoredReturn<'a>: Copy {
 
     #[cfg(feature = "internal-checker")]
     const OBSERVE_GROUPED_TERMINAL_SPLIT: bool = false;
+
+    #[cfg(feature = "internal-checker")]
+    fn groups_single_output(self) -> bool { false }
 
     #[cfg(feature = "internal-checker")]
     fn observe_result_pair(
@@ -8250,10 +8255,17 @@ pub(super) fn is_result_pair_atom(ty: &ScalarType) -> bool {
 pub(super) fn direct_result_vector(
     calls: &FunctionCallSites, block: BlockOrdinal,
 ) -> Option<Vec<(&FinalOutputSlot, &ScalarType)>> {
+    direct_result_vector_with_minimum(calls, block, 2)
+}
+
+#[cfg(feature = "internal-checker")]
+fn direct_result_vector_with_minimum(
+    calls: &FunctionCallSites, block: BlockOrdinal, minimum: usize,
+) -> Option<Vec<(&FinalOutputSlot, &ScalarType)>> {
     let structure = &calls.structure;
     let declared = &calls.boundary.results;
     let root_types = &calls.boundary.root_outputs;
-    if declared.len() < 2 || declared.len() != root_types.len() { return None; }
+    if declared.len() < minimum || declared.len() != root_types.len() { return None; }
     let items = &structure.blocks.get(block.0)?.items;
     let terminals = items.get(items.len().checked_sub(declared.len())? ..)?;
     terminals.iter().zip(root_types).zip(declared).enumerate()
@@ -8273,7 +8285,7 @@ pub(super) fn direct_result_vector(
 // not an arbitrary scalar expression with an if somewhere below it.
 #[cfg(feature = "internal-checker")]
 fn grouped_terminal_split(
-    calls: &FunctionCallSites, block: BlockOrdinal, slot: FinalOutputSlot,
+    calls: &FunctionCallSites, block: BlockOrdinal, slot: FinalOutputSlot, allow_scalar: bool,
 ) -> Option<(OccurrenceOrdinal, BlockOrdinal, BlockOrdinal)> {
     let structure = &calls.structure;
     let region = structure.blocks.get(block.0)?;
@@ -8285,11 +8297,19 @@ fn grouped_terminal_split(
     {
         return None;
     }
-    let projection = structure.conditional_output_projections.get(&slot.expression)?;
-    if !projection.types.iter().eq(calls.boundary.results.iter().map(|slot| &slot.ty))
-        || !region.final_outputs().copied().eq((0..projection.types.len()).map(|output|
-            FinalOutputSlot { output, ..slot }))
-    { return None; }
+    if let Some(projection) = structure.conditional_output_projections.get(&slot.expression) {
+        if !projection.types.iter().eq(calls.boundary.results.iter().map(|slot| &slot.ty))
+            || !region.final_outputs().copied().eq((0..projection.types.len()).map(|output|
+                FinalOutputSlot { output, ..slot }))
+        { return None; }
+    } else {
+        // The typed compiler records a projection only for a result
+        // sequence. A lexical scalar closure has one original terminal.
+        if !allow_scalar || !matches!(calls.boundary.results.as_slice(), [result]
+                if structure.checked_types.expressions.get(&slot.expression) == Some(&result.ty))
+            || !region.final_outputs().copied().eq(std::iter::once(slot))
+        { return None; }
+    }
     let ConditionalRegion::Value { condition, then_block, else_block, resume, .. } =
         calls.conditionals.get(&slot.expression)? else { return None; };
     (resume == &slot.expression).then_some((*condition, *then_block, *else_block))
@@ -8304,7 +8324,7 @@ pub(super) fn ordinary_grouped_terminal_branches(calls: &FunctionCallSites) -> O
         if !seen.insert(block) || calls.structure.blocks.get(block.0)?.unsafe_context { return None; }
         if direct_result_vector(calls, block).is_some() { continue; }
         let slot = *calls.structure.blocks.get(block.0)?.final_outputs().next()?;
-        let (_, yes, no) = grouped_terminal_split(calls, block, slot)?;
+        let (_, yes, no) = grouped_terminal_split(calls, block, slot, false)?;
         if !terminal_branches.insert(slot.expression) { return None; }
         pending.push(no);
         pending.push(yes);
@@ -8358,7 +8378,7 @@ struct GroupedReturnLane {
 
 #[cfg(feature = "internal-checker")]
 #[derive(Clone, Copy)]
-struct CaptureGroupedReturn<'run>(&'run std::cell::RefCell<Vec<GroupedReturnLane>>);
+struct CaptureGroupedReturn<'run>(&'run std::cell::RefCell<Vec<GroupedReturnLane>>, usize);
 
 #[cfg(feature = "internal-checker")]
 impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
@@ -8370,12 +8390,14 @@ impl<'a> ScopedAuthoredReturn<'a> for CaptureGroupedReturn<'_> {
 
     fn allows_extended_scalar_locals(self) -> bool { true }
 
+    fn groups_single_output(self) -> bool { self.1 == 1 }
+
     fn at(self, _: &FunctionCallSites, _: BlockOrdinal, _: FinalOutputSlot, _: &ScalarType,
         _: &IntegerRoots<'_>, _: &IntegerInputs) -> Option<&'a BigInt> { None }
 
     fn observe_result_pair(self,calls: &'a FunctionCallSites,block: BlockOrdinal,
         terminal: FinalOutputSlot,roots: &IntegerRoots<'a>,path: &IntegerInputs) -> Option<()> {
-        let terminals = direct_result_vector(calls,block)?;
+        let terminals = direct_result_vector_with_minimum(calls, block, self.1)?;
         if *terminals.first()?.0 != terminal { return None; }
         let mut receipts = self.0.borrow_mut();
         for row in &path.0 {
@@ -8484,7 +8506,7 @@ pub(super) fn capture_exact_grouped_requirements<'a>(
     let mut failures=IntegerFailureCollection { continuation:IntegerRequirementContinuation::Empty,
         projected:None,allow_projected_calls:false,allow_contextual_local_transfers:false,sink };
     let progress=drive_integer_block::<false,true,_,false>(body,&mut roots,&mut cursor,None,None,
-        &mut None,&mut Some(&mut failures),&mut &mut [][..],CaptureGroupedReturn(&retained),false,None,None,None)?;
+        &mut None,&mut Some(&mut failures),&mut &mut [][..],CaptureGroupedReturn(&retained, 2),false,None,None,None)?;
     let values=match progress {
         IntegerControl::Continue(path) if path.is_unreachable()=>None,
         IntegerControl::Returned=>{
@@ -12397,7 +12419,7 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 }
                 #[cfg(feature = "internal-checker")]
                 let grouped_terminal = Authored::OBSERVE_GROUPED_TERMINAL_SPLIT
-                    && grouped_terminal_split(calls, block, slot).is_some();
+                    && grouped_terminal_split(calls, block, slot, authored_return.groups_single_output()).is_some();
                 #[cfg(not(feature = "internal-checker"))]
                 let grouped_terminal = false;
                 #[cfg(feature = "internal-checker")]

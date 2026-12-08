@@ -20088,7 +20088,8 @@ pub(super) fn closed_selected_callable_history(body: &FunctionCallSites) -> bool
     { return false; }
     let admitted = body.conditionals.values().all(|region| matches!(region, ConditionalRegion::Unit { condition, .. }
         if matches!(structure.checker_branches.get(condition),
-            Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))))
+            Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
+            || (!closures.is_empty() && structure.checker_ordinary_booleans.contains_key(condition))))
         && body.call_occurrences.iter().all(|call| {
             let site = call.ordinal;
             matches!(body.resolved_call_site(site).map(|call| &call.target),

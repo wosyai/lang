@@ -77,8 +77,8 @@ pub(super) fn selection<'a>(
 }
 
 /// Materialize a closed integer result only when this particular activation's
-/// formal operands and every referenced outer cell are singletons. Non-exact
-/// environments must go through symbolic capture projection, not this lane.
+/// formal operands and every referenced outer cell are singletons. Otherwise
+/// transfer the symbolic capture and exact original row through grouped partitions.
 pub(super) fn exact_lexical_result<'a>(
     caller: &'a FunctionCallSites, roots: &mut IntegerRoots<'a>, path: &mut IntegerInputs,
     site: OccurrenceOrdinal, receiver: &'a ReferenceBindingId, result_ty: &'a ScalarType,
@@ -103,20 +103,26 @@ pub(super) fn exact_lexical_result<'a>(
             || !matches!(body.boundary.results.as_slice(), [out] if &out.ty == result_ty)
         { return None; }
         let entry = IntegerInputs(vec![original.clone()]);
-        let mut exact = Vec::with_capacity(signature.parameters.len());
-        for (i, ty) in signature.parameters.iter().enumerate() {
-            let found = match nested_integer_operand(caller, site, i, roots, &entry, false, None)? {
-                NestedIntegerOperand::Exact((actual, value)) if actual == ty => value,
-                NestedIntegerOperand::Axis(actual, axis) if actual == ty => original.get(axis)?.singleton_value()?,
-                _ => return None,
-            };
-            exact.push(found);
-        }
-        let values = captures.iter().map(|cell| {
-            let (axis, ty) = roots.lookup(&cell.identity)?;
-            if ty != &cell.ty || !is_integer_type(ty) { return None; }
-            original.get(axis)?.singleton_value().cloned()
-        }).collect::<Option<Vec<_>>>()?;
+        let concrete = (|| {
+            let arguments = signature.parameters.iter().enumerate().map(|(i, ty)| {
+                match nested_integer_operand(caller, site, i, roots, &entry, false, None)? {
+                    NestedIntegerOperand::Exact((actual, value)) if actual == ty => Some(value),
+                    NestedIntegerOperand::Axis(actual, axis) if actual == ty => original.get(axis)?.singleton_value(),
+                    _ => None,
+                }
+            }).collect::<Option<Vec<_>>>()?;
+            let values = captures.iter().map(|cell| {
+                let (axis, ty) = roots.lookup(&cell.identity)?;
+                if ty != &cell.ty || !is_integer_type(ty) { return None; }
+                original.get(axis)?.singleton_value().cloned()
+            }).collect::<Option<Vec<_>>>()?;
+            Some((arguments, values))
+        })();
+        let Some((exact, values)) = concrete else {
+            let returned = super::projected_closure::read_only_result(caller, body, captures, roots, original, site)?;
+            output_rows.extend(returned.0);
+            continue;
+        };
         let step = if let Some((source, trace)) = &roots.startup_trace {
             use crate::scalar::checker_project::failure_search::PathStep;
             let step = wosy_syntax::SourceSpan::new((*source).clone(), caller.occurrences.get(site.0)?.span);
