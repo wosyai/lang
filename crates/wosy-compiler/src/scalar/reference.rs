@@ -10447,6 +10447,81 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
         comparison.typed(left_type, right_type, binding)
     }
 
+    /// The directive's hypothetical expression is intentionally not entered
+    /// as a runtime call. Reuse the checked original lexical array identity
+    /// and the typed constant cell, without assigning it a new scalar value.
+    #[cfg(feature = "internal-checker")]
+    fn checked_inline_returned_array_cell(
+        &mut self, expression:&ScalarExpression, names:&BTreeMap<String,WalkBinding>,
+    )->Option<(ReferenceBindingId,ScalarType)> {
+        let WalkMode::Callable(callable)=&self.mode else {return None;};
+        let ScalarExpression::IndexedRead {place:super::ScalarPlace::Index {base,index,..},..}=expression
+            else {return None;};
+        let super::ScalarPlace::Name {name,..}=base.as_ref() else {return None;};
+        let PlainNameIdentity::Lexical(owner)=callable.target_resolver.plain_name(name,names)? else {return None;};
+        let ty=self.occurrence_typing.checked_expression_type(expression)?.clone();
+        if self.occurrence_typing.checked_expression_type(index)?!=&ScalarType::U64 || !is_integer_type(&ty)
+            || !self.structure.checker_returned_array_bindings.values().any(|(binding,_,_)| binding==&owner)
+        {return None;}
+        let offset=usize::try_from(super::checker_flow::concrete_integer_literal(index)?.as_ref()).ok()?;
+        let roster=self.structure.checker_local_integer_arrays.get_mut(&owner)?;
+        if roster.uses_sparse_cells || ty!=roster.element || u64::try_from(offset).ok()?>=roster.extent? {return None;}
+        let binding=roster.cells.entry(offset).or_insert_with(||ReferenceBindingId {
+            kind:ReferenceBindingKind::CheckerSnapshotField(offset),..owner
+        }).clone();
+        Some((binding,ty))
+    }
+
+    #[cfg(feature = "internal-checker")]
+    fn checked_inline_array_predicate(
+        &mut self, expression:&ScalarExpression, names:&BTreeMap<String,WalkBinding>,
+    )->Option<super::checker_flow::IntegerPredicate> {
+        use super::checker_flow::{concrete_integer_literal,IntegerPredicate};
+        let ScalarExpression::Binary {operator,left,right,..}=expression else {return None;};
+        let (indexed,literal,operator)=match (left.as_ref(),right.as_ref()) {
+            (left@ScalarExpression::IndexedRead {..},right)=>(left,right,operator.clone()),
+            (left,right@ScalarExpression::IndexedRead {..})=>(right,left,match operator {
+                BinaryOperator::Less=>BinaryOperator::Greater,
+                BinaryOperator::Greater=>BinaryOperator::Less,
+                BinaryOperator::LessEqual=>BinaryOperator::GreaterEqual,
+                BinaryOperator::GreaterEqual=>BinaryOperator::LessEqual,
+                other=>other.clone(),
+            }),
+            _=>return None,
+        };
+        super::symbolic_integer::IntegerRelation::from_operator(&operator)?;
+        let bound=concrete_integer_literal(literal)?.into_owned();
+        let (binding,ty)=self.checked_inline_returned_array_cell(indexed,names)?;
+        if self.occurrence_typing.checked_expression_type(literal)?!=&ty
+            || !super::typecheck::integer_literal_fits_type(&bound,&ty) {return None;}
+        Some(IntegerPredicate {binding,ty,operator,bound})
+    }
+
+    #[cfg(feature = "internal-checker")]
+    fn checked_inline_array_comparison(
+        &mut self, expression:&ScalarExpression, names:&BTreeMap<String,WalkBinding>,
+    )->Option<CheckerOrdinaryIntegerComparison> {
+        let ScalarExpression::Binary {operator,left,right,..}=expression else {return None;};
+        let relation=super::symbolic_integer::IntegerRelation::from_operator(operator)?;
+        if ![left,right].into_iter().any(|operand|matches!(operand.as_ref(),ScalarExpression::IndexedRead {..})) {
+            return None;
+        }
+        let mut operand=|expression:&ScalarExpression|match expression {
+            ScalarExpression::IndexedRead {..}=>self.checked_inline_returned_array_cell(expression,names),
+            ScalarExpression::Name {name,..}=>{
+                let WalkMode::Callable(callable)=&self.mode else {return None;};
+                let PlainNameIdentity::Lexical(binding)=callable.target_resolver.plain_name(name,names)?
+                    else {return None;};
+                Some((binding,self.occurrence_typing.checked_expression_type(expression)?.clone()))
+            },
+            _=>None,
+        };
+        let (left,left_ty)=operand(left)?;
+        let (right,right_ty)=operand(right)?;
+        if left_ty!=right_ty || !is_integer_type(&left_ty) {return None;}
+        Some(CheckerOrdinaryIntegerComparison {operands:[left,right],ty:left_ty,relation,contextual:false})
+    }
+
     #[cfg(any(test, feature = "internal-checker"))]
     fn checked_callable_directive_predicate(
         &self, expression: &ScalarExpression, names: &BTreeMap<String, WalkBinding>,
@@ -11216,6 +11291,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 (self.checked_callable_directive_predicate(condition, names), None)
             };
             #[cfg(feature = "internal-checker")]
+            let predicate=predicate.or_else(||self.checked_inline_array_predicate(condition,names)
+                .map(super::checker_flow::CheckerPredicate::Integer));
+            #[cfg(feature = "internal-checker")]
             let (ordinary_predicate, exact_narrow_predicate) = {
                 use super::{checker_directive::CheckerOperation, checker_flow::CheckerPredicate};
                 let (ordinary, boolean_binding) = if predicate.is_none() {
@@ -11224,7 +11302,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                         self.structure.checker_ordinary_booleans.insert(ordinal, compound);
                         (true, boolean_binding)
                     } else if let Some(comparison) = self.ordinary_integer_comparison(condition, names, None,
-                        marker.operation == CheckerOperation::Narrow || self.structure.has_ordinary_contextual_places()) {
+                        marker.operation == CheckerOperation::Narrow || self.structure.has_ordinary_contextual_places())
+                        .or_else(||self.checked_inline_array_comparison(condition,names)) {
                         self.structure.checker_ordinary_integer_comparisons.insert(ordinal, comparison);
                         (true, false)
                     } else {
@@ -11427,6 +11506,18 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 }
             } else if let Some(predicate) = self.checker_branch_predicate(expression, names) {
                 self.structure.checker_branches.insert(ordinal, predicate);
+            }
+        }
+        #[cfg(feature = "internal-checker")]
+        if self.occurrence_typing.checker_directives_enabled() && matches!(edge, OccurrenceEdge::Condition)
+            && !self.structure.checker_branches.contains_key(&ordinal)
+        {
+            // This branch is still evaluated in its original ordered frame.
+            // These typed cell facts do not create a replacement runtime access.
+            if let Some(predicate)=self.checked_inline_array_predicate(expression,names) {
+                self.structure.checker_branches.insert(ordinal,super::checker_flow::CheckerPredicate::Integer(predicate));
+            } else if let Some(comparison)=self.checked_inline_array_comparison(expression,names) {
+                self.structure.checker_ordinary_integer_comparisons.insert(ordinal,comparison);
             }
         }
         #[cfg(any(test, feature = "internal-checker"))]

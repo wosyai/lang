@@ -18175,7 +18175,9 @@ pub(super) fn closed_local_integer_array_cells(body:&FunctionCallSites)->bool {
     let returned=&structure.checker_returned_array_bindings;
     let returned_sites=returned.values().map(|(_,site,_)| *site).collect::<HashSet<_>>();
     let admitted=body.checker_returns_unit() && body.contextual_formal().is_none()
-        && (!structure.checker_local_integer_array_reads.is_empty() || !structure.checker_local_integer_array_writes.is_empty())
+        && (!structure.checker_local_integer_array_reads.is_empty() || !structure.checker_local_integer_array_writes.is_empty()
+            || returned.values().any(|(owner,_,_)|structure.checker_local_integer_arrays.get(owner)
+                .is_some_and(|array|!array.cells.is_empty())))
         && (!returned.is_empty() || structure.checker_local_integer_arrays.values().any(|array|array.initializer.is_none())
             || !structure.checker_local_integer_array_writes.is_empty())
         && body.boundary.parameters.iter().all(|p|is_integer_type(&p.ty))
