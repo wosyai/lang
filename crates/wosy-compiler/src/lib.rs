@@ -7,6 +7,7 @@ use wosy_syntax::{
 
 mod scalar;
 pub use llvm::{
+    emit_scalar_build_cli_artifact_llvm,
     emit_scalar_build_project_artifact_llvm, emit_scalar_build_project_llvm,
     emit_scalar_build_project_llvm_text, emit_scalar_build_single_module_artifact_llvm,
     emit_scalar_build_single_module_llvm, emit_scalar_build_single_module_llvm_text,

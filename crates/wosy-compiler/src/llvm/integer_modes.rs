@@ -115,6 +115,7 @@ pub(super) fn link<'ctx>(
     context: &'ctx Context,
     module: &Module<'ctx>,
     target: ScalarTargetLayout,
+    metadata: PartitionMetadata,
 ) -> Result<(), String> {
     if !module.get_functions().any(|function| function.count_basic_blocks() == 0 && function.get_name().to_bytes().starts_with(PREFIX.as_bytes())) {
         return Ok(());
@@ -167,7 +168,7 @@ pub(super) fn link<'ctx>(
         return Err(format!("bundled integer-mode stdlib has syntax diagnostics: {diagnostic:?}"));
     }
     let helper = crate::derive_scalar_program_with_layout(&parsed.result, target);
-    let ir = emit_scalar_llvm_text(&helper)?;
+    let ir = emit_scalar_llvm_with_metadata(&helper, metadata.nested_text())?.into_text();
     let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "integer-modes");
     let compiled = context.create_module_from_ir(buffer).map_err(|error| error.to_string())?;
     let main = compiled.get_function("main").ok_or("missing integer-mode module entry")?;

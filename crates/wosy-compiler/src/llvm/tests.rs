@@ -12145,3 +12145,30 @@ fn only_unused_internal_global_region_anchors_are_omitted() {
         module.verify().unwrap();
     }
 }
+
+#[test]
+fn cli_artifact_routing_preserves_validated_ir_and_checked_access() {
+    let text = "%%start\nu32(u32) echo = fn(value) { value };\nu8 value = 7;\n*u8 checked = &value;\nu8 read = *checked;\n%%end";
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let fixture = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&fixture);
+        assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+        for singleton in [false, true] {
+            let normal = if singleton {
+                super::emit_scalar_build_single_module_artifact_llvm(&build).unwrap()
+            } else {
+                super::emit_scalar_build_project_artifact_llvm(&build).unwrap()
+            };
+            let cli = super::emit_scalar_build_cli_artifact_llvm(&build, singleton, None).unwrap();
+            assert_eq!(cli.to_text(), normal.to_text());
+            assert!(cli.to_text().contains(super::CHECKED_NON_NULL));
+        }
+        if target == ScalarTargetLayout::WASM32 {
+            let root = &fixture.project().modules[0].source;
+            let exports = BTreeMap::from([("echo_u32".into(), "echo".into())]);
+            let normal = super::emit_scalar_build_wasm_root_exports_artifact_llvm(&build, root, &exports).unwrap();
+            let cli = super::emit_scalar_build_cli_artifact_llvm(&build, true, Some((root, &exports))).unwrap();
+            assert_eq!(cli.to_text(), normal.to_text());
+        }
+    }
+}

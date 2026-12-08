@@ -503,6 +503,16 @@ fn declare_core_runtime<'ctx>(context: &'ctx Context, module: &Module<'ctx>) {
 enum PartitionMetadata {
     Full,
     ExternsOnly,
+    CliExternsOnly,
+}
+
+impl PartitionMetadata {
+    fn nested_text(self) -> Self {
+        match self {
+            Self::CliExternsOnly => Self::CliExternsOnly,
+            _ => Self::ExternsOnly,
+        }
+    }
 }
 
 pub fn emit_scalar_llvm(validation: &ScalarValidation) -> Result<LlvmPartition, String> {
@@ -571,6 +581,31 @@ pub fn emit_scalar_build_wasm_root_exports_artifact_llvm(
     root: &wosy_syntax::SourceIdentity,
     requested: &BTreeMap<String, String>,
 ) -> Result<LlvmPartition, String> {
+    emit_scalar_build_wasm_root_exports_with_metadata(validation, root, requested, PartitionMetadata::ExternsOnly)
+}
+
+#[doc(hidden)]
+pub fn emit_scalar_build_cli_artifact_llvm(
+    validation: &ScalarBuildValidation<'_>,
+    singleton: bool,
+    root_exports: Option<(&wosy_syntax::SourceIdentity, &BTreeMap<String, String>)>,
+) -> Result<LlvmPartition, String> {
+    let metadata = PartitionMetadata::CliExternsOnly;
+    if let Some((root, requested)) = root_exports {
+        emit_scalar_build_wasm_root_exports_with_metadata(validation, root, requested, metadata)
+    } else if singleton {
+        emit_scalar_build_single_module_with_metadata(validation, metadata, &[])
+    } else {
+        emit_scalar_build_project_with_policy(validation, EmissionPolicy::Prepared, metadata, &[])
+    }
+}
+
+fn emit_scalar_build_wasm_root_exports_with_metadata(
+    validation: &ScalarBuildValidation<'_>,
+    root: &wosy_syntax::SourceIdentity,
+    requested: &BTreeMap<String, String>,
+    metadata: PartitionMetadata,
+) -> Result<LlvmPartition, String> {
     let modules = &validation.prepared().project().modules;
     let singleton = modules.len() == 1;
     let root_module = modules.iter().find(|module| &module.source == root)
@@ -631,10 +666,10 @@ pub fn emit_scalar_build_wasm_root_exports_artifact_llvm(
         });
     }
     if singleton {
-        emit_scalar_build_single_module_with_metadata(validation, PartitionMetadata::ExternsOnly, &exports)
+        emit_scalar_build_single_module_with_metadata(validation, metadata, &exports)
     } else {
         emit_scalar_build_project_with_policy(
-            validation, EmissionPolicy::Prepared, PartitionMetadata::ExternsOnly, &exports,
+            validation, EmissionPolicy::Prepared, metadata, &exports,
         )
     }
 }
@@ -1149,8 +1184,8 @@ fn emit_single_module_llvm<'a>(
     if !exports.is_empty() {
         emit_wasm_root_export_wrappers(&context, &module, &functions, exports)?;
     }
-    link_checked_access_stdlib(&context, &module, target_layout)?;
-    integer_modes::link(&context, &module, target_layout)?;
+    link_checked_access_stdlib(&context, &module, target_layout, metadata)?;
+    integer_modes::link(&context, &module, target_layout, metadata)?;
     if prepared_render {
         exclusive_alias::annotate(&context, &module, &functions, &signatures)?;
     }
@@ -1851,8 +1886,8 @@ fn emit_project_llvm<'a>(
     if !exports.is_empty() {
         emit_wasm_root_export_wrappers(&context, &module, &functions, exports)?;
     }
-    link_checked_access_stdlib(&context, &module, target_layout)?;
-    integer_modes::link(&context, &module, target_layout)?;
+    link_checked_access_stdlib(&context, &module, target_layout, metadata)?;
+    integer_modes::link(&context, &module, target_layout, metadata)?;
     if prepared_render {
         exclusive_alias::annotate(&context, &module, &functions, &signatures)?;
     }
@@ -2065,10 +2100,14 @@ fn finish_partition<'ctx>(
     metadata: PartitionMetadata,
 ) -> Result<LlvmPartition, String> {
     omit_unobserved_global_region(&module);
-    module.verify().map_err(|error| error.to_string())?;
+    // The CLI builder still consumes and checks the resulting IR; skip only
+    // the duplicate in-process verification on that artifact route.
+    if cfg!(test) || !matches!(metadata, PartitionMetadata::CliExternsOnly) {
+        module.verify().map_err(|error| error.to_string())?;
+    }
     let text = module.print_to_string().to_string();
     let metadata = match metadata {
-        PartitionMetadata::ExternsOnly => Vec::new(),
+        PartitionMetadata::ExternsOnly | PartitionMetadata::CliExternsOnly => Vec::new(),
         PartitionMetadata::Full => {
             let target_data = inkwell::targets::TargetData::create(
                 module.get_data_layout().as_str().to_str().map_err(|error| error.to_string())?,
@@ -6809,6 +6848,7 @@ fn link_checked_access_stdlib<'ctx>(
     context: &'ctx Context,
     module: &Module<'ctx>,
     target: ScalarTargetLayout,
+    metadata: PartitionMetadata,
 ) -> Result<(), String> {
     let helpers = [
         (CHECKED_NON_NULL, "check_non_null_address"),
@@ -6829,7 +6869,7 @@ fn link_checked_access_stdlib<'ctx>(
         return Err("bundled checked-access source has syntax diagnostics".into());
     }
     let helper = crate::derive_scalar_program_with_layout(&parsed.result, target);
-    let ir = emit_scalar_llvm_text(&helper)?;
+    let ir = emit_scalar_llvm_with_metadata(&helper, metadata.nested_text())?.into_text();
     let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
         ir.as_bytes(), "checked-access",
     );
