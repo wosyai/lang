@@ -2557,10 +2557,10 @@ index 0000000..0a1c974
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_owner.rs b/crates/wosy-cli/src/canonical_check_owner.rs
 new file mode 100644
-index 0000000..789a701
+index 0000000..ca2e044
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_owner.rs
-@@ -0,0 +1,441 @@
+@@ -0,0 +1,452 @@
 +//! Installed Check owner. The peer supplies observed authored CST only.
 +//! This owner derives and evaluates the selected compiler queries, then
 +//! releases sealed inert output only after committing confirmed query roots.
@@ -2839,7 +2839,7 @@ index 0000000..789a701
 +    let store=Arc::new(custody.open_store()?);
 +    let one=NonZeroUsize::MIN;
 +    let storage=SourceStorageWorker::new(Arc::clone(&store),tokio::runtime::Handle::current(),one,one,one)?;
-+    let result = run_on_store(root, target, profile, demand, image, &store, &storage, true, r, w).await;
++    let result = run_on_store(root, target, profile, demand, image, &store, &storage, true, false, r, w).await;
 +    drop(storage);
 +    Arc::try_unwrap(store).map_err(|_| "canonical Check storage worker still owns the store")?.close().await?;
 +    result
@@ -2854,13 +2854,13 @@ index 0000000..789a701
 +    r: &mut impl BufRead, w: &mut impl Write,
 +) -> Result<()> {
 +    let _client = SourceStoreCustody::try_acquire(root)?.ok_or("Check client state is already reserved")?;
-+    run_on_store(root, target, profile, demand, image, store, storage, false, r, w).await
++    run_on_store(root, target, profile, demand, image, store, storage, true, true, r, w).await
 +}
 +
 +#[cfg(not(feature = "internal-checker"))]
 +async fn run_on_store(
 +    _: &Path, _: Option<&str>, _: &str, _: CheckDemand, _: [u8; 32],
-+    _: &wosy_daemon::SourceStore, _: &SourceStorageWorker, _: bool,
++    _: &wosy_daemon::SourceStore, _: &SourceStorageWorker, _: bool, _: bool,
 +    _: &mut impl BufRead, _: &mut impl Write,
 +) -> Result<()> {
 +    Err("the installed companion does not contain the configured Check compiler".into())
@@ -2869,7 +2869,7 @@ index 0000000..789a701
 +#[cfg(feature = "internal-checker")]
 +async fn run_on_store(
 +    root: &Path, target: Option<&str>, profile: &str, demand: CheckDemand, image: [u8; 32],
-+    store: &wosy_daemon::SourceStore, storage: &SourceStorageWorker, shares_build_client: bool,
++    store: &wosy_daemon::SourceStore, storage: &SourceStorageWorker, shares_build_client: bool, retained_mode: bool,
 +    r: &mut impl BufRead, w: &mut impl Write,
 +) -> Result<()> {
 +    use super::{
@@ -2991,20 +2991,31 @@ index 0000000..789a701
 +    let checked = evaluate_canonical_locally(storage, states, move |stores| {
 +        evaluate_captured_command(contexts, stores, demand)
 +    }).await;
-+    let message = match checked {
-+        Ok(delivery) => CheckDeliveryMessage::Complete { delivery },
-+        Err(error) => CheckDeliveryMessage::Rejected { message: error.to_string() },
++    let (message, receipt) = match checked {
++        Ok((delivery, retained_phase_roots)) => {
++            (CheckDeliveryMessage::Complete { delivery }, retained_phase_roots.first().copied())
++        }
++        Err(error) => (CheckDeliveryMessage::Rejected { message: error.to_string() }, None),
 +    };
 +    delivery_wire::send(w, &message)?;
 +    let published: String = read(r)?;
 +    if !matches!(published.as_str(),"published"|"publication_failed"){
 +        return Err("canonical Check publication not acknowledged".into());
 +    }
++    if retained_mode && published == "published" {
++        if let Some(receipt) = receipt {
++            if let Err(error) = wosy_cli::semantic_check_owner::after_published(
++                root, &primary_target, profile, receipt, store, storage,
++            ).await {
++                eprintln!("check: results published; semantic graph activation not confirmed: {error}");
++            }
++        }
++    }
 +    Ok(())
 +}
 diff --git b/crates/wosy-cli/src/canonical_check_queries.rs b/crates/wosy-cli/src/canonical_check_queries.rs
 new file mode 100644
-index 0000000..28b3dc8
+index 0000000..0fdf2c0
 --- /dev/null
 +++ b/crates/wosy-cli/src/canonical_check_queries.rs
 @@ -0,0 +1,266 @@
@@ -3108,12 +3119,11 @@ index 0000000..28b3dc8
 +        })
 +    }
 +
-+    async fn commit(self, storage: &SourceStorageWorker) -> Result<()> {
++    async fn commit(self, storage: &SourceStorageWorker) -> Result<NodeId> {
 +        // Retain only actual confirmed derivations, not offered records or
 +        // queries beyond a bounded invocation's observed prefix.
 +        let queries = self.confirmed.values().map(|query| query.proof).collect();
-+        storage.retain_canonical_check_selection(self.selection, self.files, queries).await?;
-+        Ok(())
++        storage.retain_canonical_check_selection(self.selection, self.files, queries).await
 +    }
 +}
 +
@@ -3205,7 +3215,7 @@ index 0000000..28b3dc8
 +        storage: &SourceStorageWorker,
 +        mut owners: Vec<OwnerQueries>,
 +        check: impl FnOnce(Vec<Rc<dyn ScalarCheckQueryStore>>) -> Result<T> + Send + 'static,
-+    ) -> Result<T>
++    ) -> Result<(T, Vec<NodeId>)>
 +    where T: Send + 'static {
 +        let (transfer, mut requests) = mpsc::channel::<Work>(1);
 +        let count = owners.len();
@@ -3230,8 +3240,9 @@ index 0000000..28b3dc8
 +        }
 +        let evaluated = compiler.await??;
 +        if let Some(error) = first_error { return Err(error.into()); }
-+        for owner in owners { owner.commit(storage).await?; }
-+        Ok(evaluated)
++        let mut receipts = Vec::with_capacity(owners.len());
++        for owner in owners { receipts.push(owner.commit(storage).await?); }
++        Ok((evaluated, receipts))
 +    }
 +}
 +
@@ -5938,10 +5949,10 @@ index ae9c58c..e5f0ee8 100644
  `tests/paired_canonical/`. A release build tests ordinary Check behavior;
 diff --git b/crates/wosy-cli/src/installed_main_flow.rs b/crates/wosy-cli/src/installed_main_flow.rs
 new file mode 100644
-index 0000000..53453d9
+index 0000000..4b5588b
 --- /dev/null
 +++ b/crates/wosy-cli/src/installed_main_flow.rs
-@@ -0,0 +1,1711 @@
+@@ -0,0 +1,1767 @@
 +//! Narrow installed handoff. Only trusted package builds may advertise this
 +//! owner; no project, CLI flag, caller environment, or PATH selects an image.
 +
@@ -6075,6 +6086,11 @@ index 0000000..53453d9
 +            .map_err(|e| error(&e.to_string()))?;
 +        typed = runtime.block_on(async {
 +            let mut prepared = Vec::new();
++            if wosy_project::SelectedComptimeTools::load(&root, &target_name, profile)?.is_none() {
++                // A missing/refused cached source must not replace the
++                // canonical Check or its own diagnostics for an invalid edit.
++                let _retention = retained_builder_client::prepare_check_retention_source(&root, &target_name, profile).await;
++            }
 +            if let Some(cut) = retained_builder_client::prepare_check_comptime(&root, &target_name, profile, overrides).await? {
 +                prepared.push(cut);
 +            }
@@ -6764,15 +6780,16 @@ index 0000000..53453d9
 +                    Ok((reuse, delivery))
 +                })).unwrap()
 +            };
-+            let (cold, cold_delivery) = call(comptime.clone(), true);
++            let ((cold, cold_delivery), cold_roots) = call(comptime.clone(), true);
 +            assert!(cold.evaluated > 0);
 +            assert_eq!(cold.restored, 0);
-+            let (warm, warm_delivery) = call(comptime.clone(), true);
++            let ((warm, warm_delivery), warm_roots) = call(comptime.clone(), true);
++            assert_eq!(warm_roots, cold_roots, "real warm Check must reuse the exact committed proof selection");
 +            assert_eq!(warm.restored, cold.evaluated);
 +            assert_eq!(cold_delivery, warm_delivery);
 +            assert_eq!(warm.evaluated, 0);
 +            if changed.is_some() {
-+                let (changed, changed_delivery) = call(changed, false);
++                let ((changed, changed_delivery), _) = call(changed, false);
 +                assert!(changed.evaluated > 0, "different typed value reused stale proofs");
 +                assert_ne!(changed_delivery, warm_delivery);
 +            }
@@ -6786,10 +6803,11 @@ index 0000000..53453d9
 +                main_flow_only: true, limit: None, dependencies: false,
 +            };
 +            let owners = vec![OwnerQueries::new(selection, vec![file])];
-+            let delivered = runtime.block_on(evaluate_canonical_locally(&worker, owners, move |stores| {
++            let (delivered, owners) = runtime.block_on(evaluate_canonical_locally(&worker, owners, move |stores| {
 +                crate::canonical_check_capture::evaluate_captured_command(vec![capture], stores, demand)
 +            })).unwrap();
 +            assert_eq!(delivered, warm_delivery);
++            assert_eq!(owners.len(), 1);
 +        }
 +        drop(worker);
 +        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
@@ -6797,6 +6815,16 @@ index 0000000..53453d9
 +
 +    #[test]
 +    fn configured_wire_runs_check_in_the_owner_with_only_admitted_cst() {
++        configured_wire_check(false);
++    }
++
++    #[test]
++    fn check_only_commits_a_current_native_and_wasi_semantic_graph() {
++        configured_wire_check(true);
++    }
++
++    fn configured_wire_check(retain_current: bool) {
++        use wosy_cli::{source_recovery::ClientSourceLimits, source_state::{ReplaySource, SqliteSourceState}};
 +        use crate::canonical_check_owner::{read, send, run_retained};
 +        use crate::configured_check_delivery::{CheckEffect};
 +        use crate::configured_check_delivery_wire::{self as delivery_wire, CheckDeliveryMessage};
@@ -6859,7 +6887,17 @@ index 0000000..53453d9
 +                }).unwrap();
 +            let (file, source, node, delta) = observed.unwrap();
 +            runtime.block_on(store.retain_fresh_authored_file_from_bound_compiler(node, &delta, &policy)).unwrap();
-+            fs::remove_file(root.join("src/main.w")).unwrap();
++            let mut current = if retain_current {
++                let mut state = SqliteSourceState::open(&root, ClientSourceLimits { nodes: 25_000, encoded_bytes: 16 << 20 }).unwrap();
++                let stage = state.stage("app").unwrap();
++                let proposal = state.replay("app", ReplaySource::Pending).unwrap().unwrap();
++                runtime.block_on(store.publish(stage.root, &proposal.source.delta)).unwrap();
++                assert!(state.acknowledge("app", stage.pending.unwrap()).unwrap());
++                Some(state)
++            } else {
++                fs::remove_file(root.join("src/main.w")).unwrap();
++                None
++            };
 +
 +            let mut requests = Vec::new();
 +            send(&mut requests, &serde_json::json!({
@@ -6886,6 +6924,17 @@ index 0000000..53453d9
 +            assert_eq!(delivery.status, 31);
 +            assert_eq!(delivery.effects, [CheckEffect::Stdout { bytes: b"owner-authored".to_vec() }]);
 +            assert!(!root.join(".wosy/outputs/check").exists());
++            assert!(!root.join(".wosy/artifacts").exists(), "Check never materializes a Build");
++            if let Some(state) = current.as_mut() {
++                let (source, profile, snapshot) = state.capture_current_semantic_selection().unwrap()
++                    .expect("real configured Check updated the selected semantic root");
++                let files = store.installed_check_authored_files(source.selection(), &profile, snapshot).unwrap().unwrap();
++                assert_eq!(files.len(), 1);
++                assert!(!store.verified_installed_build_snapshot(source.selection(), &profile, snapshot).unwrap());
++                assert!(store.is_pinnable_semantic_snapshot(snapshot).unwrap());
++                fs::write(root.join("src/main.w"), "# changed after actual Check").unwrap();
++                assert!(state.capture_current_semantic_selection().unwrap().is_none());
++            }
 +        }
 +        drop(worker);
 +        runtime.block_on(Arc::try_unwrap(store).ok().unwrap().close()).unwrap();
@@ -7612,13 +7661,34 @@ index 0000000..53453d9
 +#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
 +pub(super) fn run_semantic_pin(root: &std::path::Path, mutation: wosy_cli::semantic_pin_delivery::Mutation)
 +    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
++    let (wire, lifetime) = semantic_channel("semantic_pin", root, None, "")?;
++    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
++        let mut wire = tokio::net::UnixStream::from_std(wire)?;
++        tokio::time::timeout(lifetime, wosy_cli::semantic_pin_delivery::request(&mut wire, mutation)).await?
++    })
++}
++
++#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
++pub(super) fn run_semantic_build_activation(
++    root: &std::path::Path, target: &str, profile: &str,
++    expected: wosy_cli::semantic_build_delivery::ExpectedBuild,
++) -> Result<wosy_cli::semantic_build_delivery::Activation, Box<dyn std::error::Error + Send + Sync>> {
++    let (wire, lifetime) = semantic_channel("compiled_semantic_activation", root, Some(target), profile)?;
++    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
++        let mut wire = tokio::net::UnixStream::from_std(wire)?;
++        tokio::time::timeout(lifetime, wosy_cli::semantic_build_delivery::request(&mut wire, expected)).await?
++    })
++}
++
++#[cfg(all(target_os = "linux", any(feature = "installed-retained-owner", feature = "installed-cache-fixture")))]
++fn semantic_channel(operation: &str, root: &std::path::Path, target: Option<&str>, profile: &str)
++    -> Result<(std::os::unix::net::UnixStream, std::time::Duration), Box<dyn std::error::Error + Send + Sync>> {
 +    use std::{fs::File, io::{BufRead, BufReader, Read, Write}, path::Path, time::Duration};
 +    use serde::Serialize;
-+    use wosy_cli::semantic_pin_delivery;
 +    if !retained_owner_selected() { return Err("cache pinning requires the installed retained compiler daemon".into()); }
 +    #[derive(Serialize)]
 +    struct Begin<'a> {
-+        operation: &'static str,
++        operation: &'a str,
 +        version: u16,
 +        root: &'a Path,
 +        target: Option<&'a str>,
@@ -7634,7 +7704,7 @@ index 0000000..53453d9
 +    wire.set_write_timeout(Some(lifetime))?;
 +    let provider = blake3::Hasher::new().update_reader(&mut File::open("/proc/self/exe")?)?.finalize();
 +    serde_json::to_writer(&mut wire, &Begin {
-+        operation: "semantic_pin", version: 9, root, target: None, profile: "",
++        operation, version: 9, root, target, profile,
 +        demand: CheckDemand { main_flow_only: false, limit: None, dependencies: false },
 +        provider_blake3: provider.to_hex().to_string(),
 +    })?;
@@ -7648,10 +7718,7 @@ index 0000000..53453d9
 +    }
 +    drop(reader);
 +    wire.set_nonblocking(true)?;
-+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-+        let mut wire = tokio::net::UnixStream::from_std(wire)?;
-+        tokio::time::timeout(lifetime, semantic_pin_delivery::request(&mut wire, mutation)).await?
-+    })
++    Ok((wire, lifetime))
 +}
 diff --git b/crates/wosy-cli/src/installed_package_base_delivery.rs b/crates/wosy-cli/src/installed_package_base_delivery.rs
 new file mode 100644
@@ -7786,7 +7853,7 @@ index 0000000..fda738d
 +    }
 +}
 diff --git a/crates/wosy-cli/src/lib.rs b/crates/wosy-cli/src/lib.rs
-index d9d73f3..1a835cb 100644
+index d9d73f3..ebaea9b 100644
 --- a/crates/wosy-cli/src/lib.rs
 +++ b/crates/wosy-cli/src/lib.rs
 @@ -1,3 +1,5 @@
@@ -7795,7 +7862,7 @@ index d9d73f3..1a835cb 100644
  pub mod artifact_inputs;
  pub mod comptime_fragment;
  pub mod diagnostic_output;
-@@ -10,3 +12,25 @@ pub mod source_state;
+@@ -10,3 +12,33 @@ pub mod source_state;
  pub mod artifact_reuse;
  
  pub mod local_build_daemon;
@@ -7821,6 +7888,14 @@ index d9d73f3..1a835cb 100644
 +
 +#[cfg(target_os = "linux")]
 +mod published_build_semantics;
++
++#[cfg(target_os = "linux")]
++#[doc(hidden)]
++pub mod semantic_build_delivery;
++
++#[cfg(target_os = "linux")]
++#[doc(hidden)]
++pub mod semantic_check_owner;
 diff --git a/crates/wosy-cli/src/local_build_daemon/owned_child.rs b/crates/wosy-cli/src/local_build_daemon/owned_child.rs
 index 9983f23..aa4d3bc 100644
 --- a/crates/wosy-cli/src/local_build_daemon/owned_child.rs
@@ -9282,7 +9357,7 @@ index 9974f86..bb4ffd2 100644
          root: &std::path::Path,
          project: &ProjectContext,
 diff --git a/crates/wosy-cli/src/main_flow_owner.rs b/crates/wosy-cli/src/main_flow_owner.rs
-index 17d97ab..bfabecb 100644
+index 17d97ab..b6be131 100644
 --- a/crates/wosy-cli/src/main_flow_owner.rs
 +++ b/crates/wosy-cli/src/main_flow_owner.rs
 @@ -1,36 +1,69 @@
@@ -9328,7 +9403,7 @@ index 17d97ab..bfabecb 100644
          path::PathBuf, process::ExitCode, time::Duration};
 +    #[derive(Clone, Copy, Default, Deserialize)]
 +    #[serde(rename_all = "snake_case")]
-+    enum Operation { #[default] Check, Authored, BuildAuthored, PrepareBuildDelta, ReplayBuildSource, OrdinaryBuilderInputs, DeclaredArtifactInputs, TypedComptimeInputs, TypedCheckPreparation, SeedInstalledPackageBases, SemanticPin }
++    enum Operation { #[default] Check, Authored, BuildAuthored, PrepareBuildDelta, ReplayBuildSource, OrdinaryBuilderInputs, DeclaredArtifactInputs, TypedComptimeInputs, TypedCheckPreparation, SeedInstalledPackageBases, SemanticPin, CompiledSemanticActivation }
 +
      #[derive(Deserialize)]
      #[serde(deny_unknown_fields)]
@@ -9372,7 +9447,7 @@ index 17d97ab..bfabecb 100644
              || !request.root.is_absolute()
              || request.root.canonicalize()? != request.root {
              return Err("invalid installed Check owner request".into());
-@@ -63,10 +97,152 @@ mod linux {
+@@ -63,10 +97,171 @@ mod linux {
          let actual=blake3::Hasher::new().update_reader(&provider)?.finalize();
          if actual!=hash{return Err("canonical evaluator differs from its declared image".into())}
          socket.set_read_timeout(None)?;
@@ -9473,6 +9548,25 @@ index 17d97ab..bfabecb 100644
 +                            Operation::Authored => handle.block_on(super::daemon_authored_exchange::run(
 +                                &request.root, graph, &mut reader, &mut socket,
 +                            )),
++                            Operation::CompiledSemanticActivation => {
++                                let Some(target) = request.target.as_deref() else { continue; };
++                                if !reader.buffer().is_empty() || request.profile.is_empty() || request.selected_build.is_some() {
++                                    continue;
++                                }
++                                let result = (|| -> OwnerResult<()> {
++                                    super::canonical_check_owner::send(&mut socket, &"ready")?;
++                                    socket.set_nonblocking(true)?;
++                                    handle.block_on(async {
++                                        let mut stream = tokio::net::UnixStream::from_std(socket)?;
++                                        tokio::time::timeout(Duration::from_secs(12),
++                                            wosy_cli::semantic_build_delivery::serve(
++                                                &mut stream, &request.root, target, &request.profile, graph, storage,
++                                            )).await?
++                                    })
++                                })();
++                                let _ = result;
++                                continue;
++                            }
 +                            Operation::SemanticPin => {
 +                                if !reader.buffer().is_empty() || request.target.is_some()
 +                                    || !request.profile.is_empty() || request.selected_build.is_some()
@@ -9528,7 +9622,7 @@ index 17d97ab..bfabecb 100644
      }
  }
 diff --git a/crates/wosy-cli/src/ordinary_incremental.rs b/crates/wosy-cli/src/ordinary_incremental.rs
-index df9c9fd..724ffd7 100644
+index df9c9fd..c3f6914 100644
 --- a/crates/wosy-cli/src/ordinary_incremental.rs
 +++ b/crates/wosy-cli/src/ordinary_incremental.rs
 @@ -1,4 +1,4 @@
@@ -9741,7 +9835,7 @@ index df9c9fd..724ffd7 100644
              eprintln!("incremental Build reused acknowledged authored CST for {restored} files in {target}");
          }
          Ok(partition)
-@@ -157,6 +222,353 @@ pub(super) fn build(
+@@ -157,6 +222,376 @@ pub(super) fn build(
      Ok(())
  }
  
@@ -9765,7 +9859,9 @@ index df9c9fd..724ffd7 100644
 +    root: &Path, target: &str, profile: &str, _ordinary_paths: &BuilderInputPaths,
 +    overrides: &wosy_project::ComptimeOverrides,
 +) -> Result<(), String> {
-+    let _custody = SourceStoreCustody::try_acquire(root).map_err(|e| e.to_string())?
++    let worktree_before_build = wosy_cli::semantic_build_delivery::capture_worktree(root)
++        .map_err(|error| error.to_string());
++    let custody = SourceStoreCustody::try_acquire(root).map_err(|e| e.to_string())?
 +        .ok_or("another command is publishing this project's authored generation")?;
 +    let mut state = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })
 +        .map_err(|e| e.to_string())?;
@@ -9798,6 +9894,7 @@ index df9c9fd..724ffd7 100644
 +            &mut state, root, target, profile, &output, usize::MAX, overrides,
 +        )).map_err(|error| error.to_string())?
 +    } else { None };
++    let independent_named = typed.is_none();
 +    if let Some(plan) = typed {
 +        complete_typed_declared_plan(root, &mut state, profile, roster, plan)?;
 +    } else {
@@ -9822,6 +9919,26 @@ index df9c9fd..724ffd7 100644
 +    };
 +    if let Err(error) = reclaim() {
 +        eprintln!("build: current artifact selected; could not reclaim unused roster files: {error}");
++    }
++    let expected = state.capture_acknowledged_source(target).map_err(|error| error.to_string())?;
++    drop(state);
++    drop(custody);
++    // An ordinary Build is already published. Graph activation cannot
++    // change it, force a Check or launch a builder a second time.
++    if independent_named {
++        use wosy_cli::semantic_build_delivery::{Activation, ExpectedBuild};
++        let activation = worktree_before_build.and_then(|earlier_worktree| {
++            let source = expected.ok_or("published Build has no acknowledged source generation")?;
++            crate::installed_main_flow::run_semantic_build_activation(root, target, profile,
++                ExpectedBuild { source: source.selection().root, generation: source.generation(), earlier_worktree })
++                .map_err(|error| error.to_string())
++        });
++        match activation {
++            Ok(Activation::Durable) => (),
++            Ok(Activation::WorkspaceChanged) => eprintln!("build: artifact published; semantic pin superseded by a workspace change"),
++            Ok(Activation::NotRetained) => eprintln!("build: artifact published; exact semantic graph retention is not available"),
++            Ok(Activation::Refused { reason }) | Err(reason) => eprintln!("build: artifact published; semantic activation not confirmed: {reason}"),
++        }
 +    }
 +    Ok(())
 +}
@@ -10095,7 +10212,7 @@ index df9c9fd..724ffd7 100644
  struct SelectedOrdinarySource {
      state: SqliteSourceState,
      acknowledged: AcknowledgedSourceGeneration,
-@@ -346,6 +758,8 @@ pub(super) fn try_selected_comptime(
+@@ -346,6 +781,8 @@ pub(super) fn try_selected_comptime(
              let result = state.prepare_selected_typed_ordinary_inputs(&exact, target, profile, &store_path,
                  &paths.output, budget()).map_err(|error| error.to_string())?
                  .ok_or("selected project comptime did not produce a current builder input")?;
@@ -10104,7 +10221,7 @@ index df9c9fd..724ffd7 100644
              (state, result)
          }
          Preparation::Finished(state, inputs) => (state, inputs),
-@@ -363,6 +777,58 @@ pub(super) fn try_selected_comptime(
+@@ -363,6 +800,58 @@ pub(super) fn try_selected_comptime(
          false, Some(compiler_partition))
  }
  
@@ -10163,7 +10280,7 @@ index df9c9fd..724ffd7 100644
  fn publish_generation(
      root: &Path, profile: &str, ordinary_paths: &BuilderInputPaths,
      mut pending: PendingBuilderInputs, partition: Option<&[u8]>,
-@@ -382,7 +848,7 @@ fn publish_generation(
+@@ -382,7 +871,7 @@ fn publish_generation(
          return if warm && !selected_comptime { Ok(false) }
              else { Err("workspace changed before incremental build".into()) };
      }
@@ -10172,7 +10289,7 @@ index df9c9fd..724ffd7 100644
          eprintln!("incremental build reused compiler LLVM for {}", selected.acknowledged.selection().root.hex());
      }
      let verified = if selected_comptime {
-@@ -399,7 +865,10 @@ fn publish_generation(
+@@ -399,7 +888,10 @@ fn publish_generation(
      {
          return Err("workspace changed during incremental build".into());
      }
@@ -10184,7 +10301,7 @@ index df9c9fd..724ffd7 100644
          eprintln!("incremental build {} compiler LLVM after {} current comptime (LLVM {} us; evaluator tools {} us; final builder {} us)",
              if partition.reused() { "reused" } else { "compiled" },
              if partition.evaluator_reused() { "reusing" } else { "executing" }, partition.llvm_elapsed().as_micros(),
-@@ -456,9 +925,11 @@ fn selected_source(
+@@ -456,9 +948,11 @@ fn selected_source(
              store.close().await?;
              cut = observed?;
          }
@@ -10201,10 +10318,10 @@ index df9c9fd..724ffd7 100644
      })
 diff --git b/crates/wosy-cli/src/published_build_semantics.rs b/crates/wosy-cli/src/published_build_semantics.rs
 new file mode 100644
-index 0000000..475061f
+index 0000000..462b06c
 --- /dev/null
 +++ b/crates/wosy-cli/src/published_build_semantics.rs
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,90 @@
 +//! A local Build publication witness over actual selected artifacts.
 +//! This records what was successfully published; it does not select a
 +//! builder, regenerate a binary, authorize Run or claim a Check proof.
@@ -10227,11 +10344,15 @@ index 0000000..475061f
 +pub(crate) struct HeldBuildReceipt {
 +    id: NodeId,
 +    _held: Vec<SelectedArtifactGeneration>,
-+    pub(crate) artifact_partitions: BTreeMap<String, (String, String, String)>,
++    partitions: BTreeMap<String, NodeId>,
 +}
 +
 +impl HeldBuildReceipt {
 +    pub(crate) fn identity(&self) -> NodeId { self.id }
++
++    pub(crate) fn matches_llvm(&self, digests: &BTreeMap<String, NodeId>) -> bool {
++        self.partitions == *digests
++    }
 +}
 +
 +pub(crate) fn observe(
@@ -10239,7 +10360,7 @@ index 0000000..475061f
 +) -> Result<Option<HeldBuildReceipt>> {
 +    let selected = source.selection();
 +    if root.to_str() != Some(selected.project.as_str()) { return Ok(None); }
-+    for name in [&selected.target, &profile.to_owned()] {
++    for name in [selected.target.as_str(), profile] {
 +        use std::path::Component::Normal;
 +        let mut parts = Path::new(name).components();
 +        if !matches!(parts.next(),Some(Normal(value)) if value == std::ffi::OsStr::new(name))
@@ -10278,15 +10399,18 @@ index 0000000..475061f
 +        let manifest = artifact.manifest();
 +        let output = manifest.committed_builder_output.clone().ok_or("artifact did not publish a successful builder output")?;
 +        let identity = manifest.identity.clone();
-+        artifact_partitions.insert(name.clone(), (identity.artifact_identity.clone(),
-+            identity.llvm_input_identity.clone(), identity.compiler_identity.clone()));
++        let llvm = blake3::Hash::from_hex(&identity.llvm_input_identity)?;
++        if llvm.to_hex().as_str() != identity.llvm_input_identity {
++            return Err("published roster recorded a noncanonical LLVM digest".into());
++        }
++        artifact_partitions.insert(name.clone(), NodeId(*llvm.as_bytes()));
 +        members.push(Member { name: name.clone(), codegen: identity, output,
 +            comptime: manifest.comptime.as_ref().map(|terminal| terminal.result_root) });
 +        held.push(artifact);
 +    }
 +    let mut hash = blake3::Hasher::new_derive_key("WOSY published complete named Build receipt v1");
 +    serde_json::to_writer(&mut hash, &(selected.root, &selected.target, profile, members))?;
-+    Ok(Some(HeldBuildReceipt { id: NodeId(*hash.finalize().as_bytes()), _held: held, artifact_partitions }))
++    Ok(Some(HeldBuildReceipt { id: NodeId(*hash.finalize().as_bytes()), _held: held, partitions: artifact_partitions }))
 +}
 diff --git b/crates/wosy-cli/src/retained_authored_client.rs b/crates/wosy-cli/src/retained_authored_client.rs
 new file mode 100644
@@ -10807,10 +10931,10 @@ index 0000000..3d7a8ce
 +}
 diff --git b/crates/wosy-cli/src/retained_builder_client.rs b/crates/wosy-cli/src/retained_builder_client.rs
 new file mode 100644
-index 0000000..59a971c
+index 0000000..1bffa29
 --- /dev/null
 +++ b/crates/wosy-cli/src/retained_builder_client.rs
-@@ -0,0 +1,572 @@
+@@ -0,0 +1,583 @@
 +use std::{fs::File, future::Future, path::PathBuf, time::Duration};
 +use tokio::io::{AsyncRead, AsyncWrite};
 +use wosy_cli::source_state::{
@@ -11176,6 +11300,17 @@ index 0000000..59a971c
 +/// The configured Check still owns its normal source/diagnostic selection;
 +/// this preparation returns only an exact typed input cut.
 +#[cfg(feature = "internal-checker")]
++/// Use the same authored-only pipeline as Build; this does not start
++/// resolution of any backend, compiler emitter or configured builder.
++pub(super) async fn prepare_check_retention_source(root: &std::path::Path, target: &str, profile: &str)
++    -> Result<()> {
++    use wosy_cli::{local_build_daemon::SourceStoreCustody, source_recovery::ClientSourceLimits};
++    let Some(_custody) = SourceStoreCustody::try_acquire(root)? else { return Ok(()); };
++    let mut state = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })?;
++    prepare_source(&mut state, root, target, profile, Duration::from_secs(120)).await?;
++    Ok(())
++}
++
 +pub(super) async fn prepare_check_comptime(
 +    root: &std::path::Path, target: &str, profile: &str, overrides: &wosy_project::ComptimeOverrides,
 +) -> Result<Option<wosy_protocol::TypedCheckInputAuthority>> {
@@ -11447,6 +11582,129 @@ index 0000000..a5657eb
 +    }
 +    child.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
 +}
+diff --git b/crates/wosy-cli/src/semantic_build_delivery.rs b/crates/wosy-cli/src/semantic_build_delivery.rs
+new file mode 100644
+index 0000000..fb7de6b
+--- /dev/null
++++ b/crates/wosy-cli/src/semantic_build_delivery.rs
+@@ -0,0 +1,117 @@
++//! Authenticate semantic activation for a completed ordinary Build. The
++//! installed front supplies an earlier worktree witness and confirms its
++//! expected source generation. The owning daemon takes both actual selected
++//! artifact and compiler graph records itself; no arbitrary snapshot,
++//! lowered source, compiler stage command or pin intent comes from the peer.
++use crate::{
++    local_build_daemon::SourceStoreCustody, published_build_semantics, semantic_worktree,
++    source_recovery::ClientSourceLimits, source_state::{SqliteSourceState, semantic_pins::CompiledWorktree},
++};
++use serde::{Deserialize, Serialize};
++use std::{path::Path, time::Duration};
++use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
++use wosy_daemon::{BaseCstAdmissionLimits, SemanticPinReflection, SourceStorageWorker, SourceStore};
++use wosy_protocol::{encode_session_frame, NodeId, SemanticSnapshotScope, SessionFrameReader};
++
++type Result<T> = BoxResult<T>;
++type BoxResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
++
++#[derive(Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct ExpectedBuild {
++    pub source: NodeId,
++    pub generation: i64,
++    pub earlier_worktree: Option<NodeId>,
++}
++
++#[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
++#[serde(tag = "activation", rename_all = "snake_case", deny_unknown_fields)]
++pub enum Activation {
++    Durable,
++    WorkspaceChanged,
++    NotRetained,
++    Refused { reason: String },
++}
++
++pub fn capture_worktree(root: &Path) -> Result<Option<NodeId>> {
++    semantic_worktree::observe(root)?.as_ref().map(|witness| witness.identity()).transpose().map_err(Into::into)
++}
++
++pub async fn request(wire: &mut (impl AsyncRead + AsyncWrite + Unpin), expected: ExpectedBuild) -> Result<Activation> {
++    wire.write_all(&encode_session_frame(&expected)?).await?;
++    wire.flush().await?;
++    SessionFrameReader::default().read(wire).await?.ok_or_else(|| "compiler owner omitted the Build activation receipt".into())
++}
++
++pub async fn serve(
++    wire: &mut (impl AsyncRead + AsyncWrite + Unpin), root: &Path, target: &str, profile: &str,
++    graph: &SourceStore, storage: &SourceStorageWorker,
++) -> Result<()> {
++    let request = SessionFrameReader::default().read(wire).await?
++        .ok_or("missing Build activation witness")?;
++    let outcome = match activate(root, target, profile, graph, storage, request).await {
++        Ok(outcome) => outcome,
++        Err(error) => Activation::Refused { reason: error.to_string() },
++    };
++    wire.write_all(&encode_session_frame(&outcome)?).await?;
++    wire.flush().await?;
++    Ok(())
++}
++
++async fn activate(
++    root: &Path, target: &str, profile: &str, graph: &SourceStore, storage: &SourceStorageWorker,
++    expected: ExpectedBuild,
++) -> Result<Activation> {
++    let Some(_owner) = SourceStoreCustody::try_acquire(root)? else { return Ok(Activation::WorkspaceChanged); };
++    let mut client = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })?;
++    let Some(source) = client.capture_acknowledged_source(target)? else { return Ok(Activation::NotRetained); };
++    let authored = source.selection();
++    if authored.root != expected.source || source.generation() != expected.generation
++        || authored.project.as_str() != root.to_str().ok_or("compile workspace path is not UTF-8")?
++    { return Ok(Activation::WorkspaceChanged); }
++    let Some(artifact) = published_build_semantics::observe(root, &source, profile)? else {
++        return Ok(Activation::NotRetained);
++    };
++    let worktree = semantic_worktree::observe(root)?;
++    let worktree_id = worktree.as_ref().map(|witness| witness.identity()).transpose()?;
++    if worktree_id != expected.earlier_worktree { return Ok(Activation::WorkspaceChanged); }
++    let lease = Duration::from_secs(12);
++    let Some(session) = storage.open_build_diagnostics(authored.clone(), lease).await? else {
++        return Ok(Activation::NotRetained);
++    };
++    let scope = SemanticSnapshotScope { authored: authored.root, project: authored.project.clone(),
++        target: authored.target.clone(), profile: profile.to_owned() };
++    let limits = BaseCstAdmissionLimits { records: usize::MAX, record_bytes: usize::MAX,
++        graph_edges: usize::MAX, expanded_record_bytes: usize::MAX, cst_occurrences: usize::MAX,
++        cst_depth: usize::MAX, authored_bytes: usize::MAX };
++    let Some(snapshot) = session.persist_retained_named_build_root(scope, limits, usize::MAX).await? else {
++        return Ok(Activation::NotRetained);
++    };
++    let Some(digests) = graph.verified_installed_build_digests(authored, profile, snapshot)? else {
++        return Ok(Activation::NotRetained);
++    };
++    if !artifact.matches_llvm(&digests) {
++        return Err("completed Build roster LLVM disagrees with the same scope in the compiler graph".into());
++    }
++    if !client.semantic_pin_source_is_live(&source, profile)? || semantic_worktree::observe(root)? != worktree {
++        return Ok(Activation::WorkspaceChanged);
++    }
++    let Some(intents) = client.activate_semantic_build(&source, profile, snapshot,
++        worktree.as_ref().map(semantic_worktree::WorktreeWitness::retention).unwrap_or(CompiledWorktree::Dirty))?
++    else { return Ok(Activation::WorkspaceChanged); };
++    let cutoff = tokio::time::Instant::now() + lease;
++    for intent in intents {
++        loop {
++            if tokio::time::Instant::now() >= cutoff {
++                return Err("automatic semantic retention could not achieve its durable storage cut".into());
++            }
++            match graph.reflect_semantic_pin(&intent).await? {
++                SemanticPinReflection::Durable => break,
++                SemanticPinReflection::RetryAfterConflict => tokio::task::yield_now().await,
++                SemanticPinReflection::MissingSnapshot => return Ok(Activation::NotRetained),
++                SemanticPinReflection::Superseded => return Ok(Activation::WorkspaceChanged),
++            }
++        }
++    }
++    Ok(Activation::Durable)
++}
 diff --git a/crates/wosy-cli/src/semantic_cache_command.rs b/crates/wosy-cli/src/semantic_cache_command.rs
 index 6c812bf..0e7b2d6 100644
 --- a/crates/wosy-cli/src/semantic_cache_command.rs
@@ -11549,12 +11807,111 @@ index 6c812bf..0e7b2d6 100644
 +    { let _ = mutation; Err("cache pinning requires the installed compiler daemon".into()) }
  }
 +
+diff --git b/crates/wosy-cli/src/semantic_check_owner.rs b/crates/wosy-cli/src/semantic_check_owner.rs
+new file mode 100644
+index 0000000..0ca9845
+--- /dev/null
++++ b/crates/wosy-cli/src/semantic_check_owner.rs
+@@ -0,0 +1,93 @@
++//! Bind published canonical Check results to an admitted source selection.
++//! This never opens backend code generation, a builder or a runtime phase.
++use crate::{project_sources::LiveSourceReader, semantic_worktree,
++    source_recovery::ClientSourceLimits, source_state::{SqliteSourceState, semantic_pins::CompiledWorktree}};
++use std::{io, path::Path, time::Duration};
++use wosy_daemon::{SemanticPinReflection, SourceStorageWorker, SourceStore};
++use wosy_protocol::{FileEntry, NodeId, SemanticSnapshotScope};
++
++type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
++
++pub(crate) fn check_files_still_live(files: &[FileEntry]) -> Result<bool> {
++    let total = files.iter().try_fold(0usize, |used, file| used.checked_add(file.metadata.bytes as usize))
++        .ok_or("authored Check coverage exceeds the source byte budget")?;
++    let mut read = LiveSourceReader::new(total, tokio::time::Instant::now().checked_add(Duration::from_secs(12)));
++    for file in files {
++        let declared = &file.metadata.source;
++        let owner = Path::new(&declared.project);
++        if !owner.is_absolute() || owner.canonicalize()? != owner {
++            return Err("cached Check underlying workspace changed identity".into());
++        }
++        let path = owner.join(declared.path.as_path());
++        let opened = match wosy_project::open_live_source(&path) {
++            Ok(opened) => opened,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
++            Err(error) => return Err(error.into()),
++        };
++        let info = opened.metadata()?;
++        if !info.is_file() || info.len() != u64::from(file.metadata.bytes) { return Ok(false); }
++        let observed = match read.observe(&path, Some(opened)) {
++            Ok(current) => current,
++            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => return Ok(false),
++            Err(error) => return Err(error.into()),
++        };
++        if observed.0 != file.metadata.revision.hex() {
++            return Ok(false);
++        }
++    }
++    Ok(true)
++}
++
++#[doc(hidden)]
++pub async fn after_published(
++    root: &Path, target: &str, profile: &str, receipt: NodeId,
++    graph: &SourceStore, storage: &SourceStorageWorker,
++) -> Result<bool> {
++    let database = root.join(".wosy/client.sqlite");
++    match std::fs::symlink_metadata(&database) {
++        Ok(metadata) if metadata.is_file() => (),
++        Ok(_) => return Err("canonical Check state is not owned by its workspace".into()),
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
++        Err(error) => return Err(error.into()),
++    }
++    let mut state = SqliteSourceState::open(root, ClientSourceLimits { nodes: usize::MAX, encoded_bytes: usize::MAX })?;
++    let Some(source) = state.capture_acknowledged_source(target)? else { return Ok(false); };
++    let selection = source.selection();
++    let scope = SemanticSnapshotScope {
++        authored: selection.root, project: selection.project.clone(),
++        target: selection.target.clone(), profile: profile.to_owned(),
++    };
++    let lifetime = Duration::from_secs(12);
++    let Some(snapshot) = storage.persist_canonical_check_root(scope, receipt, lifetime).await? else {
++        return Ok(false);
++    };
++    let Some(files) = graph.installed_check_authored_files(selection, profile, snapshot)? else {
++        return Ok(false);
++    };
++    if !check_files_still_live(&files)? || !state.semantic_pin_source_is_live(&source, profile)? {
++        return Ok(false);
++    }
++    // Clean branches only move on an actual, successfully published Build.
++    // An ordinary Check may update the active dirty-worktree root.
++    let worktree = match semantic_worktree::observe(root)?.as_ref().map(semantic_worktree::WorktreeWitness::retention) {
++        None | Some(CompiledWorktree::Dirty) => CompiledWorktree::Dirty,
++        _ => CompiledWorktree::CleanDetached,
++    };
++    let Some(intents) = state.activate_semantic_build(&source, profile, snapshot, worktree)? else {
++        return Ok(false);
++    };
++    let cutoff = tokio::time::Instant::now() + lifetime;
++    for intent in intents {
++        loop {
++            if tokio::time::Instant::now() >= cutoff {
++                return Err("Check did not confirm the dirty-worktree pin before its deadline".into());
++            }
++            match graph.reflect_semantic_pin(&intent).await? {
++                SemanticPinReflection::Durable => break,
++                SemanticPinReflection::RetryAfterConflict => tokio::task::yield_now().await,
++                SemanticPinReflection::MissingSnapshot | SemanticPinReflection::Superseded => return Ok(false),
++            }
++        }
++    }
++    Ok(true)
++}
 diff --git b/crates/wosy-cli/src/semantic_pin_delivery.rs b/crates/wosy-cli/src/semantic_pin_delivery.rs
 new file mode 100644
-index 0000000..5eaf6a4
+index 0000000..2c3ef78
 --- /dev/null
 +++ b/crates/wosy-cli/src/semantic_pin_delivery.rs
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,93 @@
 +//! One installed daemon owns graph mutations. The authenticated client asks
 +//! for a human-facing pin operation; it cannot submit an arbitrary pin
 +//! intent, root digest or compiler-state replacement.
@@ -11620,8 +11977,13 @@ index 0000000..5eaf6a4
 +        Mutation::Pin { name } => {
 +            let (source, profile, snapshot) = client.capture_current_semantic_selection()?
 +                .ok_or("no active semantic SnapshotRoot to pin")?;
-+            if global.read_semantic_snapshot(snapshot)?.is_none() {
++            if !global.is_pinnable_semantic_snapshot(snapshot)? {
 +                return Err("the selected semantic SnapshotRoot is not retained by the installed daemon".into());
++            }
++            if let Some(files) = global.installed_check_authored_files(source.selection(), &profile, snapshot)? {
++                if !crate::semantic_check_owner::check_files_still_live(&files)? {
++                    return Err("no active semantic SnapshotRoot to pin: an authored Check file changed".into());
++                }
 +            }
 +            client.retain_current_named_semantic_selection(&source, &profile, snapshot, &name)?
 +                .ok_or("the current semantic SnapshotRoot changed before the pin")?
@@ -11645,10 +12007,10 @@ index 0000000..5eaf6a4
 +}
 diff --git b/crates/wosy-cli/src/semantic_worktree.rs b/crates/wosy-cli/src/semantic_worktree.rs
 new file mode 100644
-index 0000000..8a2b571
+index 0000000..c5c1c03
 --- /dev/null
 +++ b/crates/wosy-cli/src/semantic_worktree.rs
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,156 @@
 +//! Read-only version-control observations for canonical semantic retention.
 +//! Keep the witness separately from the compiled graph and SQLite generations.
 +//! A Git process never evaluates source or produces an IR or proof.
@@ -11665,6 +12027,13 @@ index 0000000..8a2b571
 +}
 +
 +impl WorktreeWitness {
++    pub(crate) fn identity(&self) -> io::Result<wosy_protocol::NodeId> {
++        let mut hash = blake3::Hasher::new_derive_key("WOSY exact Git Build worktree witness v1");
++        serde_json::to_writer(&mut hash, &(&self.repository, &self.head, &self.branch, self.changes.as_bytes(), self.dirty))
++            .map_err(io::Error::other)?;
++        Ok(wosy_protocol::NodeId(*hash.finalize().as_bytes()))
++    }
++
 +    pub(crate) fn retention(&self) -> CompiledWorktree<'_> {
 +        if self.dirty {
 +            CompiledWorktree::Dirty
@@ -11710,7 +12079,11 @@ index 0000000..8a2b571
 +pub(crate) fn observe(root: &Path) -> io::Result<Option<WorktreeWitness>> {
 +    // No repo is normal for a standalone Wosy project. A Git repository
 +    // whose ownership/status could not be inspected is a different outcome.
-+    if !root.ancestors().any(|directory| directory.join(".git").symlink_metadata().is_ok()) {
++    use std::os::unix::fs::MetadataExt;
++    let device = root.metadata()?.dev();
++    if !root.ancestors().take_while(|directory| directory.metadata().is_ok_and(|meta| meta.dev() == device))
++        .any(|directory| directory.join(".git").symlink_metadata().is_ok())
++    {
 +        return Ok(None);
 +    }
 +    let selected = PathBuf::from(response(command(root, &["rev-parse", "--show-toplevel"])?, None)?
@@ -11808,7 +12181,7 @@ index 6f302a6..715cabf 100644
                  ObservationError::Source(message) => message,
                  ObservationError::LiveRead(_) | ObservationError::Changed =>
 diff --git a/crates/wosy-cli/src/source_preparation.rs b/crates/wosy-cli/src/source_preparation.rs
-index 264d2e9..afaace4 100644
+index 264d2e9..ee19111 100644
 --- a/crates/wosy-cli/src/source_preparation.rs
 +++ b/crates/wosy-cli/src/source_preparation.rs
 @@ -117,11 +117,83 @@ fn parse_file(
@@ -12029,7 +12402,8 @@ index 264d2e9..afaace4 100644
 -                wosy_protocol::NamedSourceArtifact { identity: artifact.artifact.clone(), profile: selected.clone() }))
 +                wosy_protocol::NamedSourceArtifact { identity: artifact.artifact.clone(), profile: selected.clone(), entry: None }))
          }).collect();
-         (variants.len() > 1).then(|| (profile.clone(), variants))
+-        (variants.len() > 1).then(|| (profile.clone(), variants))
++        (!variants.is_empty()).then(|| (profile.clone(), variants))
      }).collect();
 +    let mut comptime_parameters = BTreeMap::new();
 +    for profile in cfg.targets[&target].profiles.keys() {
@@ -12378,7 +12752,7 @@ index dbdd1a0..db55b54 100644
 +    }
 +}
 diff --git a/crates/wosy-cli/src/source_state/diagnostic_report.rs b/crates/wosy-cli/src/source_state/diagnostic_report.rs
-index 07db628..c25b3c3 100644
+index 07db628..6b017c0 100644
 --- a/crates/wosy-cli/src/source_state/diagnostic_report.rs
 +++ b/crates/wosy-cli/src/source_state/diagnostic_report.rs
 @@ -20,7 +20,7 @@ use wosy_protocol::{
@@ -12470,6 +12844,15 @@ index 07db628..c25b3c3 100644
          };
          let answer = self.exchange_for_capture(&captured, deadline, open, allow_replay,
              |capture| capture.ordinary_llvm_request(version),
+@@ -562,7 +586,7 @@ impl SqliteSourceState {
+     }
+ 
+     #[cfg(target_os = "linux")]
+-    pub(super) fn semantic_pin_source_is_live(
++    pub(crate) fn semantic_pin_source_is_live(
+         &mut self, expected: &AcknowledgedSourceGeneration, profile: &str,
+     ) -> Result<bool> {
+         let deadline = diagnostic_deadline(Duration::from_secs(120))?;
 @@ -709,12 +733,20 @@ fn bind_builder_inputs(
          || blake3::hash(runtime.as_bytes()).as_bytes() != &witness.runtime_digest.0 {
          return Err("ordinary builder inputs have a different compiler/runtime identity".into());
@@ -23805,7 +24188,7 @@ index df53c57..bc5318e 100644
      Version,
 diff --git b/crates/wosy-daemon/src/canonical_check_selection.rs b/crates/wosy-daemon/src/canonical_check_selection.rs
 new file mode 100644
-index 0000000..9caebe7
+index 0000000..4304d1e
 --- /dev/null
 +++ b/crates/wosy-daemon/src/canonical_check_selection.rs
 @@ -0,0 +1,125 @@
@@ -23864,7 +24247,7 @@ index 0000000..9caebe7
 +impl SourceStorageWorker {
 +    pub async fn retain_canonical_check_selection(
 +        &self, basis: SelectionBasis, files: Vec<NodeId>, checks: Vec<NodeId>,
-+    ) -> Result<()> {
++    ) -> Result<NodeId> {
 +        let slot = self.try_slot()?;
 +        self.spawn_reserved_query(slot, None, move |worker| async move {
 +            let phases = QueryPhases::new(&worker.store, Some(&worker), None);
@@ -23894,7 +24277,7 @@ index 0000000..9caebe7
 +                            if checks.iter().all(|proof| prior_queries.contains(proof)) {
 +                                // No new root, namespace writes, or rechecking
 +                                // every proof because a command was repeated.
-+                                return Ok(None);
++                                return Ok((NodeId(previous.as_slice().try_into()?), None));
 +                            }
 +                        }
 +                    }
@@ -23919,14 +24302,14 @@ index 0000000..9caebe7
 +                        kind: Kind::SemanticCheckSelection, data, children: vec![files, checks],
 +                    })?;
 +                    if tx.get(&index)?.is_some_and(|prior| prior.as_slice() == root.0) {
-+                        return Ok(None);
++                        return Ok((root, None));
 +                    }
 +                    tx.set(&index, &root.0)?;
-+                    Ok(Some(tx))
++                    Ok((root, Some(tx)))
 +                }).await?;
-+                let Some(mut tx) = staged else { return Ok(()); };
++                let (receipt, Some(mut tx)) = staged else { return Ok(staged.0); };
 +                match tx.commit().await {
-+                    Ok(()) => return Ok(()),
++                    Ok(()) => return Ok(receipt),
 +                    Err(surrealkv::Error::TransactionWriteConflict) => continue,
 +                    Err(error) => return Err(error.into()),
 +                }
@@ -24098,10 +24481,10 @@ index 0000000..9490f58
 +}
 diff --git b/crates/wosy-daemon/src/command_snapshot.rs b/crates/wosy-daemon/src/command_snapshot.rs
 new file mode 100644
-index 0000000..cf6101c
+index 0000000..9edd66d
 --- /dev/null
 +++ b/crates/wosy-daemon/src/command_snapshot.rs
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,360 @@
 +//! Real installed phase results over one source and graph. An unrequested
 +//! phase is a distinct closed node, never a proof, a successful result or
 +//! authority to run the other compiler phase on the caller's behalf.
@@ -24139,7 +24522,10 @@ index 0000000..cf6101c
 +pub(super) fn phase_component_layout(node: &Node, source: NodeId) -> Result<Option<Vec<NodeId>>> {
 +    if node.children.first() != Some(&source) { return Err("command snapshot projection lost its source".into()); }
 +    match node.kind {
-+        Kind::SemanticCheck if node.data == ABSENT && node.children.len() == 1 => Ok(Some(Vec::new())),
++        Kind::SemanticBuild | Kind::SemanticCheck
++            if node.data == ABSENT && node.children.len() == 1 => Ok(Some(Vec::new())),
++        Kind::SemanticCheck if node.data == [ROSTER] && node.children.len() == 2 =>
++            Ok(Some(vec![node.children[1]])),
 +        Kind::SemanticBuild if node.data.first() == Some(&ROSTER) => {
 +            let rows = body(&node.data)?;
 +            if node.children.len() != rows.len() + 1 {
@@ -24157,6 +24543,7 @@ index 0000000..cf6101c
 +) -> Result<Option<Vec<Member>>> {
 +    let build = read_verified_node_with(tx, parts.build, |_| Ok(()))?;
 +    if build.kind != Kind::SemanticBuild { return Err("semantic Build snapshot has incompatible edge".into()); }
++    if build.data == ABSENT { return Ok(None); }
 +    let Some(attachments) = phase_component_layout(&build, scope.authored)? else { return Ok(None); };
 +    let check = read_verified_node_with(tx, parts.check, |_| Ok(()))?;
 +    if check.kind != Kind::SemanticCheck || check.data != ABSENT
@@ -24197,6 +24584,80 @@ index 0000000..cf6101c
 +        }
 +    }
 +    Ok(Some(values))
++}
++
++fn check_sources(
++    tx: &Transaction, scope: &SemanticSnapshotScope, source: &Node, selected: NodeId,
++) -> Result<Vec<wosy_protocol::FileEntry>> {
++    use std::collections::BTreeMap;
++    let proof = read_verified_node_with(tx, selected, |_| Ok(()))?;
++    if proof.kind != Kind::SemanticCheckSelection || proof.children.len() != 2 {
++        return Err("semantic Check must name a settled compiler selection, not a client assertion".into());
++    }
++    let basis = super::canonical_check_selection::SelectionBasis::decode(&proof.data)
++        .ok_or("missing canonical Check selection authority")?;
++    if basis.project != scope.project || basis.target != scope.target || basis.profile != scope.profile {
++        return Err("canonical Check selection belongs to a different workspace, target or profile".into());
++    }
++    let owned = source_preparation_parts(source).ok_or("Check has no admitted source structure")?;
++    let config = super::source_reconciliation::checked_published_source_header(tx, scope.authored)?;
++    let file = |id| -> Result<wosy_protocol::FileEntry> {
++        wosy_protocol::FileEntry::from_node(id, read_verified_node_with(tx, id, |_| Ok(()))?)
++            .map_err(Into::into)
++    };
++    let mut acknowledged = BTreeMap::new();
++    for &id in owned.files {
++        let observed: wosy_protocol::FileEntry = file(id)?;
++        let key = wosy_protocol::FileKey::from(&observed.metadata.source);
++        if acknowledged.insert(key, id).is_some() {
++            return Err("admitted source read has duplicate logical file names".into());
++        }
++    }
++    let retained = read_verified_node_with(tx, proof.children[0], |_| Ok(()))?;
++    if retained.kind != Kind::CheckSelectionFiles || retained.children.is_empty() {
++        return Err("semantic Check selection has no canonical authored roster".into());
++    }
++    let mut observed = BTreeMap::new();
++    for id in retained.children {
++        let file: wosy_protocol::FileEntry = file(id)?;
++        let key = wosy_protocol::FileKey::from(&file.metadata.source);
++        let owner = config.namespaces.get(&key.package).ok_or("Check coverage names a file outside its namespaces")?;
++        if file.metadata.source.project != owner.project || file.metadata.policy != config.parser.id()
++            || acknowledged.get(&key).is_some_and(|&earlier| earlier != id)
++            || observed.insert(key, file).is_some()
++        { return Err("Check file has stale, duplicate, or foreign authored provenance".into()); }
++    }
++    if !observed.contains_key(&config.entry) {
++        return Err("settled Check selection omitted the authored entry file".into());
++    }
++    Ok(observed.into_values().collect())
++}
++
++fn read_phase_check(
++    tx: &Transaction, scope: &SemanticSnapshotScope, parts: &SemanticSnapshotChildren,
++) -> Result<Option<Vec<wosy_protocol::FileEntry>>> {
++    let check = read_verified_node_with(tx, parts.check, |_| Ok(()))?;
++    if check.kind != Kind::SemanticCheck { return Err("semantic selection has no accepted Check projection".into()); }
++    if check.data != [ROSTER] { return Ok(None); }
++    let Some(attachments) = phase_component_layout(&check, scope.authored)? else { return Ok(None); };
++    let [selected] = attachments.as_slice() else { return Err("semantic Check selection edge is missing".into()); };
++    let build = read_verified_node_with(tx, parts.build, |_| Ok(()))?;
++    if build.kind != Kind::SemanticBuild || build.data != ABSENT || build.children != [scope.authored] {
++        return Err("independent Check snapshot contains a claimed Build result".into());
++    }
++    let source = read_verified_node_with(tx, scope.authored, |_| Ok(()))?;
++    let authored = source_preparation_parts(&source).ok_or("invalid semantic Check source structure")?;
++    if [authored.config, authored.executable, authored.annotation, authored.dependencies]
++        != [parts.configuration, parts.executable, parts.annotations, parts.dependencies] {
++        return Err("Check SnapshotRoot source children changed".into());
++    }
++    let terminal = read_verified_node_with(tx, parts.comptime, |_| Ok(()))?;
++    let empty = ComptimeResultRoot::identify(scope.authored, &scope.target, &scope.profile, [])?;
++    if terminal.kind != Kind::SemanticComptime || terminal.children != [scope.authored]
++        || terminal.data != empty.identity().0 {
++        return Err("untyped Check snapshot has a different comptime root".into());
++    }
++    Ok(Some(check_sources(tx, scope, &source, *selected)?))
 +}
 +
 +pub(super) struct StagedCommandSnapshot {
@@ -24280,6 +24741,58 @@ index 0000000..cf6101c
 +        Ok(Some(StagedCommandSnapshot { root, tx, lease, _source: _revision }))
 +    }
 +
++    pub(super) fn stage_authenticated_check_root(
++        &self, lease: Arc<SourceLease>, scope: SemanticSnapshotScope, receipt: NodeId,
++    ) -> Result<Option<StagedCommandSnapshot>> {
++        if scope.authored != lease.grant().root { return Ok(None); }
++        let Some(view) = self.leased_source_snapshot(lease.grant())? else { return Ok(None); };
++        if !self.ordinary_view_has_no_comptime(&view)? {
++            return Ok(None); // typed result must be supplied by the actual evaluator, never synthesized
++        }
++        drop(view);
++        let Some((mut tx, source_lease)) = self.begin_leased_source(lease.grant(), Mode::ReadWrite)? else {
++            return Ok(None);
++        };
++        let Some(marker) = tx.get_for_update(&key(SNAPSHOT_ROOTS, scope.authored))? else { return Ok(None); };
++        super::check_source_marker(scope.authored, &marker)?;
++        let (top, config) = super::source_reconciliation::checked_published_source_header_with_top(&tx, scope.authored)?;
++        let selected = BuildSourceSelection { root: scope.authored, project: scope.project.clone(), target: scope.target.clone() };
++        if !super::source_proposal::matches_source_scope(&config, &selected) || !config.profiles.contains_key(&scope.profile) {
++            return Err("canonical Check selection does not match the selected project and profile".into());
++        }
++        check_sources(&tx, &scope, &top, receipt)?;
++        let proof = Node { kind: Kind::SemanticCheck, data: vec![ROSTER], children: vec![scope.authored, receipt] };
++        let absent = Node { kind: Kind::SemanticBuild, data: ABSENT.to_vec(), children: vec![scope.authored] };
++        let terminal = ComptimeResultRoot::identify(scope.authored, &scope.target, &scope.profile, [])?;
++        let comptime = Node { kind: Kind::SemanticComptime, data: terminal.identity().0.to_vec(), children: vec![scope.authored] };
++        let mut intern = |node: Node| -> Result<NodeId> {
++            let id = Node::id(&node.encode());
++            semantic_snapshot::intern(&mut tx, id, &node)?;
++            Ok(id)
++        };
++        let (check, build, comptime) = (intern(proof)?, intern(absent)?, intern(comptime)?);
++        let parts = source_preparation_parts(&top).ok_or("invalid source cut for ordinary canonical Check")?;
++        let (root, node) = SemanticSnapshotRoot::encode(&scope, &parts, comptime, build, check)?;
++        semantic_snapshot::intern(&mut tx, root.identity(), &node)?;
++        tx.set(&key(semantic_snapshot::SEMANTIC_ROOTS, root.identity()), &root.identity().0)?;
++        self.tree.flush_wal(true)?;
++        tx.set_durability(Durability::Immediate);
++        Ok(Some(StagedCommandSnapshot { root, tx, lease, _source: source_lease }))
++    }
++
++    #[doc(hidden)]
++    pub fn installed_check_authored_files(
++        &self, scope: &BuildSourceSelection, profile: &str, id: SemanticSnapshotRoot,
++    ) -> Result<Option<Vec<wosy_protocol::FileEntry>>> {
++        let Some((tx, _read)) = self.begin_source_read(scope.root)? else { return Ok(None); };
++        let Some((actual, children)) = semantic_snapshot::semantic_catalog_row(&tx, id)? else { return Ok(None); };
++        if actual.authored != scope.root || actual.project != scope.project
++            || actual.target != scope.target || actual.profile != profile {
++            return Err("selected Check snapshot belongs to a different authored revision".into());
++        }
++        read_phase_check(&tx, &actual, &children)
++    }
++
 +    pub fn verified_installed_build_snapshot(
 +        &self, scope: &BuildSourceSelection, profile: &str, id: SemanticSnapshotRoot,
 +    ) -> Result<bool> {
@@ -24306,8 +24819,30 @@ index 0000000..cf6101c
 +            scope
 +        };
 +        let selected = BuildSourceSelection { root: phase_scope.authored, project: phase_scope.project, target: phase_scope.target };
-+        if self.verified_installed_build_snapshot(&selected, &phase_scope.profile, id)? { return Ok(true); }
++        if self.verified_installed_build_snapshot(&selected, &phase_scope.profile, id)?
++            || self.installed_check_authored_files(&selected, &phase_scope.profile, id)?.is_some() { return Ok(true); }
 +        Ok(self.read_semantic_snapshot(id)?.is_some())
++    }
++}
++
++
++impl super::SourceStorageWorker {
++    /// Attach the particular graph that the canonical Check evaluator
++    /// finished. This independently leases source and never opens any
++    /// artifact-projection, backend lowering or builder phase.
++    pub async fn persist_canonical_check_root(
++        &self, scope: SemanticSnapshotScope, receipt: NodeId, lifetime: std::time::Duration,
++    ) -> Result<Option<SemanticSnapshotRoot>> {
++        let cutoff = std::time::Instant::now().checked_add(lifetime).ok_or("invalid Check retention cutoff")?;
++        let selected = BuildSourceSelection { project: scope.project.clone(), target: scope.target.clone(), root: scope.authored };
++        let slot = self.try_slot()?;
++        let Some(lease) = self.spawn_reserved(slot, move |store| store.lease_check_source_until(selected, cutoff)).await??
++            else { return Ok(None); };
++        let lease = Arc::new(lease);
++        let slot = self.try_slot()?;
++        let Some(staged) = self.spawn_reserved(slot, move |store| store.stage_authenticated_check_root(lease, scope, receipt)).await??
++            else { return Ok(None); };
++        tokio::time::timeout_at(tokio::time::Instant::from_std(cutoff), staged.publish()).await?
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/derivation_image.rs b/crates/wosy-daemon/src/derivation_image.rs
@@ -24973,7 +25508,7 @@ index 0000000..d76072f
 +    }
 +}
 diff --git a/crates/wosy-daemon/src/lib.rs b/crates/wosy-daemon/src/lib.rs
-index 3398902..242b861 100644
+index 3398902..ecce053 100644
 --- a/crates/wosy-daemon/src/lib.rs
 +++ b/crates/wosy-daemon/src/lib.rs
 @@ -14,6 +14,7 @@ use wosy_syntax::{
@@ -25095,12 +25630,13 @@ index 3398902..242b861 100644
          };
          if good { Ok(()) } else { Err("incompatible source graph edge".into()) }
      }
-@@ -401,9 +423,22 @@ fn validate_shape(node: &Node) -> Result<()> {
+@@ -401,9 +423,23 @@ fn validate_shape(node: &Node) -> Result<()> {
          BuildDiagnosticReceipt => count == 4,
          SavedBuildDiagnostic => count == 1,
          SemanticSnapshot => wosy_protocol::SemanticSnapshotRoot::decode(node).is_some(),
 -        SemanticComptime | SemanticBuild | SemanticCheck => count == 1,
-+        SemanticComptime | SemanticCheck => count == 1,
++        SemanticComptime => count == 1,
++        SemanticCheck => matches!(count, 1 | 2),
 +        SemanticBuild => count >= 1,
          SemanticCheckPartial => count == 3,
          SemanticCheckModulePartial => count == 2,
@@ -25119,7 +25655,7 @@ index 3398902..242b861 100644
          SemanticCheckQuery => node.data.len() >= 65,
          SemanticCheckQueryWithFact => node.data.len() >= 65 && count != 0,
          SemanticCheckScalarFact => wosy_protocol::canonical_check_value::ScalarFact::decode(node).is_some(),
-@@ -442,6 +477,12 @@ enum Edge {
+@@ -442,6 +478,12 @@ enum Edge {
      SemanticSource,
      SemanticCheckDependency,
      SemanticCheckProducedValue,
@@ -25132,7 +25668,7 @@ index 3398902..242b861 100644
  }
  
  fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
-@@ -454,6 +495,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -454,6 +496,14 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Syntax)),
              _ => (Edge::Annotation, Exact(Annotations)),
          },
@@ -25147,13 +25683,15 @@ index 3398902..242b861 100644
          ExecutableFile => (Edge::Executable, Exact(Syntax)),
          AnnotationFile => (Edge::Annotation, Exact(Annotations)),
          Executables => (Edge::ProjectionEntry, Exact(ExecutableFile)),
-@@ -500,13 +549,24 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
+@@ -500,13 +550,25 @@ fn child_edge(kind: Kind, i: usize) -> (Edge, Expected) {
              1 => (Edge::Executable, Exact(Executables)),
              _ => (Edge::Dependencies, Exact(Dependencies)),
          },
 -        SemanticComptime | SemanticBuild | SemanticCheck =>
-+        SemanticComptime | SemanticCheck =>
-             (Edge::SemanticSource, Exact(SourcePreparation)),
+-            (Edge::SemanticSource, Exact(SourcePreparation)),
++        SemanticComptime => (Edge::SemanticSource, Exact(SourcePreparation)),
++        SemanticCheck if i == 0 => (Edge::SemanticSource, Exact(SourcePreparation)),
++        SemanticCheck => (Edge::ProjectionEntry, Exact(SemanticCheckSelection)),
 +        SemanticBuild if i == 0 => (Edge::SemanticSource, Exact(SourcePreparation)),
 +        SemanticBuild => (Edge::ProjectionEntry, Exact(RetainedExecutableLlvm)),
 +        SemanticCheckSelection if i == 0 => (Edge::CheckSelectionFiles, Exact(CheckSelectionFiles)),
@@ -25174,7 +25712,7 @@ index 3398902..242b861 100644
      }
  }
  
-@@ -939,6 +999,7 @@ struct ConfiguredSourceView {
+@@ -939,6 +1001,7 @@ struct ConfiguredSourceView {
  }
  
  pub struct AuthoredFile {
@@ -25182,7 +25720,7 @@ index 3398902..242b861 100644
      pub cst: CanonicalCstRoot,
      pub comments: Vec<TypedComment>,
  }
-@@ -1070,6 +1131,7 @@ impl SourceView {
+@@ -1070,6 +1133,7 @@ impl SourceView {
      pub fn authored(&self, key: &FileKey) -> Result<AuthoredFile> {
          let file = self.files.get(key).ok_or("file outside selected source root")?;
          Ok(AuthoredFile {
@@ -25190,7 +25728,7 @@ index 3398902..242b861 100644
              cst: CanonicalCstRoot::new(file_source(file)?, read_cst(&self.tx, file.authored)?),
              comments: read_comments(&self.tx, file.annotation)?,
          })
-@@ -1080,5 +1142,9 @@ mod main_flow_check_wire;
+@@ -1080,5 +1144,9 @@ mod main_flow_check_wire;
  pub use main_flow_check_wire::ActivatedMainFlow;
  
  
@@ -25546,7 +26084,7 @@ index df78df5..a89f7ac 100644
          entry: &FileKey, modules: BTreeMap<FileKey, NodeId>, mut files: BTreeMap<FileKey, FileEntry>,
          mut module_edges: BTreeMap<FileKey, Vec<NodeId>>,
 diff --git a/crates/wosy-daemon/src/retention_plan.rs b/crates/wosy-daemon/src/retention_plan.rs
-index 5c3b482..454927f 100644
+index 5c3b482..1775c74 100644
 --- a/crates/wosy-daemon/src/retention_plan.rs
 +++ b/crates/wosy-daemon/src/retention_plan.rs
 @@ -73,7 +73,7 @@ impl Drop for PreparedAllocation {
@@ -25742,7 +26280,7 @@ index 5c3b482..454927f 100644
          // Lease admission and the census cut share one short gate. Reads and
          // filesystem inspection never hold it during graph traversal.
          let (tx, active) = {
-@@ -974,9 +1106,20 @@ impl SourceStore {
+@@ -974,9 +1106,23 @@ impl SourceStore {
                  }
                  if marks.nodes.len() >= limit { return Err("source retention plan exceeded node budget".into()); }
                  let payload = reader.verified(id)?;
@@ -25753,9 +26291,12 @@ index 5c3b482..454927f 100644
 +                if let Some(attachments) = super::command_snapshot::phase_component_layout(&payload, selected.authored)? {
 +                    for &id in &attachments {
 +                        let attachment = reader.verified(id)?;
-+                        if attachment.kind != Kind::RetainedExecutableLlvm || attachment.children.len() != 3 {
-+                            return Err("invalid retained named Build attachment".into());
-+                        }
++                        let valid = match kind {
++                            Kind::SemanticBuild => attachment.kind == Kind::RetainedExecutableLlvm && attachment.children.len() == 3,
++                            Kind::SemanticCheck => attachment.kind == Kind::SemanticCheckSelection && attachment.children.len() == 2,
++                            _ => false,
++                        };
++                        if !valid { return Err("invalid retained semantic phase attachment".into()); }
 +                    }
 +                    walk(&mut reader,
 +                        attachments.into_iter().map(|node| (node, WalkOrigin::Graph(CstKindEncoding::Current))),
@@ -25764,7 +26305,7 @@ index 5c3b482..454927f 100644
                  if let Some(digest) = super::semantic_snapshot::component_payload_digest(&payload)? {
                      *marks.cas.entry(digest).or_default() |= PROTECTED;
                  }
-@@ -1030,6 +1173,17 @@ impl SourceStore {
+@@ -1030,6 +1176,17 @@ impl SourceStore {
              Ok(())
          })?;
  
@@ -25782,7 +26323,7 @@ index 5c3b482..454927f 100644
          let mut candidates = BTreeSet::new();
          for &root in &nominated {
              let candidate_owner = reader.root_owner(root)?;
-@@ -1041,11 +1195,100 @@ impl SourceStore {
+@@ -1041,11 +1198,100 @@ impl SourceStore {
              }
          }
  
@@ -25883,7 +26424,7 @@ index 5c3b482..454927f 100644
          // Independently derived Check projections share the owning source's
          // retention class, unless also referenced by a full historical root.
          rows(&tx, super::semantic_snapshot::INDEPENDENT_CHECKS, |catalog, value| {
-@@ -1125,7 +1368,7 @@ impl SourceStore {
+@@ -1125,7 +1371,7 @@ impl SourceStore {
                  _ => {}
              }
          }
@@ -30987,7 +31528,7 @@ index a7c2a89..ee68525 100644
 +    }
 +}
 diff --git a/crates/wosy-protocol/src/lib.rs b/crates/wosy-protocol/src/lib.rs
-index acc34ef..c77376c 100644
+index acc34ef..d8ed049 100644
 --- a/crates/wosy-protocol/src/lib.rs
 +++ b/crates/wosy-protocol/src/lib.rs
 @@ -7,7 +7,8 @@ use wosy_project::{ArtifactProfile, ByteSpan, PackageRelativePath, SourceIdentit
@@ -31096,8 +31637,15 @@ index acc34ef..c77376c 100644
  }
  
  #[derive(Deserialize, Serialize)]
-@@ -479,6 +539,8 @@ pub struct SourceConfig {
-     /// encodings and the incumbent profile routes byte-for-byte unchanged.
+@@ -475,10 +535,13 @@ pub struct SourceConfig {
+     pub parser: ParserPolicy,
+     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+     pub profiles: BTreeMap<String, ArtifactProfile>,
+-    /// Optional opt-in named inventory. Keep singleton legacy source
+-    /// encodings and the incumbent profile routes byte-for-byte unchanged.
++    /// Exact named artifact inventory, including a declared singleton.
++    /// Older immutable source cuts without this option remain legible,
++    /// but do not establish authority to choose a named artifact.
      #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
      pub artifact_variants: BTreeMap<String, BTreeMap<String, NamedSourceArtifact>>,
 +    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -31105,7 +31653,7 @@ index acc34ef..c77376c 100644
  }
  
  impl SourceConfig {
-@@ -512,6 +574,7 @@ mod source_envelope_tests {
+@@ -512,6 +575,7 @@ mod source_envelope_tests {
              parser: ParserPolicy { schema: NodeId(*parser), categories: vec!["WHY".into()] },
              profiles: BTreeMap::new(),
              artifact_variants: BTreeMap::new(),
@@ -31113,7 +31661,7 @@ index acc34ef..c77376c 100644
          }
      }
  
-@@ -629,3 +692,18 @@ pub mod main_flow_check;
+@@ -629,3 +693,18 @@ pub mod main_flow_check;
  pub mod canonical_check_snapshot;
  
  pub mod canonical_check_value;
