@@ -1,4 +1,4 @@
-"""Expose joint output aliases of a direct typed call in a symbolic lexical scope."""
+"""Verify exact checked call traversal without a fixed shallow frame ceiling."""
 from itertools import product
 from pathlib import Path
 import subprocess
@@ -39,7 +39,7 @@ def report(code, label, expression=None):
 with tempfile.TemporaryDirectory(prefix="dev3-ordinary-deep-shaped-") as directory:
     root=Path(directory); (root/"src").mkdir()
     count=0
-    for target, depth, shape in product(("native","wasm-wasip1"),(65,128),("integer","unit","tuple")):
+    for target, depth, shape in product(("native","wasm-wasip1"),(65,128,256,512),("integer","unit","tuple")):
         (root/"wosy.toml").write_text(manifest.format(output=target),encoding="utf-8")
         names=["stage"+chr(97+i//26)+chr(97+i%26) for i in range(depth)]
         if shape=="integer":
@@ -64,4 +64,4 @@ with tempfile.TemporaryDirectory(prefix="dev3-ordinary-deep-shaped-") as directo
             assert (proc.returncode,proc.stdout,proc.stderr)==(0,b"",b""),(
                 target,depth,shape,scope,quota,proc.returncode,proc.stderr.splitlines()[:2])
             count+=1
-print(f"{count} exact Integer, Unit and multi-result routes closed beyond 64 live authored frames")
+print(f"{count} exact Integer, Unit and multi-result routes closed through 512 live authored frames")
