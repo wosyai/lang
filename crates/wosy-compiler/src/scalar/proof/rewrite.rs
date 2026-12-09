@@ -1,7 +1,7 @@
 //! Structural, typed one-hole rewrite. The kernel first establishes the
 //! equality as a proposition; this operation only selects its occurrence.
 
-use super::{ProofLogicalBinding, ProofTypedForm, ProofTypedNode};
+use super::{PreparedProofInput, ProofLogicalBinding, ProofTypedForm, ProofTypedNode};
 use super::super::{BinaryOperator, SemanticOperation};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,7 +46,7 @@ fn fill(
 ) -> Result<ProofTypedNode, ProofRewriteFailure> {
     use ProofTypedForm as F;
     let form = match &context.form {
-        F::Read(name) if name == "_" => {
+        F::Bound(PreparedProofInput::RewriteHole) => {
             if *seen { return Err(ProofRewriteFailure::MultipleHoles); }
             *seen = true;
             if context.ty.is_some() && context.ty != replacement.ty {
@@ -76,7 +76,7 @@ fn fill(
             // their typed identities before rewriting underneath them.
             return Err(ProofRewriteFailure::UnpreparedContext);
         }
-        F::Logical(_) | F::Constant(_) | F::Read(_) => context.form.clone(),
+        F::Logical(_) | F::Constant(_) | F::Read(_) | F::Bound(_) => context.form.clone(),
     };
     Ok(ProofTypedNode { span: context.span, ty: context.ty.clone(), form })
 }
@@ -89,6 +89,7 @@ fn same_shape(left: &ProofTypedNode, right: &ProofTypedNode) -> bool {
     left.ty == right.ty && match (&left.form, &right.form) {
         (F::Constant(a), F::Constant(b)) => a == b,
         (F::Read(a), F::Read(b)) => a == b,
+        (F::Bound(a), F::Bound(b)) => a == b,
         (F::Logical(a), F::Logical(b)) => a == b,
         (F::Apply { operation: a, operands: lhs }, F::Apply { operation: b, operands: rhs }) =>
             a == b && equal_operands(lhs, rhs),
@@ -112,7 +113,8 @@ mod tests {
     fn name(value: &str, start: u32) -> ProofTypedNode {
         ProofTypedNode {
             span: ByteSpan::new(start, start + 1), ty: Some(ScalarType::U8),
-            form: ProofTypedForm::Read(value.into()),
+            form: if value == "_" { ProofTypedForm::Bound(PreparedProofInput::RewriteHole) }
+            else { ProofTypedForm::Read(value.into()) },
         }
     }
 

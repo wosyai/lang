@@ -177,6 +177,7 @@ impl PreparedProgram {
 pub struct PreparedScalarProject {
     proof_declarations: Vec<ProofDeclaration>,
     typed_proof_bindings: Vec<TypedProofForBinding>,
+    proof_regions: Vec<Vec<Option<proof::PreparedProofRegion>>>,
     semantic_modules: std::sync::OnceLock<semantic::SemanticModuleIndex>,
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
@@ -267,7 +268,7 @@ impl PreparedScalarProject {
         project: ScalarProject,
         proof_declarations: Vec<ProofDeclaration>,
     ) -> Result<Self, ScalarProjectPreparationRejection> {
-        let (validation, occurrence_typing, typed_proof_bindings) = typecheck_project_and_proofs(project, &proof_declarations);
+        let (validation, occurrence_typing, typed_proof_bindings, proof_regions) = typecheck_project_and_proofs(project, &proof_declarations);
         if !validation.diagnostics.is_empty() {
             return Err(ScalarProjectPreparationRejection::extraction_or_typing(
                 validation,
@@ -292,12 +293,38 @@ impl PreparedScalarProject {
             });
         }
         Ok(Self {
-            project, calls, proof_declarations, typed_proof_bindings,
+            project, calls, proof_declarations, typed_proof_bindings, proof_regions,
             semantic_modules: std::sync::OnceLock::new(),
         })
     }
 
-    fn semantic_modules(&self) -> &semantic::SemanticModuleIndex {
+    /// Formal slots for one prepared proof term, in its original slot order.
+    pub fn semantic_proof_inputs(
+        &self, module: &SemanticModuleId, proof_name: &str, ordinal: usize,
+    ) -> SemanticLookup<&[PreparedProofInput]> {
+        self.proof_region(module, proof_name, ordinal).map(|(_, region)| region.parameters.as_slice())
+    }
+
+    pub(super) fn proof_region(
+        &self, module: &SemanticModuleId, proof_name: &str, ordinal: usize,
+    ) -> SemanticLookup<(&ProofDeclaration, &proof::PreparedProofRegion)> {
+        let source = match self.semantic_modules().module(&self.project, module) {
+            SemanticLookup::Found(module) => &module.source,
+            SemanticLookup::Absent => return SemanticLookup::Absent,
+            SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
+            SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+        };
+        let Some((index, proof)) = self.proof_declarations.iter().enumerate()
+            .find(|(_, proof)| &proof.source == source && proof.name == proof_name)
+        else { return SemanticLookup::Absent; };
+        match self.proof_regions.get(index).and_then(|regions| regions.get(ordinal)) {
+            Some(Some(region)) => SemanticLookup::Found((proof, region)),
+            Some(None) => SemanticLookup::Unavailable,
+            None => SemanticLookup::Absent,
+        }
+    }
+
+    pub(super) fn semantic_modules(&self) -> &semantic::SemanticModuleIndex {
         self.semantic_modules.get_or_init(|| semantic::SemanticModuleIndex::new(&self.project))
     }
 

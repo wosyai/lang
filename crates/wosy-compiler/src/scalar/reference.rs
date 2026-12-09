@@ -10518,6 +10518,30 @@ pub(super) fn test_function_call_sites(
     .expect("test callable without call declarations")
 }
 
+/// Resolve analysis-only expression regions through the ordinary typed
+/// structural walk, without inserting them into executable module items.
+pub(super) struct ProofRegionResolver<'a> {
+    declarations: CallDeclarationIndex<'a>,
+}
+
+impl<'a> ProofRegionResolver<'a> {
+    pub(super) fn new(modules: &'a [ScalarModule]) -> Self {
+        let views: Vec<_> = modules.iter().map(CallResolutionModule::module).collect();
+        Self { declarations: CallDeclarationIndex::new(&views) }
+    }
+
+    pub(super) fn prepare(
+        &self, source: &SourceIdentity, span: ByteSpan, signature: &ScalarType,
+        names: &[String], name_spans: &[ByteSpan], body: &ScalarBlock,
+        occurrence: &mut PreparationOccurrenceTyping,
+    ) -> Result<FunctionCallSites, ReferenceAnalysisError> {
+        walk_callable_source(
+            source, span, signature, names, name_spans, body, &[], &self.declarations, &HashMap::new(),
+            true, occurrence, &BTreeMap::new(), &BTreeMap::new(), Vec::new(),
+        )
+    }
+}
+
 fn resolve_function_call_sites(
     source: &SourceIdentity,
     function: &ScalarFunction,

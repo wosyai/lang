@@ -28,14 +28,16 @@ pub enum SemanticQuery {
 pub enum SemanticLexicalRoot {
     Callable(SemanticTemplateId),
     ModuleInitialization(SemanticModuleId),
+    ProofTerm { module: SemanticModuleId, proof: String, ordinal: usize },
 }
 
-/// A selector for a live executable scope. Its relative positions are not
+/// A selector for a live executable or check-only scope. Its relative positions are not
 /// part of the persistent identity of occurrences within that scope.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum SemanticExecutionAddress {
     Callable(SemanticTemplateId),
     ModuleInitialization(SemanticModuleId),
+    ProofTerm { module: SemanticModuleId, proof: String, ordinal: usize },
     Closure { root: SemanticLexicalRoot, path: Vec<SemanticClosureSite> },
 }
 
@@ -232,6 +234,12 @@ enum Execution<'a> {
     Body(SemanticBody<'a>),
     Initialization(SemanticInitialization<'a>),
     Closure(SemanticClosure<'a>),
+    ProofTerm {
+        body: &'a reference::FunctionCallSites,
+        source: &'a SourceIdentity,
+        symbols: &'a SemanticModuleIndex,
+        project: &'a ScalarProject,
+    },
 }
 
 fn execution<'a>(
@@ -241,6 +249,11 @@ fn execution<'a>(
     match subject {
         Address::Callable(template) => template_body(prepared, template).map(Execution::Body),
         Address::ModuleInitialization(module) => prepared.semantic_initialization(module).result.map(Execution::Initialization),
+        Address::ProofTerm { module, proof, ordinal } => prepared.proof_region(module, proof, *ordinal)
+            .map(|(declaration, region)| Execution::ProofTerm {
+                body: &region.calls, source: &declaration.source,
+                symbols: prepared.semantic_modules(), project: prepared.project(),
+            }),
         Address::Closure { root, path } => {
             let Some((first, rest)) = path.split_first() else { return SemanticLookup::Absent; };
             let mut result = match root {
@@ -248,6 +261,8 @@ fn execution<'a>(
                     .bind(|body| body.closure(*first)),
                 SemanticLexicalRoot::ModuleInitialization(module) => prepared.semantic_initialization(module)
                     .result.bind(|body| body.closure(*first)),
+                SemanticLexicalRoot::ProofTerm { module, proof, ordinal } => prepared.proof_region(module, proof, *ordinal)
+                    .bind(|(_, region)| lexical::callable_closure(&region.calls, prepared.semantic_modules(), prepared.project(), *first)),
             };
             for site in rest {
                 result = result.bind(|closure| closure.closure(*site));
@@ -263,6 +278,7 @@ impl<'a> Execution<'a> {
             Self::Body(body) => (&body.prepared.structure, &body.prepared.occurrences),
             Self::Initialization(init) => (&init.topology.structure, &init.topology.occurrences),
             Self::Closure(closure) => (&closure.body.structure, &closure.body.occurrences),
+            Self::ProofTerm { body, .. } => (&body.structure, &body.occurrences),
         }
     }
 
@@ -271,6 +287,7 @@ impl<'a> Execution<'a> {
             Self::Body(body) => body.invocation(ordinal),
             Self::Initialization(init) => init.invocation(ordinal),
             Self::Closure(closure) => invocation::callable(closure.body, closure.symbols, closure.project, ordinal),
+            Self::ProofTerm { body, symbols, project, .. } => invocation::callable(body, symbols, project, ordinal),
         }
     }
 
@@ -279,6 +296,7 @@ impl<'a> Execution<'a> {
             Self::Body(body) => body.projection(ordinal),
             Self::Initialization(init) => init.projection(ordinal),
             Self::Closure(closure) => projection::callable(closure.body, closure.symbols, closure.project, ordinal),
+            Self::ProofTerm { body, symbols, project, .. } => projection::callable(body, symbols, project, ordinal),
         }
     }
 
@@ -287,6 +305,7 @@ impl<'a> Execution<'a> {
             Self::Body(body) => storage::callable(body.prepared, body.symbols, ordinal),
             Self::Initialization(init) => storage::initialization(init, ordinal),
             Self::Closure(closure) => storage::callable(closure.body, closure.symbols, ordinal),
+            Self::ProofTerm { body, symbols, .. } => storage::callable(body, symbols, ordinal),
         }
     }
 
@@ -301,6 +320,11 @@ impl<'a> Execution<'a> {
                 );
                 closure.symbols.resolve_bound_type(closure.project, ty?, &closure.body.boundary.generics)
             }
+            Self::ProofTerm { body, symbols, project, .. } => {
+                let row = body.occurrences.get(ordinal)?;
+                let (_, ty) = checked_occurrence_type(&body.structure, row.role, reference::OccurrenceOrdinal(ordinal));
+                symbols.resolved_type(project, ty?)
+            }
         }
     }
 
@@ -309,6 +333,7 @@ impl<'a> Execution<'a> {
             Self::Body(body) => body.flow(),
             Self::Initialization(init) => init.flow(),
             Self::Closure(closure) => closure.flow(),
+            Self::ProofTerm { body, .. } => callable_flow(body),
         }
     }
 
@@ -334,6 +359,9 @@ fn capture_fact(
     let first = match outer {
         SemanticLexicalRoot::Callable(template) => SemanticExecutionAddress::Callable(template.clone()),
         SemanticLexicalRoot::ModuleInitialization(module) => SemanticExecutionAddress::ModuleInitialization(module.clone()),
+        SemanticLexicalRoot::ProofTerm { module, proof, ordinal } => SemanticExecutionAddress::ProofTerm {
+            module: module.clone(), proof: proof.clone(), ordinal: *ordinal,
+        },
     };
     let mut value = execution(prepared, &first);
     let mut owners = Vec::with_capacity(path.len());
@@ -348,6 +376,7 @@ fn capture_fact(
             Execution::Body(body) => body.closure(*site),
             Execution::Initialization(init) => init.closure(*site),
             Execution::Closure(closure) => closure.closure(*site),
+            Execution::ProofTerm { body, symbols, project, .. } => lexical::callable_closure(body, symbols, project, *site),
         }.map(Execution::Closure);
         owners.push(owner);
     }
@@ -373,6 +402,9 @@ fn capture_fact(
         let (slot, binders): (_, &[ScalarGenericParameter]) = match owner {
             Execution::Body(body) if &binding.source == body.provenance => (
                 storage::lexical_slot(body.prepared, binding), &body.prepared.boundary.generics,
+            ),
+            Execution::ProofTerm { body, source, .. } if &binding.source == *source => (
+                storage::lexical_slot(body, binding), &body.boundary.generics,
             ),
             Execution::Closure(parent) => (
                 storage::lexical_slot(parent.body, binding), &parent.body.boundary.generics,

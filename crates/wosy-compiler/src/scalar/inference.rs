@@ -144,6 +144,14 @@ impl PreparationOccurrenceTyping {
             .remove(&std::ptr::from_ref(expression))
     }
 
+    pub(super) fn expression_type(&self, expression: &ScalarExpression) -> Option<ScalarType> {
+        self.expressions.get(&std::ptr::from_ref(expression)).map(|checked| checked.ty.clone())
+    }
+
+    pub(super) fn place_type(&self, place: &ScalarPlace) -> Option<ScalarType> {
+        self.places.get(&std::ptr::from_ref(place)).cloned()
+    }
+
     pub(super) fn take_expression_type(
         &mut self,
         expression: &ScalarExpression,

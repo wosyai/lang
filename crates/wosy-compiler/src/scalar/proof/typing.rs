@@ -9,13 +9,28 @@ use wosy_syntax::WosyLanguage;
 use super::*;
 use super::super::{
     derive_expression, derive_type, expect_module_type, expression_type_in_module_expected,
+    reference, ScalarBlock, ScalarBlockItem, ScalarOutput, ScalarOutputSequence, ScalarOutputValue,
     is_integer_type, validate_module_type, BinaryOperator, ScalarAssignmentOwners, ScalarDeclarationEnvironment, ScalarExpression,
     ScalarInferenceBuilder, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, ScalarPlace, scalar_place_target_span, span_of,
 };
 use super::super::inference::PreparationOccurrenceTyping;
 use super::super::resolution::{resolve_expression_types_project, resolve_type_in_project};
 
-type Scope = BTreeMap<String, ScalarType>;
+#[derive(Clone, Default)]
+struct Scope {
+    types: BTreeMap<String, ScalarType>,
+    parameters: BTreeMap<String, PreparedProofInput>,
+}
+impl Scope {
+    fn insert(&mut self, name: String, ty: ScalarType, parameter: PreparedProofInput) {
+        self.parameters.insert(name.clone(), parameter);
+        self.types.insert(name, ty);
+    }
+    fn extend(&mut self, names: &[String], types: &[ScalarType], positions: impl Fn(usize) -> PreparedProofInput) {
+        for (index, (name, ty)) in names.iter().zip(types).enumerate() { self.insert(name.clone(), ty.clone(), positions(index)); }
+    }
+}
+
 type ProofNamespace = HashMap<(SourceIdentity, String), Vec<ScalarType>>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,6 +89,7 @@ pub enum ProofLogicalBinding {
     Entry { expression: usize },
     Existential {
         name: String,
+        binder: ByteSpan,
         ty: ScalarType,
         domain: Option<usize>,
         predicate: usize,
@@ -91,6 +107,7 @@ pub struct ProofTypedNode {
 pub enum ProofTypedForm {
     Constant(SemanticConstant),
     Read(String),
+    Bound(PreparedProofInput),
     Logical(ProofLogicalBinding),
     Apply { operation: SemanticOperation, operands: Vec<ProofTypedNode> },
     Index { array: Box<ProofTypedNode>, index: Box<ProofTypedNode> },
@@ -101,20 +118,25 @@ pub enum ProofTypedForm {
     Structured(ScalarExpression),
 }
 
+fn scoped_read(scope: &Scope, name: &str) -> ProofTypedForm {
+    scope.parameters.get(name).map(|binding| ProofTypedForm::Bound(binding.clone()))
+        .unwrap_or_else(|| ProofTypedForm::Read(name.into()))
+}
+
 fn projected_place(
-    place: &ScalarPlace, occurrence: &mut PreparationOccurrenceTyping,
-    special: &HashMap<String, ProofLogicalBinding>, base: u32,
+    place: &ScalarPlace, occurrence: &PreparationOccurrenceTyping,
+    scope: &Scope, special: &HashMap<String, ProofLogicalBinding>, base: u32,
 ) -> Option<ProofTypedNode> {
-    let ty = occurrence.take_place_type(place);
+    let ty = occurrence.place_type(place);
     let span = shifted(scalar_place_target_span(place), base);
     let form = match place {
-        ScalarPlace::Name { name, .. } => ProofTypedForm::Read(name.clone()),
+        ScalarPlace::Name { name, .. } => scoped_read(scope, name),
         ScalarPlace::Dereference { pointer, raw_explicit, .. } => ProofTypedForm::Dereference {
-            pointer: Box::new(form_for(pointer, occurrence, special, base)), raw_explicit: *raw_explicit,
+            pointer: Box::new(form_for(pointer, occurrence, scope, special, base)), raw_explicit: *raw_explicit,
         },
         ScalarPlace::Index { base: array, index, .. } => ProofTypedForm::Index {
-            array: Box::new(projected_place(array, occurrence, special, base)?),
-            index: Box::new(form_for(index, occurrence, special, base)),
+            array: Box::new(projected_place(array, occurrence, scope, special, base)?),
+            index: Box::new(form_for(index, occurrence, scope, special, base)),
         },
         _ => return None,
     };
@@ -123,11 +145,12 @@ fn projected_place(
 
 fn form_for(
     expression: &ScalarExpression,
-    occurrence: &mut PreparationOccurrenceTyping,
+    occurrence: &PreparationOccurrenceTyping,
+    scope: &Scope,
     special: &HashMap<String, ProofLogicalBinding>,
     base: u32,
 ) -> ProofTypedNode {
-    let ty = occurrence.take_expression_type(expression);
+    let ty = occurrence.expression_type(expression);
     let span = shifted(span_of(expression), base);
     let form = if let Some(constant) = SemanticConstant::from_expression(expression) {
         ProofTypedForm::Constant(constant)
@@ -135,24 +158,24 @@ fn form_for(
         match expression {
             ScalarExpression::Name { name, .. } => {
                 special.get(name).map(|term| ProofTypedForm::Logical(term.clone()))
-                    .unwrap_or_else(|| ProofTypedForm::Read(name.clone()))
+                    .unwrap_or_else(|| scoped_read(scope, name))
             }
-            ScalarExpression::IndexedRead { place, .. } | ScalarExpression::Dereference { place, .. } => projected_place(place, occurrence, special, base)
+            ScalarExpression::IndexedRead { place, .. } | ScalarExpression::Dereference { place, .. } => projected_place(place, occurrence, scope, special, base)
                 .map(|node| node.form).unwrap_or_else(|| ProofTypedForm::Structured(expression.clone())),
             ScalarExpression::Unary { operand, .. } => ProofTypedForm::Apply {
                 operation: SemanticOperation::expression(expression),
-                operands: vec![form_for(operand, occurrence, special, base)],
+                operands: vec![form_for(operand, occurrence, scope, special, base)],
             },
             ScalarExpression::Binary { left, right, .. } => ProofTypedForm::Apply {
                 operation: SemanticOperation::expression(expression),
-                operands: [left, right].into_iter().map(|child| form_for(child, occurrence, special, base)).collect(),
+                operands: [left, right].into_iter().map(|child| form_for(child, occurrence, scope, special, base)).collect(),
             },
             ScalarExpression::Call { receiver: Some(receiver), name, type_arguments, arguments, .. } if receiver == "core" => {
                 if let Some(operation) = CoreOperationId::from_name(name) {
                     ProofTypedForm::Core {
                         operation,
                         type_arguments: type_arguments.iter().map(|argument| argument.ty.clone()).collect(),
-                        operands: arguments.iter().map(|child| form_for(child, occurrence, special, base)).collect(),
+                        operands: arguments.iter().map(|child| form_for(child, occurrence, scope, special, base)).collect(),
                     }
                 } else {
                     ProofTypedForm::Structured(expression.clone())
@@ -170,6 +193,8 @@ struct Checker<'p> {
     declarations: &'p ScalarDeclarationEnvironment,
     overloads: ScalarTypingView<'p>,
     proof_signatures: &'p ProofNamespace,
+    region_resolver: &'p reference::ProofRegionResolver<'p>,
+    regions: Vec<Option<PreparedProofRegion>>,
     owners: ScalarAssignmentOwners,
     diagnostics: Vec<Diagnostic>,
     terms: Vec<PreparedProofTermType>,
@@ -182,10 +207,9 @@ pub(super) fn check(
     bindings: &mut [TypedProofForBinding],
     declarations: &ScalarDeclarationEnvironment,
     overloads: &ScalarOverloadEnvironment,
-) -> Vec<Diagnostic> {
-    if proofs.is_empty() {
-        return Vec::new();
-    }
+) -> (Vec<Diagnostic>, Vec<Vec<Option<PreparedProofRegion>>>) {
+    if proofs.is_empty() { return (Vec::new(), Vec::new()); }
+    let region_resolver = reference::ProofRegionResolver::new(&project.modules);
     let modules: Vec<_> = project.modules.iter().map(|module| ScalarModuleTyping {
         source: &module.source,
         members: &module.members,
@@ -199,6 +223,7 @@ pub(super) fn check(
         .map(|(proof, binding)| ((proof.source.clone(), proof.name.clone()), binding.inputs.clone()))
         .collect();
     let mut diagnostics = Vec::new();
+    let mut regions = Vec::new();
     for (proof, binding) in proofs.iter().zip(bindings) {
         let Some((module, owner)) = project.modules.iter().enumerate().find(|(_, module)| module.source == proof.source)
         else { continue };
@@ -208,15 +233,17 @@ pub(super) fn check(
             declarations,
             overloads: overloads.typing(module),
             proof_signatures: &proof_signatures,
+            region_resolver: &region_resolver,
+            regions: Vec::new(),
             owners: ScalarAssignmentOwners::new(&[]),
             diagnostics: Vec::new(),
             terms: Vec::new(),
             uses: Vec::new(),
         };
         let mut entry = module_scope(owner);
-        entry.extend(proof.inputs.iter().cloned().zip(binding.inputs.iter().cloned()));
+        entry.extend(&proof.inputs, &binding.inputs, PreparedProofInput::CallInput);
         let mut exit = entry.clone();
-        exit.extend(proof.outputs.iter().cloned().zip(binding.outputs.iter().cloned()));
+        exit.extend(&proof.outputs, &binding.outputs, PreparedProofInput::CallOutput);
         let applicability = proof.where_condition.as_ref().map(|condition| {
             check.expression(condition, &entry, &entry, Some(&ScalarType::Bool));
             check.last_term()
@@ -228,10 +255,10 @@ pub(super) fn check(
             }
             check.last_term()
         }).collect();
-        let universal_domains = proof.quantified.iter().map(|variable| {
+        let universal_domains = proof.quantified.iter().enumerate().map(|(index, variable)| {
             let ty = check.binding_type(&variable.syntax_type.syntax(), variable.syntax_type.span().start);
-            entry.insert(variable.name.clone(), ty.clone());
-            exit.insert(variable.name.clone(), ty.clone());
+            entry.insert(variable.name.clone(), ty.clone(), PreparedProofInput::Universal(index));
+            exit.insert(variable.name.clone(), ty.clone(), PreparedProofInput::Universal(index));
             binding.quantified.push(ty);
             variable.where_condition.as_ref().map(|condition| {
                 check.expression(condition, &exit, &entry, Some(&ScalarType::Bool));
@@ -248,8 +275,9 @@ pub(super) fn check(
         binding.terms = check.terms;
         binding.uses = check.uses;
         diagnostics.extend(check.diagnostics);
+        regions.push(check.regions);
     }
-    diagnostics
+    (diagnostics, regions)
 }
 
 fn existential_type(goal: &ProofFormattedNode, checker: &mut Checker<'_>) -> Option<ScalarType> {
@@ -284,7 +312,7 @@ fn module_scope(module: &ScalarModule) -> Scope {
             _ => {}
         }
     }
-    scope
+    Scope { types: scope, parameters: BTreeMap::new() }
 }
 
 fn shifted(span: ByteSpan, base: u32) -> ByteSpan {
@@ -341,24 +369,59 @@ impl Checker<'_> {
         let projected = CstNode::new_root(green.finish());
         let mut expression = derive_expression(&projected);
         resolve_expression_types_project(&mut expression, self.declarations, self.module, &[]);
+        let raw_span = byte_span(&projected);
+        let mut body = ScalarBlock {
+            items: vec![ScalarBlockItem::Expression(expression)],
+            terminated_items: vec![false],
+            final_output_values: Vec::new(), span: raw_span, unsafe_context: false,
+        };
+        let ScalarBlockItem::Expression(expression) = &body.items[0] else { unreachable!() };
         let module = &self.modules[self.module];
         let mut local_diagnostics = Vec::new();
         let mut inferred = ScalarInferenceBuilder::for_validation(&self.owners);
-        let names: BTreeSet<_> = scope.keys().cloned().collect();
-        let folded: BTreeMap<_, _> = scope.keys()
+        let names: BTreeSet<_> = scope.types.keys().cloned().collect();
+        let folded: BTreeMap<_, _> = scope.types.keys()
             .map(|key| (key.to_ascii_lowercase(), (key.clone(), ByteSpan::new(0, 0))))
             .collect();
         let ty = expression_type_in_module_expected(
-            &expression, expected, &scope, &names, &folded, module,
+            expression, expected, &scope.types, &names, &folded, module,
             self.modules, &mut local_diagnostics, false, &self.overloads, &mut inferred,
         );
         if let Some(expected) = expected {
             expect_module_type(module, expected, &ty, byte_span(&projected), &mut local_diagnostics);
         }
+        let can_prepare = local_diagnostics.is_empty() && ty != ScalarType::Error;
         shift_diagnostics(&mut local_diagnostics, module.source, base + byte_span(cursor).start);
         self.diagnostics.extend(local_diagnostics);
         let (_, mut checked) = inferred.finish();
-        let mut graph = form_for(&expression, &mut checked, &special, base + byte_span(cursor).start);
+        let mut graph = form_for(expression, &checked, &scope, &special, base + byte_span(cursor).start);
+        // Keep the expression in its original Vec allocation: occurrence
+        // typing is keyed to these very prepared AST occurrences.
+        body.final_output_values.push(ScalarOutputValue { position: 0, ty: ty.clone(), span: raw_span, value: expression.clone() });
+        let span = shifted(byte_span(cursor), base);
+        let region = if can_prepare {
+            let parameters: Vec<_> = scope.parameters.keys().cloned().collect();
+            let signature = ScalarType::Callable {
+                parameters: parameters.iter().map(|name| scope.types[name].clone()).collect(),
+                outputs: ScalarOutputSequence {
+                    outputs: vec![ScalarOutput { ty: ty.clone(), span: raw_span }], span: raw_span,
+                },
+            };
+            // These are internal formal slots, never source provenance.
+            let name_spans: Vec<_> = (0..parameters.len()).map(|i| {
+                let key = u32::MAX - u32::try_from(i).expect("source offsets fit in u32");
+                ByteSpan::new(key, key)
+            }).collect();
+            match self.region_resolver.prepare(module.source, span, &signature, &parameters, &name_spans, &body, &mut checked) {
+                Ok(calls) => Some(PreparedProofRegion { parameters: scope.parameters.into_values().collect(), calls }),
+                Err(error) => {
+                    let detail = error.diagnostic().message;
+                    self.reject(span, &detail);
+                    None
+                }
+            }
+        } else { None };
+        self.regions.push(region);
         graph.ty = Some(ty.clone());
         let operand = match &graph.form {
             ProofTypedForm::Apply { operation: SemanticOperation::Binary(BinaryOperator::Equal), operands } => {
@@ -382,8 +445,8 @@ impl Checker<'_> {
             // Keeping length preserves offsets of ordinary neighboring terms.
             let bytes: u32 = node.text_range().len().into();
             let name = format!("\0{:0width$}", special.len(), width = (bytes as usize).saturating_sub(1));
-            special.insert(name.clone(), logical);
-            scope.insert(name.clone(), ty);
+            special.insert(name.clone(), logical.clone());
+            scope.insert(name.clone(), ty, PreparedProofInput::Logical(logical));
             builder.token(WosyLanguage::kind_to_raw(SyntaxKind::Identifier), &name);
             return;
         }
@@ -405,8 +468,10 @@ impl Checker<'_> {
             let ty = self.binding_type(&child(node, SyntaxKind::TypeSpec), base);
             let mut local = scope.clone();
             let mut local_entry = entry.clone();
-            local.insert(name.clone(), ty.clone());
-            local_entry.insert(name.clone(), ty.clone());
+            let binder = shifted(byte_span(node), base);
+            let selected = PreparedProofInput::Existential(binder);
+            local.insert(name.clone(), ty.clone(), selected.clone());
+            local_entry.insert(name.clone(), ty.clone(), selected);
             let mut expressions: Vec<_> = node.children().filter(|child| child.kind() == SyntaxKind::Expression)
                 .map(|expression| {
                     self.expression_cursor(&expression, base, &local, &local_entry, Some(&ScalarType::Bool));
@@ -414,7 +479,7 @@ impl Checker<'_> {
                 }).collect();
             let predicate = expressions.pop().expect("existential predicate");
             return Some((ScalarType::Bool, ProofLogicalBinding::Existential {
-                name, ty, domain: expressions.pop(), predicate,
+                name, binder, ty, domain: expressions.pop(), predicate,
             }));
         }
         if node.kind() == SyntaxKind::Call {
@@ -502,7 +567,7 @@ impl Checker<'_> {
                         continue;
                     };
                     let mut local = scope.clone();
-                    local.insert("_".into(), hole_type);
+                    local.insert("_".into(), hole_type, PreparedProofInput::RewriteHole);
                     self.expression(context, &local, entry, Some(&ScalarType::Bool));
                     PreparedProofRule::Rewrite { equality: equation, context: self.last_term() }
                 }
@@ -541,7 +606,7 @@ impl Checker<'_> {
                             continue;
                         }
                         let mut local = scope.clone();
-                        local.extend(arm.parameters.iter().cloned().zip(variant.payload.iter().cloned()));
+                        local.extend(&arm.parameters, &variant.payload, |position| PreparedProofInput::MatchPayload { arm: arm.span, position });
                         normalized_arms.push(PreparedProofArm {
                             tag: variant.tag,
                             parameters: arm.parameters.clone(),

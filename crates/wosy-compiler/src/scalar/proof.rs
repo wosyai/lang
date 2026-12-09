@@ -1,5 +1,8 @@
 // Proofs are analysis-only; a declaration is never an executable item or an initializer.
 mod typing;
+mod region;
+pub(super) use region::PreparedProofRegion;
+pub use region::PreparedProofInput;
 mod verify;
 mod domain;
 mod rewrite;
@@ -315,7 +318,7 @@ pub(super) fn resolve_headers(
     proofs: &[ProofDeclaration],
     environment: &super::ScalarDeclarationEnvironment,
     overloads: &super::ScalarOverloadEnvironment,
-) -> Result<Vec<TypedProofForBinding>, Vec<Diagnostic>> {
+) -> Result<(Vec<TypedProofForBinding>, Vec<Vec<Option<PreparedProofRegion>>>), Vec<Diagnostic>> {
     let mut seen_proofs = HashSet::new();
     let mut errors = Vec::new();
     let mut resolved = Vec::new();
@@ -360,10 +363,9 @@ pub(super) fn resolve_headers(
             quantified: Vec::new(), terms: Vec::new(), uses: Vec::new(), plan: None,
         });
     }
-    if errors.is_empty() {
-        errors.extend(typing::check(project, proofs, &mut resolved, environment, overloads));
-    }
-    if errors.is_empty() { Ok(resolved) } else { Err(errors) }
+    if !errors.is_empty() { return Err(errors); }
+    let (errors, regions) = typing::check(project, proofs, &mut resolved, environment, overloads);
+    if errors.is_empty() { Ok((resolved, regions)) } else { Err(errors) }
 }
 
 #[cfg(test)]
@@ -430,10 +432,45 @@ proof uses_it for echo(input) -> (output) ensures (true) {
         let ProofTypedForm::Logical(ProofLogicalBinding::Entry { expression }) = &operands[1].form else {
             panic!("old was not lowered to an entry observation")
         };
-        assert!(matches!(typed[0].terms[*expression].graph.form, ProofTypedForm::Read(ref name) if name == "input"));
+        assert!(matches!(typed[0].terms[*expression].graph.form, ProofTypedForm::Bound(PreparedProofInput::CallInput(0))));
         assert_eq!(typed[1].uses.len(), 1);
         assert_eq!(typed[1].uses[0].proof_name, "impossible");
         assert_eq!(prepared.project().modules[0].items.len(), 1);
+    }
+
+    #[test]
+    fn terms_use_the_same_semantic_call_and_storage_queries_without_executable_items() {
+        use crate::{SemanticBodyId, SemanticExecutionAddress, SemanticFact, SemanticLookup, SemanticQuery};
+        let prepared = prepare_text(r#"%%start
+bool(u8) within = fn(value) { value < 10 };
+u8(u8) echo = fn(value) { value };
+proof restricted for echo(input) -> (out) where (within(input))
+    ensures (within(out) && out == core.old(input)) {}
+%%end"#).unwrap();
+        let proof = &prepared.proof_declarations()[0];
+        let plan = prepared.typed_proof_bindings()[0].plan.as_ref().unwrap();
+        let module: crate::SemanticModuleId = (&proof.source).into();
+        let condition = plan.applicability.unwrap();
+        let root = SemanticExecutionAddress::ProofTerm {
+            module: module.clone(), proof: proof.name.clone(), ordinal: condition,
+        };
+        assert!(matches!(prepared.semantic_proof_inputs(&module, &proof.name, condition),
+            SemanticLookup::Found([PreparedProofInput::CallInput(0)])));
+        let mut query = prepared.semantic_queries();
+        let graph = query.read(SemanticQuery::Flow(root.clone()));
+        assert!(matches!(graph, SemanticLookup::Found(SemanticFact::Flow(_))));
+        let invoked = (0..8).filter_map(|ordinal| match query.read(SemanticQuery::Invocation {
+            root: root.clone(), ordinal,
+        }) {
+            SemanticLookup::Found(SemanticFact::Invocation(row)) => Some(row.target),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(matches!(&invoked[..], [crate::SemanticInvocationTarget::Instance(target)]
+            if target.template.function.name == "within"), "{invoked:?}");
+        assert!(matches!(prepared.semantic_ordinary_body(&SemanticBodyId {
+            module, name: proof.name.clone(),
+        }).result, SemanticLookup::Absent));
+        assert_eq!(prepared.project().modules[0].items.len(), 2);
     }
 
     #[test]
