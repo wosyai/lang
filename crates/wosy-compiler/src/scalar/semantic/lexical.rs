@@ -11,7 +11,7 @@ pub enum SemanticClosureSite {
 pub struct SemanticClosure<'a> {
     pub site: SemanticClosureSite,
     pub provenance: ByteSpan,
-    body: &'a reference::FunctionCallSites,
+    pub(super) body: &'a reference::FunctionCallSites,
     symbols: &'a SemanticModuleIndex,
 }
 

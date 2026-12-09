@@ -1,0 +1,56 @@
+# Semantic Prepare data
+
+`PreparedScalarProject` owns the resolved project and the typed occurrence
+records used by its existing lowering. Its semantic views expose ordered
+regions, operations (including constants), typed invocation, local/storage
+selection, projections, closure captures and module initialization from those
+records without calling Check, Build or LLVM. Graph edges distinguish branch
+conditions; a multi-destination assignment snapshots previous values only
+after evaluating its right-hand sides and freezing its destinations.
+
+## Addresses, revision events, and provenance
+
+Module addresses include the project, resolved package instance and module path.
+Callable templates use their nominal declaration and normalized signature;
+concrete instances include type arguments in binder order. Occurrence ordinals,
+local slots and closure sites returned by a view are **snapshot-relative**.
+Snapshots associate them with a producer-owned graph revision event, which
+must not be derived from a file-content hash. Even a later revision that
+restores identical bytes is a different event. Moving text can retain an
+identity when the typed structure establishes exact correspondence; a
+structural edit with ambiguous correspondence invalidates that correspondence.
+Current source locations remain available for diagnostic provenance.
+
+## Reads and independence
+
+A query session borrows exactly one Prepare snapshot. It records the values
+actually observed. A failed namespace binding does not record a member read
+inside that namespace. A direct resolved invocation records the candidate
+set as well as the selection, so introducing a competing candidate is
+observable even when the original signature is unedited. Target layout and
+nominal definition are separate facts. `Absent` differs from `Unavailable`:
+an unavailable comparison is never evidence that a result can be reused.
+
+Portable receipts are versioned and carry no source locations. Snapshot-relative
+query positions are not portable occurrence identities. A consumer attaching a
+result to a source occurrence must also authenticate its surviving identity;
+equal result bytes are not proof that two sites are the same. The Base does
+not persist results or implement proof, ownership, or cache policy, and its
+facts are not those analyses' verdicts. Borrowed source information is never
+serialized as a substitute for a semantic receipt.
+
+## Cost model
+
+Prepare adds indexed symbol/declaration coordinates and sparse metadata for
+facts such as literal payloads, nominal fields and explicit type arguments.
+A new query session does not copy the prepared trees. Reading a callable view
+streams already ordered occurrence rows; graph or shape materialization is
+on demand. Cross-revision matching borrows both live preparations and
+does not retain a second tree or allocate an ID per unobserved occurrence.
+Continuity falls back conservatively to a fresh identity where evidence is
+insufficient; it does not run the compiler on another source tree.
+
+The narrowly focused compiler tests cover positive/negative reads, layout
+independence on Native64/WASI, assignment phases, short-circuit execution
+edges, distinct closure captures, overload identity and candidate insertion,
+and lineage under text movement or ambiguous edits.

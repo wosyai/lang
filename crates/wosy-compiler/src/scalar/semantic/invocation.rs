@@ -96,8 +96,8 @@ fn describe_callable(
     let binders = &body.boundary.generics;
     let read = || {
         let signature = signature(index, project, body.checked_call_signatures.get(&key)?, binders)?;
-        let target = body.call_occurrences.iter().find(|call| call.ordinal == key)
-            .map(|call| &body.sites[call.site].target)
+        let target = body.call_occurrences.binary_search_by_key(&key.0, |call| call.ordinal.0).ok()
+            .map(|position| &body.sites[body.call_occurrences[position].site].target)
             .or_else(|| body.allocation_length_call_targets.get(&key));
         let target = match target {
             Some(ResolvedCallTarget::Core(core)) => SemanticInvocationTarget::Core(*core),
