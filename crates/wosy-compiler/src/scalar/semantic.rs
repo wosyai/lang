@@ -687,6 +687,7 @@ fn checked_occurrence_type(
 /// may refer to the same producer more than once; it is not reevaluation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SemanticAssignment {
+    pub compound: Option<BinaryOperator>,
     pub evaluations: Vec<usize>,
     pub outputs: Vec<(usize, usize)>,
     pub destinations: Vec<usize>,
@@ -697,6 +698,7 @@ impl SemanticAssignment {
     fn from_group(assignment: &control::AssignmentGroup) -> Self {
         let continuation = assignment.continuation();
         Self {
+            compound: assignment.compound,
             evaluations: assignment.rhs_evaluations().map(|row| row.expression.0).collect(),
             outputs: assignment.projected_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
             destinations: assignment.destinations().map(|row| row.destination.0).collect(),

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::reference::{BlockOrdinal, OccurrenceMetadata, OccurrenceOrdinal, OccurrenceStructure};
 use super::{
-    ConcreteCallSelection, CoreOperationId, ScalarBinding, ScalarEnumId, ScalarItem,
+    BinaryOperator, ConcreteCallSelection, CoreOperationId, ScalarBinding, ScalarEnumId, ScalarItem,
     ScalarNamespaceBinding, ScalarOutputSequence, ScalarOverloadSelection, ScalarStructFieldId,
     ScalarType,
 };
@@ -393,6 +393,7 @@ pub(super) struct AssignmentSlot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct AssignmentGroup {
     pub(super) span: ByteSpan,
+    pub(super) compound: Option<BinaryOperator>,
     evaluations: Vec<AssignmentEvaluation>,
     projections: Vec<AssignmentProjection>,
     slots: Vec<AssignmentSlot>,
@@ -402,6 +403,7 @@ pub(super) struct AssignmentGroup {
 impl AssignmentGroup {
     pub(super) fn new(
         span: ByteSpan,
+        compound: Option<BinaryOperator>,
         evaluations: Vec<AssignmentEvaluation>,
         projections: Vec<AssignmentProjection>,
         slots: Vec<AssignmentSlot>,
@@ -409,6 +411,7 @@ impl AssignmentGroup {
     ) -> Self {
         Self {
             span,
+            compound,
             evaluations,
             projections,
             slots,

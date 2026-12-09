@@ -2,7 +2,7 @@
 //! reconstructing evaluation order, reading source, or running Build.
 
 use super::super::{
-    PreparedScalarProject, SemanticBindingInstall, SemanticConstant, SemanticExecutionAddress, SemanticFact,
+    PreparedScalarProject, SemanticAssignment, SemanticBindingInstall, SemanticConstant, SemanticExecutionAddress, SemanticFact,
     SemanticFlow, SemanticInvocation, SemanticLookup, SemanticNode, SemanticOperand,
     SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
     SemanticReads, SemanticStorageFact, SemanticType,
@@ -78,6 +78,14 @@ impl<'p> PreparedExecution<'p> {
     {
         only(self.reads.read(SemanticQuery::BindingInstall { root: root.clone(), block, item }), |fact| match fact {
             SemanticFact::BindingInstall(binding) => Some(binding), _ => None,
+        })
+    }
+
+    pub fn assignment_group(&mut self, root: &SemanticExecutionAddress, block: usize, item: usize)
+        -> SemanticLookup<SemanticAssignment>
+    {
+        only(self.reads.read(SemanticQuery::AssignmentGroup { root: root.clone(), block, item }), |fact| match fact {
+            SemanticFact::AssignmentGroup(assignment) => Some(assignment), _ => None,
         })
     }
 

@@ -10266,6 +10266,7 @@ impl StructuralWalker<'_, '_> {
                         (ordinal, item_index),
                         AssignmentGroup::new(
                             assignment.span,
+                            assignment.compound.as_ref().map(|compound| compound.operator),
                             evaluations,
                             projections,
                             slots,
