@@ -7,6 +7,10 @@ use super::*;
 use serde::{Deserialize, Serialize};
 
 mod flow;
+mod lexical;
+mod storage;
+pub use storage::{SemanticLocalSlot, SemanticStorage};
+pub use lexical::{SemanticCapture, SemanticClosure, SemanticClosureSite};
 pub use flow::{SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint};
 
 /// A module instance within a resolved package graph, independent of its file
@@ -367,6 +371,7 @@ pub struct SemanticOccurrence<'a> {
     pub call_target: Option<&'a ResolvedCallTarget>,
     pub initializer_call: Option<SemanticInitializationCall<'a>>,
     pub symbol: Option<&'a SemanticSymbolId>,
+    pub storage: Option<SemanticStorage<'a>>,
 }
 
 /// Immediate effect of evaluating this operation. This is not transitive,
@@ -458,6 +463,11 @@ pub struct SemanticBodySnapshot {
 }
 
 impl SemanticBodySnapshot {
+    pub fn place_id(&self, ordinal: usize) -> Option<&SemanticOccurrenceId> {
+        (self.roles.get(ordinal) == Some(&reference::OccurrenceRole::Place))
+            .then(|| self.ids.get(ordinal)).flatten()
+    }
+
     pub fn occurrence_id(&self, ordinal: usize) -> Option<&SemanticOccurrenceId> {
         self.ids.get(ordinal)
     }
@@ -512,6 +522,10 @@ impl<'a> SemanticInitialization<'a> {
         operand_graph(&self.topology.structure)
     }
 
+    pub fn closure(&self, site: SemanticClosureSite) -> SemanticLookup<SemanticClosure<'a>> {
+        lexical::initializer_closure(self, site)
+    }
+
     pub fn flow(&self) -> SemanticFlow {
         flow::graph(&self.topology.structure, &self.topology.occurrences, Some(self.region), |ordinal| {
             matches!(self.topology.call_targets.get(&reference::OccurrenceOrdinal(ordinal)),
@@ -554,6 +568,7 @@ impl<'a> SemanticInitialization<'a> {
                 call_target: None,
                 initializer_call: call,
                 symbol,
+                storage: storage::initialization(self, key),
             }
         })
     }
@@ -635,13 +650,12 @@ impl<'a> SemanticBody<'a> {
         operand_graph(&self.prepared.structure)
     }
 
+    pub fn closure(&self, site: SemanticClosureSite) -> SemanticLookup<SemanticClosure<'a>> {
+        lexical::callable_closure(self.prepared, self.symbols, site)
+    }
+
     pub fn flow(&self) -> SemanticFlow {
-        let body = self.prepared;
-        let terminal = body.call_occurrences.iter().filter_map(|call| {
-            matches!(body.sites[call.site].target, ResolvedCallTarget::Core(CoreOperationId::SystemPanic))
-                .then_some(call.ordinal.0)
-        }).collect::<HashSet<_>>();
-        flow::graph(&body.structure, &body.occurrences, None, |ordinal| terminal.contains(&ordinal))
+        callable_flow(self.prepared)
     }
 
     /// Carry identities forward when the enclosing declaration and its exact
@@ -800,7 +814,21 @@ impl<'a> SemanticBody<'a> {
 
     /// Canonically resolved semantic data, not a second CST walk or a Build verdict.
     pub fn occurrences(&self) -> impl Iterator<Item = SemanticOccurrence<'a>> + '_ {
-        let body = self.prepared;
+        callable_occurrences(self.prepared, self.symbols)
+    }
+}
+
+fn callable_flow(body: &reference::FunctionCallSites) -> SemanticFlow {
+        let terminal = body.call_occurrences.iter().filter_map(|call| {
+            matches!(body.sites[call.site].target, ResolvedCallTarget::Core(CoreOperationId::SystemPanic))
+                .then_some(call.ordinal.0)
+        }).collect::<HashSet<_>>();
+        flow::graph(&body.structure, &body.occurrences, None, |ordinal| terminal.contains(&ordinal))
+    }
+
+fn callable_occurrences<'a>(
+    body: &'a reference::FunctionCallSites, symbols: &'a SemanticModuleIndex,
+) -> impl Iterator<Item = SemanticOccurrence<'a>> + 'a {
         // The indexing walk builds the call sites in occurrence order. Retain
         // the explicit ordinal mapping rather than equating call-array indexes
         // with semantic positions.
@@ -816,12 +844,12 @@ impl<'a> SemanticBody<'a> {
             let symbol = match target {
                 Some(ResolvedCallTarget::ModuleCallable { source, declaration_span, .. }
                     | ResolvedCallTarget::ExternCallable { source, declaration_span }) =>
-                    self.symbols.symbol(source, *declaration_span),
+                    symbols.symbol(source, *declaration_span),
                 _ => match body.prepared_plain_name(ordinal) {
                     Some(PlainNameIdentity::ModuleValue(origin)) =>
-                        self.symbols.symbol(&origin.source, origin.range),
+                        symbols.symbol(&origin.source, origin.range),
                     _ => body.prepared_qualified_callable(ordinal)
-                        .and_then(|origin| self.symbols.symbol(&origin.source, origin.range)),
+                        .and_then(|origin| symbols.symbol(&origin.source, origin.range)),
                 },
             };
             SemanticOccurrence {
@@ -834,10 +862,10 @@ impl<'a> SemanticBody<'a> {
                 call_target: target,
                 initializer_call: None,
                 symbol,
+                storage: storage::callable(body, symbols, ordinal),
             }
         })
     }
-}
 
 #[derive(Default)]
 pub(super) struct SemanticModuleIndex {
@@ -1150,8 +1178,27 @@ mod tests {
                 edge.parent == SemanticNode::Expression(call.ordinal)
                     && edge.role == SemanticOperandRole::CallArgument(0)
                     && matches!(edge.child, SemanticNode::Expression(_))));
+            assert!(rows.iter().any(|row| row.storage == Some(
+                SemanticStorage::Local(SemanticLocalSlot::Parameter { position: 0 }))));
             assert!(body.branches().is_empty());
         }
+    }
+
+    #[test]
+    fn nested_callable_reads_exact_captured_binding_without_ownership_pass() {
+        let from = source("p", "capture");
+        let id = SemanticBodyId { module: (&from).into(), name: "outer".into() };
+        let text = "i32(i32) outer = fn(bias) { i32(i32) inner = fn(input) { input + bias }; inner(1) };";
+        let prepared = prepare(from, text, ScalarTargetLayout::NATIVE64);
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("outer"); };
+        let site = SemanticClosureSite::LocalFunction { block: body.root_block(), item: 0 };
+        let SemanticLookup::Found(closure) = body.closure(site) else { panic!("inner"); };
+        let capture = closure.captures().next().expect("captures bias");
+        assert_eq!(capture.name, "bias");
+        assert_eq!(*capture.ty, ScalarType::I32);
+        assert!(closure.occurrences().any(|row| row.storage == Some(SemanticStorage::Capture { slot: 0 })));
+        assert!(closure.occurrences().any(|row| row.storage == Some(
+            SemanticStorage::Local(SemanticLocalSlot::Parameter { position: 0 }))));
     }
 
     #[test]

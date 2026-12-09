@@ -7788,6 +7788,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) checked_types: CheckedOccurrenceTypes,
     pub(super) constants: HashMap<OccurrenceOrdinal, SemanticConstant>,
     pub(super) match_arms: HashMap<OccurrenceOrdinal, Vec<Option<u32>>>,
+    pub(super) binding_slots: HashMap<(ByteSpan, ByteSpan), Option<SemanticLocalSlot>>,
     callable_providers: HashMap<OccurrenceOrdinal, callable_provenance::CallableProvider>,
     pub(super) literal_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
@@ -7813,6 +7814,12 @@ pub(super) struct OccurrenceStructure {
 }
 
 impl OccurrenceStructure {
+    fn record_binding_slot(&mut self, declaration: ByteSpan, block: ByteSpan, slot: SemanticLocalSlot) {
+        self.binding_slots.entry((declaration, block))
+            .and_modify(|existing| { if *existing != Some(slot) { *existing = None; } })
+            .or_insert(Some(slot));
+    }
+
     fn new(span: ByteSpan) -> Self {
         Self {
             root: BlockOrdinal(0),
@@ -7821,6 +7828,7 @@ impl OccurrenceStructure {
             checked_types: CheckedOccurrenceTypes::default(),
             constants: HashMap::new(),
             match_arms: HashMap::new(),
+            binding_slots: HashMap::new(),
             callable_providers: HashMap::new(),
             literal_fields: HashMap::new(),
             value_fields: HashMap::new(),
@@ -8150,6 +8158,10 @@ pub(super) struct FunctionCallSites {
 }
 
 impl FunctionCallSites {
+    pub(super) fn semantic_captures(&self) -> &[PreparedCaptureCell] {
+        self.capture_cells.as_deref().unwrap_or_default()
+    }
+
     pub(super) fn lexical_descendant(&self, path: &[ByteSpan]) -> Option<&Self> {
         let (first, rest) = path.split_first()?;
         let mut current = self.closure_bodies.get(first)?;
@@ -9244,7 +9256,11 @@ impl StructuralWalker<'_, '_> {
                         });
                         arm_types.insert(name.clone(), ty.clone());
                     }
-                    self.block(&arm.body, &arm_names, &arm_types, parent, OccurrenceEdge::MatchArm(index), false)?;
+                    let arm_block = self.block(&arm.body, &arm_names, &arm_types, parent, OccurrenceEdge::MatchArm(index), false)?;
+                    for (position, (_, span)) in arm.bindings.iter().enumerate() {
+                        self.structure.record_binding_slot(*span, arm.body.span,
+                            SemanticLocalSlot::Pattern { block: arm_block.0, position });
+                    }
                 }
             }
 
@@ -9886,7 +9902,9 @@ impl StructuralWalker<'_, '_> {
         ) && !(matches!(self.mode, WalkMode::ModuleInitialization { .. })
             && position.block == self.structure.root)
         {
-            for receiver in &binding.receivers {
+            for (index, receiver) in binding.receivers.iter().enumerate() {
+                self.structure.record_binding_slot(receiver.name_span, block_span,
+                    SemanticLocalSlot::Item { block: position.block.0, item: position.item, slot: index });
                 scope
                     .types
                     .insert(receiver.name.clone(), receiver.ty.clone());
@@ -9923,6 +9941,8 @@ impl StructuralWalker<'_, '_> {
         let WalkScope { names, types } = scope;
         let kind = match item {
             ScalarBlockItem::LocalFunction(function) => {
+                self.structure.record_binding_slot(function.name_span, block_span,
+                    SemanticLocalSlot::Item { block: ordinal.0, item: item_index, slot: 0 });
                 let owner = self.enclosing_callable();
                 names.insert(function.name.clone(), WalkBinding {
                     owner_function: owner,
@@ -10103,6 +10123,8 @@ impl StructuralWalker<'_, '_> {
                                 owner_function: Some(resolver.function_span),
                             };
                             let id = binding.reference_id(resolver.source, resolver.function_span);
+                            self.structure.record_binding_slot(target.target_span, block_span,
+                                SemanticLocalSlot::Destination { occurrence: slot.destination.0 });
                             introduced.insert(name.clone(), binding);
                             DirectDestinationIdentity::Introduce {
                                 binding: id,
@@ -10143,6 +10165,8 @@ impl StructuralWalker<'_, '_> {
                             if module_storage {
                                 InitializationDestination::IntroduceModule(target.target_span)
                             } else {
+                                self.structure.record_binding_slot(target.target_span, block_span,
+                                    SemanticLocalSlot::Destination { occurrence: slot.destination.0 });
                                 InitializationDestination::Introduce(binding.initializer_id())
                             }
                         } else {
@@ -10496,6 +10520,8 @@ fn walk_callable_source(
         })
         .collect::<Vec<_>>();
     for slot in &parameters {
+        resolver.structure.record_binding_slot(slot.span, body.span,
+            SemanticLocalSlot::Parameter { position: slot.ordinal });
         types.insert(slot.name.clone(), slot.ty.clone());
         names.insert(
             slot.name.clone(),
