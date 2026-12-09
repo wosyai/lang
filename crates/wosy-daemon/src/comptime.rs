@@ -84,3 +84,45 @@ pub fn result_root(results: impl IntoIterator<Item = (ComptimeKey, Node)>) -> Re
     }
     Ok((Node::new(NodeKind::Comptime, Vec::new(), edges)?, nodes))
 }
+
+/// A preparation enumerates the invocations actually requested by its
+/// compiler. A transport result cannot add an invocation of its own or
+/// omit one. The prior graph supplies already validated retained values.
+pub struct ExpectedInvocation {
+    pub fragment: wosy_protocol::Identity,
+    pub inputs: ComptimeInputs,
+    pub retained: Option<ComptimeValue>,
+}
+
+pub fn accept_results(
+    preparation: wosy_protocol::Identity,
+    expected: Vec<ExpectedInvocation>,
+    submitted: Vec<wosy_protocol::ComptimeResult>,
+) -> Result<(Node, Vec<Node>), Error> {
+    let mut supplied = BTreeMap::new();
+    for value in submitted {
+        let invocation = (value.fragment.0, value.specialization.0);
+        if value.preparation != preparation || supplied.insert(invocation, value).is_some() {
+            return Err(Error::Invalid("unexpected or duplicate comptime result"));
+        }
+    }
+    let mut verified = Vec::new();
+    for request in expected {
+        let key = request.inputs.key()?;
+        let sent = supplied.remove(&(request.fragment.0, request.inputs.specialize));
+        let value = match (request.retained, sent) {
+            (Some(value), None) => value,
+            (None, Some(value)) => ComptimeValue {
+                evaluated_key: ComptimeKey(value.effective_inputs.0),
+                value: value.value,
+            },
+            (Some(_), Some(_)) => return Err(Error::Invalid("client supplied a retained comptime invocation")),
+            (None, None) => return Err(Error::Invalid("missing comptime result for selected invocation")),
+        };
+        verified.push((key, value.verify(&request.inputs)?));
+    }
+    if !supplied.is_empty() {
+        return Err(Error::Invalid("client supplied an invocation that Prepare did not request"));
+    }
+    result_root(verified)
+}
