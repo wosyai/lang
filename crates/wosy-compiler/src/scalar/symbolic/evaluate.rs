@@ -32,6 +32,53 @@ impl Value {
     }
 }
 
+/// A check-only parameter can be observed lazily on the exact path where
+/// Prepare reaches its read or address. Runtime call arguments remain Ready.
+#[derive(Clone)]
+pub enum RegionInput {
+    Ready(Value),
+    Demand(usize),
+}
+
+impl RegionInput {
+    fn ready(&self) -> Option<&Value> {
+        match self { Self::Ready(value) => Some(value), Self::Demand(_) => None }
+    }
+}
+
+pub struct RegionDemand<'a> {
+    pub input: usize,
+    pub root: &'a Root,
+    pub point: Point,
+    pub path: &'a PathCondition,
+    pub memory: &'a Memory<Value>,
+    pub observations: &'a PlaceObservations,
+}
+
+pub struct RegionInputOutcome {
+    pub path: PathCondition,
+    pub value: Value,
+    pub observations: PlaceObservations,
+}
+
+pub trait RegionInputs {
+    fn demand(
+        &mut self, evaluator: &mut PreparedExecution<'_>, demand: RegionDemand<'_>, ids: &mut EvaluationIds,
+    ) -> Option<Vec<RegionInputOutcome>>;
+}
+
+struct NoDemands;
+
+impl RegionInputs for NoDemands {
+    fn demand(
+        &mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds,
+    ) -> Option<Vec<RegionInputOutcome>> { None }
+}
+
+fn ready_inputs(values: &[Value]) -> Arc<[RegionInput]> {
+    values.iter().cloned().map(RegionInput::Ready).collect()
+}
+
 #[derive(Clone)]
 enum Selected {
     Concrete(SemanticInstanceId),
@@ -41,7 +88,8 @@ enum Selected {
 #[derive(Clone)]
 struct Frame {
     graph: Arc<ExecutionGraph>,
-    arguments: Arc<[Value]>,
+    arguments: Arc<[RegionInput]>,
+    demand_count: usize,
     values: HashMap<Node, Vec<Value>>,
     selected: HashMap<usize, Selected>,
     locals: HashMap<SemanticLocalSlot, CellId>,
@@ -49,8 +97,9 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[Value]>, returns_to: Option<(usize, ActivationId)>) -> Self {
-        Self { graph, arguments, values: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), returns_to }
+    fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<(usize, ActivationId)>) -> Self {
+        let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
+        Self { graph, arguments, demand_count, values: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), returns_to }
     }
 }
 
@@ -114,7 +163,8 @@ impl PreparedExecution<'_> {
     pub fn partition_callable(&mut self, root: &Root, path: PathCondition, arguments: &[Value])
         -> SemanticLookup<ExecutionPartition>
     {
-        self.evaluate(root, path, arguments, &mut EvaluationIds::default(), Memory::default(), PlaceObservations::default())
+        self.evaluate(root, path, ready_inputs(arguments), &mut EvaluationIds::default(),
+            Memory::default(), PlaceObservations::default(), &mut NoDemands)
     }
 
     /// Start an unused ordinary callable with typed arbitrary inputs. Types
@@ -135,8 +185,8 @@ impl PreparedExecution<'_> {
             arguments.push(value);
             path = next;
         }
-        self.evaluate(&Root::Callable(template.clone()), path, &arguments, &mut ids,
-            Memory::default(), PlaceObservations::default())
+        self.evaluate(&Root::Callable(template.clone()), path, ready_inputs(&arguments), &mut ids,
+            Memory::default(), PlaceObservations::default(), &mut NoDemands)
     }
 
     /// Evaluate another prepared region with the remembered memory and
@@ -147,13 +197,22 @@ impl PreparedExecution<'_> {
         arguments: &[Value], memory: &Memory<Value>, observations: &PlaceObservations,
         ids: &mut EvaluationIds,
     ) -> SemanticLookup<ExecutionPartition> {
+        self.partition_region_with_inputs(execution, root, path, ready_inputs(arguments),
+            memory, observations, ids, &mut NoDemands)
+    }
+
+    pub fn partition_region_with_inputs(
+        &mut self, execution: &ExecutionPartition, root: &Root, path: PathCondition,
+        inputs: Arc<[RegionInput]>, memory: &Memory<Value>, observations: &PlaceObservations,
+        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
         if !execution.matches_prepared(self.prepared) { return SemanticLookup::Unavailable; }
-        self.evaluate(root, path, arguments, ids, memory.clone(), observations.clone())
+        self.evaluate(root, path, inputs, ids, memory.clone(), observations.clone(), resolver)
     }
 
     fn evaluate(
-        &mut self, root: &Root, path: PathCondition, arguments: &[Value], ids: &mut EvaluationIds,
-        memory: Memory<Value>, observations: PlaceObservations,
+        &mut self, root: &Root, path: PathCondition, arguments: Arc<[RegionInput]>, ids: &mut EvaluationIds,
+        memory: Memory<Value>, observations: PlaceObservations, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<ExecutionPartition> {
         let graph = match self.graph(root) {
             SemanticLookup::Found(graph) => graph,
@@ -162,7 +221,7 @@ impl PreparedExecution<'_> {
             SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
         };
         let graph = Arc::new(graph);
-        let root_frame = Frame::new(Arc::clone(&graph), arguments.to_vec().into(), None);
+        let root_frame = Frame::new(Arc::clone(&graph), arguments, None);
         let mut graphs = HashMap::from([(root.clone(), Arc::clone(&graph))]);
         let mut work = VecDeque::from([(graph.entry(), Arrival {
             path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays, trace: PathTrace::default(),
@@ -176,6 +235,29 @@ impl PreparedExecution<'_> {
             let frame = state.frames.last_mut().expect("live execution frame");
             let graph = Arc::clone(&frame.graph);
             let root = graph.root();
+            if let Some((position, input)) = self.demanded_parameter(root, point, frame) {
+                let observations = PlaceObservations::capture(&state);
+                let input = RegionDemand { input, root, point, path: &state.path,
+                    memory: &state.memory, observations: &observations };
+                let outcomes = resolver.demand(self, input, ids);
+                match outcomes {
+                    Some(outcomes) if !outcomes.is_empty() => {
+                        for outcome in outcomes {
+                            let mut next = state.clone();
+                            next.path = outcome.path;
+                            next.initial_arrays = outcome.observations.initial_arrays;
+                            let frame = next.frames.last_mut().expect("demand frame");
+                            Arc::make_mut(&mut frame.arguments)[position] = RegionInput::Ready(outcome.value);
+                            frame.demand_count -= 1;
+                            work.push_back((point, next));
+                        }
+                    }
+                    _ => result.pending.push(PendingExecution {
+                        root: root.clone(), trace: state.trace, point, path: state.path,
+                    }),
+                }
+                continue;
+            }
             // Callable selection precedes evaluation of its arguments.
             if let Point::SelectInvocation { occurrence } = point {
                 let SemanticLookup::Found(invocation) = self.invocation(root, occurrence) else {
@@ -258,7 +340,7 @@ impl PreparedExecution<'_> {
                             frame.returns_to.as_ref().map(|(_, id)| id.clone())),
                         observations: PlaceObservations::capture(&state),
                     });
-                    state.frames.push(Frame::new(callee_graph, args.into(), Some((ordinal, selected))));
+                    state.frames.push(Frame::new(callee_graph, ready_inputs(&args), Some((ordinal, selected))));
                     work.push_back((start, state));
                     continue;
                 }
@@ -346,6 +428,20 @@ impl PreparedExecution<'_> {
             }
         }
         SemanticLookup::Found(result)
+    }
+
+    fn demanded_parameter(&mut self, root: &Root, point: Point, frame: &Frame) -> Option<(usize, usize)> {
+        if frame.demand_count == 0 {
+            return None;
+        }
+        let Point::Execute(Node::Expression(ordinal) | Node::Place(ordinal)) = point else { return None; };
+        let SemanticLookup::Found(operation) = self.operation(root, ordinal) else { return None; };
+        if !matches!(operation.operation, Op::ReadName | Op::NamedPlace) { return None; }
+        let SemanticLookup::Found(SemanticStorageFact::Local(local @ SemanticLocalSlot::Parameter { position }))
+            = self.storage(root, ordinal) else { return None; };
+        if frame.locals.contains_key(&local) { return None; }
+        let RegionInput::Demand(key) = frame.arguments.get(position)? else { return None; };
+        Some((position, *key))
     }
 
     fn read_at(
@@ -506,7 +602,7 @@ impl PreparedExecution<'_> {
                 } else if let SemanticLocalSlot::Parameter { position } = local {
                     // A place must refer to the caller's cell after a
                     // call boundary, not the callee's equal slot number.
-                    let value = frame.arguments.get(position)?.clone();
+                    let value = frame.arguments.get(position)?.ready()?.clone();
                     let cell = memory.reserve(ids);
                     if !memory.write(ids, &cell, value) { return None; }
                     frame.locals.insert(local, cell.clone());
@@ -540,7 +636,7 @@ impl PreparedExecution<'_> {
                 SemanticStorageFact::Local(local) => {
                     if let SemanticLocalSlot::Parameter { position } = local {
                         if !state.locals.contains_key(&local) {
-                            return Some(vec![state.arguments.get(position)?.clone()]);
+                            return Some(vec![state.arguments.get(position)?.ready()?.clone()]);
                         }
                     }
                     state.locals.get(&local)?
@@ -919,6 +1015,47 @@ mod tests {
         assert!(region.pending.is_empty());
         let [returned] = region.returns.as_slice() else { panic!("one reentrant return"); };
         assert_eq!(returned.path.fact(returned.outputs[0].as_bool().unwrap()), ConditionFact::AlwaysFalse);
+    }
+
+    #[test]
+    fn demand_happens_only_on_a_reachable_read_and_is_memoized() {
+        struct Count(usize);
+        impl RegionInputs for Count {
+            fn demand(
+                &mut self, _: &mut PreparedExecution<'_>, at: RegionDemand<'_>, _: &mut EvaluationIds,
+            ) -> Option<Vec<RegionInputOutcome>> {
+                assert_eq!(at.input, 17);
+                self.0 += 1;
+                Some(vec![RegionInputOutcome {
+                    path: at.path.clone(), observations: at.observations.clone(),
+                    value: Value::Bool(Condition::Constant(true)),
+                }])
+            }
+        }
+        let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
+        let text = "%%start\nbool(bool,bool) guarded = fn(take,x) { take && (x && x) };\n%%end";
+        let parse = parse_source(source.clone(), text.into(), &[]);
+        assert!(parse.diagnostics.is_empty());
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parse.result.canonical_cst()), vec![])],
+            vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "guarded".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("prepared"); };
+        let root: Root = body.template_id().unwrap().clone().into();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        for take in [false, true] {
+            let mut counter = Count(0);
+            let inputs = Arc::from([RegionInput::Ready(Value::Bool(Condition::Constant(take))), RegionInput::Demand(17)]);
+            let SemanticLookup::Found(result) = evaluator.evaluate(
+                &root, PathCondition::default(), inputs, &mut EvaluationIds::default(),
+                Memory::default(), PlaceObservations::default(), &mut counter,
+            ) else { panic!("region"); };
+            assert!(result.pending.is_empty());
+            assert_eq!(counter.0, usize::from(take));
+            assert_eq!(result.returns.len(), 1);
+        }
     }
 
     #[test]
