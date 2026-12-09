@@ -2,7 +2,7 @@
 //! unfinished work for the evaluator, never a public Check result.
 use super::{ActivationId, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, ReturningState, BooleanInput, Condition, ConditionFact, EdgePath, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PreparedExecution, PureOp, SparseArray, Term};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root,
-    CoreOperationId, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
+    CoreOperationId, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
     SemanticStorageFact, SemanticPrimitive, SemanticTemplateId, SemanticType, UnaryOperator};
 use std::collections::{HashMap, VecDeque};
@@ -79,7 +79,6 @@ pub struct PendingExecution {
     pub path: PathCondition,
 }
 
-#[derive(Default)]
 pub struct ExecutionPartition {
     pub returns: Vec<ClosedReturn>,
     /// Entry snapshots are drawn from actual calls reached in this
@@ -92,6 +91,13 @@ pub struct ExecutionPartition {
     /// Work that must be resolved before this state space is closed.
     /// Never converted to success or a fabricated witness.
     pub pending: Vec<PendingExecution>,
+    prepared: Arc<()>,
+}
+
+impl ExecutionPartition {
+    pub fn matches_prepared(&self, prepared: &PreparedScalarProject) -> bool {
+        Arc::ptr_eq(&self.prepared, prepared.live_snapshot_token())
+    }
 }
 
 impl PreparedExecution<'_> {
@@ -139,7 +145,11 @@ impl PreparedExecution<'_> {
         let mut work = VecDeque::from([(graph.entry(), Arrival {
             path, frames: vec![root_frame], memory: Memory::default(), modules: HashMap::new(), initial_arrays: InitialArrays::new(),
         })]);
-        let mut result = ExecutionPartition::default();
+        let mut result = ExecutionPartition {
+            returns: Vec::new(), calls: Vec::new(), call_returns: Vec::new(),
+            terminal_paths: Vec::new(), pending: Vec::new(),
+            prepared: self.prepared.live_snapshot_token().clone(),
+        };
         while let Some((point, mut state)) = work.pop_front() {
             let frame = state.frames.last_mut().expect("live execution frame");
             let graph = Arc::clone(&frame.graph);
@@ -268,6 +278,10 @@ impl PreparedExecution<'_> {
                 } else {
                     result.returns.push(ClosedReturn { path: state.path, outputs, memory: state.memory });
                 }
+                continue;
+            }
+            if graph.successors(point).is_empty() {
+                result.pending.push(PendingExecution { root: root.clone(), point, path: state.path });
                 continue;
             }
             let frame = state.frames.last().expect("active execution frame");
@@ -809,6 +823,38 @@ mod tests {
         assert_eq!(result.calls[0].activation.id(), &result.call_returns[0].activation);
         let answer = &result.returns[0];
         assert_eq!(answer.path.fact(answer.outputs[0].as_bool().unwrap()), ConditionFact::AlwaysFalse);
+    }
+
+    #[test]
+    fn equal_source_snapshots_do_not_authenticate_the_same_execution_receipt() {
+        let prepare = || {
+            let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
+            let id = SemanticBodyId { module: (&source).into(), name: "f".into() };
+            let parsed = parse_source(source.clone(),
+                "%%start\nbool(bool) negate = fn(a) { !a };\nbool(bool) f = fn(a) { negate(a) };\n%%end".to_owned(), &[]);
+            assert!(parsed.diagnostics.is_empty());
+            let prepared = prepare_scalar_project(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+                vec![source],
+                ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+            ).unwrap_or_else(|error| panic!("Prepare failed: {:?}", error.diagnostics));
+            (id, prepared)
+        };
+        let (id, first) = prepare();
+        let (_, second) = prepare();
+        let SemanticLookup::Found(body) = first.semantic_ordinary_body(&id).result
+            else { panic!("missing f"); };
+        let template = body.template_id().unwrap();
+        let mut executor = PreparedExecution::new(&first);
+        let SemanticLookup::Found(first_run) = executor.partition_symbolic_callable(template)
+            else { panic!("missing first run"); };
+        let SemanticLookup::Found(second_run) = executor.partition_symbolic_callable(template)
+            else { panic!("missing second run"); };
+        assert!(first_run.matches_prepared(&first));
+        assert!(!first_run.matches_prepared(&second));
+        assert!(second_run.matches_prepared(&first));
+        assert!(first_run.pending.is_empty() && second_run.pending.is_empty());
+        assert_ne!(first_run.calls[0].activation.id(), second_run.calls[0].activation.id());
     }
 
     #[test]

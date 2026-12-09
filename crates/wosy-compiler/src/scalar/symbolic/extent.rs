@@ -2,11 +2,11 @@
 //! type, reserved capacity, source occurrence, or current storage slot.
 
 use super::{CellVersion, Condition, ConditionFact, Difference, EvaluationIds, PathCondition, Relation, Term};
-use num_bigint::BigUint;
+use super::GeneratedSymbol;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ArrayInstance(pub(crate) BigUint);
+pub struct ArrayInstance(pub(crate) GeneratedSymbol);
 
 #[derive(Clone, Debug)]
 pub enum Extent {
@@ -84,9 +84,9 @@ mod tests {
 
     #[test]
     fn rebind_changes_which_length_supports_a_current_bound() {
-        let id = ArrayInstance(1_u32.into());
         let mut extents = ArrayExtents::default();
         let mut ids = EvaluationIds::default();
+        let id = ids.array_instance();
         let idx = Term::variable(Variable(0));
         let bound = Term::variable(Variable(1));
         assert!(extents.install(&mut ids, id.clone(), Extent::Runtime(bound.clone())));
@@ -103,8 +103,8 @@ mod tests {
 
     #[test]
     fn equally_sized_sibling_rebindings_are_not_the_same_extent_event() {
-        let id = ArrayInstance(1_u32.into());
         let mut ids = EvaluationIds::default();
+        let id = ids.array_instance();
         let mut left = ArrayExtents::default();
         assert!(left.install(&mut ids, id.clone(), Extent::Runtime(Term::constant(1))));
         let mut right = left.clone();
@@ -119,11 +119,13 @@ mod tests {
     fn fixed_extent_does_not_change_and_instances_stay_separate() {
         let mut extents = ArrayExtents::default();
         let mut ids = EvaluationIds::default();
-        assert!(extents.install(&mut ids, ArrayInstance(1_u32.into()), Extent::Fixed(3)));
-        assert!(extents.install(&mut ids, ArrayInstance(2_u32.into()), Extent::Runtime(Term::constant(0))));
-        assert!(!extents.rebind(&mut ids, &ArrayInstance(1_u32.into()), Term::constant(0)));
-        let old = extents.observe(&ArrayInstance(1_u32.into())).unwrap();
-        let actual = extents.observe(&ArrayInstance(2_u32.into())).unwrap();
+        let fixed = ids.array_instance();
+        let dynamic = ids.array_instance();
+        assert!(extents.install(&mut ids, fixed.clone(), Extent::Fixed(3)));
+        assert!(extents.install(&mut ids, dynamic.clone(), Extent::Runtime(Term::constant(0))));
+        assert!(!extents.rebind(&mut ids, &fixed.clone(), Term::constant(0)));
+        let old = extents.observe(&fixed.clone()).unwrap();
+        let actual = extents.observe(&dynamic.clone()).unwrap();
         let path = PathCondition::default();
         assert!(extents.proves_index_in_bounds(&path, &old, &Term::constant(2)));
         assert!(!extents.proves_index_in_bounds(&path, &actual, &Term::constant(2)));

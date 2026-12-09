@@ -19,11 +19,12 @@ pub struct ObservedOperation {
 
 pub struct PreparedExecution<'p> {
     reads: SemanticQuerySession<'p>,
+    pub(super) prepared: &'p PreparedScalarProject,
 }
 
 impl<'p> PreparedExecution<'p> {
     pub fn new(project: &'p PreparedScalarProject) -> Self {
-        Self { reads: project.semantic_queries() }
+        Self { reads: project.semantic_queries(), prepared: project }
     }
 
     pub fn flow(&mut self, root: &SemanticExecutionAddress) -> SemanticLookup<SemanticFlow> {

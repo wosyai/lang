@@ -113,7 +113,8 @@ mod tests {
     fn ordinary_unwritten_cells_get_full_u8_domain_and_reuse_the_same_input() {
         let index = Term::variable(Variable(0));
         let mut ids = EvaluationIds::default();
-        let cells = InitialCells::empty(ArrayInstance(1_u32.into()), SemanticType::Primitive(SemanticPrimitive::U8));
+        let instance = ids.array_instance();
+        let cells = InitialCells::empty(instance, SemanticType::Primitive(SemanticPrimitive::U8));
         let first = cells.observe(&mut ids, &PathCondition::default(), &index).unwrap().remove(0);
         let Value::Integer(value) = first.value else { panic!("integer domain"); };
         let equals_zero = Condition::Compare(Difference::new(value.clone(), Term::constant(0)), Relation::Eq);
@@ -127,7 +128,8 @@ mod tests {
         let path = PathCondition::default();
         let i = Term::variable(Variable(1));
         let j = Term::variable(Variable(2));
-        let initial = ArrayCells::unwritten(ArrayInstance(1_u32.into()), SemanticType::Primitive(SemanticPrimitive::U8));
+        let instance = EvaluationIds::default().array_instance();
+        let initial = ArrayCells::unwritten(instance, SemanticType::Primitive(SemanticPrimitive::U8));
         let updated = initial.written(i.clone(), Value::Integer(Term::constant(7)));
         let result = updated.read(&path, &i);
         assert!(matches!(&result[..], [(_, CellContent::Known(Value::Integer(term)))] if term == &Term::constant(7)));

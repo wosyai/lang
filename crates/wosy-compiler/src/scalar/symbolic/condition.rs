@@ -4,7 +4,7 @@
 
 use super::{Difference, IntegerSpace, Relation};
 use std::collections::BTreeMap;
-use num_bigint::BigUint;
+use super::GeneratedSymbol;
 
 /// Identity of a Boolean input in the current evaluation, not a source site.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
@@ -13,7 +13,7 @@ pub struct BooleanInput(pub u64);
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum BooleanName {
     Input(BooleanInput),
-    Generated(BigUint),
+    Generated(GeneratedSymbol),
 }
 
 
@@ -22,7 +22,7 @@ pub enum Condition {
     Constant(bool),
     Input(BooleanInput),
     /// A fresh Bool introduced inside this execution, not a user argument ID.
-    Generated(BigUint),
+    Generated(GeneratedSymbol),
     Compare(Difference, Relation),
     Not(Box<Self>),
     And(Box<Self>, Box<Self>),

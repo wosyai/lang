@@ -174,6 +174,7 @@ impl PreparedProgram {
 }
 
 pub struct PreparedScalarProject {
+    live_snapshot: std::sync::Arc<()>,
     semantic_modules: std::sync::OnceLock<semantic::SemanticModuleIndex>,
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
@@ -281,12 +282,15 @@ impl PreparedScalarProject {
                 kind: ProjectPreparationRejectionKind::StaticLookup(calls),
             });
         }
-        Ok(Self { project, calls, semantic_modules: std::sync::OnceLock::new() })
+        Ok(Self { project, calls, semantic_modules: std::sync::OnceLock::new(), live_snapshot: std::sync::Arc::new(()) })
     }
 
     fn semantic_modules(&self) -> &semantic::SemanticModuleIndex {
         self.semantic_modules.get_or_init(|| semantic::SemanticModuleIndex::new(&self.project))
     }
+
+    /// Live in-process identity, never a serializable dependency key.
+    pub(crate) fn live_snapshot_token(&self) -> &std::sync::Arc<()> { &self.live_snapshot }
 
     /// Start independent semantic reads scoped to exactly this snapshot.
     pub fn semantic_queries(&self) -> SemanticQuerySession<'_> {

@@ -1,7 +1,8 @@
 //! Exact integer difference constraints on mathematical integers. Typed
 //! operations must prove they do not wrap before creating affine terms.
 
-use num_bigint::{BigInt, BigUint};
+use super::GeneratedSymbol;
+use num_bigint::BigInt;
 
 /// Root/activation-local SSA identity. The engine allocates one name per
 /// symbolic value rather than using a source ordinal as a dynamic identity.
@@ -11,7 +12,7 @@ pub struct Variable(pub u64);
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Symbol {
     Input(Variable),
-    Generated(BigUint),
+    Generated(GeneratedSymbol),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -29,7 +30,7 @@ impl Term {
         Self { variable: Some(Symbol::Input(variable)), offset: 0.into() }
     }
 
-    pub(crate) fn generated(id: BigUint) -> Self {
+    pub(crate) fn generated(id: GeneratedSymbol) -> Self {
         Self { variable: Some(Symbol::Generated(id)), offset: 0.into() }
     }
 

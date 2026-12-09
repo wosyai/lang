@@ -7,24 +7,63 @@ use num_bigint::BigUint;
 use super::super::SemanticInstanceId;
 use super::{ArrayInstance, PathCondition};
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct CellId(BigUint);
+// Not serialized: the live execution authority is never a cross-process key.
+#[derive(Clone, Debug)]
+struct EvaluationScope(Arc<()>);
+
+impl EvaluationScope {
+    fn address(&self) -> usize { Arc::as_ptr(&self.0) as usize }
+}
+impl PartialEq for EvaluationScope {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+impl Eq for EvaluationScope {}
+impl PartialOrd for EvaluationScope {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for EvaluationScope {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.address().cmp(&other.address()) }
+}
+impl std::hash::Hash for EvaluationScope {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { state.write_usize(self.address()); }
+}
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct CellVersion(BigUint);
+pub struct GeneratedSymbol {
+    scope: EvaluationScope,
+    ordinal: BigUint,
+}
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ActivationId(BigUint);
+pub struct CellId(GeneratedSymbol);
 
-/// Share this source across sibling paths: copying a memory snapshot must
-/// never reset the allocator or give two effects the same identity.
-#[derive(Debug, Default)]
-pub struct EvaluationIds { sequence: BigUint }
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CellVersion(GeneratedSymbol);
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ActivationId(GeneratedSymbol);
+
+/// One fresh name space. Cloning a symbolic state does not clone this source.
+#[derive(Debug)]
+pub struct EvaluationIds {
+    scope: EvaluationScope,
+    sequence: BigUint,
+}
+
+impl Default for EvaluationIds {
+    fn default() -> Self { Self { scope: EvaluationScope(Arc::new(())), sequence: BigUint::ZERO } }
+}
 
 impl EvaluationIds {
-    pub(crate) fn next(&mut self) -> BigUint {
+    pub(crate) fn next(&mut self) -> GeneratedSymbol {
         self.sequence += 1_u32;
-        self.sequence.clone()
+        GeneratedSymbol { scope: self.scope.clone(), ordinal: self.sequence.clone() }
+    }
+
+    pub fn typed_input(
+        &mut self, ty: &super::super::SemanticType, path: &PathCondition,
+    ) -> Option<(PathCondition, super::Value)> {
+        super::evaluate::fresh_typed(ty, path, self)
     }
 
     pub fn array_instance(&mut self) -> ArrayInstance { ArrayInstance(self.next()) }
@@ -103,6 +142,7 @@ impl<V> Memory<V> {
     }
 
     fn transition(&mut self, ids: &mut EvaluationIds, id: &CellId, state: CellState<V>) -> bool {
+        if id.0.scope != ids.scope { return false; }
         match self.observe(id) {
             Some(CellObservation { state: CellState::Unwritten | CellState::Initialized(_), .. }) => {
                 self.set(id.clone(), ids.change(), state);
@@ -223,5 +263,8 @@ mod tests {
         assert_eq!(sibling.observe(&cells[5]).unwrap().state, &CellState::Initialized(72));
         assert_eq!(mem.observe(&cells[44]).unwrap().state, &CellState::Unwritten);
         assert_ne!(ids.activation(), ids.activation());
+        assert_ne!(EvaluationIds::default().activation(), EvaluationIds::default().activation());
+        let mut foreign = EvaluationIds::default();
+        assert!(!sibling.write(&mut foreign, &cells[5], 75));
     }
 }
