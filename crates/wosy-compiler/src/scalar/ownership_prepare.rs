@@ -3,9 +3,9 @@
 //! re-resolve a place. All semantic reads participate in the caller's receipt.
 
 use super::{
-    ScalarReferenceMutability, SemanticAssignment, SemanticAssignmentSite, SemanticBindingInstall, SemanticConstant,
+    CoreOperationId, ScalarReferenceMutability, SemanticAssignment, SemanticAssignmentSite, SemanticBindingInstall, SemanticConstant,
     SemanticExecutionAddress, SemanticFact,
-    SemanticFlow, SemanticFlowPoint, SemanticInvocation, SemanticLookup, SemanticNode,
+    SemanticFlow, SemanticFlowPoint, SemanticInvocation, SemanticInvocationTarget, SemanticLookup, SemanticNode,
     SemanticOperandRole, SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
 };
@@ -260,11 +260,65 @@ pub(super) struct CallOccurrence {
     pub(super) arguments: Vec<(usize, SemanticNode)>,
 }
 
+/// Mechanical operations on the resource or region represented by the
+/// exact prepared operands. These are not verdicts about which resource is
+/// reachable or whether the effect is allowed at this point.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ResourceIntent {
+    AllocateRaw { size: SemanticNode, align: SemanticNode, region: SemanticNode },
+    ReleaseChecked { reference: SemanticNode },
+    ReleaseRaw { pointer: SemanticNode, region: SemanticNode },
+    ReleaseAll { allocator: SemanticNode },
+    Invalidate { reference: SemanticNode },
+    Rebind { reference: SemanticNode, backing: SemanticNode, length: SemanticNode },
+}
+
+impl CallOccurrence {
+    pub(super) fn resource_intent(&self) -> Result<Option<ResourceIntent>, MissingPlaceFact> {
+        use CoreOperationId as Core;
+        use ResourceIntent as Intent;
+        let SemanticInvocationTarget::Core(core) = self.call.target else {
+            return Ok(None);
+        };
+        // Call selection precedes these operands; the action belongs to
+        // execution after all authored argument values exist.
+        let declared = match &self.arguments[..] {
+            [(0, a), (1, b), (2, c)] => match core {
+                Core::Alloc => Intent::AllocateRaw { size: *a, align: *b, region: *c },
+                Core::Rebind => Intent::Rebind { reference: *a, backing: *b, length: *c },
+                _ => return ordinary_core(core),
+            },
+            [(0, a), (1, b)] => match core {
+                Core::Free => Intent::ReleaseRaw { pointer: *a, region: *b },
+                _ => return ordinary_core(core),
+            },
+            [(0, a)] => match core {
+                Core::Free => Intent::ReleaseChecked { reference: *a },
+                Core::FreeAll => Intent::ReleaseAll { allocator: *a },
+                Core::Invalidate => Intent::Invalidate { reference: *a },
+                _ => return ordinary_core(core),
+            },
+            _ => return ordinary_core(core),
+        };
+        Ok(Some(declared))
+    }
+}
+
+fn ordinary_core(core: CoreOperationId) -> Result<Option<ResourceIntent>, MissingPlaceFact> {
+    use CoreOperationId as Core;
+    if matches!(core, Core::Alloc | Core::Free | Core::FreeAll | Core::Invalidate | Core::Rebind) {
+        Err(MissingPlaceFact::InvalidShape)
+    } else {
+        Ok(None)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PreparedAccesses {
     pub(super) flow: SemanticFlow,
     pub(super) places: Vec<AccessOccurrence>,
     pub(super) calls: Vec<CallOccurrence>,
+    pub(super) resource_intents: Vec<(SemanticFlowPoint, ResourceIntent)>,
     pub(super) block_assignments: Vec<AssignmentOccurrence>,
     pub(super) bindings: Vec<(SemanticFlowPoint, SemanticBindingInstall)>,
 }
@@ -403,7 +457,10 @@ pub(super) fn place_accesses(
         };
         Ok((SemanticFlowPoint::Install { block, item }, binding))
     }).collect::<Result<_, _>>()?;
-    Ok(PreparedAccesses { flow, places, calls, block_assignments, bindings })
+    let resource_intents = calls.iter().filter_map(|call| {
+        call.resource_intent().transpose().map(|intent| intent.map(|intent| (call.execution, intent)))
+    }).collect::<Result<_, _>>()?;
+    Ok(PreparedAccesses { flow, places, calls, resource_intents, block_assignments, bindings })
 }
 
 #[cfg(test)]

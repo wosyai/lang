@@ -89,6 +89,11 @@ pub(super) fn lower_local_origins(
 ) -> Result<LocalOriginFacts, LoweringError> {
     use SemanticFlowPoint as Flow;
     let access = ownership_prepare::place_accesses(session, root)?;
+    // Resource-bearing bodies require actual retirement and transfer facts.
+    // An experimental local graph is never an authorization to ignore them.
+    if !access.resource_intents.is_empty() {
+        return Err(LoweringError::UnsupportedReferenceTransport);
+    }
     let mut points = HashMap::new();
     let mut ordered_points = Vec::new();
     for point in [access.flow.entry, access.flow.completion].into_iter()
