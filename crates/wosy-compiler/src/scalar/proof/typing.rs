@@ -94,6 +94,7 @@ pub enum ProofTypedForm {
     Logical(ProofLogicalBinding),
     Apply { operation: SemanticOperation, operands: Vec<ProofTypedNode> },
     Index { array: Box<ProofTypedNode>, index: Box<ProofTypedNode> },
+    Dereference { pointer: Box<ProofTypedNode>, raw_explicit: bool },
     Core { operation: CoreOperationId, type_arguments: Vec<ScalarType>, operands: Vec<ProofTypedNode> },
     /// Structured ordinary language expression retained, not approximated
     /// as a fresh value. Its transfer must use the Prepared semantics.
@@ -108,6 +109,9 @@ fn projected_place(
     let span = shifted(scalar_place_target_span(place), base);
     let form = match place {
         ScalarPlace::Name { name, .. } => ProofTypedForm::Read(name.clone()),
+        ScalarPlace::Dereference { pointer, raw_explicit, .. } => ProofTypedForm::Dereference {
+            pointer: Box::new(form_for(pointer, occurrence, special, base)), raw_explicit: *raw_explicit,
+        },
         ScalarPlace::Index { base: array, index, .. } => ProofTypedForm::Index {
             array: Box::new(projected_place(array, occurrence, special, base)?),
             index: Box::new(form_for(index, occurrence, special, base)),
@@ -133,7 +137,7 @@ fn form_for(
                 special.get(name).map(|term| ProofTypedForm::Logical(term.clone()))
                     .unwrap_or_else(|| ProofTypedForm::Read(name.clone()))
             }
-            ScalarExpression::IndexedRead { place, .. } => projected_place(place, occurrence, special, base)
+            ScalarExpression::IndexedRead { place, .. } | ScalarExpression::Dereference { place, .. } => projected_place(place, occurrence, special, base)
                 .map(|node| node.form).unwrap_or_else(|| ProofTypedForm::Structured(expression.clone())),
             ScalarExpression::Unary { operand, .. } => ProofTypedForm::Apply {
                 operation: SemanticOperation::expression(expression),

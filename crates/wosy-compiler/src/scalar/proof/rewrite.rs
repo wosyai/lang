@@ -63,6 +63,10 @@ fn fill(
             type_arguments: type_arguments.clone(),
             operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
         },
+        F::Dereference { pointer, raw_explicit } => F::Dereference {
+            pointer: Box::new(fill(pointer, replacement, seen)?),
+            raw_explicit: *raw_explicit,
+        },
         F::Index { array, index } => F::Index {
             array: Box::new(fill(array, replacement, seen)?),
             index: Box::new(fill(index, replacement, seen)?),
@@ -91,6 +95,8 @@ fn same_shape(left: &ProofTypedNode, right: &ProofTypedNode) -> bool {
         (F::Core { operation: a, type_arguments: ta, operands: lhs },
             F::Core { operation: b, type_arguments: tb, operands: rhs }) =>
             a == b && ta == tb && equal_operands(lhs, rhs),
+        (F::Dereference { pointer: a, raw_explicit: ar },
+            F::Dereference { pointer: b, raw_explicit: br }) => ar == br && same_shape(a, b),
         (F::Index { array: a, index: i }, F::Index { array: b, index: j }) =>
             same_shape(a, b) && same_shape(i, j),
         _ => false,
