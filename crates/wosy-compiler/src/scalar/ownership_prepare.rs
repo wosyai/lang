@@ -3,10 +3,11 @@
 //! re-resolve a place. All semantic reads participate in the caller's receipt.
 
 use super::{
-    CoreOperationId, ScalarReferenceMutability, SemanticAssignment, SemanticAssignmentSite, SemanticBindingInstall, SemanticCaptureFact, SemanticConstant,
+    CoreOperationId, ScalarReferenceMutability, SemanticAllocatorProtocol, SemanticAssignment, SemanticAssignmentSite, SemanticBindingInstall, SemanticCaptureFact, SemanticConstant,
     SemanticExecutionAddress, SemanticFact,
     SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocation,
     SemanticInvocationTarget, SemanticLookup, SemanticMaterialization, SemanticNode,
+    SemanticNominalId, SemanticNominalKind,
     SemanticOperandRole, SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
 };
@@ -108,17 +109,7 @@ pub(super) fn prepare_place(
                 })? else {
                     return Err(MissingPlaceFact::InvalidShape);
                 };
-                break match storage {
-                    SemanticStorageFact::Capture { slot } => {
-                        let SemanticFact::Capture(capture) = read(session, SemanticQuery::Capture {
-                            root: root.clone(), slot,
-                        })? else {
-                            return Err(MissingPlaceFact::InvalidShape);
-                        };
-                        PlaceRoot::Captured(capture)
-                    }
-                    storage => PlaceRoot::Storage(storage),
-                };
+                break canonical_storage(session, root, storage)?;
             }
             SemanticOperation::IndirectPlace { .. } => {
                 let value @ SemanticNode::Expression(pointer) = child(
@@ -377,6 +368,101 @@ fn fallible_materializations(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AllocatorSelection {
+    pub(super) operand: SemanticNode,
+    pub(super) storage: PlaceRoot,
+    pub(super) protocol: SemanticAllocatorProtocol,
+    pub(super) via_checked_reference: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum QualifiedReceiver {
+    Binding { install: SemanticFlowPoint, position: usize, storage: SemanticStorageFact },
+    Field { construction: SemanticFlowPoint, field: SemanticProjection },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AllocationQualifier {
+    pub(super) receiver: QualifiedReceiver,
+    pub(super) allocator: AllocatorSelection,
+}
+
+fn allocator_at(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    operand: SemanticNode,
+) -> Result<AllocatorSelection, MissingPlaceFact> {
+    let SemanticNode::Expression(ordinal) = operand else { return Err(MissingPlaceFact::InvalidShape); };
+    let (_, ty, _) = operation(session, root, ordinal)?;
+    let (instance, via_checked_reference) = match &ty {
+        SemanticType::CheckedReference { inner, .. } => (inner.as_ref(), true),
+        ordinary => (ordinary, false),
+    };
+    let SemanticType::Struct { module, name } = instance else { return Err(MissingPlaceFact::InvalidShape); };
+    let key = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
+    let SemanticFact::AllocatorProtocol(protocol) = read(session, SemanticQuery::AllocatorProtocol(key))?
+    else {
+        return Err(MissingPlaceFact::InvalidShape);
+    };
+    let SemanticFact::Storage(storage) = read(session, SemanticQuery::Storage { root: root.clone(), ordinal })?
+    else {
+        return Err(MissingPlaceFact::InvalidShape);
+    };
+    let storage = canonical_storage(session, root, storage)?;
+    Ok(AllocatorSelection { operand, storage, protocol, via_checked_reference })
+}
+
+fn canonical_storage(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    storage: SemanticStorageFact,
+) -> Result<PlaceRoot, MissingPlaceFact> {
+    match storage {
+        SemanticStorageFact::Capture { slot } => {
+            let SemanticFact::Capture(capture) = read(session, SemanticQuery::Capture { root: root.clone(), slot })?
+            else {
+                return Err(MissingPlaceFact::InvalidShape);
+            };
+            Ok(PlaceRoot::Captured(capture))
+        }
+        storage => Ok(PlaceRoot::Storage(storage)),
+    }
+}
+
+fn field_qualifiers(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    node: SemanticNode,
+) -> Result<Vec<AllocationQualifier>, MissingPlaceFact> {
+    let SemanticFact::Operands(operands) = read(session, SemanticQuery::Operands { root: root.clone(), parent: node })?
+    else {
+        return Err(MissingPlaceFact::InvalidShape);
+    };
+    let members = operands.iter().filter_map(|member| match member.role {
+        SemanticOperandRole::AggregateField(index) => Some((index, member.child)),
+        _ => None,
+    }).collect::<std::collections::BTreeMap<_, _>>();
+    operands.into_iter().filter_map(|operand| match operand.role {
+        SemanticOperandRole::AggregateFieldAllocator(index) => Some((index, operand.child)),
+        _ => None,
+    }).map(|(index, operand)| {
+        let Some(SemanticNode::Expression(value)) = members.get(&index) else {
+            return Err(MissingPlaceFact::InvalidShape);
+        };
+        let SemanticFact::Projection(field @ SemanticProjection::Field { .. }) =
+            read(session, SemanticQuery::Projection { root: root.clone(), ordinal: *value })?
+        else {
+            return Err(MissingPlaceFact::InvalidShape);
+        };
+        let allocator = allocator_at(session, root, operand)?;
+        Ok(AllocationQualifier {
+            receiver: QualifiedReceiver::Field { construction: SemanticFlowPoint::Execute(node), field },
+            allocator,
+        })
+    }).collect()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PreparedAccesses {
     pub(super) flow: SemanticFlow,
     pub(super) places: Vec<AccessOccurrence>,
@@ -385,6 +471,7 @@ pub(super) struct PreparedAccesses {
     pub(super) block_assignments: Vec<AssignmentOccurrence>,
     pub(super) bindings: Vec<(SemanticFlowPoint, SemanticBindingInstall)>,
     pub(super) fallible_materializations: Vec<FallibleMaterialization>,
+    pub(super) qualifiers: Vec<AllocationQualifier>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -470,6 +557,7 @@ pub(super) fn place_accesses(
     }).collect::<std::collections::BTreeSet<_>>();
     let mut places = Vec::new();
     let mut calls = Vec::new();
+    let mut qualifiers = Vec::new();
     for ordinal in ordinals {
         let tag = match operation(session, root, ordinal) {
             Ok((operation, _, _)) => operation,
@@ -478,6 +566,9 @@ pub(super) fn place_accesses(
             Err(cause) => return Err(cause),
         };
         let node = SemanticNode::Expression(ordinal);
+        if tag == SemanticOperation::ConstructStruct {
+            qualifiers.extend(field_qualifiers(session, root, node)?);
+        }
         if matches!(tag, SemanticOperation::InvokeName | SemanticOperation::InvokePlace) {
             calls.push(prepare_call(session, root, ordinal)?);
         }
@@ -521,13 +612,24 @@ pub(super) fn place_accesses(
         };
         Ok((SemanticFlowPoint::Install { block, item }, binding))
     }).collect::<Result<Vec<_>, _>>()?;
+    for (install, binding) in &bindings {
+        for receiver in &binding.receivers {
+            let Some(operand) = receiver.allocator else { continue; };
+            qualifiers.push(AllocationQualifier {
+                receiver: QualifiedReceiver::Binding {
+                    install: *install, position: receiver.position, storage: receiver.storage.clone(),
+                },
+                allocator: allocator_at(session, root, operand)?,
+            });
+        }
+    }
     let materializations = fallible_materializations(session, root, &flow, &bindings)?;
     let resource_intents = calls.iter().filter_map(|call| {
         call.resource_intent().transpose().map(|intent| intent.map(|intent| (call.execution, intent)))
     }).collect::<Result<_, _>>()?;
     Ok(PreparedAccesses {
         flow, places, calls, resource_intents, block_assignments, bindings,
-        fallible_materializations: materializations,
+        fallible_materializations: materializations, qualifiers,
     })
 }
 

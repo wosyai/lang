@@ -26,6 +26,7 @@ pub enum SemanticQuery {
     AssignmentGroup { root: SemanticExecutionAddress, block: usize, item: usize },
     BindingInstall { root: SemanticExecutionAddress, block: usize, item: usize },
     PublishedOutputs { root: SemanticExecutionAddress, block: usize },
+    AllocatorProtocol(SemanticNominalId),
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -85,6 +86,7 @@ pub enum SemanticFact {
     AssignmentGroup(SemanticAssignment),
     BindingInstall(SemanticBindingInstall),
     PublishedOutputs(Vec<SemanticPublishedOutput>),
+    AllocatorProtocol(SemanticAllocatorProtocol),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -563,6 +565,8 @@ fn compare_query(
             .bind(|scope| scope.binding_install(*block, *item).map(SemanticFact::BindingInstall)),
         SemanticQuery::PublishedOutputs { root, block } => execution(prepared, root)
             .bind(|scope| scope.published_outputs(*block).map(SemanticFact::PublishedOutputs)),
+        SemanticQuery::AllocatorProtocol(id) =>
+            prepared.semantic_allocator_protocol(id).map(SemanticFact::AllocatorProtocol),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.
         SemanticQuery::ModuleInitialization(_) | SemanticQuery::OrdinaryBody(_) =>

@@ -2,7 +2,7 @@
 //! This module does not validate the language or issue a Build verdict.
 
 use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point, PrecisionStats};
-use super::ownership_prepare::{self, AccessIntent, CallOccurrence, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace};
+use super::ownership_prepare::{self, AccessIntent, CallOccurrence, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace, ResourceIntent};
 use super::{
     ScalarReferenceMutability, SemanticBindingStep, SemanticBindingValue, SemanticCaptureFact,
     SemanticExecutionAddress, SemanticFact, SemanticLocalSlot,
@@ -67,6 +67,16 @@ pub(super) struct LocalOriginFacts {
     pub(super) call_loans: Vec<CallLoan>,
     pub(super) calls: Vec<DeferredInvocation>,
     pub(super) checked_returns: Vec<(usize, Point, Origin)>,
+    pub(super) resource_observations: Vec<ResourceObservation>,
+}
+
+/// A resource transition observed at an actual call; an origin is an
+/// unresolved value until resource identity and loan authority are joined.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ResourceObservation {
+    pub(super) intent: ResourceIntent,
+    pub(super) point: Point,
+    pub(super) checked_origin: Option<Origin>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -226,11 +236,6 @@ pub(super) fn lower_local_origins(
 ) -> Result<LocalOriginFacts, LoweringError> {
     use SemanticFlowPoint as Flow;
     let access = ownership_prepare::place_accesses(session, root)?;
-    // Resource-bearing bodies require actual retirement and transfer facts.
-    // An experimental local graph is never an authorization to ignore them.
-    if !access.resource_intents.is_empty() {
-        return Err(LoweringError::UnsupportedReferenceTransport);
-    }
     let mut points = HashMap::new();
     let mut ordered_points = Vec::new();
     for point in [access.flow.entry, access.flow.completion].into_iter()
@@ -407,6 +412,23 @@ pub(super) fn lower_local_origins(
         }
     }
 
+    let resource_observations = access.resource_intents.into_iter().map(|(point, intent)| {
+        let reference = match intent {
+            ResourceIntent::ReleaseChecked { reference } | ResourceIntent::Invalidate { reference }
+            | ResourceIntent::Rebind { reference, .. } => Some(reference),
+            _ => None,
+        };
+        let checked_origin = match reference {
+            Some(SemanticNode::Expression(ordinal)) => {
+                let value = lower.value(ordinal, 0);
+                lower.uses.insert((point, value));
+                Some(value)
+            }
+            Some(_) => return Err(LoweringError::InvalidPoint),
+            None => None,
+        };
+        Ok(ResourceObservation { intent, point: points[&point], checked_origin })
+    }).collect::<Result<_, _>>()?;
     let checked_returns = retain_return_origins(session, root, &access.flow, &mut lower)?
         .into_iter().map(|(position, point, origin)| (position, points[&point], origin)).collect();
     let produced = lower.effects.values().flat_map(|effects| &effects.assignments)
@@ -443,7 +465,10 @@ pub(super) fn lower_local_origins(
     };
     let mut incoming_loans = incoming_loans.into_values().collect::<Vec<_>>();
     incoming_loans.sort_unstable_by_key(|port| port.loan);
-    Ok(LocalOriginFacts { graph, keys: lower.keys, points, sites, incoming_loans, call_loans, calls, checked_returns })
+    Ok(LocalOriginFacts {
+        graph, keys: lower.keys, points, sites, incoming_loans, call_loans, calls,
+        checked_returns, resource_observations,
+    })
 }
 
 /// Possible provenance for a returned reference. This does not establish

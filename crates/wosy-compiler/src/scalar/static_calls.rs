@@ -303,6 +303,13 @@ impl PreparedScalarProject {
         self.semantic_modules().module(&self.project, module).map(|module| module.target_layout)
     }
 
+    pub(super) fn semantic_allocator_protocol(
+        &self,
+        id: &SemanticNominalId,
+    ) -> SemanticLookup<SemanticAllocatorProtocol> {
+        semantic::nominal::allocator(self.semantic_modules(), &self.project, id)
+    }
+
     pub fn semantic_definition(&self, id: &SemanticNominalId) -> SemanticLookup<SemanticDefinition> {
         semantic::nominal::definition(self.semantic_modules(), &self.project, id)
     }
