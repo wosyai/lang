@@ -104,8 +104,10 @@ pub(super) fn lower_local_origins(
     let mut lower = LocalLowering::default();
     let mut sites = Vec::new();
     for row in &access.places {
-        let Flow::Execute(SemanticNode::Expression(occurrence)) = row.point else {
-            continue;
+        let occurrence = match row.point {
+            Flow::Execute(SemanticNode::Expression(occurrence))
+            | Flow::SelectInvocation { occurrence } => occurrence,
+            _ => return Err(LoweringError::InvalidPoint),
         };
         let parent = match row.place.root {
             PlaceRoot::CheckedReference { value: SemanticNode::Expression(ordinal), .. } =>
@@ -236,16 +238,9 @@ mod tests {
     };
     use wosy_syntax::SourceIdentity;
 
-    #[test]
-    fn a_retained_local_reference_follows_the_prepared_evaluation() {
+    fn prepare(declarations: &str) -> (super::super::PreparedScalarProject, SemanticExecutionAddress) {
         let source = SourceIdentity::new("project".into(), "pkg".into(), "main.w".into(), "r1".into());
-        let parsed = crate::parse_source(source.clone(), r#"%%start
-u8() inspect = fn {
-    u8 data = 4;
-    *u8 alias = &data;
-    *alias
-};
-%%end"#.to_owned(), &[]);
+        let parsed = crate::parse_source(source.clone(), format!("%%start\n{declarations}\n%%end"), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
             vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
@@ -258,9 +253,13 @@ u8() inspect = fn {
         };
         let [template] = templates.as_slice() else { panic!("expected one inspect template"); };
         let root = SemanticExecutionAddress::Callable(template.id.clone());
+        (prepared, root)
+    }
+
+    fn borrow_probe(declarations: &str) -> (LocalOriginFacts, Point, Origin) {
+        let (prepared, root) = prepare(declarations);
         let mut query = prepared.semantic_queries();
         let facts = lower_local_origins(&mut query, &root).expect("local reference facts");
-        let [site] = facts.sites.as_slice() else { panic!("expected one birth"); };
         let access = ownership_prepare::place_accesses(&mut query, &root).expect("prepared accesses");
         let dereference = access.places.iter().find(|effect| effect.intent == AccessIntent::Observe)
             .expect("expected a valid load");
@@ -268,9 +267,40 @@ u8() inspect = fn {
         else { panic!("expected a checked referent"); };
         let origin = facts.keys[&OriginKey::Value { occurrence, output: 0 }];
         let point = facts.points[&dereference.point];
+        (facts, point, origin)
+    }
+
+    #[test]
+    fn a_retained_local_reference_follows_the_prepared_evaluation() {
+        let (facts, point, origin) = borrow_probe(r#"
+u8() inspect = fn {
+    u8 data = 4;
+    *u8 alias = &data;
+    *alias
+};
+"#);
+        let [site] = facts.sites.as_slice() else { panic!("expected one birth"); };
         assert_ne!(site.creation, point);
         assert!(matches!(site.place.root, PlaceRoot::Storage(_)));
         let mut pass = Origins::new(&facts.graph);
         assert_eq!(pass.resolve_live(Candidate { point, origin, loan: site.loan }), OriginVerdict::ReachesPoint);
+    }
+
+    #[test]
+    fn swapping_two_valid_shared_references_uses_the_prior_group() {
+        let (facts, point, origin) = borrow_probe(r#"
+u8() inspect = fn {
+    u8 first = 4;
+    u8 second = 5;
+    *u8 left = &first;
+    *u8 right = &second;
+    left, right = right, left;
+    *left
+};
+"#);
+        let [first, second] = facts.sites.as_slice() else { panic!("expected two births"); };
+        let mut pass = Origins::new(&facts.graph);
+        assert_eq!(pass.resolve_live(Candidate { point, origin, loan: first.loan }), OriginVerdict::NotAtPoint);
+        assert_eq!(pass.resolve_live(Candidate { point, origin, loan: second.loan }), OriginVerdict::ReachesPoint);
     }
 }

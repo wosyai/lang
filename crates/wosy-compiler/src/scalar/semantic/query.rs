@@ -274,9 +274,13 @@ impl<'a> Execution<'a> {
     fn binding_install(&self, block: usize, item: usize) -> SemanticLookup<SemanticBindingInstall> {
         let (structure, _) = self.structure();
         let Some(region) = structure.blocks.get(block) else { return SemanticLookup::Absent; };
-        let Some(row) = region.items.iter().find(|row| row.position == item) else {
+        // Prepare emits rows in authored item order, with sparse positions
+        // for top-level statements. Searching the index avoids a repeated
+        // full block scan as each installed binding issues a receipt.
+        let Ok(index) = region.items.binary_search_by_key(&item, |row| row.position) else {
             return SemanticLookup::Absent;
         };
+        let row = &region.items[index];
         let control::BlockItemKind::Binding(binding) = &row.kind else { return SemanticLookup::Absent; };
         let (symbols, project, binders): (_, _, &[ScalarGenericParameter]) = match self {
             Self::Body(body) => (body.symbols, body.project, &body.prepared.boundary.generics),
