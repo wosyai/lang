@@ -249,6 +249,9 @@ pub async fn prepare_revision(
     if source.principal != prepared.principal || source.lease == prepared.lease {
         return Err(Error::Invalid("source and Prepare require distinct leases of the same workspace").into());
     }
+    if source.expires_unix_millis <= now_unix_millis || prepared.expires_unix_millis <= now_unix_millis {
+        return Err(Error::Invalid("Prepare received an already expired lease").into());
+    }
     let base = if let Some(base) = request.base {
         let Some((_, read)) = store.read_authorized(base, source.principal, now_unix_millis).await?
             else { return Ok(PreparationResponse::ReconcileBase); };

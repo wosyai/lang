@@ -139,6 +139,9 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                 let Some((_, authorized)) = self.store.read_authorized(
                     result.root.wire(), self.principal, scope.now_unix_millis,
                 ).await? else { return Err(Error::Invalid("producer returned no retained result root")); };
+                if !authorized.matches_grant(scope.prepared, scope.now_unix_millis)? {
+                    return Err(Error::Invalid("published projection has no exact session lease"));
+                }
                 let selected = authorized.selected_snapshot()?;
                 if selected.event != prepared_snapshot.event
                     || selected.roots.get(&RootKind::Comptime) != Some(&root_id)

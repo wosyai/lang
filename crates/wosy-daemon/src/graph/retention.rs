@@ -1,4 +1,4 @@
-use super::{load, read_root, Error, GraphStore, SnapshotId};
+use super::{load, read_root, Error, GraphRead, GraphStore, SnapshotId};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path, PathBuf}, sync::{Mutex, atomic::{AtomicU64, Ordering}}};
 use surrealkv::{Durability, LSMIterator, Mode, Transaction};
@@ -197,6 +197,16 @@ pub(super) fn has_authority(
         }
     }
     Ok(false)
+}
+
+impl GraphRead<'_> {
+    pub(crate) fn matches_grant(&self, grant: LeaseGrant, now: u64) -> Result<bool, Error> {
+        let key = retained_key(LEASE, grant.principal, &grant.lease.0);
+        let Some(bytes) = self.tx.get(key)? else { return Ok(false); };
+        let lease: Lease = serde_json::from_slice(&bytes)?;
+        Ok(lease.root.0 == self.root && lease.expires_unix_millis >= grant.expires_unix_millis
+            && lease.expires_unix_millis > now)
+    }
 }
 
 impl GraphStore {
