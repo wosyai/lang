@@ -28,3 +28,6 @@ run_runner = "wasmtime-wasip1"
 
 [targets.app.profiles.dev]
 main_artifact = "main"
+
+[dependencies.std]
+path = "stdlib"

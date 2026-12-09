@@ -43,3 +43,6 @@ run_runner = "native"
 
 [targets.invalid.profiles.dev]
 main_artifact = "main"
+
+[dependencies.std]
+path = "stdlib"

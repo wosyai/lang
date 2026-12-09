@@ -28,3 +28,6 @@ run_runner = "native"
 
 [targets.app.profiles.dev]
 main_artifact = "main"
+
+[dependencies.std]
+path = "stdlib"

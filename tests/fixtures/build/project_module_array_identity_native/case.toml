@@ -1,3 +1,5 @@
+shared_stdlib = true
+
 [[steps]]
 command = ["wosy", "build", "app"]
 exit = 0
