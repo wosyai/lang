@@ -5,7 +5,7 @@ use super::{
     adjacency, key, load, reverse, Error, GraphStore, NodeId, SnapshotId,
     IN, INTERN, NODE, OUT, ROOT,
 };
-use super::jobs::{Job, JobStatus, JOB};
+use super::jobs::{priority_key, Job, JobStatus, JOB};
 use super::retention::{Lease, LEASE, PIN};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use surrealkv::{Durability, LSMIterator, Mode, Transaction};
@@ -53,6 +53,9 @@ impl GraphStore {
                 retained_jobs.extend(job.request.inputs);
                 if let JobStatus::Complete(node) = job.status { retained_jobs.push(node); }
             } else {
+                if job.status == JobStatus::Queued {
+                    metadata.push(priority_key(job.priority, job.request.id()?));
+                }
                 metadata.push(key);
             }
         }

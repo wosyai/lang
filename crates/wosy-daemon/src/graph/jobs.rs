@@ -4,6 +4,7 @@ use surrealkv::{Durability, LSMIterator, Mode};
 use std::collections::BTreeSet;
 
 pub(super) const JOB: u8 = 7;
+const READY: u8 = 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct JobId([u8; 32]);
@@ -59,7 +60,7 @@ pub(super) struct Job {
     // Different snapshots may retain the same query. A single vanished
     // snapshot must not cancel work still useful to another retained root.
     pub(super) consumers: Vec<SnapshotId>,
-    priority: JobPriority,
+    pub(super) priority: JobPriority,
     pub(super) status: JobStatus,
 }
 
@@ -67,6 +68,32 @@ fn job_key(id: JobId) -> Vec<u8> {
     let mut key = vec![JOB];
     key.extend_from_slice(&id.0);
     key
+}
+
+pub(super) fn priority_key(priority: JobPriority, job: JobId) -> Vec<u8> {
+    let order = match priority { JobPriority::Requested => 0, JobPriority::Speculative => 1 };
+    let mut key = vec![READY, order];
+    key.extend_from_slice(&job.0);
+    key
+}
+
+fn write_job(
+    tx: &mut surrealkv::Transaction,
+    address: Vec<u8>,
+    id: JobId,
+    previous: Option<JobPriority>,
+    job: &Job,
+) -> Result<(), Error> {
+    if let Some(old) = previous {
+        if job.status != JobStatus::Queued || old != job.priority {
+            tx.delete(priority_key(old, id))?;
+        }
+    }
+    if job.status == JobStatus::Queued {
+        tx.set(priority_key(job.priority, id), Vec::new())?;
+    }
+    tx.set(address, serde_json::to_vec(job)?)?;
+    Ok(())
 }
 
 fn retryable(err: &surrealkv::Error) -> bool {
@@ -92,16 +119,34 @@ impl GraphStore {
                 None => Job { request: request.clone(), consumers: Vec::new(), priority, status: JobStatus::Queued },
             };
             if job.request != request { return Err(Error::Invalid("job identity collision")); }
+            let previous = (job.status == JobStatus::Queued).then_some(job.priority);
             if !job.consumers.contains(&snapshot) { job.consumers.push(snapshot); }
             job.priority = job.priority.max(priority);
             if job.status == JobStatus::Cancelled { job.status = JobStatus::Queued; }
-            tx.set(address.clone(), serde_json::to_vec(&job)?)?;
+            write_job(&mut tx, address.clone(), id, previous, &job)?;
             match tx.commit().await {
                 Ok(()) => return Ok(id),
                 Err(err) if retryable(&err) => continue,
                 Err(err) => return Err(err.into()),
             }
         }
+    }
+
+    /// One bounded scheduler batch, ordered by requested before speculative.
+    /// Admission capacity limits this batch, not derivation or proof scope.
+    pub fn ready_jobs(&self, available_slots: usize) -> Result<Vec<JobId>, Error> {
+        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+        let mut iter = tx.range(vec![READY], vec![READY + 1])?;
+        let mut jobs = Vec::new();
+        iter.seek_first()?;
+        while iter.valid() && jobs.len() < available_slots {
+            let key = iter.key().user_key();
+            let id = JobId(key.get(2..).and_then(|value| value.try_into().ok())
+                .ok_or(Error::Invalid("invalid ready job entry"))?);
+            jobs.push(id);
+            iter.next()?;
+        }
+        Ok(jobs)
     }
 
     pub fn job_status(&self, id: JobId) -> Result<Option<JobStatus>, Error> {
@@ -204,8 +249,9 @@ impl GraphStore {
             let Some(bytes) = tx.get_for_update(&address)? else { return Ok(false); };
             let mut job: Job = serde_json::from_slice(&bytes)?;
             if job.request.id()? != id { return Err(Error::Invalid("job index mismatch")); }
+            let previous = (job.status == JobStatus::Queued).then_some(job.priority);
             if !change(&mut job, &mut tx)? { return Ok(false); }
-            tx.set(address.clone(), serde_json::to_vec(&job)?)?;
+            write_job(&mut tx, address.clone(), id, previous, &job)?;
             match tx.commit().await {
                 Ok(()) => return Ok(true),
                 Err(err) if retryable(&err) => continue,
