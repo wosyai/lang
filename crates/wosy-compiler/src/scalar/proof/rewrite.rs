@@ -1,0 +1,139 @@
+//! Structural, typed one-hole rewrite. The kernel first establishes the
+//! equality as a proposition; this operation only selects its occurrence.
+
+use super::{ProofLogicalBinding, ProofTypedForm, ProofTypedNode};
+use super::super::{BinaryOperator, SemanticOperation};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProofRewriteFailure {
+    NotEquality,
+    MissingHole,
+    MultipleHoles,
+    DifferentTypes,
+    Unmatched,
+    Ambiguous,
+    UnpreparedContext,
+}
+
+pub fn rewrite_prepared_goal(
+    current: &ProofTypedNode, equality: &ProofTypedNode, context: &ProofTypedNode,
+) -> Result<ProofTypedNode, ProofRewriteFailure> {
+    let ProofTypedForm::Apply { operation: SemanticOperation::Binary(BinaryOperator::Equal), operands }
+        = &equality.form
+    else { return Err(ProofRewriteFailure::NotEquality) };
+    let [left, right] = operands.as_slice() else { return Err(ProofRewriteFailure::NotEquality); };
+    let filled_left = fill_one(context, left)?;
+    let filled_right = fill_one(context, right)?;
+    match (same_shape(current, &filled_left), same_shape(current, &filled_right)) {
+        (true, false) => Ok(filled_right),
+        (false, true) => Ok(filled_left),
+        (false, false) => Err(ProofRewriteFailure::Unmatched),
+        (true, true) => Err(ProofRewriteFailure::Ambiguous),
+    }
+}
+
+fn fill_one(context: &ProofTypedNode, replacement: &ProofTypedNode) -> Result<ProofTypedNode, ProofRewriteFailure> {
+    let mut seen = false;
+    let result = fill(context, replacement, &mut seen)?;
+    if !seen {
+        return Err(ProofRewriteFailure::MissingHole);
+    }
+    Ok(result)
+}
+
+fn fill(
+    context: &ProofTypedNode, replacement: &ProofTypedNode, seen: &mut bool,
+) -> Result<ProofTypedNode, ProofRewriteFailure> {
+    use ProofTypedForm as F;
+    let form = match &context.form {
+        F::Read(name) if name == "_" => {
+            if *seen { return Err(ProofRewriteFailure::MultipleHoles); }
+            *seen = true;
+            if context.ty.is_some() && context.ty != replacement.ty {
+                return Err(ProofRewriteFailure::DifferentTypes);
+            }
+            return Ok(replacement.clone());
+        }
+        F::Apply { operation, operands } => F::Apply {
+            operation: operation.clone(),
+            operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+        },
+        F::Core { operation, type_arguments, operands } => F::Core {
+            operation: *operation,
+            type_arguments: type_arguments.clone(),
+            operands: operands.iter().map(|node| fill(node, replacement, seen)).collect::<Result<_, _>>()?,
+        },
+        F::Index { array, index } => F::Index {
+            array: Box::new(fill(array, replacement, seen)?),
+            index: Box::new(fill(index, replacement, seen)?),
+        },
+        F::Logical(ProofLogicalBinding::Existential { .. }) | F::Structured(_) => {
+            // The structured transfer must give these nested expressions
+            // their typed identities before rewriting underneath them.
+            return Err(ProofRewriteFailure::UnpreparedContext);
+        }
+        F::Logical(_) | F::Constant(_) | F::Read(_) => context.form.clone(),
+    };
+    Ok(ProofTypedNode { span: context.span, ty: context.ty.clone(), form })
+}
+
+fn same_shape(left: &ProofTypedNode, right: &ProofTypedNode) -> bool {
+    use ProofTypedForm as F;
+    let equal_operands = |lhs: &[ProofTypedNode], rhs: &[ProofTypedNode]| {
+        lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(a, b)| same_shape(a, b))
+    };
+    left.ty == right.ty && match (&left.form, &right.form) {
+        (F::Constant(a), F::Constant(b)) => a == b,
+        (F::Read(a), F::Read(b)) => a == b,
+        (F::Logical(a), F::Logical(b)) => a == b,
+        (F::Apply { operation: a, operands: lhs }, F::Apply { operation: b, operands: rhs }) =>
+            a == b && equal_operands(lhs, rhs),
+        (F::Core { operation: a, type_arguments: ta, operands: lhs },
+            F::Core { operation: b, type_arguments: tb, operands: rhs }) =>
+            a == b && ta == tb && equal_operands(lhs, rhs),
+        (F::Index { array: a, index: i }, F::Index { array: b, index: j }) =>
+            same_shape(a, b) && same_shape(i, j),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ScalarType;
+    use wosy_syntax::ByteSpan;
+
+    fn name(value: &str, start: u32) -> ProofTypedNode {
+        ProofTypedNode {
+            span: ByteSpan::new(start, start + 1), ty: Some(ScalarType::U8),
+            form: ProofTypedForm::Read(value.into()),
+        }
+    }
+
+    fn eq(a: ProofTypedNode, b: ProofTypedNode) -> ProofTypedNode {
+        ProofTypedNode {
+            span: a.span, ty: Some(ScalarType::Bool),
+            form: ProofTypedForm::Apply { operation: SemanticOperation::Binary(BinaryOperator::Equal), operands: vec![a, b] },
+        }
+    }
+
+    #[test]
+    fn rewrite_uses_one_structural_occurrence_not_its_source_offset() {
+        let equation = eq(name("a", 1), name("b", 2));
+        let current = eq(name("a", 8), name("a", 10));
+        let context = eq(name("_", 15), name("a", 17));
+        let replaced = rewrite_prepared_goal(&current, &equation, &context).unwrap();
+        assert!(same_shape(&replaced, &eq(name("b", 50), name("a", 60))));
+        assert_eq!(rewrite_prepared_goal(&replaced, &equation, &context).map(|r| same_shape(&r, &current)), Ok(true));
+    }
+
+    #[test]
+    fn unmatched_or_more_than_one_selected_occurrence_is_not_evidence() {
+        let equation = eq(name("a", 1), name("b", 2));
+        let current = eq(name("c", 8), name("a", 10));
+        assert_eq!(rewrite_prepared_goal(&current, &equation, &eq(name("_", 1), name("a", 1))),
+            Err(ProofRewriteFailure::Unmatched));
+        assert_eq!(rewrite_prepared_goal(&current, &equation, &eq(name("_", 1), name("_", 2))),
+            Err(ProofRewriteFailure::MultipleHoles));
+    }
+}

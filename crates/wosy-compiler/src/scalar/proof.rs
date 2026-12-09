@@ -2,6 +2,8 @@
 mod typing;
 mod verify;
 mod domain;
+mod rewrite;
+pub use rewrite::{ProofRewriteFailure, rewrite_prepared_goal};
 pub use domain::{ProofDomainEngine, ProofDomainFailure, ProofReadPhase, restrict_proof_domain};
 pub use verify::{ObservedReturn, PreparedProofEngine, PreparedProofFailure, ReturnClosure, verify_prepared_returning};
 pub use typing::{PreparedProofArm, PreparedProofPlan, PreparedProofRule, PreparedProofStep, PreparedProofTermType, PreparedProofUse, ProofLogicalBinding, ProofTypedForm, ProofTypedNode};

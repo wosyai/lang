@@ -10,7 +10,7 @@ use super::*;
 use super::super::{
     derive_expression, derive_type, expect_module_type, expression_type_in_module_expected,
     is_integer_type, validate_module_type, BinaryOperator, ScalarAssignmentOwners, ScalarDeclarationEnvironment, ScalarExpression,
-    ScalarInferenceBuilder, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, span_of,
+    ScalarInferenceBuilder, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, ScalarPlace, scalar_place_target_span, span_of,
 };
 use super::super::inference::PreparationOccurrenceTyping;
 use super::super::resolution::{resolve_expression_types_project, resolve_type_in_project};
@@ -93,10 +93,28 @@ pub enum ProofTypedForm {
     Read(String),
     Logical(ProofLogicalBinding),
     Apply { operation: SemanticOperation, operands: Vec<ProofTypedNode> },
+    Index { array: Box<ProofTypedNode>, index: Box<ProofTypedNode> },
     Core { operation: CoreOperationId, type_arguments: Vec<ScalarType>, operands: Vec<ProofTypedNode> },
     /// Structured ordinary language expression retained, not approximated
     /// as a fresh value. Its transfer must use the Prepared semantics.
     Structured(ScalarExpression),
+}
+
+fn projected_place(
+    place: &ScalarPlace, occurrence: &mut PreparationOccurrenceTyping,
+    special: &HashMap<String, ProofLogicalBinding>, base: u32,
+) -> Option<ProofTypedNode> {
+    let ty = occurrence.take_place_type(place);
+    let span = shifted(scalar_place_target_span(place), base);
+    let form = match place {
+        ScalarPlace::Name { name, .. } => ProofTypedForm::Read(name.clone()),
+        ScalarPlace::Index { base: array, index, .. } => ProofTypedForm::Index {
+            array: Box::new(projected_place(array, occurrence, special, base)?),
+            index: Box::new(form_for(index, occurrence, special, base)),
+        },
+        _ => return None,
+    };
+    Some(ProofTypedNode { span, ty, form })
 }
 
 fn form_for(
@@ -115,6 +133,8 @@ fn form_for(
                 special.get(name).map(|term| ProofTypedForm::Logical(term.clone()))
                     .unwrap_or_else(|| ProofTypedForm::Read(name.clone()))
             }
+            ScalarExpression::IndexedRead { place, .. } => projected_place(place, occurrence, special, base)
+                .map(|node| node.form).unwrap_or_else(|| ProofTypedForm::Structured(expression.clone())),
             ScalarExpression::Unary { operand, .. } => ProofTypedForm::Apply {
                 operation: SemanticOperation::expression(expression),
                 operands: vec![form_for(operand, occurrence, special, base)],
