@@ -84,6 +84,16 @@ impl From<Error> for PrepareError { fn from(error: Error) -> Self { Self::Graph(
 /// Useful prepare work does not require a Build or Check projection or
 /// compiler execution. Previous AST nodes have been chosen by the daemon
 /// from a workspace-authorized snapshot.
+/// Resolver-owned selection from actual package configuration and dependency
+/// roots, never identities invented by the client.
+pub struct SelectedSource {
+    pub package: wosy_protocol::Identity,
+    pub path: String,
+    pub project_name: String,
+    pub package_name: String,
+    pub bindings: Vec<ScalarNamespaceBinding>,
+}
+
 pub struct PrepareBatch {
     source: crate::graph::Snapshot,
     producer: [u8; 32],
@@ -93,6 +103,38 @@ pub struct PrepareBatch {
 impl PrepareBatch {
     pub fn new(source: crate::graph::Snapshot, producer: [u8; 32]) -> Self {
         Self { source, producer, inputs: Vec::new() }
+    }
+
+    /// Use both snapshot capabilities instead of opening an arbitrary graph
+    /// node by digest. No declaration is obtained from the client transport.
+    pub fn from_roots(
+        current: &crate::graph::GraphRead<'_>,
+        previous: Option<&crate::graph::GraphRead<'_>>,
+        producer: [u8; 32],
+        files: impl IntoIterator<Item = SelectedSource>,
+    ) -> Result<Self, Error> {
+        use crate::graph::RootKind;
+        use std::collections::BTreeMap;
+        let mut previous_asts = BTreeMap::new();
+        if let Some(previous) = previous {
+            for ast in previous.component_children(RootKind::Preparation, EdgeKind::Contains)? {
+                match (ast.kind(), ast.edges()) {
+                    (NodeKind::Ast, [Edge { kind: EdgeKind::DerivedFrom, slot: 0, to }]) => {
+                        previous_asts.insert(*to, ast);
+                    }
+                    _ => return Err(Error::Invalid("malformed persisted Prepare AST entry")),
+                }
+            }
+        }
+        let mut batch = Self::new(current.selected_snapshot()?, producer);
+        for entry in files {
+            let file = current.selected_file(entry.package, &entry.path)?
+                .ok_or(Error::Invalid("resolved source is absent from the accepted snapshot"))?;
+            let source = file.executable_provenance(entry.project_name, entry.package_name);
+            let ast = derive_file(&file, source, producer, previous_asts.get(&file.executable_file()))?;
+            batch.add(ast, entry.bindings);
+        }
+        Ok(batch)
     }
 
     pub fn add(&mut self, file: LoweredFile, aliases: Vec<ScalarNamespaceBinding>) {

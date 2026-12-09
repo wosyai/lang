@@ -332,6 +332,12 @@ impl GraphRead<'_> {
         Ok(Some(node))
     }
 
+    pub(crate) fn component_children(&self, role: RootKind, kind: EdgeKind) -> Result<Vec<Node>, Error> {
+        let Some(parent) = self.component(role)? else { return Ok(Vec::new()); };
+        parent.edges().iter().filter(|edge| edge.kind == kind)
+            .map(|edge| load(&self.tx, edge.to)).collect()
+    }
+
     /// Follow exact child links from the authorized root.
     pub fn follow(&self, path: &[(EdgeKind, u32)]) -> Result<Option<Node>, Error> {
         let mut node = load(&self.tx, self.root)?;
