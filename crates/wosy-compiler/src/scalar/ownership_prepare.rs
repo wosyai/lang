@@ -243,6 +243,8 @@ pub(super) fn relate_direct_places(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AccessIntent {
     Observe,
+    Snapshot,
+    Write,
     Borrow(ScalarReferenceMutability),
     ExposeRawAddress,
     CallThroughPlace,
@@ -590,8 +592,8 @@ fn prepare_call(
 
 /// Collect the place-based operations that evaluate at an actual CFG point.
 /// A checked address is an intent, not an issuance: the allocation state
-/// may resolve the value to null on this path. Assignment effects are
-/// separately staged, rather than inferred from evaluating a destination.
+/// may resolve the value to null on this path. Assignment writes belong to
+/// installation, not the earlier computation of their destination.
 pub(super) fn place_accesses(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
@@ -623,6 +625,29 @@ pub(super) fn place_accesses(
         if matches!(tag, SemanticOperation::InvokeName | SemanticOperation::InvokePlace) {
             calls.push(prepare_call(session, root, ordinal)?);
         }
+        if let SemanticOperation::Assign(compound) = tag {
+            let SemanticFact::Operands(operands) = read(session,
+                SemanticQuery::Operands { root: root.clone(), parent: node },
+            )? else { return Err(MissingPlaceFact::InvalidShape); };
+            for operand in operands {
+                if !matches!(operand.role, SemanticOperandRole::AssignmentExpressionDestination(_)) {
+                    continue;
+                }
+                let SemanticNode::Place(destination) = operand.child else {
+                    return Err(MissingPlaceFact::InvalidShape);
+                };
+                let place = prepare_place(session, root, destination)?;
+                places.push(AccessOccurrence {
+                    point: SemanticFlowPoint::PreviousValues(SemanticAssignmentSite::Expression { occurrence: ordinal }),
+                    intent: if compound.is_some() { AccessIntent::Observe } else { AccessIntent::Snapshot },
+                    place: place.clone(),
+                });
+                places.push(AccessOccurrence {
+                    point: SemanticFlowPoint::Execute(node), intent: AccessIntent::Write, place,
+                });
+            }
+            continue;
+        }
         let (point, role, intent) = match tag {
             SemanticOperation::CheckedAddress(mode) =>
                 (SemanticFlowPoint::Execute(node), SemanticOperandRole::ExpressionPlace, AccessIntent::Borrow(mode)),
@@ -647,8 +672,16 @@ pub(super) fn place_accesses(
             _ => None,
         }
     }).collect::<std::collections::BTreeSet<_>>();
-    let block_assignments = groups.iter().map(|&(block, item)| prepare_assignment(session, root, block, item))
+    let block_assignments: Vec<_> = groups.iter().map(|&(block, item)| prepare_assignment(session, root, block, item))
         .collect::<Result<_, _>>()?;
+    for group in &block_assignments {
+        places.extend(group.destinations.iter().cloned().map(|place| AccessOccurrence {
+            point: group.previous, intent: AccessIntent::Snapshot, place,
+        }));
+        places.extend(group.destinations.iter().cloned().map(|place| AccessOccurrence {
+            point: group.install, intent: AccessIntent::Write, place,
+        }));
+    }
     let binding_points = flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter_map(|point| {
         match point {
             SemanticFlowPoint::Install { block, item } if !groups.contains(&(block, item)) =>

@@ -2,7 +2,7 @@
 //! This module does not validate the language or issue a Build verdict.
 
 use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point, PrecisionStats};
-use super::ownership_prepare::{self, AccessIntent, CallOccurrence, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace, ResourceIntent};
+use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurrence, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace, ResourceIntent};
 use super::{
     ScalarReferenceMutability, SemanticBindingStep, SemanticBindingValue, SemanticCaptureFact,
     SemanticExecutionAddress, SemanticFact, SemanticLocalSlot,
@@ -63,6 +63,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) keys: HashMap<OriginKey, Origin>,
     pub(super) points: HashMap<SemanticFlowPoint, Point>,
     pub(super) sites: Vec<BorrowSite>,
+    pub(super) places: Vec<AccessOccurrence>,
     pub(super) incoming_loans: Vec<IncomingLoan>,
     pub(super) call_loans: Vec<CallLoan>,
     pub(super) calls: Vec<DeferredInvocation>,
@@ -255,11 +256,6 @@ pub(super) fn lower_local_origins(
     let mut lower = LocalLowering::default();
     let mut sites = Vec::new();
     for row in &access.places {
-        let occurrence = match row.point {
-            Flow::Execute(SemanticNode::Expression(occurrence))
-            | Flow::SelectInvocation { occurrence } => occurrence,
-            _ => return Err(LoweringError::InvalidPoint),
-        };
         let parent = match row.place.root {
             PlaceRoot::CheckedReference { value: SemanticNode::Expression(ordinal), .. } =>
                 Some(lower.value(ordinal, 0)),
@@ -270,6 +266,9 @@ pub(super) fn lower_local_origins(
             lower.uses.insert((row.point, parent));
         }
         if let AccessIntent::Borrow(mode) = row.intent {
+            let Flow::Execute(SemanticNode::Expression(occurrence)) = row.point else {
+                return Err(LoweringError::InvalidPoint);
+            };
             let loan = Loan(sites.len());
             let destination = OriginKey::Value { occurrence, output: 0 };
             let origin = lower.origin(destination.clone());
@@ -466,7 +465,7 @@ pub(super) fn lower_local_origins(
     let mut incoming_loans = incoming_loans.into_values().collect::<Vec<_>>();
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     Ok(LocalOriginFacts {
-        graph, keys: lower.keys, points, sites, incoming_loans, call_loans, calls,
+        graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
         checked_returns, resource_observations,
     })
 }
@@ -477,12 +476,7 @@ pub(super) fn lower_local_origins(
 pub(super) fn returned_loan_candidates(facts: &LocalOriginFacts) -> BTreeMap<usize, Vec<Loan>> {
     let mut solver = Origins::new(&facts.graph);
     facts.checked_returns.iter().map(|&(position, point, origin)| {
-        let keep = solver.candidates_at(point).filter_map(|(loan, source)| (source == origin).then_some(loan))
-            .collect::<Vec<_>>();
-        let reached = keep.into_iter().filter(|&loan| solver.resolve_live(Candidate {
-            point, origin, loan,
-        }) == OriginVerdict::ReachesPoint).collect();
-        (position, reached)
+        (position, reaching_loans(&mut solver, point, origin))
     }).collect()
 }
 
@@ -498,8 +492,7 @@ pub(super) struct ResourceProvenance {
 }
 
 fn reaching_loans(solver: &mut Origins<'_>, point: Point, origin: Origin) -> Vec<Loan> {
-    let proposed = solver.candidates_at(point).filter_map(|(loan, source)|
-        (source == origin).then_some(loan)).collect::<Vec<_>>();
+    let proposed = solver.candidate_loans(point, origin).collect::<Vec<_>>();
     proposed.into_iter().filter(|&loan|
         solver.resolve_live(Candidate { point, origin, loan }) == OriginVerdict::ReachesPoint
     ).collect()
@@ -638,9 +631,56 @@ pub(super) fn borrow_conflicts(
     (result, solver.stats())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PotentialAccessConflict {
+    pub(super) observation: usize,
+    pub(super) active: Loan,
+    pub(super) overlap: PlaceRelation,
+}
+
+/// Apply the same cheap-candidate/precise-point design to observations and
+/// mutations, not just issuances. An overlap via a reference still needs
+/// authorization from its exact loan lineage before becoming a diagnostic.
+pub(super) fn access_conflicts(
+    facts: &LocalOriginFacts,
+    mut compare_indexes: impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
+) -> (Vec<PotentialAccessConflict>, PrecisionStats) {
+    let mut solver = Origins::new(&facts.graph);
+    let mut conflicts = Vec::new();
+    for (observation, row) in facts.places.iter().enumerate() {
+        let write = match row.intent {
+            AccessIntent::Write => true,
+            AccessIntent::Observe | AccessIntent::CallThroughPlace => false,
+            // A snapshot samples only available previous values, and
+            // discarded outputs may not need a read. Resolve that intent
+            // when transport and the resource state are available.
+            AccessIntent::Snapshot | AccessIntent::Borrow(_) | AccessIntent::ExposeRawAddress => continue,
+        };
+        let point = facts.points[&row.point];
+        let mut candidates = BTreeMap::<Loan, Vec<Origin>>::new();
+        for (loan, origin) in solver.candidates_at(point) {
+            if write || facts.sites.get(loan.0).is_none_or(|site| site.mode == ScalarReferenceMutability::Mutable) {
+                candidates.entry(loan).or_default().push(origin);
+            }
+        }
+        for (active, origins) in candidates {
+            let overlap = facts.sites.get(active.0).map_or(PlaceRelation::Unknown, |site|
+                ownership_prepare::relate_direct_places(&row.place, &site.place,
+                    |left, right| compare_indexes(point, left, right)));
+            if overlap != PlaceRelation::Disjoint && origins.into_iter().any(|origin|
+                solver.resolve(Candidate { point, origin, loan: active }) == OriginVerdict::ReachesPoint)
+            {
+                conflicts.push(PotentialAccessConflict { observation, active, overlap });
+            }
+        }
+    }
+    (conflicts, solver.stats())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scalar::SemanticAssignmentSite;
     use crate::scalar::{
         derive_scalar_declarations_from_cst, prepare_scalar_project, ScalarPreparationInputs,
         ScalarTargetLayout, SemanticBodyId,
@@ -817,6 +857,16 @@ u8() inspect = fn {
     *left
 };
 "#);
+        let snapshots = facts.places.iter().filter(|row| row.intent == AccessIntent::Snapshot)
+            .map(|row| row.point).collect::<Vec<_>>();
+        let writes = facts.places.iter().filter(|row| row.intent == AccessIntent::Write)
+            .map(|row| row.point).collect::<Vec<_>>();
+        let [SemanticFlowPoint::PreviousValues(SemanticAssignmentSite::Block { block, item }), second_sample]
+            = snapshots.as_slice() else { panic!("expected two prior values"); };
+        assert_eq!(second_sample, &snapshots[0]);
+        assert_eq!(writes, vec![SemanticFlowPoint::Install { block: *block, item: *item }; 2]);
+        let (candidates, _) = access_conflicts(&facts, |_, _, _| IndexRelation::Unknown);
+        assert!(candidates.is_empty());
         let [first, second] = facts.sites.as_slice() else { panic!("expected two births"); };
         let mut pass = Origins::new(&facts.graph);
         assert_eq!(pass.resolve_live(Candidate { point, origin, loan: first.loan }), OriginVerdict::NotAtPoint);

@@ -171,6 +171,13 @@ impl<'a> Origins<'a> {
         })
     }
 
+    /// When the consumer already knows the operand, do not enumerate other
+    /// origins live at the point before refining this one.
+    pub(super) fn candidate_loans(&self, point: Point, origin: Origin) -> impl Iterator<Item = Loan> + '_ {
+        self.live[point.0].contains(&origin).then_some(&self.global[origin.0])
+            .into_iter().flatten().copied()
+    }
+
     pub(super) fn resolve(&mut self, candidate: Candidate) -> OriginVerdict {
         let Candidate { point, origin, loan } = candidate;
         if !self.reachable[point.0] || !self.global[origin.0].contains(&loan) {
