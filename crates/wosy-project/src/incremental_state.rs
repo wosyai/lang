@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS incremental_worktree_v1 (
     executable BLOB NOT NULL,
     annotations BLOB NOT NULL,
     daemon_root BLOB,
+    delta_base BLOB,
     CHECK (event > 0)
 );
 CREATE TABLE IF NOT EXISTS incremental_pending_v1 (
@@ -48,7 +49,20 @@ pub struct Revision {
     pub lineage: String,
     pub event: u64,
     pub roots: SourceRoots,
+    /// Root published for the current local revision, if acknowledged.
     pub daemon_root: Option<Identity>,
+    /// Last selected daemon root. This remains the delta base while a newer
+    /// local revision is in flight.
+    pub delta_base: Option<Identity>,
+}
+
+impl Revision {
+    pub fn event_id(&self) -> Identity {
+        let mut hash = blake3::Hasher::new_derive_key("Wosy workspace revision event v1");
+        hash.update(self.lineage.as_bytes());
+        hash.update(&self.event.to_be_bytes());
+        *hash.finalize().as_bytes()
+    }
 }
 
 #[derive(Debug)]
@@ -111,22 +125,22 @@ impl ClientState {
         if let Some(old) = &previous {
             if old.roots == roots { return Ok(old.clone()); }
         }
-        let (lineage, event) = match previous {
-            Some(old) => (old.lineage, old.event.checked_add(1).ok_or(Error::Exhausted)?),
-            None => (Uuid::now_v7().to_string(), 1),
+        let (lineage, event, delta_base) = match previous {
+            Some(old) => (old.lineage, old.event.checked_add(1).ok_or(Error::Exhausted)?, old.delta_base),
+            None => (Uuid::now_v7().to_string(), 1, None),
         };
         let ordinal = i64::try_from(event).map_err(|_| Error::Exhausted)?;
         tx.execute(
             "INSERT INTO incremental_worktree_v1
-             (name,lineage,event,input,executable,annotations,daemon_root)
-             VALUES (?1,?2,?3,?4,?5,?6,NULL)
+             (name,lineage,event,input,executable,annotations,daemon_root,delta_base)
+             VALUES (?1,?2,?3,?4,?5,?6,NULL,?7)
              ON CONFLICT(name) DO UPDATE SET
              event=excluded.event,input=excluded.input,executable=excluded.executable,
              annotations=excluded.annotations,daemon_root=NULL",
-            params![worktree, &lineage, ordinal, &roots.input, &roots.executable, &roots.annotations],
+            params![worktree, &lineage, ordinal, &roots.input, &roots.executable, &roots.annotations, &delta_base],
         )?;
         tx.commit()?;
-        Ok(Revision { lineage, event, roots, daemon_root: None })
+        Ok(Revision { lineage, event, roots, daemon_root: None, delta_base })
     }
 
     /// Store a transport result only if its request still concerns the same
@@ -138,7 +152,7 @@ impl ClientState {
         root: Identity,
     ) -> Result<bool, Error> {
         let count = self.db.execute(
-            "UPDATE incremental_worktree_v1 SET daemon_root=?1 WHERE name=?2
+            "UPDATE incremental_worktree_v1 SET daemon_root=?1,delta_base=?1 WHERE name=?2
              AND lineage=?3 AND event=?4 AND input=?5 AND executable=?6 AND annotations=?7",
             params![
                 &root, worktree, &revision.lineage, revision.event, &revision.roots.input,
@@ -154,8 +168,10 @@ impl ClientState {
         &self, worktree: &str, revision: &Revision, missing: Identity,
     ) -> Result<bool, Error> {
         let count = self.db.execute(
-            "UPDATE incremental_worktree_v1 SET daemon_root=NULL WHERE name=?1
-             AND lineage=?2 AND event=?3 AND daemon_root=?4",
+            "UPDATE incremental_worktree_v1
+             SET daemon_root=CASE WHEN daemon_root=?4 THEN NULL ELSE daemon_root END,
+                 delta_base=CASE WHEN delta_base=?4 THEN NULL ELSE delta_base END
+             WHERE name=?1 AND lineage=?2 AND event=?3 AND (daemon_root=?4 OR delta_base=?4)",
             params![worktree, &revision.lineage, revision.event, &missing],
         )?;
         Ok(count == 1)
@@ -239,7 +255,7 @@ impl ClientState {
 
 }
 
-const SELECT: &str = "SELECT lineage,event,input,executable,annotations,daemon_root
+const SELECT: &str = "SELECT lineage,event,input,executable,annotations,daemon_root,delta_base
                       FROM incremental_worktree_v1 WHERE name=?1";
 
 fn read_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<Revision> {
@@ -248,6 +264,7 @@ fn read_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<Revision> {
         event: row.get(1)?,
         roots: SourceRoots { input: row.get(2)?, executable: row.get(3)?, annotations: row.get(4)? },
         daemon_root: row.get(5)?,
+        delta_base: row.get(6)?,
     })
 }
 
@@ -261,6 +278,7 @@ mod tests {
         let first = SourceRoots { input: [1; 32], executable: [2; 32], annotations: [3; 32] };
         let mut state = ClientState::open(&dir).unwrap();
         let a = state.observe("active", first.clone()).unwrap();
+        assert!(state.acknowledge("active", &a, [7; 32]).unwrap());
         let mut edited = first.clone();
         edited.annotations = [4; 32];
         let b = state.observe("active", edited).unwrap();
@@ -268,6 +286,9 @@ mod tests {
         assert_eq!(a_again.event, a.event + 2);
         assert_eq!(a_again.lineage, a.lineage);
         assert_eq!(a_again.roots.executable, b.roots.executable);
+        assert_eq!(b.delta_base, Some([7; 32]));
+        assert_eq!(a_again.delta_base, Some([7; 32]));
+        assert!(a_again.daemon_root.is_none());
         assert!(!state.acknowledge("active", &a, [8; 32]).unwrap());
         assert!(state.acknowledge("active", &a_again, [9; 32]).unwrap());
         drop(state);
