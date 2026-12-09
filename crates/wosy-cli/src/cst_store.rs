@@ -1,6 +1,7 @@
 //! Client-side content-addressed CST state. The daemon never opens the local
 //! project checkout to reconstruct a source file.
 use std::{fs::{self, OpenOptions}, io::{self, Write}, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
+use wosy_project::incremental_state::{ClientState, FileRoots};
 use wosy_protocol::{source::identity, CstDelta, Identity, StructuralElement};
 
 pub struct CstStore {
@@ -12,6 +13,43 @@ impl CstStore {
         let nodes = project.join(".wosy/cst/nodes");
         fs::create_dir_all(&nodes)?;
         Ok(Self { nodes })
+    }
+
+    /// Rebuild the tooling view from the committed local selection. The
+    /// operation is idempotent after a process dies between database
+    /// acknowledgement and publishing current.json.
+    pub fn publish_view(&self, state: &mut ClientState, worktree: &str, event: Identity) -> io::Result<bool> {
+        state.with_acknowledged_files(worktree, event.0, |root, files| {
+            self.write_view(root, event, files)
+        }).map_err(io::Error::other)
+    }
+
+    fn write_view(&self, root: [u8; 32], event: Identity, files: &[FileRoots]) -> io::Result<()> {
+        let base = self.nodes.parent().ok_or_else(|| io::Error::other("CST node directory has no parent"))?;
+        let mut rows = Vec::new();
+        let hex = |id| blake3::Hash::from_bytes(id).to_hex().to_string();
+        for file in files {
+            rows.push(serde_json::json!({
+                "package": hex(file.package), "path": file.path,
+                "executable": hex(file.executable), "annotations": hex(file.annotations),
+            }));
+        }
+        let view = serde_json::json!({ "schema": 1, "event": hex(event.0), "snapshot": hex(root), "files": rows });
+        static NEXT_VIEW: AtomicU64 = AtomicU64::new(0);
+        let temporary = base.join(format!(".current-{}-{}", std::process::id(),
+            NEXT_VIEW.fetch_add(1, Ordering::Relaxed)));
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&temporary)?;
+        let written = (|| -> io::Result<()> {
+            serde_json::to_writer(&mut file, &view).map_err(io::Error::other)?;
+            file.sync_all()
+        })();
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&temporary, base.join("current.json")));
+        if result.is_err() { let _ = fs::remove_file(&temporary); }
+        result?;
+        #[cfg(unix)]
+        fs::File::open(base)?.sync_all()?;
+        Ok(())
     }
 
     fn node_path(&self, id: Identity) -> PathBuf {

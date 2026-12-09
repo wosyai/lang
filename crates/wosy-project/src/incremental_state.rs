@@ -218,15 +218,27 @@ impl ClientState {
     }
 
     pub fn accepted_files(&self, worktree: &str, delta_base: Identity) -> Result<Vec<FileRoots>, Error> {
-        let mut stmt = self.db.prepare(
-            "SELECT f.package,f.path,f.executable,f.annotations,f.statements FROM incremental_file_base_v2 f
-             JOIN incremental_worktree_v1 w ON w.name=f.workspace
-             WHERE f.workspace=?1 AND w.delta_base=?2 ORDER BY f.package,f.path",
-        )?;
-        let rows = stmt.query_map(params![worktree, &delta_base], |row| Ok(FileRoots {
-            package: row.get(0)?, path: row.get(1)?, executable: row.get(2)?, annotations: row.get(3)?, statements: row.get(4)?,
-        }))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        accepted_files(&self.db, worktree, delta_base)
+    }
+
+    /// Serialize updating the local tool-facing view with new observations.
+    /// The caller writes its view of an already committed selection; a newer
+    /// event cannot race the filesystem replacement.
+    pub fn with_acknowledged_files(
+        &mut self,
+        worktree: &str,
+        event: Identity,
+        publish: impl FnOnce(Identity, &[FileRoots]) -> std::io::Result<()>,
+    ) -> Result<bool, Error> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(current) = tx.query_row(SELECT, params![worktree], read_revision).optional()?
+            else { return Ok(false); };
+        let Some(root) = current.daemon_root.filter(|_| current.event_id() == event)
+            else { return Ok(false); };
+        let files = accepted_files(&tx, worktree, root)?;
+        publish(root, &files)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// The daemon has lost an eventual publication after recovery. Resubmit
@@ -320,6 +332,19 @@ impl ClientState {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+}
+
+fn accepted_files(db: &Connection, worktree: &str, root: Identity) -> Result<Vec<FileRoots>, Error> {
+    let mut stmt = db.prepare(
+        "SELECT f.package,f.path,f.executable,f.annotations,f.statements FROM incremental_file_base_v2 f
+         JOIN incremental_worktree_v1 w ON w.name=f.workspace
+         WHERE f.workspace=?1 AND w.delta_base=?2 ORDER BY f.package,f.path",
+    )?;
+    let rows = stmt.query_map(params![worktree, &root], |row| Ok(FileRoots {
+        package: row.get(0)?, path: row.get(1)?, executable: row.get(2)?, annotations: row.get(3)?,
+        statements: row.get(4)?,
+    }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 const SELECT: &str = "SELECT lineage,event,input,executable,annotations,daemon_root,delta_base
