@@ -39,6 +39,8 @@ pub(super) struct Graph {
     pub(super) origins: usize,
     pub(super) entry: Point,
     pub(super) edges: Vec<Edge>,
+    /// Origins whose current values are used immediately at these points.
+    pub(super) uses: Vec<(Point, Origin)>,
 }
 
 /// A client determines actual overlap and which origins can participate in
@@ -53,6 +55,7 @@ pub(super) struct Candidate {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum OriginVerdict {
     NotInFunctionWideRelation,
+    NotLiveAtPoint,
     NotAtPoint,
     ReachesPoint,
 }
@@ -68,6 +71,7 @@ pub(super) struct Origins<'a> {
     incoming: Vec<Vec<usize>>,
     reachable: Vec<bool>,
     global: Vec<BTreeSet<Loan>>,
+    live: HashSet<(Point, Origin)>,
     stats: PrecisionStats,
 }
 
@@ -117,7 +121,38 @@ impl<'a> Origins<'a> {
                 }
             }
         }
-        Self { graph, incoming, reachable, global, stats: PrecisionStats::default() }
+        // Ordinary backwards liveness carries one origin at a time; it has
+        // no point-specific subset relation and never visits an unreachable
+        // predecessor. Record only pairs demanded by an actual use.
+        let mut live = HashSet::new();
+        let mut demand = graph.uses.clone();
+        while let Some((point, origin)) = demand.pop() {
+            assert!(origin.0 < graph.origins);
+            if !reachable[point.0] || !live.insert((point, origin)) {
+                continue;
+            }
+            for &index in &incoming[point.0] {
+                let edge = &graph.edges[index];
+                if !reachable[edge.from.0] {
+                    continue;
+                }
+                match edge.assignments.iter().find(|row| row.destination == origin) {
+                    Some(row) => demand.extend(row.sources.iter().map(|&source| (edge.from, source))),
+                    None => demand.push((edge.from, origin)),
+                }
+            }
+        }
+        Self { graph, incoming, reachable, global, live, stats: PrecisionStats::default() }
+    }
+
+    /// Check an origin only if its value may still participate in an authored
+    /// operation. The location-sensitive pass refines loan reachability, not
+    /// whether a semantically absent use should be manufactured.
+    pub(super) fn resolve_live(&mut self, candidate: Candidate) -> OriginVerdict {
+        if !self.live.contains(&(candidate.point, candidate.origin)) {
+            return OriginVerdict::NotLiveAtPoint;
+        }
+        self.resolve(candidate)
     }
 
     pub(super) fn resolve(&mut self, candidate: Candidate) -> OriginVerdict {
@@ -176,7 +211,7 @@ mod tests {
             edge(2, 4, vec![], vec![]),
             edge(3, 4, vec![], vec![]),
             edge(4, 5, vec![Assignment { destination: Origin(1), sources: vec![] }], vec![]),
-        ] };
+        ], uses: vec![] };
         let mut analysis = Origins::new(&graph);
         assert_eq!(analysis.resolve(observe(3, 2, 0)), OriginVerdict::NotInFunctionWideRelation);
         assert_eq!(analysis.stats(), PrecisionStats::default());
@@ -197,12 +232,29 @@ mod tests {
                 Assignment { destination: Origin(0), sources: vec![Origin(1)] },
                 Assignment { destination: Origin(1), sources: vec![Origin(0)] },
             ], vec![]),
-        ] };
+        ], uses: vec![] };
         let mut analysis = Origins::new(&graph);
         assert_eq!(analysis.resolve(observe(2, 0, 0)), OriginVerdict::NotAtPoint);
         assert_eq!(analysis.resolve(observe(2, 0, 1)), OriginVerdict::ReachesPoint);
         assert_eq!(analysis.resolve(observe(2, 1, 0)), OriginVerdict::ReachesPoint);
         assert_eq!(analysis.resolve(observe(2, 1, 1)), OriginVerdict::NotAtPoint);
+    }
+
+    #[test]
+    fn use_demand_does_not_survive_strong_update() {
+        let graph = Graph { points: 4, origins: 2, entry: Point(0), edges: vec![
+            edge(0, 1, vec![], vec![
+                Issuance { origin: Origin(0), loan: Loan(0) },
+                Issuance { origin: Origin(1), loan: Loan(1) },
+            ]),
+            edge(1, 2, vec![Assignment { destination: Origin(0), sources: vec![Origin(1)] }], vec![]),
+            edge(2, 3, vec![], vec![]),
+        ], uses: vec![(Point(2), Origin(0))] };
+        let mut analysis = Origins::new(&graph);
+        assert_eq!(analysis.resolve_live(observe(1, 0, 0)), OriginVerdict::NotLiveAtPoint);
+        assert_eq!(analysis.resolve_live(observe(1, 1, 1)), OriginVerdict::ReachesPoint);
+        assert_eq!(analysis.resolve_live(observe(2, 0, 1)), OriginVerdict::ReachesPoint);
+        assert_eq!(analysis.resolve_live(observe(3, 0, 1)), OriginVerdict::NotLiveAtPoint);
     }
 
     #[test]
@@ -212,7 +264,7 @@ mod tests {
             edge(1, 2, vec![Assignment { destination: Origin(1), sources: vec![Origin(0)] }], vec![]),
             edge(2, 1, vec![], vec![]),
             edge(1, 3, vec![Assignment { destination: Origin(0), sources: vec![] }], vec![]),
-        ] };
+        ], uses: vec![] };
         let mut analysis = Origins::new(&graph);
         assert_eq!(analysis.resolve(observe(3, 0, 0)), OriginVerdict::NotAtPoint);
         assert_eq!(analysis.resolve(observe(3, 1, 0)), OriginVerdict::ReachesPoint);
