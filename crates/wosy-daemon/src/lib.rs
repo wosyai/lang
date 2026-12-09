@@ -15,3 +15,5 @@ pub mod prepare;
 pub mod artifact;
 
 pub mod comptime;
+
+pub mod resources;

@@ -11,13 +11,14 @@ path = "src/lib.rs"
 compiler-kernel = ["dep:wosy-compiler"]
 
 [dependencies]
+affinitypool = "=0.8.0"
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wosy-compiler = { workspace = true, optional = true }
 wosy-protocol = { path = "../wosy-protocol" }
 wosy-syntax.workspace = true
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["rt", "sync"] }
 surrealkv = { version = "=1.4.0", default-features = false }
 
 [dev-dependencies]
