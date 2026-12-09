@@ -36,7 +36,6 @@ git -C "$tmp/upstream" -c user.name=Fixture -c user.email=fixture@example.invali
     "$wosy" dep sync
     cat > src/main.w <<'WOSY'
 %%start
-std = namespace std "bootstrap.w";
 u8(u8) mode = fn(value) {
 	value +@ 10
 };
@@ -46,15 +45,12 @@ u8(u64) select = fn(index) {
 };
 u8 a = mode(1);
 u8 b = select(1);
-if (a == 11) { std.print("baseline wrapping\n"); };
-if (a == 12) { std.print("patched wrapping\n"); };
-if (b == 43) { std.print("baseline index\n"); };
+if (a != 11 || b != 43) { core.system_panic(); };
 %%end
 WOSY
     for profile in dev wasm; do
         build "$profile"
-        out=$(run "$profile")
-        [[ $out == $'baseline wrapping\nbaseline index' ]]
+        run "$profile"
     done
     sed -i '0,/core.add_wrapping<u8>(left, right)/s//core.add_wrapping<u8>(core.add_wrapping<u8>(left, right), 1)/' deps/std/src/integer_modes.w
     "$wosy" dep snapshot
@@ -64,9 +60,12 @@ WOSY
             printf '%s accepted stale artifact after std policy modification\n' "$profile" >&2
             exit 1
         fi
+        grep -Fq 'artifact manifest is stale' "$tmp/stale"
+    done
+    sed -i 's/a != 11/a != 12/' src/main.w
+    for profile in dev wasm; do
         build "$profile"
-        out=$(run "$profile")
-        [[ $out == $'patched wrapping\nbaseline index' ]]
+        run "$profile"
     done
     sed -i 's/index >= count/index >= count || index == 1/' deps/std/src/checked_access.w
     "$wosy" dep snapshot
