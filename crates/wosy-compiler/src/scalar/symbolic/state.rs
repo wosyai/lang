@@ -236,6 +236,7 @@ pub struct ReturningState<V> {
     pub outputs: Vec<V>,
     pub memory: Memory<V>,
     pub path: PathCondition,
+    pub observations: super::PlaceObservations,
 }
 
 #[cfg(test)]

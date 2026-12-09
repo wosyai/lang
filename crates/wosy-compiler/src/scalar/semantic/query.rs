@@ -25,6 +25,7 @@ pub enum SemanticQuery {
     /// Actual prepared projections, not a new traversal of the assignment.
     AssignmentGroup { root: SemanticExecutionAddress, block: usize, item: usize },
     BindingInstall { root: SemanticExecutionAddress, block: usize, item: usize },
+    PublishedOutputs { root: SemanticExecutionAddress, block: usize },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -83,6 +84,14 @@ pub enum SemanticFact {
     Capture(SemanticCaptureFact),
     AssignmentGroup(SemanticAssignment),
     BindingInstall(SemanticBindingInstall),
+    PublishedOutputs(Vec<SemanticPublishedOutput>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticPublishedOutput {
+    pub position: usize,
+    pub producer: SemanticNode,
+    pub projection: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -269,6 +278,31 @@ impl<'a> Execution<'a> {
             Self::Initialization(init) => (&init.topology.structure, &init.topology.occurrences),
             Self::Closure(closure) => (&closure.body.structure, &closure.body.occurrences),
         }
+    }
+
+    fn published_outputs(&self, block: usize) -> SemanticLookup<Vec<SemanticPublishedOutput>> {
+        let (structure, _) = self.structure();
+        let Some(region) = structure.blocks.get(block) else { return SemanticLookup::Absent; };
+        let mut outputs = region.final_outputs().collect::<Vec<_>>();
+        outputs.sort_unstable_by_key(|row| row.output);
+        if outputs.windows(2).any(|pair| pair[0].output == pair[1].output) {
+            return SemanticLookup::Unavailable;
+        }
+        let mut projection = BTreeMap::new();
+        let result = outputs.into_iter().map(|row| {
+            // The Prepare region repeats a single tail occurrence for a
+            // projected output tuple. Multiple authored expressions instead
+            // have distinct occurrences, each with its own primary output.
+            let position = projection.entry(row.expression.0).or_insert(0);
+            let fact = SemanticPublishedOutput {
+                position: row.output,
+                producer: SemanticNode::Expression(row.expression.0),
+                projection: *position,
+            };
+            *position += 1;
+            fact
+        }).collect();
+        SemanticLookup::Found(result)
     }
 
     fn binding_install(&self, block: usize, item: usize) -> SemanticLookup<SemanticBindingInstall> {
@@ -523,6 +557,8 @@ fn compare_query(
             .bind(|scope| scope.assignment_group(*block, *item).map(SemanticFact::AssignmentGroup)),
         SemanticQuery::BindingInstall { root, block, item } => execution(prepared, root)
             .bind(|scope| scope.binding_install(*block, *item).map(SemanticFact::BindingInstall)),
+        SemanticQuery::PublishedOutputs { root, block } => execution(prepared, root)
+            .bind(|scope| scope.published_outputs(*block).map(SemanticFact::PublishedOutputs)),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.
         SemanticQuery::ModuleInitialization(_) | SemanticQuery::OrdinaryBody(_) =>

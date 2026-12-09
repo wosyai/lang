@@ -35,7 +35,7 @@ pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState
 
 mod evaluate;
 
-pub use evaluate::{ClosedReturn, ExecutionPartition, ObservedCall, PendingExecution, SymbolicPlace, Value};
+pub use evaluate::{ClosedReturn, ExecutionPartition, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, SymbolicPlace, Value};
 
 mod pure;
 
@@ -52,3 +52,7 @@ pub use cells::{ArrayCells, CellContent, InitialCellOutcome, InitialCells};
 mod precision;
 
 pub use precision::{observe_scalar, ScalarPrecision, TypedObservation};
+
+mod trace;
+
+pub use trace::{PathTrace, TraceStep};

@@ -5,7 +5,7 @@ use super::super::{
     PreparedScalarProject, SemanticAssignment, SemanticBindingInstall, SemanticConstant, SemanticExecutionAddress, SemanticFact,
     SemanticFlow, SemanticInvocation, SemanticLookup, SemanticNode, SemanticOperand,
     SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
-    SemanticReads, SemanticStorageFact, SemanticType,
+    SemanticPublishedOutput, SemanticReads, SemanticStorageFact, SemanticType,
 };
 
 /// An occurrence's own operation and its typed value. Other facts (operands,
@@ -87,6 +87,14 @@ impl<'p> PreparedExecution<'p> {
     {
         only(self.reads.read(SemanticQuery::AssignmentGroup { root: root.clone(), block, item }), |fact| match fact {
             SemanticFact::AssignmentGroup(assignment) => Some(assignment), _ => None,
+        })
+    }
+
+    pub fn published_outputs(&mut self, root: &SemanticExecutionAddress, block: usize)
+        -> SemanticLookup<Vec<SemanticPublishedOutput>>
+    {
+        only(self.reads.read(SemanticQuery::PublishedOutputs { root: root.clone(), block }), |fact| match fact {
+            SemanticFact::PublishedOutputs(outputs) => Some(outputs), _ => None,
         })
     }
 
