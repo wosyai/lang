@@ -66,9 +66,9 @@ where
     };
     let mut comptime = Vec::new();
     for fragment in fragments {
-        let expected = (fragment.fragment, fragment.specialization);
+        let expected = (fragment.fragment, fragment.specialization, fragment.expected_inputs);
         let value = execute_comptime(preparation, fragment).await?;
-        if (value.fragment, value.specialization) != expected || value.preparation != preparation {
+        if (value.fragment, value.specialization, value.effective_inputs) != expected || value.preparation != preparation {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime result does not match prepared specialization"));
         }
         comptime.push(value);

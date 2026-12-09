@@ -3,9 +3,10 @@
 //! compiler verdicts, current operands, or resolved project inputs.
 use crate::{
     comptime::{accept_results, ExpectedInvocation},
-    graph::{Error, GraphStore, Node, NodeId, SnapshotId},
+    graph::{Error, GraphStore, Node, NodeId, Retainer, SnapshotId},
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedInputs},
 };
+use std::collections::BTreeSet;
 use wosy_protocol::{Artifact, ComptimeFragment, Diagnostic, Outcome, Projection, Request, Response};
 
 /// The host lists only unresolved invocations in the client request. It
@@ -45,12 +46,13 @@ struct Pending {
 pub struct Session<'graph, P> {
     store: &'graph GraphStore,
     producers: P,
+    principal: Retainer,
     pending: Option<Pending>,
 }
 
 impl<'graph, P: CompilerProducers> Session<'graph, P> {
-    pub fn new(store: &'graph GraphStore, producers: P) -> Self {
-        Self { store, producers, pending: None }
+    pub fn new(store: &'graph GraphStore, principal: Retainer, producers: P) -> Self {
+        Self { store, principal, producers, pending: None }
     }
 
     pub async fn compile(
@@ -58,6 +60,9 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
         scope: PreparationScope,
         request: Request,
     ) -> Result<Response, Error> {
+        if scope.source.principal != self.principal || scope.prepared.principal != self.principal {
+            return Err(Error::Invalid("session and command belong to different workspaces"));
+        }
         match request {
             Request::Prepare { base, revision, lowered } => {
                 if self.pending.is_some() {
@@ -72,6 +77,7 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                     }
                     Ok(PreparationResponse::Prepared(prepared)) => {
                         let SelectedComptime { expected, missing } = self.producers.select_comptime(&prepared)?;
+                        validate_selection(&expected, &missing)?;
                         let preparation = prepared.snapshot.wire();
                         self.pending = Some(Pending { prepared, invocations: expected });
                         Ok(Response::Prepared { preparation, fragments: missing })
@@ -103,4 +109,27 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
             _ => Err(Error::Invalid("retention requires the host's authenticated retention dispatcher")),
         }
     }
+}
+
+fn validate_selection(expected: &[ExpectedInvocation], missing: &[ComptimeFragment]) -> Result<(), Error> {
+    let mut all = BTreeSet::new();
+    let mut needed = BTreeSet::new();
+    for invocation in expected {
+        let position = (invocation.fragment, wosy_protocol::Identity(invocation.inputs.specialize));
+        if !all.insert(position) {
+            return Err(Error::Invalid("Prepare selected one comptime invocation more than once"));
+        }
+        if invocation.retained.is_none() {
+            needed.insert((position, invocation.inputs.key()?.wire()));
+        }
+    }
+    for fragment in missing {
+        if !needed.remove(&((fragment.fragment, fragment.specialization), fragment.expected_inputs)) {
+            return Err(Error::Invalid("runner fragment is not the one requested by Prepare"));
+        }
+    }
+    if !needed.is_empty() {
+        return Err(Error::Invalid("Prepare requires a comptime fragment not given to the runner"));
+    }
+    Ok(())
 }

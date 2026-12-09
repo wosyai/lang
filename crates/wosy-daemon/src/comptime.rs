@@ -23,6 +23,10 @@ pub struct ComptimeInputs {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ComptimeKey([u8; 32]);
 
+impl ComptimeKey {
+    pub fn wire(self) -> wosy_protocol::Identity { wosy_protocol::Identity(self.0) }
+}
+
 impl ComptimeInputs {
     pub fn key(&self) -> Result<ComptimeKey, Error> {
         let mut hash = blake3::Hasher::new_derive_key("Wosy comptime evaluator inputs v1");

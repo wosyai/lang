@@ -106,6 +106,7 @@ pub struct ComptimeFragment {
     pub fragment: Identity,
     pub specialization: Identity,
     pub evaluator_ir: Vec<u8>,
+    pub expected_inputs: Identity,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
