@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS incremental_branch_root_v1 (
     branch TEXT PRIMARY KEY,
     root BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS incremental_explicit_pin_v1 (
+    name TEXT PRIMARY KEY,
+    root BLOB NOT NULL
+);
 ";
 
 pub type Identity = [u8; 32];
@@ -67,6 +71,18 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingUpload {
+    pub id: Identity,
+    pub manifest: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RetainedRoot {
+    Branch { branch: String, root: Identity },
+    Explicit { name: String, root: Identity },
+}
 
 pub struct ClientState {
     db: Connection,
@@ -132,6 +148,19 @@ impl ClientState {
         Ok(count == 1)
     }
 
+    /// The daemon has lost an eventual publication after recovery. Resubmit
+    /// the same source observation; do not manufacture a new revision event.
+    pub fn daemon_root_missing(
+        &self, worktree: &str, revision: &Revision, missing: Identity,
+    ) -> Result<bool, Error> {
+        let count = self.db.execute(
+            "UPDATE incremental_worktree_v1 SET daemon_root=NULL WHERE name=?1
+             AND lineage=?2 AND event=?3 AND daemon_root=?4",
+            params![worktree, &revision.lineage, revision.event, &missing],
+        )?;
+        Ok(count == 1)
+    }
+
     pub fn remember_pending(
         &self,
         worktree: &str,
@@ -146,6 +175,19 @@ impl ClientState {
             params![&id, worktree, &revision.lineage, revision.event, manifest],
         )?;
         Ok(count == 1)
+    }
+
+    /// A newer event supersedes old requests even if all bytes have reverted.
+    pub fn current_uploads(&self, worktree: &str) -> Result<Vec<PendingUpload>, Error> {
+        let mut stmt = self.db.prepare(
+            "SELECT p.id,p.manifest FROM incremental_pending_v1 p
+             JOIN incremental_worktree_v1 w ON w.name=p.worktree AND w.lineage=p.lineage AND w.event=p.event
+             WHERE w.name=?1 ORDER BY p.id",
+        )?;
+        let rows = stmt.query_map(params![worktree], |row| Ok(PendingUpload {
+            id: row.get(0)?, manifest: row.get(1)?,
+        }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn confirm_pending(&self, id: Identity) -> Result<(), Error> {
@@ -163,6 +205,38 @@ impl ClientState {
         )?;
         Ok(())
     }
+    /// Ack from the daemon established the durable graph pin first.
+    pub fn record_explicit_pin(&self, name: &str, root: Identity) -> Result<(), Error> {
+        self.db.execute(
+            "INSERT INTO incremental_explicit_pin_v1 (name,root) VALUES (?1,?2)
+             ON CONFLICT(name) DO UPDATE SET root=excluded.root", params![name, &root],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_explicit_pin(&self, name: &str) -> Result<(), Error> {
+        self.db.execute("DELETE FROM incremental_explicit_pin_v1 WHERE name=?1", params![name])?;
+        Ok(())
+    }
+
+    pub fn retained_roots(&self) -> Result<Vec<RetainedRoot>, Error> {
+        let mut stm = self.db.prepare(
+            "SELECT branch,root,0 FROM incremental_branch_root_v1
+             UNION ALL
+             SELECT name,root,1 FROM incremental_explicit_pin_v1 ORDER BY 3,1",
+        )?;
+        let rows = stm.query_map([], |row| {
+            let name = row.get(0)?;
+            let root = row.get(1)?;
+            Ok(if row.get::<_, i64>(2)? == 0 {
+                RetainedRoot::Branch { branch: name, root }
+            } else {
+                RetainedRoot::Explicit { name, root }
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
 }
 
 const SELECT: &str = "SELECT lineage,event,input,executable,annotations,daemon_root
