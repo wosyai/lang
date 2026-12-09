@@ -59,7 +59,7 @@ fn fail(result: Output, message: &str) {
 }
 
 #[test]
-fn init_creates_a_parseable_package_with_empty_lock_and_named_profiles() {
+fn init_creates_a_parseable_package_with_stock_std_and_named_profiles() {
     let temp = Temp::new();
     let app = temp.directory("my_app");
     let library = temp.directory("my_library");
@@ -86,11 +86,15 @@ fn init_creates_a_parseable_package_with_empty_lock_and_named_profiles() {
         );
         assert!(!package.join("references").exists());
         let lock = fs::read_to_string(package.join("wosy.lock")).unwrap();
-        assert_eq!(
-            PackageLock::parse(lock.clone()).unwrap(),
-            PackageLock::default(),
-        );
-        assert_eq!(lock, PackageLock::default().render());
+        let locked = PackageLock::parse(lock.clone()).unwrap();
+        assert_eq!(locked.packages.len(), 1);
+        assert_eq!(locked.packages["std"].source.origin, "https://github.com/wosyai/lang.git");
+        assert_eq!(locked.packages["std"].source.package_path, "stdlib");
+        assert_eq!(lock, locked.render());
+        assert!(package.join("deps/std/src/bootstrap.w").is_file());
+        assert!(package.join("deps/.wosy-pins/std").is_file());
+        assert_eq!(manifest["dependencies"]["std"]["git"].as_str(),
+            Some("https://github.com/wosyai/lang.git"));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(
                 &fs::read_to_string(package.join("wosy.meta.json")).unwrap()
@@ -108,7 +112,8 @@ fn init_creates_a_parseable_package_with_empty_lock_and_named_profiles() {
     pass(wosy(&app, &["dep", "add", "../my_library"]));
     pass(wosy(&app, &["dep", "sync"]));
     assert_eq!(fs::read(app.join("wosy.lock")).unwrap(), lock);
-    assert!(!app.join("deps").exists());
+    assert!(app.join("deps/std").is_dir());
+    assert!(!app.join("deps/my_library").exists());
 
     let config = ProjectConfiguration::load(&app).unwrap();
     assert_eq!(config.default_target, "app");
