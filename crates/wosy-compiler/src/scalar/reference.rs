@@ -7710,8 +7710,8 @@ pub(super) enum OccurrenceParent {
     Block(BlockOrdinal),
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) enum OccurrenceEdge {
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum OccurrenceEdge {
     CallArgument(usize),
     GeneratedArrayFactory,
     GeneratedArrayExtent,
@@ -7847,6 +7847,7 @@ pub(super) enum OccurrenceRole {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct OccurrenceMetadata {
     pub(super) role: OccurrenceRole,
+    pub(super) operation: SemanticOperation,
     pub(super) span: ByteSpan,
     pub(super) requires_plain_name: bool,
     pub(super) requires_direct_destination: bool,
@@ -8630,6 +8631,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     fn record_occurrence(
         &mut self,
         role: OccurrenceRole,
+        operation: SemanticOperation,
         span: ByteSpan,
         parent: OccurrenceParent,
         edge: OccurrenceEdge,
@@ -8639,6 +8641,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             .push(self.reserve_legacy(parent, edge));
         self.occurrences.push(OccurrenceMetadata {
             role,
+            operation,
             span,
             requires_plain_name: false,
             requires_direct_destination: false,
@@ -8687,6 +8690,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     ) -> Result<OccurrenceOrdinal, ReferenceAnalysisError> {
         let ordinal = self.record_occurrence(
             OccurrenceRole::Expression,
+            SemanticOperation::expression(expression),
             expression_span(expression),
             parent,
             edge,
@@ -9539,6 +9543,7 @@ impl StructuralWalker<'_, '_> {
     ) -> Result<OccurrenceOrdinal, ReferenceAnalysisError> {
         let ordinal = self.record_occurrence(
             OccurrenceRole::Place,
+            SemanticOperation::place(place),
             scalar_place_target_span(place),
             parent,
             edge,

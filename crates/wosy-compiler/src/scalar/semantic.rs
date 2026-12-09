@@ -122,12 +122,109 @@ pub enum SemanticOccurrenceRole {
     Place,
 }
 
+/// Operation tags come from the same traversal that interns typed
+/// operands. Projections and control operators have distinct semantics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SemanticOperation {
+    Assign(Option<BinaryOperator>),
+    Match, SelectValue, SelectUnit, Block,
+    ConstructEnum, ConstructStruct, ConstructArray, GenerateArray, ConstructCallable,
+    InvokeName, InvokePlace,
+    ReadName, ReadMember, ProjectField,
+    Integer, Float, Boolean, Char, Utf8, InvalidLiteral,
+    RawAddress, CheckedAddress(ScalarReferenceMutability), LoadPlace, LoadIndexedPlace,
+    Binary(BinaryOperator), Unary(UnaryOperator),
+    NamedPlace, FieldPlace, IndirectPlace { explicit_raw: bool }, IndexedPlace,
+}
+
+impl SemanticOperation {
+    pub(super) fn expression(expr: &ScalarExpression) -> Self {
+        use ScalarExpression as E;
+        match expr {
+            E::Assignment(row) => Self::Assign(row.compound.as_ref().map(|c| c.operator)),
+            E::Match { .. } => Self::Match,
+            E::If { .. } => Self::SelectValue,
+            E::UnitIf { .. } => Self::SelectUnit,
+            E::Block(_) => Self::Block,
+            E::EnumConstructor { .. } => Self::ConstructEnum,
+            E::StructLiteral { .. } => Self::ConstructStruct,
+            E::ArrayLiteral { .. } => Self::ConstructArray,
+            E::GeneratedArray { .. } => Self::GenerateArray,
+            E::CallableLiteral(_) => Self::ConstructCallable,
+            E::Call { .. } => Self::InvokeName,
+            E::IndexedCall { .. } => Self::InvokePlace,
+            E::Name { .. } => Self::ReadName,
+            E::Member { .. } => Self::ReadMember,
+            E::ValueField { .. } => Self::ProjectField,
+            E::Integer { .. } => Self::Integer,
+            E::Float { .. } => Self::Float,
+            E::Boolean { .. } => Self::Boolean,
+            E::Char { .. } => Self::Char,
+            E::Utf8 { .. } => Self::Utf8,
+            E::InvalidInteger { .. } | E::InvalidFloat { .. } => Self::InvalidLiteral,
+            E::RawAddress { .. } => Self::RawAddress,
+            E::CheckedAddress { mutability, .. } => Self::CheckedAddress(*mutability),
+            E::Dereference { .. } => Self::LoadPlace,
+            E::IndexedRead { .. } => Self::LoadIndexedPlace,
+            E::Binary { operator, .. } => Self::Binary(*operator),
+            E::Unary { operator, .. } => Self::Unary(*operator),
+        }
+    }
+
+    pub(super) fn place(place: &ScalarPlace) -> Self {
+        match place {
+            ScalarPlace::Name { .. } => Self::NamedPlace,
+            ScalarPlace::Field { .. } => Self::FieldPlace,
+            ScalarPlace::Dereference { raw_explicit, .. } => Self::IndirectPlace { explicit_raw: *raw_explicit },
+            ScalarPlace::Index { .. } => Self::IndexedPlace,
+        }
+    }
+}
+
+pub use reference::OccurrenceEdge as SemanticOperandRole;
+
+/// Nodes are relative to the queried body or initializer snapshot. They are
+/// not file positions and not persistent keys.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum SemanticNode {
+    Expression(usize),
+    Place(usize),
+    Block(usize),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct SemanticOperand {
+    pub parent: SemanticNode,
+    pub role: SemanticOperandRole,
+    pub child: SemanticNode,
+}
+
+fn operand_graph(structure: &reference::OccurrenceStructure) -> Vec<SemanticOperand> {
+    use reference::{OccurrenceNode as N, OccurrenceParent as P};
+    let mut edges = structure.edges.iter().map(|((parent, role), child)| SemanticOperand {
+        parent: match parent {
+            P::Expression(id) => SemanticNode::Expression(id.0),
+            P::Place(id) => SemanticNode::Place(id.0),
+            P::Block(id) => SemanticNode::Block(id.0),
+        },
+        role: *role,
+        child: match child {
+            N::Expression(id) => SemanticNode::Expression(id.0),
+            N::Place(id) => SemanticNode::Place(id.0),
+            N::Block(id) => SemanticNode::Block(id.0),
+        },
+    }).collect::<Vec<_>>();
+    edges.sort_unstable();
+    edges
+}
+
 /// Each address returned here is local to this prepared body. A consumer must
 /// not retain it as cross-revision identity without established correspondence.
 pub struct SemanticOccurrence<'a> {
     pub ordinal: usize,
     pub provenance: ByteSpan,
     pub role: SemanticOccurrenceRole,
+    pub operation: SemanticOperation,
     pub resolved_type: Option<&'a ScalarType>,
     pub call_target: Option<&'a ResolvedCallTarget>,
     pub initializer_call: Option<SemanticInitializationCall<'a>>,
@@ -214,6 +311,11 @@ pub struct SemanticInitialization<'a> {
 }
 
 impl<'a> SemanticInitialization<'a> {
+    /// Data operands and authored roles, independent of CFG reachability.
+    pub fn operand_graph(&self) -> Vec<SemanticOperand> {
+        operand_graph(&self.topology.structure)
+    }
+
     pub fn steps(&self) -> impl Iterator<Item = SemanticInitializationStep> + '_ {
         use control::{ModuleInitializationStepKind as Step, NamespaceTarget};
         self.region.steps.iter().map(|step| match &step.kind {
@@ -237,6 +339,7 @@ impl<'a> SemanticInitialization<'a> {
                 ordinal,
                 provenance: row.span,
                 role,
+                operation: row.operation,
                 resolved_type,
                 call_target: None,
                 initializer_call: self.topology.call_targets.get(&key).map(SemanticInitializationCall),
@@ -316,6 +419,11 @@ pub enum SemanticControl {
 }
 
 impl<'a> SemanticBody<'a> {
+    /// Data operands and authored roles, independent of CFG reachability.
+    pub fn operand_graph(&self) -> Vec<SemanticOperand> {
+        operand_graph(&self.prepared.structure)
+    }
+
     /// Carry identities forward when the enclosing declaration and its exact
     /// occurrence correspondence are established by unchanged rooted topology.
     /// No pair is inferred from equal spans, similar text, or matching type
@@ -484,6 +592,7 @@ impl<'a> SemanticBody<'a> {
                 ordinal: i,
                 provenance: row.span,
                 role,
+                operation: row.operation,
                 resolved_type,
                 call_target: targets.get(&ordinal).copied(),
                 initializer_call: None,
@@ -674,6 +783,12 @@ mod tests {
             let [SemanticBlockStep::PublishOutput { output: 0, occurrence, .. }] =
                 steps.as_slice() else { panic!("one final output: {steps:?}"); };
             assert!(rows.iter().any(|row| row.ordinal == *occurrence && row.call_target.is_some()));
+            let call = rows.iter().find(|row| row.call_target.is_some()).unwrap();
+            assert_eq!(call.operation, SemanticOperation::InvokeName);
+            assert!(body.operand_graph().iter().any(|edge|
+                edge.parent == SemanticNode::Expression(call.ordinal)
+                    && edge.role == SemanticOperandRole::CallArgument(0)
+                    && matches!(edge.child, SemanticNode::Expression(_))));
             assert!(body.branches().is_empty());
         }
     }

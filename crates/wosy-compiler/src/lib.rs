@@ -31,7 +31,7 @@ pub use scalar::{
     ScalarStructLiteral, ScalarStructLiteralField, ScalarTargetLayout, ScalarType,
     ResolvedCallTarget, ScalarValidation, SemanticAssignment, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId,
     SemanticBodyRead, SemanticBodySnapshot, SemanticControl, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticLookup, SemanticMemberReads,
-    SemanticModuleId, SemanticOccurrence, SemanticOccurrenceId, SemanticOccurrenceRole, SemanticPrimitive, SemanticQuery,
+    SemanticModuleId, SemanticOccurrence, SemanticOccurrenceId, SemanticOccurrenceRole, SemanticNode, SemanticOperand, SemanticOperandRole, SemanticOperation, SemanticPrimitive, SemanticQuery,
     SemanticRead, SemanticType, UnaryOperator,
 };
 
