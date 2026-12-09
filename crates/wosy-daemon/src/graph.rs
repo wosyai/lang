@@ -312,6 +312,26 @@ pub struct GraphRead<'a> {
 }
 
 impl GraphRead<'_> {
+    pub fn selected_snapshot(&self) -> Result<Snapshot, Error> {
+        let root = load(&self.tx, self.root)?;
+        if root.kind() != NodeKind::Snapshot {
+            return Err(Error::Invalid("selected capability does not name a snapshot"));
+        }
+        Ok(serde_json::from_slice(root.data())?)
+    }
+
+    /// Access a typed component of this capability without depending on
+    /// the position of optional components in the serialized root.
+    pub fn component(&self, role: RootKind) -> Result<Option<Node>, Error> {
+        let snapshot = self.selected_snapshot()?;
+        let Some(&id) = snapshot.roots.get(&role) else { return Ok(None); };
+        let node = load(&self.tx, id)?;
+        if !root_matches(role, node.kind()) {
+            return Err(Error::Invalid("stored root disagrees with selected component"));
+        }
+        Ok(Some(node))
+    }
+
     /// Follow exact child links from the authorized root.
     pub fn follow(&self, path: &[(EdgeKind, u32)]) -> Result<Option<Node>, Error> {
         let mut node = load(&self.tx, self.root)?;
