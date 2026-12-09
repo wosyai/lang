@@ -9,7 +9,7 @@ use wosy_syntax::WosyLanguage;
 use super::*;
 use super::super::{
     derive_expression, derive_type, expect_module_type, expression_type_in_module_expected,
-    reference, ScalarBlock, ScalarBlockItem, ScalarOutput, ScalarOutputSequence, ScalarOutputValue,
+    ScalarBlock, ScalarBlockItem, ScalarOutput, ScalarOutputSequence, ScalarOutputValue,
     is_integer_type, validate_module_type, BinaryOperator, ScalarAssignmentOwners, ScalarDeclarationEnvironment, ScalarExpression,
     ScalarInferenceBuilder, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, ScalarPlace, scalar_place_target_span, span_of,
 };
@@ -193,8 +193,7 @@ struct Checker<'p> {
     declarations: &'p ScalarDeclarationEnvironment,
     overloads: ScalarTypingView<'p>,
     proof_signatures: &'p ProofNamespace,
-    region_resolver: &'p reference::ProofRegionResolver<'p>,
-    regions: Vec<Option<PreparedProofRegion>>,
+    regions: Vec<Option<ProofRegionSeed>>,
     owners: ScalarAssignmentOwners,
     diagnostics: Vec<Diagnostic>,
     terms: Vec<PreparedProofTermType>,
@@ -207,9 +206,8 @@ pub(super) fn check(
     bindings: &mut [TypedProofForBinding],
     declarations: &ScalarDeclarationEnvironment,
     overloads: &ScalarOverloadEnvironment,
-) -> (Vec<Diagnostic>, Vec<Vec<Option<PreparedProofRegion>>>) {
+) -> (Vec<Diagnostic>, ProofRegionSeeds) {
     if proofs.is_empty() { return (Vec::new(), Vec::new()); }
-    let region_resolver = reference::ProofRegionResolver::new(&project.modules);
     let modules: Vec<_> = project.modules.iter().map(|module| ScalarModuleTyping {
         source: &module.source,
         members: &module.members,
@@ -233,7 +231,6 @@ pub(super) fn check(
             declarations,
             overloads: overloads.typing(module),
             proof_signatures: &proof_signatures,
-            region_resolver: &region_resolver,
             regions: Vec::new(),
             owners: ScalarAssignmentOwners::new(&[]),
             diagnostics: Vec::new(),
@@ -393,7 +390,7 @@ impl Checker<'_> {
         let can_prepare = local_diagnostics.is_empty() && ty != ScalarType::Error;
         shift_diagnostics(&mut local_diagnostics, module.source, base + byte_span(cursor).start);
         self.diagnostics.extend(local_diagnostics);
-        let (_, mut checked) = inferred.finish();
+        let (assignments, checked) = inferred.finish();
         let mut graph = form_for(expression, &checked, &scope, &special, base + byte_span(cursor).start);
         // Keep the expression in its original Vec allocation: occurrence
         // typing is keyed to these very prepared AST occurrences.
@@ -412,14 +409,8 @@ impl Checker<'_> {
                 let key = u32::MAX - u32::try_from(i).expect("source offsets fit in u32");
                 ByteSpan::new(key, key)
             }).collect();
-            match self.region_resolver.prepare(module.source, span, &signature, &parameters, &name_spans, &body, &mut checked) {
-                Ok(calls) => Some(PreparedProofRegion { parameters: scope.parameters.into_values().collect(), calls }),
-                Err(error) => {
-                    let detail = error.diagnostic().message;
-                    self.reject(span, &detail);
-                    None
-                }
-            }
+            Some(ProofRegionSeed { parameters: scope.parameters.into_values().collect(), names: parameters,
+                name_spans, signature, span, body, occurrence: checked, assignments })
         } else { None };
         self.regions.push(region);
         graph.ty = Some(ty.clone());

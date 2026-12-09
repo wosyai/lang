@@ -1,7 +1,7 @@
 // Proofs are analysis-only; a declaration is never an executable item or an initializer.
 mod typing;
 mod region;
-pub(super) use region::PreparedProofRegion;
+pub(super) use region::{PreparedProofRegion, PreparedProofRegions, ProofRegionSeed, ProofRegionSeeds};
 pub use region::PreparedProofInput;
 mod verify;
 mod domain;
@@ -299,7 +299,7 @@ fn signature<'a>(
     }
 }
 
-fn diagnostic(source: &SourceIdentity, span: ByteSpan, message: String) -> Diagnostic {
+pub(super) fn diagnostic(source: &SourceIdentity, span: ByteSpan, message: String) -> Diagnostic {
     Diagnostic {
         code: "B0003".into(),
         severity: DiagnosticSeverity::Error,
@@ -318,7 +318,7 @@ pub(super) fn resolve_headers(
     proofs: &[ProofDeclaration],
     environment: &super::ScalarDeclarationEnvironment,
     overloads: &super::ScalarOverloadEnvironment,
-) -> Result<(Vec<TypedProofForBinding>, Vec<Vec<Option<PreparedProofRegion>>>), Vec<Diagnostic>> {
+) -> Result<(Vec<TypedProofForBinding>, ProofRegionSeeds), Vec<Diagnostic>> {
     let mut seen_proofs = HashSet::new();
     let mut errors = Vec::new();
     let mut resolved = Vec::new();

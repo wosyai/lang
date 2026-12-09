@@ -3058,7 +3058,7 @@ fn typecheck_scalar_project_with_occurrences(
 
 fn typecheck_project_and_proofs(
     project: ScalarProject, proof_declarations: &[ProofDeclaration],
-) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>, Vec<TypedProofForBinding>, Vec<Vec<Option<proof::PreparedProofRegion>>>) {
+) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>, Vec<TypedProofForBinding>, proof::ProofRegionSeeds) {
     let mut project = project;
     let mut diagnostics = Vec::new();
     for module in &mut project.modules {

@@ -8371,6 +8371,7 @@ pub(super) fn resolve_project_call_sites(modules: &[ScalarModule]) -> ProjectCal
     resolve_project_call_sites_impl(modules, OccurrenceTypingInputs::StructuralOnly)
 }
 
+#[cfg(test)]
 pub(super) fn resolve_project_call_sites_with_occurrences(
     modules: &[ScalarModule],
     occurrence_typing: Vec<PreparationOccurrenceTyping>,
@@ -8388,15 +8389,51 @@ enum OccurrenceTypingInputs {
     StructuralOnly,
 }
 
+#[cfg(test)]
 fn resolve_project_call_sites_impl(
+    modules: &[ScalarModule], occurrence_inputs: OccurrenceTypingInputs,
+) -> ProjectCallSiteResults {
+    let views = modules.iter().map(CallResolutionModule::module).collect::<Vec<_>>();
+    let declarations = CallDeclarationIndex::new(&views);
+    resolve_project_from_index(modules, occurrence_inputs, &declarations)
+}
+
+pub(super) fn resolve_project_with_proof_regions(
+    modules: &[ScalarModule],
+    occurrence_typing: Vec<PreparationOccurrenceTyping>,
+    proofs: &[ProofDeclaration],
+    regions: proof::ProofRegionSeeds,
+) -> (ProjectCallSiteResults, Result<proof::PreparedProofRegions, Vec<Diagnostic>>) {
+    assert_eq!(modules.len(), occurrence_typing.len());
+    assert_eq!(proofs.len(), regions.len());
+    let views = modules.iter().map(CallResolutionModule::module).collect::<Vec<_>>();
+    let declarations = CallDeclarationIndex::new(&views);
+    let calls = resolve_project_from_index(modules, OccurrenceTypingInputs::Typed(occurrence_typing.into_iter()), &declarations);
+    let mut errors = Vec::new();
+    let regions = proofs.iter().zip(regions).map(|(proof, seeds)| {
+        seeds.into_iter().map(|seed| {
+            let mut seed = seed?;
+            match walk_callable_source(
+                &proof.source, seed.span, &seed.signature, &seed.names, &seed.name_spans, &seed.body,
+                &[], &declarations, seed.assignments.as_map(), true, &mut seed.occurrence,
+                &BTreeMap::new(), &BTreeMap::new(), Vec::new(),
+            ) {
+                Ok(calls) => Some(proof::PreparedProofRegion { parameters: seed.parameters, calls }),
+                Err(error) => {
+                    errors.push(proof::diagnostic(&proof.source, seed.span, error.diagnostic().message));
+                    None
+                }
+            }
+        }).collect()
+    }).collect();
+    (calls, if errors.is_empty() { Ok(regions) } else { Err(errors) })
+}
+
+fn resolve_project_from_index(
     modules: &[ScalarModule],
     mut occurrence_inputs: OccurrenceTypingInputs,
+    declarations: &CallDeclarationIndex<'_>,
 ) -> ProjectCallSiteResults {
-    let views = modules
-        .iter()
-        .map(CallResolutionModule::module)
-        .collect::<Vec<_>>();
-    let declarations = CallDeclarationIndex::new(&views);
     ProjectCallSiteResults {
         modules: modules
             .iter()
@@ -8415,7 +8452,7 @@ fn resolve_project_call_sites_impl(
                     &module.source,
                     &module.items,
                     &module.namespace_bindings,
-                    &declarations,
+                    declarations,
                     module.resolved_assignment_outputs.as_map(),
                     select_executable_calls,
                     occurrence_typing,
@@ -10516,30 +10553,6 @@ pub(super) fn test_function_call_sites(
         &mut PreparationOccurrenceTyping::default(),
     )
     .expect("test callable without call declarations")
-}
-
-/// Resolve analysis-only expression regions through the ordinary typed
-/// structural walk, without inserting them into executable module items.
-pub(super) struct ProofRegionResolver<'a> {
-    declarations: CallDeclarationIndex<'a>,
-}
-
-impl<'a> ProofRegionResolver<'a> {
-    pub(super) fn new(modules: &'a [ScalarModule]) -> Self {
-        let views: Vec<_> = modules.iter().map(CallResolutionModule::module).collect();
-        Self { declarations: CallDeclarationIndex::new(&views) }
-    }
-
-    pub(super) fn prepare(
-        &self, source: &SourceIdentity, span: ByteSpan, signature: &ScalarType,
-        names: &[String], name_spans: &[ByteSpan], body: &ScalarBlock,
-        occurrence: &mut PreparationOccurrenceTyping,
-    ) -> Result<FunctionCallSites, ReferenceAnalysisError> {
-        walk_callable_source(
-            source, span, signature, names, name_spans, body, &[], &self.declarations, &HashMap::new(),
-            true, occurrence, &BTreeMap::new(), &BTreeMap::new(), Vec::new(),
-        )
-    }
 }
 
 fn resolve_function_call_sites(

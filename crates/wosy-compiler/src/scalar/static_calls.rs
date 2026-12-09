@@ -177,7 +177,7 @@ impl PreparedProgram {
 pub struct PreparedScalarProject {
     proof_declarations: Vec<ProofDeclaration>,
     typed_proof_bindings: Vec<TypedProofForBinding>,
-    proof_regions: Vec<Vec<Option<proof::PreparedProofRegion>>>,
+    proof_regions: proof::PreparedProofRegions,
     semantic_modules: std::sync::OnceLock<semantic::SemanticModuleIndex>,
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
@@ -268,17 +268,22 @@ impl PreparedScalarProject {
         project: ScalarProject,
         proof_declarations: Vec<ProofDeclaration>,
     ) -> Result<Self, ScalarProjectPreparationRejection> {
-        let (validation, occurrence_typing, typed_proof_bindings, proof_regions) = typecheck_project_and_proofs(project, &proof_declarations);
+        let (validation, occurrence_typing, typed_proof_bindings, seeds) = typecheck_project_and_proofs(project, &proof_declarations);
         if !validation.diagnostics.is_empty() {
             return Err(ScalarProjectPreparationRejection::extraction_or_typing(
                 validation,
             ));
         }
         let project = validation.project;
-        let calls = reference::resolve_project_call_sites_with_occurrences(
-            &project.modules,
-            occurrence_typing,
+        let (calls, proof_regions) = reference::resolve_project_with_proof_regions(
+            &project.modules, occurrence_typing, &proof_declarations, seeds,
         );
+        let proof_regions = match proof_regions {
+            Ok(regions) => regions,
+            Err(diagnostics) => return Err(ScalarProjectPreparationRejection::extraction_or_typing(
+                ScalarProjectValidation { project, diagnostics },
+            )),
+        };
         let diagnostics = calls
             .lookup_errors()
             .map(ReferenceAnalysisError::diagnostic)
