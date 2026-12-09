@@ -219,16 +219,56 @@ impl GraphStore {
         }
     }
 
+    pub(crate) async fn renew_selected(
+        &self, principal: Retainer, lease: LeaseId, root: wosy_protocol::Identity,
+        now: u64, expires: u64,
+    ) -> Result<bool, Error> {
+        if expires <= now { return Err(Error::Invalid("requested renewal has no positive duration")); }
+        let root = SnapshotId(super::NodeId(root.0));
+        let _publication = self.publication.read().await;
+        let key = retained_key(LEASE, principal, &lease.0);
+        loop {
+            let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
+            let Some(bytes) = tx.get_for_update(&key)? else { return Ok(false); };
+            let active: Lease = serde_json::from_slice(&bytes)?;
+            if active.root != root || active.expires_unix_millis <= now || read_root(&tx, root)?.is_none() {
+                return Ok(false);
+            }
+            let expires_unix_millis = expires.max(active.expires_unix_millis);
+            tx.set(key.clone(), serde_json::to_vec(&Lease { root, expires_unix_millis })?)?;
+            match tx.commit().await {
+                Ok(()) => return Ok(true),
+                Err(surrealkv::Error::TransactionWriteConflict | surrealkv::Error::TransactionRetry) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
     /// Every referenced filesystem blob and the previously visible WAL are
     /// synchronized before acknowledging the pin. Uses the storage worker.
     pub async fn confirm_pin(
         &self, principal: Retainer, name: &str, root: SnapshotId, cas: &CasStore,
     ) -> Result<(), Error> {
+        self.confirm_pin_inner(principal, name, root, cas, None).await.map(|_| ())
+    }
+
+    pub(crate) async fn pin_selected(
+        &self, principal: Retainer, name: &str, root: wosy_protocol::Identity, cas: &CasStore, now: u64,
+    ) -> Result<bool, Error> {
+        self.confirm_pin_inner(principal, name, SnapshotId(super::NodeId(root.0)), cas, Some(now)).await
+    }
+
+    async fn confirm_pin_inner(
+        &self, principal: Retainer, name: &str, root: SnapshotId, cas: &CasStore, authority_at: Option<u64>,
+    ) -> Result<bool, Error> {
         if name.is_empty() { return Err(Error::Invalid("pin name is empty")); }
         let _publication = self.publication.read().await;
         let key = retained_key(PIN, principal, name.as_bytes());
         loop {
             let mut tx = self.tree.begin()?.with_durability(Durability::Immediate);
+            if let Some(now) = authority_at {
+                if !has_authority(&tx, root, principal, now)? { return Ok(false); }
+            }
             if read_root(&tx, root)?.is_none() { return Err(Error::Missing(root.0)); }
             let mut pending = vec![root.0];
             let mut visited = BTreeSet::new();
@@ -246,7 +286,7 @@ impl GraphStore {
             tx.get_for_update(&key)?;
             tx.set(key.clone(), serde_json::to_vec(&root)?)?;
             match tx.commit().await {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(true),
                 Err(surrealkv::Error::TransactionWriteConflict | surrealkv::Error::TransactionRetry) => continue,
                 Err(err) => return Err(err.into()),
             }

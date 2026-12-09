@@ -56,6 +56,33 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
         Self { store, principal, producers, pending: None }
     }
 
+    pub async fn retain(
+        &self,
+        request: Request,
+        cas: &crate::graph::CasStore,
+        now: u64,
+        granted_expiration: u64,
+    ) -> Result<Response, Error> {
+        match request {
+            Request::Renew { root, lease } => {
+                let found = self.store.renew_selected(self.principal, crate::graph::LeaseId(lease.0),
+                    root, now, granted_expiration).await?;
+                Ok(if found { Response::Retained } else { Response::MissingBase })
+            }
+            Request::Pin { root, name } => {
+                let found = self.store.pin_selected(self.principal, &name, root, cas, now).await?;
+                Ok(if found { Response::Retained } else { Response::MissingBase })
+            }
+            Request::Unpin { name } => {
+                self.store.unpin(self.principal, &name).await?;
+                Ok(Response::Retained)
+            }
+            Request::ListPins => Ok(Response::Pins(self.store.pins(self.principal)?.into_iter()
+                .map(|(name, root)| (name, root.wire())).collect())),
+            _ => Err(Error::Invalid("retention handler cannot perform a compilation command")),
+        }
+    }
+
     pub async fn compile(
         &mut self,
         scope: PreparationScope,
