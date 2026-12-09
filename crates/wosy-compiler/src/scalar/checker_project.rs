@@ -18233,6 +18233,7 @@ fn closed_scalar_integer_result_chain_arguments(body: &FunctionCallSites, owner:
 /// reachable calls. The exact cursor still selects and proves each edge.
 #[cfg(feature = "internal-checker")]
 fn closed_startup_bool_chain_frame(body: &FunctionCallSites, owner: &SourceIdentity) -> bool {
+    let terminal_guards = closed_terminal_boolean_history(body);
     body.checker_pure_calling_frame() && body.contextual_formal().is_none()
         && body.structure.module_storage_uses.is_empty() && body.callable_escapes.is_empty()
         && body.boundary.parameters.iter().all(|parameter|
@@ -18242,7 +18243,7 @@ fn closed_startup_bool_chain_frame(body: &FunctionCallSites, owner: &SourceIdent
         && body.structure.checker_direct_targets.len() == body.call_occurrences.len()
         && body.call_occurrences.iter().all(|call|
             body.structure.checker_direct_targets.contains_key(&call.ordinal)
-                && has_bound_startup_bool_return(body, call.ordinal)
+                && (terminal_guards || has_bound_startup_bool_return(body, call.ordinal))
                 && matches!(body.resolved_call_site(call.ordinal).map(|site| &site.target),
                     Some(ResolvedCallTarget::ModuleCallable {
                         source, concrete: ConcreteCallSelection::Declaration, ..
@@ -19685,7 +19686,9 @@ fn closed_local_startup_scalar_edge(
     } else {
         *ty == ScalarType::Bool && (reached_unit || closed_startup_bool_chain_frame(parent, source))
             && (if binding.is_some() { has_bound_startup_bool_return(parent, effect.occurrence()) }
-                else { reached_unit && is_authored_unit_guard_call(parent, effect.occurrence()) })
+                else { (reached_unit && is_authored_unit_guard_call(parent, effect.occurrence()))
+                    || (closed_terminal_boolean_history(parent)
+                        && is_authored_typed_guard_call(parent, effect.occurrence(), &ScalarType::Bool)) })
             && (closed_startup_scalar_history(child) || closed_startup_bool_chain_frame(child, source))
     }
 }

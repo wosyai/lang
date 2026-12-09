@@ -382,8 +382,11 @@ pub(in super::super) fn drive_finite_history<'p>(
                 }
             }
             let (roots, cursor) = frame.machine.parts();
-            if let Some((binding,typed,ty))=body.structure.checker_returned_callable_bindings
-                .get(&(cursor.block,cursor.next.checked_sub(1)?))
+            // A suspended guard resumes its current item, not the next one.
+            // At the first item there is no preceding result binding to probe.
+            if let Some((binding,typed,ty))=cursor.next.checked_sub(1)
+                .and_then(|item| body.structure.checker_returned_callable_bindings.get(&(cursor.block,item)))
+                .filter(|(_,typed,_)| *typed==site)
             {
                 let ExactCallEffect::Scalar {call,binding:Some(slot),ty:output}=pending.effect else {return None;};
                 if slot!=binding || call!=*typed || output!=ty {return None;}

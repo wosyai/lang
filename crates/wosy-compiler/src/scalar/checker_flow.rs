@@ -12569,6 +12569,9 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 {
                     let expected = if grouped_terminal { None } else { Some(tail?) };
                     #[cfg(feature = "internal-checker")]
+                    let observed_call_guard = evaluated_guard.0.is_some()
+                        && structure.checker_ordinary_call_guards.contains_key(condition);
+                    #[cfg(feature = "internal-checker")]
                     let selected = match expected {
                         Some(expected) if !SUSPEND_CALL && returns.is_none() && authored_return.discards_closed_float_output() =>
                             [*else_block, *then_block].map(|arm| !closed_literal_float_arm(structure, arm, expected)),
@@ -12630,7 +12633,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                                 Some(super::reference::CheckerOrdinaryBoolean::Binding(_)))
                                 || (roots.allow_exact_contextual_bool
                                     && exact_startup_contextual_boolean_atom(structure, *condition))
-                                || structure.checker_ordinary_integer_comparisons.contains_key(condition) || compound_recorded);
+                                || structure.checker_ordinary_integer_comparisons.contains_key(condition)
+                                || observed_call_guard || compound_recorded);
                         if evaluated_guard.1.is_some()
                             || !(ordinary_exact_guard || matches!(structure.checker_branches.get(condition),
                                 Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_))))
