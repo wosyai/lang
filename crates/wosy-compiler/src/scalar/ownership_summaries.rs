@@ -2,8 +2,8 @@
 //! only first-stage filters. Context, precise loan authority, allocation
 //! obligations, and dynamic dispatch cannot be inferred from them.
 
-use super::ownership_flow::{IncomingSource, LocalOriginFacts};
-use super::ownership_origins::{Loan, Origin, Origins, Point};
+use super::ownership_flow::{CallPorts, IncomingSource, LocalOriginFacts};
+use super::ownership_origins::Loan;
 use super::{SemanticExecutionAddress, SemanticInvocationTarget};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -93,31 +93,23 @@ impl SummaryWorklist {
     }
 }
 
-fn at_point(solver: &Origins<'_>, point: Point) -> BTreeMap<Origin, Vec<Loan>> {
-    let mut origins = BTreeMap::<_, Vec<_>>::new();
-    for (loan, origin) in solver.candidates_at(point) {
-        origins.entry(origin).or_default().push(loan);
-    }
-    origins
-}
-
 /// Build a monotone summary fixed point using just the observed local origin
 /// graph and the actual direct monomorphic targets. Every unknown target
 /// or nonlocal caller context is explicit. An empty may-source result is
 /// not evidence of non-nullness, release, or termination.
 pub(super) fn summarize_direct(
-    bodies: &BTreeMap<SemanticExecutionAddress, LocalOriginFacts>,
+    bodies: &BTreeMap<SemanticExecutionAddress, (&LocalOriginFacts, &CallPorts)>,
 ) -> BTreeMap<Output, BTreeSet<SummarySource>> {
     let mut size = 0;
     let mut base = BTreeMap::new();
-    for (body, facts) in bodies {
+    for (body, (facts, _)) in bodies {
         base.insert(body.clone(), size);
         size += facts.sites.len() + facts.incoming_loans.len() + facts.call_loans.len();
     }
     let mut state = SummaryWorklist::new(size);
     let mut outputs = BTreeMap::<Output, Vec<Port>>::new();
     let mut actual_arguments = BTreeMap::new();
-    for (body, facts) in bodies {
+    for (body, (facts, summary)) in bodies {
         let start = base[body];
         for site in &facts.sites {
             state.add(start + site.loan.0, SummarySource::LocalBorrow(site.loan));
@@ -130,22 +122,18 @@ pub(super) fn summarize_direct(
             };
             state.add(start + port.loan.0, source);
         }
-        let solver = Origins::new(&facts.graph);
-        for &(position, point, origin) in &facts.checked_returns {
-            let roots = at_point(&solver, point);
-            let ports = roots.get(&origin).into_iter().flatten().map(|loan| start + loan.0).collect();
+        for (&position, loans) in &summary.outputs {
+            let ports = loans.iter().map(|loan| start + loan.0).collect();
             outputs.insert((body.clone(), position), ports);
         }
-        for (index, call) in facts.calls.iter().enumerate() {
-            let roots = at_point(&solver, call.point);
-            let arguments = call.arguments.iter().map(|(&position, origin)| {
-                let ports = roots.get(origin).into_iter().flatten().map(|loan| start + loan.0).collect();
-                (position, ports)
+        for (index, ordered) in summary.arguments.iter().enumerate() {
+            let arguments = ordered.iter().map(|(&position, loans)| {
+                (position, loans.iter().map(|loan| start + loan.0).collect())
             }).collect::<BTreeMap<_, Vec<_>>>();
             actual_arguments.insert((body.clone(), index), arguments);
         }
     }
-    for (body, facts) in bodies {
+    for (body, (facts, _)) in bodies {
         let start = base[body];
         for loan in &facts.call_loans {
             let call = &facts.calls[loan.invocation];
@@ -179,7 +167,8 @@ pub(super) fn summarize_direct(
 mod tests {
     use super::*;
     use crate::scalar::{
-        derive_scalar_declarations_from_cst, ownership_flow::lower_local_origins, prepare_scalar_project,
+        derive_scalar_declarations_from_cst, ownership_flow::{lower_local_origins, observe_body},
+        ownership_prepare::IndexRelation, prepare_scalar_project,
         ScalarPreparationInputs, ScalarTargetLayout, SemanticBodyId, SemanticLookup,
     };
     use wosy_syntax::SourceIdentity;
@@ -210,7 +199,11 @@ mod tests {
             let root = SemanticExecutionAddress::Callable(template.id.clone());
             bodies.insert(root.clone(), lower_local_origins(&mut query, &root).expect("prepared view"));
         }
-        let result = summarize_direct(&bodies);
+        let observations = bodies.iter().map(|(root, facts)|
+            (root, observe_body(facts, |_, _, _| IndexRelation::Unknown))).collect::<BTreeMap<_, _>>();
+        let prepared = bodies.iter().map(|(root, facts)|
+            (root.clone(), (facts, &observations[&root].call_ports))).collect();
+        let result = summarize_direct(&prepared);
         assert_eq!(result.len(), 2);
         for sources in result.values() {
             assert_eq!(sources, &BTreeSet::from([SummarySource::Formal(0)]));

@@ -623,7 +623,25 @@ fn refine_conflicts(
     }).collect()
 }
 
+/// First-stage call entries and exits. The context-sensitive consumer
+/// substitutes these typed ports without rebuilding the local dataflow.
+pub(super) struct CallPorts {
+    pub(super) arguments: Vec<BTreeMap<usize, Vec<Loan>>>,
+    pub(super) outputs: BTreeMap<usize, Vec<Loan>>,
+}
+
+fn coarse_call_ports(facts: &LocalOriginFacts, solver: &Origins<'_>) -> CallPorts {
+    let arguments = facts.calls.iter().map(|row| row.arguments.iter().map(|(&position, &origin)| {
+        (position, solver.candidate_loans(row.point, origin).collect())
+    }).collect()).collect();
+    let outputs = facts.checked_returns.iter().map(|&(position, point, origin)|
+        (position, solver.candidate_loans(point, origin).collect())
+    ).collect();
+    CallPorts { arguments, outputs }
+}
+
 pub(super) struct BodyObservations {
+    pub(super) call_ports: CallPorts,
     pub(super) returns: BTreeMap<usize, Vec<Loan>>,
     pub(super) resources: Vec<(ResourceObservation, Option<ResourceProvenance>)>,
     pub(super) borrow_candidates: Vec<PotentialBorrowConflict>,
@@ -665,7 +683,8 @@ pub(super) fn observe_body(
     }
     let returns = returned_loan_candidates(facts, &mut solver);
     let resources = resource_provenance(facts, &mut solver);
-    BodyObservations { returns, resources, borrow_candidates, access_candidates, stats: solver.stats() }
+    let call_ports = coarse_call_ports(facts, &solver);
+    BodyObservations { call_ports, returns, resources, borrow_candidates, access_candidates, stats: solver.stats() }
 }
 
 #[cfg(test)]
