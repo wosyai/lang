@@ -36,3 +36,7 @@ pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState
 mod evaluate;
 
 pub use evaluate::{ClosedReturn, ExecutionPartition, ObservedCall, PendingExecution, Value};
+
+mod pure;
+
+pub use pure::{PureOp, PurePartition};

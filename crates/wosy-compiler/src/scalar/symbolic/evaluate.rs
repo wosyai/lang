@@ -1,8 +1,8 @@
 //! Transfer of typed values over the prepared CFG. Unhandled transfer is
 //! unfinished work for the evaluator, never a public Check result.
-use super::{ActivationId, CallActivation, EvaluationIds, Memory, ReturningState, BooleanInput, Condition, ConditionFact, EdgePath, ExecutionGraph, IntegerType, ObservedOperation, PathCondition, PreparedExecution, Term};
-use super::super::{BinaryOperator as Bin, SemanticConstant, SemanticExecutionAddress as Root,
-    CoreOperationId, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, SemanticLocalSlot, SemanticLookup,
+use super::{ActivationId, CallActivation, CellId, CellState, EvaluationIds, Memory, ReturningState, BooleanInput, Condition, ConditionFact, EdgePath, ExecutionGraph, IntegerType, ObservedOperation, PathCondition, PreparedExecution, PureOp, Term};
+use super::super::{BinaryOperator as Bin, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root,
+    CoreOperationId, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
     SemanticStorageFact, SemanticType, UnaryOperator};
 use std::collections::{HashMap, VecDeque};
@@ -30,12 +30,13 @@ struct Frame {
     arguments: Arc<[Value]>,
     values: HashMap<Node, Vec<Value>>,
     selected: HashMap<usize, Selected>,
+    locals: HashMap<SemanticLocalSlot, CellId>,
     returns_to: Option<(usize, ActivationId)>,
 }
 
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[Value]>, returns_to: Option<(usize, ActivationId)>) -> Self {
-        Self { graph, arguments, values: HashMap::new(), selected: HashMap::new(), returns_to }
+        Self { graph, arguments, values: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), returns_to }
     }
 }
 
@@ -44,6 +45,7 @@ struct Arrival {
     path: PathCondition,
     frames: Vec<Frame>,
     memory: Memory<Value>,
+    modules: HashMap<SemanticSymbolId, CellId>,
 }
 
 pub struct ClosedReturn {
@@ -91,7 +93,7 @@ impl PreparedExecution<'_> {
         let mut graphs = HashMap::from([(root.clone(), Arc::clone(&graph))]);
         let mut ids = EvaluationIds::default();
         let mut work = VecDeque::from([(graph.entry(), Arrival {
-            path, frames: vec![root_frame], memory: Memory::default(),
+            path, frames: vec![root_frame], memory: Memory::default(), modules: HashMap::new(),
         })]);
         let mut result = ExecutionPartition::default();
         while let Some((point, mut state)) = work.pop_front() {
@@ -170,11 +172,11 @@ impl PreparedExecution<'_> {
                     work.push_back((start, state));
                     continue;
                 }
-                if !self.transfer(root, point, frame, &state.path) {
+                if !self.transfer(root, point, frame, &state.path, &mut state.memory, &mut state.modules, &mut ids) {
                     result.pending.push(PendingExecution { root: root.clone(), point, path: state.path });
                     continue;
                 }
-            } else if !self.transfer(root, point, frame, &state.path) {
+            } else if !self.transfer(root, point, frame, &state.path, &mut state.memory, &mut state.modules, &mut ids) {
                 result.pending.push(PendingExecution { root: root.clone(), point, path: state.path });
                 continue;
             }
@@ -197,6 +199,7 @@ impl PreparedExecution<'_> {
                 continue;
             }
             let frame = state.frames.last().expect("active execution frame");
+            let mut outgoing = Vec::new();
             for candidate in graph.partition(point, &state.path, |guard| match guard {
                 Guard::Boolean { condition, value } => {
                     let formula = one(&frame.values, Node::Expression(condition))?.as_bool()?.clone();
@@ -205,14 +208,19 @@ impl PreparedExecution<'_> {
                 _ => None,
             }) {
                 match candidate {
-                    EdgePath::Feasible { edge, path } => {
-                        let mut next = state.clone();
-                        next.path = path;
-                        work.push_back((edge.to, next));
-                    }
+                    EdgePath::Feasible { edge, path } => outgoing.push((edge.to, path)),
                     EdgePath::Deferred { edge, path } =>
                         result.pending.push(PendingExecution { root: root.clone(), point: edge.from, path }),
                 }
+            }
+            if let Some((last, path)) = outgoing.pop() {
+                for (point, path) in outgoing {
+                    let mut split = state.clone();
+                    split.path = path;
+                    work.push_back((point, split));
+                }
+                state.path = path;
+                work.push_back((last, state));
             }
         }
         SemanticLookup::Found(result)
@@ -228,7 +236,10 @@ impl PreparedExecution<'_> {
         inputs.into_iter().map(|(_, child)| one(&frame.values, child).cloned()).collect()
     }
 
-    fn transfer(&mut self, root: &Root, point: Point, state: &mut Frame, path: &PathCondition) -> bool {
+    fn transfer(
+        &mut self, root: &Root, point: Point, state: &mut Frame, path: &PathCondition,
+        memory: &mut Memory<Value>, modules: &mut HashMap<SemanticSymbolId, CellId>, ids: &mut EvaluationIds,
+    ) -> bool {
         match point {
             Point::Enter(_) | Point::Item { .. } => true,
             Point::Leave(node @ Node::Block(_)) => {
@@ -248,9 +259,52 @@ impl PreparedExecution<'_> {
                 true
             }
             Point::Leave(_) => true,
+            Point::Install { block, item } => {
+                let SemanticLookup::Found(binding) = self.binding_install(root, block, item) else {
+                    return false;
+                };
+                if binding.materialization != SemanticMaterialization::Infallible
+                    || binding.receivers.iter().any(|r| r.allocator.is_some())
+                { return false; }
+                for receiver in binding.receivers {
+                    let initial = match &binding.initialization {
+                        SemanticBindingStep::Uninitialized => None,
+                        SemanticBindingStep::Values { primary, secondary } => {
+                            let primary = Node::Expression(*primary);
+                            let value = if receiver.position == 0 {
+                                state.values.get(&primary).and_then(|values| values.first())
+                            } else {
+                                match secondary.get(receiver.position - 1) {
+                                    Some(SemanticBindingValue::Project { output }) =>
+                                        state.values.get(&primary).and_then(|values| values.get(*output)),
+                                    Some(SemanticBindingValue::Evaluate { occurrence, .. }) =>
+                                        one(&state.values, Node::Expression(*occurrence)),
+                                    None => None,
+                                }
+                            };
+                            let Some(value) = value else { return false; };
+                            Some(value.clone())
+                        }
+                        SemanticBindingStep::AllocationExtent(_) => return false,
+                    };
+                    let old = match &receiver.storage {
+                        SemanticStorageFact::Local(local) => state.locals.get(local).cloned(),
+                        SemanticStorageFact::Module(symbol) => modules.get(symbol).cloned(),
+                        _ => return false,
+                    };
+                    let cell = old.unwrap_or_else(|| memory.reserve(ids));
+                    if initial.is_some_and(|value| !memory.write(ids, &cell, value)) { return false; }
+                    match receiver.storage {
+                        SemanticStorageFact::Local(local) => { state.locals.insert(local, cell); }
+                        SemanticStorageFact::Module(symbol) => { modules.insert(symbol, cell); }
+                        _ => unreachable!("storage rejected before installation"),
+                    }
+                }
+                true
+            },
             Point::Execute(node @ Node::Expression(ordinal)) => {
                 let SemanticLookup::Found(op) = self.operation(root, ordinal) else { return false; };
-                let Some(values) = self.eval_observed(root, node, &op, state, path)
+                let Some(values) = self.eval_observed(root, node, &op, state, path, memory, modules)
                 else { return false; };
                 state.values.insert(node, values);
                 true
@@ -261,6 +315,7 @@ impl PreparedExecution<'_> {
 
     fn eval_observed(&mut self, root: &Root, node: Node, op: &ObservedOperation,
         state: &Frame, path: &PathCondition,
+        memory: &Memory<Value>, modules: &HashMap<SemanticSymbolId, CellId>,
     ) -> Option<Vec<Value>> {
         if let Some(constant) = &op.constant {
             return match constant {
@@ -269,30 +324,45 @@ impl PreparedExecution<'_> {
                 _ => None,
             };
         }
-        if op.operation == Op::ReadName {
+        if matches!(op.operation, Op::ReadName | Op::ReadMember) {
             let Node::Expression(ordinal) = node else { return None; };
-            return match self.storage(root, ordinal) {
-                SemanticLookup::Found(SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position })) =>
-                    Some(vec![state.arguments.get(position)?.clone()]),
-                _ => None,
+            let SemanticLookup::Found(storage) = self.storage(root, ordinal) else { return None; };
+            let cell = match storage {
+                SemanticStorageFact::Local(local) => {
+                    if let SemanticLocalSlot::Parameter { position } = local {
+                        if !state.locals.contains_key(&local) {
+                            return Some(vec![state.arguments.get(position)?.clone()]);
+                        }
+                    }
+                    state.locals.get(&local)?
+                }
+                SemanticStorageFact::Module(symbol) => modules.get(&symbol)?,
+                _ => return None,
             };
+            let CellState::Initialized(value) = memory.observe(cell)?.state else { return None; };
+            return Some(vec![value.clone()]);
         }
         let SemanticLookup::Found(operands) = self.operands(root, node) else { return None; };
         let child = |role| operands.iter().find(|operand| operand.role == role).map(|operand| operand.child);
         let boolean = |role| one(&state.values, child(role)?)?.as_bool();
         use ConditionFact::*;
         match op.operation {
-            Op::Unary(UnaryOperator::LogicalNot) =>
-                Some(vec![Value::Bool(Condition::Not(Box::new(boolean(Role::UnaryOperand)?.clone())))]),
+            Op::Unary(UnaryOperator::LogicalNot) => {
+                let operand = Value::Bool(boolean(Role::UnaryOperand)?.clone());
+                let partition = PureOp::Not.transfer(path, &[operand])?;
+                let [(_, value)] = partition.values.as_slice() else { return None; };
+                Some(vec![value.clone()])
+            },
             Op::Binary(op @ (Bin::And | Bin::Or)) => {
                 let left = boolean(Role::BinaryLeft)?.clone();
                 let fact = path.fact(&left);
                 let skipped = (op == Bin::And && fact == AlwaysFalse) || (op == Bin::Or && fact == AlwaysTrue);
                 if skipped { return Some(vec![Value::Bool(left)]); }
-                let left = Box::new(left);
-                let right = Box::new(boolean(Role::BinaryRight)?.clone());
-                let out = if op == Bin::And { Condition::And(left, right) } else { Condition::Or(left, right) };
-                Some(vec![Value::Bool(out)])
+                let right = boolean(Role::BinaryRight)?.clone();
+                let operator = if op == Bin::And { PureOp::And } else { PureOp::Or };
+                let partition = operator.transfer(path, &[Value::Bool(left), Value::Bool(right)])?;
+                let [(_, value)] = partition.values.as_slice() else { return None; };
+                Some(vec![value.clone()])
             }
             Op::SelectValue | Op::SelectUnit => {
                 let selected = match path.fact(boolean(Role::Condition)?) {
@@ -315,20 +385,13 @@ fn mechanical_core(
 ) -> Option<Vec<(PathCondition, Value)>> {
     let SemanticType::Primitive(primitive) = ty else { return None; };
     let ty = IntegerType::from_primitive(*primitive)?;
-    let [Value::Integer(left), Value::Integer(right)] = arguments else { return None; };
-    let outcomes = match operation {
-        CoreOperationId::AddWrapping => {
-            if let Some(displacement) = right.exact_constant() {
-                ty.wrapping_translation(path, left, displacement.clone())?
-            } else {
-                ty.wrapping_translation(path, right, left.exact_constant()?.clone())?
-            }
-        }
-        CoreOperationId::SubWrapping =>
-            ty.wrapping_translation(path, left, -right.exact_constant()?)?,
+    let operator = match operation {
+        CoreOperationId::AddWrapping => PureOp::AddWrapping(ty),
+        CoreOperationId::SubWrapping => PureOp::SubWrapping(ty),
         _ => return None,
     };
-    Some(outcomes.into_iter().map(|(path, term)| (path, Value::Integer(term))).collect())
+    let partition = operator.transfer(path, arguments)?;
+    partition.arithmetic_violation.is_empty().then_some(partition.values)
 }
 
 fn one(values: &HashMap<Node, Vec<Value>>, node: Node) -> Option<&Value> {
