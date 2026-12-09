@@ -87,10 +87,12 @@ fn init_creates_a_parseable_package_with_stock_std_and_named_profiles() {
         assert!(!package.join("references").exists());
         let lock = fs::read_to_string(package.join("wosy.lock")).unwrap();
         let locked = PackageLock::parse(lock.clone()).unwrap();
-        assert_eq!(locked.packages.len(), 1);
-        assert_eq!(locked.packages["std"].source.origin, "https://github.com/wosyai/lang.git");
-        assert_eq!(locked.packages["std"].source.package_path, "stdlib");
         assert_eq!(lock, locked.render());
+        let parsed_lock = lock.parse::<toml_edit::DocumentMut>().unwrap();
+        let packages = parsed_lock["packages"].as_table().unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages["std"]["git"].as_str(), Some("https://github.com/wosyai/lang.git"));
+        assert_eq!(packages["std"]["path"].as_str(), Some("stdlib"));
         assert!(package.join("deps/std/src/bootstrap.w").is_file());
         assert!(package.join("deps/.wosy-pins/std").is_file());
         assert_eq!(manifest["dependencies"]["std"]["git"].as_str(),
