@@ -55,7 +55,7 @@ pub struct SourceRoots {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Revision {
     pub lineage: String,
-    pub event: u64,
+    pub event: i64,
     pub roots: SourceRoots,
     /// Root published for the current local revision, if acknowledged.
     pub daemon_root: Option<Identity>,
@@ -145,7 +145,6 @@ impl ClientState {
             Some(old) => (old.lineage, old.event.checked_add(1).ok_or(Error::Exhausted)?, old.delta_base),
             None => (Uuid::now_v7().to_string(), 1, None),
         };
-        let ordinal = i64::try_from(event).map_err(|_| Error::Exhausted)?;
         tx.execute(
             "INSERT INTO incremental_worktree_v1
              (name,lineage,event,input,executable,annotations,daemon_root,delta_base)
@@ -153,7 +152,7 @@ impl ClientState {
              ON CONFLICT(name) DO UPDATE SET
              event=excluded.event,input=excluded.input,executable=excluded.executable,
              annotations=excluded.annotations,daemon_root=NULL",
-            params![worktree, &lineage, ordinal, &roots.input, &roots.executable, &roots.annotations, &delta_base],
+            params![worktree, &lineage, event, &roots.input, &roots.executable, &roots.annotations, &delta_base],
         )?;
         tx.commit()?;
         Ok(Revision { lineage, event, roots, daemon_root: None, delta_base })
