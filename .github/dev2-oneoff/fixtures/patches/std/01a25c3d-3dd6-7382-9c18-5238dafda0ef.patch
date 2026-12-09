@@ -1,0 +1,12 @@
+diff --git a/src/integer_modes.w b/src/integer_modes.w
+index 65dcc7818930532f1769122ecf2309f1acacec8f..5ef458048e545e3afbf0c7395b74f27a0e5e6615 100644
+--- a/src/integer_modes.w
++++ b/src/integer_modes.w
+@@ -1,6 +1,6 @@
+ %%start
+ u8(u8, u8) wrap_add = fn(left, right) {
+-    core.add_wrapping<u8>(left, right)
++    core.add_wrapping<u8>(core.add_wrapping<u8>(left, right), 1)
+ };
+ 
+ u8(u8, u8) wrap_sub = fn(left, right) {

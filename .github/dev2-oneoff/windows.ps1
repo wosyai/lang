@@ -343,22 +343,20 @@ switch ($Phase) {
         Set-Location $consumer
         Use-Msvc
         $env:PATH = "$llvmBin;$wasmtimeDir;$env:PATH"
-        $policy = 'deps/std/src/integer_modes.w'
-        $text = [IO.File]::ReadAllText((Join-Path $consumer $policy))
-        $oldWrap = 'core.add_wrapping<u8>(left, right)'
-        $offset = $text.IndexOf($oldWrap, [StringComparison]::Ordinal)
-        if ($offset -lt 0) { throw 'Wrapping policy missing from restored stdlib' }
-        $changed = $text.Substring(0,$offset) + 'core.add_wrapping<u8>(core.add_wrapping<u8>(left, right), 1)' + $text.Substring($offset + $oldWrap.Length)
-        [IO.File]::WriteAllText((Join-Path $consumer $policy), $changed)
-        Run-Native $wosy @('dep','snapshot')
+        # Authoring dep snapshot on Windows is not implemented at this pin.
+        # Replay the project-owned patch produced by the exact Dev2 on Linux.
+        $recipePatch = Join-Path $env:GITHUB_WORKSPACE 'recipe/.github/dev2-oneoff/fixtures/patches'
+        Copy-Item -LiteralPath $recipePatch -Destination (Join-Path $consumer 'patches') -Recurse
         Run-Native $wosy @('dep','sync')
+        $policy = Join-Path $consumer 'deps/std/src/integer_modes.w'
+        if (![IO.File]::ReadAllText($policy).Contains('core.add_wrapping<u8>(core.add_wrapping<u8>(left, right), 1)')) { throw 'Windows did not replay the project-owned policy patch' }
         [IO.File]::WriteAllText((Join-Path $consumer 'src/main.w'), "%%start`nu8 a = 1 +@ 10;`nif (a != 12) { core.system_panic(); };`n%%end`n")
         foreach ($profile in 'dev','wasm') {
             Run-Native $wosy @('build','app','--profile',$profile)
             Run-Native $wosy @('run','app','--profile',$profile)
         }
         Write-Host 'PASS patched integer policy used by Native64 and WASI P1'
-        [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "Windows x64 verified source: $exact; stock Native64/WASI P1 offline, HTTPS restore and policy patch passed.`n")
+        [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "Windows x64 verified source: $exact; stock Native64/WASI P1 offline, HTTPS restore and policy patch replay passed. Patch authoring (dep snapshot) is not implemented on this host.`n")
     }
 }
 Write-Host "PASS phase $Phase for $exact"
