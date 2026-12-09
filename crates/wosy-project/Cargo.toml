@@ -10,6 +10,7 @@ uuid = { version = "1", features = ["v7"] }
 serde_json.workspace = true
 serde.workspace = true
 toml_edit.workspace = true
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"

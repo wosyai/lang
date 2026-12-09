@@ -1943,3 +1943,5 @@ mod tests {
         assert_eq!(error.diagnostics[0].span.source.path, path("wosy.toml"));
     }
 }
+
+pub mod incremental_state;

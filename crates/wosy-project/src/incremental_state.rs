@@ -1,0 +1,205 @@
+//! Client-owned revision state, synchronization and pending publications.
+//! Compiler facts and derivations never enter this database.
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::{path::Path, time::Duration};
+use uuid::Uuid;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS incremental_worktree_v1 (
+    name TEXT PRIMARY KEY,
+    lineage TEXT NOT NULL UNIQUE,
+    event INTEGER NOT NULL,
+    input BLOB NOT NULL,
+    executable BLOB NOT NULL,
+    annotations BLOB NOT NULL,
+    daemon_root BLOB,
+    CHECK (event > 0)
+);
+CREATE TABLE IF NOT EXISTS incremental_pending_v1 (
+    id BLOB PRIMARY KEY,
+    worktree TEXT NOT NULL,
+    lineage TEXT NOT NULL,
+    event INTEGER NOT NULL,
+    manifest BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS incremental_branch_root_v1 (
+    branch TEXT PRIMARY KEY,
+    root BLOB NOT NULL
+);
+";
+
+pub type Identity = [u8; 32];
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceRoots {
+    /// Includes all effective inputs (not just source bytes).
+    pub input: Identity,
+    pub executable: Identity,
+    pub annotations: Identity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Revision {
+    pub lineage: String,
+    pub event: u64,
+    pub roots: SourceRoots,
+    pub daemon_root: Option<Identity>,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Io(std::io::Error),
+    Sql(rusqlite::Error),
+    Exhausted,
+}
+
+impl From<rusqlite::Error> for Error { fn from(err: rusqlite::Error) -> Self { Self::Sql(err) } }
+impl From<std::io::Error> for Error { fn from(err: std::io::Error) -> Self { Self::Io(err) } }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "client state filesystem: {err}"),
+            Self::Sql(err) => write!(f, "client state SQLite: {err}"),
+            Self::Exhausted => write!(f, "workspace revision identity exhausted"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+pub struct ClientState {
+    db: Connection,
+}
+
+impl ClientState {
+    pub fn open(project: &Path) -> Result<Self, Error> {
+        let metadata = project.join(".wosy");
+        std::fs::create_dir_all(&metadata)?;
+        let db = Connection::open(metadata.join("client.sqlite"))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch(SCHEMA)?;
+        Ok(Self { db })
+    }
+
+    pub fn current(&self, worktree: &str) -> Result<Option<Revision>, Error> {
+        Ok(self.db.query_row(SELECT, params![worktree], read_revision).optional()?)
+    }
+
+    /// Serialize workspace event selection across client processes. An unchanged
+    /// active revision is not a new event, but returning to earlier identical
+    /// bytes after another observation *is* a new event.
+    pub fn observe(&mut self, worktree: &str, roots: SourceRoots) -> Result<Revision, Error> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = tx.query_row(SELECT, params![worktree], read_revision).optional()?;
+        if let Some(old) = &previous {
+            if old.roots == roots { return Ok(old.clone()); }
+        }
+        let (lineage, event) = match previous {
+            Some(old) => (old.lineage, old.event.checked_add(1).ok_or(Error::Exhausted)?),
+            None => (Uuid::now_v7().to_string(), 1),
+        };
+        let ordinal = i64::try_from(event).map_err(|_| Error::Exhausted)?;
+        tx.execute(
+            "INSERT INTO incremental_worktree_v1
+             (name,lineage,event,input,executable,annotations,daemon_root)
+             VALUES (?1,?2,?3,?4,?5,?6,NULL)
+             ON CONFLICT(name) DO UPDATE SET
+             event=excluded.event,input=excluded.input,executable=excluded.executable,
+             annotations=excluded.annotations,daemon_root=NULL",
+            params![worktree, &lineage, ordinal, &roots.input, &roots.executable, &roots.annotations],
+        )?;
+        tx.commit()?;
+        Ok(Revision { lineage, event, roots, daemon_root: None })
+    }
+
+    /// Store a transport result only if its request still concerns the same
+    /// observation. A late result cannot attach to newer equal-content bytes.
+    pub fn acknowledge(
+        &self,
+        worktree: &str,
+        revision: &Revision,
+        root: Identity,
+    ) -> Result<bool, Error> {
+        let count = self.db.execute(
+            "UPDATE incremental_worktree_v1 SET daemon_root=?1 WHERE name=?2
+             AND lineage=?3 AND event=?4 AND input=?5 AND executable=?6 AND annotations=?7",
+            params![
+                &root, worktree, &revision.lineage, revision.event, &revision.roots.input,
+                &revision.roots.executable, &revision.roots.annotations
+            ],
+        )?;
+        Ok(count == 1)
+    }
+
+    pub fn remember_pending(
+        &self,
+        worktree: &str,
+        revision: &Revision,
+        id: Identity,
+        manifest: &[u8],
+    ) -> Result<bool, Error> {
+        let count = self.db.execute(
+            "INSERT INTO incremental_pending_v1 (id,worktree,lineage,event,manifest)
+             SELECT ?1,name,lineage,event,?5 FROM incremental_worktree_v1
+             WHERE name=?2 AND lineage=?3 AND event=?4 ON CONFLICT(id) DO NOTHING",
+            params![&id, worktree, &revision.lineage, revision.event, manifest],
+        )?;
+        Ok(count == 1)
+    }
+
+    pub fn confirm_pending(&self, id: Identity) -> Result<(), Error> {
+        self.db.execute("DELETE FROM incremental_pending_v1 WHERE id=?1", params![&id])?;
+        Ok(())
+    }
+
+    /// Automatic branch selection is client state; the daemon must separately
+    /// confirm its corresponding lease or durable pin.
+    pub fn record_branch_root(&self, branch: &str, root: Identity) -> Result<(), Error> {
+        self.db.execute(
+            "INSERT INTO incremental_branch_root_v1 (branch,root) VALUES (?1,?2)
+             ON CONFLICT(branch) DO UPDATE SET root=excluded.root",
+            params![branch, &root],
+        )?;
+        Ok(())
+    }
+}
+
+const SELECT: &str = "SELECT lineage,event,input,executable,annotations,daemon_root
+                      FROM incremental_worktree_v1 WHERE name=?1";
+
+fn read_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<Revision> {
+    Ok(Revision {
+        lineage: row.get(0)?,
+        event: row.get(1)?,
+        roots: SourceRoots { input: row.get(2)?, executable: row.get(3)?, annotations: row.get(4)? },
+        daemon_root: row.get(5)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_result_never_attaches_to_same_bytes_after_an_intervening_revision() {
+        let dir = std::env::temp_dir().join(format!("wosy-client-state-{}", Uuid::now_v7()));
+        let first = SourceRoots { input: [1; 32], executable: [2; 32], annotations: [3; 32] };
+        let mut state = ClientState::open(&dir).unwrap();
+        let a = state.observe("active", first.clone()).unwrap();
+        let mut edited = first.clone();
+        edited.annotations = [4; 32];
+        let b = state.observe("active", edited).unwrap();
+        let a_again = state.observe("active", first).unwrap();
+        assert_eq!(a_again.event, a.event + 2);
+        assert_eq!(a_again.lineage, a.lineage);
+        assert_eq!(a_again.roots.executable, b.roots.executable);
+        assert!(!state.acknowledge("active", &a, [8; 32]).unwrap());
+        assert!(state.acknowledge("active", &a_again, [9; 32]).unwrap());
+        drop(state);
+        let reopened = ClientState::open(&dir).unwrap();
+        assert_eq!(reopened.current("active").unwrap().unwrap().daemon_root, Some([9; 32]));
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
