@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+internal-checker = ["wosy-syntax/internal-checker", "dep:blake3"]
+
 [dependencies]
+blake3 = { workspace = true, optional = true }
 wosy-stdlib-source.workspace = true
 codespan-reporting.workspace = true
 inkwell.workspace = true
@@ -13,3 +17,6 @@ serde.workspace = true
 serde_json.workspace = true
 rowan.workspace = true
 wosy-syntax.workspace = true
+
+[dev-dependencies]
+wosy-syntax = { workspace = true, features = ["checker-test-support"] }

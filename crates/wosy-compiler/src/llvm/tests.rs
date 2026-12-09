@@ -237,6 +237,7 @@ fn consuming_llvm_text_preserves_exact_header_formatting() {
         ("; no header\n\n\n", "; no header\n\n\n"),
     ] {
         let partition = LlvmPartition {
+            linked_checked_access: false,
             module_name: String::new(),
             declarations: Vec::new(),
             functions: Vec::new(),
@@ -4546,6 +4547,7 @@ fn emits_mutable_typed_place_writes_for_wasm32_and_native64() {
 #[test]
 fn serializes_each_extern_with_its_wasm_import_attribute_group() {
     let partition = LlvmPartition {
+        linked_checked_access: false,
             module_name: "test".into(),
             declarations: vec![
                 LlvmFunction {
@@ -4612,6 +4614,7 @@ fn serializes_imports_in_metadata_order_without_changing_body_lines() {
             "{source}\r\ndeclare void @first_extra()\r\ndeclare void @first()\r\ndeclare void @{name}()\r\ndeclare void @first() ; second instance\r\n\r\ndefine void @main() {{\r\n  ret void\r\n}}\r\n\r\n"
         );
         let partition = LlvmPartition {
+            linked_checked_access: false,
             module_name: "test".into(),
             declarations: vec![attribute(name, 7), attribute("first", 3)],
             functions: Vec::new(),
@@ -4638,6 +4641,7 @@ fn serializes_without_externs_preserving_line_endings_and_separator() {
     ];
     for (raw, expected) in cases {
         let partition = LlvmPartition {
+            linked_checked_access: false,
             module_name: "test".into(),
             declarations: Vec::new(),
             functions: Vec::new(),

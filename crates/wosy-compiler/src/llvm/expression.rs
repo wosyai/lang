@@ -125,6 +125,15 @@ fn emit_expression_inner<'ctx, 'module>(
     expression: &ScalarExpression,
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
+        ScalarExpression::Contextual { binding, ty, .. } => {
+            let &(slot, ref stored) = state.contextual_storage.get(binding)
+                .ok_or_else(|| "missing prepared LLVM contextual storage".to_owned())?;
+            if stored != ty {
+                return Err("invalid prepared LLVM contextual storage type".to_owned());
+            }
+            memory::load_place_value(context, state, slot, ty)
+        }
+        ScalarExpression::RuntimeMatch(_) => Err("legacy runtime match lacks a native tagged-union receipt".to_owned()),
         ScalarExpression::AnonymousCallable { .. } => Err("unprepared inline callable".into()),
         ScalarExpression::CallableLiteral(literal) => super::closure_cells::emit_literal(context, state, literal),
         ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
@@ -701,6 +710,8 @@ fn emit_project_expression_inner<'ctx, 'module>(
         super::aggregate_transfer::publish_checked_forwarded_absence(context, state, expression)?;
     }
     match expression {
+        ScalarExpression::RuntimeMatch(_) | ScalarExpression::Contextual { .. } =>
+            emit_expression(context, state, expression),
         ScalarExpression::Name { name, .. } if name == "null" => {
             super::projected_owner::capture_indexed_null(context, state, expression)?;
             Ok(EmitValue::Basic(context.ptr_type(AddressSpace::default()).const_null().into()))
@@ -1633,6 +1644,16 @@ fn emit_prepared_call<'ctx, 'module>(
     }
     reject_unpaired_fixed_copy_argument(state, arguments, parameters)?;
     aggregate_transfer::capture_checked_array_argument_extent(state, expression, arguments, &values)?;
+    #[cfg(any(test, feature = "internal-checker"))]
+    let contextual = state.body_call_nodes.and_then(|nodes| nodes.contextual_argument(expression))
+        .map(|(binding, ty)| {
+            let &(pointer, ref stored) = state.contextual_storage.get(binding)
+                .ok_or("missing live contextual call binding")?;
+            if stored != ty { return Err("contextual call binding type mismatch"); }
+            Ok(pointer)
+        }).transpose()?;
+    #[cfg(not(any(test, feature = "internal-checker")))]
+    let contextual = None;
     let specialized = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
         .and_then(|ordinal| state.scalar_value_forward.filter(|(call, _)| *call == ordinal).map(|(_, entry)| entry))
         .or_else(|| {
@@ -1640,7 +1661,10 @@ fn emit_prepared_call<'ctx, 'module>(
             let (ordinal, _) = state.initializer_nodes?.bound_call(expression).ok()?;
             allowed.get(&ordinal).copied()
         });
-    let result = if let Some(entry) = specialized {
+    let result = if let Some(pointer) = contextual {
+        if specialized.is_some() { return Err("contextual argument cannot share a private result sidecar".into()); }
+        emit_call_values_with_context(context, state, target, values, Some(pointer))?
+    } else if let Some(entry) = specialized {
         emit_private_scalar_value_call(context, state, target, entry, values)?
     } else {
         emit_call_values(context, state, target, values)?
@@ -1846,6 +1870,8 @@ fn emit_local_array_length<'ctx>(
 
 fn allocation_root_name(place: &crate::ScalarPlace) -> Result<&str, String> {
     match place {
+        crate::ScalarPlace::Contextual { .. } =>
+            Err("contextual storage is not an allocation root".to_owned()),
         crate::ScalarPlace::Name { name, .. } => Ok(name),
         crate::ScalarPlace::Index { base, .. } | crate::ScalarPlace::Field { base, .. } => {
             allocation_root_name(base)
@@ -3842,6 +3868,7 @@ fn emit_call_values_with_sidecars<'ctx, 'module>(
         if ordinary_extent || function.get_linkage() != Linkage::Internal || function.count_params() as usize != parameters.len() + 1
             || state.dynamic_owner_outputs.get(name).is_some_and(|outputs| !outputs.is_empty())
             || !matches!(function.get_nth_param(parameters.len() as u32), Some(BasicValueEnum::PointerValue(_)))
+            || arguments.len() != parameters.len()
         {
             return Err("contextual pointer does not match a scalar ABI".into());
         }

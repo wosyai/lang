@@ -190,6 +190,7 @@ impl StartupReads<'_> {
     }
     fn place(&self, place: &ScalarPlace) -> Path {
         match place {
+            ScalarPlace::Contextual { .. } => Path::Sequence(Vec::new()),
             ScalarPlace::Name { span, .. } => self.observe(self.nodes.module_place_value(place), self.site(*span)),
             ScalarPlace::Field { base, span, .. } => {
                 if let Some(declaration) = self.nodes.module_place_value(place) {
@@ -246,7 +247,8 @@ impl StartupReads<'_> {
         use ScalarExpression::*;
         match value {
             Integer { .. } | InvalidInteger { .. } | Float { .. } | InvalidFloat { .. }
-            | Boolean { .. } | Char { .. } | Utf8 { .. } | CallableLiteral(_) | AnonymousCallable { .. } => Path::Sequence(Vec::new()),
+            | Boolean { .. } | Char { .. } | Utf8 { .. } | CallableLiteral(_)
+            | AnonymousCallable { .. } | RuntimeMatch(_) | Contextual { .. } => Path::Sequence(Vec::new()),
             Assignment(assignment) => self.assignment(assignment),
             Match { scrutinee, arms, .. } => Path::Sequence(vec![self.expression(scrutinee),
                 Path::Alternatives(arms.iter().map(|arm| self.block(&arm.body)).collect())]),

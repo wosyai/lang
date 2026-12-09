@@ -1171,7 +1171,15 @@ pub(super) mod tests {
         FunctionCallSites {
             capture_cells: None, captures: None, closure_bodies: HashMap::new(), lexical_body_identity: None,
             fallible_module_storage: HashMap::new(), owned_fallible_nominals: HashSet::new(),
-            boundary: CallableBoundary { parameters: vec![], results: vec![], root_outputs: vec![], generics: vec![] },
+            boundary: CallableBoundary {
+                parameters: vec![], results: vec![], root_outputs: vec![], generics: vec![],
+                checker_parameter_bindings: None,
+                #[cfg(feature = "internal-checker")]
+                checker_group_entry_captures: vec![],
+            },
+            #[cfg(feature = "internal-checker")]
+            checker_callback_relay: None,
+            contextual_calls: None, contextual_formal: None, contextual_owner: (span, span),
             sites: vec![], arms: vec![], occurrences: vec![], call_occurrences: vec![],
             imported_shared_readers: HashMap::new(),
             local_shared_call_families: HashMap::new(),
@@ -1198,7 +1206,7 @@ pub(super) mod tests {
             signature: ScalarType::Callable { parameters: vec![], outputs: ScalarOutputSequence { outputs: vec![], span } },
             parameters: vec![], parameter_spans: vec![],
             body: ScalarBlock { items: vec![], terminated_items: vec![], final_output_values: vec![], span, unsafe_context: false },
-            span, generic_parameters: vec![], overload_arms: vec![],
+            span, generic_parameters: vec![], overload_arms: vec![], runtime_enum_match: None,
             reference_cfg: ScalarReferenceCfg {
                 facts: vec![], points: vec![], initial_points: vec![], allocations: BTreeSet::new(),
                 specialized_policies: vec![], primary_call_points: HashMap::new(), runtime_array_read_sites: HashMap::new(), runtime_array_child_sites: Vec::new(), runtime_array_exclusive_sites: HashMap::new(), runtime_array_field_sites: HashMap::new(), checked_retirement: None, raw_indexed_array_roots: Default::default(), observed_runtime_allocations: None, guarded_scalar_allocation: None,

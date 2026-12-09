@@ -156,6 +156,8 @@ fn projected_checked_return(independent_scalar_if: bool) -> ScalarFunction {
     point(returned(1, root1), &[0, 1]);
 
     ScalarFunction {
+
+        runtime_enum_match: None,
         name: "pair".into(),
         name_span: span,
         signature: ScalarType::Callable {

@@ -486,6 +486,9 @@ pub(super) fn place_pointer<'ctx, 'module>(
         return global_object_address(state, global.as_pointer_value());
     }
     match place {
+        crate::ScalarPlace::Contextual { binding, ty, .. } => state.contextual_storage.get(binding)
+            .filter(|(_, stored)| stored == ty).map(|(pointer, _)| *pointer)
+            .ok_or_else(|| "missing prepared LLVM contextual storage".to_owned()),
         crate::ScalarPlace::Name { name, .. } => {
             if let Some((global, _)) = state.globals.get(name).filter(|(global, _)|
                 state.globals.is_nominal_indirect(&global.as_pointer_value()))
@@ -1307,7 +1310,7 @@ fn index_has_raw_root(state: &EmitState<'_, '_>, mut place: &crate::ScalarPlace)
     loop {
         match place {
             crate::ScalarPlace::Field { base, .. } | crate::ScalarPlace::Index { base, .. } => place = base,
-            crate::ScalarPlace::Name { .. } => return false,
+            crate::ScalarPlace::Name { .. } | crate::ScalarPlace::Contextual { .. } => return false,
             crate::ScalarPlace::Dereference { pointer, .. } => return match pointer.as_ref() {
                 ScalarExpression::Name { name, .. } => state.storage.get(name).map(|(_, ty)| ty)
                     .or_else(|| state.globals.get(name).map(|(_, ty)| ty))
@@ -1587,6 +1590,7 @@ pub(super) fn emit_place_value_in_project<'ctx, 'module>(
         return field.load(context, state, pointer);
     }
     let ty = match place {
+        crate::ScalarPlace::Contextual { ty, .. } => ty.clone(),
         crate::ScalarPlace::Field { field, .. } => {
             let ScalarFieldReference::Resolved(field) = field else {
                 return Err("unresolved LLVM struct field".to_owned());

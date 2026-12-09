@@ -111,6 +111,19 @@ pub enum SyntaxKind {
     BitFieldWidth,
     AllocatorQualifier,
     FallibleAllocationOperator,
+    ProofDecl,
+    ProofTarget,
+    ProofOutputs,
+    ProofWhere,
+    ProofEnsures,
+    ProofDecreases,
+    ProofForall,
+    ProofQuantifierGuard,
+    ProofExists,
+    ProofMatchBlock,
+    ProofMatch,
+    ProofMatchArm,
+    ContextualPlace,
     FallibleAssignmentOperator,
     GeneratedArray,
     IndexedCallableInvocation,
@@ -225,10 +238,23 @@ impl Language for WosyLanguage {
             98 => SyntaxKind::BitFieldWidth,
             99 => SyntaxKind::AllocatorQualifier,
             100 => SyntaxKind::FallibleAllocationOperator,
-            101 => SyntaxKind::FallibleAssignmentOperator,
-            102 => SyntaxKind::GeneratedArray,
-            103 => SyntaxKind::IndexedCallableInvocation,
-            104 => SyntaxKind::GeneratedCallableFactory,
+            101 => SyntaxKind::ProofDecl,
+            102 => SyntaxKind::ProofTarget,
+            103 => SyntaxKind::ProofOutputs,
+            104 => SyntaxKind::ProofWhere,
+            105 => SyntaxKind::ProofEnsures,
+            106 => SyntaxKind::ProofDecreases,
+            107 => SyntaxKind::ProofForall,
+            108 => SyntaxKind::ProofQuantifierGuard,
+            109 => SyntaxKind::ProofExists,
+            110 => SyntaxKind::ProofMatchBlock,
+            111 => SyntaxKind::ProofMatch,
+            112 => SyntaxKind::ProofMatchArm,
+            113 => SyntaxKind::ContextualPlace,
+            114 => SyntaxKind::FallibleAssignmentOperator,
+            115 => SyntaxKind::GeneratedArray,
+            116 => SyntaxKind::IndexedCallableInvocation,
+            117 => SyntaxKind::GeneratedCallableFactory,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -530,22 +556,76 @@ pub fn parse_with_snapshot(
 }
 
 pub fn parse(source: SourceIdentity, text: String, configured_comments: &[String]) -> ParseResult {
+    parse_entry(source, text, configured_comments, Rule::source)
+}
+
+#[cfg(any(test, feature = "checker-test-support"))]
+#[doc(hidden)]
+pub struct ProofFragmentParse(ParseResult);
+
+#[cfg(any(test, feature = "checker-test-support"))]
+impl ProofFragmentParse {
+    pub fn as_result(&self) -> &ParseResult {
+        &self.0
+    }
+}
+
+#[cfg(any(test, feature = "checker-test-support"))]
+#[doc(hidden)]
+pub fn parse_proof_fragment(
+    source: SourceIdentity,
+    text: String,
+    configured_comments: &[String],
+) -> ProofFragmentParse {
+    ProofFragmentParse(parse_entry(source, text, configured_comments, Rule::proof_fragment))
+}
+
+#[cfg(any(test, feature = "checker-test-support", feature = "internal-checker"))]
+#[doc(hidden)]
+pub fn parse_proof_module(
+    source: SourceIdentity,
+    text: String,
+    configured_comments: &[String],
+) -> ParseResult {
+    parse(source, text, configured_comments)
+}
+
+fn parse_entry(
+    source: SourceIdentity,
+    text: String,
+    configured_comments: &[String],
+    rule: Rule,
+) -> ParseResult {
     let mut errors = Vec::new();
     let comments = scan_comments(&text, configured_comments, &mut errors);
     let mut builder = GreenNodeBuilder::new();
     builder.start_node(WosyLanguage::kind_to_raw(SyntaxKind::Root));
-    let parsed = WosyParser::parse(Rule::source, &text);
-    if let Ok(mut pairs) = parsed {
-        let pair = pairs.next().expect("source pair");
-        build_pair(&mut builder, pair, &text, &comments, &mut errors);
-    } else {
-        builder.start_node(WosyLanguage::kind_to_raw(SyntaxKind::Error));
-        add_gap(&mut builder, &text, 0, &comments);
-        builder.finish_node();
-        errors.push(SyntaxError {
-            span: ByteSpan::new(0, text.len() as u32),
-            message: "source does not match the base grammar".to_owned(),
-        });
+    match WosyParser::parse(rule, &text) {
+        Ok(mut pairs) => {
+            let pair = pairs.next().expect("grammar entry pair");
+            build_pair(&mut builder, pair, &text, &comments, &mut errors);
+        }
+        Err(_error) => {
+            builder.start_node(WosyLanguage::kind_to_raw(SyntaxKind::Error));
+            add_gap(&mut builder, &text, 0, &comments);
+            builder.finish_node();
+            let span = ByteSpan::new(0, text.len() as u32);
+            #[cfg(any(test, feature = "checker-test-support"))]
+            let span = if matches!(rule, Rule::proof_fragment) {
+                match _error.location {
+                    pest::error::InputLocation::Pos(at) => ByteSpan::new(at as u32, at as u32),
+                    pest::error::InputLocation::Span((start, end)) => {
+                        ByteSpan::new(start as u32, end as u32)
+                    }
+                }
+            } else {
+                span
+            };
+            errors.push(SyntaxError {
+                span,
+                message: "source does not match the base grammar".to_owned(),
+            });
+        }
     }
     builder.finish_node();
     let root = CstNode::new_root(builder.finish());
@@ -929,6 +1009,20 @@ fn collect_comments(
 fn kind(rule: Rule) -> SyntaxKind {
     match rule {
         Rule::source => SyntaxKind::Root,
+        Rule::proof_fragment => SyntaxKind::Root,
+        Rule::proof_decl => SyntaxKind::ProofDecl,
+        Rule::proof_target => SyntaxKind::ProofTarget,
+        Rule::proof_outputs => SyntaxKind::ProofOutputs,
+        Rule::proof_where => SyntaxKind::ProofWhere,
+        Rule::proof_ensures => SyntaxKind::ProofEnsures,
+        Rule::proof_decreases => SyntaxKind::ProofDecreases,
+        Rule::proof_forall => SyntaxKind::ProofForall,
+        Rule::proof_quantifier_guard => SyntaxKind::ProofQuantifierGuard,
+        Rule::proof_exists => SyntaxKind::ProofExists,
+        Rule::proof_match_block => SyntaxKind::ProofMatchBlock,
+        Rule::proof_match => SyntaxKind::ProofMatch,
+        Rule::proof_match_arm => SyntaxKind::ProofMatchArm,
+        Rule::contextual_place => SyntaxKind::ContextualPlace,
         Rule::boundary_start => SyntaxKind::BoundaryStart,
         Rule::boundary_end => SyntaxKind::BoundaryEnd,
         Rule::extern_decl => SyntaxKind::ExternDecl,

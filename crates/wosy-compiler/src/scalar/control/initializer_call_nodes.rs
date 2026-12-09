@@ -772,6 +772,7 @@ impl<'a> AuthoredLexicalOccurrence<'a> {
 }
 
 pub(crate) struct CallableBodyCallNodes<'a> {
+    original_read_body: Option<super::super::static_calls::OriginalReadBody<'a>>,
     source: &'a SourceIdentity,
     targets: HashMap<*const ScalarExpression, &'a ResolvedCallTarget>,
     self_tail_candidates: HashMap<*const ScalarExpression, &'a ScalarExpression>,
@@ -788,6 +789,7 @@ struct CallableProofNodes<'a> {
     calls: Option<&'a FunctionCallSites>,
     initializer_bindings: bool,
     initializer_lexical_calls: Option<&'a HashMap<ByteSpan, FunctionCallSites>>,
+    runtime_match_binding: Option<usize>,
     initializer_allocations: Vec<&'a ScalarBinding>,
     initializer_shared_holders: Vec<&'a ScalarBinding>,
     expressions: HashMap<*const ScalarExpression, OccurrenceOrdinal>,
@@ -1310,6 +1312,47 @@ impl<'a> CallableBodyCallNodes<'a> {
         self.proof_nodes.blocks.get(&std::ptr::from_ref(block)).map(|ordinal| ordinal.0)
     }
 
+    #[cfg(any(test, feature = "internal-checker"))]
+    pub(crate) fn contextual_formal(&self) -> Option<(&'a crate::scalar::ReferenceBindingId, &'a ScalarType)> {
+        self.proof_nodes.calls?.contextual_formal()
+    }
+
+    #[cfg(any(test, feature = "internal-checker"))]
+    pub(crate) fn contextual_argument(&self, expression: &ScalarExpression) -> Option<(&'a crate::scalar::ReferenceBindingId, &'a ScalarType)> {
+        let ordinal = *self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        self.proof_nodes.calls?.contextual_argument(ordinal)
+    }
+
+    pub(in crate::scalar) fn seal_original_read_body(
+        &mut self, body: &ScalarBlock, seal: super::super::static_calls::OriginalReadBody<'a>,
+    ) {
+        if seal.matches(body) { self.original_read_body = Some(seal); }
+    }
+
+    /// Structural identity of this original ordinary scalar read. This
+    /// does not certify a bound, resolve a helper, or authorize emission.
+    #[allow(dead_code)] // Retained-helper integration is a separate phase.
+    pub(crate) fn fixed_index_read(
+        &self, expression: &ScalarExpression,
+    ) -> Option<super::super::reference::FixedIndexReadShape<'a>> {
+        self.original_read_body.as_ref()?;
+        if !matches!(expression, ScalarExpression::IndexedRead { .. }) { return None; }
+        let read = *self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        self.proof_nodes.calls?.fixed_index_read_shape(read)
+    }
+
+    /// Same structural query as Check uses, but borrowed from this one
+    /// existing typed body. No non-null or ownership result is implied.
+    #[allow(dead_code)]
+    pub(crate) fn shared_checked_read(
+        &self, expression: &ScalarExpression,
+    ) -> Option<super::super::reference::SharedCheckedReadShape<'a>> {
+        self.original_read_body.as_ref()?;
+        if !matches!(expression, ScalarExpression::Dereference { .. }) { return None; }
+        let read = *self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        self.proof_nodes.calls?.shared_checked_read_shape(read)
+    }
+
     pub(crate) fn prepared_call_has_callful_arguments(&self, expression: &ScalarExpression) -> bool {
         let Some(calls) = self.proof_nodes.calls else { return false; };
         self.expression_ordinal(expression).is_some_and(|ordinal|
@@ -1576,6 +1619,7 @@ impl<'a> CallableBodyCallNodes<'a> {
             )
             .collect();
         let mut nodes = Self {
+            original_read_body: None,
             source,
             targets: HashMap::with_capacity(targets_by_ordinal.len()),
             self_tail_candidates: HashMap::with_capacity(calls.self_tail_candidates.len()),
@@ -1686,6 +1730,17 @@ impl<'a> CallableBodyCallNodes<'a> {
 
     pub(crate) fn lexical_constructions(&self) -> &[AuthoredLexicalOccurrence<'a>] {
         &self.proof_nodes.lexical_constructions
+    }
+
+    /// Look up the checked type of an exact expression in the bound body.
+    /// Unlike the self-tail cache, this does not require a tail candidate.
+    pub(crate) fn runtime_match_binding(&self) -> Option<usize> {
+        self.proof_nodes.runtime_match_binding
+    }
+
+    pub(crate) fn canonical_expression_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
+        let ordinal = self.proof_nodes.expressions.get(&std::ptr::from_ref(expression))?;
+        self.proof_nodes.calls?.structure.checked_types.expressions.get(ordinal)
     }
 
     pub(crate) fn expression_type(&self, expression: &ScalarExpression) -> Option<&'a ScalarType> {
@@ -1991,6 +2046,8 @@ impl<'a> Binder<'a, '_> {
                     self.place(parent, Edge::AssignmentExpressionDestination(position), &target.place)?;
                 }
             }
+            ScalarExpression::RuntimeMatch(_) => {},
+            ScalarExpression::Contextual { .. } => {}
             ScalarExpression::AnonymousCallable { .. } => {}
             ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
                 if let Some(nodes) = &mut self.proof_nodes {
@@ -2094,6 +2151,7 @@ impl<'a> Binder<'a, '_> {
         }
         let parent = Parent::Place(ordinal);
         match place {
+            ScalarPlace::Contextual { .. } => Ok(()),
             ScalarPlace::Name { .. } => {
                 if let Some(bind_named_place) = &mut self.bind_named_place {
                     bind_named_place(ordinal, place);
@@ -2157,6 +2215,12 @@ impl<'a> Binder<'a, '_> {
         binding: &'a ScalarBinding,
     ) -> Result<(), String> {
         if let (Some(nodes), Parent::Block(block)) = (&mut self.proof_nodes, parent) {
+            if nodes.calls.is_some() && block == self.structure.root
+                && matches!(&binding.value, ScalarExpression::RuntimeMatch(_))
+                && nodes.runtime_match_binding.replace(item).is_some()
+            {
+                return Err("multiple runtime match initializers in one source block are not supported".to_owned());
+            }
             if nodes.initializer_bindings {
                 if binding.is_allocation {
                     nodes.initializer_allocations.push(binding);

@@ -18,6 +18,7 @@ fn checked_tail_conditional_publishes_one_producer_with_ordered_outputs() {
     let body = derive_block(&block_node);
     let types = [ScalarType::U16, ScalarType::Bool];
     let function = ScalarFunction {
+        runtime_enum_match: None,
         name: "pair".into(),
         name_span: body.span,
         signature: ScalarType::Callable {
@@ -224,6 +225,7 @@ fn check_detached_tail_conditional(text: &str, check: impl Fn(&ScalarReferenceCf
             })
             .unzip();
         let function = ScalarFunction {
+            runtime_enum_match: None,
             name: "pair".into(),
             name_span: token_span(&direct_token(&node, SyntaxKind::Identifier).unwrap()),
             signature,

@@ -248,7 +248,7 @@ pub(super) fn track_selected_release_expression<'ctx>(
                     match place {
                         crate::ScalarPlace::Field { base, .. } | crate::ScalarPlace::Index { base, .. } => place = base,
                         crate::ScalarPlace::Dereference { pointer, .. } => break pointer.as_ref(),
-                        crate::ScalarPlace::Name { .. } => return Ok(()),
+                        crate::ScalarPlace::Name { .. } | crate::ScalarPlace::Contextual { .. } => return Ok(()),
                     }
                 };
                 let Some(ordinal) = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(parent))

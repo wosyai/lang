@@ -56,8 +56,12 @@ pub struct LlvmPartition {
     pub module_name: String,
     pub declarations: Vec<LlvmFunction>,
     pub functions: Vec<LlvmFunction>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    linked_checked_access: bool,
     text: String,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LlvmFunction {
@@ -523,6 +527,8 @@ struct EmitState<'ctx, 'module> {
     dynamic_owner_outputs: &'ctx BTreeMap<String, ownership::CallableReturnOwners>,
     values: BTreeMap<String, EmitValue<'ctx>>,
     storage: StorageBindings<'ctx>,
+    contextual_storage: BTreeMap<crate::scalar::ReferenceBindingId, (PointerValue<'ctx>, ScalarType)>,
+    contextual_installs: Vec<crate::scalar::ReferenceBindingId>,
     return_bindings: BTreeMap<String, ScalarExpression>,
     fresh_return_outputs: BTreeSet<usize>,
     branch_return_outputs: ownership::ReturnBranches,
@@ -2296,13 +2302,37 @@ fn emit_project_llvm<'a>(
                 if plan.is_some_and(|plan| plan.private_runtime_portable_formal) {
                     private_runtime_portable_symbols.insert(name.clone());
                 }
-                let definition_type = aggregate_transfer::definition_type(
+                let mut definition_type = aggregate_transfer::definition_type(
                     &context, function, cfg, target_layout, &inline_results, &layouts, plan,
                 )?;
+                #[cfg(any(test, feature = "internal-checker"))]
+                let contextual = match generic_input {
+                    GenericInitializerInput::PreparedRows(prepared, _) =>
+                        prepared.contextual_formal(module_ordinal, item_ordinal, None).is_some(),
+                    _ => false,
+                };
+                #[cfg(not(any(test, feature = "internal-checker")))]
+                let contextual = false;
+                if contextual {
+                    if !prepared_render || plan.is_some() || returned.is_some() || root_array_accessors.contains_key(name)
+                        || definition_type.count_param_types() as usize != function.parameters.len()
+                        || !dynamic_return_outputs(function.span, cfg).is_empty()
+                    {
+                        return Err("contextual ABI cannot share aggregate or ownership sidecars".into());
+                    }
+                    let mut parameters = definition_type.get_param_types().into_iter().map(Into::into)
+                        .collect::<Vec<inkwell::types::BasicMetadataTypeEnum<'_>>>();
+                    parameters.push(context.ptr_type(inkwell::AddressSpace::default()).into());
+                    definition_type = match definition_type.get_return_type() {
+                        Some(ty) => ty.fn_type(&parameters, false),
+                        None => context.void_type().fn_type(&parameters, false),
+                    };
+                }
                 let value = module.add_function(
                     &name,
                     with_module_return_extent(&context, definition_type, function.parameters.len(), returned.is_some())?,
-                    if returned.is_some() || root_array_accessors.contains_key(name) { Some(Linkage::Private) }
+                    if contextual { Some(Linkage::Internal) }
+                    else if returned.is_some() || root_array_accessors.contains_key(name) { Some(Linkage::Private) }
                     else { aggregate_transfer::linkage(plan) },
                 );
                 for (index, parameter) in function.parameters.iter().enumerate() {
@@ -2971,6 +3001,11 @@ pub fn emit_scalar_llvm_text(validation: &ScalarValidation) -> Result<String, St
 }
 
 impl LlvmPartition {
+    /// This partition embeds an ordinary checked-access source implementation.
+    pub fn linked_checked_access(&self) -> bool {
+        self.linked_checked_access
+    }
+
     fn into_text(mut self) -> String {
         if !self.declarations.is_empty() || self.text.contains("\r\n") {
             return self.to_text();
@@ -3252,10 +3287,13 @@ fn finish_partition<'ctx>(
             })
         })
         .collect();
+    let linked_checked_access = [CHECKED_NON_NULL, CHECKED_IN_EXTENT].into_iter().any(|symbol|
+        module.get_function(symbol).is_some_and(|function| function.count_basic_blocks() != 0));
     Ok(LlvmPartition {
         module_name,
         declarations,
         functions: metadata,
+        linked_checked_access,
         text,
     })
 }
@@ -3911,6 +3949,19 @@ fn store_binding_outputs<'ctx, 'module>(
     binding: &crate::ScalarBinding,
     value: EmitValue<'ctx>,
 ) -> Result<(), String> {
+    if let [receiver] = binding.receivers.as_slice() {
+        if let Some(id) = &receiver.contextual_storage {
+            let value = take_basic(value)?;
+            let slot = entry_storage_alloca(context, state, &receiver.ty, "contextual")?;
+            state.builder.build_store(slot, value).map_err(builder_error)?;
+            let std::collections::btree_map::Entry::Vacant(entry) = state.contextual_storage.entry(id.clone()) else {
+                return Err("duplicate prepared LLVM contextual storage".to_owned());
+            };
+            entry.insert((slot, receiver.ty.clone()));
+            state.contextual_installs.push(id.clone());
+            return Ok(());
+        }
+    }
     if local_callable::store_binding(context, state, binding, &value)? {
         return Ok(());
     }
@@ -5135,7 +5186,9 @@ fn emit_function<'ctx, 'module>(
         dynamic_owner_outputs,
         values: BTreeMap::new(),
         storage: StorageBindings::default(),
-        return_bindings: return_bindings(&function.body),
+        contextual_storage: BTreeMap::new(),
+        contextual_installs: Vec::new(),
+        return_bindings: return_bindings(function.body),
         fresh_return_outputs,
         branch_return_outputs,
         joined_return_bindings: BTreeMap::new(),
@@ -5459,6 +5512,8 @@ fn emit_main<'ctx, 'module>(
         dynamic_owner_outputs,
         values: BTreeMap::new(),
         storage: StorageBindings::default(),
+        contextual_storage: BTreeMap::new(),
+        contextual_installs: Vec::new(),
         return_bindings: BTreeMap::new(),
         fresh_return_outputs: BTreeSet::new(),
         branch_return_outputs: BTreeMap::new(),
@@ -5696,7 +5751,9 @@ fn emit_project_function<'ctx, 'module>(
         dynamic_owner_outputs,
         values: BTreeMap::new(),
         storage: StorageBindings::default(),
-        return_bindings: return_bindings(&function.body),
+        contextual_storage: BTreeMap::new(),
+        contextual_installs: Vec::new(),
+        return_bindings: return_bindings(function.body),
         fresh_return_outputs,
         branch_return_outputs,
         joined_return_bindings: BTreeMap::new(),
@@ -5748,6 +5805,20 @@ fn emit_project_function<'ctx, 'module>(
         next_literal: 0,
         next_block: 0,
     };
+    #[cfg(any(test, feature = "internal-checker"))]
+    if let Some((binding, ty)) = body_call_nodes.and_then(CallableBodyCallNodes::contextual_formal) {
+        if !prepared_render || aggregate_plan.is_some() || value_entry.is_some() || lexical_frame.is_some()
+            || value.count_params() as usize != function.parameters.len() + 1
+            || !dynamic_return_outputs(function.span, reference_cfg).is_empty()
+        {
+            return Err("unexpected contextual formal ABI".into());
+        }
+        let Some(BasicValueEnum::PointerValue(pointer)) = value.get_nth_param(function.parameters.len() as u32) else {
+            return Err("missing contextual pointer formal".into());
+        };
+        pointer.set_name("wosy_context");
+        state.contextual_storage.insert(binding.clone(), (pointer, ty.clone()));
+    }
     if let Some(entries) = lexical_entries {
         entries.track_storage(&mut state.storage);
     }
@@ -6027,6 +6098,8 @@ fn emit_project_main<'ctx, 'module>(
         dynamic_owner_outputs,
         values: BTreeMap::new(),
         storage: StorageBindings::default(),
+        contextual_storage: BTreeMap::new(),
+        contextual_installs: Vec::new(),
         return_bindings: BTreeMap::new(),
         fresh_return_outputs: BTreeSet::new(),
         branch_return_outputs: BTreeMap::new(),
@@ -6504,6 +6577,7 @@ fn emit_block_at_with_final<'ctx, 'module>(
     if let Some(lifetimes) = &mut state.capture_lifetimes {
         lifetimes.enter_scope();
     }
+    let contextual_depth = state.contextual_installs.len();
     let presence = final_value.is_none().then(|| automatic_presence::named(state, block)).flatten();
     let storage_scope = state.storage.enter_scope();
     let values = state.values.clone();
@@ -6580,6 +6654,7 @@ fn emit_block_at_with_final<'ctx, 'module>(
         lifetimes.leave_managed_scope(state.builder)?;
     }
     state.storage.leave_scope(storage_scope);
+    for id in state.contextual_installs.drain(contextual_depth..) { state.contextual_storage.remove(&id); }
     state.values = values;
     state.runtime_array_owners = runtime_array_owners
         .into_iter()
@@ -6636,6 +6711,7 @@ fn emit_project_block_at_with_final<'ctx, 'module>(
     if let Some(lifetimes) = &mut state.capture_lifetimes {
         lifetimes.enter_scope();
     }
+    let contextual_depth = state.contextual_installs.len();
     let presence = final_value.is_none().then(|| automatic_presence::named(state, block)).flatten();
     let storage_scope = state.storage.enter_scope();
     let values = state.values.clone();
@@ -6740,6 +6816,7 @@ fn emit_project_block_at_with_final<'ctx, 'module>(
         lifetimes.leave_managed_scope(state.builder)?;
     }
     state.storage.leave_scope(storage_scope);
+    for id in state.contextual_installs.drain(contextual_depth..) { state.contextual_storage.remove(&id); }
     state.values = values;
     state.runtime_array_owners = runtime_array_owners
         .into_iter()
@@ -8009,7 +8086,7 @@ fn checked_assignment_root<'ctx>(
                 if state.globals.get(name).is_some() { return Ok(false) }
                 break;
             }
-            crate::ScalarPlace::Dereference { .. } => break,
+            crate::ScalarPlace::Contextual { .. } | crate::ScalarPlace::Dereference { .. } => break,
         }
     }
     Err("no checked ownership class for a callable-valued assignment destination".into())
@@ -8845,6 +8922,8 @@ fn assignment_place_type<'ctx, 'module>(
     place: &crate::ScalarPlace,
 ) -> Option<ScalarType> {
     match place {
+        crate::ScalarPlace::Contextual { binding, ty, .. } => state.contextual_storage.get(binding)
+            .filter(|(_, stored)| stored == ty).map(|(_, stored)| stored.clone()),
         crate::ScalarPlace::Name { name, .. } => state
             .storage
             .get(name.as_str())

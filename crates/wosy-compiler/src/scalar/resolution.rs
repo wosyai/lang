@@ -206,7 +206,7 @@ fn resolve_assignment_selector_types(
     resolve: &mut dyn FnMut(&mut ScalarExpression),
 ) {
     match place {
-        ScalarPlace::Name { .. } => {}
+        ScalarPlace::Name { .. } | ScalarPlace::Contextual { .. } => {}
         ScalarPlace::Field { base, .. } => resolve_assignment_selector_types(base, resolve),
         ScalarPlace::Index { base, index, .. } => {
             resolve_assignment_selector_types(base, resolve);
@@ -492,8 +492,10 @@ fn resolve_item_places(
                     owners,
                 );
             }
-            for receiver in &binding.receivers {
-                scope.insert(receiver.name.clone(), receiver.ty.clone());
+            if binding.contextual_storage().is_none() {
+                for receiver in &binding.receivers {
+                    scope.insert(receiver.name.clone(), receiver.ty.clone());
+                }
             }
         }
         ScalarBlockItem::Expression(expression) => resolve_expression_places(
@@ -616,6 +618,8 @@ fn resolve_expression_places(
                 );
             }
         },
+        ScalarExpression::RuntimeMatch(_) => {},
+        ScalarExpression::Contextual { .. } => {},
         ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
             resolve_expression_places(selected, scope, program, names, unsafe_context, overloads, owners);
             for argument in arguments { resolve_expression_places(argument, scope, program, names, unsafe_context, overloads, owners); }
@@ -849,6 +853,7 @@ fn resolve_place(
     owners: &ScalarAssignmentOwners,
 ) {
     match place {
+        ScalarPlace::Contextual { .. } => {},
         ScalarPlace::Name { .. } => {}
         ScalarPlace::Dereference { pointer, .. } => resolve_expression_places(
             pointer,
@@ -870,6 +875,7 @@ fn resolve_place(
                 owners,
             );
             let base_type = match base.as_ref() {
+                ScalarPlace::Contextual { ty, .. } => ty.clone(),
                 ScalarPlace::Dereference { pointer, .. } => {
                     let mut scratch = ScalarInferenceBuilder::new(owners);
                     match expression_type(
@@ -1163,7 +1169,7 @@ fn resolve_expression_types_project(
     }
 }
 
-fn resolve_type_in_project(
+pub(super) fn resolve_type_in_project(
     ty: &ScalarType,
     declarations: &ScalarDeclarationEnvironment,
     current_module: usize,
@@ -1418,6 +1424,7 @@ fn resolve_item_module_places(
                     owners,
                 );
             }
+
         }
         ScalarBlockItem::Expression(expression) => resolve_expression_module_places(
             expression,
@@ -1574,6 +1581,12 @@ fn resolve_expression_module_places(
                 );
             }
         },
+        ScalarExpression::RuntimeMatch(_) => {},
+        ScalarExpression::Contextual { binding, ty, .. } => {
+            if *ty == ScalarType::Error && matches!(binding.kind, ReferenceBindingKind::ContextualFormal) {
+                if let Some(checked) = declarations.contextual_formal_type(binding) { *ty = checked.clone(); }
+            }
+        }
         ScalarExpression::IndexedInvoke { selected, arguments, .. } => {
             resolve_expression_module_places(selected, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners);
             for argument in arguments { resolve_expression_module_places(argument, scope, module, modules, names, unsafe_context, declarations, current_module, overloads, owners); }
@@ -1906,7 +1919,7 @@ pub(super) fn enum_variant_in_module<'a>(
             })
         })?;
     enumeration
-        .variants
+        .variants()
         .iter()
         .find(|variant| variant.name == name)
         .map(|variant| (enumeration, variant))
@@ -1925,6 +1938,11 @@ fn resolve_module_place(
     owners: &ScalarAssignmentOwners,
 ) {
     match place {
+        ScalarPlace::Contextual { binding, ty, .. } => {
+            if *ty == ScalarType::Error && matches!(binding.kind, ReferenceBindingKind::ContextualFormal) {
+                if let Some(checked) = declarations.contextual_formal_type(binding) { *ty = checked.clone(); }
+            }
+        }
         ScalarPlace::Name { .. } => {}
         ScalarPlace::Dereference { pointer, .. } => resolve_expression_module_places(
             pointer,
@@ -1952,6 +1970,7 @@ fn resolve_module_place(
                 owners,
             );
             let base_type = match base.as_ref() {
+                ScalarPlace::Contextual { ty, .. } => ty.clone(),
                 ScalarPlace::Dereference { pointer, .. } => {
                     let mut scratch = ScalarInferenceBuilder::new(owners);
                     match expression_type_in_module(
@@ -2064,6 +2083,7 @@ fn substitute_body_types(
     fn place(p: &mut ScalarPlace, types: &BTreeMap<String, ScalarType>, recheck: bool) {
         match p {
             ScalarPlace::Name { .. } => {}
+            ScalarPlace::Contextual { ty, .. } => *ty = substitute_type(ty, types),
             ScalarPlace::Field { base, .. } => place(base, types, recheck),
             ScalarPlace::Dereference { pointer, .. } => expression(pointer, types, recheck),
             ScalarPlace::Index { base, index, .. } => {
