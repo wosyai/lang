@@ -334,8 +334,27 @@ impl GraphRead<'_> {
 
     pub(crate) fn component_children(&self, role: RootKind, kind: EdgeKind) -> Result<Vec<Node>, Error> {
         let Some(parent) = self.component(role)? else { return Ok(Vec::new()); };
+        self.children(&parent, kind)
+    }
+
+    fn children(&self, parent: &Node, kind: EdgeKind) -> Result<Vec<Node>, Error> {
         parent.edges().iter().filter(|edge| edge.kind == kind)
             .map(|edge| load(&self.tx, edge.to)).collect()
+    }
+
+    /// Keep a producer result and its evidence in one read transaction of
+    /// the same graph capability. A transport never supplies these addresses.
+    pub(crate) fn selected_evidence(
+        &self, role: RootKind, path: &[(EdgeKind, u32)],
+    ) -> Result<Option<(Node, Vec<Node>)>, Error> {
+        let Some(mut parent) = self.component(role)? else { return Ok(None); };
+        for &(kind, slot) in path {
+            let Some(link) = parent.edges().iter().find(|edge| edge.kind == kind && edge.slot == slot)
+                else { return Ok(None); };
+            parent = load(&self.tx, link.to)?;
+        }
+        let evidence = self.children(&parent, EdgeKind::Uses)?;
+        Ok(Some((parent, evidence)))
     }
 
     /// Follow exact child links from the authorized root.

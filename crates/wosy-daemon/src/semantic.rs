@@ -160,6 +160,23 @@ pub fn reusable_value<T: PersistedCompilerValue>(
     Ok(Some(verified.value))
 }
 
+/// Select a prior result with its evidence from a retained snapshot. The
+/// producer owns the path and context; the transport cannot select query
+/// results or dictate that a stale result has been verified.
+pub fn reuse_at<T: PersistedCompilerValue>(
+    prior: &crate::graph::GraphRead<'_>,
+    role: crate::graph::RootKind,
+    path: &[(EdgeKind, u32)],
+    producer: [u8; 32],
+    subject: &Subject,
+    context: Vec<Edge>,
+    prepared: &PreparedScalarProject,
+    locate: impl FnMut(&SemanticQuery) -> Option<SemanticOccurrenceId>,
+) -> Result<Option<T>, Error> {
+    let Some((candidate, receipts)) = prior.selected_evidence(role, path)? else { return Ok(None); };
+    reusable_value(&candidate, &receipts, producer, subject, context, prepared, locate)
+}
+
 /// A result and each of its observations become separate graph nodes, so two
 /// consumers of one observation can share it and reach it via reverse edges.
 /// Extra dependencies can reference other typed facts and contextual state.
