@@ -473,10 +473,9 @@ pub(super) fn lower_local_origins(
 /// Possible provenance for a returned reference. This does not establish
 /// that a local allocation may escape, that a reference is non-null, or
 /// that a caller may inherit the underlying obligation.
-pub(super) fn returned_loan_candidates(facts: &LocalOriginFacts) -> BTreeMap<usize, Vec<Loan>> {
-    let mut solver = Origins::new(&facts.graph);
+fn returned_loan_candidates(facts: &LocalOriginFacts, solver: &mut Origins<'_>) -> BTreeMap<usize, Vec<Loan>> {
     facts.checked_returns.iter().map(|&(position, point, origin)| {
-        (position, reaching_loans(&mut solver, point, origin))
+        (position, reaching_loans(solver, point, origin))
     }).collect()
 }
 
@@ -502,13 +501,13 @@ fn reaching_loans(solver: &mut Origins<'_>, point: Point, origin: Origin) -> Vec
 /// their contributing parent loans at each issuance, not the current point.
 /// Separate unresolved boundaries from opaque raw roots; neither is local
 /// evidence. A cycle also cannot serve as its own evidence.
-pub(super) fn resource_provenance(
+fn resource_provenance(
     facts: &LocalOriginFacts,
+    solver: &mut Origins<'_>,
 ) -> Vec<(ResourceObservation, Option<ResourceProvenance>)> {
-    let mut solver = Origins::new(&facts.graph);
     facts.resource_observations.iter().copied().map(|observation| {
         let trace = observation.checked_origin.map(|origin| {
-            checked_provenance(facts, &mut solver, observation.point, origin)
+            checked_provenance(facts, solver, observation.point, origin)
         });
         (observation, trace)
     }).collect()
@@ -586,51 +585,6 @@ pub(super) struct PotentialBorrowConflict {
     pub(super) overlap: PlaceRelation,
 }
 
-/// Narrow down issuance conflicts using the structural place, mode and
-/// first-stage origin/liveness data. The output is still a candidate for the
-/// caller's actual loan authority and resource-state validation, especially
-/// through a checked-reference root.
-pub(super) fn borrow_conflicts(
-    facts: &LocalOriginFacts,
-    mut compare_indexes: impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
-) -> (Vec<PotentialBorrowConflict>, PrecisionStats) {
-    let mut solver = Origins::new(&facts.graph);
-    let mut result = Vec::new();
-    for issued in &facts.sites {
-        let point = issued.creation;
-        let mut candidates = BTreeMap::<Loan, Vec<Origin>>::new();
-        for (loan, origin) in solver.candidates_at(point) {
-            // Incoming abstract ports cannot be assumed disjoint. Their
-            // underlying authority is resolved by the selected caller.
-            if issued.loan != loan && facts.sites.get(loan.0).is_none_or(|active| {
-                issued.mode == ScalarReferenceMutability::Mutable
-                    || active.mode == ScalarReferenceMutability::Mutable
-            }) {
-                candidates.entry(loan).or_default().push(origin);
-            }
-        }
-        for (loan, candidates) in candidates {
-            let overlap = facts.sites.get(loan.0).map_or(PlaceRelation::Unknown, |active| {
-                ownership_prepare::relate_direct_places(
-                    &issued.place, &active.place,
-                    |left, right| compare_indexes(point, left, right),
-                )
-            });
-            if overlap == PlaceRelation::Disjoint {
-                continue;
-            }
-            if candidates.into_iter().any(|origin| solver.resolve(Candidate {
-                point, origin, loan,
-            }) == OriginVerdict::ReachesPoint) {
-                result.push(PotentialBorrowConflict {
-                    issuer: issued.loan, existing: loan, location: point, overlap,
-                });
-            }
-        }
-    }
-    (result, solver.stats())
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PotentialAccessConflict {
     pub(super) observation: usize,
@@ -638,43 +592,80 @@ pub(super) struct PotentialAccessConflict {
     pub(super) overlap: PlaceRelation,
 }
 
-/// Apply the same cheap-candidate/precise-point design to observations and
-/// mutations, not just issuances. An overlap via a reference still needs
-/// authorization from its exact loan lineage before becoming a diagnostic.
-pub(super) fn access_conflicts(
+struct Probe<'a> {
+    point: Point,
+    place: &'a PreparedPlace,
+    excludes: Option<Loan>,
+    needs_exclusive: bool,
+}
+
+fn refine_conflicts(
     facts: &LocalOriginFacts,
-    mut compare_indexes: impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
-) -> (Vec<PotentialAccessConflict>, PrecisionStats) {
-    let mut solver = Origins::new(&facts.graph);
-    let mut conflicts = Vec::new();
-    for (observation, row) in facts.places.iter().enumerate() {
-        let write = match row.intent {
-            AccessIntent::Write => true,
-            AccessIntent::Observe | AccessIntent::CallThroughPlace => false,
-            // A snapshot samples only available previous values, and
-            // discarded outputs may not need a read. Resolve that intent
-            // when transport and the resource state are available.
-            AccessIntent::Snapshot | AccessIntent::Borrow(_) | AccessIntent::ExposeRawAddress => continue,
-        };
-        let point = facts.points[&row.point];
-        let mut candidates = BTreeMap::<Loan, Vec<Origin>>::new();
-        for (loan, origin) in solver.candidates_at(point) {
-            if write || facts.sites.get(loan.0).is_none_or(|site| site.mode == ScalarReferenceMutability::Mutable) {
-                candidates.entry(loan).or_default().push(origin);
-            }
-        }
-        for (active, origins) in candidates {
-            let overlap = facts.sites.get(active.0).map_or(PlaceRelation::Unknown, |site|
-                ownership_prepare::relate_direct_places(&row.place, &site.place,
-                    |left, right| compare_indexes(point, left, right)));
-            if overlap != PlaceRelation::Disjoint && origins.into_iter().any(|origin|
-                solver.resolve(Candidate { point, origin, loan: active }) == OriginVerdict::ReachesPoint)
-            {
-                conflicts.push(PotentialAccessConflict { observation, active, overlap });
-            }
+    solver: &mut Origins<'_>,
+    probe: Probe<'_>,
+    compare_indexes: &mut impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
+) -> Vec<(Loan, PlaceRelation)> {
+    let mut candidates = BTreeMap::<Loan, Vec<Origin>>::new();
+    for (loan, origin) in solver.candidates_at(probe.point) {
+        if Some(loan) != probe.excludes && facts.sites.get(loan.0).is_none_or(|active|
+            probe.needs_exclusive || active.mode == ScalarReferenceMutability::Mutable)
+        {
+            candidates.entry(loan).or_default().push(origin);
         }
     }
-    (conflicts, solver.stats())
+    candidates.into_iter().filter_map(|(loan, origins)| {
+        let overlap = facts.sites.get(loan.0).map_or(PlaceRelation::Unknown, |site|
+            ownership_prepare::relate_direct_places(probe.place, &site.place,
+                |left, right| compare_indexes(probe.point, left, right)));
+        (overlap != PlaceRelation::Disjoint && origins.into_iter().any(|origin|
+            solver.resolve(Candidate { point: probe.point, origin, loan }) == OriginVerdict::ReachesPoint)
+        ).then_some((loan, overlap))
+    }).collect()
+}
+
+pub(super) struct BodyObservations {
+    pub(super) returns: BTreeMap<usize, Vec<Loan>>,
+    pub(super) resources: Vec<(ResourceObservation, Option<ResourceProvenance>)>,
+    pub(super) borrow_candidates: Vec<PotentialBorrowConflict>,
+    pub(super) access_candidates: Vec<PotentialAccessConflict>,
+    pub(super) stats: PrecisionStats,
+}
+
+/// Share one coarse/liveness index across the requests for a prepared
+/// body, refining only the issues and operands actually demanded. These
+/// observations are not an acceptance verdict: incoming authority and
+/// reached allocation state are handled by subsequent consumers.
+pub(super) fn observe_body(
+    facts: &LocalOriginFacts,
+    mut compare_indexes: impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
+) -> BodyObservations {
+    let mut solver = Origins::new(&facts.graph);
+    let mut borrow_candidates = Vec::new();
+    for issued in &facts.sites {
+        let probe = Probe { point: issued.creation, place: &issued.place,
+            excludes: Some(issued.loan), needs_exclusive: issued.mode == ScalarReferenceMutability::Mutable };
+        let candidates = refine_conflicts(facts, &mut solver, probe, &mut compare_indexes);
+        borrow_candidates.extend(candidates.into_iter().map(|(existing, overlap)| PotentialBorrowConflict {
+            issuer: issued.loan, existing, location: issued.creation, overlap,
+        }));
+    }
+    let mut access_candidates = Vec::new();
+    for (observation, row) in facts.places.iter().enumerate() {
+        let needs_exclusive = match row.intent {
+            AccessIntent::Write => true,
+            AccessIntent::Observe | AccessIntent::CallThroughPlace => false,
+            // A plain snapshot captures only available previous values.
+            AccessIntent::Snapshot | AccessIntent::Borrow(_) | AccessIntent::ExposeRawAddress => continue,
+        };
+        let probe = Probe { point: facts.points[&row.point], place: &row.place, excludes: None, needs_exclusive };
+        let candidates = refine_conflicts(facts, &mut solver, probe, &mut compare_indexes);
+        access_candidates.extend(candidates.into_iter().map(|(active, overlap)| PotentialAccessConflict {
+            observation, active, overlap,
+        }));
+    }
+    let returns = returned_loan_candidates(facts, &mut solver);
+    let resources = resource_provenance(facts, &mut solver);
+    BodyObservations { returns, resources, borrow_candidates, access_candidates, stats: solver.stats() }
 }
 
 #[cfg(test)]
@@ -796,7 +787,7 @@ i32() inspect = fn {
         assert_eq!(invocation.arguments.len(), 1);
         assert!(matches!(&invocation.invocation.call.target,
             super::super::SemanticInvocationTarget::Instance(id) if id.template.function.name == "carry"));
-        assert_eq!(returned_loan_candidates(&facts), BTreeMap::from([(0, vec![call.loan])]));
+        assert_eq!(observe_body(&facts, |_, _, _| IndexRelation::Unknown).returns, BTreeMap::from([(0, vec![call.loan])]));
     }
 
     #[test]
@@ -809,7 +800,7 @@ i32() inspect = fn {
         let [incoming] = facts.incoming_loans.as_slice() else { panic!("one incoming port expected"); };
         assert!(facts.sites.is_empty());
         assert!(matches!(incoming.source, IncomingSource::Parameter { position: 0, .. }));
-        assert_eq!(returned_loan_candidates(&facts), BTreeMap::from([(0, vec![incoming.loan])]));
+        assert_eq!(observe_body(&facts, |_, _, _| IndexRelation::Unknown).returns, BTreeMap::from([(0, vec![incoming.loan])]));
     }
 
     #[test]
@@ -840,7 +831,8 @@ u8() inspect = fn {
     *left + *right
 };
 "#);
-        let (candidates, stats) = borrow_conflicts(&facts, |_, _, _| IndexRelation::Unknown);
+        let BodyObservations { borrow_candidates: candidates, stats, .. } =
+            observe_body(&facts, |_, _, _| IndexRelation::Unknown);
         assert!(candidates.is_empty());
         assert_eq!(stats.candidates_refined, 0);
     }
@@ -865,8 +857,9 @@ u8() inspect = fn {
             = snapshots.as_slice() else { panic!("expected two prior values"); };
         assert_eq!(second_sample, &snapshots[0]);
         assert_eq!(writes, vec![SemanticFlowPoint::Install { block: *block, item: *item }; 2]);
-        let (candidates, _) = access_conflicts(&facts, |_, _, _| IndexRelation::Unknown);
-        assert!(candidates.is_empty());
+        let observations = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        assert!(observations.access_candidates.is_empty());
+        assert!(observations.resources.is_empty());
         let [first, second] = facts.sites.as_slice() else { panic!("expected two births"); };
         let mut pass = Origins::new(&facts.graph);
         assert_eq!(pass.resolve_live(Candidate { point, origin, loan: first.loan }), OriginVerdict::NotAtPoint);
