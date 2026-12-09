@@ -23,11 +23,44 @@ pub struct PreparedProofUse {
     pub span: ByteSpan,
     pub declaration_source: SourceIdentity,
     pub proof_name: String,
-    pub arguments: Vec<ByteSpan>,
+    pub arguments: Vec<usize>,
 }
 
 /// Typed operation recorded for a term. Indices of nested nodes are local to
 /// the current proof snapshot; spans are diagnostics, not reuse keys.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedProofPlan {
+    pub applicability: Option<usize>,
+    /// One entry per declared forall, with its optional domain condition.
+    pub universal_domains: Vec<Option<usize>>,
+    pub conclusion: usize,
+    pub decreases: Vec<usize>,
+    pub steps: Vec<PreparedProofStep>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedProofStep {
+    pub span: ByteSpan,
+    pub rule: PreparedProofRule,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PreparedProofRule {
+    Show(usize),
+    Use(usize),
+    Rewrite { equality: usize, context: usize },
+    Witness(usize),
+    If { condition: usize, then_steps: Vec<PreparedProofStep>, else_steps: Vec<PreparedProofStep> },
+    Match { scrutinee: usize, arms: Vec<PreparedProofArm> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedProofArm {
+    pub tag: u32,
+    pub parameters: Vec<String>,
+    pub steps: Vec<PreparedProofStep>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedProofTermType {
     pub span: ByteSpan,
@@ -160,27 +193,34 @@ pub(super) fn check(
         entry.extend(proof.inputs.iter().cloned().zip(binding.inputs.iter().cloned()));
         let mut exit = entry.clone();
         exit.extend(proof.outputs.iter().cloned().zip(binding.outputs.iter().cloned()));
-        if let Some(condition) = &proof.where_condition {
+        let applicability = proof.where_condition.as_ref().map(|condition| {
             check.expression(condition, &entry, &entry, Some(&ScalarType::Bool));
-        }
-        for measure in &proof.decreases {
+            check.last_term()
+        });
+        let decreases = proof.decreases.iter().map(|measure| {
             let ty = check.expression(measure, &entry, &entry, None);
             if !is_integer_type(&ty) && !matches!(ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Error) {
                 check.reject(measure.span(), "proof decrease measure must be numeric");
             }
-        }
-        for variable in &proof.quantified {
+            check.last_term()
+        }).collect();
+        let universal_domains = proof.quantified.iter().map(|variable| {
             let ty = check.binding_type(&variable.syntax_type.syntax(), variable.syntax_type.span().start);
             entry.insert(variable.name.clone(), ty.clone());
             exit.insert(variable.name.clone(), ty.clone());
             binding.quantified.push(ty);
-            if let Some(condition) = &variable.where_condition {
+            variable.where_condition.as_ref().map(|condition| {
                 check.expression(condition, &exit, &entry, Some(&ScalarType::Bool));
-            }
-        }
+                check.last_term()
+            })
+        }).collect();
         check.expression(&proof.conclusion, &exit, &entry, Some(&ScalarType::Bool));
+        let conclusion = check.last_term();
         let witness_type = existential_type(&proof.conclusion, &mut check);
-        check.steps(&proof.steps, &exit, &entry, witness_type.as_ref());
+        let steps = check.steps(&proof.steps, &exit, &entry, witness_type.as_ref());
+        binding.plan = Some(PreparedProofPlan {
+            applicability, universal_domains, conclusion, decreases, steps,
+        });
         binding.terms = check.terms;
         binding.uses = check.uses;
         diagnostics.extend(check.diagnostics);
@@ -238,6 +278,10 @@ fn shift_diagnostics(diagnostics: &mut [Diagnostic], source: &SourceIdentity, by
 }
 
 impl Checker<'_> {
+    fn last_term(&self) -> usize {
+        self.terms.len() - 1
+    }
+
     fn reject(&mut self, span: ByteSpan, message: &str) {
         self.diagnostics.push(diagnostic(self.modules[self.module].source, span, message.into()));
     }
@@ -367,7 +411,7 @@ impl Checker<'_> {
         None
     }
 
-    fn proof_use(&mut self, invocation: &ProofFormattedNode, scope: &Scope, entry: &Scope) {
+    fn proof_use(&mut self, invocation: &ProofFormattedNode, scope: &Scope, entry: &Scope) -> Option<usize> {
         let root = invocation.syntax();
         let call = root.descendants().find(|node| node.kind() == SyntaxKind::Call)
             .expect("core.use retains a named proof call");
@@ -384,58 +428,71 @@ impl Checker<'_> {
         };
         let Some((source, proof_name)) = found else {
             self.reject(invocation.span(), "cannot resolve proof name in core.use");
-            return;
+            return None;
         };
         let Some(parameters) = self.proof_signatures.get(&(source.clone(), proof_name.clone())) else {
             self.reject(invocation.span(), "core.use needs a declared proof");
-            return;
+            return None;
         };
         let args: Vec<_> = call.children().filter(|node| node.kind() == SyntaxKind::Expression).collect();
         let generic = call.children().any(|node| node.kind() == SyntaxKind::GenericTypeArguments);
         if args.len() != parameters.len() || generic {
             self.reject(invocation.span(), "core.use arguments must match the proof's input positions");
-            return;
+            return None;
         }
         let parameters = parameters.clone();
-        for (arg, ty) in args.iter().zip(&parameters) {
+        let arguments = args.iter().zip(&parameters).map(|(arg, ty)| {
             self.expression_cursor(arg, invocation.span().start, scope, entry, Some(ty));
-        }
+            self.last_term()
+        }).collect();
+        let ordinal = self.uses.len();
         self.uses.push(PreparedProofUse {
-            span: invocation.span(), declaration_source: source, proof_name,
-            arguments: args.iter().map(|node| shifted(byte_span(node), invocation.span().start)).collect(),
+            span: invocation.span(), declaration_source: source, proof_name, arguments,
         });
+        Some(ordinal)
     }
 
     fn steps(
         &mut self, body: &[ProofSyntaxStep], scope: &Scope, entry: &Scope, witness_type: Option<&ScalarType>,
-    ) {
+    ) -> Vec<PreparedProofStep> {
+        let mut normalized = Vec::new();
         for step in body {
-            match &step.operation {
+            let rule = match &step.operation {
                 ProofSyntaxOperation::Show(proposition) => {
                     self.expression(proposition, scope, entry, Some(&ScalarType::Bool));
+                    PreparedProofRule::Show(self.last_term())
                 }
                 ProofSyntaxOperation::Witness(value) => {
                     self.expression(value, scope, entry, witness_type);
+                    PreparedProofRule::Witness(self.last_term())
                 }
                 ProofSyntaxOperation::Rewrite { equality, context, .. } => {
                     let (ty, operand) = self.infer_expression(
                         &equality.syntax(), equality.span().start, scope, entry, Some(&ScalarType::Bool),
                     );
-                    if let Some(hole_type) = operand {
-                        let mut local = scope.clone();
-                        local.insert("_".into(), hole_type);
-                        self.expression(context, &local, entry, Some(&ScalarType::Bool));
-                    } else if ty != ScalarType::Error {
-                        self.reject(equality.span(), "core.rewrite requires an equality of typed terms");
-                    }
+                    let equation = self.last_term();
+                    let Some(hole_type) = operand else {
+                        if ty != ScalarType::Error {
+                            self.reject(equality.span(), "core.rewrite requires an equality of typed terms");
+                        }
+                        continue;
+                    };
+                    let mut local = scope.clone();
+                    local.insert("_".into(), hole_type);
+                    self.expression(context, &local, entry, Some(&ScalarType::Bool));
+                    PreparedProofRule::Rewrite { equality: equation, context: self.last_term() }
                 }
                 ProofSyntaxOperation::If { condition, then_steps, else_steps } => {
                     self.expression(condition, scope, entry, Some(&ScalarType::Bool));
-                    self.steps(then_steps, scope, entry, witness_type);
-                    self.steps(else_steps, scope, entry, witness_type);
+                    PreparedProofRule::If {
+                        condition: self.last_term(),
+                        then_steps: self.steps(then_steps, scope, entry, witness_type),
+                        else_steps: self.steps(else_steps, scope, entry, witness_type),
+                    }
                 }
                 ProofSyntaxOperation::Match { scrutinee, arms } => {
                     let actual = self.expression(scrutinee, scope, entry, None);
+                    let scrutinee_index = self.last_term();
                     let ScalarType::Enum(id) = actual else {
                         if actual != ScalarType::Error {
                             self.reject(scrutinee.span(), "a proof match scrutinee must be an enum");
@@ -446,6 +503,7 @@ impl Checker<'_> {
                         module.enums.iter().find(|decl| decl.id == id).map(|decl| decl.variants.clone())
                     }).unwrap_or_default();
                     let mut seen = BTreeSet::new();
+                    let mut normalized_arms = Vec::new();
                     for arm in arms {
                         let Some(variant) = variants.iter().find(|variant| variant.name == arm.variant) else {
                             self.reject(arm.span, "unknown variant in proof match");
@@ -460,14 +518,24 @@ impl Checker<'_> {
                         }
                         let mut local = scope.clone();
                         local.extend(arm.parameters.iter().cloned().zip(variant.payload.iter().cloned()));
-                        self.steps(&arm.steps, &local, entry, witness_type);
+                        normalized_arms.push(PreparedProofArm {
+                            tag: variant.tag,
+                            parameters: arm.parameters.clone(),
+                            steps: self.steps(&arm.steps, &local, entry, witness_type),
+                        });
                     }
                     if seen.len() != variants.len() {
                         self.reject(scrutinee.span(), "proof match must cover each variant");
                     }
+                    PreparedProofRule::Match { scrutinee: scrutinee_index, arms: normalized_arms }
                 }
-                ProofSyntaxOperation::Use(invocation) => self.proof_use(invocation, scope, entry),
-            }
+                ProofSyntaxOperation::Use(invocation) => {
+                    let Some(ordinal) = self.proof_use(invocation, scope, entry) else { continue };
+                    PreparedProofRule::Use(ordinal)
+                }
+            };
+            normalized.push(PreparedProofStep { span: step.span, rule });
         }
+        normalized
     }
 }

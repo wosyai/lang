@@ -1,6 +1,6 @@
 // Proofs are analysis-only; a declaration is never an executable item or an initializer.
 mod typing;
-pub use typing::{PreparedProofTermType, PreparedProofUse, ProofLogicalBinding, ProofTypedForm, ProofTypedNode};
+pub use typing::{PreparedProofArm, PreparedProofPlan, PreparedProofRule, PreparedProofStep, PreparedProofTermType, PreparedProofUse, ProofLogicalBinding, ProofTypedForm, ProofTypedNode};
 use std::collections::HashSet;
 use rowan::{GreenNode, NodeOrToken};
 use super::{ScalarItem, ScalarModule, ScalarProject, ScalarType, Diagnostic, DiagnosticLabel,
@@ -255,6 +255,7 @@ pub struct TypedProofForBinding {
     pub quantified: Vec<ScalarType>,
     pub terms: Vec<PreparedProofTermType>,
     pub uses: Vec<PreparedProofUse>,
+    pub plan: Option<PreparedProofPlan>,
 }
 
 fn signature<'a>(
@@ -348,7 +349,7 @@ pub(super) fn resolve_headers(
         resolved.push(TypedProofForBinding {
             module: module.clone(), external, member: decl.target.member.clone(),
             inputs: parameters.clone(), outputs: output_types,
-            quantified: Vec::new(), terms: Vec::new(), uses: Vec::new(),
+            quantified: Vec::new(), terms: Vec::new(), uses: Vec::new(), plan: None,
         });
     }
     if errors.is_empty() {
