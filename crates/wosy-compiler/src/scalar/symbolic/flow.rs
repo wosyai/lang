@@ -1,0 +1,108 @@
+//! Path partitions follow the prepared graph's successors, not the parser's
+//! nesting. A guard depends on values from this activation and arrival.
+
+use super::{Condition, PathCondition};
+use super::super::{
+    SemanticExecutionAddress, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard,
+    SemanticFlowPoint, SemanticLookup,
+};
+use std::collections::HashMap;
+
+pub struct ExecutionGraph {
+    root: SemanticExecutionAddress,
+    entry: SemanticFlowPoint,
+    completion: SemanticFlowPoint,
+    successors: HashMap<SemanticFlowPoint, Vec<SemanticFlowEdge>>,
+}
+
+impl ExecutionGraph {
+    pub(crate) fn from_prepared(root: SemanticExecutionAddress, flow: SemanticFlow) -> Self {
+        let SemanticFlow { entry, completion, edges } = flow;
+        let mut successors = HashMap::<_, Vec<_>>::new();
+        for edge in edges {
+            successors.entry(edge.from).or_default().push(edge);
+        }
+        Self { root, entry, completion, successors }
+    }
+
+    pub fn root(&self) -> &SemanticExecutionAddress { &self.root }
+    pub fn entry(&self) -> SemanticFlowPoint { self.entry }
+    pub fn completion(&self) -> SemanticFlowPoint { self.completion }
+
+    pub fn successors(&self, point: SemanticFlowPoint) -> &[SemanticFlowEdge] {
+        self.successors.get(&point).map_or(&[], Vec::as_slice)
+    }
+
+    /// Partition successors given *evaluated* guard conditions. The caller
+    /// must implement the precise meaning of compound guards: for example a
+    /// default match arm excludes earlier covering cases, not a fresh Bool.
+    /// A missing evaluation is returned as deferred, not treated as true or
+    /// false, and the enclosing analysis cannot close its state space yet.
+    pub fn partition(
+        &self, point: SemanticFlowPoint, path: &PathCondition,
+        mut evaluate: impl FnMut(SemanticFlowGuard) -> Option<Condition>,
+    ) -> Vec<EdgePath> {
+        let mut results = Vec::new();
+        for edge in self.successors(point).iter().copied() {
+            match edge.guard {
+                SemanticFlowGuard::Next => results.push(EdgePath::Feasible { edge, path: path.clone() }),
+                guard => match evaluate(guard) {
+                    Some(condition) => results.extend(path.refine(&condition, true).into_iter()
+                        .map(|path| EdgePath::Feasible { edge, path })),
+                    None => results.push(EdgePath::Deferred { edge, path: path.clone() }),
+                },
+            }
+        }
+        results
+    }
+}
+
+pub enum EdgePath {
+    Feasible { edge: SemanticFlowEdge, path: PathCondition },
+    Deferred { edge: SemanticFlowEdge, path: PathCondition },
+}
+
+impl super::PreparedExecution<'_> {
+    /// Reading a graph records the same typed flow observation relied on by
+    /// its consumers. The graph's adjacency index contains no extra facts.
+    pub fn graph(&mut self, root: &SemanticExecutionAddress) -> SemanticLookup<ExecutionGraph> {
+        match self.flow(root) {
+            SemanticLookup::Found(flow) => SemanticLookup::Found(ExecutionGraph::from_prepared(root.clone(), flow)),
+            SemanticLookup::Absent => SemanticLookup::Absent,
+            SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,
+            SemanticLookup::Unavailable => SemanticLookup::Unavailable,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SemanticModuleId;
+
+    #[test]
+    fn unrefined_guard_survives_as_deferred_not_a_possible_certificate() {
+        use SemanticFlowGuard as Guard;
+        use SemanticFlowPoint as Point;
+        let root = SemanticExecutionAddress::ModuleInitialization(SemanticModuleId {
+            project: "p".into(), package: "p".into(), path: "main.w".into(),
+        });
+        let entry = Point::Item { block: 0, item: 0 };
+        let yes = Point::Item { block: 1, item: 0 };
+        let no = Point::Item { block: 2, item: 0 };
+        let graph = ExecutionGraph::from_prepared(root, SemanticFlow {
+            entry, completion: Point::Terminal,
+            edges: vec![
+                SemanticFlowEdge { from: entry, to: yes, guard: Guard::Boolean { condition: 0, value: true } },
+                SemanticFlowEdge { from: entry, to: no, guard: Guard::Boolean { condition: 0, value: false } },
+            ],
+        });
+        let state = PathCondition::default();
+        let steps = graph.partition(entry, &state, |_| None);
+        assert!(matches!(steps.as_slice(), [EdgePath::Deferred { .. }, EdgePath::Deferred { .. }]));
+        let steps = graph.partition(entry, &state, |guard| match guard {
+            Guard::Boolean { value, .. } => Some(Condition::Constant(value)), _ => None,
+        });
+        assert!(matches!(steps.as_slice(), [EdgePath::Feasible { edge, .. }] if edge.to == yes));
+    }
+}

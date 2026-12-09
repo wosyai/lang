@@ -6,6 +6,7 @@ use wosy_syntax::{
 };
 
 mod scalar;
+pub use scalar::symbolic;
 pub use llvm::{
     emit_scalar_build_cli_artifact_llvm,
     emit_scalar_build_project_artifact_llvm, emit_scalar_build_project_llvm,

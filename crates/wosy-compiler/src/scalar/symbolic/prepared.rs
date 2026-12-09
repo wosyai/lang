@@ -1,0 +1,131 @@
+//! Observes real execution facts through Semantic Prepare rather than
+//! reconstructing evaluation order, reading source, or running Build.
+
+use super::super::{
+    PreparedScalarProject, SemanticConstant, SemanticExecutionAddress, SemanticFact,
+    SemanticFlow, SemanticInvocation, SemanticLookup, SemanticNode, SemanticOperand,
+    SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
+    SemanticReads, SemanticStorageFact, SemanticType,
+};
+
+/// An occurrence's own operation and its typed value. Other facts (operands,
+/// invocation, storage, projections) are queried separately as they are used.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservedOperation {
+    pub operation: SemanticOperation,
+    pub ty: SemanticType,
+    pub constant: Option<SemanticConstant>,
+}
+
+pub struct PreparedExecution<'p> {
+    reads: SemanticQuerySession<'p>,
+}
+
+impl<'p> PreparedExecution<'p> {
+    pub fn new(project: &'p PreparedScalarProject) -> Self {
+        Self { reads: project.semantic_queries() }
+    }
+
+    pub fn flow(&mut self, root: &SemanticExecutionAddress) -> SemanticLookup<SemanticFlow> {
+        only(self.reads.read(SemanticQuery::Flow(root.clone())), |fact| match fact {
+            SemanticFact::Flow(flow) => Some(flow), _ => None,
+        })
+    }
+
+    pub fn operation(&mut self, root: &SemanticExecutionAddress, ordinal: usize)
+        -> SemanticLookup<ObservedOperation>
+    {
+        only(self.reads.read(SemanticQuery::Operation { root: root.clone(), ordinal }), |fact| match fact {
+            SemanticFact::Operation { operation, ty, constant } => Some(ObservedOperation { operation, ty, constant }),
+            _ => None,
+        })
+    }
+
+    pub fn operands(&mut self, root: &SemanticExecutionAddress, parent: SemanticNode)
+        -> SemanticLookup<Vec<SemanticOperand>>
+    {
+        only(self.reads.read(SemanticQuery::Operands { root: root.clone(), parent }), |fact| match fact {
+            SemanticFact::Operands(operands) => Some(operands), _ => None,
+        })
+    }
+
+    pub fn invocation(&mut self, root: &SemanticExecutionAddress, ordinal: usize)
+        -> SemanticLookup<SemanticInvocation>
+    {
+        only(self.reads.read(SemanticQuery::Invocation { root: root.clone(), ordinal }), |fact| match fact {
+            SemanticFact::Invocation(invocation) => Some(invocation), _ => None,
+        })
+    }
+
+    pub fn storage(&mut self, root: &SemanticExecutionAddress, ordinal: usize)
+        -> SemanticLookup<SemanticStorageFact>
+    {
+        only(self.reads.read(SemanticQuery::Storage { root: root.clone(), ordinal }), |fact| match fact {
+            SemanticFact::Storage(storage) => Some(storage), _ => None,
+        })
+    }
+
+    pub fn projection(&mut self, root: &SemanticExecutionAddress, ordinal: usize)
+        -> SemanticLookup<SemanticProjection>
+    {
+        only(self.reads.read(SemanticQuery::Projection { root: root.clone(), ordinal }), |fact| match fact {
+            SemanticFact::Projection(projection) => Some(projection), _ => None,
+        })
+    }
+
+    pub fn finish(self) -> SemanticReads { self.reads.finish() }
+}
+
+fn only<T>(lookup: SemanticLookup<SemanticFact>, map: impl FnOnce(SemanticFact) -> Option<T>)
+    -> SemanticLookup<T>
+{
+    match lookup {
+        SemanticLookup::Found(fact) => map(fact).map_or(SemanticLookup::Unavailable, SemanticLookup::Found),
+        SemanticLookup::Absent => SemanticLookup::Absent,
+        SemanticLookup::Unavailable => SemanticLookup::Unavailable,
+        SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        BinaryOperator, ScalarPreparationInputs, ScalarTargetLayout, SemanticBodyId,
+        SemanticFlowGuard, SemanticModuleId, SemanticStorageFact, SemanticLocalSlot,
+        derive_scalar_declarations_from_cst, parse_source, prepare_scalar_project,
+    };
+    use wosy_syntax::SourceIdentity;
+
+    #[test]
+    fn reads_typed_flow_conditions_and_operands_without_build() {
+        let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
+        let module = SemanticModuleId::from(&source);
+        let text = "%%start\nbool(u8,u8) f = fn(a,b) { a < b };\n%%end";
+        let parsed = parse_source(source.clone(), text.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("Prepare failed: {:?}", error.diagnostics));
+        let ordinary = prepared.semantic_ordinary_body(&SemanticBodyId { module, name: "f".into() });
+        let SemanticLookup::Found(body) = ordinary.result else { panic!("missing f"); };
+        let root = body.template_id().unwrap().clone().into();
+        let compare = body.occurrences().find(|row| row.operation == SemanticOperation::Binary(BinaryOperator::Less)).unwrap();
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("missing flow"); };
+        assert!(flow.edges.iter().any(|edge| edge.guard == SemanticFlowGuard::Next));
+        let SemanticLookup::Found(observed) = engine.operation(&root, compare.ordinal) else { panic!("missing operation"); };
+        assert_eq!(observed.operation, compare.operation);
+        let SemanticLookup::Found(operands) = engine.operands(&root, SemanticNode::Expression(compare.ordinal)) else { panic!("missing operands"); };
+        assert_eq!(operands.len(), 2);
+        for (expected, operand) in operands.into_iter().enumerate() {
+            let SemanticNode::Expression(ordinal) = operand.child else { panic!("expected expression"); };
+            assert_eq!(engine.storage(&root, ordinal), SemanticLookup::Found(SemanticStorageFact::Local(
+                SemanticLocalSlot::Parameter { position: expected }
+            )));
+        }
+        assert_eq!(engine.finish().reads().count(), 5);
+    }
+}

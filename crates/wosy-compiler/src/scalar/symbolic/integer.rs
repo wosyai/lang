@@ -23,6 +23,10 @@ impl Term {
         Self { variable: Some(variable), offset: 0.into() }
     }
 
+    pub fn exact_constant(&self) -> Option<&BigInt> {
+        self.variable.is_none().then_some(&self.offset)
+    }
+
     /// Valid only once a caller has established mathematical addition, or for
     /// internal comparison terms which are not language numeric operations.
     pub fn translate(&self, offset: impl Into<BigInt>) -> Self {

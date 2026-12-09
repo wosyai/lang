@@ -8,3 +8,23 @@ pub use integer::{Difference, IntegerSpace, Relation, Term, Variable};
 mod condition;
 
 pub use condition::{BooleanInput, Condition, ConditionFact, PathCondition};
+
+mod prepared;
+
+pub use prepared::{ObservedOperation, PreparedExecution};
+
+mod requirement;
+
+pub use requirement::{ArrivingCondition, Contract, ContractPaths};
+
+mod typed_integer;
+
+pub use typed_integer::IntegerType;
+
+mod extent;
+
+pub use extent::{ArrayExtents, ArrayInstance, Extent, ExtentObservation};
+
+mod flow;
+
+pub use flow::{EdgePath, ExecutionGraph};

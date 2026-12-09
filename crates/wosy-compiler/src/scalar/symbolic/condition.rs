@@ -41,6 +41,12 @@ impl PathCondition {
 
     pub fn integers(&self) -> &IntegerSpace { &self.integers }
 
+    pub fn constrain_integer(
+        &self, term: &super::Term, low: impl Into<num_bigint::BigInt>, high: impl Into<num_bigint::BigInt>,
+    ) -> Option<Self> {
+        Some(Self { integers: self.integers.within(term, low, high)?, booleans: self.booleans.clone() })
+    }
+
     pub fn refine(&self, condition: &Condition, truth: bool) -> Vec<Self> {
         match condition {
             Condition::Constant(value) => (*value == truth).then_some(self.clone()).into_iter().collect(),
