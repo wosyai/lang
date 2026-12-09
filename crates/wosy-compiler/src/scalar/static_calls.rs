@@ -176,6 +176,7 @@ impl PreparedProgram {
 
 pub struct PreparedScalarProject {
     proof_declarations: Vec<ProofDeclaration>,
+    typed_proof_bindings: Vec<TypedProofForBinding>,
     semantic_modules: std::sync::OnceLock<semantic::SemanticModuleIndex>,
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
@@ -273,6 +274,12 @@ impl PreparedScalarProject {
             ));
         }
         let project = validation.project;
+        let typed_proof_bindings = match proof::resolve_headers(&project, &proof_declarations) {
+            Ok(bindings) => bindings,
+            Err(diagnostics) => return Err(ScalarProjectPreparationRejection::extraction_or_typing(
+                ScalarProjectValidation { project, diagnostics }
+            )),
+        };
         let calls = reference::resolve_project_call_sites_with_occurrences(
             &project.modules,
             occurrence_typing,
@@ -291,7 +298,7 @@ impl PreparedScalarProject {
             });
         }
         Ok(Self {
-            project, calls, proof_declarations,
+            project, calls, proof_declarations, typed_proof_bindings,
             semantic_modules: std::sync::OnceLock::new(),
         })
     }
@@ -357,6 +364,11 @@ impl PreparedScalarProject {
     /// Check-only declarations retained separately from executable module items.
     pub fn proof_declarations(&self) -> &[ProofDeclaration] {
         &self.proof_declarations
+    }
+
+    /// Callable binding signatures, in exactly the declaration order.
+    pub fn typed_proof_bindings(&self) -> &[TypedProofForBinding] {
+        &self.typed_proof_bindings
     }
 
     pub fn project(&self) -> &ScalarProject {

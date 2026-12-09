@@ -124,6 +124,7 @@ pub enum SyntaxKind {
     ProofMatch,
     ProofMatchArm,
     ProofExists,
+    ProofTarget,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -247,6 +248,7 @@ impl Language for WosyLanguage {
             111 => SyntaxKind::ProofMatch,
             112 => SyntaxKind::ProofMatchArm,
             113 => SyntaxKind::ProofExists,
+            114 => SyntaxKind::ProofTarget,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -984,6 +986,7 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::proof_match => SyntaxKind::ProofMatch,
         Rule::proof_match_arm => SyntaxKind::ProofMatchArm,
         Rule::proof_exists => SyntaxKind::ProofExists,
+        Rule::proof_target => SyntaxKind::ProofTarget,
         Rule::type_spec | Rule::runtime_element_type => SyntaxKind::TypeSpec,
         Rule::callable_type => SyntaxKind::CallableType,
         Rule::callable_type_suffix => SyntaxKind::CallableTypeSuffix,

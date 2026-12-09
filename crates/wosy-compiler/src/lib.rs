@@ -6,6 +6,7 @@ use wosy_syntax::{
 };
 
 mod scalar;
+pub use scalar::proof_kernel;
 pub use llvm::{
     emit_scalar_build_cli_artifact_llvm,
     emit_scalar_build_project_artifact_llvm, emit_scalar_build_project_llvm,
@@ -19,7 +20,7 @@ pub use scalar::{
     analyze_scalar_build, derive_scalar_declarations_from_cst, derive_scalar_diagnostics_from_cst,
     derive_scalar_program, derive_scalar_program_from_cst,
     derive_scalar_program_from_cst_with_layout, derive_scalar_program_with_layout,
-    prepare_scalar_project, validate_scalar_project, ProofDeclaration, ProofForBinding, ProofFormattedNode, ProofQuantifier, BinaryOperator, IntegerArithmeticKind, IntegerArithmeticMode, PreparedScalarProject,
+    prepare_scalar_project, validate_scalar_project, ProofDeclaration, ProofForBinding, ProofFormattedNode, ProofQuantifier, TypedProofForBinding, BinaryOperator, IntegerArithmeticKind, IntegerArithmeticMode, PreparedScalarProject,
     ResolvedAssignmentOutputId, ScalarAllocationIdentity, ScalarAssignment, ScalarAssignmentCompound, ScalarAssignmentTyping,
     ScalarAutomaticReturnResult, ScalarAutomaticReturnResultState, ScalarBinding, ScalarBlock,
     ScalarBlockItem, ScalarBuildValidation, ScalarEnum, ScalarEnumId, ScalarEnumVariant,

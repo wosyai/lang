@@ -4304,7 +4304,8 @@ pub(crate) use reference::PreparedCaptureCell;
 mod static_calls;
 mod semantic;
 mod proof;
-pub use proof::{ProofDeclaration, ProofForBinding, ProofFormattedNode, ProofQuantifier};
+pub mod proof_kernel;
+pub use proof::{ProofDeclaration, ProofForBinding, ProofFormattedNode, ProofQuantifier, TypedProofForBinding};
 pub use semantic::{
     SemanticAssignment, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId, SemanticBodyRead, SemanticBodySnapshot, SemanticCapture, SemanticCaptureFact, SemanticClosure, SemanticClosureIdentity, SemanticClosureSite, SemanticClosureSnapshot, SemanticConstant, SemanticControl, SemanticEffect, SemanticExecutionAddress, SemanticLexicalRoot, SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind, SemanticVariant, SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticInitializationSnapshot, SemanticExternLink, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget, SemanticLocalSlot, SemanticLookup, SemanticStorage, SemanticStorageFact, SemanticStorageIdentity, SemanticFact, SemanticQuerySession, SemanticReads, SemanticModuleId,
     SemanticOccurrence, SemanticOccurrenceId, SemanticOccurrenceRole, SemanticNode, SemanticOperand, SemanticOperandRole, SemanticOperation, SemanticPrimitive, SemanticProjection, SemanticQuery, SemanticRead, SemanticRevision, SemanticReceipt, SEMANTIC_QUERY_CONTRACT,
