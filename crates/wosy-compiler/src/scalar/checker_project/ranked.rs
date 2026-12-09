@@ -405,45 +405,73 @@ pub(super) struct BinaryOrdinaryPrefix {
 // the first step outside one of the current guard intervals, whichever
 // is earlier. This never uses a proof fact to justify an outside call.
 fn binary_prefix_translation_count(
-    ty: &ScalarType, ids: &[ReferenceBindingId], structure: &OccurrenceStructure,
-    args: &[BigInt], axis: usize, delta: &BigInt, guard_route: &[(OccurrenceOrdinal, bool)],
+    types: &[ScalarType], ids: &[ReferenceBindingId], structure: &OccurrenceStructure,
+    args: &[BigInt], deltas: &[BigInt; 2], guard_route: &[(OccurrenceOrdinal, bool)],
     possible_proof_domain: Option<&[IntegerSet]>, work: &mut usize,
 ) -> Result<u128, ProjectCheck> {
-    use num_bigint::Sign;
-    let (minimum, maximum) = integer_bounds(ty).ok_or(ProjectCheck::Unsupported)?;
-    let start = &args[axis];
-    let rising = delta.sign() == Sign::Plus;
-    let step = if rising { delta.clone() } else { -delta };
-    if step.sign() != Sign::Plus { return Err(ProjectCheck::Unsupported); }
-    let mut count = if rising { (&maximum - start) / &step } else { (start - &minimum) / &step };
+    use num_bigint::Sign::{Minus, NoSign, Plus};
+    let absolute = |value: &BigInt| if value.sign() == Minus { -value } else { value.clone() };
+    let one = BigInt::from(1u8);
+    let mut count: Option<BigInt> = None;
+    for ((ty, start), delta) in types.iter().zip(args).zip(deltas) {
+        if delta.sign() == NoSign { continue; }
+        charge(work, 3)?;
+        let (minimum, maximum) = integer_bounds(ty).ok_or(ProjectCheck::Unsupported)?;
+        let width = if delta.sign() == Plus { maximum - start } else { start - minimum };
+        let available = width / absolute(delta);
+        count = Some(count.map_or_else(|| available.clone(), |old| old.min(available.clone())));
+    }
+    let Some(mut count) = count else { return Ok(1); };
     let mut guarded = false;
     for &(condition, taken) in guard_route {
         charge(work, 3)?;
         let Some(CheckerPredicate::Integer(guard)) = structure.checker_branches.get(&condition) else { continue; };
-        if guard.binding != ids[axis] { continue; }
-        if guard.ty != *ty { return Err(ProjectCheck::Unsupported); }
+        let axis = ids.iter().position(|id| id == &guard.binding).ok_or(ProjectCheck::Unsupported)?;
+        let delta = &deltas[axis];
+        if delta.sign() == NoSign { continue; }
+        if guard.ty != types[axis] { return Err(ProjectCheck::Unsupported); }
         let relation = IntegerRelation::from_operator(&guard.operator).ok_or(ProjectCheck::Unsupported)?;
-        let domain = IntegerSet::from_type(ty).ok_or(ProjectCheck::Unsupported)?
+        let domain = IntegerSet::from_type(&types[axis]).ok_or(ProjectCheck::Unsupported)?
             .keep_relation(if taken { relation } else { relation.complement() }, &guard.bound);
+        let start = &args[axis];
         let (low, high) = domain.intervals().find(|(low, high)| *low <= start && start <= *high)
             .ok_or(ProjectCheck::Unsupported)?;
-        let available = if rising { (high - start) / &step } else { (start - low) / &step };
-        count = count.min(available + 1u8);
+        let width = if delta.sign() == Plus { high - start } else { start - low };
+        count = count.min(width / absolute(delta) + &one);
         guarded = true;
     }
-    if !guarded || count <= BigInt::from(1u8) { return Ok(1); }
+    if !guarded || count <= one { return Ok(1); }
     if let Some(domain) = possible_proof_domain {
         if domain.len() != args.len() { return Err(ProjectCheck::Unsupported); }
-        if domain.iter().zip(args).enumerate().all(|(i, (allowed, value))| i == axis || allowed.contains(value)) {
-            for (lo, hi) in domain[axis].intervals() {
+        // Intersect indices, not coordinate ranges: both coordinates
+        // advance the same number of times and may enter the domain at
+        // different iterations or never have a simultaneous entry.
+        let mut indices = IntegerSet::closed_interval(one.clone(), count.clone()).ok_or(ProjectCheck::Unsupported)?;
+        for ((allowed, start), delta) in domain.iter().zip(args).zip(deltas) {
+            if delta.sign() == NoSign {
+                if allowed.contains(start) { continue; }
+                indices = IntegerSet::default();
+                break;
+            }
+            let step = absolute(delta);
+            let mut pieces = Vec::new();
+            for (lo, hi) in allowed.intervals() {
                 charge(work, 3)?;
-                let distance = if rising { lo - start } else { start - hi };
-                let steps = if distance <= BigInt::from(0u8) { BigInt::from(1u8) }
-                    else { ((distance + &step - 1u8) / &step).max(BigInt::from(1u8)) };
-                let reached = start + delta * &steps;
-                if lo <= &reached && &reached <= hi { count = count.min(steps); }
+                let (first, last) = if delta.sign() == Plus { (lo - start, hi - start) }
+                    else { (start - hi, start - lo) };
+                if last < step { continue; }
+                let first = if first <= step { one.clone() } else { (first + &step - &one) / &step };
+                let last = last / &step;
+                if let Some(piece) = IntegerSet::closed_interval(first, last) { pieces.push(piece); }
+            }
+            let axis = IntegerSet::union(pieces.iter());
+            match indices.intersection(&axis) {
+                IntegerIntersection::Unchanged => {}
+                IntegerIntersection::Changed(remaining) => indices = remaining,
+                IntegerIntersection::Empty => { indices = IntegerSet::default(); break; }
             }
         }
+        if let Some((first, _)) = indices.extremes() { count = first.clone(); }
     }
     u128::try_from(count).map_err(|_| ProjectCheck::Unsupported)
 }
@@ -545,15 +573,17 @@ pub(super) fn binary_ordinary_prefix(
                 next.push(value);
             }
             let site=at(output)?;
-            let mut count = 1;
-            if let Some(moving) = tuple.iter().zip(&next).position(|(old, new)| old != new) {
-                let other = 1 - moving;
-                if translated[moving] && next[other] == tuple[other] && !guard_route.is_empty() {
-                    let delta = &next[moving] - &tuple[moving];
-                    count = binary_prefix_translation_count(&signature.parameters[moving], ids, structure,
-                        &tuple, moving, &delta, &guard_route,
-                        applicability.args.is_none().then_some(recipe.domain.as_slice()), work)?;
-                    if count > 1 { next[moving] = &tuple[moving] + delta * BigInt::from(count); }
+            let deltas = [&next[0] - &tuple[0], &next[1] - &tuple[1]];
+            let count = if translated.iter().zip(&deltas).all(|(known, delta)| *known || delta.bits() == 0)
+                && !guard_route.is_empty()
+            {
+                binary_prefix_translation_count(&signature.parameters, ids, structure, &tuple, &deltas,
+                    &guard_route, applicability.args.is_none().then_some(recipe.domain.as_slice()), work)?
+            } else { 1 };
+            if count > 1 {
+                let depth = BigInt::from(count);
+                for (axis, delta) in deltas.into_iter().enumerate() {
+                    next[axis] = &tuple[axis] + delta * &depth;
                 }
             }
             if count > 1 {
