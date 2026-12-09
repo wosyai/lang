@@ -1,7 +1,7 @@
 //! Close a publication from the authorized base and lowered CST deltas.
 //! This produces source roots only, never a fabricated Build or Check verdict.
 use crate::graph::{
-    Edge, EdgeKind, Error, GraphRead, GraphStore, Node, NodeId, NodeKind, RevisionEvent, RootKind,
+    Edge, EdgeKind, Error, GitPackageKey, GraphRead, GraphStore, Node, NodeId, NodeKind, RevisionEvent, RootKind,
     Snapshot, SnapshotId, SourceForest,
 };
 use serde::Serialize;
@@ -15,13 +15,13 @@ pub struct ProducerSchema {
 }
 
 #[derive(Serialize)]
-struct Configuration<'a> {
+struct Configuration {
     effective_inputs: Identity,
     project_config: Identity,
     profile: Identity,
     grammar: Identity,
     lowering: Identity,
-    git: Option<&'a wosy_protocol::GitSource>,
+    git: Option<GitPackageKey>,
 }
 
 pub struct SourcePublication {
@@ -54,7 +54,9 @@ impl SourcePublication {
             profile: revision.profile,
             grammar: revision.grammar,
             lowering: revision.lowering,
-            git: revision.git.as_ref(),
+            git: revision.git.as_ref().map(|git|
+                GitPackageKey::from_canonical_origin(&git.origin, &git.revision, &git.tree))
+                .transpose()?,
         })?, Vec::new())?;
         let config = configuration.id()?;
         nodes.push(configuration);

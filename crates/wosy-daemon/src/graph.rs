@@ -14,6 +14,8 @@ mod wire;
 mod collect;
 mod forest;
 mod impact;
+mod packages;
+pub use packages::{GitPackageKey, PackageRevision};
 pub use impact::Affected;
 pub use forest::{SourceForest, SourceForestDelta};
 pub use collect::Collection;
@@ -361,6 +363,7 @@ fn intern(tx: &mut Transaction, id: NodeId, node: &Node, bytes: &[u8]) -> Result
     }
     tx.set(key(NODE, id), bytes.to_vec())?;
     tx.set(key(INTERN, id), id.0.to_vec())?;
+    packages::register(tx, id, node)?;
     for &edge in &node.edges {
         tx.set(adjacency(OUT, id, edge, edge.to), Vec::new())?;
         tx.set(adjacency(IN, edge.to, edge, id), Vec::new())?;
