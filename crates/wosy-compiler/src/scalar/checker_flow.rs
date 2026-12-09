@@ -304,6 +304,8 @@ pub(super) enum CallableHistoryStep {
     ProviderCall(usize, wosy_syntax::ByteSpan),
     ProviderReturn(usize, wosy_syntax::ByteSpan),
     ObservedFloatTrace(usize),
+    UnresolvedRankedReturn(usize),
+    RankedSourceEdge(wosy_syntax::ByteSpan,wosy_syntax::ByteSpan,bool,u128),
 }
 
 #[cfg(feature = "internal-checker")]

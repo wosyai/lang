@@ -12,6 +12,7 @@ pub(in super::super) enum PathStep {
     /// Encodes an exact open recursive prefix without replaying the
     /// same branch and call each time another depth is selected.
     IndependentlyRankedPrefix { prefix:Rc<IndependentRankedPrefix>, depth:BigInt },
+    RankedSourceEdge { guard:SourceSpan, backedge:SourceSpan, accepted:bool, depth:u128 },
     Namespace { binding: SourceSpan, target: SourceIdentity },
     Call(SourceSpan),
     Return(SourceSpan),
@@ -319,7 +320,11 @@ impl StartUpSearch {
                 CallableHistoryStep::Return(span) => PathStep::Return(at(span)),
                 CallableHistoryStep::ProviderCall(owner, span) => PathStep::Call(provider_at(owner, span)?),
                 CallableHistoryStep::ProviderReturn(owner, span) => PathStep::Return(provider_at(owner, span)?),
-                CallableHistoryStep::ObservedFloatTrace(_) => return None,
+                // The projected rank route authenticates a same-module
+                // declaration before recording these original spans.
+                CallableHistoryStep::RankedSourceEdge(guard,backedge,accepted,depth) =>
+                    PathStep::RankedSourceEdge {guard:at(guard),backedge:at(backedge),accepted,depth},
+                CallableHistoryStep::ObservedFloatTrace(_) | CallableHistoryStep::UnresolvedRankedReturn(_) => return None,
             });
         }
         self.budget.admit(FailurePath { steps, directive })

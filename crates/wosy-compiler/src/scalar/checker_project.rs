@@ -15,7 +15,7 @@ mod ordinary_fixed_array;
 #[cfg(feature = "internal-checker")]
 pub(in crate::scalar) mod ordinary_factory;
 #[cfg(feature = "internal-checker")]
-mod ordinary_invariant_return;
+pub(super) mod ordinary_invariant_return;
 #[cfg(feature = "internal-checker")]
 mod case_splits;
 #[cfg(feature = "internal-checker")]
@@ -3771,6 +3771,9 @@ fn try_observed_projected_storage_call(
                 CallableHistoryStep::Call(range) => PathStep::Call(convert(range)),
                 CallableHistoryStep::Return(range) => PathStep::Return(convert(range)),
                 CallableHistoryStep::MatchArm(range) => PathStep::MatchArm(convert(range)),
+                CallableHistoryStep::UnresolvedRankedReturn(_) => return None,
+                CallableHistoryStep::RankedSourceEdge(guard,backedge,accepted,depth) =>
+                    PathStep::RankedSourceEdge {guard:convert(guard),backedge:convert(backedge),accepted,depth},
                 CallableHistoryStep::ObservedFloatTrace(id) => PathStep::ObservedPrefix(Rc::clone(math_traces.borrow().get(id)?)),
                 CallableHistoryStep::ProviderBranch(owner, range, accepted) => PathStep::Branch {
                     condition: wosy_syntax::SourceSpan::new(actual.project.modules.get(owner)?.source.clone(), range), accepted,
@@ -6835,7 +6838,9 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     CallableHistoryStep::ProviderCall(module,span)=>PathStep::Call(at(Some(module),span)?),
                     CallableHistoryStep::ProviderReturn(module,span)=>PathStep::Return(at(Some(module),span)?),
                     CallableHistoryStep::ProviderMatchArm(module,span)=>PathStep::MatchArm(at(Some(module),span)?),
-                    CallableHistoryStep::ObservedFloatTrace(_)=>return None,
+                    CallableHistoryStep::RankedSourceEdge(guard,backedge,accepted,depth)=>
+                        PathStep::RankedSourceEdge {guard:at(None,guard)?,backedge:at(None,backedge)?,accepted,depth},
+                    CallableHistoryStep::UnresolvedRankedReturn(_) | CallableHistoryStep::ObservedFloatTrace(_)=>return None,
                 };
                 trace.append(authored)?;
             }
@@ -20043,12 +20048,15 @@ fn symbolic_history_call_target(
             closed_terminal_boolean_history(child)
                 || (closed_independent_boolean_root(child) && child.structure.checker_directives.values()
                     .all(|directive| directive.operation == CheckerOperation::Require)));
+    let selected_rank = owner==module && is_integer_type(&output.ty)
+        && body.structure.checker_integer_call_locals.values().any(|origin|origin.call==site)
+        && calls.function_body(owner,item,None).is_some_and(|child|ordinary_invariant_return::Plan::prove(calls,child).is_some());
     let wide_selected=is_integer_type(&output.ty) && signature.parameters.len()>2
         && body.structure.checker_integer_call_locals.values().any(|origin|origin.call==site)
         && calls.function_body(owner,item,None).is_some_and(closed_wide_selected_scalar);
     if (owner == module && caller == item)
         || !(output.ty == ScalarType::Unit || is_integer_type(&output.ty) || boolean_guard)
-        || (output.ty != ScalarType::Unit && !(1..=2).contains(&signature.parameters.len()) && !wide_selected)
+        || (output.ty != ScalarType::Unit && !(1..=2).contains(&signature.parameters.len()) && !wide_selected && !selected_rank)
         || !signature.parameters.iter().all(|ty| is_integer_type(ty) || (boolean_guard && *ty == ScalarType::Bool)
             || (output.ty == ScalarType::Unit && matches!(ty, ScalarType::Bool | ScalarType::F32 | ScalarType::F64)))
     { return None; }
@@ -20444,7 +20452,8 @@ fn projected_history_children(
         return Some(Vec::new());
     }
     if !body.checker_returns_unit() {
-        if ordinary_factory::closed(body) || super::checker_flow::projected_array_result::closed_readonly_array_provider(body) {
+        if ordinary_invariant_return::Plan::prove(calls,body).is_some()
+            || ordinary_factory::closed(body) || super::checker_flow::projected_array_result::closed_readonly_array_provider(body) {
             super::checker_flow::charge_call_work(work,body.occurrences.len())?;
             return Some(Vec::new());
         }
@@ -20597,6 +20606,12 @@ impl ClosedAuthoredHistories<'_> {
                         || !callee.callable_escapes.is_empty()
                     { return None; }
                 }
+                if child.0==parent.0 && body.structure.checker_integer_call_locals.values().any(|origin|origin.call==site) {
+                    if let Some(plan)=ordinary_invariant_return::Plan::prove(self.calls,
+                        self.calls.function_body(child.0,child.1,None)?) {
+                        return Some(FiniteHistoryCall::OrdinaryRank {target:child,plan});
+                    }
+                }
                 Some(FiniteHistoryCall::Direct(child))
             }, |target, failure, steps| (self.record)(target, failure, &[], steps))
     }
@@ -20607,7 +20622,8 @@ fn closed_bound_selected_callable_consumer(calls:&ProjectCallSiteResults,body:&F
     closed_actual_unit_with_scalar_history_frame(body) && body.structure.module_storage_uses.is_empty()
         && body.structure.checker_integer_call_locals.values().any(|binding|
             body.structure.checker_direct_targets.get(&binding.call).is_some_and(|&(module,item)|
-                calls.function_body(module,item,None).is_some_and(closed_selected_callable_history)))
+                calls.function_body(module,item,None).is_some_and(|child|
+                    closed_selected_callable_history(child) || ordinary_invariant_return::Plan::prove(calls,child).is_some())))
 }
 
 #[cfg(feature = "internal-checker")]
@@ -20629,7 +20645,8 @@ fn has_projected_unit_history_edge(
             if !matches!(signature.outputs.outputs.as_slice(), [result] if result.ty == ScalarType::Unit) {
                 if matches!(signature.outputs.outputs.as_slice(),[result] if is_integer_type(&result.ty))
                     && body.structure.checker_integer_call_locals.values().any(|binding|binding.call==site)
-                    && calls.function_body(child.0,child.1,None).is_some_and(closed_selected_callable_history)
+                    && calls.function_body(child.0,child.1,None).is_some_and(|callee|
+                        closed_selected_callable_history(callee) || ordinary_invariant_return::Plan::prove(calls,callee).is_some())
                 {return true;}
                 continue;
             }

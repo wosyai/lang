@@ -4,17 +4,20 @@ use super::*;
 use std::{cell::{Cell, RefCell}, collections::VecDeque};
 
 type Target = (usize, usize);
+mod ranked_return_paths;
+use ranked_return_paths::{RankedCall, RankedStage};
 // The callback variant is an authenticated callable-value operand and a
 // finite, same-owner relay path. Only its remaining scalar argument is
 // placed on the existing projected history cursor.
 pub(in super::super) enum FiniteHistoryCall {
     Direct(Target),
+    OrdinaryRank { target:Target, plan:super::super::checker_project::ordinary_invariant_return::Plan },
     Callback { target: Target, relays: Rc<[wosy_syntax::ByteSpan]> },
 }
 
 impl FiniteHistoryCall {
     fn target(&self) -> Target {
-        match self { Self::Direct(target) | Self::Callback { target,.. } => *target }
+        match self { Self::Direct(target) | Self::OrdinaryRank {target,..} | Self::Callback { target,.. } => *target }
     }
 
     fn scalar_offset(&self) -> usize {
@@ -22,7 +25,7 @@ impl FiniteHistoryCall {
     }
 
     fn relay_spans(&self) -> &[wosy_syntax::ByteSpan] {
-        match self { Self::Direct(_) => &[], Self::Callback { relays,.. } => relays }
+        match self { Self::Direct(_) | Self::OrdinaryRank {..} => &[], Self::Callback { relays,.. } => relays }
     }
 }
 
@@ -227,6 +230,7 @@ pub(in super::super) fn drive_finite_history<'p>(
         Option<&super::super::reference::PreparedCallableValue>) -> Option<FiniteHistoryCall>,
     mut record: impl FnMut(Target, IntegerCheckFailure<'_>, Vec<CallableHistoryStep>) -> Option<bool>,
 ) -> Option<CallableHistoryCompletion> {
+    let mut ranked_calls = Vec::<RankedCall>::new();
     let histories = RefCell::new(CallableHistories {
         shared: true, work, nodes: Vec::new(), interned: HashMap::new(), step_owner: None, stopped: false,
         outgoing_call: None, scalar_return_steps: None, unit_return_arity: None, unit_return_paths: None, received_unit_paths: None,
@@ -500,6 +504,92 @@ pub(in super::super) fn drive_finite_history<'p>(
                 continue;
             }
             if let ExactCallEffect::Scalar {binding:Some(binding),ty,..}=pending.effect {
+                if is_integer_type(ty)
+                    && body.structure.checker_integer_call_locals.values().any(|origin|origin.call==site && &origin.binding==binding)
+                    && actual_storage.is_none() && pending.row==0 && pending.route.is_none()
+                    && pending.computed.is_empty() && pending.receipts.is_empty() && pending.grouped.is_none()
+                    && matches!(body.resolved_call_site(site).map(|resolved|&resolved.target),
+                        Some(super::super::ResolvedCallTarget::ModuleCallable { .. }))
+                {
+                    let choice=resolve(target,body,site,signature,None)?;
+                    if let FiniteHistoryCall::OrdinaryRank {target:callee,plan}=choice {
+                        use super::super::checker_project::ordinary_invariant_return::ProjectedOutput;
+                        // The retained coordinates below must outlive the
+                        // local call, its subsequent branches and the report.
+                        // Validate only immutable original formals/literals in
+                        // this frame; neither shadow locals nor another
+                        // frame may reinterpret an activation's axes.
+                        if target!=root || !body.assignments.is_empty()
+                            || roots.lookup(binding).is_some() || callee.0!=target.0
+                            || body.call_occurrences.iter().any(|call| {
+                                let Some(signature)=body.checked_call_signatures.get(&call.ordinal) else {return true;};
+                                !matches!(resolve(target,body,call.ordinal,signature,None),Some(FiniteHistoryCall::OrdinaryRank {..}))
+                            })
+                        {return None;}
+                        let callee=body_of(callee)?;
+                        let span=body.occurrences.get(site.0)?.span;
+                        let output_axis=roots.axes.len();
+                        let mut fuel=work.get();
+                        let mut output=Vec::new();
+                        for row in &cursor.path.0 {
+                            let (operands,entry)=project_wide_scalar_call(body,site,signature,roots,row,&mut fuel)?;
+                            charge_call_work(&mut fuel,callee.occurrences.len())?;
+                            let lanes=plan.projected_output(callee,&entry.cells,&mut fuel)?;
+                            let stages=plan.history_stages().map(|(formal,guard,backedge,taken)| {
+                                let operand=match operands.get(formal)? {
+                                    Atom::Axis(axis) if *axis<roots.parameters=>ranked_return_paths::Operand::Axis(*axis),
+                                    Atom::Literal(value)=>ranked_return_paths::Operand::Exact(value.clone()),
+                                    _=>return None,
+                                };
+                                Some(RankedStage {operand,guard,backedge,taken})
+                            }).collect::<Option<Vec<_>>>()?;
+                            let history_id=ranked_calls.iter().position(|call|call.stages==stages)
+                                .unwrap_or_else(||{let next=ranked_calls.len();ranked_calls.push(RankedCall{stages});next});
+                            let orders=entry.formal_orders(operands.len(),&mut fuel)?;
+                            let mut tracker=histories.borrow_mut();
+                            let called=tracker.boundary(span,false);
+                            let returned=tracker.boundary(span,true);
+                            tracker.charge(lanes.len().checked_mul(2)?)?;
+                            for (mut typed_lane,result) in lanes {
+                                // Two formals can denote the same actual. A
+                                // split on either formal restricts that one
+                                // actual, including every occurrence of it.
+                                for (left,operand) in operands.iter().enumerate() {
+                                    let Atom::Axis(axis)=operand else {continue;};
+                                    for (right,other) in operands.iter().enumerate().skip(left+1) {
+                                        if !matches!(other,Atom::Axis(same) if same==axis) {continue;}
+                                        use super::super::symbolic_integer::IntegerIntersection;
+                                        let common=match typed_lane[left].intersection(&typed_lane[right]) {
+                                            IntegerIntersection::Changed(set)=>Rc::new(set),
+                                            IntegerIntersection::Unchanged=>Rc::clone(&typed_lane[left]),
+                                            IntegerIntersection::Empty=>return None,
+                                        };
+                                        typed_lane[left]=Rc::clone(&common);
+                                        typed_lane[right]=common;
+                                    }
+                                }
+                                let mut base=row.clone();
+                                tracker.append(&mut base,called);
+                                tracker.append(&mut base,CallableHistoryStep::UnresolvedRankedReturn(history_id));
+                                let value=match result {
+                                    ProjectedOutput::Literal(value)=>GroupResultOrigin::Literal(value),
+                                    ProjectedOutput::Formal(slot)=>GroupResultOrigin::Parameter(slot),
+                                };
+                                let lane=GroupedReturnLane {entry:typed_lane,orders:orders.clone(),values:vec![value],history:base.callable_history};
+                                let mut resumed=apply_grouped_lane(&base,&operands,None,1,output_axis,lane,&mut fuel)?;
+                                for row in &mut resumed.0 {tracker.append(row,returned);}
+                                output.append(&mut resumed.0);
+                            }
+                        }
+                        work.set(fuel);
+                        if output.is_empty() {return None;}
+                        cursor.path=IntegerInputs(output);
+                        roots.add(binding,ty);
+                        if cursor.path.0.iter().any(|row|row.affine.is_some()) {roots.affine_work.get_or_insert(0);}
+                        frame.pending=None;
+                        continue;
+                    }
+                }
                 if is_integer_type(ty) && signature.parameters.len()>2
                     && body.structure.checker_integer_call_locals.values().any(|origin|origin.call==site && &origin.binding==binding)
                 {
@@ -733,7 +823,14 @@ pub(in super::super) fn drive_finite_history<'p>(
                     if row.callable_history != node { return None; }
                     row.callable_history = 0;
                 }
-                record(target, failure, tracker.steps(node)?)
+                let steps=tracker.steps(node)?;
+                if steps.iter().any(|step|matches!(step,CallableHistoryStep::UnresolvedRankedReturn(_))) {
+                    if target!=root {return None;}
+                    ranked_return_paths::publish(failure,&steps,&ranked_calls,
+                        &mut |failure,steps|record(target,failure,steps))
+                } else {
+                    record(target,failure,steps)
+                }
             })();
             match accepted { Some(true) => tracker.stopped = true, Some(false) => {},
                 None => { unpublishable = true; tracker.stopped = true; } }

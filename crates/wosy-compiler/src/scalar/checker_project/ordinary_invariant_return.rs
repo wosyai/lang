@@ -19,7 +19,8 @@ struct Stage {
     zero_required:bool,
 }
 
-pub(super) struct Plan {
+pub(in crate::scalar) enum ProjectedOutput { Literal(BigInt), Formal(usize) }
+pub(in crate::scalar) struct Plan {
     stages:Vec<Stage>,
     base:Base,
     output:ByteSpan,
@@ -173,6 +174,66 @@ impl Plan {
             Base::Forward(slot)=>final_arguments.get(*slot)?.clone(),
         };
         Some((depths,output))
+    }
+
+    // This projection is exact when a returned formal has not changed.
+    // For every changed but unobserved scalar, evaluate an enclosure of its
+    // entire reached range, not just the net final value.
+    pub(in crate::scalar) fn projected_output(
+        &self,body:&FunctionCallSites,domains:&[Rc<IntegerSet>],work:&mut usize,
+    ) -> Option<Vec<(Vec<Rc<IntegerSet>>,ProjectedOutput)>> {
+        if domains.len()!=body.boundary.parameters.len() {return None;}
+        let zero=BigInt::default();
+        let original=domains.iter().zip(&body.boundary.parameters).map(|(set,formal)| {
+            super::super::checker_flow::charge_call_work(work,set.interval_count())?;
+            let (min,max)=set.extremes()?;
+            let (ty_min,ty_max)=super::super::typecheck::integer_bounds(&formal.ty)?;
+            (min>=&ty_min && max<=&ty_max).then(||(min.clone(),max.clone()))
+        }).collect::<Option<Vec<_>>>()?;
+        let mut envelopes=original.clone();
+        for stage in &self.stages {
+            let (min,max)=original.get(stage.counter)?;
+            if stage.zero_required && min<&zero {return None;}
+            let (min,max)=(min.max(&zero),max.max(&zero));
+            for (slot,delta) in &stage.increments {
+                super::super::checker_flow::charge_call_work(work,1)?;
+                let (left,right)=(min*delta,max*delta);
+                let (lo,hi)=if left<=right {(left,right)} else {(right,left)};
+                let prior=envelopes.get_mut(*slot)?;
+                let end_lo=&prior.0+lo;
+                let end_hi=&prior.1+hi;
+                let (ty_min,ty_max)=super::super::typecheck::integer_bounds(&body.boundary.parameters.get(*slot)?.ty)?;
+                if end_lo<ty_min || end_hi>ty_max {return None;}
+                *prior=(end_lo,end_hi);
+            }
+        }
+        let slot=match &self.base {
+            Base::Constant(value) => return Some(vec![(domains.to_vec(),ProjectedOutput::Literal(value.clone()))]),
+            Base::Forward(slot) => *slot,
+        };
+        if self.stages.iter().any(|stage|stage.increments.iter().any(|(changed,_)|*changed==slot)) {
+            return None; // Keep the exact affine **result** relation for its own transfer.
+        }
+        if !self.stages.iter().any(|stage|stage.counter==slot) {
+            return Some(vec![(domains.to_vec(),ProjectedOutput::Formal(slot))]);
+        }
+        let (min,max)=original.get(slot)?;
+        if max<=&zero {return Some(vec![(domains.to_vec(),ProjectedOutput::Formal(slot))]);}
+        if min>=&zero {return Some(vec![(domains.to_vec(),ProjectedOutput::Literal(zero))]);}
+        use super::super::symbolic_integer::IntegerIntersection;
+        let IntegerIntersection::Changed(positive)=domains[slot].intersection(
+            &IntegerSet::closed_interval(BigInt::from(1u8),max.clone())?) else {return None;};
+        let IntegerIntersection::Changed(negative)=domains[slot].intersection(
+            &IntegerSet::closed_interval(min.clone(),zero.clone())?) else {return None;};
+        let mut positive_inputs=domains.to_vec();
+        let mut negative_inputs=domains.to_vec();
+        positive_inputs[slot]=Rc::new(positive);
+        negative_inputs[slot]=Rc::new(negative);
+        Some(vec![(negative_inputs,ProjectedOutput::Formal(slot)),(positive_inputs,ProjectedOutput::Literal(zero))])
+    }
+
+    pub(in crate::scalar) fn history_stages(&self) -> impl Iterator<Item=(usize,ByteSpan,ByteSpan,bool)> + '_ {
+        self.stages.iter().map(|stage|(stage.counter,stage.guard,stage.backedge,stage.recursive_when))
     }
 
     pub(super) fn trace(&self,trace:&mut failure_search::StartUpSearch, source:&SourceIdentity, depths:Vec<BigInt>)->Option<()> {
