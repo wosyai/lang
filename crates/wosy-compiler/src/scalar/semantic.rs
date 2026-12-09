@@ -50,6 +50,44 @@ pub struct SemanticRead<T> {
     pub result: SemanticLookup<T>,
 }
 
+/// Actual observations made through the module-member query. This records
+/// negative reads as values; no dependency on an unqueried name is fabricated.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SemanticMemberReads {
+    rows: BTreeMap<SemanticQuery, SemanticLookup<SemanticType>>,
+}
+
+impl SemanticMemberReads {
+    pub fn observe(
+        &mut self, prepared: &PreparedScalarProject, module: &SemanticModuleId, name: &str,
+    ) -> SemanticLookup<SemanticType> {
+        let read = prepared.semantic_module_member(module, name);
+        self.rows.insert(read.query, read.result.clone());
+        read.result
+    }
+
+    pub fn reads(&self) -> impl Iterator<Item = (&SemanticQuery, &SemanticLookup<SemanticType>)> {
+        self.rows.iter()
+    }
+
+    /// Re-read precisely the addresses observed previously. Unknown results
+    /// never authorize reuse, even when both lookups are unknown.
+    pub fn changed(&self, prepared: &PreparedScalarProject) -> Vec<SemanticQuery> {
+        self.rows.iter().filter_map(|(query, previous)| {
+            let SemanticQuery::ModuleMember { module, name } = query else {
+                return Some(query.clone());
+            };
+            let now = prepared.semantic_module_member(module, name).result;
+            if matches!(previous, SemanticLookup::AmbiguousModule | SemanticLookup::Unavailable)
+                || previous != &now
+            {
+                return Some(query.clone());
+            }
+            None
+        }).collect()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SemanticPrimitive {
     Unit, Bool, I8, I16, I32, I64, I128, U8, U16, U32, U64, U128,
@@ -105,6 +143,32 @@ pub struct SemanticBody<'a> {
     pub(super) prepared: &'a reference::FunctionCallSites,
 }
 
+/// Identity of an individual occurrence from its first unequivocally known
+/// snapshot. Sharing a textual spelling or prepared type does not merge two
+/// occurrences. The birth revision does not stand for current provenance.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct SemanticOccurrenceId {
+    body: SemanticBodyId,
+    birth_revision: String,
+    birth_ordinal: usize,
+}
+
+pub struct SemanticBodySnapshot {
+    body: SemanticBodyId,
+    shape: ScalarBlockIdentity,
+    signature: ScalarTypeIdentity,
+    parameters: Vec<String>,
+    edges: HashMap<(reference::OccurrenceParent, reference::OccurrenceEdge), reference::OccurrenceNode>,
+    roles: Vec<reference::OccurrenceRole>,
+    ids: Vec<SemanticOccurrenceId>,
+}
+
+impl SemanticBodySnapshot {
+    pub fn occurrence_id(&self, ordinal: usize) -> Option<&SemanticOccurrenceId> {
+        self.ids.get(ordinal)
+    }
+}
+
 /// Explicit assignment stages from the Prepare topology. Output projection
 /// may refer to the same producer more than once; it is not reevaluation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -135,6 +199,43 @@ pub enum SemanticControl {
 }
 
 impl<'a> SemanticBody<'a> {
+    /// Carry identities forward when the enclosing declaration and its exact
+    /// occurrence correspondence are established by unchanged rooted topology.
+    /// No pair is inferred from equal spans, similar text, or matching type
+    /// alone. On edited topology this path deliberately creates new identities;
+    /// later CST lineage can establish mappings at a finer granularity.
+    pub fn snapshot(&self, previous: Option<&SemanticBodySnapshot>) -> SemanticBodySnapshot {
+        let shape = scalar_block_identity(&self.declaration.body);
+        let signature = scalar_type_identity(&self.declaration.signature);
+        let edges = self.prepared.structure.edges.clone();
+        let roles: Vec<_> = self.prepared.occurrences.iter().map(|row| row.role).collect();
+        let matches = previous.filter(|old| {
+            old.body == self.id
+                && old.shape == shape
+                && old.signature == signature
+                && old.parameters == self.declaration.parameters
+                && old.edges == edges
+                && old.roles == roles
+        });
+        let ids = match matches {
+            Some(old) => old.ids.clone(),
+            None => (0..roles.len()).map(|birth_ordinal| SemanticOccurrenceId {
+                body: self.id.clone(),
+                birth_revision: self.provenance.revision.clone(),
+                birth_ordinal,
+            }).collect(),
+        };
+        SemanticBodySnapshot {
+            body: self.id.clone(),
+            shape,
+            signature,
+            parameters: self.declaration.parameters.clone(),
+            edges,
+            roles,
+            ids,
+        }
+    }
+
     pub fn root_block(&self) -> usize {
         self.prepared.structure.root.0
     }
@@ -380,6 +481,33 @@ mod tests {
     }
 
     #[test]
+    fn retains_correspondence_across_relocation_without_merging_twins() {
+        let first = source("p", "first");
+        let id = SemanticBodyId { module: (&first).into(), name: "caller".into() };
+        let text = "u8() id = fn() { 7 };\n u8() caller = fn() { id(); id() };";
+        let layout = ScalarTargetLayout::WASM32;
+        let one = prepare(first, text, layout);
+        let two = prepare(source("p", "second"), &format!("\n\n{text}"), layout);
+        let three = prepare(source("p", "third"), &text.replace("id(); id()", "id()"), layout);
+        let SemanticLookup::Found(one) = one.semantic_ordinary_body(&id).result else { panic!("caller"); };
+        let SemanticLookup::Found(two) = two.semantic_ordinary_body(&id).result else { panic!("caller"); };
+        let SemanticLookup::Found(three) = three.semantic_ordinary_body(&id).result else { panic!("caller"); };
+        let first = one.snapshot(None);
+        let moved = two.snapshot(Some(&first));
+        let edited = three.snapshot(Some(&moved));
+        let calls = one.occurrences().filter(|row| row.call_target.is_some()).collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2);
+        assert_ne!(first.occurrence_id(calls[0].ordinal), first.occurrence_id(calls[1].ordinal));
+        let moved_rows = two.occurrences().filter(|row| row.call_target.is_some()).collect::<Vec<_>>();
+        for (before, after) in calls.iter().zip(moved_rows) {
+            assert_ne!(before.provenance, after.provenance);
+            assert_eq!(first.occurrence_id(before.ordinal), moved.occurrence_id(after.ordinal));
+        }
+        let remaining = three.occurrences().find(|row| row.call_target.is_some()).expect("remaining call");
+        assert!(calls.iter().all(|row| first.occurrence_id(row.ordinal) != edited.occurrence_id(remaining.ordinal)));
+    }
+
+    #[test]
     fn observes_named_scope_including_absence_without_build() {
         for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
             let original = source("package", "r1");
@@ -394,6 +522,12 @@ mod tests {
             assert_eq!(missing.query, present.query);
             assert_eq!(missing.result, SemanticLookup::Absent);
             assert_eq!(present.result, SemanticLookup::Found(SemanticType::Primitive(SemanticPrimitive::U16)));
+            let mut reads = SemanticMemberReads::default();
+            assert_eq!(reads.observe(&before, &module, "first"), first.result);
+            assert_eq!(reads.observe(&before, &module, "second"), SemanticLookup::Absent);
+            assert_eq!(reads.reads().count(), 2);
+            assert!(reads.changed(&before).is_empty());
+            assert_eq!(reads.changed(&after), vec![missing.query]);
             let other_package = SemanticModuleId::from(&source("other", "r1"));
             assert_ne!(other_package, module);
             assert_eq!(before.semantic_module_member(&other_package, "first").result, SemanticLookup::Absent);

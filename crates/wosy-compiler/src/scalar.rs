@@ -4294,8 +4294,8 @@ pub(crate) use reference::PreparedCaptureCell;
 mod static_calls;
 mod semantic;
 pub use semantic::{
-    SemanticAssignment, SemanticBody, SemanticBodyId, SemanticBodyRead, SemanticControl, SemanticLookup, SemanticModuleId,
-    SemanticOccurrence, SemanticOccurrenceRole, SemanticPrimitive, SemanticQuery, SemanticRead,
+    SemanticAssignment, SemanticBody, SemanticBodyId, SemanticBodyRead, SemanticBodySnapshot, SemanticControl, SemanticLookup, SemanticMemberReads, SemanticModuleId,
+    SemanticOccurrence, SemanticOccurrenceId, SemanticOccurrenceRole, SemanticPrimitive, SemanticQuery, SemanticRead,
     SemanticType,
 };
 pub(crate) use reference::aggregate::{AggregateReservations, ClosedAggregates, ClosedBody, ClosedCall, ClosedInitializer, ClosedInitializerInput, ClosedInput, ClosedReturn};
