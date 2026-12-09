@@ -193,11 +193,31 @@ ReadLineStatus(u8) _read_line_zero_capacity = fn(first) {
 	status
 };
 
-(u8[], u64, bool, bool, ReadLineStatus)(u8[], *!u8, u64, u64, bool, bool, ReadLineStatus) _read_line_allocated_step = fn(bytes, view, max_bytes, length, pending_cr, reading, status) {
-	u64 zero = core.int_extend<u64>(0);
+(u8[], u64, bool, bool, ReadLineStatus)(u8[], u8, u64, u64, bool, bool, ReadLineStatus) _read_line_payload_step = fn(bytes, byte, max_bytes, length, pending_cr, reading, status) {
 	u64 one = core.int_extend<u64>(1);
 	u8 lf = 10;
 	u8 cr = 13;
+	if (byte == lf) {
+		pending_cr = false;
+		reading = false;
+	} else {
+		if (pending_cr) {
+			status = _read_line_capacity_status(length, max_bytes, status);
+			if (length < max_bytes) { bytes[length] = cr; length = length + one; };
+		};
+		pending_cr = byte == cr;
+		if (!pending_cr) {
+			status = _read_line_capacity_status(length, max_bytes, status);
+			if (length < max_bytes) { bytes[length] = byte; length = length + one; };
+		};
+	};
+	if (status == ReadLineStatus::limit_exceeded) { reading = false; };
+	bytes, length, pending_cr, reading, status
+};
+
+(u8[], u64, bool, bool, ReadLineStatus)(u8[], *!u8, u64, u64, bool, bool, ReadLineStatus) _read_line_allocated_step = fn(bytes, view, max_bytes, length, pending_cr, reading, status) {
+	u64 zero = core.int_extend<u64>(0);
+	u64 one = core.int_extend<u64>(1);
 	u64 count = zero;
 	bool complete = false;
 	unsafe { count, complete = read_into(&?*view, one); };
@@ -208,24 +228,9 @@ ReadLineStatus(u8) _read_line_zero_capacity = fn(first) {
 		if (count == zero) {
 			reading = false;
 		} else {
-			u8 byte = *view;
-			if (byte == lf) {
-				pending_cr = false;
-				reading = false;
-			} else {
-				if (pending_cr) {
-					status = _read_line_capacity_status(length, max_bytes, status);
-					if (length < max_bytes) { bytes[length] = cr; length = length + one; };
-				};
-				pending_cr = byte == cr;
-				if (!pending_cr) {
-					status = _read_line_capacity_status(length, max_bytes, status);
-					if (length < max_bytes) { bytes[length] = byte; length = length + one; };
-				};
-			};
+			bytes, length, pending_cr, reading, status = _read_line_payload_step(bytes, *view, max_bytes, length, pending_cr, reading, status);
 		};
 	};
-	if (status == ReadLineStatus::limit_exceeded) { reading = false; };
 	bytes, length, pending_cr, reading, status
 };
 
@@ -247,15 +252,18 @@ ReadLineStatus(u8) _read_line_zero_capacity = fn(first) {
 	bytes, length, pending_cr, reading, status
 };
 
-(*utf8, ReadLineStatus)(u64, u8, bool) _read_line_allocated = fn(max_bytes, first, pending_cr) {
+(*utf8, ReadLineStatus)(u64, u8, bool, bool, u8) _read_line_allocated = fn(max_bytes, first, reading, prefetched, second) {
 	u64 zero = core.int_extend<u64>(0);
 	u64 one = core.int_extend<u64>(1);
 	u8[1] scratch = [0];
 	u8[max_bytes] bytes;
-	u64 length = zero;
-	bool reading = true;
+	bytes[zero] = first;
+	u64 length = one;
+	bool pending_cr = false;
 	ReadLineStatus status = ReadLineStatus::line;
-	if (!pending_cr) { bytes[length] = first; length = length + one; };
+	if (prefetched) {
+		bytes, length, pending_cr, reading, status = _read_line_payload_step(bytes, second, max_bytes, length, pending_cr, reading, status);
+	};
 	u64 two = core.int_extend<u64>(2);
 	*!u8 view = &!scratch[0];
 	bytes, length, pending_cr, reading, status = _read_line_allocated_range(bytes, view, max_bytes, max_bytes + two, length, pending_cr, reading, status);
@@ -285,6 +293,14 @@ ReadLineStatus(u8) _read_line_zero_capacity = fn(first) {
 		utf8 text = { .data = data; .length = length; };
 		&text, status
 	} else { null, status }
+};
+
+(u64, bool)(*!u8) _read_line_prefix_next = fn(view) {
+	u64 one = core.int_extend<u64>(1);
+	u64 count = 0;
+	bool complete = false;
+	unsafe { count, complete = read_into(&?*view, one); };
+	count, complete
 };
 
 (*utf8, ReadLineStatus)(u64) read_line = fn(max_bytes) {
@@ -317,8 +333,23 @@ ReadLineStatus(u8) _read_line_zero_capacity = fn(first) {
 							&empty, status
 						} else { null, status }
 					} else {
-						*utf8 text, ReadLineStatus status = _read_line_allocated(max_bytes, first, first == 13);
-						text, status
+						if (first == 13) {
+							count, complete = _read_line_prefix_next(&!scratch[0]);
+							if (!complete) {
+								null, ReadLineStatus::io_error
+							} else {
+								bool have_second = count != zero;
+								u8 second = scratch[0];
+								if (have_second && second == 10) {
+									utf8 empty = { .data = null; .length = zero; };
+									&empty, ReadLineStatus::line
+								} else {
+									_read_line_allocated(max_bytes, first, have_second, have_second, second)
+								}
+							}
+						} else {
+							_read_line_allocated(max_bytes, first, true, false, 0)
+						}
 					}
 				}
 			}
@@ -971,13 +1002,13 @@ bool(u8) _parse_is_digit10 = fn(byte) {
 	byte >= 48 && byte <= 57
 };
 
-(u64, f64, i32, bool, bool, bool, bool)(*?u8, u64, u64, f64, i32, bool, bool, bool, bool) _parse_range_float_integer = fn(data, pos, end, mant, extra_scale, valid, saw_int, last_underscore, int_done) {
+(u64, f64, i128, bool, bool, bool, bool)(*?u8, u64, u64, f64, i128, bool, bool, bool, bool) _parse_range_float_integer = fn(data, pos, end, mant, extra_scale, valid, saw_int, last_underscore, int_done) {
 	u64 one = core.int_extend<u64>(1);
 	u64 two = core.int_extend<u64>(2);
 	f64 ten_value = 10.0;
 	f64 big_limit = 1.0e300;
 	u8 zero_digit = 48;
-	i32 one_count = 1;
+	i128 one_count = 1;
 	if (pos < end && valid && !int_done) {
 		u64 length = end - pos;
 		if (length > one) {
@@ -1017,14 +1048,13 @@ bool(u8) _parse_is_digit10 = fn(byte) {
 	pos, mant, extra_scale, valid, saw_int, last_underscore, int_done
 };
 
-(u64, f64, i32, i32, bool, bool, bool, bool)(*?u8, u64, u64, f64, i32, i32, bool, bool, bool, bool) _parse_range_float_fraction = fn(data, pos, end, mant, extra_scale, frac_count, valid, frac_started, frac_trail, frac_done) {
+(u64, f64, i128, i128, bool, bool, bool, bool)(*?u8, u64, u64, f64, i128, i128, bool, bool, bool, bool) _parse_range_float_fraction = fn(data, pos, end, mant, extra_scale, frac_count, valid, frac_started, frac_trail, frac_done) {
 	u64 one = core.int_extend<u64>(1);
 	u64 two = core.int_extend<u64>(2);
 	f64 ten_value = 10.0;
 	f64 big_limit = 1.0e300;
 	u8 zero_digit = 48;
-	i32 one_count = 1;
-	i32 cap = 1000000;
+	i128 one_count = 1;
 	if (pos < end && valid && !frac_done) {
 		u64 length = end - pos;
 		if (length > one) {
@@ -1046,7 +1076,7 @@ bool(u8) _parse_is_digit10 = fn(byte) {
 					mant = mant / ten_value;
 					extra_scale = extra_scale + one_count;
 				};
-				if (frac_count < cap) { frac_count = frac_count + one_count; };
+				frac_count = frac_count + one_count;
 				frac_started = true;
 				frac_trail = false;
 				pos = pos + one;
@@ -1065,12 +1095,12 @@ bool(u8) _parse_is_digit10 = fn(byte) {
 	pos, mant, extra_scale, frac_count, valid, frac_started, frac_trail, frac_done
 };
 
-(u64, i32, bool, bool, bool, bool)(*?u8, u64, u64, i32, bool, bool, bool, bool) _parse_range_float_exponent = fn(data, pos, end, exp_value, valid, exp_started, exp_trail, exp_done) {
+(u64, i128, bool, bool, bool, bool)(*?u8, u64, u64, i128, bool, bool, bool, bool) _parse_range_float_exponent = fn(data, pos, end, exp_value, valid, exp_started, exp_trail, exp_done) {
 	u64 one = core.int_extend<u64>(1);
 	u64 two = core.int_extend<u64>(2);
 	u8 zero_digit = 48;
-	i32 ten_count = 10;
-	i32 cap = 1000000;
+	i128 ten_count = 10;
+	i128 cap = 18446744073709552615;
 	if (pos < end && valid && !exp_done) {
 		u64 length = end - pos;
 		if (length > one) {
@@ -1085,7 +1115,7 @@ bool(u8) _parse_is_digit10 = fn(byte) {
 			bool underscore = _parse_is_underscore(byte);
 			if (digit) {
 				u8 small = byte - zero_digit;
-				i32 piece = core.int_extend<i32>(small);
+				i128 piece = core.int_extend<i128>(small);
 				if (exp_value < cap) { exp_value = exp_value * ten_count + piece; };
 				exp_started = true;
 				exp_trail = false;
@@ -1137,19 +1167,19 @@ f64(f64, i32) _parse_scale_float_down = fn(scaled, steps) {
 	u64 one = core.int_extend<u64>(1);
 	f64 zero_value = 0.0;
 	f64 f64_max = 1.7976931348623157e308;
-	i32 zero_count = 0;
-	i32 limit = 1000;
-	i32 neg_limit = zero_count - limit;
+	i128 zero_count = 0;
+	i128 limit = 1000;
+	i128 neg_limit = zero_count - limit;
 	u64 pos = start;
 	f64 mant = zero_value;
-	i32 extra_scale = zero_count;
+	i128 extra_scale = zero_count;
 	bool valid = true;
 	bool saw_int = false;
 	bool last_underscore = false;
 	bool int_done = false;
 	pos, mant, extra_scale, valid, saw_int, last_underscore, int_done = _parse_range_float_integer(data, pos, end, mant, extra_scale, valid, saw_int, last_underscore, int_done);
-	i32 frac_count = zero_count;
-	i32 exp_value = zero_count;
+	i128 frac_count = zero_count;
+	i128 exp_value = zero_count;
 	bool exp_negative = false;
 	if (last_underscore) { valid = false; };
 	if (!saw_int) { valid = false; };
@@ -1198,17 +1228,18 @@ f64(f64, i32) _parse_scale_float_down = fn(scaled, steps) {
 		if (mant == zero_value) {
 			scaled = zero_value;
 		} else {
-			i32 exp_signed = exp_value;
+			i128 exp_signed = exp_value;
 			if (exp_negative) { exp_signed = zero_count - exp_value; };
-			i32 adjusted = exp_signed - frac_count + extra_scale;
+			i128 adjusted = exp_signed - frac_count + extra_scale;
 			if (adjusted > limit) {
 				valid = false;
 			} else {
 				if (adjusted < neg_limit) {
 					scaled = zero_value;
 				} else {
-					i32 steps = adjusted;
-					if (steps < zero_count) { steps = zero_count - steps; };
+					i128 magnitude = adjusted;
+					if (magnitude < zero_count) { magnitude = zero_count - magnitude; };
+					i32 steps = core.int_trunc<i32>(magnitude);
 					if (adjusted > zero_count) {
 						scaled = _parse_scale_float_up(scaled, steps);
 					} else {
