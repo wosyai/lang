@@ -99,7 +99,7 @@ impl<'a> SemanticBodySnapshot<'a> {
         &self, site: SemanticClosureSite,
     ) -> SemanticLookup<SemanticClosureSnapshot<'a>> {
         let Some(anchor) = self.closure_id(site) else { return SemanticLookup::Absent; };
-        lexical::callable_closure(self.prepared, self.symbols, site)
+        lexical::callable_closure(self.prepared, self.symbols, self.project, site)
             .map(|live| SemanticClosureSnapshot { live, anchor })
     }
 }

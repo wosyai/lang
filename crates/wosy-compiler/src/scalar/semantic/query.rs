@@ -15,12 +15,31 @@ pub enum SemanticQuery {
     NominalLayout(SemanticNominalId),
     /// An operation at a snapshot-relative position, not a claim that the
     /// occurrence itself survives a structural edit.
-    Operation { template: SemanticTemplateId, ordinal: usize },
-    Invocation { template: SemanticTemplateId, ordinal: usize },
-    Projection { template: SemanticTemplateId, ordinal: usize },
-    Storage { template: SemanticTemplateId, ordinal: usize },
-    Operands { template: SemanticTemplateId, parent: SemanticNode },
-    Flow(SemanticTemplateId),
+    Operation { root: SemanticExecutionAddress, ordinal: usize },
+    Invocation { root: SemanticExecutionAddress, ordinal: usize },
+    Projection { root: SemanticExecutionAddress, ordinal: usize },
+    Storage { root: SemanticExecutionAddress, ordinal: usize },
+    Operands { root: SemanticExecutionAddress, parent: SemanticNode },
+    Flow(SemanticExecutionAddress),
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum SemanticLexicalRoot {
+    Callable(SemanticTemplateId),
+    ModuleInitialization(SemanticModuleId),
+}
+
+/// A selector for a live executable scope. Its relative positions are not
+/// part of the persistent identity of occurrences within that scope.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum SemanticExecutionAddress {
+    Callable(SemanticTemplateId),
+    ModuleInitialization(SemanticModuleId),
+    Closure { root: SemanticLexicalRoot, path: Vec<SemanticClosureSite> },
+}
+
+impl From<SemanticTemplateId> for SemanticExecutionAddress {
+    fn from(template: SemanticTemplateId) -> Self { Self::Callable(template) }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -139,7 +158,7 @@ impl<'a> SemanticQuerySession<'a> {
             return SemanticLookup::Unavailable;
         }
         let Some(template) = body.template.clone() else { return SemanticLookup::Unavailable; };
-        self.read(SemanticQuery::Invocation { template, ordinal }).and_then(|read| match read {
+        self.read(SemanticQuery::Invocation { root: template.into(), ordinal }).and_then(|read| match read {
             SemanticFact::Invocation(row) => Some(row),
             _ => None,
         })
@@ -200,6 +219,103 @@ fn template_body<'a>(
     }
 }
 
+enum Execution<'a> {
+    Body(SemanticBody<'a>),
+    Initialization(SemanticInitialization<'a>),
+    Closure(SemanticClosure<'a>),
+}
+
+fn execution<'a>(
+    prepared: &'a PreparedScalarProject, subject: &SemanticExecutionAddress,
+) -> SemanticLookup<Execution<'a>> {
+    use SemanticExecutionAddress as Address;
+    match subject {
+        Address::Callable(template) => template_body(prepared, template).map(Execution::Body),
+        Address::ModuleInitialization(module) => prepared.semantic_initialization(module).result.map(Execution::Initialization),
+        Address::Closure { root, path } => {
+            let Some((first, rest)) = path.split_first() else { return SemanticLookup::Absent; };
+            let mut result = match root {
+                SemanticLexicalRoot::Callable(template) => template_body(prepared, template)
+                    .bind(|body| body.closure(*first)),
+                SemanticLexicalRoot::ModuleInitialization(module) => prepared.semantic_initialization(module)
+                    .result.bind(|body| body.closure(*first)),
+            };
+            for site in rest {
+                result = result.bind(|closure| closure.closure(*site));
+            }
+            result.map(Execution::Closure)
+        }
+    }
+}
+
+impl<'a> Execution<'a> {
+    fn structure(&self) -> (&reference::OccurrenceStructure, &[reference::OccurrenceMetadata]) {
+        match self {
+            Self::Body(body) => (&body.prepared.structure, &body.prepared.occurrences),
+            Self::Initialization(init) => (&init.topology.structure, &init.topology.occurrences),
+            Self::Closure(closure) => (&closure.body.structure, &closure.body.occurrences),
+        }
+    }
+
+    fn invocation(&self, ordinal: usize) -> SemanticLookup<SemanticInvocation> {
+        match self {
+            Self::Body(body) => body.invocation(ordinal),
+            Self::Initialization(init) => init.invocation(ordinal),
+            Self::Closure(closure) => invocation::callable(closure.body, closure.symbols, closure.project, ordinal),
+        }
+    }
+
+    fn projection(&self, ordinal: usize) -> Option<SemanticProjection> {
+        match self {
+            Self::Body(body) => body.projection(ordinal),
+            Self::Initialization(init) => init.projection(ordinal),
+            Self::Closure(closure) => projection::callable(closure.body, closure.symbols, closure.project, ordinal),
+        }
+    }
+
+    fn storage(&self, ordinal: reference::OccurrenceOrdinal) -> Option<SemanticStorage<'a>> {
+        match self {
+            Self::Body(body) => storage::callable(body.prepared, body.symbols, ordinal),
+            Self::Initialization(init) => storage::initialization(init, ordinal),
+            Self::Closure(closure) => storage::callable(closure.body, closure.symbols, ordinal),
+        }
+    }
+
+    fn ty(&self, ordinal: usize) -> Option<SemanticType> {
+        match self {
+            Self::Body(body) => body.canonical_type(ordinal),
+            Self::Initialization(init) => init.canonical_type(ordinal),
+            Self::Closure(closure) => {
+                let row = closure.body.occurrences.get(ordinal)?;
+                let (_, ty) = checked_occurrence_type(
+                    &closure.body.structure, row.role, reference::OccurrenceOrdinal(ordinal),
+                );
+                closure.symbols.resolve_bound_type(closure.project, ty?, &closure.body.boundary.generics)
+            }
+        }
+    }
+
+    fn flow(&self) -> SemanticFlow {
+        match self {
+            Self::Body(body) => body.flow(),
+            Self::Initialization(init) => init.flow(),
+            Self::Closure(closure) => closure.flow(),
+        }
+    }
+
+    fn operands(&self, parent: SemanticNode) -> Option<Vec<SemanticOperand>> {
+        let (structure, occurrences) = self.structure();
+        let correct = match parent {
+            SemanticNode::Block(ordinal) => structure.blocks.get(ordinal).is_some(),
+            SemanticNode::Expression(ordinal) => occurrences.get(ordinal)
+                .is_some_and(|row| row.role == reference::OccurrenceRole::Expression),
+            SemanticNode::Place(ordinal) => occurrences.get(ordinal)
+                .is_some_and(|row| row.role == reference::OccurrenceRole::Place),
+        };
+        correct.then(|| operand_row(structure, parent).to_vec())
+    }
+}
+
 fn compare_query(
     prepared: &PreparedScalarProject, query: &SemanticQuery,
 ) -> SemanticLookup<SemanticFact> {
@@ -224,47 +340,48 @@ fn compare_query(
             prepared.semantic_definition(id).map(SemanticFact::Definition),
         SemanticQuery::NominalLayout(id) =>
             prepared.semantic_layout(id).map(SemanticFact::Layout),
-        SemanticQuery::Operation { template, ordinal } => template_body(prepared, template)
+        SemanticQuery::Operation { root, ordinal } => execution(prepared, root)
             .bind(|body| {
-                let Some(row) = body.prepared.occurrences.get(*ordinal) else {
+                let (structure, occurrences) = body.structure();
+                let Some(row) = occurrences.get(*ordinal) else {
                     return SemanticLookup::Absent;
                 };
-                let Some(ty) = body.canonical_type(*ordinal) else {
+                let Some(ty) = body.ty(*ordinal) else {
                     return SemanticLookup::Unavailable;
                 };
-                let constant = body.prepared.structure.constants.get(&reference::OccurrenceOrdinal(*ordinal)).cloned();
+                let constant = structure.constants.get(&reference::OccurrenceOrdinal(*ordinal)).cloned();
                 SemanticLookup::Found(SemanticFact::Operation { operation: row.operation, ty, constant })
             }),
-        SemanticQuery::Invocation { template, ordinal } => template_body(prepared, template)
+        SemanticQuery::Invocation { root, ordinal } => execution(prepared, root)
             .bind(|body| body.invocation(*ordinal).map(SemanticFact::Invocation)),
-        SemanticQuery::Projection { template, ordinal } => template_body(prepared, template)
+        SemanticQuery::Projection { root, ordinal } => execution(prepared, root)
             .bind(|body| {
                 if let Some(projection) = body.projection(*ordinal) {
                     return SemanticLookup::Found(SemanticFact::Projection(projection));
                 }
-                match body.prepared.occurrences.get(*ordinal).map(|row| row.operation) {
+                match body.structure().1.get(*ordinal).map(|row| row.operation) {
                     Some(SemanticOperation::ProjectField | SemanticOperation::FieldPlace
                          | SemanticOperation::ConstructEnum | SemanticOperation::ReadMember) =>
                         SemanticLookup::Unavailable,
                     _ => SemanticLookup::Absent,
                 }
             }),
-        SemanticQuery::Storage { template, ordinal } => template_body(prepared, template)
+        SemanticQuery::Storage { root, ordinal } => execution(prepared, root)
             .bind(|body| {
                 let key = reference::OccurrenceOrdinal(*ordinal);
-                if let Some(storage) = storage::callable(body.prepared, body.symbols, key) {
+                if let Some(storage) = body.storage(key) {
                     return SemanticLookup::Found(SemanticFact::Storage(storage.into()));
                 }
-                match body.prepared.occurrences.get(*ordinal).map(|row| row.operation) {
+                match body.structure().1.get(*ordinal).map(|row| row.operation) {
                     Some(SemanticOperation::ReadName | SemanticOperation::ReadMember
                          | SemanticOperation::NamedPlace) => SemanticLookup::Unavailable,
                     _ => SemanticLookup::Absent,
                 }
             }),
-        SemanticQuery::Operands { template, parent } => template_body(prepared, template)
+        SemanticQuery::Operands { root, parent } => execution(prepared, root)
             .bind(|body| body.operands(*parent)
                 .map_or(SemanticLookup::Absent, |operands| SemanticLookup::Found(SemanticFact::Operands(operands)))),
-        SemanticQuery::Flow(template) => template_body(prepared, template)
+        SemanticQuery::Flow(root) => execution(prepared, root)
             .map(|body| SemanticFact::Flow(body.flow())),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.

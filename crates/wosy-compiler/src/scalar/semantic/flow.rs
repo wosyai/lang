@@ -62,10 +62,6 @@ pub(super) fn graph(
     use SemanticNode as Node;
     use SemanticOperandRole as Role;
 
-    let mut operands = BTreeMap::<Node, Vec<(Role, Node)>>::new();
-    for operand in operand_graph(structure) {
-        operands.entry(operand.parent).or_default().push((operand.role, operand.child));
-    }
     // Expression and place occurrences share the Prepare traversal counter:
     // direct operands inherit exact order, including interleaved fields and
     // their allocators. Only control regions have direct block children and
@@ -93,8 +89,8 @@ pub(super) fn graph(
             reference::OccurrenceRole::Expression => Node::Expression(ordinal),
             reference::OccurrenceRole::Place => Node::Place(ordinal),
         };
-        let children = operands.get(&node).map_or(&[][..], Vec::as_slice);
-        let find = |wanted| children.iter().find(|(role, _)| *role == wanted).map(|(_, node)| *node);
+        let children = operand_row(structure, node);
+        let find = |wanted| children.iter().find(|row| row.role == wanted).map(|row| row.child);
         let begin = Point::Enter(node);
         let eval = Point::Execute(node);
         let finish = Point::Leave(node);
@@ -131,14 +127,15 @@ pub(super) fn graph(
             SemanticOperation::Match => {
                 let scrutinee = find(Role::MatchScrutinee).expect("prepared match scrutinee");
                 push(begin, Point::Enter(scrutinee), Guard::Next);
-                for (role, arm) in children {
-                    let Role::MatchArm(index) = *role else { continue; };
+                for row in children {
+                    let Role::MatchArm(index) = row.role else { continue; };
+                    let arm = row.child;
                     let tag = structure.match_arms.get(&reference::OccurrenceOrdinal(ordinal))
                         .and_then(|tags| tags.get(index)).copied().flatten();
-                    push(Point::Leave(scrutinee), Point::Enter(*arm), Guard::Match {
+                    push(Point::Leave(scrutinee), Point::Enter(arm), Guard::Match {
                         scrutinee: traversal(scrutinee), index, tag,
                     });
-                    push(Point::Leave(*arm), eval, Guard::Next);
+                    push(Point::Leave(arm), eval, Guard::Next);
                 }
             }
             SemanticOperation::GenerateArray => {
@@ -161,7 +158,7 @@ pub(super) fn graph(
                 continue;
             }
             _ => {
-                let mut ordered = children.iter().map(|(_, node)| *node).collect::<Vec<_>>();
+                let mut ordered = children.iter().map(|row| row.child).collect::<Vec<_>>();
                 ordered.sort_unstable_by_key(|node| traversal(*node));
                 let mut previous = begin;
                 for child in ordered {
@@ -185,8 +182,8 @@ pub(super) fn graph(
         let end = Point::Leave(node);
         let mut previous = begin;
         let mut children = BTreeMap::<usize, Vec<(Role, Node)>>::new();
-        for (role, child) in operands.get(&node).into_iter().flatten() {
-            let item = match *role {
+        for row in operand_row(structure, node) {
+            let item = match row.role {
                 Role::BindingRoot { item, .. } | Role::BindingAllocationLength { item, .. }
                 | Role::BindingAllocator { item, .. } | Role::ExpressionItem { item }
                 | Role::FinalOutput { item, .. } | Role::AssignmentRhs { item, .. }
@@ -195,7 +192,7 @@ pub(super) fn graph(
                 Role::QueryAllocationPlaceholder { .. } => continue,
                 _ => unreachable!("prepared block child role"),
             };
-            children.entry(item).or_default().push((*role, *child));
+            children.entry(item).or_default().push((row.role, row.child));
         }
 
         let mut items = region.items.iter().map(|item| {

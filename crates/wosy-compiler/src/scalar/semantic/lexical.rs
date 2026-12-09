@@ -12,7 +12,8 @@ pub struct SemanticClosure<'a> {
     pub site: SemanticClosureSite,
     pub provenance: ByteSpan,
     pub(super) body: &'a reference::FunctionCallSites,
-    symbols: &'a SemanticModuleIndex,
+    pub(super) symbols: &'a SemanticModuleIndex,
+    pub(super) project: &'a ScalarProject,
 }
 
 pub struct SemanticCapture<'a> {
@@ -44,7 +45,7 @@ impl<'a> SemanticClosure<'a> {
     }
 
     pub fn closure(&self, site: SemanticClosureSite) -> SemanticLookup<Self> {
-        callable_closure(self.body, self.symbols, site)
+        callable_closure(self.body, self.symbols, self.project, site)
     }
 }
 
@@ -68,7 +69,7 @@ pub(super) fn site_span(
 
 pub(super) fn callable_closure<'a>(
     parent: &'a reference::FunctionCallSites, symbols: &'a SemanticModuleIndex,
-    site: SemanticClosureSite,
+    project: &'a ScalarProject, site: SemanticClosureSite,
 ) -> SemanticLookup<SemanticClosure<'a>> {
     let Some(provenance) = site_span(&parent.structure, &parent.occurrences, site) else {
         return SemanticLookup::Absent;
@@ -76,7 +77,7 @@ pub(super) fn callable_closure<'a>(
     let Some(body) = parent.lexical_descendant(&[provenance]) else {
         return SemanticLookup::Unavailable;
     };
-    SemanticLookup::Found(SemanticClosure { site, provenance, body, symbols })
+    SemanticLookup::Found(SemanticClosure { site, provenance, body, symbols, project })
 }
 
 pub(super) fn initializer_closure<'a>(
@@ -88,5 +89,5 @@ pub(super) fn initializer_closure<'a>(
     let Some(body) = root.region.lexical_call_sites(&[provenance]) else {
         return SemanticLookup::Unavailable;
     };
-    SemanticLookup::Found(SemanticClosure { site, provenance, body, symbols: root.symbols })
+    SemanticLookup::Found(SemanticClosure { site, provenance, body, symbols: root.symbols, project: root.project })
 }

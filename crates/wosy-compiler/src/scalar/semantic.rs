@@ -26,7 +26,7 @@ pub use nominal::{
 pub use projection::SemanticProjection;
 pub use query::{
     SemanticFact, SemanticLookup, SemanticQuery, SemanticQuerySession, SemanticRead, SemanticReads,
-    SemanticReceipt, SemanticStorageFact, SEMANTIC_QUERY_CONTRACT,
+    SemanticReceipt, SemanticStorageFact, SemanticExecutionAddress, SemanticLexicalRoot, SEMANTIC_QUERY_CONTRACT,
 };
 pub use roots::{SemanticClosureSnapshot, SemanticInitializationSnapshot};
 pub use storage::{SemanticLocalSlot, SemanticStorage};
@@ -244,23 +244,57 @@ pub struct SemanticOperand {
     pub child: SemanticNode,
 }
 
-fn operand_graph(structure: &reference::OccurrenceStructure) -> Vec<SemanticOperand> {
+#[derive(Debug, Default)]
+pub(super) struct SemanticOperandCache {
+    rows: std::sync::OnceLock<BTreeMap<SemanticNode, Vec<SemanticOperand>>>,
+}
+
+impl Clone for SemanticOperandCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for SemanticOperandCache {
+    fn eq(&self, _other: &Self) -> bool {
+        // This is a derived index over the separately compared authored
+        // edges. Querying the index cannot change equality of Prepare data.
+        true
+    }
+}
+
+fn operand_index(
+    structure: &reference::OccurrenceStructure,
+) -> &BTreeMap<SemanticNode, Vec<SemanticOperand>> {
     use reference::{OccurrenceNode as N, OccurrenceParent as P};
-    let mut edges = structure.edges.iter().map(|((parent, role), child)| SemanticOperand {
-        parent: match parent {
-            P::Expression(id) => SemanticNode::Expression(id.0),
-            P::Place(id) => SemanticNode::Place(id.0),
-            P::Block(id) => SemanticNode::Block(id.0),
-        },
-        role: *role,
-        child: match child {
-            N::Expression(id) => SemanticNode::Expression(id.0),
-            N::Place(id) => SemanticNode::Place(id.0),
-            N::Block(id) => SemanticNode::Block(id.0),
-        },
-    }).collect::<Vec<_>>();
-    edges.sort_unstable();
-    edges
+    structure.semantic_operands.rows.get_or_init(|| {
+        let mut index = BTreeMap::<_, Vec<_>>::new();
+        for ((parent, role), child) in &structure.edges {
+            let parent = match parent {
+                P::Expression(id) => SemanticNode::Expression(id.0),
+                P::Place(id) => SemanticNode::Place(id.0),
+                P::Block(id) => SemanticNode::Block(id.0),
+            };
+            let child = match child {
+                N::Expression(id) => SemanticNode::Expression(id.0),
+                N::Place(id) => SemanticNode::Place(id.0),
+                N::Block(id) => SemanticNode::Block(id.0),
+            };
+            index.entry(parent).or_default().push(SemanticOperand { parent, role: *role, child });
+        }
+        for row in index.values_mut() {
+            row.sort_unstable();
+        }
+        index
+    })
+}
+
+fn operand_graph(structure: &reference::OccurrenceStructure) -> Vec<SemanticOperand> {
+    operand_index(structure).values().flatten().copied().collect()
+}
+
+fn operand_row(structure: &reference::OccurrenceStructure, parent: SemanticNode) -> &[SemanticOperand] {
+    operand_index(structure).get(&parent).map_or(&[][..], Vec::as_slice)
 }
 
 /// Each address returned here is local to this prepared body. A consumer must
@@ -415,6 +449,7 @@ pub struct SemanticBodySnapshot<'a> {
     declaration: &'a ScalarFunction,
     prepared: &'a reference::FunctionCallSites,
     symbols: &'a SemanticModuleIndex,
+    project: &'a ScalarProject,
 }
 
 impl SemanticBodySnapshot<'_> {
@@ -712,7 +747,7 @@ impl<'a> SemanticBody<'a> {
     pub fn provenance(&self) -> &SourceIdentity { self.provenance }
 
     pub fn closure(&self, site: SemanticClosureSite) -> SemanticLookup<SemanticClosure<'a>> {
-        lexical::callable_closure(self.prepared, self.symbols, site)
+        lexical::callable_closure(self.prepared, self.symbols, self.project, site)
     }
 
     pub fn flow(&self) -> SemanticFlow {
@@ -741,7 +776,7 @@ impl<'a> SemanticBody<'a> {
             SemanticNode::Place(ordinal) => self.prepared.occurrences.get(ordinal)
                 .is_some_and(|row| row.role == reference::OccurrenceRole::Place),
         };
-        correct.then(|| self.operand_graph().into_iter().filter(|row| row.parent == parent).collect())
+        correct.then(|| operand_row(&self.prepared.structure, parent).to_vec())
     }
 
     pub fn invocation(&self, ordinal: usize) -> SemanticLookup<SemanticInvocation> {
@@ -792,6 +827,7 @@ impl<'a> SemanticBody<'a> {
             declaration: self.declaration,
             prepared: self.prepared,
             symbols: self.symbols,
+            project: self.project,
         }
     }
 

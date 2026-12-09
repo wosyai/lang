@@ -21,6 +21,22 @@ fn event(event: u64) -> SemanticRevision {
 }
 
 #[test]
+fn implicit_callable_field_receiver_is_not_anonymous() {
+    let a = source("p", "implicit_receiver");
+    let id = SemanticBodyId { module: (&a).into(), name: "f".to_owned() };
+    let text = "struct Handler { u8() invoke; } u8(Handler) f = fn(handler) { handler.invoke() };";
+    let prepared = prepare(a, text, ScalarTargetLayout::NATIVE64);
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("f"); };
+    let call = body.occurrences().find(|row| row.call_target.is_some()).unwrap();
+    assert!(matches!(body.invocation(call.ordinal), SemanticLookup::Found(SemanticInvocation {
+        target: SemanticInvocationTarget::Field {
+            receiver: SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position: 0 }),
+            field: SemanticProjection::Field { owner, name, .. },
+        }, ..
+    }) if owner.name == "Handler" && name == "invoke"));
+}
+
+#[test]
 fn qualified_storage_is_selected_from_the_resolved_package() {
     let a = source("p", "main");
     let b = source("other", "dependency");
@@ -43,7 +59,7 @@ fn qualified_storage_is_selected_from_the_resolved_package() {
     ).unwrap_or_else(|error| panic!("resolved import: {:?}", error.diagnostics));
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("f"); };
     let value = body.occurrences().find(|row| row.operation == SemanticOperation::ReadMember).unwrap();
-    let key = SemanticQuery::Storage { template: body.template.clone().unwrap(), ordinal: value.ordinal };
+    let key = SemanticQuery::Storage { root: body.template.clone().unwrap().into(), ordinal: value.ordinal };
     let mut reads = prepared.semantic_queries();
     assert!(matches!(reads.read(key), SemanticLookup::Found(SemanticFact::Storage(
         SemanticStorageFact::Module(symbol)
@@ -82,7 +98,7 @@ fn layout_core_call_retains_explicit_type_arguments() {
     let after = prepare(source("p", "u64_size"), &text.replace("<u8>", "<u64>"), ScalarTargetLayout::NATIVE64);
     let SemanticLookup::Found(body) = before.semantic_ordinary_body(&id).result else { panic!("f"); };
     let call = body.occurrences().find(|row| row.call_target.is_some()).unwrap();
-    let key = SemanticQuery::Invocation { template: body.template.clone().unwrap(), ordinal: call.ordinal };
+    let key = SemanticQuery::Invocation { root: body.template.clone().unwrap().into(), ordinal: call.ordinal };
     let mut reads = before.semantic_queries();
     assert!(matches!(reads.read(key.clone()), SemanticLookup::Found(SemanticFact::Invocation(
         SemanticInvocation { target: SemanticInvocationTarget::Core(CoreOperationId::SizeOf), type_arguments, .. }
@@ -114,7 +130,7 @@ fn linked_import_changes_even_with_same_nominal_declaration_and_signature() {
     let after = prepare(source("p", "new_link"), &text.replace("old_module", "new_module"), layout);
     let SemanticLookup::Found(body) = before.semantic_ordinary_body(&id).result else { panic!("f"); };
     let call = body.occurrences().find(|row| row.call_target.is_some()).unwrap();
-    let key = SemanticQuery::Invocation { template: body.template.clone().unwrap(), ordinal: call.ordinal };
+    let key = SemanticQuery::Invocation { root: body.template.clone().unwrap().into(), ordinal: call.ordinal };
     let mut reads = before.semantic_queries();
     assert!(matches!(reads.read(key.clone()), SemanticLookup::Found(SemanticFact::Invocation(
         SemanticInvocation { target: SemanticInvocationTarget::External { link, .. }, .. }
@@ -134,8 +150,8 @@ fn unrelated_callable_edit_keeps_actual_observation_valid() {
     let second = SemanticBodyId { module, name: "second".to_owned() };
     let SemanticLookup::Found(first) = before.semantic_ordinary_body(&first).result else { panic!("first"); };
     let SemanticLookup::Found(second) = before.semantic_ordinary_body(&second).result else { panic!("second"); };
-    let first = SemanticQuery::Operation { template: first.template.clone().unwrap(), ordinal: 0 };
-    let second = SemanticQuery::Operation { template: second.template.clone().unwrap(), ordinal: 0 };
+    let first = SemanticQuery::Operation { root: first.template.clone().unwrap().into(), ordinal: 0 };
+    let second = SemanticQuery::Operation { root: second.template.clone().unwrap().into(), ordinal: 0 };
     let mut reads = before.semantic_queries();
     assert!(matches!(reads.read(first.clone()), SemanticLookup::Found(SemanticFact::Operation {
         constant: Some(SemanticConstant::Integer(value)), ..
@@ -288,7 +304,15 @@ fn nested_callable_reads_exact_captured_binding_without_ownership_pass() {
     assert_eq!(nested.occurrence_id(0), relocated.occurrence_id(0));
     assert!(identity.storage_id(SemanticLocalSlot::Parameter { position: 0 }).is_some());
     assert_eq!(*capture.ty, ScalarType::I32);
-    assert!(closure.occurrences().any(|row| row.storage == Some(SemanticStorage::Capture { slot: 0 })));
+    let captured = closure.occurrences().find(|row| row.storage == Some(SemanticStorage::Capture { slot: 0 })).unwrap();
+    let mut reads = prepared.semantic_queries();
+    let root = SemanticExecutionAddress::Closure {
+        root: SemanticLexicalRoot::Callable(body.template.clone().unwrap()),
+        path: vec![site],
+    };
+    assert_eq!(reads.read(SemanticQuery::Storage { root: root.clone(), ordinal: captured.ordinal }),
+        SemanticLookup::Found(SemanticFact::Storage(SemanticStorageFact::Capture { slot: 0 })));
+    assert!(matches!(reads.read(SemanticQuery::Flow(root)), SemanticLookup::Found(SemanticFact::Flow(_))));
     assert!(closure.occurrences().any(|row| row.storage == Some(
         SemanticStorage::Local(SemanticLocalSlot::Parameter { position: 0 }))));
 }
@@ -341,6 +365,12 @@ fn initializer_exposes_order_and_checked_invocation_without_build() {
         let row = init.occurrences().find(|row| row.initializer_call.is_some()).expect("prepared call");
         assert!(row.initializer_call.unwrap().declaration_provenance().is_some());
         assert_eq!(init.call_outputs(row.ordinal).unwrap().outputs[0].ty, ScalarType::U8);
+        let root = SemanticExecutionAddress::ModuleInitialization(init.module_id().clone());
+        let mut reads = prepared.semantic_queries();
+        assert!(matches!(reads.read(SemanticQuery::Invocation { root, ordinal: row.ordinal }),
+            SemanticLookup::Found(SemanticFact::Invocation(SemanticInvocation {
+                target: SemanticInvocationTarget::Instance(instance), ..
+            })) if instance.template.function.name == "id"));
     }
 }
 

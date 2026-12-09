@@ -17,8 +17,9 @@ pub enum SemanticInvocationTarget {
     Template { target: SemanticTemplateId, arguments: Vec<SemanticType> },
     Local(SemanticLocalSlot),
     Capture { slot: usize },
-    /// The callable is loaded via an authored place or field. Its dynamic
-    /// target is not a lexical binding known to Prepare.
+    Field { receiver: SemanticStorageFact, field: SemanticProjection },
+    /// The callable is loaded via an explicit authored place operand. Its
+    /// dynamic target is not a declaration known to Prepare.
     Indirect,
 }
 
@@ -157,7 +158,14 @@ fn describe_callable(
                     SemanticStorage::Module(symbol) => SemanticInvocationTarget::Symbol(symbol.clone()),
                     SemanticStorage::Null => return None,
                 },
-            Some(ResolvedCallTarget::CallableField { .. }) => SemanticInvocationTarget::Indirect,
+            Some(ResolvedCallTarget::CallableField { receiver_place, field }) => {
+                if !receiver_place.projections.is_empty() {
+                    return None;
+                }
+                let receiver = storage::local_or_capture(body, &receiver_place.binding, index)?;
+                let field = projection::field(index, project, field)?;
+                SemanticInvocationTarget::Field { receiver: receiver.into(), field }
+            }
             None if row.operation == SemanticOperation::InvokePlace => SemanticInvocationTarget::Indirect,
             None => return None,
         };
@@ -165,6 +173,21 @@ fn describe_callable(
         Some(SemanticInvocation { target, signature, type_arguments })
     };
     (read(), true)
+}
+
+fn initialization_storage<'a>(
+    init: &SemanticInitialization<'a>, origin: &SourceSpan,
+) -> Option<SemanticStorage<'a>> {
+    if let Some(symbol) = init.symbols.symbol(&origin.source, origin.range) {
+        return Some(SemanticStorage::Module(symbol));
+    }
+    if origin.source != init.region.source {
+        return None;
+    }
+    let mut matching = init.topology.structure.binding_slots.iter()
+        .filter_map(|((declaration, _), slot)| (*declaration == origin.range).then_some(slot));
+    let first = (*matching.next()?)?;
+    matching.next().is_none().then_some(SemanticStorage::Local(first))
 }
 
 pub(super) fn initialization(
@@ -189,9 +212,15 @@ pub(super) fn initialization(
             Some(Target::Direct { declaration, concrete }) => choose(declaration, Some(concrete), &[])?,
             Some(Target::Generic { declaration, type_arguments }) => choose(declaration, None, type_arguments)?,
             Some(Target::Extern(origin)) => external(index, project, &origin.source, origin.range)?,
-            Some(Target::CallableBinding(origin)) =>
-                SemanticInvocationTarget::Symbol(index.symbol(&origin.source, origin.range)?.clone()),
-            Some(Target::CallableField { .. }) => SemanticInvocationTarget::Indirect,
+            Some(Target::CallableBinding(origin)) => match initialization_storage(init, origin)? {
+                SemanticStorage::Module(symbol) => SemanticInvocationTarget::Symbol(symbol.clone()),
+                SemanticStorage::Local(slot) => SemanticInvocationTarget::Local(slot),
+                _ => return None,
+            },
+            Some(Target::CallableField { receiver, field }) => SemanticInvocationTarget::Field {
+                receiver: initialization_storage(init, receiver)?.into(),
+                field: projection::field(index, project, field)?,
+            },
             None if row.operation == SemanticOperation::InvokePlace => SemanticInvocationTarget::Indirect,
             None => return None,
         };

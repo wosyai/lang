@@ -6,7 +6,7 @@ pub enum SemanticProjection {
     Variant { owner: SemanticNominalId, name: String, tag: u32 },
 }
 
-fn field(
+pub(super) fn field(
     index: &SemanticModuleIndex, project: &ScalarProject, id: &ScalarStructFieldId,
 ) -> Option<SemanticProjection> {
     let module = index.exact_source(project, &id.structure.source)?;

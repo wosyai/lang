@@ -61,3 +61,9 @@ initializers that may only execute if storage exists. Storage, operand
 edges, operation values and the CFG are independently observable facts.
 The Build consumer and semantic invocation view use the same prepared
 call-ordinal target lookup.
+
+Operation, operand, storage, invocation and flow receipts accept the same
+executable selector for a callable template, module initialization or
+lexical path. A named indirect field call retains its precise receiver
+storage and field. Single-parent operand reads use an index built lazily
+from the Prepare edges once per body and do not rescan the whole graph.
