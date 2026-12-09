@@ -1,7 +1,7 @@
 #[path = "windows_native_git_backend.rs"]
 pub(in crate::packages) mod native_git_backend;
 #[path = "windows_native_git_selection.rs"]
-mod native_git_selection;
+pub(in crate::packages) mod native_git_selection;
 
 use crate::packages::windows_fs::{child, nt_result, open_root_with_access, remove_owned, security};
 use super::{LOCKFILE, MANIFEST};

@@ -138,15 +138,16 @@ pub(in crate::packages) fn rename_owned_no_replace(file: &File, root: &File, nam
     use windows_sys::Wdk::Storage::FileSystem::{
         FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
     };
+    const MAX_LEAF_UNITS: usize = 255;
     #[repr(C)]
     struct Rename {
         flags: u32,
         root: HANDLE,
         len: u32,
-        name: [u16; 16],
+        name: [u16; MAX_LEAF_UNITS],
     }
     const _: () = assert!(offset_of!(Rename, name) == offset_of!(FILE_RENAME_INFORMATION, FileName));
-    let mut info = Rename { flags: 0, root: root.as_raw_handle(), len: 0, name: [0; 16] };
+    let mut info = Rename { flags: 0, root: root.as_raw_handle(), len: 0, name: [0; MAX_LEAF_UNITS] };
     if name.is_empty() || name.encode_utf16().count() > info.name.len()
         || name.contains(['/', '\\', ':', '\0']) || matches!(name, "." | "..")
     {

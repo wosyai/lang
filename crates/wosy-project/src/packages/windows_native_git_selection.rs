@@ -3,22 +3,19 @@ use std::os::windows::ffi::OsStrExt;
 use windows_sys::{Wdk::Storage::FileSystem::FILE_DIRECTORY_FILE, Win32::System::IO::DeviceIoControl};
 
 pub(super) const ALIAS: &str = "deps";
+pub(super) const GEN_PREFIX: &str = ".wosy-deps-generation-";
+
+pub(in crate::packages) fn generation_label() -> String {
+    format!("{GEN_PREFIX}{}", uuid::Uuid::now_v7())
+}
+
 const MOUNT_TAG: u32 = 0xA000_0003;
 const GET_REPARSE: u32 = 0x0009_00a8;
 const SET_REPARSE: u32 = 0x0009_00a4;
 
 pub(super) fn create_owned_alias(parent: &File, name: &str, bytes: &[u8]) -> io::Result<File> {
     let owned = child(parent, name, READ | GENERIC_WRITE | DELETE, SHARE, FILE_CREATE, FILE_DIRECTORY_FILE)?;
-    let result = (|| {
-        let len = u32::try_from(bytes.len()).map_err(io::Error::other)?;
-        let mut returned = 0u32;
-        // SAFETY: Held ordinary synchronous directory and live bounded input.
-        let ok = unsafe { DeviceIoControl(owned.as_raw_handle(), SET_REPARSE, bytes.as_ptr().cast(),
-            len, std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut()) };
-        if ok == 0 { return Err(io::Error::last_os_error()); }
-        if alias_payload(&owned)? != bytes { return Err(io::Error::other("created dependency alias payload differs")); }
-        Ok(())
-    })();
+    let result = set_mount_payload(&owned, bytes);
     match result {
         Ok(()) => Ok(owned),
         Err(error) => match remove_owned(&owned) {
@@ -28,7 +25,18 @@ pub(super) fn create_owned_alias(parent: &File, name: &str, bytes: &[u8]) -> io:
     }
 }
 
-pub(super) fn mount_payload(target: &Path) -> io::Result<Vec<u8>> {
+pub(in crate::packages) fn set_mount_payload(owned: &File, bytes: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(bytes.len()).map_err(io::Error::other)?;
+    let mut returned = 0u32;
+    // SAFETY: Held ordinary synchronous directory and live bounded input.
+    let ok = unsafe { DeviceIoControl(owned.as_raw_handle(), SET_REPARSE, bytes.as_ptr().cast(),
+        len, std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut()) };
+    if ok == 0 { return Err(io::Error::last_os_error()); }
+    if alias_payload(owned)? != bytes { return Err(io::Error::other("created dependency alias payload differs")); }
+    Ok(())
+}
+
+pub(in crate::packages) fn mount_payload(target: &Path) -> io::Result<Vec<u8>> {
     let wide: Vec<_> = target.as_os_str().encode_wide().collect();
     let prefix: Vec<_> = r"\\?\".encode_utf16().collect();
     let print = wide.strip_prefix(prefix.as_slice()).ok_or_else(|| io::Error::other("expected held canonical Windows path"))?;
@@ -54,7 +62,7 @@ pub(super) fn mount_payload(target: &Path) -> io::Result<Vec<u8>> {
     Ok(output)
 }
 
-pub(super) fn alias_payload(alias: &File) -> io::Result<Vec<u8>> {
+pub(in crate::packages) fn alias_payload(alias: &File) -> io::Result<Vec<u8>> {
     let attrs = alias.metadata()?.file_attributes();
     if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 { return Err(io::Error::other("expected owned mount alias")); }
     let mut output = [0u8; 16 * 1024];

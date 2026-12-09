@@ -1,5 +1,5 @@
 use super::*;
-use super::native_git_selection::{ALIAS, alias_payload, create_owned_alias, mount_payload, open_alias};
+use super::native_git_selection::{ALIAS, GEN_PREFIX, alias_payload, create_owned_alias, generation_label, mount_payload, open_alias};
 use crate::packages::{GitDirectory, GitProject, PackageLock, anchored::DetachedWindowsStage};
 use crate::packages::git_sync::{Staging, installed_tree_matches, verify_installed_deps};
 use std::os::windows::ffi::OsStringExt;
@@ -9,7 +9,6 @@ use windows_sys::{
 };
 
 const NATIVE_GATE: &str = ".wosy-native-git-lease";
-const GEN_PREFIX: &str = ".wosy-deps-generation-";
 const NEXT_ALIAS: &str = ".wosy-native-next-alias";
 
 fn git_error(error: io::Error) -> String { error.to_string() }
@@ -132,7 +131,7 @@ impl<'a> Writer<'a> {
     }
 
     fn adopt(&self, mut staged: Staging, pins: &PackageLock, draft: &mut Draft) -> Result<(String, GitDirectory), String> {
-        let label = format!("{GEN_PREFIX}{}", uuid::Uuid::now_v7());
+        let label = generation_label();
         let stage = self.directory.detached_private_rename_target(Path::new(&label)).map_err(git_error)?;
         let stage = draft.stage.insert(stage);
         let target = stage.file();

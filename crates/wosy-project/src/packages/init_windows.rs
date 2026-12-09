@@ -1,6 +1,8 @@
 use super::{ROOT_ENTRIES, ScaffoldHost, scaffold_files, stdlib_receipt, valid_package_name};
 use crate::packages::{
-    GitDirectory, snapshot::windows::identity,
+    GitDirectory, snapshot::windows::{identity, native_git_selection::{
+        alias_payload, generation_label, mount_payload, set_mount_payload,
+    }},
     windows_fs::{OwnedDescriptor, child, child_with_security, open_root_with_access, remove_owned,
         rename_owned_no_replace, security},
 };
@@ -176,6 +178,8 @@ fn restore_dacl(file: &File, expected: &[u8]) -> io::Result<()> {
 
 struct Entry {
     name: &'static str,
+    publish_name: Option<String>,
+    mount: Option<Vec<u8>>,
     handle: File,
     private_acl: Vec<u8>,
     public_acl: Vec<u8>,
@@ -348,7 +352,7 @@ impl Entry {
             .map_err(|error| format!("cannot create private {name}: {error}"))?;
         let private_acl = security(&handle).map_err(|e| e.to_string())?;
         let children = stage_children(&handle, children, public_children).map_err(|error| error.to_string())?;
-        Ok(Self { name, handle, private_acl, public_acl, children })
+        Ok(Self { name, publish_name: None, mount: None, handle, private_acl, public_acl, children })
     }
 
     fn regular(root: &File, stage: &File, name: &'static str, bytes: &[u8]) -> Result<Self, String> {
@@ -358,8 +362,22 @@ impl Entry {
             .map_err(|error| format!("cannot create private {name}: {error}"))?;
         handle.write_all(bytes).map_err(|error| format!("cannot write {name}: {error}"))?;
         let private_acl = security(&handle).map_err(|e| e.to_string())?;
-        Ok(Self { name, handle, private_acl, public_acl, children: Vec::new() })
+        Ok(Self { name, publish_name: None, mount: None, handle, private_acl, public_acl, children: Vec::new() })
     }
+
+    fn dependency_alias(root: &File, stage: &File, payload: Vec<u8>) -> Result<Self, String> {
+        let access = GENERIC_READ | GENERIC_WRITE | DELETE;
+        let (public_acl, ()) = Self::public_acl(root, access, FILE_DIRECTORY_FILE, |_| Ok(()))?;
+        let name = "deps_alias";
+        let handle = child(stage, name, access | WRITE_DAC, 0, FILE_CREATE, FILE_DIRECTORY_FILE)
+            .map_err(|error| format!("cannot create private dependency alias: {error}"))?;
+        let private_acl = security(&handle).map_err(|error| error.to_string())?;
+        set_mount_payload(&handle, &payload).map_err(|error| error.to_string())?;
+        Ok(Self { name, publish_name: Some("deps".into()), mount: Some(payload),
+            handle, private_acl, public_acl, children: Vec::new() })
+    }
+
+    fn target(&self) -> &str { self.publish_name.as_deref().unwrap_or(self.name) }
 
     fn reconcile_access(&self, published: bool) -> Result<(), String> {
         self.verify(None)?;
@@ -377,6 +395,11 @@ impl Entry {
         if let Some(published) = published {
             verify_acl(&self.handle, if published { &self.public_acl } else { &self.private_acl })?;
         }
+        if let Some(expected) = self.mount.as_ref() {
+            if alias_payload(&self.handle).map_err(|error| error.to_string())? != *expected {
+                return Err("dependency alias payload changed".into());
+            }
+        }
         if self.children.is_empty() { return Ok(()); }
         verify_children(&self.handle, &self.children, published)
 
@@ -389,6 +412,13 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
         .ok_or("init needs a snake_case project directory name starting with a letter, other than std")?;
     let held = open_root_with_access(root, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)
         .map_err(|error| format!("cannot access project directory: {error}"))?;
+    let canonical = root.canonicalize().map_err(|error| format!("cannot resolve project root: {error}"))?;
+    let canonical_held = open_root_with_access(&canonical, FILE_READ_ATTRIBUTES).map_err(|error| error.to_string())?;
+    if identity(&held).map_err(|error| error.to_string())?
+        != identity(&canonical_held).map_err(|error| error.to_string())? {
+        return Err("canonical dependency path does not identify the held project directory".into());
+    }
+    drop(canonical_held);
     for &entry in ROOT_ENTRIES {
         match child(&held, entry, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_OPEN, 0) {
             Ok(_) => return Err(format!("cannot initialize project: {entry} already exists")),
@@ -401,11 +431,11 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
     let stage = ScaffoldStage::create(&project_root, &label)
         .map_err(|error| format!("cannot create private scaffold stage {label}: {error}"))?;
     // A stage that contains an unexpected entry is never removed recursively.
-    let mut entries = write_scaffold(&project_root, stage.file(), name)
+    let mut entries = write_scaffold(&project_root, stage.file(), name, &canonical)
         .map_err(|error| format!("cannot stage project: {error}; recovery under {label}"))?;
     for (index, entry) in entries.iter().enumerate() {
         let publication = entry.verify(Some(false)).and_then(|()| {
-            rename_owned_no_replace(&entry.handle, &project_root, entry.name)
+            rename_owned_no_replace(&entry.handle, &project_root, entry.target())
                 .map_err(|error| error.to_string())
         });
         let outcome = match publication {
@@ -451,7 +481,7 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
         .map_err(|error| format!("project initialized; cannot remove empty stage {label}: {error}"))
 }
 
-fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, String> {
+fn write_scaffold(root: &File, stage: &File, name: &str, canonical: &Path) -> Result<Vec<Entry>, String> {
     let files = scaffold_files(name, ScaffoldHost::Windows);
     let mut nodes = Vec::new();
     for (path, data) in &files {
@@ -481,6 +511,14 @@ fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, S
     drop(file);
     deps.verify(Some(false))?;
 
+    // Match the dependency writer: publish the physical generation before
+    // its junction, and the manifest only after both are in place.
+    let label = generation_label();
+    let payload = mount_payload(&canonical.join(&label)).map_err(|error| error.to_string())?;
+    deps.publish_name = Some(label);
+    let alias = Entry::dependency_alias(root, stage, payload)?;
+    let deps_index = ROOT_ENTRIES.iter().position(|entry| *entry == "deps").expect("deps entry");
+    entries.insert(deps_index + 1, alias);
     Ok(entries)
 }
 
@@ -518,6 +556,26 @@ mod tests {
         repacked[3] ^= 0x10; // DACL protection must not silently change.
         assert!(verify_inherited_descriptor(&first, &repacked).is_err());
         assert!(verify_inherited_descriptor(&first, &first[..24]).is_err());
+    }
+
+    #[test]
+    fn windows_init_seeds_the_generation_used_by_stock_dependency_sync() {
+        use crate::packages::git_sync::sync_dependencies;
+        let path = std::env::temp_dir().join(format!("stock_{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir(&path).unwrap();
+        let root = Scratch(path);
+        init_windows(&root.0).expect("stock init");
+        let canonical = root.0.canonicalize().unwrap();
+        let held = open_root_with_access(&canonical, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).unwrap();
+        let observed = || {
+            let alias = child(&held, "deps", FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                FILE_OPEN, FILE_DIRECTORY_FILE).unwrap();
+            (identity(&alias).unwrap(), alias_payload(&alias).unwrap())
+        };
+        let seed = observed();
+        sync_dependencies(&root.0).expect("first sync uses the init seed");
+        sync_dependencies(&root.0).expect("repeated sync uses the same installed generation");
+        assert_eq!(observed(), seed);
     }
 
     #[test]
