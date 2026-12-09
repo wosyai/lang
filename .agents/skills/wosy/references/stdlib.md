@@ -1,12 +1,12 @@
 # Standard library
 
-Add the compiler repository's `stdlib/` directory as the `std` package. Import its public module:
+`wosy init` installs the pinned `std` package in `deps/std` offline. For an existing project, add the compiler repository's `stdlib/` as the `std` package and sync it if using Git. Import its public module:
 
 ```wosy
 std = namespace std "bootstrap.w";
 ```
 
-From `stdlib/`, `wosy build` then `wosy run` runs the WASI smoke target and prints `Wosy standard library`.
+Build uses the resolved `std` package, including patches applied by `wosy dep sync`. To preserve edits to a Git checkout of `std`, use `wosy dep snapshot` and commit the patch and lockfile. From the compiler repository’s `stdlib/` directory, `wosy build` then `wosy run` runs the WASI smoke target and prints `Wosy standard library`.
 
 ## Text
 

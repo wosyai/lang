@@ -36,7 +36,7 @@ u8 item = bytes[0];
 bytes[1] = 6;
 ```
 
-Array literals require a fixed-array context and an element count equal to the declared length. Index expressions are typed as `u64`. The base of an indexed place must be an array.
+An array literal has a fixed length equal to its element count. It can initialize a matching fixed-length array, or initialize `T[]`, which keeps the actual length of the value. Index expressions are typed as `u64`. The base of an indexed place must be an array.
 
 ## Pointers and references
 
@@ -90,11 +90,12 @@ i32(i32) add_one;
 (i32, i32)(i32, i32) pair;
 ```
 
-`unit` is valid only as a function result. A call must supply every parameter and bind every output:
+`unit` is valid only as a function result. A call must supply every parameter. A call in a value context produces its ordered outputs. Bind them when needed, or discard them by using the call as an expression statement:
 
 ```wosy
 u64 reported, bool complete = std.print("hello\n");
 text, status = std.read_line(64);
+std.print("hello\n");
 ```
 
 Names use `PascalCase` for structs and enums, `snake_case` for functions, bindings, and parameters, and `SCREAMING_SNAKE_CASE` for constants. Constants reject assignment. Every local binding must be read at least once.

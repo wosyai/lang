@@ -8,7 +8,7 @@ See the [installation requirements by workflow](installation.md).
 
 Create an empty directory named `my_app`, enter it, and run `wosy init`. On Windows, use PowerShell; on Linux or macOS, use your shell. See [host requirements](cli.md#wosy-init).
 
-Use `--profile wasm` on both build and run for WASI Preview 1.
+The new project has a pinned `std` checkout under `deps/std`. Use `--profile wasm` on both build and run for WASI Preview 1.
 
 ## Write source
 
@@ -30,7 +30,7 @@ wosy build app --profile dev
 wosy run app --profile dev -- <program-args>
 ```
 
-`build` type-checks every reachable module, emits `partition.ll` plus `runtime.ll`, invokes the configured builder, and writes `artifact-manifest.json`. `run` verifies the manifest is fresh and invokes the configured runner. Any source or `wosy.toml` change requires a rebuild; otherwise `run` reports `artifact manifest is stale`.
+`build` type-checks every reachable module, emits `partition.ll` plus `runtime.ll`, invokes the configured builder, and writes `artifact-manifest.json`. `run` compares the recorded source and configuration identities before invoking the configured runner. If an observed source or configuration has changed, rebuild; otherwise `run` reports `artifact manifest is stale`.
 
 ## Example
 

@@ -1410,17 +1410,13 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
 }
 
 fn collect_cases(directory: &Path, cases: &mut Vec<PathBuf>) -> Result<(), String> {
+    if directory.join("case.toml").is_file() {
+        cases.push(directory.to_path_buf());
+    }
     for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
-        let path = entry.path();
-        if path.join("case.toml").is_file() {
-            cases.push(path);
-        } else if entry
-            .file_type()
-            .map_err(|error| error.to_string())?
-            .is_dir()
-        {
-            collect_cases(&path, cases)?;
+        if entry.file_type().map_err(|error| error.to_string())?.is_dir() {
+            collect_cases(&entry.path(), cases)?;
         }
     }
     Ok(())
@@ -1429,13 +1425,34 @@ fn collect_cases(directory: &Path, cases: &mut Vec<PathBuf>) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        assert_partial_fd_write_result, can_reuse_built_artifact, case_lane, is_fast_command,
+        assert_partial_fd_write_result, can_reuse_built_artifact, case_lane, collect_cases, is_fast_command,
         is_wosy_build_command, link_shared_stdlib, parse_lane_filter, parse_worker_count,
         partial_fd_write_count, requires_selected_source_build, run_case, source_key,
         temp_dir_for_case, Lane, WriteRecord,
     };
     use std::{env, fs, path::Path};
     use toml_edit::DocumentMut;
+
+    #[test]
+    fn discovers_parent_and_nested_scalar_base_cases_once() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
+        let mut cases = Vec::new();
+        collect_cases(&fixtures, &mut cases).unwrap();
+
+        for name in [".", "invalid_name", "invalid_type", "stale"] {
+            let expected = if name == "." {
+                fixtures.join("build/scalar_base")
+            } else {
+                fixtures.join("build/scalar_base").join(name)
+            };
+            assert_eq!(
+                cases.iter().filter(|case| **case == expected).count(),
+                1,
+                "expected exactly one case at {}",
+                expected.display()
+            );
+        }
+    }
 
     #[test]
     fn selected_source_negative_build_assertion_runs_directly() {

@@ -4,7 +4,7 @@ The binary is named `wosy`. The target argument defaults to `[package] default_t
 
 ## `wosy init`
 
-Creates a base-language package in the current directory, whose name must match `[a-z][a-z0-9_]*`. Existing scaffold paths block initialization; edits are preserved. The generated profiles are `dev` (native) and `wasm` (WASI Preview 1). Linux requires kernel 5.6+ and `/proc`; Windows x64 and macOS arm64 passed native init on the earlier parity candidates; this is not a qualification of the Dev2 port on those hosts.
+Creates a base-language package in the current directory, whose name must match `[a-z][a-z0-9_]*`. Existing scaffold paths block initialization; edits are preserved. `init` installs the pinned `std` checkout in `deps/std` without fetching. The generated profiles are `dev` (native) and `wasm` (WASI Preview 1). Linux requires kernel 5.6+ and `/proc`; Windows x64 and macOS arm64 passed native init on the earlier parity candidates; this is not a qualification of the Dev2 port on those hosts.
 
 ## `wosy dep add SOURCE [--path PACKAGE_PATH]`
 
@@ -25,12 +25,12 @@ Advances Git pins by fast-forward and reapplies patches. Conflicts or unsnapshot
 ### Git dependencies by host
 
 - Linux: requires kernel 5.6+, `/proc`, and Git.
-- Windows x64: the earlier parity candidate passed native `dep add` and `dep sync` for a project-relative Git origin such as `./upstream`. Anonymous HTTPS transitive graphs are not qualified.
+- Windows x64: supported Git origins are anonymous HTTPS repository URLs and a project-owned checkout immediately below the project root, such as `./upstream`. HTTPS requires a direct URL without credentials, redirects, a query, or a fragment. Plain HTTP, SSH, and external transport helpers are not supported by this Windows backend.
 - macOS: the Darwin backend handles `wosy dep add` and `wosy dep sync` with Git available on `PATH`. It supports HTTP(S), SSH (including `host:path`), Git URLs, and ordinary or bare local repositories supplied by path. The local object store must be independent; Git worktree indirections and alternate stores are not accepted by this backend. Use a volume that supports atomic rename/exchange and a project that allows a private stage. The current port still needs a native macOS qualification run.
 
 ## `wosy parse [TARGET]`
 
-Parses only the target root file, without loading its dependency graph. Writes `.wosy/cst/<blake3>.json` and `.wosy/cst/current.json`, prints diagnostics to stderr, and exits 1 when diagnostics are present. Recovery preserves neighboring declarations in the snapshot, but the command still fails.
+Parses only the target root file, without loading its dependency graph. Writes a source snapshot under `.wosy/cst/` and publishes the selected root as `.wosy/cst/current.json`, prints diagnostics to stderr, and exits 1 when diagnostics are present. Recovery preserves neighboring declarations in the snapshot, but the command still fails.
 
 ## `wosy build [TARGET] --profile dev`
 
@@ -46,4 +46,4 @@ Fails with `build rejected by syntax diagnostics`, `build rejected by CST deriva
 
 ## `wosy run [TARGET] --profile dev [-- ARGS...]`
 
-Loads `.wosy/artifacts/<target>/<profile>/<main_artifact>/artifact-manifest.json`, rehashes every observed source and `wosy.toml`, and compares source identity, configuration identity, artifact identity, backend, output, builder identity, runner identity, compiler identity, LLVM identity, and builder toolchain identity. Any mismatch fails with `artifact manifest is stale`. A missing executable fails with `artifact is missing: ...`. Otherwise it invokes `<runner_command...> <runner_args...> <manifest_path> -- <ARGS...>` and returns the child exit code as a byte. The generated shell runners use `WOSY_ARTIFACT_EXECUTABLE`, set to the executable path from the verified manifest.
+Loads `.wosy/artifacts/<target>/<profile>/<main_artifact>/artifact-manifest.json`, rehashes the sources recorded in that manifest and compares the current project configuration, artifact selection, and recorded compiler, LLVM, builder, runner, and builder-toolchain identities. The builder toolchain identity is its declared label; Run does not rehash external tool binaries or scripts. Any mismatch fails with `artifact manifest is stale`. A missing executable fails with `artifact is missing: ...`. Otherwise it invokes `<runner_command...> <runner_args...> <manifest_path> -- <ARGS...>` and returns the child exit code as a byte. The generated shell runners use `WOSY_ARTIFACT_EXECUTABLE`, set to the executable path from the verified manifest.

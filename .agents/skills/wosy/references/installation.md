@@ -1,8 +1,8 @@
 # Installation
 
-No release installer is published yet. Once the assets and these scripts are on `main`, download the installer from GitHub and run it locally. The script verifies the archive's SHA-256 before replacing a binary. It installs only Wosy, without admin access or shell profile edits.
+No release installer is published yet. The commands below require the scripts on `main` and a published release with the matching archives and checksums; they are not a working installation path from this checkout today. The script verifies the archive's SHA-256 before replacing a binary. It installs only Wosy, without admin access or shell profile edits.
 
-Linux x64 or macOS arm64:
+Linux x64 or macOS arm64 (requires `sh`, `curl`, `tar`, and a SHA-256 utility):
 
 ```sh
 curl -fsSLo install.sh https://raw.githubusercontent.com/wosyai/lang/main/install.sh
@@ -11,7 +11,7 @@ sh install.sh
 
 Default: `~/.local/bin/wosy`. Add `$HOME/.local/bin` to `PATH` if `wosy` is not found.
 
-Windows x64 (PowerShell):
+Windows x64 (PowerShell 5.1 or later):
 
 ```powershell
 Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/wosyai/lang/main/install.ps1 -OutFile install.ps1
@@ -26,10 +26,10 @@ If the Windows executable reports a missing MSVC runtime DLL, install the [Micro
 
 | Task | Install only if needed |
 | --- | --- |
-| Parse without Git dependencies | No compiler toolchain beyond Wosy and its host runtime |
-| Fetch or sync Git dependencies | Git on `PATH` only if using Git dependencies; see [Git dependencies by host](cli.md#git-dependencies-by-host) |
+| Initialize offline or parse the target root | No Git, Python, or external compiler toolchain beyond Wosy and its host runtime. Linux needs kernel 5.6+ and `/proc` for `init`. |
+| Fetch a Git dependency or work with its patches | Git on `PATH`; see [Git dependencies by host](cli.md#git-dependencies-by-host). `init` already seeds the locked standard library offline. |
 | Build native programs | Clang, system linker and development SDK |
-| Build WASM | Clang and `wasm-ld` |
+| Build the stock WASM profile (WASI Preview 1) | Clang and `wasm-ld` |
 | Run WASI locally | Wasmtime |
 | Build Wosy itself from source | Rust and LLVM 18.1 development libraries |
 
