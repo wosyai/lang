@@ -1,6 +1,8 @@
 // Proofs are analysis-only; a declaration is never an executable item or an initializer.
 mod typing;
 mod verify;
+mod domain;
+pub use domain::{ProofDomainEngine, ProofDomainFailure, ProofReadPhase, restrict_proof_domain};
 pub use verify::{ObservedReturn, PreparedProofEngine, PreparedProofFailure, ReturnClosure, verify_prepared_returning};
 pub use typing::{PreparedProofArm, PreparedProofPlan, PreparedProofRule, PreparedProofStep, PreparedProofTermType, PreparedProofUse, ProofLogicalBinding, ProofTypedForm, ProofTypedNode};
 use std::collections::HashSet;

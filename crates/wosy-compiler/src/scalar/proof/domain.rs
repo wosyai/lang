@@ -1,0 +1,128 @@
+//! Apply proof-header domains to symbolic observations. This layer chooses
+//! entry vs return and binds the declared quantified variables; all typed
+//! values and path refinement come from the shared symbolic engine.
+
+use super::{PreparedProofPlan, TypedProofForBinding};
+use crate::ScalarType;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProofReadPhase {
+    CallEntry,
+    CallReturn,
+}
+
+pub trait ProofDomainEngine {
+    type State;
+    type Failure;
+
+    /// Fresh arbitrary *typed* value, not an assumed predicate or enumeration.
+    /// The binding's ordinal is local to this declaration.
+    fn bind_universal(
+        &mut self, state: Self::State, ordinal: usize, ty: &ScalarType,
+    ) -> Result<Self::State, Self::Failure>;
+
+    /// Return every feasible state satisfying a typed Boolean. An empty
+    /// result asserts the engine proved the domain impossible; unresolved
+    /// refinement must instead propagate to the active evaluator.
+    fn restrict(
+        &mut self, state: Self::State, condition: usize, phase: ProofReadPhase,
+    ) -> Result<Vec<Self::State>, Self::Failure>;
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum ProofDomainFailure<F> {
+    NotPrepared,
+    Engine(F),
+}
+
+/// Where is measured at the entry of this activation and does not narrow
+/// the *program* state space. Quantifier domains are independent logical
+/// binders, specialized in declaration order on each returning state.
+pub fn restrict_proof_domain<E: ProofDomainEngine>(
+    engine: &mut E, binding: &TypedProofForBinding, returned: E::State,
+) -> Result<Vec<E::State>, ProofDomainFailure<E::Failure>> {
+    let Some(plan) = &binding.plan else {
+        return Err(ProofDomainFailure::NotPrepared);
+    };
+    restrict_plan(engine, plan, &binding.quantified, returned)
+}
+
+fn restrict_plan<E: ProofDomainEngine>(
+    engine: &mut E, plan: &PreparedProofPlan, quantifiers: &[ScalarType], returned: E::State,
+) -> Result<Vec<E::State>, ProofDomainFailure<E::Failure>> {
+    if plan.universal_domains.len() != quantifiers.len() {
+        return Err(ProofDomainFailure::NotPrepared);
+    }
+    let mut states = if let Some(condition) = plan.applicability {
+        engine.restrict(returned, condition, ProofReadPhase::CallEntry).map_err(ProofDomainFailure::Engine)?
+    } else { vec![returned] };
+    for (ordinal, (ty, condition)) in quantifiers.iter().zip(&plan.universal_domains).enumerate() {
+        let mut partition = Vec::new();
+        for state in states {
+            let symbolic = engine.bind_universal(state, ordinal, ty).map_err(ProofDomainFailure::Engine)?;
+            if let Some(condition) = *condition {
+                partition.extend(
+                    engine.restrict(symbolic, condition, ProofReadPhase::CallReturn)
+                        .map_err(ProofDomainFailure::Engine)?,
+                );
+            } else {
+                partition.push(symbolic);
+            }
+        }
+        states = partition;
+    }
+    Ok(states)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    enum Event {
+        Domain(usize, ProofReadPhase),
+        Binding(usize, ScalarType),
+    }
+
+    #[derive(Default)]
+    struct Probe { events: Vec<Event>, reject_entry: bool }
+
+    impl ProofDomainEngine for Probe {
+        type State = ();
+        type Failure = ();
+
+        fn bind_universal(&mut self, _: (), ordinal: usize, ty: &ScalarType) -> Result<(), ()> {
+            self.events.push(Event::Binding(ordinal, ty.clone()));
+            Ok(())
+        }
+
+        fn restrict(&mut self, _: (), condition: usize, phase: ProofReadPhase) -> Result<Vec<()>, ()> {
+            self.events.push(Event::Domain(condition, phase));
+            if self.reject_entry && phase == ProofReadPhase::CallEntry { Ok(vec![]) }
+            else { Ok(vec![()]) }
+        }
+    }
+
+    #[test]
+    fn domains_read_entry_before_universal_binders_and_specialize_each_in_order() {
+        let plan = PreparedProofPlan {
+            applicability: Some(5),
+            universal_domains: vec![None, Some(6)],
+            conclusion: 7,
+            decreases: Vec::new(),
+            steps: Vec::new(),
+        };
+        let mut probe = Probe::default();
+        assert_eq!(restrict_plan(&mut probe, &plan, &[ScalarType::U8, ScalarType::U16], ()), Ok(vec![()]));
+        assert_eq!(probe.events, [
+            Event::Domain(5, ProofReadPhase::CallEntry),
+            Event::Binding(0, ScalarType::U8),
+            Event::Binding(1, ScalarType::U16),
+            Event::Domain(6, ProofReadPhase::CallReturn),
+        ]);
+
+        let mut probe = Probe { events: Vec::new(), reject_entry: true };
+        assert_eq!(restrict_plan(&mut probe, &plan, &[ScalarType::U8, ScalarType::U16], ()), Ok(vec![]));
+        assert_eq!(probe.events, [Event::Domain(5, ProofReadPhase::CallEntry)]);
+    }
+}
