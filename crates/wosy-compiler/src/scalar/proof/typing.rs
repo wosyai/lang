@@ -31,13 +31,15 @@ impl Scope {
     }
 }
 
-type ProofNamespace = HashMap<(SourceIdentity, String), Vec<ScalarType>>;
+type ProofNamespace = HashMap<(SourceIdentity, String), (usize, Vec<ScalarType>)>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedProofUse {
     pub span: ByteSpan,
     pub declaration_source: SourceIdentity,
     pub proof_name: String,
+    /// Exact declaration position in this Prepared snapshot only.
+    pub declaration_ordinal: usize,
     pub arguments: Vec<usize>,
 }
 
@@ -251,8 +253,8 @@ pub(super) fn check(
         enums: &module.enums,
         target_layout: module.target_layout,
     }).collect();
-    let proof_signatures: ProofNamespace = proofs.iter().zip(bindings.iter())
-        .map(|(proof, binding)| ((proof.source.clone(), proof.name.clone()), binding.inputs.clone()))
+    let proof_signatures: ProofNamespace = proofs.iter().zip(bindings.iter()).enumerate()
+        .map(|(ordinal, (proof, binding))| ((proof.source.clone(), proof.name.clone()), (ordinal, binding.inputs.clone())))
         .collect();
     let mut diagnostics = Vec::new();
     let mut regions = Vec::new();
@@ -579,7 +581,7 @@ impl Checker<'_> {
             self.reject(invocation.span(), "cannot resolve proof name in core.use");
             return None;
         };
-        let Some(parameters) = self.proof_signatures.get(&(source.clone(), proof_name.clone())) else {
+        let Some((declaration_ordinal, parameters)) = self.proof_signatures.get(&(source.clone(), proof_name.clone())) else {
             self.reject(invocation.span(), "core.use needs a declared proof");
             return None;
         };
@@ -589,6 +591,7 @@ impl Checker<'_> {
             self.reject(invocation.span(), "core.use arguments must match the proof's input positions");
             return None;
         }
+        let declaration_ordinal = *declaration_ordinal;
         let parameters = parameters.clone();
         let arguments = args.iter().zip(&parameters).map(|(arg, ty)| {
             self.expression_cursor(arg, invocation.span().start, scope, entry, Some(ty));
@@ -596,7 +599,7 @@ impl Checker<'_> {
         }).collect();
         let ordinal = self.uses.len();
         self.uses.push(PreparedProofUse {
-            span: invocation.span(), declaration_source: source, proof_name, arguments,
+            span: invocation.span(), declaration_source: source, proof_name, declaration_ordinal, arguments,
         });
         Some(ordinal)
     }

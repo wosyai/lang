@@ -519,10 +519,20 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         &self, declaration: &P, conclusion: G,
         establish_strict_descent: impl FnOnce(&ProofContext<P, C>) -> bool,
     ) -> Result<ProofUse<G, ProofContext<P, C>>, ProofAuthorityError<std::convert::Infallible>> {
+        self.induct_checked(declaration, conclusion, |context|
+            Ok::<_, std::convert::Infallible>(establish_strict_descent(context)))
+    }
+
+    /// A pending symbolic comparison is not a counterexample or an
+    /// unsuccessful induction; the engine must propagate it as work.
+    pub fn induct_checked<G, E>(
+        &self, declaration: &P, conclusion: G,
+        establish_strict_descent: impl FnOnce(&ProofContext<P, C>) -> Result<bool, E>,
+    ) -> Result<ProofUse<G, ProofContext<P, C>>, ProofAuthorityError<E>> {
         let current = self.stack.last()
             .filter(|active| &active.declaration == declaration)
             .ok_or(ProofAuthorityError::NotVerifyingCurrentProof)?;
-        if !establish_strict_descent(current) {
+        if !establish_strict_descent(current).map_err(ProofAuthorityError::Derivation)? {
             return Err(ProofAuthorityError::UnestablishedDecrease);
         }
         Ok(ProofUse::Induction { conclusion })
