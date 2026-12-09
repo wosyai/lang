@@ -67,3 +67,9 @@ executable selector for a callable template, module initialization or
 lexical path. A named indirect field call retains its precise receiver
 storage and field. Single-parent operand reads use an index built lazily
 from the Prepare edges once per body and do not rescan the whole graph.
+
+A capture receipt observes the captured binding's owner, its exact storage
+slot and its type, not only the closure's environment index. Member
+projection reads preserve enum tags and distinguish an implicit raw-pointer
+receiver from an ordinary receiver. Call selection precedes argument
+evaluation, including where an argument may change the selected storage.

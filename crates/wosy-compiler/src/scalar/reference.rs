@@ -2734,7 +2734,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         Some((field, CheckedReadSource::PreparedMember { binding, ty }))
                     }
                     Some(PreparedMemberIdentity::Other | PreparedMemberIdentity::QualifiedCallable(_)
-                        | PreparedMemberIdentity::QualifiedModuleValue(_)) => None,
+                        | PreparedMemberIdentity::QualifiedModuleValue(_) | PreparedMemberIdentity::RawLexical { .. }
+                        | PreparedMemberIdentity::ModuleField { .. } | PreparedMemberIdentity::Enumeration { .. }) => None,
                     None => match self
                         .names
                         .get(receiver)
@@ -3650,7 +3651,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         (binding, field, self.checked_member_type(ordinal, *span)?)
                     }
                     Some(PreparedMemberIdentity::Other | PreparedMemberIdentity::QualifiedCallable(_)
-                        | PreparedMemberIdentity::QualifiedModuleValue(_)) => return Ok(()),
+                        | PreparedMemberIdentity::QualifiedModuleValue(_) | PreparedMemberIdentity::RawLexical { .. }
+                        | PreparedMemberIdentity::ModuleField { .. } | PreparedMemberIdentity::Enumeration { .. }) => return Ok(()),
                     None => {
                         let Some(binding) = self.names.get(receiver) else {
                             return Ok(());
@@ -7960,11 +7962,14 @@ enum DirectDestinationFacts {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum PreparedMemberIdentity {
+pub(super) enum PreparedMemberIdentity {
     Lexical {
         binding: ReferenceBindingId,
         field: ScalarStructFieldId,
     },
+    RawLexical { binding: ReferenceBindingId, field: ScalarStructFieldId },
+    ModuleField { receiver: SourceSpan, field: ScalarStructFieldId, raw: bool },
+    Enumeration { id: ScalarEnumId, tag: u32 },
     QualifiedCallable(SourceSpan),
     QualifiedModuleValue(SourceSpan),
     Other,
@@ -8231,8 +8236,15 @@ impl FunctionCallSites {
         };
         match rows.get(&ordinal)? {
             PreparedMemberIdentity::Lexical { binding, field } => Some((binding, field)),
-            PreparedMemberIdentity::QualifiedCallable(_) | PreparedMemberIdentity::QualifiedModuleValue(_) | PreparedMemberIdentity::Other => None,
+            PreparedMemberIdentity::QualifiedCallable(_) | PreparedMemberIdentity::QualifiedModuleValue(_)
+            | PreparedMemberIdentity::RawLexical { .. } | PreparedMemberIdentity::ModuleField { .. }
+            | PreparedMemberIdentity::Enumeration { .. } | PreparedMemberIdentity::Other => None,
         }
+    }
+
+    pub(super) fn semantic_member(&self, ordinal: OccurrenceOrdinal) -> Option<&PreparedMemberIdentity> {
+        let MemberFacts::Prepared(rows) = &self.members else { return None; };
+        rows.get(&ordinal)
     }
 
     pub(super) fn prepared_qualified_callable(
@@ -8910,6 +8922,29 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                         field,
                     })
                 }
+                (Some(CheckedMember::RawPointerField(field)), Some(binding)) => {
+                    Some(PreparedMemberIdentity::RawLexical {
+                        binding: binding.reference_id(resolver.source, resolver.function_span),
+                        field,
+                    })
+                }
+                (Some(member @ (CheckedMember::DirectField(_) | CheckedMember::RawPointerField(_))), None) => {
+                    let (field, raw) = match member {
+                        CheckedMember::DirectField(field) => (field, false),
+                        CheckedMember::RawPointerField(field) => (field, true),
+                        _ => unreachable!(),
+                    };
+                    Some(resolver.declarations.value_token(resolver.source, receiver).map_or(
+                        PreparedMemberIdentity::Other,
+                        |range| PreparedMemberIdentity::ModuleField {
+                            receiver: SourceSpan::new(resolver.source.clone(), range), field, raw,
+                        },
+                    ))
+                }
+                (Some(CheckedMember::Enum { enumeration, tag }), _) => {
+                    self.occurrences[ordinal.0].operation = SemanticOperation::ConstructEnum;
+                    Some(PreparedMemberIdentity::Enumeration { id: enumeration, tag })
+                }
                 (Some(CheckedMember::Module(target)), _) if typed_callable => {
                     let ScalarExpression::Member { name, .. } = expression else { unreachable!() };
                     resolver.declarations.value_token(&target, name)
@@ -8920,7 +8955,6 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     resolver.declarations.value_token(&target, name)
                         .map(|range| PreparedMemberIdentity::QualifiedModuleValue(SourceSpan::new(target, range)))
                 }
-                (Some(_), _) => Some(PreparedMemberIdentity::Other),
                 (None, _) => None,
             };
             if let Some(identity) = identity {
@@ -8967,6 +9001,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                         })
                     }),
                 Some(CheckedMember::Enum { enumeration, tag }) => {
+                    self.occurrences[ordinal.0].operation = SemanticOperation::ConstructEnum;
                     Some(InitializationMember::Enum { enumeration, tag })
                 }
                 None => None,

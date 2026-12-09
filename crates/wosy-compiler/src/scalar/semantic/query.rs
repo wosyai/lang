@@ -21,6 +21,7 @@ pub enum SemanticQuery {
     Storage { root: SemanticExecutionAddress, ordinal: usize },
     Operands { root: SemanticExecutionAddress, parent: SemanticNode },
     Flow(SemanticExecutionAddress),
+    Capture { root: SemanticExecutionAddress, slot: usize },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -76,6 +77,7 @@ pub enum SemanticFact {
     Storage(SemanticStorageFact),
     Operands(Vec<SemanticOperand>),
     Flow(SemanticFlow),
+    Capture(SemanticCaptureFact),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -95,6 +97,13 @@ impl From<SemanticStorage<'_>> for SemanticStorageFact {
             SemanticStorage::Null => Self::Null,
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticCaptureFact {
+    pub owner: SemanticExecutionAddress,
+    pub storage: SemanticStorageFact,
+    pub ty: SemanticType,
 }
 
 /// Version of the portable query/result contract, not a cache version.
@@ -316,6 +325,78 @@ impl<'a> Execution<'a> {
     }
 }
 
+fn capture_fact(
+    prepared: &PreparedScalarProject, root: &SemanticExecutionAddress, slot: usize,
+) -> SemanticLookup<SemanticCaptureFact> {
+    let SemanticExecutionAddress::Closure { root: outer, path } = root else {
+        return SemanticLookup::Absent;
+    };
+    let first = match outer {
+        SemanticLexicalRoot::Callable(template) => SemanticExecutionAddress::Callable(template.clone()),
+        SemanticLexicalRoot::ModuleInitialization(module) => SemanticExecutionAddress::ModuleInitialization(module.clone()),
+    };
+    let mut value = execution(prepared, &first);
+    let mut owners = Vec::with_capacity(path.len());
+    for site in path {
+        let owner = match value {
+            SemanticLookup::Found(owner) => owner,
+            SemanticLookup::Absent => return SemanticLookup::Absent,
+            SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
+            SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+        };
+        value = match &owner {
+            Execution::Body(body) => body.closure(*site),
+            Execution::Initialization(init) => init.closure(*site),
+            Execution::Closure(closure) => closure.closure(*site),
+        }.map(Execution::Closure);
+        owners.push(owner);
+    }
+    let closure = match value {
+        SemanticLookup::Found(Execution::Closure(closure)) => closure,
+        SemanticLookup::Found(_) | SemanticLookup::Absent => return SemanticLookup::Absent,
+        SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
+        SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+    };
+    let Some(capture) = closure.body.semantic_captures().get(slot) else { return SemanticLookup::Absent; };
+    let binding = &capture.identity;
+    if let Some(symbol) = closure.symbols.symbol(&binding.source, binding.declaration_span) {
+        let Some(ty) = closure.symbols.resolved_type(closure.project, &capture.ty) else {
+            return SemanticLookup::Unavailable;
+        };
+        return SemanticLookup::Found(SemanticCaptureFact {
+            owner: SemanticExecutionAddress::ModuleInitialization(symbol.module.clone()),
+            storage: SemanticStorageFact::Module(symbol.clone()),
+            ty,
+        });
+    }
+    for (depth, owner) in owners.iter().enumerate().rev() {
+        let (slot, binders): (_, &[ScalarGenericParameter]) = match owner {
+            Execution::Body(body) if &binding.source == body.provenance => (
+                storage::lexical_slot(body.prepared, binding), &body.prepared.boundary.generics,
+            ),
+            Execution::Closure(parent) => (
+                storage::lexical_slot(parent.body, binding), &parent.body.boundary.generics,
+            ),
+            Execution::Initialization(init) if binding.source == init.region.source => (
+                init.topology.structure.binding_slots.get(&(binding.declaration_span, binding.block_span)).copied().flatten(),
+                &[],
+            ),
+            _ => continue,
+        };
+        let Some(slot) = slot else { continue; };
+        let Some(ty) = closure.symbols.resolve_bound_type(closure.project, &capture.ty, binders) else {
+            return SemanticLookup::Unavailable;
+        };
+        let owner = if depth == 0 { first.clone() } else {
+            SemanticExecutionAddress::Closure { root: outer.clone(), path: path[..depth].to_vec() }
+        };
+        return SemanticLookup::Found(SemanticCaptureFact {
+            owner, storage: SemanticStorageFact::Local(slot), ty,
+        });
+    }
+    SemanticLookup::Unavailable
+}
+
 fn compare_query(
     prepared: &PreparedScalarProject, query: &SemanticQuery,
 ) -> SemanticLookup<SemanticFact> {
@@ -383,6 +464,8 @@ fn compare_query(
                 .map_or(SemanticLookup::Absent, |operands| SemanticLookup::Found(SemanticFact::Operands(operands)))),
         SemanticQuery::Flow(root) => execution(prepared, root)
             .map(|body| SemanticFact::Flow(body.flow())),
+        SemanticQuery::Capture { root, slot } =>
+            capture_fact(prepared, root, *slot).map(SemanticFact::Capture),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.
         SemanticQuery::ModuleInitialization(_) | SemanticQuery::OrdinaryBody(_) =>

@@ -16,7 +16,7 @@ pub enum SemanticStorage<'a> {
     Null,
 }
 
-fn lexical_slot(
+pub(super) fn lexical_slot(
     body: &reference::FunctionCallSites, binding: &ReferenceBindingId,
 ) -> Option<SemanticLocalSlot> {
     body.structure.binding_slots
@@ -66,10 +66,13 @@ pub(super) fn callable<'a>(
             D::Existing(binding) | D::Introduce { binding, .. } => local_or_capture(body, binding, symbols),
         };
     }
-    if let Some((binding, _)) = body.prepared_lexical_member(ordinal) {
-        return local_or_capture(body, binding, symbols);
+    use reference::PreparedMemberIdentity as Member;
+    match body.semantic_member(ordinal)? {
+        Member::Lexical { binding, .. } | Member::RawLexical { binding, .. } =>
+            local_or_capture(body, binding, symbols),
+        Member::ModuleField { receiver, .. } => module(receiver),
+        _ => None,
     }
-    None
 }
 
 pub(super) fn initialization<'a>(

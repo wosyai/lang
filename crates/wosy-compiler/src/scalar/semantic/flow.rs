@@ -15,6 +15,9 @@ pub enum SemanticFlowPoint {
     MaterializeGenerator { occurrence: usize },
     MaterializationFailed { block: usize, item: usize },
     Iterate { generator: usize },
+    /// Resolve a direct target or capture the selected callable value before
+    /// argument evaluation can mutate its binding, place, or field.
+    SelectInvocation { occurrence: usize },
     Terminal,
 }
 
@@ -137,6 +140,21 @@ pub(super) fn graph(
                     });
                     push(Point::Leave(arm), eval, Guard::Next);
                 }
+            }
+            SemanticOperation::InvokeName | SemanticOperation::InvokePlace => {
+                let selected = Point::SelectInvocation { occurrence: ordinal };
+                if let Some(place) = find(Role::IndexedCallablePlace) {
+                    push(begin, Point::Enter(place), Guard::Next);
+                    push(Point::Leave(place), selected, Guard::Next);
+                } else {
+                    push(begin, selected, Guard::Next);
+                }
+                let mut previous = selected;
+                for argument in children.iter().filter(|row| matches!(row.role, Role::CallArgument(_))) {
+                    push(previous, Point::Enter(argument.child), Guard::Next);
+                    previous = Point::Leave(argument.child);
+                }
+                push(previous, eval, Guard::Next);
             }
             SemanticOperation::GenerateArray => {
                 let factory = find(Role::GeneratedArrayFactory).expect("prepared factory");

@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SemanticProjection {
-    Field { owner: SemanticNominalId, name: String, bits: Option<ScalarPackedBits> },
+    Field { owner: SemanticNominalId, name: String, bits: Option<ScalarPackedBits>, raw_receiver: bool },
     Variant { owner: SemanticNominalId, name: String, tag: u32 },
 }
 
@@ -18,7 +18,7 @@ pub(super) fn field(
             name: structure.name.clone(),
             kind: SemanticNominalKind::Struct,
         },
-        name: field.name.clone(), bits: field.packed_bits,
+        name: field.name.clone(), bits: field.packed_bits, raw_receiver: false,
     })
 }
 
@@ -52,21 +52,39 @@ pub(super) fn from_structure(
     variant(index, project, id, *tag)
 }
 
+fn member_field(
+    index: &SemanticModuleIndex, project: &ScalarProject, id: &ScalarStructFieldId, raw: bool,
+) -> Option<SemanticProjection> {
+    let mut resolved = field(index, project, id)?;
+    if let SemanticProjection::Field { raw_receiver, .. } = &mut resolved {
+        *raw_receiver = raw;
+    }
+    Some(resolved)
+}
+
 pub(super) fn callable(
     body: &reference::FunctionCallSites, index: &SemanticModuleIndex,
     project: &ScalarProject, ordinal: usize,
 ) -> Option<SemanticProjection> {
+    use reference::PreparedMemberIdentity as Member;
     let key = reference::OccurrenceOrdinal(ordinal);
-    from_structure(&body.structure, index, project, key)
-        .or_else(|| field(index, project, body.prepared_lexical_member(key)?.1))
+    from_structure(&body.structure, index, project, key).or_else(|| {
+        match body.semantic_member(key)? {
+            Member::Lexical { field, .. } => member_field(index, project, field, false),
+            Member::RawLexical { field, .. } => member_field(index, project, field, true),
+            Member::ModuleField { field, raw, .. } => member_field(index, project, field, *raw),
+            Member::Enumeration { id, tag } => variant(index, project, id, *tag),
+            _ => None,
+        }
+    })
 }
 
 pub(super) fn initialization(init: &SemanticInitialization<'_>, ordinal: usize) -> Option<SemanticProjection> {
     let key = reference::OccurrenceOrdinal(ordinal);
     from_structure(&init.topology.structure, init.symbols, init.project, key).or_else(|| {
         match init.topology.identities.members.get(&key)? {
-            control::InitializationMember::Field { field: id, .. } =>
-                field(init.symbols, init.project, id),
+            control::InitializationMember::Field { field: id, through_raw_pointer, .. } =>
+                member_field(init.symbols, init.project, id, *through_raw_pointer),
             control::InitializationMember::Enum { enumeration, tag } =>
                 variant(init.symbols, init.project, enumeration, *tag),
             _ => None,

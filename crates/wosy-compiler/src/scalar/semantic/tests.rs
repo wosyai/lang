@@ -21,10 +21,29 @@ fn event(event: u64) -> SemanticRevision {
 }
 
 #[test]
+fn callable_members_preserve_enum_and_raw_field_projection() {
+    let from = source("p", "member_kinds");
+    let root = SemanticModuleId::from(&from);
+    let text = "enum Mode { pending; ready; } struct Record { u8 value; } Mode() choose = fn { Mode.ready }; u8(*?Record) read_value = fn(pointer) { unsafe { pointer.value } };";
+    let prepared = prepare(from, text, ScalarTargetLayout::NATIVE64);
+    let choose = SemanticBodyId { module: root.clone(), name: "choose".to_owned() };
+    let read = SemanticBodyId { module: root, name: "read_value".to_owned() };
+    let SemanticLookup::Found(choose) = prepared.semantic_ordinary_body(&choose).result else { panic!("choose"); };
+    let SemanticLookup::Found(read) = prepared.semantic_ordinary_body(&read).result else { panic!("read_value"); };
+    assert!(choose.occurrences().any(|row| matches!(choose.projection(row.ordinal),
+        Some(SemanticProjection::Variant { owner, name, .. })
+            if owner.name == "Mode" && name == "ready")));
+    assert!(read.occurrences().any(|row| matches!(read.projection(row.ordinal),
+        Some(SemanticProjection::Field { raw_receiver: true, owner, name, .. })
+            if owner.name == "Record" && name == "value")
+        && row.storage == Some(SemanticStorage::Local(SemanticLocalSlot::Parameter { position: 0 }))));
+}
+
+#[test]
 fn implicit_callable_field_receiver_is_not_anonymous() {
     let a = source("p", "implicit_receiver");
     let id = SemanticBodyId { module: (&a).into(), name: "f".to_owned() };
-    let text = "struct Handler { u8() invoke; } u8(Handler) f = fn(handler) { handler.invoke() };";
+    let text = "struct Handler { u8(u8) invoke; } u8(Handler) f = fn(handler) { handler.invoke(7) };";
     let prepared = prepare(a, text, ScalarTargetLayout::NATIVE64);
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("f"); };
     let call = body.occurrences().find(|row| row.call_target.is_some()).unwrap();
@@ -34,6 +53,12 @@ fn implicit_callable_field_receiver_is_not_anonymous() {
             field: SemanticProjection::Field { owner, name, .. },
         }, ..
     }) if owner.name == "Handler" && name == "invoke"));
+    let argument = body.occurrences().find(|row| matches!(row.constant, Some(SemanticConstant::Integer(_)))).unwrap();
+    let flow = body.flow();
+    assert!(flow.edges.iter().any(|edge|
+        edge.from == (SemanticFlowPoint::SelectInvocation { occurrence: call.ordinal })
+            && edge.to == SemanticFlowPoint::Enter(SemanticNode::Expression(argument.ordinal))));
+
 }
 
 #[test]
@@ -312,7 +337,13 @@ fn nested_callable_reads_exact_captured_binding_without_ownership_pass() {
     };
     assert_eq!(reads.read(SemanticQuery::Storage { root: root.clone(), ordinal: captured.ordinal }),
         SemanticLookup::Found(SemanticFact::Storage(SemanticStorageFact::Capture { slot: 0 })));
-    assert!(matches!(reads.read(SemanticQuery::Flow(root)), SemanticLookup::Found(SemanticFact::Flow(_))));
+    assert!(matches!(reads.read(SemanticQuery::Flow(root.clone())), SemanticLookup::Found(SemanticFact::Flow(_))));
+    assert_eq!(reads.read(SemanticQuery::Capture { root, slot: 0 }),
+        SemanticLookup::Found(SemanticFact::Capture(SemanticCaptureFact {
+            owner: body.template.clone().unwrap().into(),
+            storage: SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position: 0 }),
+            ty: SemanticType::Primitive(SemanticPrimitive::I32),
+        })));
     assert!(closure.occurrences().any(|row| row.storage == Some(
         SemanticStorage::Local(SemanticLocalSlot::Parameter { position: 0 }))));
 }
