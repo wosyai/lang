@@ -27,15 +27,19 @@ impl Observation {
     /// established from the producer's snapshot lineage. The same ordinal
     /// and equal result bytes are not sufficient evidence.
     pub fn new(read: SemanticReceipt, site: Option<SemanticOccurrenceId>) -> Result<Self, Error> {
-        let is_positional = matches!(
+        // Only explicitly stable addresses may omit an anchor. New
+        // compiler query variants must not become reusable by default.
+        let is_positional = !matches!(
             &read.query,
-            SemanticQuery::Operation { .. }
-                | SemanticQuery::Invocation { .. }
-                | SemanticQuery::Projection { .. }
-                | SemanticQuery::Storage { .. }
-                | SemanticQuery::Operands { .. }
-                | SemanticQuery::Capture { .. }
-                | SemanticQuery::Flow(_)
+            SemanticQuery::ModuleMember { .. }
+                | SemanticQuery::OrdinaryBody(_)
+                | SemanticQuery::ModuleInitialization(_)
+                | SemanticQuery::CallableTemplates(_)
+                | SemanticQuery::InitializationSteps(_)
+                | SemanticQuery::NamespaceTarget { .. }
+                | SemanticQuery::TargetLayout(_)
+                | SemanticQuery::NominalDefinition(_)
+                | SemanticQuery::NominalLayout(_)
         );
         if is_positional && site.is_none() {
             return Err(Error::Invalid("snapshot-relative read has no occurrence anchor"));

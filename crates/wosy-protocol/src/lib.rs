@@ -33,7 +33,7 @@ pub struct GitSource {
 pub enum StructuralElement {
     Token { kind: SyntaxKind, text: String },
     Node { kind: SyntaxKind, children: Vec<Identity> },
-    Annotation { ordinal: u32, payload: String },
+    Annotation { ordinal: u32, path: Vec<u32>, payload: String },
     AnnotationRoot { entries: Vec<Identity> },
 }
 

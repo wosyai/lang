@@ -28,7 +28,7 @@ impl FileStructure {
         if root.kind != SyntaxKind::Root { return Err(invalid("lowered source has no root")); }
         let mut elements = BTreeMap::new();
         let mut annotation_ids = Vec::new();
-        let executable = collect(root, &mut elements, &mut annotation_ids)?;
+        let executable = collect(root, &mut elements, &mut annotation_ids, &mut Vec::new())?;
         let annotations = insert(&mut elements, StructuralElement::AnnotationRoot { entries: annotation_ids })?;
         Ok(Self { executable, annotations, elements })
     }
@@ -58,19 +58,25 @@ fn collect(
     node: &CanonicalCstSnapshotNode,
     elements: &mut BTreeMap<Identity, StructuralElement>,
     annotations: &mut Vec<Identity>,
+    path: &mut Vec<u32>,
 ) -> io::Result<Identity> {
+    if node.kind == SyntaxKind::Error {
+        return Err(invalid("invalid CST cannot enter the executable graph"));
+    }
     let mut children = Vec::new();
     for child in &node.children {
+        path.push(u32::try_from(children.len()).map_err(io::Error::other)?);
         match child {
             CanonicalCstSnapshotElement::Node(n) if n.kind == SyntaxKind::TypedComment =>
-                annotation(elements, annotations, &n.text)?,
+                annotation(elements, annotations, path, &n.text)?,
             CanonicalCstSnapshotElement::Token { kind: SyntaxKind::TypedComment, text } =>
-                annotation(elements, annotations, text)?,
+                annotation(elements, annotations, path, text)?,
             CanonicalCstSnapshotElement::Node(n) =>
-                children.push(collect(n, elements, annotations)?),
+                children.push(collect(n, elements, annotations, path)?),
             CanonicalCstSnapshotElement::Token { kind, text } =>
                 children.push(insert(elements, StructuralElement::Token { kind: *kind, text: text.clone() })?),
         }
+        path.pop();
     }
     insert(elements, StructuralElement::Node { kind: node.kind, children })
 }
@@ -78,10 +84,11 @@ fn collect(
 fn annotation(
     elements: &mut BTreeMap<Identity, StructuralElement>,
     annotations: &mut Vec<Identity>,
+    path: &[u32],
     text: &str,
 ) -> io::Result<()> {
     let ordinal = u32::try_from(annotations.len()).map_err(io::Error::other)?;
-    let id = insert(elements, StructuralElement::Annotation { ordinal, payload: text.to_owned() })?;
+    let id = insert(elements, StructuralElement::Annotation { ordinal, path: path.to_vec(), payload: text.to_owned() })?;
     annotations.push(id);
     Ok(())
 }
@@ -143,8 +150,11 @@ pub fn validated_additions(
             (&external, false)
         };
         match (role, element) {
-            (Role::FileRoot, StructuralElement::Node { kind: SyntaxKind::Root, children }) |
-            (Role::SourceChild, StructuralElement::Node { children, .. }) => {
+            (Role::FileRoot, StructuralElement::Node { kind: SyntaxKind::Root, children }) => {
+                if is_new { pending.extend(children.iter().map(|&child| (child, Role::SourceChild))); }
+            }
+            (Role::SourceChild, StructuralElement::Node { kind: _, children })
+                if !matches!(element, StructuralElement::Node { kind: SyntaxKind::TypedComment | SyntaxKind::Error, .. }) => {
                 if is_new { pending.extend(children.iter().map(|&child| (child, Role::SourceChild))); }
             }
             (Role::SourceChild, StructuralElement::Token { kind, .. }) if *kind != SyntaxKind::TypedComment => {}
@@ -157,6 +167,68 @@ pub fn validated_additions(
     }
     if used.len() != additions.len() { return Err(invalid("unreachable element in delta")); }
     Ok(delta.additions.clone())
+}
+
+/// Reconstitute the selected canonical CST without parsing source bytes.
+pub fn restore_lowered(
+    executable: Identity,
+    annotations: Option<Identity>,
+    mut resolve: impl FnMut(Identity) -> Option<StructuralElement>,
+) -> io::Result<CanonicalCstSnapshotNode> {
+    let mut placements: BTreeMap<Vec<u32>, Vec<String>> = BTreeMap::new();
+    if let Some(root) = annotations {
+        let Some(StructuralElement::AnnotationRoot { entries }) = resolve(root) else {
+            return Err(invalid("annotation root unavailable"));
+        };
+        for (expect, entry) in entries.into_iter().enumerate() {
+            let Some(StructuralElement::Annotation { ordinal, path, payload }) = resolve(entry) else {
+                return Err(invalid("annotation unavailable"));
+            };
+            if ordinal as usize != expect || path.is_empty() {
+                return Err(invalid("annotation ordinal or position is invalid"));
+            }
+            placements.entry(path).or_default().push(payload);
+        }
+    }
+    let root = restore_node(executable, &mut Vec::new(), &mut placements, &mut resolve)?;
+    if root.kind != SyntaxKind::Root || !placements.is_empty() {
+        return Err(invalid("source or annotation root could not be reconstructed"));
+    }
+    Ok(root)
+}
+
+fn restore_node(
+    id: Identity,
+    path: &mut Vec<u32>,
+    annotations: &mut BTreeMap<Vec<u32>, Vec<String>>,
+    resolve: &mut impl FnMut(Identity) -> Option<StructuralElement>,
+) -> io::Result<CanonicalCstSnapshotNode> {
+    let Some(StructuralElement::Node { kind, children }) = resolve(id) else {
+        return Err(invalid("structured CST node missing"));
+    };
+    let count = children.len();
+    let mut result = Vec::new();
+    for (slot, child) in children.into_iter().map(Some).chain(std::iter::once(None)).enumerate() {
+        path.push(u32::try_from(slot).map_err(io::Error::other)?);
+        if let Some(comments) = annotations.remove(path) {
+            result.extend(comments.into_iter().map(|text|
+                CanonicalCstSnapshotElement::Token { kind: SyntaxKind::TypedComment, text }));
+        }
+        if let Some(child) = child {
+            let row = match resolve(child) {
+                Some(StructuralElement::Token { kind, text }) => CanonicalCstSnapshotElement::Token { kind, text },
+                Some(StructuralElement::Node { .. }) =>
+                    CanonicalCstSnapshotElement::Node(restore_node(child, path, annotations, resolve)?),
+                _ => return Err(invalid("CST child unavailable")),
+            };
+            result.push(row);
+        } else {
+            debug_assert_eq!(slot, count);
+        }
+        path.pop();
+    }
+    // Rowan reconstructs node text from token content.
+    Ok(CanonicalCstSnapshotNode { kind, text: String::new(), children: result })
 }
 
 #[cfg(test)]
@@ -181,5 +253,8 @@ mod tests {
         assert_eq!(delta.additions.len(), 2);
         assert_eq!(validated_additions(&delta, Some(before.executable),
             |id| Ok(before.elements.get(&id).cloned())).unwrap().len(), 2);
+        let restored = restore_lowered(after.executable, Some(after.annotations),
+            |id| after.elements.get(&id).cloned()).unwrap();
+        assert_eq!(restored, make("REPLAY after"));
     }
 }
