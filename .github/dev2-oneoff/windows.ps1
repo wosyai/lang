@@ -8,9 +8,9 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Expected GitHub-hosted Windows x64' }
-$exact = 'fda843019e1fd4d25c041b38a98288f4a91d45c1'
+$exact = '25db31fe47ac23b97e5760c06e2dad08e3e25b7d'
 Set-Location (Join-Path $env:GITHUB_WORKSPACE 'exact')
-Write-Host "BEGIN $Phase on GitHub-hosted Windows x64"
+Write-Host "BEGIN $Phase source=$exact on GitHub-hosted Windows x64"
 if ((git rev-parse HEAD) -cne $exact -or (git status --porcelain --untracked-files=all)) { throw 'Git checkout differs from exact source' }
 
 function Run-Native([string]$Program, [string[]]$Arguments) {
@@ -232,7 +232,14 @@ switch ($Phase) {
         }
         Write-Host 'No Python or Python launcher in controlled stock PATH'
         if ($Phase -eq 'smoke-native') {
+            if (Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue) { throw 'Unexpected Git in offline init PATH' }
             Run-Native $wosy @('init')
+            foreach ($required in 'deps/std/wosy.toml','deps/.wosy-pins/std','wosy.lock') {
+                if (!(Test-Path -LiteralPath $required -PathType Leaf)) { throw "Offline init missing $required" }
+            }
+            $shipped = Join-Path $env:GITHUB_WORKSPACE 'exact/stdlib/src/bootstrap.w'
+            if ((Get-FileHash 'deps/std/src/bootstrap.w').Hash -cne (Get-FileHash $shipped).Hash) { throw 'Seed differs from exact checkout' }
+            Run-Native $wosy @('dep','sync')
             Run-Native $wosy @('parse')
         }
         Run-Native $wosy @('build','app','--profile',$profile)
@@ -266,6 +273,7 @@ switch ($Phase) {
         Run-Native $wosy @('init')
         Run-Native $wosy @('dep','add','./git_upstream','--path','packages/lib/wosy.toml')
         $lock = Join-Path $consumer 'wosy.lock'
+        if (!(Test-Path -LiteralPath 'deps/std/src/bootstrap.w' -PathType Leaf) -or (Test-Path -LiteralPath 'deps/lib')) { throw 'dep add changed seeded std or materialized lib prematurely' }
         if (![IO.File]::ReadAllText($lock).Contains($pinned)) { throw 'Git package revision not locked' }
         $lockHash = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
 
@@ -285,22 +293,21 @@ switch ($Phase) {
     'git-https' {
         $origin = 'https://github.com/wosyai/lang.git'
         $package = 'stdlib/wosy.toml'
+        $seed = 'a4250c4e4fb087f96d0bf1ef0acc8268c29ae393'
         $consumer = Join-Path $scratch 'https_consumer'
         $fresh = Join-Path $scratch 'https_recovered'
         [void][IO.Directory]::CreateDirectory($consumer)
         [void][IO.Directory]::CreateDirectory($fresh)
         Set-Location $consumer
         Run-Native $wosy @('init')
-        Run-Native $wosy @('dep','add',$origin,'--path',$package)
         $lock = Join-Path $consumer 'wosy.lock'
         $lockText = [IO.File]::ReadAllText($lock)
         if (!$lockText.Contains($origin) -or !$lockText.Contains('stdlib')) { throw 'Expected HTTPS origin and monorepo package path' }
         $match = [regex]::Match($lockText, 'rev\s*=\s*"([0-9a-f]{40})"')
-        if (!$match.Success) { throw 'Exact HTTPS Git revision not locked' }
+        if (!$match.Success -or $match.Groups[1].Value -cne $seed) { throw 'Exact seeded std revision not locked' }
         $pin = $match.Groups[1].Value
         $selected = Join-Path $consumer 'deps/std/wosy.toml'
         $lockHash = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
-        if (Test-Path -LiteralPath $selected) { throw 'dep add materialized dependency before dep sync' }
         # Verify the manifest independently against the public, immutable Git object
         # named by the exact lock. This is never used as input to the product.
         $rawManifest = Join-Path $scratch 'https-reference-wosy.toml'
@@ -321,9 +328,37 @@ switch ($Phase) {
         if ((Get-FileHash -LiteralPath (Join-Path $fresh 'wosy.lock') -Algorithm SHA256).Hash -cne $lockHash) { throw 'HTTPS sync changed authored lock bytes' }
         if (!(Test-Path -LiteralPath (Join-Path $fresh 'deps/.wosy-pins/std') -PathType Leaf)) { throw 'HTTPS provenance receipt absent' }
         if (Test-Path -LiteralPath (Join-Path $fresh 'deps/std/Cargo.toml')) { throw 'Restore copied the enclosing repository' }
+        Write-Host "PASS HTTPS clean exact restore + repeat from stock pin $pin"
+        $added = Join-Path $scratch 'https_added'
+        [void][IO.Directory]::CreateDirectory($added)
+        Set-Location $added
+        [IO.File]::WriteAllText((Join-Path $added 'wosy.toml'), "[package]`nname = `"https_added`"`n")
+        [IO.File]::WriteAllText((Join-Path $added 'wosy.lock'), "version = 1`n")
+        Run-Native $wosy @('dep','add',$origin,'--path',$package)
+        if (Test-Path -LiteralPath 'deps/std') { throw 'HTTPS dep add published before sync' }
+        Run-Native $wosy @('dep','sync')
         Run-Native $wosy @('dep','update')
-        if (-not (Test-Path -LiteralPath (Join-Path $fresh 'deps/std/wosy.toml') -PathType Leaf)) { throw 'HTTPS update lost the selected package' }
-        Write-Host "PASS HTTPS add + clean exact restore + repeat + update; original pin $pin"
+        if (!(Test-Path -LiteralPath 'deps/std/wosy.toml' -PathType Leaf)) { throw 'HTTPS add/sync/update lost the selected module' }
+        Write-Host 'PASS anonymous HTTPS dep add/sync/update in an authored consumer'
+        Set-Location $consumer
+        Use-Msvc
+        $env:PATH = "$llvmBin;$wasmtimeDir;$env:PATH"
+        $policy = 'deps/std/src/integer_modes.w'
+        $text = [IO.File]::ReadAllText((Join-Path $consumer $policy))
+        $oldWrap = 'core.add_wrapping<u8>(left, right)'
+        $offset = $text.IndexOf($oldWrap, [StringComparison]::Ordinal)
+        if ($offset -lt 0) { throw 'Wrapping policy missing from restored stdlib' }
+        $changed = $text.Substring(0,$offset) + 'core.add_wrapping<u8>(core.add_wrapping<u8>(left, right), 1)' + $text.Substring($offset + $oldWrap.Length)
+        [IO.File]::WriteAllText((Join-Path $consumer $policy), $changed)
+        Run-Native $wosy @('dep','snapshot')
+        Run-Native $wosy @('dep','sync')
+        [IO.File]::WriteAllText((Join-Path $consumer 'src/main.w'), "%%start`nu8 a = 1 +@ 10;`nif (a != 12) { core.system_panic(); };`n%%end`n")
+        foreach ($profile in 'dev','wasm') {
+            Run-Native $wosy @('build','app','--profile',$profile)
+            Run-Native $wosy @('run','app','--profile',$profile)
+        }
+        Write-Host 'PASS patched integer policy used by Native64 and WASI P1'
+        [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "Windows x64 verified source: $exact; stock Native64/WASI P1 offline, HTTPS restore and policy patch passed.`n")
     }
 }
 Write-Host "PASS phase $Phase for $exact"

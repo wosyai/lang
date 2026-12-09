@@ -6,9 +6,13 @@ permissions:
   contents: read
 jobs:
   windows:
-    name: Windows x64 / HTTPS Git and scaffold
+    name: Windows x64 / resolved std and pinned HTTPS
     runs-on: windows-2022
     timeout-minutes: 80
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -16,7 +20,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: fda843019e1fd4d25c041b38a98288f4a91d45c1
+          ref: 25db31fe47ac23b97e5760c06e2dad08e3e25b7d
           path: exact
           persist-credentials: false
       - name: Verify source and hosted runner
@@ -71,7 +75,27 @@ jobs:
         timeout-minutes: 5
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" git-dependency'
-      - name: Anonymous HTTPS monorepo add and pinned restore in a clean consumer
-        timeout-minutes: 8
+      - name: Anonymous HTTPS package lifecycle, exact stock restore and policy patch
+        timeout-minutes: 15
         shell: pwsh
         run: '& "$env:GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/windows.ps1" git-https'
+  macos:
+    name: macOS arm64 / resolved std and pinned HTTPS
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: recipe
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 25db31fe47ac23b97e5760c06e2dad08e3e25b7d
+          path: exact
+          persist-credentials: false
+      - name: Build and qualify exact macOS arm64
+        shell: bash
+        env:
+          WOSY_TEST_SHA: 25db31fe47ac23b97e5760c06e2dad08e3e25b7d
+          WOSY_TEST_CASE: darwin-git
+        run: bash "$GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/macos.sh"

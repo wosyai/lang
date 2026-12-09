@@ -70,15 +70,52 @@ for cmd in sh clang wasm-ld wasmtime as ld; do
     ln -s "$executable" "$scratch/bin/$cmd"
 done
 rm "$scratch/bin/curl"
+regular_path="$PATH"
 cd "$scratch/stock_app"
 export PATH="$scratch/bin"
 ! command -v python
 ! command -v python3
+! command -v git
 wosy="$WOSY_INSTALL_DIR/wosy"
 "$wosy" init
+test -f deps/std/wosy.toml
+test -f deps/.wosy-pins/std
+/usr/bin/cmp "$GITHUB_WORKSPACE/exact/stdlib/src/bootstrap.w" deps/std/src/bootstrap.w
+"$wosy" dep sync
 "$wosy" parse
 for profile in dev wasm; do
     "$wosy" build app --profile "$profile"
     "$wosy" run app --profile "$profile"
     printf 'PASS installed stock `init/parse/build/run` profile=%s on exact %s\n' "$profile" "$WOSY_TEST_SHA"
 done
+
+export PATH="$regular_path"
+grep -F 'a4250c4e4fb087f96d0bf1ef0acc8268c29ae393' wosy.lock
+mkdir "$scratch/https_restore"
+cp wosy.toml wosy.lock "$scratch/https_restore/"
+(
+    cd "$scratch/https_restore"
+    test ! -e deps
+    "$wosy" dep sync
+    "$wosy" dep sync
+    cmp deps/std/src/bootstrap.w "$GITHUB_WORKSPACE/exact/stdlib/src/bootstrap.w"
+    cmp wosy.lock "$scratch/stock_app/wosy.lock"
+    test -f deps/.wosy-pins/std
+)
+printf 'PASS HTTPS restore of the exact stock pin\n'
+policy_source="$scratch/stock_app/deps/std/src/integer_modes.w"
+perl -0pi -e 's/core[.]add_wrapping<u8>[(]left, right[)]/core.add_wrapping<u8>(core.add_wrapping<u8>(left, right), 1)/' "$policy_source"
+"$wosy" dep snapshot
+"$wosy" dep sync
+cat >src/main.w <<'WOSY'
+%%start
+u8 a = 1 +@ 10;
+if (a != 12) { core.system_panic(); };
+%%end
+WOSY
+for profile in dev wasm; do
+    "$wosy" build app --profile "$profile"
+    "$wosy" run app --profile "$profile"
+done
+printf 'PASS patched integer policy used by Native64 and WASI P1\n'
+printf 'macOS arm64 verified source: %s; stock Native64/WASI P1 offline, HTTPS restore and policy patch passed.\n' "$WOSY_TEST_SHA" >> "$GITHUB_STEP_SUMMARY"
