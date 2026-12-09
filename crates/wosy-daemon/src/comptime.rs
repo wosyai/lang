@@ -126,3 +126,53 @@ pub fn accept_results(
     }
     result_root(verified)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wosy_protocol::{ComptimeResult, Identity};
+
+    fn inputs() -> ComptimeInputs {
+        let id = Node::new(NodeKind::Lowered, vec![1], Vec::new()).unwrap().id().unwrap();
+        ComptimeInputs {
+            fragment_ir: id,
+            specialize: [9; 32],
+            consumed_values: id,
+            target_and_profile: id,
+            runner_and_toolchain: id,
+            compile_parameters: id,
+            build_permissions: id,
+            comptime_builder: id,
+            watch_rules: id,
+            matching_files: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn retained_and_fresh_comptime_select_the_same_graph_value() {
+        let preparation = Identity([1; 32]);
+        let fragment = Identity([2; 32]);
+        let inputs = inputs();
+        let key = inputs.key().unwrap();
+        let submitted = ComptimeResult {
+            preparation,
+            fragment,
+            specialization: Identity(inputs.specialize),
+            effective_inputs: Identity(key.0),
+            value: vec![42],
+        };
+        let expectation = |retained| ExpectedInvocation {
+            fragment,
+            inputs: inputs.clone(),
+            retained,
+        };
+        let (cold, _) = accept_results(preparation, vec![expectation(None)], vec![submitted.clone()]).unwrap();
+        let (warm, _) = accept_results(preparation, vec![expectation(Some(ComptimeValue {
+            evaluated_key: key, value: vec![42],
+        }))], vec![]).unwrap();
+        assert_eq!(cold.id().unwrap(), warm.id().unwrap());
+        let wrong_context = ComptimeResult { effective_inputs: Identity([3; 32]), ..submitted };
+        assert!(accept_results(preparation, vec![expectation(None)], vec![wrong_context]).is_err());
+        assert!(accept_results(preparation, vec![expectation(None)], vec![]).is_err());
+    }
+}
