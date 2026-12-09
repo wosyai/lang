@@ -6,7 +6,7 @@ use super::{
     IN, INTERN, NODE, OUT, ROOT,
 };
 use super::jobs::{priority_key, Job, JobStatus, JOB};
-use super::retention::{Lease, LEASE, PIN};
+use super::retention::{CasStore, Lease, LEASE, PIN};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use surrealkv::{Durability, LSMIterator, Mode, Transaction};
 
@@ -124,6 +124,29 @@ impl GraphStore {
         }
         Ok(Collection::Swept { roots_evicted: root_keys.len(), nodes_reclaimed: order.len() })
     }
+    /// Call after graph collection. All still present graph nodes with blob
+    /// edges and all uploads retain their bytes. Unknown directory entries
+    /// and incomplete uploads are not candidates.
+    pub async fn collect_cas(
+        &self, cas: &CasStore, max_blob_marks: usize,
+    ) -> Result<Option<usize>, Error> {
+        let _exclusive = self.publication.write().await;
+        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+        let mut it = tx.range(vec![NODE], vec![NODE + 1])?;
+        let mut reachable = BTreeSet::new();
+        it.seek_first()?;
+        while it.valid() {
+            let bytes = it.value()?;
+            let id = NodeId(it.key().user_key().get(1..).and_then(|bytes| bytes.try_into().ok())
+                .ok_or(Error::Invalid("bad node index during CAS marking"))?);
+            if super::wire::hash(&bytes) != id { return Err(Error::Invalid("CAS mark encountered corrupt graph value")); }
+            reachable.extend(super::wire::decode(&bytes)?.blobs);
+            if reachable.len() > max_blob_marks { return Ok(None); }
+            it.next()?;
+        }
+        Ok(Some(cas.sweep(&reachable)?))
+    }
+
 }
 
 fn namespace(tx: &Transaction, tag: u8, capacity: usize) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>, Error> {

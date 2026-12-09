@@ -20,7 +20,7 @@ pub use impact::Affected;
 pub use forest::{SourceForest, SourceForestDelta};
 pub use collect::Collection;
 pub use jobs::{JobClaim, JobId, JobPhase, JobPriority, JobRequest, JobStatus};
-pub use retention::{BlobId, CasStore, LeaseId, LeaseGrant, Retainer};
+pub use retention::{BlobId, CasStore, UploadedBlob, LeaseId, LeaseGrant, Retainer};
 
 const FORMAT: u32 = 1;
 const NODE: u8 = 1;

@@ -1,6 +1,6 @@
 use super::{load, read_root, Error, GraphStore, SnapshotId};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
+use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path, PathBuf}, sync::{Mutex, atomic::{AtomicU64, Ordering}}};
 use surrealkv::{Durability, LSMIterator, Mode, Transaction};
 
 pub(super) const LEASE: u8 = 8;
@@ -40,12 +40,34 @@ pub(super) struct Lease {
 
 pub struct CasStore {
     directory: PathBuf,
+    uploads: Mutex<BTreeMap<BlobId, usize>>,
+}
+
+/// Retains CAS bytes between import and publication, including while a
+/// scheduler blocks on another phase.
+pub struct UploadedBlob<'a> {
+    cas: &'a CasStore,
+    id: BlobId,
+}
+
+impl UploadedBlob<'_> {
+    pub fn id(&self) -> BlobId { self.id }
+}
+
+impl Drop for UploadedBlob<'_> {
+    fn drop(&mut self) {
+        let mut uploads = self.cas.uploads.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(active) = uploads.get_mut(&self.id) {
+            *active -= 1;
+            if *active == 0 { uploads.remove(&self.id); }
+        }
+    }
 }
 
 impl CasStore {
     pub fn open(path: &Path) -> io::Result<Self> {
         fs::create_dir_all(path)?;
-        Ok(Self { directory: path.to_path_buf() })
+        Ok(Self { directory: path.to_path_buf(), uploads: Mutex::new(BTreeMap::new()) })
     }
 
     fn path(&self, id: BlobId) -> PathBuf {
@@ -54,12 +76,12 @@ impl CasStore {
 
     /// Stage privately in the destination directory, then install atomically
     /// without replacing an equal, already published blob.
-    pub fn import(&self, mut source: impl Read) -> Result<BlobId, Error> {
+    pub fn import(&self, mut source: impl Read) -> Result<UploadedBlob<'_>, Error> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let seq = SERIAL.fetch_add(1, Ordering::Relaxed);
         let temp = self.directory.join(format!(".incoming-{}-{seq}", std::process::id()));
         let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        let result = (|| -> io::Result<BlobId> {
+        let result = (|| -> io::Result<UploadedBlob<'_>> {
             let mut hash = blake3::Hasher::new();
             let mut buf = [0u8; 64 * 1024];
             loop {
@@ -70,12 +92,14 @@ impl CasStore {
             }
             file.flush()?;
             let id = BlobId(*hash.finalize().as_bytes());
+            let mut uploads = self.uploads.lock().map_err(|_| io::Error::other("CAS retention lock poisoned"))?;
             match fs::hard_link(&temp, self.path(id)) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => self.verify(id, false)?,
                 Err(err) => return Err(err),
             }
-            Ok(id)
+            *uploads.entry(id).or_default() += 1;
+            Ok(UploadedBlob { cas: self, id })
         })();
         drop(file);
         let removed = fs::remove_file(&temp);
@@ -83,6 +107,26 @@ impl CasStore {
             Ok(id) => { removed?; Ok(id) }
             Err(err) => Err(err.into()),
         }
+    }
+
+    pub fn verify_blob(&self, id: BlobId) -> io::Result<()> { self.verify(id, false) }
+
+    pub(super) fn sweep(&self, reachable: &BTreeSet<BlobId>) -> io::Result<usize> {
+        let uploads = self.uploads.lock().map_err(|_| io::Error::other("CAS retention lock poisoned"))?;
+        let mut removed = 0;
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue; };
+            let Ok(hash) = blake3::Hash::from_hex(name) else { continue; };
+            if hash.to_hex().as_str() != name || !entry.file_type()?.is_file() { continue; }
+            let id = BlobId(*hash.as_bytes());
+            if !reachable.contains(&id) && !uploads.contains_key(&id) {
+                fs::remove_file(entry.path())?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     fn verify(&self, id: BlobId, sync: bool) -> io::Result<()> {
