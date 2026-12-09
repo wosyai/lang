@@ -28,6 +28,14 @@ CREATE TABLE IF NOT EXISTS incremental_branch_root_v1 (
     branch TEXT PRIMARY KEY,
     root BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS incremental_file_base_v1 (
+    workspace TEXT NOT NULL,
+    package BLOB NOT NULL,
+    path TEXT NOT NULL,
+    executable BLOB NOT NULL,
+    annotations BLOB NOT NULL,
+    PRIMARY KEY (workspace, package, path)
+);
 CREATE TABLE IF NOT EXISTS incremental_explicit_pin_v1 (
     name TEXT PRIMARY KEY,
     root BLOB NOT NULL
@@ -90,6 +98,14 @@ impl std::error::Error for Error {}
 pub struct PendingUpload {
     pub id: Identity,
     pub manifest: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileRoots {
+    pub package: Identity,
+    pub path: String,
+    pub executable: Identity,
+    pub annotations: Identity,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -160,6 +176,52 @@ impl ClientState {
             ],
         )?;
         Ok(count == 1)
+    }
+
+    /// The file roots are exactly what the daemon accepted. An older response
+    /// must not update any file base, even on unchanged source bytes.
+    pub fn acknowledge_files(
+        &mut self, worktree: &str, revision: &Revision, root: Identity,
+        edited_files: &[FileRoots], removed: &[(Identity, String)],
+    ) -> Result<bool, Error> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = tx.execute(
+            "UPDATE incremental_worktree_v1 SET daemon_root=?1,delta_base=?1 WHERE name=?2
+             AND lineage=?3 AND event=?4 AND input=?5 AND executable=?6 AND annotations=?7",
+            params![
+                &root, worktree, &revision.lineage, revision.event, &revision.roots.input,
+                &revision.roots.executable, &revision.roots.annotations
+            ],
+        )?;
+        if count != 1 { return Ok(false); }
+        for (package, path) in removed {
+            tx.execute(
+                "DELETE FROM incremental_file_base_v1 WHERE workspace=?1 AND package=?2 AND path=?3",
+                params![worktree, package, path],
+            )?;
+        }
+        for file in edited_files {
+            tx.execute(
+                "INSERT INTO incremental_file_base_v1 (workspace,package,path,executable,annotations)
+                 VALUES(?1,?2,?3,?4,?5) ON CONFLICT(workspace,package,path) DO UPDATE SET
+                 executable=excluded.executable,annotations=excluded.annotations",
+                params![worktree, &file.package, &file.path, &file.executable, &file.annotations],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn accepted_files(&self, worktree: &str, delta_base: Identity) -> Result<Vec<FileRoots>, Error> {
+        let mut stmt = self.db.prepare(
+            "SELECT f.package,f.path,f.executable,f.annotations FROM incremental_file_base_v1 f
+             JOIN incremental_worktree_v1 w ON w.name=f.workspace
+             WHERE f.workspace=?1 AND w.delta_base=?2 ORDER BY f.package,f.path",
+        )?;
+        let rows = stmt.query_map(params![worktree, &delta_base], |row| Ok(FileRoots {
+            package: row.get(0)?, path: row.get(1)?, executable: row.get(2)?, annotations: row.get(3)?,
+        }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The daemon has lost an eventual publication after recovery. Resubmit

@@ -33,6 +33,29 @@ impl FileStructure {
         Ok(Self { executable, annotations, elements })
     }
 
+    pub fn from_cached_roots(
+        executable: Identity,
+        annotations: Identity,
+        mut get: impl FnMut(Identity) -> io::Result<Option<StructuralElement>>,
+    ) -> io::Result<Self> {
+        let mut elements = BTreeMap::new();
+        let mut pending = vec![executable, annotations];
+        while let Some(id) = pending.pop() {
+            if elements.contains_key(&id) { continue; }
+            let node = get(id)?.ok_or_else(|| invalid("local CST base element unavailable"))?;
+            if identity(&node).map_err(io::Error::other)? != id {
+                return Err(invalid("local CST base element hash mismatch"));
+            }
+            match &node {
+                StructuralElement::Node { children, .. } => pending.extend(children.iter().copied()),
+                StructuralElement::AnnotationRoot { entries } => pending.extend(entries.iter().copied()),
+                _ => {},
+            }
+            elements.insert(id, node);
+        }
+        Ok(Self { executable, annotations, elements })
+    }
+
     pub fn delta(
         &self,
         package: Identity,
