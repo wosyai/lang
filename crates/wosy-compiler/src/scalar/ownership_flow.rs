@@ -2,7 +2,7 @@
 //! This module does not validate the language or issue a Build verdict.
 
 use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point, PrecisionStats};
-use super::ownership_prepare::{self, AccessIntent, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace};
+use super::ownership_prepare::{self, AccessIntent, CallOccurrence, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace};
 use super::{
     ScalarReferenceMutability, SemanticBindingStep, SemanticBindingValue, SemanticCaptureFact,
     SemanticExecutionAddress, SemanticFact, SemanticLocalSlot,
@@ -39,6 +39,23 @@ pub(super) struct IncomingLoan {
     pub(super) source: IncomingSource,
 }
 
+/// A returned-reference port of the actually selected invocation. This
+/// does not allocate or release anything and provides no authority until
+/// the callee's contract has been substituted in the caller context.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CallLoan {
+    pub(super) loan: Loan,
+    pub(super) output: usize,
+    pub(super) invocation: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DeferredInvocation {
+    pub(super) invocation: CallOccurrence,
+    pub(super) point: Point,
+    pub(super) arguments: BTreeMap<usize, Origin>,
+}
+
 /// These rows describe local flow. Interprocedural effects and memory
 /// materialization remain separate inputs, not guessed from a local shape.
 pub(super) struct LocalOriginFacts {
@@ -47,6 +64,8 @@ pub(super) struct LocalOriginFacts {
     pub(super) points: HashMap<SemanticFlowPoint, Point>,
     pub(super) sites: Vec<BorrowSite>,
     pub(super) incoming_loans: Vec<IncomingLoan>,
+    pub(super) call_loans: Vec<CallLoan>,
+    pub(super) calls: Vec<DeferredInvocation>,
     pub(super) checked_returns: Vec<(usize, Point, Origin)>,
 }
 
@@ -255,6 +274,44 @@ pub(super) fn lower_local_origins(
         }
     }
 
+    let mut call_loans = Vec::new();
+    let mut calls = Vec::new();
+    for call in &access.calls {
+        let Flow::Execute(SemanticNode::Expression(occurrence)) = call.execution else {
+            return Err(LoweringError::InvalidPoint);
+        };
+        let invocation = calls.len();
+        let mut arguments = BTreeMap::new();
+        for &(position, operand) in &call.arguments {
+            let Some(ty) = call.call.signature.inputs.get(position) else {
+                return Err(LoweringError::InvalidPoint);
+            };
+            if !matches!(ty, SemanticType::CheckedReference { .. }) {
+                continue;
+            }
+            let SemanticNode::Expression(argument) = operand else {
+                return Err(LoweringError::InvalidPoint);
+            };
+            let origin = lower.value(argument, 0);
+            arguments.insert(position, origin);
+            lower.uses.insert((call.execution, origin));
+        }
+        calls.push(DeferredInvocation { invocation: call.clone(), point: points[&call.execution], arguments });
+        // Represent the selected call's checked outputs as unresolved ports,
+        // not local issuances that would authorize a use or an escape.
+        for (output, ty) in call.call.signature.outputs.iter().enumerate() {
+            if !matches!(ty, SemanticType::CheckedReference { .. }) {
+                continue;
+            }
+            let loan = Loan(sites.len() + call_loans.len());
+            let key = OriginKey::Value { occurrence, output };
+            let origin = lower.origin(key.clone());
+            lower.assignment(call.execution, key, vec![])?;
+            lower.effects.entry(call.execution).or_default().issues.push(Issuance { origin, loan });
+            call_loans.push(CallLoan { loan, output, invocation });
+        }
+    }
+
     let mut incoming_loans = BTreeMap::new();
     for point in ordered_points {
         let Flow::Execute(SemanticNode::Expression(ordinal)) = point else { continue; };
@@ -267,7 +324,7 @@ pub(super) fn lower_local_origins(
         }
         let destination = OriginKey::Value { occurrence: ordinal, output: 0 };
         match tag {
-            SemanticOperation::CheckedAddress(_) => (),
+            SemanticOperation::CheckedAddress(_) | SemanticOperation::InvokeName | SemanticOperation::InvokePlace => (),
             SemanticOperation::SelectValue | SemanticOperation::Block | SemanticOperation::Match =>
                 merge_reference_output(session, root, &access.flow, &incoming, &mut lower, ordinal)?,
             SemanticOperation::ReadName => {
@@ -295,7 +352,7 @@ pub(super) fn lower_local_origins(
                             _ => None,
                         };
                         if let Some(provenance) = external {
-                            let loan = Loan(sites.len() + incoming_loans.len());
+                            let loan = Loan(sites.len() + call_loans.len() + incoming_loans.len());
                             incoming_loans.insert(source, IncomingLoan { loan, origin: source, source: provenance });
                         }
                     }
@@ -386,7 +443,7 @@ pub(super) fn lower_local_origins(
     };
     let mut incoming_loans = incoming_loans.into_values().collect::<Vec<_>>();
     incoming_loans.sort_unstable_by_key(|port| port.loan);
-    Ok(LocalOriginFacts { graph, keys: lower.keys, points, sites, incoming_loans, checked_returns })
+    Ok(LocalOriginFacts { graph, keys: lower.keys, points, sites, incoming_loans, call_loans, calls, checked_returns })
 }
 
 /// Possible provenance for a returned reference. This does not establish
@@ -533,6 +590,24 @@ i32() inspect = fn {
         assert_eq!(materialization.failure.guard, SemanticFlowGuard::Materialized { success: false });
         assert_ne!(materialization.success.to, materialization.failure.to);
         assert_eq!(materialization.success.from, materialization.failure.from);
+    }
+
+    #[test]
+    fn checked_output_records_the_exact_invocation_pending_contract_substitution() {
+        let (prepared, root) = prepare(r#"
+*u8(*u8) carry = fn(value) { value };
+*u8(*u8) inspect = fn(input) { carry(input) };
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared call result");
+        let [call] = facts.call_loans.as_slice() else { panic!("one result port expected"); };
+        assert!(facts.sites.is_empty());
+        assert_eq!(call.output, 0);
+        let invocation = &facts.calls[call.invocation];
+        assert_eq!(invocation.arguments.len(), 1);
+        assert!(matches!(&invocation.invocation.call.target,
+            super::super::SemanticInvocationTarget::Instance(id) if id.template.function.name == "carry"));
+        assert_eq!(returned_loan_candidates(&facts), BTreeMap::from([(0, vec![call.loan])]));
     }
 
     #[test]
