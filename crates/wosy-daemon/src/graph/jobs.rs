@@ -1,6 +1,7 @@
 use super::{key, read_root, Error, GraphStore, NodeId, SnapshotId, NODE};
 use serde::{Deserialize, Serialize};
-use surrealkv::{Durability, Mode};
+use surrealkv::{Durability, LSMIterator, Mode};
+use std::collections::BTreeSet;
 
 pub(super) const JOB: u8 = 7;
 
@@ -148,6 +149,49 @@ impl GraphStore {
             }
             Ok(true)
         }).await
+    }
+
+    /// Host startup reconciles attempts from the old process against current
+    /// retention. Old worker-event leases never authorize finishing in a new
+    /// process, even when their original wall-clock expiry was in the future.
+    pub async fn recover_jobs(
+        &self, retained_roots: &BTreeSet<SnapshotId>,
+    ) -> Result<usize, Error> {
+        let ids = {
+            let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+            let mut iter = tx.range(vec![JOB], vec![JOB + 1])?;
+            let mut ids = Vec::new();
+            iter.seek_first()?;
+            while iter.valid() {
+                let key = iter.key().user_key();
+                ids.push(JobId(key.get(1..).and_then(|value| value.try_into().ok())
+                    .ok_or(Error::Invalid("invalid recovered job key"))?));
+                iter.next()?;
+            }
+            ids
+        };
+        let mut changed = 0;
+        for id in ids {
+            if self.change_job(id, |job, tx| {
+                let old = job.consumers.clone();
+                let old_status = job.status;
+                let mut consumers = Vec::new();
+                for &root in &job.consumers {
+                    if retained_roots.contains(&root) && read_root(tx, root)?.is_some() {
+                        consumers.push(root);
+                    }
+                }
+                job.consumers = consumers;
+                job.status = match job.status {
+                    JobStatus::Complete(result) if tx.get(key(NODE, result))?.is_some() =>
+                        JobStatus::Complete(result),
+                    _ if job.consumers.is_empty() => JobStatus::Cancelled,
+                    _ => JobStatus::Queued,
+                };
+                Ok(old_status != job.status || old != job.consumers)
+            }).await? { changed += 1; }
+        }
+        Ok(changed)
     }
 
     async fn change_job(

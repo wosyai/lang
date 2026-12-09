@@ -40,12 +40,16 @@ impl GraphStore {
             else { metadata.push(key); }
         }
         let mut retained_jobs = Vec::new();
-        for (key, bytes) in jobs {
-            let job: Job = serde_json::from_slice(&bytes)?;
-            if matches!(job.status, JobStatus::Running(claim) if claim.expires_unix_millis > now_unix_millis) {
-                roots.extend(job.consumers.iter().map(|root| root.0));
-                retained_jobs.extend(job.request.inputs);
-            } else if job.consumers.iter().any(|root| roots.contains(&root.0)) {
+        let jobs = jobs.into_iter().map(|(key, bytes)| {
+            Ok((key, serde_json::from_slice::<Job>(&bytes)?))
+        }).collect::<Result<Vec<_>, Error>>()?;
+        let live = |job: &Job| matches!(job.status,
+            JobStatus::Running(claim) if claim.expires_unix_millis > now_unix_millis);
+        for (_, job) in &jobs {
+            if live(job) { roots.extend(job.consumers.iter().map(|root| root.0)); }
+        }
+        for (key, job) in jobs {
+            if live(&job) || job.consumers.iter().any(|root| roots.contains(&root.0)) {
                 retained_jobs.extend(job.request.inputs);
                 if let JobStatus::Complete(node) = job.status { retained_jobs.push(node); }
             } else {
