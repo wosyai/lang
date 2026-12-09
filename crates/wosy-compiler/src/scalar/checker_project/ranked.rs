@@ -391,6 +391,111 @@ pub(super) fn verify_capped_wide<'a>(
     captured.ok_or(ProjectCheck::Unsupported)
 }
 
+/// An exact ordinary prefix starts outside a declared proof's where
+/// region. It may return on its own or reach a new applicable invocation.
+/// No proof claim is used before that actual entry.
+pub(super) struct BinaryOrdinaryPrefix {
+    pub(super) value: BigInt,
+    pub(super) steps: Vec<failure_search::PathStep>,
+    pub(super) applicable: Option<Vec<BigInt>>,
+}
+
+pub(super) fn binary_ordinary_prefix(
+    body: &FunctionCallSites, target: PreparedCallable, source: &SourceIdentity,
+    args: &[&BigInt], recipe: &BinaryRankedValue, work: &mut usize,
+) -> Result<BinaryOrdinaryPrefix, ProjectCheck> {
+    if recipe.target != target || args.len()!=2 || body.boundary.parameters.len()!=2
+        || !body.checker_pure_calling_frame() || body.contextual_formal().is_some()
+        || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
+        || !body.assignments.is_empty() || !body.allocation_length_calls.is_empty()
+        || !body.structure.checker_directives.is_empty()
+        || body.structure.blocks.iter().any(|block| block.unsafe_context)
+    { return Err(ProjectCheck::Unsupported); }
+    let [result]=body.boundary.results.as_slice() else { return Err(ProjectCheck::Unsupported); };
+    let ids=body.boundary.checker_parameter_bindings.as_deref().ok_or(ProjectCheck::Unsupported)?;
+    if ids.len()!=2 || !is_integer_type(&result.ty) { return Err(ProjectCheck::Unsupported); }
+    let mut tuple=args.iter().map(|value|(*value).clone()).collect::<Vec<_>>();
+    if !tuple.iter().zip(&body.boundary.parameters).all(|(value,formal)|integer_literal_fits_type(value,&formal.ty))
+    { return Err(ProjectCheck::Unsupported); }
+    let structure=&body.structure;
+    let at=|site:OccurrenceOrdinal| body.occurrences.get(site.0).map(|slot|
+        wosy_syntax::SourceSpan::new(source.clone(),slot.span)).ok_or(ProjectCheck::Unsupported);
+    let literal=|site:OccurrenceOrdinal| structure.prepared_range_literals.get(&site)
+        .or_else(||structure.checker_integer_literals.get(&site));
+    let mut steps=Vec::new();
+    let mut pending=Vec::new();
+    let mut seen=HashSet::new();
+    let (value, applicable)=loop {
+        charge(work,tuple.len().saturating_add(1))?;
+        let arguments=tuple.iter().collect::<Vec<_>>();
+        if recipe.admits(target,&arguments) { break (recipe.value.clone(),Some(tuple)); }
+        if !seen.insert(tuple.clone()) { return Err(ProjectCheck::Unsupported); }
+        let mut block=structure.root;
+        loop {
+            charge(work,1)?;
+            let output=ranked_output_at(body,block,&result.ty).ok_or(ProjectCheck::Unsupported)?;
+            if let Some(ConditionalRegion::Value { condition,then_block,else_block,.. })=body.conditionals.get(&output) {
+                let guard=structure.checker_branches.get(condition).ok_or(ProjectCheck::Unsupported)?;
+                let taken=match guard {
+                    CheckerPredicate::Boolean(value)=>*value,
+                    CheckerPredicate::Integer(guard)=>{
+                        let slot=ids.iter().position(|binding|binding==&guard.binding).ok_or(ProjectCheck::Unsupported)?;
+                        if body.boundary.parameters[slot].ty!=guard.ty { return Err(ProjectCheck::Unsupported); }
+                        let relation=IntegerRelation::from_operator(&guard.operator).ok_or(ProjectCheck::Unsupported)?;
+                        relation.accepts(tuple[slot].cmp(&guard.bound))
+                    }
+                    _=>return Err(ProjectCheck::Unsupported),
+                };
+                steps.push(failure_search::PathStep::Branch{condition:at(*condition)?,accepted:taken});
+                block=if taken{*then_block}else{*else_block};
+                continue;
+            }
+            if let Some(value)=literal(output) {
+                if !integer_literal_fits_type(value,&result.ty) { return Err(ProjectCheck::Unsupported); }
+                steps.push(failure_search::PathStep::Output(at(output)?));
+                for site in pending.into_iter().rev() { steps.push(failure_search::PathStep::Return(site)); }
+                return Ok(BinaryOrdinaryPrefix {value:value.clone(),steps,applicable:None});
+            }
+            let signature=body.checked_call_signatures.get(&output).ok_or(ProjectCheck::Unsupported)?;
+            if structure.checker_direct_targets.get(&output)!=Some(&target)
+                || !body.self_tail_candidates.contains(&output)
+                || !signature.parameters.iter().eq(body.boundary.parameters.iter().map(|formal|&formal.ty))
+                || !matches!(signature.outputs.outputs.as_slice(),[returned] if returned.ty==result.ty)
+            { return Err(ProjectCheck::Unsupported); }
+            let mut next=Vec::new();
+            for (slot,ty) in signature.parameters.iter().enumerate() {
+                charge(work,1)?;
+                let OccurrenceNode::Expression(site)=structure.edges.get(&(
+                    OccurrenceParent::Expression(output),OccurrenceEdge::CallArgument(slot),
+                )).ok_or(ProjectCheck::Unsupported)? else { return Err(ProjectCheck::Unsupported); };
+                let own_formal=|at|matches!(body.prepared_plain_name(at),
+                    Some(PlainNameIdentity::Lexical(binding)) if binding==&ids[slot]);
+                if structure.checked_types.expressions.get(site)!=Some(ty) { return Err(ProjectCheck::Unsupported); }
+                let value=if let Some(value)=literal(*site) { value.clone() }
+                    else if own_formal(*site) {tuple[slot].clone()}
+                    else {
+                        let (left,op,right)=structure.prepared_range_binary.get(site)
+                            .or_else(||structure.prepared_machine_integer_binary.get(site)).ok_or(ProjectCheck::Unsupported)?;
+                        if !own_formal(*left) || [left,right].iter().any(|at| structure.checked_types.expressions.get(*at)!=Some(ty))
+                        { return Err(ProjectCheck::Unsupported); }
+                        let magnitude=literal(*right).ok_or(ProjectCheck::Unsupported)?;
+                        match op { BinaryOperator::Add=>&tuple[slot]+magnitude,
+                            BinaryOperator::Subtract=>&tuple[slot]-magnitude, _=>return Err(ProjectCheck::Unsupported) }
+                    };
+                if !integer_literal_fits_type(&value,ty) { return Err(ProjectCheck::Unsupported); }
+                next.push(value);
+            }
+            let site=at(output)?;
+            steps.push(failure_search::PathStep::Call(site.clone()));
+            pending.push(site);
+            tuple=next;
+            break;
+        }
+    };
+    for site in pending.into_iter().rev() { steps.push(failure_search::PathStep::Return(site)); }
+    Ok(BinaryOrdinaryPrefix{value,steps,applicable})
+}
+
 pub(super) fn verify<'a>(
     plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>,
 ) -> Result<RankedInductionOutcome<'a>, ProjectCheck> {

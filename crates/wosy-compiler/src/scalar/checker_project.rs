@@ -6453,7 +6453,7 @@ enum PreparedExactChild<'a> {
         target:PreparedCallable,
         parameters:Vec<ScalarType>,
         arguments:Vec<BigInt>,
-        value:BigInt,
+        result:ranked::BinaryOrdinaryPrefix,
     },
     #[cfg(feature = "internal-checker")]
     ClosedOrdinaryRank {
@@ -8225,7 +8225,8 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                     let mut child = match self.prepare_exact_child::<NAMED>(frame, ancestors, call, active_collection, routed_unit)? {
                         PreparedExactChild::Enter(child) => child,
                         #[cfg(feature = "internal-checker")]
-                        PreparedExactChild::VerifiedNestedRank {target,parameters,arguments,value} => {
+                        PreparedExactChild::VerifiedNestedRank {target,parameters,arguments,result} => {
+                            let ranked::BinaryOrdinaryPrefix {value,steps,applicable}=result;
                             let ordered=active_collection.ok_or(ProjectCheck::Unsupported)?;
                             let effects=ordered.failures.borrow();
                             let span=frame.body.occurrences.get(call.occurrence().0)
@@ -8235,6 +8236,12 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                             let body=self.calls.function_body(target.0,target.1,None).ok_or(ProjectCheck::Unsupported)?;
                             trace.charge_proof_frame(body).ok_or(ProjectCheck::Unsupported)?;
                             trace.append(failure_search::PathStep::Call(site.clone())).ok_or(ProjectCheck::Unsupported)?;
+                            for step in steps { trace.append(step).ok_or(ProjectCheck::Unsupported)?; }
+                            let index=trace.ranked_observations.len();
+                            let recipe=trace.binary_ranked_value.as_mut().ok_or(ProjectCheck::Unsupported)?;
+                            if recipe.nested_applicability.insert(index,applicable).is_some() {
+                                return Err(ProjectCheck::Unsupported);
+                            }
                             trace.ranked_observations.push(failure_search::StartupProofObservation {
                                 target,site:site.clone(),directive_position:effects.records.len(),
                                 parameters,arguments,returned:value.clone(),
@@ -8977,7 +8984,7 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
                 let span=caller.occurrences.get(call.0)?.span;
                 let trace=trace.borrow();
                 let recipe=trace.binary_ranked_value.as_ref()?;
-                (recipe.target==target && recipe.nested_edges.contains(&span)).then(||recipe.value.clone())
+                (recipe.target==target && recipe.nested_edges.contains(&span)).then_some(())
             })
         } else {None};
         #[cfg(feature = "internal-checker")]
@@ -9188,14 +9195,16 @@ impl<'project, Observer: ActualIntegerObserver, const ACTUAL_STARTUP: bool> Chec
             _ => return Err(ProjectCheck::Unsupported),
         } };
         #[cfg(feature = "internal-checker")]
-        if let Some(value)=verified_nested_rank {
+        if verified_nested_rank.is_some() {
             let trace=collection.and_then(|ordered|ordered.failures.borrow().startup_search.clone())
                 .ok_or(ProjectCheck::Unsupported)?;
-            let accepts=trace.borrow().binary_ranked_value.as_ref()
-                .is_some_and(|recipe|recipe.admits(target,exact));
-            if !accepts || !integer_literal_fits_type(&value,expected) {return Err(ProjectCheck::Unsupported);}
+            let mut work=0;
+            let result=ranked::binary_ordinary_prefix(body,target,&owner.source,exact,
+                trace.borrow().binary_ranked_value.as_ref().ok_or(ProjectCheck::Unsupported)?,&mut work)?;
+            trace.borrow_mut().charge_formal_replay(1,work).ok_or(ProjectCheck::Unsupported)?;
+            if !integer_literal_fits_type(&result.value,expected) {return Err(ProjectCheck::Unsupported);}
             return Ok(PreparedExactChild::VerifiedNestedRank {
-                target,parameters:signature.parameters.clone(),arguments:exact.iter().map(|value|(*value).clone()).collect(),value,
+                target,parameters:signature.parameters.clone(),arguments:exact.iter().map(|value|(*value).clone()).collect(),result,
             });
         }
         #[cfg(feature = "internal-checker")]
@@ -22754,7 +22763,8 @@ fn run_private_named_after_startup_in_mode(
             let domain=verified.where_guard.integer_rectangle(plan.typed.body,&mut work)
                 .ok_or(ProjectCheck::Unsupported)?;
             let recipe=BinaryRankedValue {target:plan.target, domain, value:verified.value.clone(),
-                nested_edges:nested_rank_edges.iter().map(|&(_,_,span)|span).collect(),all_authored};
+                nested_edges:nested_rank_edges.iter().map(|&(_,_,span)|span).collect(),all_authored,
+                nested_applicability:HashMap::new()};
             (Some(verified),None,Some(recipe))
         } else { (Some(prepare_capped_ranked_receipts(plan)?), None, None) }
     } else { (None, None, None) };
@@ -22918,6 +22928,9 @@ struct BinaryRankedValue {
     domain: Vec<IntegerSet>,
     value: BigInt,
     nested_edges:HashSet<ByteSpan>,
+    // Only original nested calls use this record. A retained suffix can
+    // prove an exact return without claiming the outer entry was applicable.
+    nested_applicability:HashMap<usize,Option<Vec<BigInt>>>,
     all_authored:bool,
 }
 
@@ -23056,15 +23069,22 @@ fn check_capped_ranked_receipts(
         trace.charge_formal_replay(trace.ranked_observations.len(), rank.where_guard.activation_replay_work()
             .ok_or(ProjectCheck::Unsupported)?).ok_or(ProjectCheck::Unsupported)?;
     }
-    for reached in &trace.ranked_observations {
-        // Comparison evidence only. The canonical exact cursor computed
-        // the actual return on the current owned self-tail frames.
+    for (index,reached) in trace.ranked_observations.iter().enumerate() {
         let arguments=reached.arguments.iter().collect::<Vec<_>>();
-        if &reached.site.source != root || reached.parameters.len()!=arguments.len()
-            || reached.parameters.iter().zip(&arguments).any(|(ty,value)|!is_integer_type(ty) || !integer_literal_fits_type(value,ty))
+        if &reached.site.source!=root || reached.parameters.len()!=arguments.len()
+            || reached.parameters.iter().zip(&arguments).any(|(ty,value)|!is_integer_type(ty)||!integer_literal_fits_type(value,ty))
             || !(arguments.len()==1 || (arguments.len()==2 && trace.binary_ranked_value.is_some()))
-            || rank.consume(reached.target, &arguments, rank.result_type).as_ref() != Some(&reached.returned)
         { return Err(ProjectCheck::Unsupported); }
+        let applicable=if let Some(recipe)=trace.binary_ranked_value.as_ref().filter(|recipe|recipe.nested_edges.contains(&reached.site.range)) {
+            match recipe.nested_applicability.get(&index).ok_or(ProjectCheck::Unsupported)? {
+                Some(suffix)=>suffix.iter().collect::<Vec<_>>(),
+                None if !recipe.admits(reached.target,&arguments)=>continue,
+                None=>return Err(ProjectCheck::Unsupported),
+            }
+        } else { arguments };
+        if rank.consume(reached.target, &applicable, rank.result_type).as_ref()!=Some(&reached.returned) {
+            return Err(ProjectCheck::Unsupported);
+        }
     }
     Ok(())
 }
