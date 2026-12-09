@@ -326,6 +326,7 @@ pub enum ProofAuthorityError<E> {
     NotVerifyingCurrentProof,
     UnestablishedDecrease,
     UnverifiedDependency,
+    OutsideApplicability,
     Derivation(E),
 }
 
@@ -445,6 +446,28 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         Ok(self.verified.get(context))
     }
 
+    /// Apply the conclusion of an already verified proof to the selected
+    /// concrete context. `instantiate` must establish the proof's entry
+    /// domain for every incoming state and return a conclusion over this
+    /// observation only. `None` means the domain does not cover the use.
+    /// Unresolved symbolic evaluation must be returned as an error instead.
+    pub fn apply_verified<G, E>(
+        &self,
+        context: &ProofContext<P, C>,
+        instantiate: impl FnOnce(&C) -> Result<Option<G>, E>,
+    ) -> Result<ProofUse<G, ProofContext<P, C>>, ProofAuthorityError<E>> {
+        let available = self.verified(context)
+            .map_err(|_| ProofAuthorityError::DependencyCycle)?
+            .is_some();
+        if !available {
+            return Err(ProofAuthorityError::UnverifiedDependency);
+        }
+        let conclusion = instantiate(&context.observation)
+            .map_err(ProofAuthorityError::Derivation)?
+            .ok_or(ProofAuthorityError::OutsideApplicability)?;
+        Ok(ProofUse::Verified { conclusion, dependency: context.clone() })
+    }
+
     /// Checks the identity of the current induction, asks the shared symbolic
     /// engine to establish strict descent in the active path, and does not
     /// publish or cache the resulting hypothesis.
@@ -468,6 +491,25 @@ mod authority_tests {
 
     fn key(declaration: &str, observation: u8) -> ProofContext<&str, u8> {
         ProofContext { declaration, observation }
+    }
+
+    #[test]
+    fn application_cannot_instantiate_an_unverified_or_uncovered_observation() {
+        let mut authority = ProofAuthority::default();
+        let established = key("bound", 1);
+        authority.verify(established.clone(), |_| Ok::<_, ()>(Some(certificate()))).unwrap();
+        let unrelated = key("bound", 2);
+
+        let missing = authority.apply_verified(&unrelated, |_| -> Result<Option<u8>, ()> {
+            panic!("do not instantiate a different call's conclusion");
+        });
+        assert!(matches!(missing, Err(ProofAuthorityError::UnverifiedDependency)));
+        let outside = authority.apply_verified(&established, |_| Ok::<Option<u8>, ()>(None));
+        assert!(matches!(outside, Err(ProofAuthorityError::OutsideApplicability)));
+        let pending = authority.apply_verified(&established, |_| Err::<Option<u8>, _>("pending symbolic refinement"));
+        assert!(matches!(pending, Err(ProofAuthorityError::Derivation("pending symbolic refinement"))));
+        let applicable = authority.apply_verified(&established, |activation| Ok::<_, ()>(Some(*activation)));
+        assert!(matches!(applicable, Ok(ProofUse::Verified { conclusion: 1, dependency }) if dependency == established));
     }
 
     fn certificate() -> VerifiedDerivation<ProofContext<&'static str, u8>> {
