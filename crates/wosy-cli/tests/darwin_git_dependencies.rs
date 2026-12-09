@@ -64,7 +64,8 @@ fn public_add_pins_monorepo_and_sync_materializes_exact_revision() {
     assert!(manifest.contains("[dependencies.lib]"));
     let lock = fs::read(project.join("wosy.lock")).unwrap();
     assert!(std::str::from_utf8(&lock).unwrap().contains(head));
-    assert!(!project.join("deps").exists());
+    assert!(project.join("deps/std/src/bootstrap.w").is_file());
+    assert!(!project.join("deps/lib").exists());
 
     fs::write(package.join("src/library.w"), b"%%start\nu8 value = 9;\n%%end\n").unwrap();
     git(&["add", "."]);
