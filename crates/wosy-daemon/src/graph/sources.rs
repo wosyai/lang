@@ -1,0 +1,173 @@
+//! Convert a validated, base-rooted CST delta into persistent graph nodes.
+//! The compiler will derive semantic representations from the graph, not
+//! from serialized client-produced AST, CFG, or typed facts.
+
+use super::{load, Edge, EdgeKind, Error, GraphRead, Node, NodeId, NodeKind};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use wosy_protocol::{source::{identity, validated_additions}, CstDelta, Identity, StructuralElement};
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct FileHeader {
+    package: Identity,
+    path: String,
+    element: Identity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct CstRecord {
+    wire: Identity,
+    element: StructuralElement,
+}
+
+/// Derived only from the previous accepted file and annotation nodes, not
+/// from a global hash lookup or client-supplied graph node.
+pub struct KnownFile {
+    source: FileHeader,
+    annotations: FileHeader,
+    members: BTreeMap<Identity, (NodeId, StructuralElement)>,
+}
+
+pub enum SourceDeltaPlan {
+    Remove,
+    Replace {
+        executable: NodeId,
+        annotations: NodeId,
+        nodes: Vec<Node>,
+    },
+}
+
+impl GraphRead {
+    pub fn known_file(
+        &self, source_path: &[(EdgeKind, u32)], annotations_path: &[(EdgeKind, u32)],
+    ) -> Result<Option<KnownFile>, Error> {
+        match (self.follow(source_path)?, self.follow(annotations_path)?) {
+            (None, None) => Ok(None),
+            (Some(source), Some(annotations)) => {
+                let (source, source_node) = typed_header(source, NodeKind::File)?;
+                let (annotations, annotation_node) = typed_header(annotations, NodeKind::AnnotationTree)?;
+                if source.package != annotations.package || source.path != annotations.path {
+                    return Err(Error::Invalid("source and annotations belong to different files"));
+                }
+                let mut members = BTreeMap::new();
+                let mut visited = BTreeSet::new();
+                let mut pending = vec![(source.element, source_node), (annotations.element, annotation_node)];
+                while let Some((expected, id)) = pending.pop() {
+                    if !visited.insert((expected, id)) { continue; }
+                    let node = load(&self.tx, id)?;
+                    let record: CstRecord = serde_json::from_slice(node.data())?;
+                    if record.wire != expected || identity(&record.element)? != expected
+                        || node.kind() != node_kind(&record.element)
+                    {
+                        return Err(Error::Invalid("stored CST identity mismatch"));
+                    }
+                    let children = children(&record.element);
+                    if node.edges.len() != children.len() {
+                        return Err(Error::Invalid("stored CST children mismatch"));
+                    }
+                    for (slot, (&wire, edge)) in children.iter().zip(&node.edges).enumerate() {
+                        if edge.kind != EdgeKind::Contains || edge.slot as usize != slot {
+                            return Err(Error::Invalid("stored CST edge order mismatch"));
+                        }
+                        pending.push((wire, edge.to));
+                    }
+                    if members.insert(record.wire, (id, record.element)).is_some_and(|old| old.0 != id) {
+                        return Err(Error::Invalid("inconsistent stored CST mapping"));
+                    }
+                }
+                Ok(Some(KnownFile { source, annotations, members }))
+            }
+            _ => Err(Error::Invalid("only one prior source plane exists")),
+        }
+    }
+}
+
+fn typed_header(node: Node, expected: NodeKind) -> Result<(FileHeader, NodeId), Error> {
+    if node.kind() != expected {
+        return Err(Error::Invalid("requested prior node is not the selected file"));
+    }
+    match node.edges() {
+        [Edge { kind: EdgeKind::Contains, slot: 0, to }] => Ok((serde_json::from_slice(node.data())?, *to)),
+        _ => Err(Error::Invalid("malformed prior file header")),
+    }
+}
+
+impl SourceDeltaPlan {
+    pub fn from_lowered(delta: &CstDelta, prior: Option<&KnownFile>) -> Result<Self, Error> {
+        if let Some(base) = prior {
+            if base.source.package != delta.package || base.source.path != delta.path
+                || base.annotations.package != delta.package || base.annotations.path != delta.path
+            {
+                return Err(Error::Invalid("delta does not name the selected prior file"));
+            }
+        }
+        let additions = validated_additions(delta, prior.map(|base| base.source.element), |wire|
+            Ok(prior.and_then(|base| base.members.get(&wire)).map(|(_, element)| element.clone())))?;
+        let (Some(executable), Some(annotations)) = (delta.file, delta.annotations) else {
+            return Ok(Self::Remove);
+        };
+        let supplied: BTreeMap<_, _> = additions.into_iter().map(|row| (row.id, row.element)).collect();
+        let mut nodes = Vec::new();
+        let mut created = BTreeMap::new();
+        // Process child content identities before parents without recursion.
+        let mut pending = vec![(executable, false), (annotations, false)];
+        let mut active = BTreeSet::new();
+        while let Some((wire, exiting)) = pending.pop() {
+            if lookup(wire, &created, prior).is_some() { continue; }
+            let element = supplied.get(&wire).ok_or(Error::Invalid("delta edge is not in its authorized base"))?;
+            if !exiting {
+                if !active.insert(wire) { return Err(Error::Invalid("cycle in CST graph")); }
+                pending.push((wire, true));
+                pending.extend(children(element).iter().rev().map(|&wire| (wire, false)));
+                continue;
+            }
+            active.remove(&wire);
+            let edges = children(element).iter().enumerate().map(|(slot, &wire)| {
+                Ok(Edge {
+                    kind: EdgeKind::Contains,
+                    slot: u32::try_from(slot).map_err(|_| Error::Invalid("CST edge index exceeds format"))?,
+                    to: lookup(wire, &created, prior).ok_or(Error::Invalid("unresolved CST child"))?,
+                })
+            }).collect::<Result<Vec<_>, Error>>()?;
+            let record = CstRecord { wire, element: element.clone() };
+            let node = Node::new(node_kind(element), serde_json::to_vec(&record)?, edges)?;
+            created.insert(wire, node.id()?);
+            nodes.push(node);
+        }
+        let mut file = |wire, kind| -> Result<NodeId, Error> {
+            let header = FileHeader { package: delta.package, path: delta.path.clone(), element: wire };
+            let to = lookup(wire, &created, prior).ok_or(Error::Invalid("unresolved file root"))?;
+            let node = Node::new(kind, serde_json::to_vec(&header)?, vec![
+                Edge { kind: EdgeKind::Contains, slot: 0, to }
+            ])?;
+            let id = node.id()?;
+            nodes.push(node);
+            Ok(id)
+        };
+        let executable = file(executable, NodeKind::File)?;
+        let annotations = file(annotations, NodeKind::AnnotationTree)?;
+        Ok(Self::Replace { executable, annotations, nodes })
+    }
+}
+
+fn lookup(
+    id: Identity, new: &BTreeMap<Identity, NodeId>, prior: Option<&KnownFile>,
+) -> Option<NodeId> {
+    new.get(&id).copied().or_else(|| prior.and_then(|file| file.members.get(&id)).map(|entry| entry.0))
+}
+
+fn children(element: &StructuralElement) -> &[Identity] {
+    match element {
+        StructuralElement::Node { children, .. } => children,
+        StructuralElement::AnnotationRoot { entries } => entries,
+        StructuralElement::Token { .. } | StructuralElement::Annotation { .. } => &[],
+    }
+}
+
+fn node_kind(element: &StructuralElement) -> NodeKind {
+    match element {
+        StructuralElement::Node { .. } => NodeKind::Cst,
+        StructuralElement::Token { .. } => NodeKind::Token,
+        StructuralElement::Annotation { .. } | StructuralElement::AnnotationRoot { .. } => NodeKind::AnnotationTree,
+    }
+}

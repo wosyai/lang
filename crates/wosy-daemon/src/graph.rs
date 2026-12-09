@@ -8,6 +8,8 @@ use surrealkv::{Durability, LSMIterator, Mode, Transaction, Tree, TreeBuilder};
 
 mod retention;
 mod jobs;
+mod sources;
+pub use sources::{KnownFile, SourceDeltaPlan};
 mod wire;
 pub use jobs::{JobClaim, JobId, JobPhase, JobPriority, JobRequest, JobStatus};
 pub use retention::{BlobId, CasStore, LeaseId, Retainer};
