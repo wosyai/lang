@@ -32,7 +32,7 @@ pub use scalar::{
     ResolvedCallTarget, ScalarValidation, SemanticAssignment, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId,
     SemanticBodyRead, SemanticBodySnapshot, SemanticCapture, SemanticClosure, SemanticClosureIdentity, SemanticClosureSite, SemanticConstant, SemanticControl, SemanticEffect, SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind, SemanticVariant, SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget, SemanticLocalSlot, SemanticLookup, SemanticStorage, SemanticStorageIdentity, SemanticFact, SemanticQuerySession, SemanticReads,
     SemanticModuleId, SemanticOccurrence, SemanticOccurrenceId, SemanticOccurrenceRole, SemanticNode, SemanticOperand, SemanticOperandRole, SemanticOperation, SemanticPrimitive, SemanticProjection, SemanticQuery,
-    SemanticRead, SemanticInstanceId, SemanticSymbolId, SemanticSymbolKind, SemanticTemplate, SemanticTemplateId, SemanticTemplateRead, SemanticType, UnaryOperator,
+    SemanticRead, SemanticRevision, SemanticReceipt, SEMANTIC_QUERY_CONTRACT, SemanticInstanceId, SemanticSymbolId, SemanticSymbolKind, SemanticTemplate, SemanticTemplateId, SemanticTemplateRead, SemanticType, UnaryOperator,
 };
 
 mod llvm;

@@ -51,6 +51,11 @@ pub enum SemanticQuery {
     TargetLayout(SemanticModuleId),
     NominalDefinition(SemanticNominalId),
     NominalLayout(SemanticNominalId),
+    /// An operation at a snapshot-relative position, not a claim that the
+    /// occurrence itself survives a structural edit.
+    Operation { template: SemanticTemplateId, ordinal: usize },
+    Invocation { template: SemanticTemplateId, ordinal: usize },
+    Projection { template: SemanticTemplateId, ordinal: usize },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -81,6 +86,19 @@ pub enum SemanticFact {
     TargetLayout(ScalarTargetLayout),
     Definition(SemanticDefinition),
     Layout(SemanticLayout),
+    Operation { operation: SemanticOperation, ty: SemanticType, constant: Option<SemanticConstant> },
+    Invocation(SemanticInvocation),
+    Projection(SemanticProjection),
+}
+
+/// Version of the portable query/result contract, not a cache version.
+pub const SEMANTIC_QUERY_CONTRACT: u32 = 1;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticReceipt {
+    pub contract: u32,
+    pub query: SemanticQuery,
+    pub result: SemanticLookup<SemanticFact>,
 }
 
 /// Actual reads issued against exactly one accepted Prepare snapshot.
@@ -102,6 +120,11 @@ impl<'a> SemanticQuerySession<'a> {
     pub fn read(&mut self, query: SemanticQuery) -> SemanticLookup<SemanticFact> {
         let fact = compare_query(self.prepared, &query);
         self.receipts.rows.insert(query, fact.clone());
+        if let SemanticLookup::Found(SemanticFact::Invocation(row)) = &fact {
+            if let Some(owner) = invocation_candidates(row) {
+                self.read(SemanticQuery::CallableTemplates(owner));
+            }
+        }
         fact
     }
 
@@ -119,6 +142,22 @@ impl<'a> SemanticQuerySession<'a> {
         }
     }
 
+    /// Observe a prepared invocation with the candidate set actually used by
+    /// resolved calls. No read of a candidate set is fabricated for an
+    /// indirect call. An invocation borrowed from another Prepare is rejected.
+    pub fn selected_invocation(
+        &mut self, body: &SemanticBody<'a>, ordinal: usize,
+    ) -> SemanticLookup<SemanticInvocation> {
+        if !std::ptr::eq(self.prepared.project(), body.project) {
+            return SemanticLookup::Unavailable;
+        }
+        let Some(template) = body.template.clone() else { return SemanticLookup::Unavailable; };
+        self.read(SemanticQuery::Invocation { template, ordinal }).and_then(|read| match read {
+            SemanticFact::Invocation(row) => Some(row),
+            _ => None,
+        })
+    }
+
     pub fn finish(self) -> SemanticReads {
         self.receipts
     }
@@ -127,6 +166,16 @@ impl<'a> SemanticQuerySession<'a> {
 impl SemanticReads {
     pub fn reads(&self) -> impl Iterator<Item = (&SemanticQuery, &SemanticLookup<SemanticFact>)> {
         self.rows.iter()
+    }
+
+    /// Result values can be handed to an independent consumer without copying
+    /// the typed tree or retaining snapshot-local source locations.
+    pub fn receipts(&self) -> impl Iterator<Item = SemanticReceipt> + '_ {
+        self.rows.iter().map(|(query, result)| SemanticReceipt {
+            contract: SEMANTIC_QUERY_CONTRACT,
+            query: query.clone(),
+            result: result.clone(),
+        })
     }
 
     /// Re-read precisely the addresses observed previously. Unknown results
@@ -144,6 +193,26 @@ impl SemanticReads {
     }
 }
 
+fn invocation_candidates(row: &SemanticInvocation) -> Option<SemanticBodyId> {
+    match &row.target {
+        SemanticInvocationTarget::Instance(id) => Some(id.template.function.clone()),
+        SemanticInvocationTarget::Template { target, .. } => Some(target.function.clone()),
+        _ => None,
+    }
+}
+
+fn template_body<'a>(
+    prepared: &'a PreparedScalarProject, template: &SemanticTemplateId,
+) -> SemanticLookup<SemanticBody<'a>> {
+    match prepared.semantic_templates(&template.function).result {
+        SemanticLookup::Found(templates) => templates.into_iter().find(|row| row.id == *template)
+            .map_or(SemanticLookup::Absent, |row| SemanticLookup::Found(row.body)),
+        SemanticLookup::Absent => SemanticLookup::Absent,
+        SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,
+        SemanticLookup::Unavailable => SemanticLookup::Unavailable,
+    }
+}
+
 fn compare_query(
     prepared: &PreparedScalarProject, query: &SemanticQuery,
 ) -> SemanticLookup<SemanticFact> {
@@ -152,7 +221,9 @@ fn compare_query(
             prepared.semantic_module_member(module, name).result.map(SemanticFact::MemberType),
         SemanticQuery::CallableTemplates(id) =>
             prepared.semantic_templates(id).result.map(|templates| {
-                SemanticFact::CallableTemplates(templates.into_iter().map(|template| template.id).collect())
+                let mut identities = templates.into_iter().map(|template| template.id).collect::<Vec<_>>();
+                identities.sort_unstable();
+                SemanticFact::CallableTemplates(identities)
             }),
         SemanticQuery::InitializationSteps(module) =>
             prepared.semantic_initialization(module).result.map(|initialization| {
@@ -166,6 +237,31 @@ fn compare_query(
             prepared.semantic_definition(id).map(SemanticFact::Definition),
         SemanticQuery::NominalLayout(id) =>
             prepared.semantic_layout(id).map(SemanticFact::Layout),
+        SemanticQuery::Operation { template, ordinal } => template_body(prepared, template)
+            .bind(|body| {
+                let Some(row) = body.prepared.occurrences.get(*ordinal) else {
+                    return SemanticLookup::Absent;
+                };
+                let Some(ty) = body.canonical_type(*ordinal) else {
+                    return SemanticLookup::Unavailable;
+                };
+                let constant = body.prepared.structure.constants.get(&reference::OccurrenceOrdinal(*ordinal)).cloned();
+                SemanticLookup::Found(SemanticFact::Operation { operation: row.operation, ty, constant })
+            }),
+        SemanticQuery::Invocation { template, ordinal } => template_body(prepared, template)
+            .bind(|body| body.invocation(*ordinal).map(SemanticFact::Invocation)),
+        SemanticQuery::Projection { template, ordinal } => template_body(prepared, template)
+            .bind(|body| {
+                if let Some(projection) = body.projection(*ordinal) {
+                    return SemanticLookup::Found(SemanticFact::Projection(projection));
+                }
+                match body.prepared.occurrences.get(*ordinal).map(|row| row.operation) {
+                    Some(SemanticOperation::ProjectField | SemanticOperation::FieldPlace
+                         | SemanticOperation::ConstructEnum | SemanticOperation::ReadMember) =>
+                        SemanticLookup::Unavailable,
+                    _ => SemanticLookup::Absent,
+                }
+            }),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.
         SemanticQuery::ModuleInitialization(_) | SemanticQuery::OrdinaryBody(_) =>
@@ -174,6 +270,15 @@ fn compare_query(
 }
 
 impl<T> SemanticLookup<T> {
+    fn bind<U>(self, map: impl FnOnce(T) -> SemanticLookup<U>) -> SemanticLookup<U> {
+        match self {
+            Self::Found(value) => map(value),
+            Self::Absent => SemanticLookup::Absent,
+            Self::AmbiguousModule => SemanticLookup::AmbiguousModule,
+            Self::Unavailable => SemanticLookup::Unavailable,
+        }
+    }
+
     fn and_then<U>(self, map: impl FnOnce(T) -> Option<U>) -> SemanticLookup<U> {
         match self {
             Self::Found(value) => map(value).map_or(SemanticLookup::Unavailable, SemanticLookup::Found),
@@ -193,14 +298,14 @@ impl<T> SemanticLookup<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum SemanticPrimitive {
     Unit, Bool, I8, I16, I32, I64, I128, U8, U16, U32, U64, U128,
     F32, F64, Char, ArtifactId, StorageRegion,
 }
 
 /// Resolved type data separate from the source syntax that spelled it.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum SemanticType {
     Primitive(SemanticPrimitive),
     RawPointer(Box<Self>),
@@ -236,14 +341,14 @@ pub struct SemanticBodyId {
 
 /// An overload template is keyed by its normalized binder-arity and resolved
 /// signature, never by the incidental order of arms in a source revision.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct SemanticTemplateId {
     pub function: SemanticBodyId,
     pub generic_arity: usize,
     pub signature: SemanticType,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct SemanticInstanceId {
     pub template: SemanticTemplateId,
     pub type_arguments: Vec<SemanticType>,
@@ -486,6 +591,21 @@ pub struct SemanticBody<'a> {
     project: &'a ScalarProject,
 }
 
+/// The caller names a graph lineage and its successive accepted revisions.
+/// An event can have the same bytes as an earlier event. The source content
+/// hash is provenance, and is never substituted for this revision identity.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct SemanticRevision {
+    pub lineage: String,
+    pub event: u64,
+}
+
+impl SemanticRevision {
+    fn follows(&self, prior: &Self) -> bool {
+        self.lineage == prior.lineage && prior.event.checked_add(1) == Some(self.event)
+    }
+}
+
 /// Identity of an individual occurrence from its first unequivocally known
 /// snapshot. Sharing a textual spelling or prepared type does not merge two
 /// occurrences. The birth revision does not stand for current provenance.
@@ -493,7 +613,7 @@ pub struct SemanticBody<'a> {
 pub struct SemanticOccurrenceId {
     body: SemanticBodyId,
     template: Option<SemanticTemplateId>,
-    birth_revision: String,
+    birth_revision: SemanticRevision,
     birth_ordinal: usize,
 }
 
@@ -501,7 +621,7 @@ pub struct SemanticOccurrenceId {
 pub struct SemanticStorageIdentity {
     body: SemanticBodyId,
     template: Option<SemanticTemplateId>,
-    birth_revision: String,
+    birth_revision: SemanticRevision,
     slot: SemanticLocalSlot,
 }
 
@@ -509,25 +629,23 @@ pub struct SemanticStorageIdentity {
 pub struct SemanticClosureIdentity {
     body: SemanticBodyId,
     template: Option<SemanticTemplateId>,
-    birth_revision: String,
+    birth_revision: SemanticRevision,
     site: SemanticClosureSite,
 }
 
-pub struct SemanticBodySnapshot {
-    birth_revision: String,
+pub struct SemanticBodySnapshot<'a> {
+    current: SemanticRevision,
+    birth_revision: SemanticRevision,
     local_slots: BTreeSet<SemanticLocalSlot>,
     closure_sites: BTreeSet<SemanticClosureSite>,
     body: SemanticBodyId,
     template: Option<SemanticTemplateId>,
-    shape: ScalarBlockIdentity,
-    signature: ScalarTypeIdentity,
-    parameters: Vec<String>,
-    edges: HashMap<(reference::OccurrenceParent, reference::OccurrenceEdge), reference::OccurrenceNode>,
-    roles: Vec<reference::OccurrenceRole>,
+    declaration: &'a ScalarFunction,
+    prepared: &'a reference::FunctionCallSites,
     ids: Vec<SemanticOccurrenceId>,
 }
 
-impl SemanticBodySnapshot {
+impl SemanticBodySnapshot<'_> {
     pub fn storage_id(&self, slot: SemanticLocalSlot) -> Option<SemanticStorageIdentity> {
         self.local_slots.contains(&slot).then(|| SemanticStorageIdentity {
             body: self.body.clone(), template: self.template.clone(),
@@ -543,13 +661,78 @@ impl SemanticBodySnapshot {
     }
 
     pub fn place_id(&self, ordinal: usize) -> Option<&SemanticOccurrenceId> {
-        (self.roles.get(ordinal) == Some(&reference::OccurrenceRole::Place))
+        (self.prepared.occurrences.get(ordinal).is_some_and(|row| row.role == reference::OccurrenceRole::Place))
             .then(|| self.ids.get(ordinal)).flatten()
     }
 
     pub fn occurrence_id(&self, ordinal: usize) -> Option<&SemanticOccurrenceId> {
         self.ids.get(ordinal)
     }
+}
+
+/// Structural comparison uses transient identity shapes but never retains
+/// a second tree in a snapshot. Lowering's stricter identity is unchanged.
+fn lineage_shape(source: &ScalarBlock) -> ScalarBlockIdentity {
+    fn place(value: &mut ScalarPlaceIdentity) {
+        use ScalarPlaceIdentity as P;
+        match value {
+            P::Name(_) => {},
+            P::Field(base, _) => place(base),
+            P::Dereference(pointer) => expression(pointer),
+            P::Index(base, index) => {
+                place(base);
+                expression(index);
+            }
+        }
+    }
+
+    fn expression(value: &mut ScalarExpressionIdentity) {
+        use ScalarExpressionIdentity as E;
+        match value {
+            E::CallableLiteral(span, _, body) => { *span = ByteSpan::new(0, 0); block(body); }
+            E::Assignment(_, places, values) => { places.iter_mut().for_each(place); values.iter_mut().for_each(expression); }
+            E::EnumConstructor(_, _, args) | E::ArrayLiteral(args) | E::Call(_, _, _, args) => args.iter_mut().for_each(expression),
+            E::Match(main, arms) => {
+                expression(main);
+                for (_, _, arm) in arms { block(arm); }
+            }
+            E::ValueField(receiver, _, indexes) => { expression(receiver); indexes.iter_mut().for_each(expression); }
+            E::RawAddress(p) | E::CheckedAddress(_, p) | E::Dereference(p) | E::IndexedRead(p) => place(p),
+            E::StructLiteral(fields) => { for (_, value) in fields { expression(value); } }
+            E::AllocatorQualifiedStructLiteral(fields) => {
+                for (_, allocator, value) in fields {
+                    if let Some(allocator) = allocator { expression(allocator); }
+                    expression(value);
+                }
+            }
+            E::GeneratedArray(left, right) | E::Binary(_, left, right) => { expression(left); expression(right); }
+            E::IndexedCall(p, args) => { place(p); args.iter_mut().for_each(expression); }
+            E::Unary(_, value) => expression(value),
+            E::If(value, yes, no) => { expression(value); block(yes); block(no); }
+            E::UnitIf(value, yes) => { expression(value); block(yes); }
+            E::Block(value) => block(value),
+            _ => {},
+        }
+    }
+
+    fn block(body: &mut ScalarBlockIdentity) {
+        for item in &mut body.items {
+            use ScalarBlockItemIdentity as I;
+            match item {
+                I::LocalFunction(span, _, _, _, body) => { *span = ByteSpan::new(0, 0); block(body); }
+                I::LocalBinding(_, _, value, _) | I::Expression(value) => expression(value),
+                I::Assignment(_, places, values) => {
+                    places.iter_mut().for_each(place);
+                    values.iter_mut().for_each(expression);
+                }
+            }
+        }
+        for (_, _, output) in &mut body.final_output_values { expression(output); }
+    }
+
+    let mut shape = scalar_block_identity(source);
+    block(&mut shape);
+    shape
 }
 
 /// Executed module items in Prepare order, including namespace dispatch.
@@ -775,11 +958,9 @@ impl<'a> SemanticBody<'a> {
     /// No pair is inferred from equal spans, similar text, or matching type
     /// alone. On edited topology this path deliberately creates new identities;
     /// later CST lineage can establish mappings at a finer granularity.
-    pub fn snapshot(&self, previous: Option<&SemanticBodySnapshot>) -> SemanticBodySnapshot {
-        let shape = scalar_block_identity(&self.declaration.body);
-        let signature = scalar_type_identity(&self.declaration.signature);
-        let edges = self.prepared.structure.edges.clone();
-        let roles: Vec<_> = self.prepared.occurrences.iter().map(|row| row.role).collect();
+    pub fn snapshot(
+        &self, current: SemanticRevision, previous: Option<&SemanticBodySnapshot<'_>>,
+    ) -> SemanticBodySnapshot<'a> {
         let local_slots = self.prepared.structure.binding_slots.values().filter_map(|slot| *slot).collect();
         let mut closure_sites = BTreeSet::new();
         for (block, region) in self.prepared.structure.blocks.iter().enumerate() {
@@ -793,36 +974,37 @@ impl<'a> SemanticBody<'a> {
             (row.operation == SemanticOperation::ConstructCallable)
                 .then_some(SemanticClosureSite::Literal { occurrence })));
         let matches = previous.filter(|old| {
-            old.body == self.id
+            current.follows(&old.current)
+                && old.body == self.id
                 && old.template == self.template
-                && old.shape == shape
-                && old.signature == signature
-                && old.parameters == self.declaration.parameters
-                && old.edges == edges
-                && old.roles == roles
+                && old.declaration.parameters == self.declaration.parameters
+                && old.prepared.structure.edges == self.prepared.structure.edges
+                && old.prepared.occurrences.iter().map(|row| (row.role, row.operation)).eq(
+                    self.prepared.occurrences.iter().map(|row| (row.role, row.operation))
+                )
+                && scalar_type_identity(&old.declaration.signature) == scalar_type_identity(&self.declaration.signature)
+                && lineage_shape(&old.declaration.body) == lineage_shape(&self.declaration.body)
                 && old.local_slots == local_slots
                 && old.closure_sites == closure_sites
         });
         let ids = match matches {
             Some(old) => old.ids.clone(),
-            None => (0..roles.len()).map(|birth_ordinal| SemanticOccurrenceId {
+            None => (0..self.prepared.occurrences.len()).map(|birth_ordinal| SemanticOccurrenceId {
                 body: self.id.clone(),
                 template: self.template.clone(),
-                birth_revision: self.provenance.revision.clone(),
+                birth_revision: current.clone(),
                 birth_ordinal,
             }).collect(),
         };
         SemanticBodySnapshot {
-            birth_revision: matches.map_or_else(|| self.provenance.revision.clone(), |old| old.birth_revision.clone()),
+            birth_revision: matches.map_or_else(|| current.clone(), |old| old.birth_revision.clone()),
+            current,
             local_slots,
             closure_sites,
             body: self.id.clone(),
             template: self.template.clone(),
-            shape,
-            signature,
-            parameters: self.declaration.parameters.clone(),
-            edges,
-            roles,
+            declaration: self.declaration,
+            prepared: self.prepared,
             ids,
         }
     }
@@ -1312,6 +1494,10 @@ mod tests {
         SourceIdentity::new("project".into(), package.into(), "main.w".into(), revision.into())
     }
 
+    fn event(event: u64) -> SemanticRevision {
+        SemanticRevision { lineage: "test graph".to_owned(), event }
+    }
+
     #[test]
     fn layout_is_read_only_by_consumers_that_ask_for_it() {
         let from = source("p", "layout");
@@ -1327,6 +1513,27 @@ mod tests {
         assert!(matches!(reads.read(definition), SemanticLookup::Found(SemanticFact::Definition(_))));
         assert!(matches!(reads.read(layout.clone()), SemanticLookup::Found(SemanticFact::Layout(_))));
         assert_eq!(reads.finish().changed(&wasm), vec![layout]);
+    }
+
+    #[test]
+    fn previous_values_are_observed_after_all_places_and_before_first_write() {
+        let from = source("p", "assignment");
+        let id = SemanticBodyId { module: (&from).into(), name: "f".into() };
+        let prepared = prepare(from,
+            "i32() f = fn() { i32 left = 1; i32 right = 2; left, right = 3, 4; left };",
+            ScalarTargetLayout::NATIVE64);
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("f"); };
+        let block = body.root_block();
+        let assignments = body.assignments(block).expect("root block");
+        let [record] = assignments.as_slice() else { panic!("one authored assignment: {assignments:?}"); };
+        assert_eq!(record.destinations.len(), 2);
+        let flow = body.flow();
+        let previous = SemanticFlowPoint::PreviousValues(SemanticAssignmentSite::Block { block, item: 2 });
+        assert!(flow.edges.iter().any(|edge|
+            edge.from == SemanticFlowPoint::Leave(SemanticNode::Place(record.destinations[1]))
+                && edge.to == previous));
+        assert!(flow.edges.iter().any(|edge| edge.from == previous
+            && edge.to == (SemanticFlowPoint::Install { block, item: 2 })));
     }
 
     #[test]
@@ -1375,6 +1582,11 @@ mod tests {
             let SemanticLookup::Found(invocation) = body.invocation(call.ordinal).clone() else { panic!("resolved invocation"); };
             assert!(matches!(invocation.target, SemanticInvocationTarget::Instance(id) if id.template.function.name == "id"));
             assert_eq!(invocation.signature.outputs, vec![SemanticType::Primitive(SemanticPrimitive::U8)]);
+            let mut observer = prepared.semantic_queries();
+            assert!(matches!(observer.selected_invocation(&body, call.ordinal), SemanticLookup::Found(_)));
+            assert!(observer.finish().reads().any(|(query, _)| matches!(
+                query, SemanticQuery::CallableTemplates(callee) if callee.name == "id"
+            )));
             assert!(body.operand_graph().iter().any(|edge|
                 edge.parent == SemanticNode::Expression(call.ordinal)
                     && edge.role == SemanticOperandRole::CallArgument(0)
@@ -1396,7 +1608,7 @@ mod tests {
         let SemanticLookup::Found(closure) = body.closure(site) else { panic!("inner"); };
         let capture = closure.captures().next().expect("captures bias");
         assert_eq!(capture.name, "bias");
-        let identity = body.snapshot(None);
+        let identity = body.snapshot(event(0), None);
         assert!(identity.closure_id(site).is_some());
         assert!(identity.storage_id(SemanticLocalSlot::Parameter { position: 0 }).is_some());
         assert_eq!(*capture.ty, ScalarType::I32);
@@ -1414,16 +1626,25 @@ mod tests {
         let layout = ScalarTargetLayout::NATIVE64;
         let before = prepare(from, &format!("convert = overload {{ {low} {high} }};"), layout);
         let after = prepare(source("p", "reordered"), &format!("convert = overload {{ {high} {low} }};"), layout);
+        let mut reads = before.semantic_queries();
+        let query = SemanticQuery::CallableTemplates(id.clone());
+        assert!(matches!(reads.read(query.clone()), SemanticLookup::Found(_)));
+        let extra = "u32(u32) => fn(value) { value };";
+        let added = prepare(source("p", "added"),
+            &format!("convert = overload {{ {high} {low} {extra} }};"), layout);
+        let receipts = reads.finish();
+        assert!(receipts.changed(&after).is_empty());
+        assert_eq!(receipts.changed(&added), vec![query]);
         let SemanticLookup::Found(before) = before.semantic_templates(&id).result else { panic!("original arms"); };
         let SemanticLookup::Found(after) = after.semantic_templates(&id).result else { panic!("reordered arms"); };
         assert_eq!(before.len(), 2);
         assert_ne!(before[0].id, before[1].id);
         assert_eq!(before[0].id, after[1].id);
         assert_eq!(before[1].id, after[0].id);
-        let before_ids = before[0].body.snapshot(None);
-        let after_ids = after[1].body.snapshot(Some(&before_ids));
+        let before_ids = before[0].body.snapshot(event(0), None);
+        let after_ids = after[1].body.snapshot(event(1), Some(&before_ids));
         assert_eq!(before_ids.occurrence_id(0), after_ids.occurrence_id(0));
-        assert_ne!(before_ids.occurrence_id(0), before[1].body.snapshot(None).occurrence_id(0));
+        assert_ne!(before_ids.occurrence_id(0), before[1].body.snapshot(event(0), None).occurrence_id(0));
         assert!(before[0].id.instance(vec![]).is_some());
         assert!(before[0].id.instance(vec![SemanticType::Primitive(SemanticPrimitive::U8)]).is_none());
     }
@@ -1459,9 +1680,9 @@ mod tests {
         let SemanticLookup::Found(one) = one.semantic_ordinary_body(&id).result else { panic!("caller"); };
         let SemanticLookup::Found(two) = two.semantic_ordinary_body(&id).result else { panic!("caller"); };
         let SemanticLookup::Found(three) = three.semantic_ordinary_body(&id).result else { panic!("caller"); };
-        let first = one.snapshot(None);
-        let moved = two.snapshot(Some(&first));
-        let edited = three.snapshot(Some(&moved));
+        let first = one.snapshot(event(0), None);
+        let moved = two.snapshot(event(1), Some(&first));
+        let edited = three.snapshot(event(2), Some(&moved));
         let calls = one.occurrences().filter(|row| row.call_target.is_some()).collect::<Vec<_>>();
         assert_eq!(calls.len(), 2);
         assert_ne!(first.occurrence_id(calls[0].ordinal), first.occurrence_id(calls[1].ordinal));
@@ -1472,6 +1693,8 @@ mod tests {
         }
         let remaining = three.occurrences().find(|row| row.call_target.is_some()).expect("remaining call");
         assert!(calls.iter().all(|row| first.occurrence_id(row.ordinal) != edited.occurrence_id(remaining.ordinal)));
+        let reintroduced = one.snapshot(event(3), None);
+        assert_ne!(first.occurrence_id(calls[0].ordinal), reintroduced.occurrence_id(calls[0].ordinal));
     }
 
     #[test]
@@ -1499,6 +1722,11 @@ mod tests {
             assert_eq!(session.namespace_member(&module, "absent_namespace", "unread"), SemanticLookup::Absent);
             let reads = session.finish();
             assert_eq!(reads.reads().count(), 4);
+            for receipt in reads.receipts() {
+                let encoded = serde_json::to_vec(&receipt).unwrap();
+                let decoded: SemanticReceipt = serde_json::from_slice(&encoded).unwrap();
+                assert_eq!(receipt, decoded);
+            }
             assert!(!reads.reads().any(|(query, _)| matches!(query, SemanticQuery::ModuleMember { name, .. } if name == "unread")));
             assert!(reads.changed(&before).is_empty());
             assert_eq!(reads.changed(&after), vec![missing.query]);
