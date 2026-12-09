@@ -79,9 +79,18 @@ pub struct PreparedProofArm {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedProofTermType {
     pub span: ByteSpan,
+    pub evaluation: PreparedProofTermEvaluation,
     pub ty: ScalarType,
     pub graph: ProofTypedNode,
     pub logical_bindings: BTreeMap<String, ProofLogicalBinding>,
+}
+
+/// Rewrite equality operands are published by one ordinary region, so the
+/// chosen replacement can be used without evaluating the expression again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreparedProofTermEvaluation {
+    Value,
+    RewriteEqualityOperands,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -185,6 +194,31 @@ fn form_for(
         }
     };
     ProofTypedNode { span, ty, form }
+}
+
+fn region_seed(
+    scope: &Scope, span: ByteSpan, body: ScalarBlock, occurrence: PreparationOccurrenceTyping,
+    assignments: super::super::inference::ScalarAssignmentTyping,
+) -> ProofRegionSeed {
+    let names: Vec<_> = scope.parameters.keys().cloned().collect();
+    let signature = ScalarType::Callable {
+        parameters: names.iter().map(|name| scope.types[name].clone()).collect(),
+        outputs: ScalarOutputSequence {
+            outputs: body.final_output_values.iter().map(|result| ScalarOutput {
+                ty: result.ty.clone(), span: result.span,
+            }).collect(),
+            span: body.span,
+        },
+    };
+    // These are internal formal slots, never source provenance.
+    let name_spans: Vec<_> = (0..names.len()).map(|index| {
+        let key = u32::MAX - u32::try_from(index).expect("source offsets fit in u32");
+        ByteSpan::new(key, key)
+    }).collect();
+    ProofRegionSeed {
+        parameters: scope.parameters.values().cloned().collect(), names,
+        name_spans, signature, span, body, occurrence, assignments,
+    }
 }
 
 struct Checker<'p> {
@@ -353,11 +387,12 @@ impl Checker<'_> {
     fn expression_cursor(
         &mut self, cursor: &CstNode, base: u32, scope: &Scope, entry: &Scope, expected: Option<&ScalarType>,
     ) -> ScalarType {
-        self.infer_expression(cursor, base, scope, entry, expected).0
+        self.infer_expression(cursor, base, scope, entry, expected, false).0
     }
 
     fn infer_expression(
         &mut self, cursor: &CstNode, base: u32, scope: &Scope, entry: &Scope, expected: Option<&ScalarType>,
+        rewrite_equality: bool,
     ) -> (ScalarType, Option<ScalarType>) {
         let mut scope = scope.clone();
         let mut green = GreenNodeBuilder::new();
@@ -392,27 +427,6 @@ impl Checker<'_> {
         self.diagnostics.extend(local_diagnostics);
         let (assignments, checked) = inferred.finish();
         let mut graph = form_for(expression, &checked, &scope, &special, base + byte_span(cursor).start);
-        // Keep the expression in its original Vec allocation: occurrence
-        // typing is keyed to these very prepared AST occurrences.
-        body.final_output_values.push(ScalarOutputValue { position: 0, ty: ty.clone(), span: raw_span, value: expression.clone() });
-        let span = shifted(byte_span(cursor), base);
-        let region = if can_prepare {
-            let parameters: Vec<_> = scope.parameters.keys().cloned().collect();
-            let signature = ScalarType::Callable {
-                parameters: parameters.iter().map(|name| scope.types[name].clone()).collect(),
-                outputs: ScalarOutputSequence {
-                    outputs: vec![ScalarOutput { ty: ty.clone(), span: raw_span }], span: raw_span,
-                },
-            };
-            // These are internal formal slots, never source provenance.
-            let name_spans: Vec<_> = (0..parameters.len()).map(|i| {
-                let key = u32::MAX - u32::try_from(i).expect("source offsets fit in u32");
-                ByteSpan::new(key, key)
-            }).collect();
-            Some(ProofRegionSeed { parameters: scope.parameters.into_values().collect(), names: parameters,
-                name_spans, signature, span, body, occurrence: checked, assignments })
-        } else { None };
-        self.regions.push(region);
         graph.ty = Some(ty.clone());
         let operand = match &graph.form {
             ProofTypedForm::Apply { operation: SemanticOperation::Binary(BinaryOperator::Equal), operands } => {
@@ -420,11 +434,66 @@ impl Checker<'_> {
             }
             _ => None,
         };
+        let span = shifted(byte_span(cursor), base);
+        let evaluation = if rewrite_equality { PreparedProofTermEvaluation::RewriteEqualityOperands }
+            else { PreparedProofTermEvaluation::Value };
+        let region = if can_prepare {
+            if rewrite_equality {
+                match (expression, operand.as_ref()) {
+                    (ScalarExpression::Binary { operator: BinaryOperator::Equal, left, right, .. }, Some(operand_ty)) => {
+                        self.equality_operands(left.as_ref().clone(), right.as_ref().clone(), operand_ty, &scope, span, raw_span)
+                    }
+                    _ => None,
+                }
+            } else {
+                // Keep the expression in its original Vec allocation:
+                // occurrence typing is keyed to these AST occurrences.
+                body.final_output_values.push(ScalarOutputValue { position: 0, ty: ty.clone(), span: raw_span, value: expression.clone() });
+                Some(region_seed(&scope, span, body, checked, assignments))
+            }
+        } else { None };
+        self.regions.push(region);
         self.terms.push(PreparedProofTermType {
-            span: shifted(byte_span(cursor), base), ty: ty.clone(), graph,
+            span, ty: ty.clone(), evaluation, graph,
             logical_bindings: special.into_iter().collect(),
         });
         (ty, operand)
+    }
+
+    fn equality_operands(
+        &mut self, left: ScalarExpression, right: ScalarExpression, ty: &ScalarType,
+        scope: &Scope, span: ByteSpan, raw_span: ByteSpan,
+    ) -> Option<ProofRegionSeed> {
+        let mut body = ScalarBlock {
+            items: vec![ScalarBlockItem::Expression(left), ScalarBlockItem::Expression(right)],
+            terminated_items: vec![false, false], final_output_values: Vec::new(),
+            span: raw_span, unsafe_context: false,
+        };
+        let module = &self.modules[self.module];
+        let names: BTreeSet<_> = scope.types.keys().cloned().collect();
+        let folded: BTreeMap<_, _> = names.iter().map(|key| {
+            (key.to_ascii_lowercase(), (key.clone(), ByteSpan::new(0, 0)))
+        }).collect();
+        let mut local = Vec::new();
+        let mut inference = ScalarInferenceBuilder::for_validation(&self.owners);
+        for (position, item) in body.items.iter().enumerate() {
+            let ScalarBlockItem::Expression(expression) = item else { unreachable!() };
+            let result = expression_type_in_module_expected(
+                expression, Some(ty), &scope.types, &names, &folded, module,
+                self.modules, &mut local, false, &self.overloads, &mut inference,
+            );
+            expect_module_type(module, ty, &result, span_of(expression), &mut local);
+            body.final_output_values.push(ScalarOutputValue {
+                position, ty: result, span: span_of(expression), value: expression.clone(),
+            });
+        }
+        if !local.is_empty() {
+            shift_diagnostics(&mut local, module.source, span.start);
+            self.diagnostics.extend(local);
+            return None;
+        }
+        let (assignments, checked) = inference.finish();
+        Some(region_seed(scope, span, body, checked, assignments))
     }
 
     fn project_for_typing(
@@ -548,7 +617,7 @@ impl Checker<'_> {
                 }
                 ProofSyntaxOperation::Rewrite { equality, context, .. } => {
                     let (ty, operand) = self.infer_expression(
-                        &equality.syntax(), equality.span().start, scope, entry, Some(&ScalarType::Bool),
+                        &equality.syntax(), equality.span().start, scope, entry, Some(&ScalarType::Bool), true,
                     );
                     let equation = self.last_term();
                     let Some(hole_type) = operand else {
