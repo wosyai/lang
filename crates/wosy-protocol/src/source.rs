@@ -1,7 +1,7 @@
 //! Content-addressed lowered CST deltas. Parsing/lowering is the caller's
 //! responsibility; here we preserve separate executable and annotation roots.
 
-use crate::{CstAddition, CstDelta, Identity, StructuralElement};
+use crate::{CstAddition, CstDelta, CstReference, Identity, SourcePlane, StructuralElement};
 use std::{collections::{BTreeMap, BTreeSet}, io};
 use wosy_syntax::{CanonicalCstSnapshotElement, CanonicalCstSnapshotNode, SyntaxKind};
 
@@ -63,9 +63,36 @@ impl FileStructure {
         previous: Option<&Self>,
     ) -> io::Result<CstDelta> {
         portable_path(&path)?;
-        let additions = self.elements.iter().filter(|(id, _)| {
+        let additions: Vec<_> = self.elements.iter().filter(|(id, _)| {
             !previous.is_some_and(|old| old.elements.contains_key(id))
         }).map(|(&id, element)| CstAddition { id, element: element.clone() }).collect();
+        let mut reused = Vec::new();
+        if let Some(old) = previous {
+            let added: BTreeSet<_> = additions.iter().map(|row| row.id).collect();
+            let mut boundary: BTreeSet<_> = std::iter::once(self.executable).chain([self.annotations])
+                .chain(additions.iter().flat_map(|row| children(&row.element).iter().copied()))
+                .filter(|id| !added.contains(id)).collect();
+            let mut pending = vec![
+                (old.executable, SourcePlane::Executable, Vec::new()),
+                (old.annotations, SourcePlane::Annotation, Vec::new()),
+            ];
+            let mut seen = BTreeSet::new();
+            while let Some((id, plane, path)) = pending.pop() {
+                if !seen.insert(id) { continue; }
+                if boundary.remove(&id) {
+                    reused.push(CstReference { id, plane, path: path.clone() });
+                    if boundary.is_empty() { break; }
+                }
+                let element = old.elements.get(&id).ok_or_else(|| invalid("incomplete local CST base"))?;
+                for (slot, &child) in children(element).iter().enumerate().rev() {
+                    let mut child_path = path.clone();
+                    child_path.push(u32::try_from(slot).map_err(io::Error::other)?);
+                    pending.push((child, plane, child_path));
+                }
+            }
+            if !boundary.is_empty() { return Err(invalid("required base CST path not found")); }
+            reused.sort_unstable_by_key(|entry| entry.id);
+        }
         Ok(CstDelta {
             package,
             path,
@@ -73,6 +100,7 @@ impl FileStructure {
             file: Some(self.executable),
             annotations: Some(self.annotations),
             additions,
+            reused,
         })
     }
 }
@@ -126,6 +154,14 @@ fn insert(store: &mut BTreeMap<Identity, StructuralElement>, element: Structural
 
 fn invalid(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
 
+fn children(element: &StructuralElement) -> &[Identity] {
+    match element {
+        StructuralElement::Node { children, .. } => children,
+        StructuralElement::AnnotationRoot { entries } => entries,
+        _ => &[],
+    }
+}
+
 fn portable_path(path: &str) -> io::Result<()> {
     if path.split('/').any(|p| p.is_empty() || p == "." || p == ".." || p.contains(['\\', '\0', ':'])) {
         return Err(invalid("source path is not project relative"));
@@ -148,7 +184,7 @@ pub fn validated_additions(
     if delta.previous_file != exact_prior { return Err(invalid("source delta prior root mismatch")); }
     let roots = match (delta.file, delta.annotations) {
         (Some(file), Some(annotations)) => vec![(file, Role::FileRoot), (annotations, Role::AnnotationRoot)],
-        (None, None) if delta.additions.is_empty() && exact_prior.is_some() => return Ok(Vec::new()),
+        (None, None) if delta.additions.is_empty() && delta.reused.is_empty() && exact_prior.is_some() => return Ok(Vec::new()),
         _ => return Err(invalid("incomplete source delta")),
     };
     let mut additions = BTreeMap::new();
@@ -160,6 +196,14 @@ pub fn validated_additions(
             return Err(invalid("duplicate delta element"));
         }
     }
+    let references: BTreeSet<_> = delta.reused.iter().map(|row| row.id).collect();
+    if references.len() != delta.reused.len()
+        || references.iter().any(|id| additions.contains_key(id))
+        || (exact_prior.is_none() && !references.is_empty())
+    {
+        return Err(invalid("duplicate, conflicting, or unrooted base CST reference"));
+    }
+    let mut used_prior = BTreeSet::new();
     let (mut seen, mut used) = (BTreeSet::new(), BTreeSet::new());
     let mut pending = roots;
     while let Some((id, role)) = pending.pop() {
@@ -169,6 +213,8 @@ pub fn validated_additions(
             used.insert(id);
             (element, true)
         } else {
+            if !references.contains(&id) { return Err(invalid("CST edge lacks its old file position")); }
+            used_prior.insert(id);
             external = base(id)?.ok_or_else(|| invalid("CST delta has an unavailable edge"))?;
             (&external, false)
         };
@@ -188,6 +234,7 @@ pub fn validated_additions(
             _ => return Err(invalid("CST/annotation node crosses schema plane")),
         }
     }
+    if used_prior != references { return Err(invalid("unreachable old file position in CST delta")); }
     if used.len() != additions.len() { return Err(invalid("unreachable element in delta")); }
     Ok(delta.additions.clone())
 }

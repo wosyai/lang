@@ -3,7 +3,7 @@
 
 use super::{load, Edge, EdgeKind, Error, GraphRead, Node, NodeId, NodeKind, SourceDeltaPlan};
 use std::collections::{BTreeMap, BTreeSet};
-use wosy_protocol::Identity;
+use wosy_protocol::{CstReference, Identity};
 
 const EXECUTABLE_SLOT: u32 = 1;
 const ANNOTATIONS_SLOT: u32 = 2;
@@ -42,10 +42,16 @@ impl GraphRead<'_> {
     /// Locate one file from this capability, without accepting arbitrary
     /// graph addresses or traversing sibling files.
     pub fn selected_file(&self, package: Identity, path: &str) -> Result<Option<super::KnownFile>, Error> {
+        self.selected_file_members(package, path, None)
+    }
+
+    fn selected_file_members(
+        &self, package: Identity, path: &str, references: Option<&[CstReference]>,
+    ) -> Result<Option<super::KnownFile>, Error> {
         let slots = file_slots(file_key(package, path));
         let chain = |root_slot| std::iter::once(root_slot).chain(slots.iter().copied()).chain([FILE])
             .map(|slot| (EdgeKind::Contains, slot)).collect::<Vec<_>>();
-        self.known_file(&chain(EXECUTABLE_SLOT), &chain(ANNOTATIONS_SLOT))
+        self.file_members(&chain(EXECUTABLE_SLOT), &chain(ANNOTATIONS_SLOT), references)
     }
 }
 
@@ -67,7 +73,7 @@ impl<'a, 'g> SourceForest<'a, 'g> {
         let slots = file_slots(digest);
 
         let prior = if let Some(base) = self.base {
-            base.selected_file(delta.package, &delta.path)?
+            base.selected_file_members(delta.package, &delta.path, Some(&delta.reused))?
         } else {
             None
         };

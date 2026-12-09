@@ -5,7 +5,7 @@
 use super::{load, Edge, EdgeKind, Error, GraphRead, Node, NodeId, NodeKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use wosy_protocol::{source::{identity, validated_additions}, CstDelta, Identity, StructuralElement};
+use wosy_protocol::{source::{identity, validated_additions}, CstDelta, CstReference, Identity, SourcePlane, StructuralElement};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct FileHeader {
@@ -60,6 +60,13 @@ impl GraphRead<'_> {
     pub fn known_file(
         &self, source_path: &[(EdgeKind, u32)], annotations_path: &[(EdgeKind, u32)],
     ) -> Result<Option<KnownFile>, Error> {
+        self.file_members(source_path, annotations_path, None)
+    }
+
+    pub(super) fn file_members(
+        &self, source_path: &[(EdgeKind, u32)], annotations_path: &[(EdgeKind, u32)],
+        references: Option<&[CstReference]>,
+    ) -> Result<Option<KnownFile>, Error> {
         match (self.follow(source_path)?, self.follow(annotations_path)?) {
             (None, None) => Ok(None),
             (Some(source), Some(annotations)) => {
@@ -68,6 +75,12 @@ impl GraphRead<'_> {
                 let (annotations, annotation_node) = typed_header(annotations, NodeKind::AnnotationTree)?;
                 if source.package != annotations.package || source.path != annotations.path {
                     return Err(Error::Invalid("source and annotations belong to different files"));
+                }
+                if let Some(references) = references {
+                    let members = self.selected_members(
+                        (source.element, source_node), (annotations.element, annotation_node), references,
+                    )?;
+                    return Ok(Some(KnownFile { source, source_node: source_file_id, annotations, members }));
                 }
                 let mut members = BTreeMap::new();
                 let mut visited = BTreeSet::new();
@@ -99,6 +112,53 @@ impl GraphRead<'_> {
             }
             _ => Err(Error::Invalid("only one prior source plane exists")),
         }
+    }
+
+    /// Follow only the closure boundary supplied by the delta. A position
+    /// is authenticated by child edges starting from the exact selected
+    /// old source/annotation header, not arbitrary global node lookup.
+    fn selected_members(
+        &self,
+        executable: (Identity, NodeId),
+        annotation: (Identity, NodeId),
+        references: &[CstReference],
+    ) -> Result<BTreeMap<Identity, (NodeId, StructuralElement)>, Error> {
+        let mut members = BTreeMap::new();
+        let mut visited = BTreeMap::new();
+        for reference in references {
+            let (mut expected, mut current) = match reference.plane {
+                SourcePlane::Executable => executable,
+                SourcePlane::Annotation => annotation,
+            };
+            for slot in reference.path.iter().copied().map(Some).chain([None]) {
+                if let std::collections::btree_map::Entry::Vacant(entry) = visited.entry(current) {
+                    let node = load(&self.tx, current)?;
+                    let record: CstRecord = serde_json::from_slice(node.data())?;
+                    if identity(&record.element)? != record.wire || node.kind() != node_kind(&record.element)
+                        || children(&record.element).len() != node.edges().len()
+                    {
+                        return Err(Error::Invalid("stored CST reference node is not canonical"));
+                    }
+                    entry.insert((record, node));
+                }
+                let (record, node) = &visited[&current];
+                if record.wire != expected { return Err(Error::Invalid("stored CST reference disagrees with its parent")); }
+                let Some(slot) = slot else {
+                    if reference.id != expected || members.insert(expected, (current, record.element.clone())).is_some() {
+                        return Err(Error::Invalid("old CST position does not identify the claimed element"));
+                    }
+                    break;
+                };
+                let child = node.edges().get(slot as usize)
+                    .ok_or(Error::Invalid("old CST position has no such child"))?;
+                if child.kind != EdgeKind::Contains || child.slot != slot {
+                    return Err(Error::Invalid("old CST position is not a child"));
+                }
+                expected = children(&record.element)[slot as usize];
+                current = child.to;
+            }
+        }
+        Ok(members)
     }
 }
 

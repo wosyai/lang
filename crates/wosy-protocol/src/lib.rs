@@ -43,6 +43,18 @@ pub struct CstAddition {
     pub element: StructuralElement,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SourcePlane { Executable, Annotation }
+
+/// Reuse is proved by a tree position relative to the exact old file, not
+/// by a content digest alone.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CstReference {
+    pub id: Identity,
+    pub plane: SourcePlane,
+    pub path: Vec<u32>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CstDelta {
     pub package: Identity,
@@ -52,6 +64,7 @@ pub struct CstDelta {
     pub file: Option<Identity>,
     pub annotations: Option<Identity>,
     pub additions: Vec<CstAddition>,
+    pub reused: Vec<CstReference>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

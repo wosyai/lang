@@ -90,7 +90,7 @@ impl SourcePlan {
             self.removed.push((package.0, path.clone()));
             self.deltas.push(CstDelta {
                 package, path, previous_file: Some(Identity(file.executable)),
-                file: None, annotations: None, additions: Vec::new(),
+                file: None, annotations: None, additions: Vec::new(), reused: Vec::new(),
             });
         }
         self
