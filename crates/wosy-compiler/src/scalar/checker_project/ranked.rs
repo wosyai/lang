@@ -385,7 +385,7 @@ pub(super) fn verify_capped_wide<'a>(
         return Err(ProjectCheck::Unsupported);
     }
     let mut captured = None;
-    if !matches!(verify_impl(plan, rank, Some(&mut captured))?, RankedInductionOutcome::Premise(InductionPremise::Established)) {
+    if !matches!(verify_impl(plan, rank, Some(&mut captured), false)?, RankedInductionOutcome::Premise(InductionPremise::Established)) {
         return Err(ProjectCheck::Unsupported);
     }
     captured.ok_or(ProjectCheck::Unsupported)
@@ -397,7 +397,7 @@ pub(super) fn verify_capped_wide<'a>(
 pub(super) struct BinaryOrdinaryPrefix {
     pub(super) value: BigInt,
     pub(super) steps: Vec<failure_search::PathStep>,
-    pub(super) applicable: Option<Vec<BigInt>>,
+    pub(super) applicability: BinaryProofApplicability,
 }
 
 pub(super) fn binary_ordinary_prefix(
@@ -425,10 +425,15 @@ pub(super) fn binary_ordinary_prefix(
     let mut steps=Vec::new();
     let mut pending=Vec::new();
     let mut seen=HashSet::new();
-    let (value, applicable)=loop {
+    let mut applicability=BinaryProofApplicability {args:None,suffix:None,returned_at:None};
+    let value='outer: loop {
         charge(work,tuple.len().saturating_add(1))?;
         let arguments=tuple.iter().collect::<Vec<_>>();
-        if recipe.admits(target,&arguments) { break (recipe.value.clone(),Some(tuple)); }
+        if applicability.args.is_none() && recipe.admits(target,&arguments) {
+            applicability.args=Some(tuple.clone());
+            applicability.suffix=pending.last().cloned();
+            if let Some(value)=&recipe.value {break value.clone();}
+        }
         if !seen.insert(tuple.clone()) { return Err(ProjectCheck::Unsupported); }
         let mut block=structure.root;
         loop {
@@ -452,9 +457,10 @@ pub(super) fn binary_ordinary_prefix(
             }
             if let Some(value)=literal(output) {
                 if !integer_literal_fits_type(value,&result.ty) { return Err(ProjectCheck::Unsupported); }
-                steps.push(failure_search::PathStep::Output(at(output)?));
-                for site in pending.into_iter().rev() { steps.push(failure_search::PathStep::Return(site)); }
-                return Ok(BinaryOrdinaryPrefix {value:value.clone(),steps,applicable:None});
+                let returned_at=at(output)?;
+                steps.push(failure_search::PathStep::Output(returned_at.clone()));
+                applicability.returned_at=Some(returned_at);
+                break 'outer value.clone();
             }
             let signature=body.checked_call_signatures.get(&output).ok_or(ProjectCheck::Unsupported)?;
             if structure.checker_direct_targets.get(&output)!=Some(&target)
@@ -493,18 +499,25 @@ pub(super) fn binary_ordinary_prefix(
         }
     };
     for site in pending.into_iter().rev() { steps.push(failure_search::PathStep::Return(site)); }
-    Ok(BinaryOrdinaryPrefix{value,steps,applicable})
+    Ok(BinaryOrdinaryPrefix{value,steps,applicability})
 }
 
 pub(super) fn verify<'a>(
     plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>,
 ) -> Result<RankedInductionOutcome<'a>, ProjectCheck> {
-    verify_impl(plan, rank, None)
+    verify_impl(plan, rank, None, false)
+}
+
+pub(super) fn verify_binary_step_diagnostic<'a>(
+    plan: &'a PlannedModuleProof<'_>, rank:&TypedInductionRank<'_>,
+)->Result<RankedInductionOutcome<'a>,ProjectCheck> {
+    verify_impl(plan,rank,None,rank.entries().len()==2&&rank.float_entry().is_none())
 }
 
 fn verify_impl<'a>(
     plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>,
     mut capture: Option<&mut Option<CappedTailRecipe>>,
+    diagnose_binary_step: bool,
 ) -> Result<RankedInductionOutcome<'a>, ProjectCheck> {
     let typed = &plan.typed;
     let body = typed.body;
@@ -666,9 +679,18 @@ fn verify_impl<'a>(
                 }
             }
             let args = self_use(plan.name, self_step, self_terminated, typed, rank)?;
+            let next = path.transition(&entry, rank, &args, &mut work)?;
+            if diagnose_binary_step && matches!(next,InductionPremise::NotStrict|InductionPremise::CalleeWhereUnproved) {
+                // A failing authored edge is not a candidate runtime
+                // recurrence result. Show a point that actually fails
+                // the step before asking whether the citation matches
+                // the return expression used to close this proof.
+                if let Some(diagnostic)=exact_binary_step_diagnostic(plan,rank,self_step,&path,&entry,&args,&next,&mut work)? {
+                    return Ok(RankedInductionOutcome::StepRefuted(diagnostic));
+                }
+            }
             check_tail(plan, rank, output, runtime, &args)?;
             matched_calls += 1;
-            let next = path.transition(&entry, rank, &args, &mut work)?;
             if let Some(capture) = &mut capture {
                 let RankLane::Integers(entry) = &entry else { return Err(ProjectCheck::Unsupported); };
                 if capture.is_some() { return Err(ProjectCheck::Unsupported); }
@@ -709,6 +731,61 @@ fn verify_impl<'a>(
     Ok(if !entry.reachable() { RankedInductionOutcome::NoApplicable }
         else if let Some(base) = failure { RankedInductionOutcome::Refuted(base) }
         else { RankedInductionOutcome::Premise(premise) })
+}
+
+fn exact_binary_step_diagnostic(
+    plan:&PlannedModuleProof<'_>, rank:&TypedInductionRank<'_>, step:&ScalarBlockItem,
+    path:&RankLane, entry:&RankLane, arguments:&[Coordinate<'_>], reason:&InductionPremise, work:&mut usize,
+)->Result<Option<Diagnostic>,ProjectCheck> {
+    use crate::{DiagnosticLabel,DiagnosticLabelKind,DiagnosticSeverity};
+    use wosy_syntax::SourceSpan;
+    let (RankLane::Integers(path),RankLane::Integers(domain))=(path,entry) else {return Ok(None);};
+    let [left,right]=path.0.as_slice() else {return Ok(None);};
+    let (Some((ll,lh)),Some((rl,rh)))=(left.extremes(),right.extremes()) else {return Ok(None);};
+    let step_span=match step {ScalarBlockItem::Expression(expression)=>expression_span(expression),_=>return Ok(None)};
+    let predicate=match reason {
+        InductionPremise::NotStrict=>"the cited step does not establish strict descent",
+        InductionPremise::CalleeWhereUnproved=>"the cited arguments do not satisfy the proof's where condition",
+        _=>return Ok(None),
+    };
+    let mut candidates = [(ll, rl), (ll, rh), (lh, rl), (lh, rh)]
+        .map(|(left, right)| [left.clone(), right.clone()]).to_vec();
+    if *reason == InductionPremise::CalleeWhereUnproved {
+        // Global extrema can both enter the where domain while a
+        // translated interval crosses an interior hole. Find a real
+        // witness by pulling the first uncovered value back to its axis.
+        for (axis, ((active, allowed), argument)) in path.0.iter()
+            .zip(&domain.0).zip(arguments).enumerate()
+        {
+            let Coordinate::Offset { add, magnitude } = argument else { continue; };
+            let offset = if *add { (*magnitude).clone() } else { -*magnitude };
+            let probes = (usize::BITS - allowed.interval_count().leading_zeros()) as usize + 1;
+            charge(work, active.interval_count().saturating_mul(probes))?;
+            if let Some(outside) = active.intervals().find_map(|(lo, hi)|
+                allowed.first_uncovered_in_interval(&(lo + &offset), &(hi + &offset)))
+            {
+                let mut point = [ll.clone(), rl.clone()];
+                point[axis] = outside - offset;
+                candidates.push(point);
+            }
+        }
+    }
+    for [l, r] in candidates {
+        let point = Rectangle(vec![IntegerSet::singleton(&l), IntegerSet::singleton(&r)]);
+        if transition(rank, domain, &point, arguments, work)? != *reason { continue; }
+        let span = |range| SourceSpan::new(plan.proof_source.clone(), range);
+        let [first, second] = plan.typed.input_names.as_slice() else { return Ok(None); };
+        return Ok(Some(Diagnostic {
+            code: String::new(), severity: DiagnosticSeverity::Error, message: "proof obligation failed".to_owned(),
+            labels: vec![
+                DiagnosticLabel { kind: DiagnosticLabelKind::Primary, span: span(step_span), message: predicate.to_owned() },
+                DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: span(wosy_syntax::byte_span(plan.proof)),
+                    message: "proof declaration".to_owned() },
+            ],
+            notes: vec![format!("symbolic call entry: {first} = {l}, {second} = {r}")],
+        }));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

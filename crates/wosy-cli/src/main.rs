@@ -1297,7 +1297,8 @@ fn publish_configured_check_receipts_with_limit(
         CheckPublicationError::InvalidPath { .. } | CheckPublicationError::ConflictingPath { .. } => unsupported_output(),
     })?;
     if scope == ScalarCheckerScope::MainFlowOnly
-        && (publication.report.symbolic_diagnostic.is_some() || !publication.report.additional_symbolic_diagnostics.is_empty())
+        && (publication.report.symbolic_diagnostic.is_some() || !publication.report.additional_symbolic_diagnostics.is_empty()
+            || !publication.report.symbolic_step_diagnostics.is_empty())
     {
         return Err(unsupported_output());
     }
@@ -1465,6 +1466,7 @@ fn ordered_check_diagnostics(
             notes,
         }
     });
+    let symbolic = symbolic.chain(report.symbolic_step_diagnostics.iter().cloned());
     let contextual = report.contextual_diagnostic.iter().chain(&report.additional_contextual_diagnostics).map(|failure| {
         let mut labels = vec![
             DiagnosticLabel { kind: DiagnosticLabelKind::Primary, span: failure.goal.clone(),
