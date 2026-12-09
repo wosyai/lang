@@ -115,15 +115,23 @@ pub enum Outcome {
     Rejected,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RootLease {
+    pub id: Identity,
+    pub expires_unix_millis: u64,
+}
+
 /// Responses return command data, never a connection to the compiler graph.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Response {
     Prepared {
         preparation: Identity,
+        lease: RootLease,
         fragments: Vec<ComptimeFragment>,
     },
     Published {
         snapshot: Identity,
+        lease: RootLease,
         projection: Projection,
         outcome: Outcome,
         diagnostics: Vec<Diagnostic>,
@@ -133,7 +141,7 @@ pub enum Response {
     Retained,
     Pins(Vec<(String, Identity)>),
     Failed { message: String },
-    PreparationRejected { source_snapshot: Identity, diagnostics: Vec<Diagnostic> },
+    PreparationRejected { source_snapshot: Identity, lease: RootLease, diagnostics: Vec<Diagnostic> },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

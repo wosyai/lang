@@ -7,7 +7,7 @@ use crate::{
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedInputs},
 };
 use std::collections::BTreeSet;
-use wosy_protocol::{Artifact, ComptimeFragment, Diagnostic, Outcome, Projection, Request, Response};
+use wosy_protocol::{Artifact, ComptimeFragment, Diagnostic, Outcome, Projection, Request, Response, RootLease};
 
 /// The host lists only unresolved invocations in the client request. It
 /// includes cached invocations in expected only after ranking their inputs.
@@ -98,17 +98,19 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                 }
                 let request = PreparationRequest { base, revision, deltas: lowered };
                 let inputs = self.producers.resolve(&request)?;
+                let source_lease = wire_lease(scope.source);
+                let prepared_lease = wire_lease(scope.prepared);
                 match prepare_revision(self.store, scope, request, inputs).await {
                     Ok(PreparationResponse::ReconcileBase) => Ok(Response::MissingBase),
                     Ok(PreparationResponse::Rejected { source_snapshot, diagnostics }) => {
-                        Ok(Response::PreparationRejected { source_snapshot: source_snapshot.wire(), diagnostics })
+                        Ok(Response::PreparationRejected { source_snapshot: source_snapshot.wire(), lease: source_lease, diagnostics })
                     }
                     Ok(PreparationResponse::Prepared(prepared)) => {
                         let SelectedComptime { expected, missing } = self.producers.select_comptime(&prepared)?;
                         validate_selection(&expected, &missing)?;
                         let preparation = prepared.snapshot.wire();
                         self.pending = Some(Pending { prepared, invocations: expected });
-                        Ok(Response::Prepared { preparation, fragments: missing })
+                        Ok(Response::Prepared { preparation, lease: prepared_lease, fragments: missing })
                     }
                     Err(crate::prepare::PrepareError::Graph(error)) => Err(error),
                     Err(crate::prepare::PrepareError::User(_)) => {
@@ -156,6 +158,7 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                 }
                 Ok(Response::Published {
                     snapshot: result.root.wire(),
+                    lease: wire_lease(scope.prepared),
                     projection,
                     outcome: result.outcome,
                     diagnostics: result.diagnostics,
@@ -188,4 +191,8 @@ fn validate_selection(expected: &[ExpectedInvocation], missing: &[ComptimeFragme
         return Err(Error::Invalid("Prepare requires a comptime fragment not given to the runner"));
     }
     Ok(())
+}
+
+fn wire_lease(grant: LeaseGrant) -> RootLease {
+    RootLease { id: wosy_protocol::Identity(grant.lease.0), expires_unix_millis: grant.expires_unix_millis }
 }

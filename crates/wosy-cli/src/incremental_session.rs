@@ -5,11 +5,12 @@ use std::{future::Future, io};
 use wosy_project::incremental_state::{ClientState, Revision};
 use wosy_protocol::{
     Artifact, ComptimeFragment, ComptimeResult, Diagnostic, Identity, Outcome, Projection,
-    Request, Response, WorkspaceRevision,
+    Request, Response, RootLease, WorkspaceRevision,
 };
 
 pub struct Published {
     pub snapshot: Identity,
+    pub lease: RootLease,
     pub outcome: Outcome,
     pub diagnostics: Vec<Diagnostic>,
     pub artifacts: Vec<Artifact>,
@@ -48,11 +49,11 @@ where
     }
     let response = daemon.request(Request::Prepare { base: source.base, revision: wire, lowered: source.deltas }).await?;
     let (preparation, fragments) = match response {
-        Response::Prepared { preparation, fragments } => (preparation, fragments),
-        Response::PreparationRejected { source_snapshot, diagnostics } => {
+        Response::Prepared { preparation, fragments, .. } => (preparation, fragments),
+        Response::PreparationRejected { source_snapshot, lease, diagnostics } => {
             acknowledge(state, worktree, &local, source_snapshot, &source.edited_files, &source.removed)?;
             return Ok(Attempt::PreparationRejected(Published {
-                snapshot: source_snapshot, outcome: Outcome::Rejected, diagnostics, artifacts: Vec::new(),
+                snapshot: source_snapshot, lease, outcome: Outcome::Rejected, diagnostics, artifacts: Vec::new(),
             }));
         }
         Response::MissingBase => {
@@ -74,13 +75,13 @@ where
         comptime.push(value);
     }
     match daemon.request(Request::Derive { preparation, comptime, projection }).await? {
-        Response::Published { snapshot, projection: served, outcome, diagnostics, artifacts }
+        Response::Published { snapshot, lease, projection: served, outcome, diagnostics, artifacts }
             if served == projection =>
         {
             // Even rejected commands can have an accepted source snapshot.
             // Source retention is not the command's semantic verdict.
             acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed)?;
-            Ok(Attempt::Published(Published { snapshot, outcome, diagnostics, artifacts }))
+            Ok(Attempt::Published(Published { snapshot, lease, outcome, diagnostics, artifacts }))
         }
         Response::MissingBase => {
             if let Some(base) = source.base {
