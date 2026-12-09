@@ -74,6 +74,14 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
+    pub fn literal_field(&mut self, root: &SemanticExecutionAddress, ordinal: usize)
+        -> SemanticLookup<SemanticProjection>
+    {
+        only(self.reads.read(SemanticQuery::LiteralField { root: root.clone(), ordinal }), |fact| match fact {
+            SemanticFact::Projection(field) => Some(field), _ => None,
+        })
+    }
+
     pub fn binding_install(&mut self, root: &SemanticExecutionAddress, block: usize, item: usize)
         -> SemanticLookup<SemanticBindingInstall>
     {

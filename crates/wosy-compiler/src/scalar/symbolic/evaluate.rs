@@ -4,8 +4,8 @@ use super::{ActivationId, ArrayInstance, CallActivation, CellContent, CellId, Ce
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root,
     CoreOperationId, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
-    SemanticStorageFact, SemanticPrimitive, SemanticTemplateId, SemanticType, UnaryOperator};
-use std::collections::{HashMap, VecDeque};
+    SemanticStorageFact, SemanticPrimitive, SemanticProjection, SemanticNominalId, SemanticNominalKind, SemanticTemplateId, SemanticType, UnaryOperator};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -14,6 +14,7 @@ pub enum Value {
     Integer(Term),
     Array(InitializedArray),
     SparseArray(SparseArray),
+    Record(SymbolicRecord),
     Place(SymbolicPlace),
     Unit,
 }
@@ -21,8 +22,29 @@ pub enum Value {
 #[derive(Clone, Debug)]
 pub enum SymbolicPlace {
     Cell(CellId),
+    Field { source: Box<SymbolicPlace>, owner: SemanticNominalId, name: String },
     Unbound(SemanticStorageFact),
     Index { source: Box<SymbolicPlace>, index: Term },
+}
+
+#[derive(Clone, Debug)]
+pub struct SymbolicRecord {
+    pub owner: SemanticNominalId,
+    fields: Arc<BTreeMap<String, Value>>,
+}
+
+impl SymbolicRecord {
+    pub fn field(&self, owner: &SemanticNominalId, name: &str) -> Option<&Value> {
+        if &self.owner != owner { return None; }
+        self.fields.get(name)
+    }
+
+    fn replace(&self, owner: &SemanticNominalId, name: &str, value: Value) -> Option<Self> {
+        self.field(owner, name)?;
+        let mut next = self.clone();
+        *Arc::make_mut(&mut next.fields).get_mut(name)? = value;
+        Some(next)
+    }
 }
 
 impl Value {
@@ -632,20 +654,33 @@ impl PreparedExecution<'_> {
         if matches!(op.operation, Op::ReadName | Op::ReadMember) {
             let Node::Expression(ordinal) = node else { return None; };
             let SemanticLookup::Found(storage) = self.storage(root, ordinal) else { return None; };
-            let cell = match storage {
-                SemanticStorageFact::Local(local) => {
-                    if let SemanticLocalSlot::Parameter { position } = local {
-                        if !state.locals.contains_key(&local) {
-                            return Some(vec![state.arguments.get(position)?.ready()?.clone()]);
-                        }
+            let value = match &storage {
+                SemanticStorageFact::Local(local) => match state.locals.get(local) {
+                    Some(cell) => initialized_cell(cell, memory)?,
+                    None => {
+                        let SemanticLocalSlot::Parameter { position } = local else { return None; };
+                        state.arguments.get(*position)?.ready()?
                     }
-                    state.locals.get(&local)?
-                }
-                SemanticStorageFact::Module(symbol) => modules.get(&symbol)?,
+                },
+                SemanticStorageFact::Module(symbol) => initialized_cell(modules.get(symbol)?, memory)?,
                 _ => return None,
             };
-            let CellState::Initialized(value) = memory.observe(cell)?.state else { return None; };
-            return Some(vec![value.clone()]);
+            if op.operation == Op::ReadName { return Some(vec![value.clone()]); }
+            return match self.projection(root, ordinal) {
+                SemanticLookup::Found(SemanticProjection::Field { owner, name, bits: None, raw_receiver: false }) => {
+                    let record = match value {
+                        Value::Record(record) => record,
+                        Value::Place(place) => match observe_place(place, memory)? {
+                            Value::Record(record) => record, _ => return None,
+                        },
+                        _ => return None,
+                    };
+                    Some(vec![record.field(&owner, &name)?.clone()])
+                }
+                // A qualified ordinary module value is not a field projection.
+                SemanticLookup::Absent if matches!(&storage, SemanticStorageFact::Module(_)) => Some(vec![value.clone()]),
+                _ => None,
+            };
         }
         let SemanticLookup::Found(operands) = self.operands(root, node) else { return None; };
         let child = |role| operands.iter().find(|operand| operand.role == role).map(|operand| operand.child);
@@ -716,6 +751,37 @@ impl PreparedExecution<'_> {
                 Some(vec![value.clone()])
             }
             Op::Block => state.values.get(&child(Role::BlockBody)?).cloned(),
+            Op::ConstructStruct => {
+                let Node::Expression(_) = node else { return None; };
+                let SemanticType::Struct { module, name } = &op.ty else { return None; };
+                let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
+                if operands.iter().any(|operand| matches!(operand.role, Role::AggregateFieldAllocator(_))) {
+                    return None; // Allocation-aware aggregate installation follows its own typed effect.
+                }
+                let mut fields = BTreeMap::new();
+                for operand in operands.iter().filter(|operand| matches!(operand.role, Role::AggregateField(_))) {
+                    let Node::Expression(field_ordinal) = operand.child else { return None; };
+                    let SemanticLookup::Found(SemanticProjection::Field { owner: destination, name, bits: None, .. }) =
+                        self.literal_field(root, field_ordinal) else { return None; };
+                    if destination != owner || fields.insert(name, one(&state.values, operand.child)?.clone()).is_some() {
+                        return None;
+                    }
+                }
+                Some(vec![Value::Record(SymbolicRecord { owner, fields: Arc::new(fields) })])
+            }
+            Op::ProjectField | Op::FieldPlace => {
+                let (Node::Expression(ordinal) | Node::Place(ordinal)) = node else { return None; };
+                let SemanticLookup::Found(SemanticProjection::Field { owner, name, bits: None, raw_receiver: false }) =
+                    self.projection(root, ordinal) else { return None; };
+                if op.operation == Op::FieldPlace {
+                    let Value::Place(place) = one(&state.values, child(Role::PlaceBase)?)? else { return None; };
+                    Some(vec![Value::Place(SymbolicPlace::Field { source: Box::new(place.clone()), owner, name })])
+                } else {
+                    if operands.iter().any(|operand| matches!(operand.role, Role::ValueFieldIndex(_))) { return None; }
+                    let Value::Record(record) = one(&state.values, child(Role::ValueFieldReceiver)?)? else { return None; };
+                    Some(vec![record.field(&owner, &name)?.clone()])
+                }
+            }
             Op::ConstructArray => {
                 let SemanticType::Array { length, .. } = op.ty else { return None; };
                 let mut elements = operands.iter().filter_map(|operand| match operand.role {
@@ -780,6 +846,11 @@ fn update_place(
     place: SymbolicPlace, value: Value, frame: &mut Frame, modules: &mut HashMap<SemanticSymbolId, CellId>,
     memory: &mut Memory<Value>, path: &PathCondition, ids: &mut EvaluationIds,
 ) -> bool {
+    if let SymbolicPlace::Field { source, owner, name } = &place {
+        let Some(Value::Record(before)) = observe_place(source, memory) else { return false; };
+        let Some(updated) = before.replace(owner, name, value) else { return false; };
+        return update_place(source.as_ref().clone(), Value::Record(updated), frame, modules, memory, path, ids);
+    }
     if let SymbolicPlace::Index { source, index } = &place {
         let Some(before) = observe_place(source, memory) else { return false; };
         let updated = match before {
@@ -805,16 +876,24 @@ fn update_place(
             frame.locals.entry(local).or_insert_with(|| memory.reserve(ids)).clone(),
         SymbolicPlace::Unbound(SemanticStorageFact::Module(symbol)) =>
             modules.entry(symbol).or_insert_with(|| memory.reserve(ids)).clone(),
-        SymbolicPlace::Unbound(_) | SymbolicPlace::Index { .. } => return false,
+        SymbolicPlace::Unbound(_) | SymbolicPlace::Field { .. } | SymbolicPlace::Index { .. } => return false,
     };
     memory.write(ids, &cell, value)
 }
 
+fn initialized_cell<'m>(cell: &CellId, memory: &'m Memory<Value>) -> Option<&'m Value> {
+    match memory.observe(cell)?.state {
+        CellState::Initialized(value) => Some(value), _ => None,
+    }
+}
+
 fn observe_place<'a>(place: &SymbolicPlace, memory: &'a Memory<Value>) -> Option<&'a Value> {
     match place {
-        SymbolicPlace::Cell(cell) => match memory.observe(cell)?.state {
-            CellState::Initialized(value) => Some(value), _ => None,
-        },
+        SymbolicPlace::Cell(cell) => initialized_cell(cell, memory),
+        SymbolicPlace::Field { source, owner, name } => {
+            let Value::Record(record) = observe_place(source, memory)? else { return None; };
+            record.field(owner, name)
+        }
         SymbolicPlace::Unbound(_) | SymbolicPlace::Index { .. } => None,
     }
 }
@@ -1056,6 +1135,15 @@ mod tests {
             assert_eq!(counter.0, usize::from(take));
             assert_eq!(result.returns.len(), 1);
         }
+    }
+
+    #[test]
+    fn literal_destination_and_field_read_preserve_distinct_nominal_members() {
+        let result = execute("read_record",
+            "struct R { u8 first; u8 second; } u8() read_record = fn { R r = { .second = 19; .first = 3; }; r.second };", &[]);
+        assert!(result.pending.is_empty());
+        let [state] = result.returns.as_slice() else { panic!("one outcome"); };
+        assert!(matches!(&state.outputs[..], [Value::Integer(value)] if value == &Term::constant(19)));
     }
 
     #[test]

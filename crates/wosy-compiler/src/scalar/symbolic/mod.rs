@@ -35,7 +35,7 @@ pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState
 
 mod evaluate;
 
-pub use evaluate::{ClosedReturn, ExecutionPartition, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, SymbolicPlace, Value};
+pub use evaluate::{ClosedReturn, ExecutionPartition, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, SymbolicPlace, SymbolicRecord, Value};
 
 mod pure;
 

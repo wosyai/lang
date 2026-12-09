@@ -57,6 +57,56 @@ impl PathCondition {
         Some(Self { integers: self.integers.within(term, low, high)?, booleans: self.booleans.clone() })
     }
 
+    pub fn intersection(&self, other: &Self) -> Option<Self> {
+        let mut booleans = self.booleans.clone();
+        for (name, value) in &other.booleans {
+            if booleans.insert(name.clone(), *value).is_some_and(|before| before != *value) {
+                return None;
+            }
+        }
+        Some(Self { integers: self.integers.intersection(&other.integers)?, booleans })
+    }
+
+    /// True iff every valuation allowed by `other` is also allowed by
+    /// `self`. This compares correlations as well as scalar endpoints.
+    pub fn covers(&self, other: &Self) -> bool {
+        self.booleans.iter().all(|(name, value)| other.booleans.get(name) == Some(value))
+            && self.integers.covers(&other.integers)
+    }
+
+    /// Uncovered states after removing the union of the given disjuncts.
+    /// All conjunctions are interpreted in the same variable space. For
+    /// existential summaries, project auxiliary variables before using this.
+    pub fn uncovered_by<'a>(&self, union: impl IntoIterator<Item = &'a Self>) -> Vec<Self> {
+        let mut residual = vec![self.clone()];
+        for removed in union {
+            if residual.is_empty() { break; }
+            residual = residual.into_iter().flat_map(|state| state.subtract(removed)).collect();
+        }
+        residual
+    }
+
+    fn subtract(self, removed: &Self) -> Vec<Self> {
+        let mut still_matching = self;
+        let mut residual = Vec::new();
+        for (name, want) in &removed.booleans {
+            match still_matching.booleans.get(name) {
+                Some(value) if value == want => {},
+                Some(_) => {
+                    residual.push(still_matching);
+                    return residual;
+                }
+                None => {
+                    residual.extend(still_matching.with_bool(name.clone(), !want));
+                    still_matching.booleans.insert(name.clone(), *want);
+                }
+            }
+        }
+        residual.extend(still_matching.integers.subtract(&removed.integers).into_iter().map(
+            |integers| Self { integers, booleans: still_matching.booleans.clone() }));
+        residual
+    }
+
     pub fn refine(&self, condition: &Condition, truth: bool) -> Vec<Self> {
         match condition {
             Condition::Constant(value) => (*value == truth).then_some(self.clone()).into_iter().collect(),
@@ -110,6 +160,31 @@ impl PathCondition {
 mod tests {
     use super::*;
     use super::super::{Term, Variable};
+
+    #[test]
+    fn inclusion_and_intersection_respect_correlations_and_literals() {
+        use super::super::{Term, Variable};
+        let x = Term::variable(Variable(0));
+        let y = Term::variable(Variable(1));
+        let lt = Condition::Compare(Difference::new(x, y), Relation::Lt);
+        let predicate = Condition::Input(BooleanInput(3));
+        let unrestricted = PathCondition::default();
+        let related = unrestricted.refine(&lt, true).remove(0);
+        let enabled = unrestricted.refine(&predicate, true).remove(0);
+        let disabled = unrestricted.refine(&predicate, false).remove(0);
+        let combined = related.intersection(&enabled).unwrap();
+        assert!(related.covers(&combined));
+        assert!(!combined.covers(&related));
+        assert!(!related.covers(&unrestricted));
+        assert!(enabled.covers(&combined));
+        assert!(combined.intersection(&disabled).is_none());
+        assert!(combined.intersection(&unrestricted.refine(&lt, false).remove(0)).is_none());
+        let not_related = unrestricted.refine(&lt, false).remove(0);
+        assert!(unrestricted.uncovered_by([&related, &not_related]).is_empty());
+        let residual = unrestricted.uncovered_by([&related]);
+        assert!(matches!(&residual[..], [only] if only.covers(&not_related) && not_related.covers(only)));
+        assert!(unrestricted.uncovered_by([&disabled, &enabled]).is_empty());
+    }
 
     #[test]
     fn mutually_exclusive_numeric_conditions_do_not_leave_a_true_path() {

@@ -18,6 +18,7 @@ pub enum SemanticQuery {
     Operation { root: SemanticExecutionAddress, ordinal: usize },
     Invocation { root: SemanticExecutionAddress, ordinal: usize },
     Projection { root: SemanticExecutionAddress, ordinal: usize },
+    LiteralField { root: SemanticExecutionAddress, ordinal: usize },
     Storage { root: SemanticExecutionAddress, ordinal: usize },
     Operands { root: SemanticExecutionAddress, parent: SemanticNode },
     Flow(SemanticExecutionAddress),
@@ -369,6 +370,27 @@ impl<'a> Execution<'a> {
         }
     }
 
+    fn ordinary_qualified_value(&self, ordinal: usize) -> bool {
+        let key = reference::OccurrenceOrdinal(ordinal);
+        let is_module_value = |body: &reference::FunctionCallSites| matches!(
+            body.semantic_member(key), Some(reference::PreparedMemberIdentity::QualifiedModuleValue(_)));
+        match self {
+            Self::Body(body) => is_module_value(body.prepared),
+            Self::Initialization(init) => matches!(
+                init.topology.identities.members.get(&key), Some(control::InitializationMember::Module { .. })),
+            Self::Closure(closure) => is_module_value(closure.body),
+        }
+    }
+
+    fn literal_field(&self, ordinal: usize) -> Option<SemanticProjection> {
+        let id = self.structure().0.literal_fields.get(&reference::OccurrenceOrdinal(ordinal))?;
+        match self {
+            Self::Body(body) => projection::field(body.symbols, body.project, id),
+            Self::Initialization(init) => projection::field(init.symbols, init.project, id),
+            Self::Closure(closure) => projection::field(closure.symbols, closure.project, id),
+        }
+    }
+
     fn storage(&self, ordinal: reference::OccurrenceOrdinal) -> Option<SemanticStorage<'a>> {
         match self {
             Self::Body(body) => storage::callable(body.prepared, body.symbols, ordinal),
@@ -527,6 +549,9 @@ fn compare_query(
                 if let Some(projection) = body.projection(*ordinal) {
                     return SemanticLookup::Found(SemanticFact::Projection(projection));
                 }
+                if body.ordinary_qualified_value(*ordinal) {
+                    return SemanticLookup::Absent;
+                }
                 match body.structure().1.get(*ordinal).map(|row| row.operation) {
                     Some(SemanticOperation::ProjectField | SemanticOperation::FieldPlace
                          | SemanticOperation::ConstructEnum | SemanticOperation::ReadMember) =>
@@ -534,6 +559,9 @@ fn compare_query(
                     _ => SemanticLookup::Absent,
                 }
             }),
+        SemanticQuery::LiteralField { root, ordinal } => execution(prepared, root)
+            .bind(|body| body.literal_field(*ordinal).map(SemanticFact::Projection)
+                .map_or(SemanticLookup::Absent, SemanticLookup::Found)),
         SemanticQuery::Storage { root, ordinal } => execution(prepared, root)
             .bind(|body| {
                 let key = reference::OccurrenceOrdinal(*ordinal);

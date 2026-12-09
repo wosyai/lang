@@ -123,6 +123,40 @@ impl IntegerSpace {
             .into_iter().next()
     }
 
+    pub(crate) fn intersection(&self, other: &Self) -> Option<Self> {
+        let mut result = self.clone();
+        for edge in &other.edges {
+            if !result.edges.contains(edge) { result.edges.push(edge.clone()); }
+        }
+        result.is_feasible().then_some(result)
+    }
+
+    /// Every constraint in this conjunction follows from the other space.
+    pub(crate) fn covers(&self, other: &Self) -> bool {
+        self.edges.iter().all(|(from, to, weight)| {
+            other.shortest(from, to).is_some_and(|minimum| &minimum <= weight)
+        })
+    }
+
+    /// Each result rejects the first failed atom of the given disjunct,
+    /// so results are disjoint and retain every remaining valuation.
+    pub(crate) fn subtract(&self, removed: &Self) -> Vec<Self> {
+        let mut still_matching = self.clone();
+        let mut residual = Vec::new();
+        for (from, to, weight) in &removed.edges {
+            if still_matching.shortest(from, to).is_some_and(|bound| &bound <= weight) {
+                continue;
+            }
+            let mut not_this_atom = still_matching.clone();
+            // Not (to - from <= weight) is (from - to <= -weight - 1).
+            not_this_atom.edges.push((to.clone(), from.clone(), -weight - 1));
+            if not_this_atom.is_feasible() { residual.push(not_this_atom); }
+            still_matching.edges.push((from.clone(), to.clone(), weight.clone()));
+            if !still_matching.is_feasible() { break; }
+        }
+        residual
+    }
+
     pub fn bounds(&self, term: &Term) -> IntegerBounds {
         if term.variable.is_none() {
             return IntegerBounds { low: Some(term.offset.clone()), high: Some(term.offset.clone()) };
