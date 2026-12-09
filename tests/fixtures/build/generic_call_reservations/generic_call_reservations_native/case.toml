@@ -1,3 +1,5 @@
+shared_stdlib = true
+
 [[steps]]
 command = ["wosy", "parse", "app"]
 exit = 0

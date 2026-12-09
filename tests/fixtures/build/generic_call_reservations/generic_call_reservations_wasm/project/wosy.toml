@@ -2,6 +2,9 @@
 name = "generic_call_reservations_wasm"
 default_target = "app"
 
+[dependencies.std]
+path = "stdlib"
+
 [comments]
 categories = []
 
