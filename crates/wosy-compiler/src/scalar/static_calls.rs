@@ -300,6 +300,14 @@ impl PreparedScalarProject {
         self.semantic_modules.module(&self.project, module).map(|module| module.target_layout)
     }
 
+    pub fn semantic_definition(&self, id: &SemanticNominalId) -> SemanticLookup<SemanticDefinition> {
+        semantic::nominal::definition(&self.semantic_modules, &self.project, id)
+    }
+
+    pub fn semantic_layout(&self, id: &SemanticNominalId) -> SemanticLookup<SemanticLayout> {
+        semantic::nominal::layout(&self.semantic_modules, &self.project, id)
+    }
+
     /// Observe one module member in the accepted Prepare snapshot, without
     /// running build validation or generating code.
     pub fn semantic_module_member(

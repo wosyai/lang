@@ -8,12 +8,16 @@ use serde::{Deserialize, Serialize};
 
 mod flow;
 mod invocation;
+mod projection;
+pub use projection::SemanticProjection;
 pub use invocation::{SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget};
 mod lexical;
 mod storage;
+pub(super) mod nominal;
+pub use nominal::{SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind, SemanticVariant};
 pub use storage::{SemanticLocalSlot, SemanticStorage};
 pub use lexical::{SemanticCapture, SemanticClosure, SemanticClosureSite};
-pub use flow::{SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint};
+pub use flow::{SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint};
 
 /// A module instance within a resolved package graph, independent of its file
 /// content revision. Package identity is retained even for equal source bytes.
@@ -45,6 +49,8 @@ pub enum SemanticQuery {
     InitializationSteps(SemanticModuleId),
     NamespaceTarget { module: SemanticModuleId, binding: String },
     TargetLayout(SemanticModuleId),
+    NominalDefinition(SemanticNominalId),
+    NominalLayout(SemanticNominalId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -73,6 +79,8 @@ pub enum SemanticFact {
     InitializationSteps(Vec<SemanticInitializationStep>),
     NamespaceTarget(SemanticModuleId),
     TargetLayout(ScalarTargetLayout),
+    Definition(SemanticDefinition),
+    Layout(SemanticLayout),
 }
 
 /// Actual reads issued against exactly one accepted Prepare snapshot.
@@ -154,6 +162,10 @@ fn compare_query(
             prepared.semantic_namespace_target(module, binding).map(SemanticFact::NamespaceTarget),
         SemanticQuery::TargetLayout(module) =>
             prepared.semantic_target_layout(module).map(SemanticFact::TargetLayout),
+        SemanticQuery::NominalDefinition(id) =>
+            prepared.semantic_definition(id).map(SemanticFact::Definition),
+        SemanticQuery::NominalLayout(id) =>
+            prepared.semantic_layout(id).map(SemanticFact::Layout),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.
         SemanticQuery::ModuleInitialization(_) | SemanticQuery::OrdinaryBody(_) =>
@@ -162,6 +174,15 @@ fn compare_query(
 }
 
 impl<T> SemanticLookup<T> {
+    fn and_then<U>(self, map: impl FnOnce(T) -> Option<U>) -> SemanticLookup<U> {
+        match self {
+            Self::Found(value) => map(value).map_or(SemanticLookup::Unavailable, SemanticLookup::Found),
+            Self::Absent => SemanticLookup::Absent,
+            Self::AmbiguousModule => SemanticLookup::AmbiguousModule,
+            Self::Unavailable => SemanticLookup::Unavailable,
+        }
+    }
+
     pub(super) fn map<U>(self, map: impl FnOnce(T) -> U) -> SemanticLookup<U> {
         match self {
             Self::Found(value) => SemanticLookup::Found(map(value)),
@@ -476,7 +497,26 @@ pub struct SemanticOccurrenceId {
     birth_ordinal: usize,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticStorageIdentity {
+    body: SemanticBodyId,
+    template: Option<SemanticTemplateId>,
+    birth_revision: String,
+    slot: SemanticLocalSlot,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticClosureIdentity {
+    body: SemanticBodyId,
+    template: Option<SemanticTemplateId>,
+    birth_revision: String,
+    site: SemanticClosureSite,
+}
+
 pub struct SemanticBodySnapshot {
+    birth_revision: String,
+    local_slots: BTreeSet<SemanticLocalSlot>,
+    closure_sites: BTreeSet<SemanticClosureSite>,
     body: SemanticBodyId,
     template: Option<SemanticTemplateId>,
     shape: ScalarBlockIdentity,
@@ -488,6 +528,20 @@ pub struct SemanticBodySnapshot {
 }
 
 impl SemanticBodySnapshot {
+    pub fn storage_id(&self, slot: SemanticLocalSlot) -> Option<SemanticStorageIdentity> {
+        self.local_slots.contains(&slot).then(|| SemanticStorageIdentity {
+            body: self.body.clone(), template: self.template.clone(),
+            birth_revision: self.birth_revision.clone(), slot,
+        })
+    }
+
+    pub fn closure_id(&self, site: SemanticClosureSite) -> Option<SemanticClosureIdentity> {
+        self.closure_sites.contains(&site).then(|| SemanticClosureIdentity {
+            body: self.body.clone(), template: self.template.clone(),
+            birth_revision: self.birth_revision.clone(), site,
+        })
+    }
+
     pub fn place_id(&self, ordinal: usize) -> Option<&SemanticOccurrenceId> {
         (self.roles.get(ordinal) == Some(&reference::OccurrenceRole::Place))
             .then(|| self.ids.get(ordinal)).flatten()
@@ -557,6 +611,18 @@ impl<'a> SemanticInitialization<'a> {
             matches!(self.topology.call_targets.get(&reference::OccurrenceOrdinal(ordinal)),
                 Some(control::ModuleInitializationCallTarget::Core(CoreOperationId::SystemPanic)))
         })
+    }
+
+    pub fn canonical_type(&self, ordinal: usize) -> Option<SemanticType> {
+        let row = self.topology.occurrences.get(ordinal)?;
+        let (_, ty) = checked_occurrence_type(
+            &self.topology.structure, row.role, reference::OccurrenceOrdinal(ordinal),
+        );
+        self.symbols.resolved_type(self.project, ty?)
+    }
+
+    pub fn projection(&self, ordinal: usize) -> Option<SemanticProjection> {
+        projection::initialization(self, ordinal)
     }
 
     pub fn invocation(&self, ordinal: usize) -> SemanticLookup<SemanticInvocation> {
@@ -688,6 +754,18 @@ impl<'a> SemanticBody<'a> {
         callable_flow(self.prepared)
     }
 
+    pub fn projection(&self, ordinal: usize) -> Option<SemanticProjection> {
+        projection::callable(self.prepared, self.symbols, self.project, ordinal)
+    }
+
+    pub fn canonical_type(&self, ordinal: usize) -> Option<SemanticType> {
+        let row = self.prepared.occurrences.get(ordinal)?;
+        let (_, ty) = checked_occurrence_type(
+            &self.prepared.structure, row.role, reference::OccurrenceOrdinal(ordinal),
+        );
+        self.symbols.resolve_bound_type(self.project, ty?, &self.prepared.boundary.generics)
+    }
+
     pub fn invocation(&self, ordinal: usize) -> SemanticLookup<SemanticInvocation> {
         invocation::callable(self.prepared, self.symbols, self.project, ordinal)
     }
@@ -702,6 +780,18 @@ impl<'a> SemanticBody<'a> {
         let signature = scalar_type_identity(&self.declaration.signature);
         let edges = self.prepared.structure.edges.clone();
         let roles: Vec<_> = self.prepared.occurrences.iter().map(|row| row.role).collect();
+        let local_slots = self.prepared.structure.binding_slots.values().filter_map(|slot| *slot).collect();
+        let mut closure_sites = BTreeSet::new();
+        for (block, region) in self.prepared.structure.blocks.iter().enumerate() {
+            for row in &region.items {
+                if matches!(row.kind, control::BlockItemKind::ClosureConstruction { .. }) {
+                    closure_sites.insert(SemanticClosureSite::LocalFunction { block, item: row.position });
+                }
+            }
+        }
+        closure_sites.extend(self.prepared.occurrences.iter().enumerate().filter_map(|(occurrence, row)|
+            (row.operation == SemanticOperation::ConstructCallable)
+                .then_some(SemanticClosureSite::Literal { occurrence })));
         let matches = previous.filter(|old| {
             old.body == self.id
                 && old.template == self.template
@@ -710,6 +800,8 @@ impl<'a> SemanticBody<'a> {
                 && old.parameters == self.declaration.parameters
                 && old.edges == edges
                 && old.roles == roles
+                && old.local_slots == local_slots
+                && old.closure_sites == closure_sites
         });
         let ids = match matches {
             Some(old) => old.ids.clone(),
@@ -721,6 +813,9 @@ impl<'a> SemanticBody<'a> {
             }).collect(),
         };
         SemanticBodySnapshot {
+            birth_revision: matches.map_or_else(|| self.provenance.revision.clone(), |old| old.birth_revision.clone()),
+            local_slots,
+            closure_sites,
             body: self.id.clone(),
             template: self.template.clone(),
             shape,
@@ -1073,7 +1168,8 @@ impl SemanticModuleIndex {
         let Some(prepared) = calls.function_body(module, item, None) else {
             return SemanticLookup::Unavailable;
         };
-        SemanticLookup::Found(SemanticBody { id: id.clone(), declaration, provenance: &source.source, prepared, template: None, symbols: self, project })
+        let template = self.template_id(project, id, declaration);
+        SemanticLookup::Found(SemanticBody { id: id.clone(), declaration, provenance: &source.source, prepared, template, symbols: self, project })
     }
 
     pub(super) fn templates<'a>(
@@ -1217,6 +1313,23 @@ mod tests {
     }
 
     #[test]
+    fn layout_is_read_only_by_consumers_that_ask_for_it() {
+        let from = source("p", "layout");
+        let id = SemanticNominalId {
+            module: (&from).into(), name: "Reading".to_owned(), kind: SemanticNominalKind::Struct,
+        };
+        let text = "struct Reading { *?u8 data; }";
+        let native = prepare(from.clone(), text, ScalarTargetLayout::NATIVE64);
+        let wasm = prepare(from, text, ScalarTargetLayout::WASM32);
+        let mut reads = native.semantic_queries();
+        let definition = SemanticQuery::NominalDefinition(id.clone());
+        let layout = SemanticQuery::NominalLayout(id);
+        assert!(matches!(reads.read(definition), SemanticLookup::Found(SemanticFact::Definition(_))));
+        assert!(matches!(reads.read(layout.clone()), SemanticLookup::Found(SemanticFact::Layout(_))));
+        assert_eq!(reads.finish().changed(&wasm), vec![layout]);
+    }
+
+    #[test]
     fn short_circuit_cfg_orders_operands_and_only_enters_the_selected_branch() {
         let from = source("p", "flow");
         let id = SemanticBodyId { module: (&from).into(), name: "route".into() };
@@ -1283,6 +1396,9 @@ mod tests {
         let SemanticLookup::Found(closure) = body.closure(site) else { panic!("inner"); };
         let capture = closure.captures().next().expect("captures bias");
         assert_eq!(capture.name, "bias");
+        let identity = body.snapshot(None);
+        assert!(identity.closure_id(site).is_some());
+        assert!(identity.storage_id(SemanticLocalSlot::Parameter { position: 0 }).is_some());
         assert_eq!(*capture.ty, ScalarType::I32);
         assert!(closure.occurrences().any(|row| row.storage == Some(SemanticStorage::Capture { slot: 0 })));
         assert!(closure.occurrences().any(|row| row.storage == Some(

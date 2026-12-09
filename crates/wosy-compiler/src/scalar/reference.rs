@@ -7792,6 +7792,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) binding_slots: HashMap<(ByteSpan, ByteSpan), Option<SemanticLocalSlot>>,
     callable_providers: HashMap<OccurrenceOrdinal, callable_provenance::CallableProvider>,
     pub(super) literal_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
+    pub(super) place_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) enum_constructors: HashMap<OccurrenceOrdinal, (ScalarEnumId, u32)>,
     raw_module_places: HashMap<OccurrenceOrdinal, SourceSpan>,
@@ -7833,6 +7834,7 @@ impl OccurrenceStructure {
             binding_slots: HashMap::new(),
             callable_providers: HashMap::new(),
             literal_fields: HashMap::new(),
+            place_fields: HashMap::new(),
             value_fields: HashMap::new(),
             enum_constructors: HashMap::new(),
             raw_module_places: HashMap::new(),
@@ -9666,6 +9668,9 @@ impl StructuralWalker<'_, '_> {
                 }
             }
             ScalarPlace::Field { base, field, .. } => {
+                if let ScalarFieldReference::Resolved(id) = field {
+                    self.structure.place_fields.insert(ordinal, id.clone());
+                }
                 let base = self.place_at(base, names, types, parent, OccurrenceEdge::PlaceBase, storage_role)?;
                 if let (Some(source), ScalarFieldReference::Unresolved { name, .. }) =
                     (self.structure.resolved_namespace_places.get(&base).cloned(), field)

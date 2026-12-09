@@ -10,8 +10,15 @@ pub enum SemanticFlowPoint {
     /// This event does not decide whether lowering materializes storage.
     Install { block: usize, item: usize },
     Dispatch { item: usize },
+    PreviousValues(SemanticAssignmentSite),
     Iterate { generator: usize },
     Terminal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SemanticAssignmentSite {
+    Expression { occurrence: usize },
+    Block { block: usize, item: usize },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -139,6 +146,11 @@ pub(super) fn graph(
                     push(previous, Point::Enter(child), Guard::Next);
                     previous = Point::Leave(child);
                 }
+                if matches!(row.operation, SemanticOperation::Assign(_)) {
+                    let previous_values = Point::PreviousValues(SemanticAssignmentSite::Expression { occurrence: ordinal });
+                    push(previous, previous_values, Guard::Next);
+                    previous = previous_values;
+                }
                 push(previous, eval, Guard::Next);
             }
         }
@@ -164,19 +176,20 @@ pub(super) fn graph(
             children.entry(item).or_default().push(*child);
         }
 
-        let mut items = region.items.iter().map(|item|
-            (item.position, matches!(item.kind, control::BlockItemKind::Binding(_) | control::BlockItemKind::Assignment { .. }), false)
-        ).collect::<Vec<_>>();
+        let mut items = region.items.iter().map(|item| {
+            let assignment = matches!(item.kind, control::BlockItemKind::Assignment { .. });
+            (item.position, matches!(item.kind, control::BlockItemKind::Binding(_)) || assignment, false, assignment)
+        }).collect::<Vec<_>>();
         if reference::BlockOrdinal(block) == structure.root {
             if let Some(startup) = startup {
                 items.extend(startup.steps.iter().filter_map(|step|
                     matches!(&step.kind, control::ModuleInitializationStepKind::NamespaceDispatch { .. })
-                        .then_some((step.item, false, true))
+                        .then_some((step.item, false, true, false))
                 ));
                 items.sort_unstable_by_key(|entry| entry.0);
             }
         }
-        for (item, installs, dispatch) in items {
+        for (item, installs, dispatch, assignment) in items {
             let start = if dispatch { Point::Dispatch { item } } else { Point::Item { block, item } };
             push(previous, start, Guard::Next);
             previous = start;
@@ -186,6 +199,11 @@ pub(super) fn graph(
                     push(previous, Point::Enter(child), Guard::Next);
                     previous = Point::Leave(child);
                 }
+            }
+            if assignment {
+                let previous_values = Point::PreviousValues(SemanticAssignmentSite::Block { block, item });
+                push(previous, previous_values, Guard::Next);
+                previous = previous_values;
             }
             if installs {
                 let install = Point::Install { block, item };
