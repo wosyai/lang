@@ -3,7 +3,8 @@
 //! re-resolve a place. All semantic reads participate in the caller's receipt.
 
 use super::{
-    SemanticConstant, SemanticExecutionAddress, SemanticFact, SemanticLookup, SemanticNode,
+    ScalarReferenceMutability, SemanticConstant, SemanticExecutionAddress, SemanticFact,
+    SemanticFlow, SemanticFlowPoint, SemanticLookup, SemanticNode,
     SemanticOperandRole, SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
 };
@@ -147,6 +148,68 @@ pub(super) fn prepare_place(
     Ok(PreparedPlace { root: resolved_root, steps, ty })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AccessIntent {
+    Observe,
+    Borrow(ScalarReferenceMutability),
+    ExposeRawAddress,
+    CallThroughPlace,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AccessOccurrence {
+    pub(super) point: SemanticFlowPoint,
+    pub(super) intent: AccessIntent,
+    pub(super) place: PreparedPlace,
+}
+
+/// Collect the place-based operations that evaluate at an actual CFG point.
+/// A checked address is an intent, not an issuance: the allocation state
+/// may resolve the value to null on this path. Assignment effects are
+/// separately staged, rather than inferred from evaluating a destination.
+pub(super) fn place_accesses(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+) -> Result<(SemanticFlow, Vec<AccessOccurrence>), MissingPlaceFact> {
+    let SemanticFact::Flow(flow) = read(session, SemanticQuery::Flow(root.clone()))? else {
+        return Err(MissingPlaceFact::InvalidShape);
+    };
+    let ordinals = flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter_map(|point| {
+        match point {
+            SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal))
+            | SemanticFlowPoint::SelectInvocation { occurrence: ordinal } => Some(ordinal),
+            _ => None,
+        }
+    }).collect::<std::collections::BTreeSet<_>>();
+    let mut rows = Vec::new();
+    for ordinal in ordinals {
+        let tag = match operation(session, root, ordinal) {
+            Ok((operation, _, _)) => operation,
+            // A caller cannot treat incomplete operation facts as a complete
+            // ownership plan or as authorization for code generation.
+            Err(cause) => return Err(cause),
+        };
+        let node = SemanticNode::Expression(ordinal);
+        let (point, role, intent) = match tag {
+            SemanticOperation::CheckedAddress(mode) =>
+                (SemanticFlowPoint::Execute(node), SemanticOperandRole::ExpressionPlace, AccessIntent::Borrow(mode)),
+            SemanticOperation::RawAddress =>
+                (SemanticFlowPoint::Execute(node), SemanticOperandRole::ExpressionPlace, AccessIntent::ExposeRawAddress),
+            SemanticOperation::LoadPlace | SemanticOperation::LoadIndexedPlace =>
+                (SemanticFlowPoint::Execute(node), SemanticOperandRole::ExpressionPlace, AccessIntent::Observe),
+            SemanticOperation::InvokePlace =>
+                (SemanticFlowPoint::SelectInvocation { occurrence: ordinal },
+                 SemanticOperandRole::IndexedCallablePlace, AccessIntent::CallThroughPlace),
+            _ => continue,
+        };
+        let SemanticNode::Place(place) = child(session, root, node, role)? else {
+            return Err(MissingPlaceFact::InvalidShape);
+        };
+        rows.push(AccessOccurrence { point, intent, place: prepare_place(session, root, place)? });
+    }
+    Ok((flow, rows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +218,36 @@ mod tests {
         ScalarTargetLayout, SemanticBodyId,
     };
     use wosy_syntax::SourceIdentity;
+
+    #[test]
+    fn indexed_read_is_anchored_to_its_execution_point() {
+        let source = SourceIdentity::new("project".into(), "pkg".into(), "main.w".into(), "r1".into());
+        let parsed = crate::parse_source(source.clone(), r#"%%start
+u8() inspect = fn {
+    u8[2] data = [2,3];
+    data[1]
+};
+%%end"#.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let id = SemanticBodyId { module: (&source).into(), name: "inspect".into() };
+        let SemanticLookup::Found(templates) = prepared.semantic_templates(&id).result else {
+            panic!("missing inspect template");
+        };
+        let [template] = templates.as_slice() else { panic!("expected one inspect template"); };
+        let root = SemanticExecutionAddress::Callable(template.id.clone());
+        let mut query = prepared.semantic_queries();
+        let (flow, rows) = place_accesses(&mut query, &root).expect("typed accesses");
+        let [read] = rows.as_slice() else { panic!("expected one indexed read: {rows:?}"); };
+        assert_eq!(read.intent, AccessIntent::Observe);
+        assert!(flow.edges.iter().any(|edge| edge.to == read.point));
+        assert!(query.finish().receipts().any(|receipt| matches!(receipt.query,
+            SemanticQuery::Flow(_))));
+    }
 
     #[test]
     fn prepare_path_for_ordered_typed_field_and_index() {
