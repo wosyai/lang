@@ -226,7 +226,7 @@ mod tests {
         let SemanticLookup::Found(after) = later.semantic_ordinary_body(&id).result
             else { panic!("missing function") };
         let occurrence = before.occurrences().next().unwrap();
-        let template = before.template.clone().unwrap();
+        let template = before.template_id().cloned().unwrap();
         let before_lineage = before.snapshot(SemanticRevision { lineage: "worktree".into(), event: 1 }, None);
         let after_lineage = after.snapshot(SemanticRevision { lineage: "worktree".into(), event: 3 },
             Some(&before_lineage));

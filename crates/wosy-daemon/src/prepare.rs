@@ -116,23 +116,20 @@ impl PrepareBatch {
 
     /// Use both snapshot capabilities instead of opening an arbitrary graph
     /// node by digest. No declaration is obtained from the client transport.
-    pub fn from_roots(
+    fn from_previous_asts(
         current: &crate::graph::GraphRead<'_>,
-        previous: Option<&crate::graph::GraphRead<'_>>,
+        previous: Vec<Node>,
         producer: [u8; 32],
         files: impl IntoIterator<Item = SelectedSource>,
     ) -> Result<Self, Error> {
-        use crate::graph::RootKind;
         use std::collections::BTreeMap;
         let mut previous_asts = BTreeMap::new();
-        if let Some(previous) = previous {
-            for ast in previous.component_children(RootKind::Preparation, EdgeKind::Contains)? {
-                match (ast.kind(), ast.edges()) {
-                    (NodeKind::Ast, [Edge { kind: EdgeKind::DerivedFrom, slot: 0, to }]) => {
-                        previous_asts.insert(*to, ast);
-                    }
-                    _ => return Err(Error::Invalid("malformed persisted Prepare AST entry")),
+        for ast in previous {
+            match (ast.kind(), ast.edges()) {
+                (NodeKind::Ast, [Edge { kind: EdgeKind::DerivedFrom, slot: 0, to }]) => {
+                    previous_asts.insert(*to, ast);
                 }
+                _ => return Err(Error::Invalid("malformed persisted Prepare AST entry")),
             }
         }
         let mut batch = Self::new(current.selected_snapshot()?, producer);
@@ -201,4 +198,73 @@ impl PrepareBatch {
         let snapshot = store.publish_with_lease(&source, ast_nodes, Some(grant)).await?;
         Ok(PreparedRevision { snapshot, typed })
     }
+}
+
+pub struct ResolvedInputs {
+    pub dependency_roots: Vec<crate::graph::NodeId>,
+    pub selected_files: Vec<SelectedSource>,
+    pub initialization_order: Vec<SourceIdentity>,
+    pub target: ScalarPreparationInputs,
+}
+
+pub enum PreparationResponse {
+    Prepared(PreparedRevision),
+    ReconcileBase,
+}
+
+pub struct PreparationRequest {
+    pub base: Option<wosy_protocol::Identity>,
+    pub revision: wosy_protocol::WorkspaceRevision,
+    pub deltas: Vec<wosy_protocol::CstDelta>,
+}
+
+pub struct PreparationScope {
+    pub source: crate::graph::LeaseGrant,
+    pub prepared: crate::graph::LeaseGrant,
+    pub now_unix_millis: u64,
+    pub schema: crate::source_revision::ProducerSchema,
+}
+
+/// Publish the CST delta, open the exact resulting root and run the
+/// canonical compiler preparation. All compiler inputs must come from the
+/// host's actual project resolver. The prepared lease remains live while the
+/// client evaluates Comptime from that preparation.
+pub async fn prepare_revision(
+    store: &crate::graph::GraphStore,
+    scope: PreparationScope,
+    request: PreparationRequest,
+    inputs: ResolvedInputs,
+) -> Result<PreparationResponse, PrepareError> {
+    use crate::source_revision::SourcePublication;
+    let PreparationScope { source, prepared, now_unix_millis, schema } = scope;
+    if source.principal != prepared.principal || source.lease == prepared.lease {
+        return Err(Error::Invalid("source and Prepare require distinct leases of the same workspace").into());
+    }
+    let base = if let Some(base) = request.base {
+        let Some((_, read)) = store.read_authorized(base, source.principal, now_unix_millis).await?
+            else { return Ok(PreparationResponse::ReconcileBase); };
+        Some(read)
+    } else {
+        None
+    };
+    let publication = SourcePublication::prepare(
+        base.as_ref(), &request.revision, &request.deltas, schema, inputs.dependency_roots,
+    )?;
+    drop(base);
+    let current = publication.publish_for_session(store, source).await?;
+    let batch = {
+        let prior = if let Some(base) = request.base {
+            store.read_authorized(base, source.principal, now_unix_millis).await?.map(|(_, read)| read)
+        } else {
+            None
+        };
+        // Avoid nested asynchronous acquisition of the shared graph read
+        // barrier, so a queued collector can make progress.
+        let previous = prior.map(|read| read.component_children(crate::graph::RootKind::Preparation, EdgeKind::Contains))
+            .transpose()?.unwrap_or_default();
+        let Some((_, read)) = store.read_authorized(current.wire(), source.principal, now_unix_millis).await?
+            else { return Ok(PreparationResponse::ReconcileBase); };
+        PrepareBatch::from_previous_asts(&read, previous, schema.lowering.0, inputs.selected_files)?
+    };
+    Ok(PreparationResponse::Prepared(batch.finish(store, prepared, inputs.initialization_order, inputs.target).await?))
 }
