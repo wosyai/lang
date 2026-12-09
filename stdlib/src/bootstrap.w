@@ -344,11 +344,13 @@ ReadLineStatus(u8) _read_line_zero_capacity = fn(first) {
 									utf8 empty = { .data = null; .length = zero; };
 									&empty, ReadLineStatus::line
 								} else {
-									_read_line_allocated(max_bytes, first, have_second, have_second, second)
+									*utf8 text, ReadLineStatus status = _read_line_allocated(max_bytes, first, have_second, have_second, second);
+									text, status
 								}
 							}
 						} else {
-							_read_line_allocated(max_bytes, first, true, false, 0)
+							*utf8 text, ReadLineStatus status = _read_line_allocated(max_bytes, first, true, false, 0);
+							text, status
 						}
 					}
 				}
@@ -1181,7 +1183,7 @@ f64(f64, i32) _parse_scale_float_down = fn(scaled, steps) {
 	i128 frac_count = zero_count;
 	i128 exp_value = zero_count;
 	bool exp_negative = false;
-	if (last_underscore) { valid = false; };
+	if (last_underscore && pos == end) { valid = false; };
 	if (!saw_int) { valid = false; };
 	bool has_dot = false;
 	if (valid && pos < end) {
@@ -1196,7 +1198,7 @@ f64(f64, i32) _parse_scale_float_down = fn(scaled, steps) {
 		bool frac_trail = false;
 		bool frac_done = false;
 		pos, mant, extra_scale, frac_count, valid, frac_started, frac_trail, frac_done = _parse_range_float_fraction(data, pos, end, mant, extra_scale, frac_count, valid, frac_started, frac_trail, frac_done);
-		if (frac_trail) { valid = false; };
+		if (frac_trail && pos == end) { valid = false; };
 	};
 	bool has_exp = false;
 	if (valid && pos < end) {
