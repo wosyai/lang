@@ -1,7 +1,7 @@
 #[cfg(test)]
 use super::control::NamespaceTarget;
 use super::control::{
-    module_initialization_region, BindingAllocationLengthSlot, BindingInitialization,
+    module_initialization_region, BindingAllocationLengthSlot, BindingInitialization, BindingMaterialization,
     BindingOutput, BindingOutputs, BindingReceiverSlot, BindingRegion, BlockItem, BlockItemKind,
     BlockPosition, BlockRegion, CheckedCallSignature, CheckedOccurrenceTypes,
     ConditionalOutputProjection, ConditionalRegion, FinalOutputSlot, FoldedOccurrence,
@@ -2733,7 +2733,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         let ty = self.checked_member_type(ordinal, span)?;
                         Some((field, CheckedReadSource::PreparedMember { binding, ty }))
                     }
-                    Some(PreparedMemberIdentity::Other | PreparedMemberIdentity::QualifiedCallable(_)) => None,
+                    Some(PreparedMemberIdentity::Other | PreparedMemberIdentity::QualifiedCallable(_)
+                        | PreparedMemberIdentity::QualifiedModuleValue(_)) => None,
                     None => match self
                         .names
                         .get(receiver)
@@ -3648,7 +3649,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                         }
                         (binding, field, self.checked_member_type(ordinal, *span)?)
                     }
-                    Some(PreparedMemberIdentity::Other | PreparedMemberIdentity::QualifiedCallable(_)) => return Ok(()),
+                    Some(PreparedMemberIdentity::Other | PreparedMemberIdentity::QualifiedCallable(_)
+                        | PreparedMemberIdentity::QualifiedModuleValue(_)) => return Ok(()),
                     None => {
                         let Some(binding) = self.names.get(receiver) else {
                             return Ok(());
@@ -4315,8 +4317,8 @@ impl<'a> ReferenceFlowBuilder<'a> {
                     // A literal/call initializer is not evaluated if storage
                     // failed. The kind pins this branch to the exact new
                     // declaration, not to a second source-level condition.
-                    let attempt = binding.fallible_allocation_span.filter(|_| !matches!(
-                        (&receiver.ty, primary), (ScalarType::RuntimeArray { .. }, ScalarExpression::GeneratedArray { .. })))
+                    let attempt = binding.fallible_allocation_span.filter(|_|
+                        binding_region.materialization == BindingMaterialization::BeforeInitializer)
                         .map(|operator| {
                             let branch = self.point(CfgPointKind::FallibleMaterialization { binding: id.clone() },
                                 operator, scope, BTreeSet::new());
@@ -7793,6 +7795,7 @@ pub(super) struct OccurrenceStructure {
     callable_providers: HashMap<OccurrenceOrdinal, callable_provenance::CallableProvider>,
     pub(super) literal_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) place_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
+    pub(super) qualified_places: HashMap<OccurrenceOrdinal, SourceSpan>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) enum_constructors: HashMap<OccurrenceOrdinal, (ScalarEnumId, u32)>,
     raw_module_places: HashMap<OccurrenceOrdinal, SourceSpan>,
@@ -7835,6 +7838,7 @@ impl OccurrenceStructure {
             callable_providers: HashMap::new(),
             literal_fields: HashMap::new(),
             place_fields: HashMap::new(),
+            qualified_places: HashMap::new(),
             value_fields: HashMap::new(),
             enum_constructors: HashMap::new(),
             raw_module_places: HashMap::new(),
@@ -7960,6 +7964,7 @@ enum PreparedMemberIdentity {
         field: ScalarStructFieldId,
     },
     QualifiedCallable(SourceSpan),
+    QualifiedModuleValue(SourceSpan),
     Other,
 }
 
@@ -8162,6 +8167,16 @@ pub(super) struct FunctionCallSites {
 }
 
 impl FunctionCallSites {
+    /// The Prepare traversal registers ordinary calls in monotonically
+    /// increasing occurrence order; allocation-length calls have their own
+    /// exact table. Both consumers consult the same target.
+    pub(super) fn call_target_at(&self, ordinal: OccurrenceOrdinal) -> Option<&ResolvedCallTarget> {
+        self.call_occurrences.binary_search_by_key(&ordinal.0, |row| row.ordinal.0).ok()
+            .and_then(|index| self.sites.get(self.call_occurrences[index].site))
+            .map(|site| &site.target)
+            .or_else(|| self.allocation_length_call_targets.get(&ordinal))
+    }
+
     pub(super) fn semantic_captures(&self) -> &[PreparedCaptureCell] {
         self.capture_cells.as_deref().unwrap_or_default()
     }
@@ -8214,7 +8229,7 @@ impl FunctionCallSites {
         };
         match rows.get(&ordinal)? {
             PreparedMemberIdentity::Lexical { binding, field } => Some((binding, field)),
-            PreparedMemberIdentity::QualifiedCallable(_) | PreparedMemberIdentity::Other => None,
+            PreparedMemberIdentity::QualifiedCallable(_) | PreparedMemberIdentity::QualifiedModuleValue(_) | PreparedMemberIdentity::Other => None,
         }
     }
 
@@ -8225,6 +8240,15 @@ impl FunctionCallSites {
         let MemberFacts::Prepared(rows) = &self.members else { return None };
         let PreparedMemberIdentity::QualifiedCallable(declaration) = rows.get(&ordinal)? else { return None };
         Some(declaration)
+    }
+
+    pub(super) fn prepared_qualified_value(&self, ordinal: OccurrenceOrdinal) -> Option<&SourceSpan> {
+        let MemberFacts::Prepared(rows) = &self.members else { return None; };
+        match rows.get(&ordinal)? {
+            PreparedMemberIdentity::QualifiedCallable(declaration)
+            | PreparedMemberIdentity::QualifiedModuleValue(declaration) => Some(declaration),
+            _ => None,
+        }
     }
 
     pub(super) fn prepared_direct_destination(
@@ -8889,6 +8913,11 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                     resolver.declarations.value_token(&target, name)
                         .map(|span| PreparedMemberIdentity::QualifiedCallable(SourceSpan::new(target, span)))
                 }
+                (Some(CheckedMember::Module(target)), _) => {
+                    let ScalarExpression::Member { name, .. } = expression else { unreachable!() };
+                    resolver.declarations.value_token(&target, name)
+                        .map(|range| PreparedMemberIdentity::QualifiedModuleValue(SourceSpan::new(target, range)))
+                }
                 (Some(_), _) => Some(PreparedMemberIdentity::Other),
                 (None, _) => None,
             };
@@ -9541,6 +9570,9 @@ impl StructuralWalker<'_, '_> {
                 self.expression(count, names, types, parent, OccurrenceEdge::GeneratedArrayExtent)?;
             }
             ScalarExpression::IndexedCall { place, arguments, .. } => {
+                if let Some(signature) = self.occurrence_typing.take_call(expression) {
+                    self.checked_call_signatures.insert(ordinal, signature);
+                }
                 self.place_at(place, names, types, parent, OccurrenceEdge::IndexedCallablePlace,
                     ModuleStorageRole::Project)?;
                 for (position, argument) in arguments.iter().enumerate() {
@@ -9682,6 +9714,10 @@ impl StructuralWalker<'_, '_> {
                         WalkMode::StructuralOnly => None,
                     };
                     if let Some(declarations) = declarations {
+                        if let Some(range) = declarations.value_token(&source, name) {
+                            self.structure.qualified_places.insert(
+                                ordinal, SourceSpan::new(source.clone(), range));
+                        }
                         if storage_role == ModuleStorageRole::Replace {
                             if let Some((span, _)) = declarations.binding(&source, name) {
                                 self.structure.namespace_assignment_places.insert(

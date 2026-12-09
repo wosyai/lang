@@ -303,4 +303,3 @@ impl SemanticModuleIndex {
         Some(S::Primitive(primitive))
     }
 }
-

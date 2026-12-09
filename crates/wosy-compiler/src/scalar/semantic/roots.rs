@@ -64,11 +64,14 @@ impl<'a> SemanticInitializationSnapshot<'a> {
 }
 
 pub struct SemanticClosureSnapshot<'a> {
-    pub live: SemanticClosure<'a>,
-    pub anchor: SemanticClosureIdentity,
+    live: SemanticClosure<'a>,
+    anchor: SemanticClosureIdentity,
 }
 
 impl<'a> SemanticClosureSnapshot<'a> {
+    pub fn live(&self) -> &SemanticClosure<'a> { &self.live }
+    pub fn identity(&self) -> &SemanticClosureIdentity { &self.anchor }
+
     pub fn occurrence_id(&self, ordinal: usize) -> Option<SemanticOccurrenceId> {
         self.live.body.occurrences.get(ordinal).map(|_| SemanticOccurrenceId {
             owner: SemanticExecutionId::Closure(self.anchor.clone()),

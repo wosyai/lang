@@ -11,6 +11,9 @@ pub enum SemanticFlowPoint {
     Install { block: usize, item: usize },
     Dispatch { item: usize },
     PreviousValues(SemanticAssignmentSite),
+    MaterializeBinding { block: usize, item: usize },
+    MaterializeGenerator { occurrence: usize },
+    MaterializationFailed { block: usize, item: usize },
     Iterate { generator: usize },
     Terminal,
 }
@@ -27,6 +30,7 @@ pub enum SemanticFlowGuard {
     Boolean { condition: usize, value: bool },
     Match { scrutinee: usize, index: usize, tag: Option<u32> },
     Iteration { generator: usize, more: bool },
+    Materialized { success: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -52,6 +56,7 @@ pub(super) fn graph(
     startup: Option<&control::ModuleInitializationRegion>,
     is_terminal_call: impl Fn(usize) -> bool,
 ) -> SemanticFlow {
+    use control::BindingMaterialization as Storage;
     use SemanticFlowGuard as Guard;
     use SemanticFlowPoint as Point;
     use SemanticNode as Node;
@@ -71,6 +76,16 @@ pub(super) fn graph(
             Node::Block(ordinal) => ordinal,
         }
     }
+    let fallible_generators = structure.blocks.iter().enumerate().flat_map(|(block, region)| {
+        region.items.iter().filter_map(move |item| {
+            let control::BlockItemKind::Binding(binding) = &item.kind else { return None; };
+            if binding.materialization != Storage::GeneratedArray { return None; }
+            let key = (reference::OccurrenceParent::Block(reference::BlockOrdinal(block)),
+                Role::BindingRoot { item: item.position, output: 0 });
+            let reference::OccurrenceNode::Expression(generator) = structure.edges.get(&key)? else { return None; };
+            Some(generator.0)
+        })
+    }).collect::<HashSet<_>>();
     let mut edges = Vec::new();
     let mut push = |from, to, guard| edges.push(SemanticFlowEdge { from, to, guard });
     for (ordinal, row) in occurrences.iter().enumerate() {
@@ -132,7 +147,14 @@ pub(super) fn graph(
                 push(begin, Point::Enter(factory), Guard::Next);
                 push(Point::Leave(factory), Point::Enter(extent), Guard::Next);
                 let iteration = Point::Iterate { generator: ordinal };
-                push(Point::Leave(extent), iteration, Guard::Next);
+                if fallible_generators.contains(&ordinal) {
+                    let attempt = Point::MaterializeGenerator { occurrence: ordinal };
+                    push(Point::Leave(extent), attempt, Guard::Next);
+                    push(attempt, iteration, Guard::Materialized { success: true });
+                    push(attempt, finish, Guard::Materialized { success: false });
+                } else {
+                    push(Point::Leave(extent), iteration, Guard::Next);
+                }
                 push(iteration, eval, Guard::Iteration { generator: ordinal, more: true });
                 push(eval, iteration, Guard::Next);
                 push(iteration, finish, Guard::Iteration { generator: ordinal, more: false });
@@ -162,7 +184,7 @@ pub(super) fn graph(
         let begin = Point::Enter(node);
         let end = Point::Leave(node);
         let mut previous = begin;
-        let mut children = BTreeMap::<usize, Vec<Node>>::new();
+        let mut children = BTreeMap::<usize, Vec<(Role, Node)>>::new();
         for (role, child) in operands.get(&node).into_iter().flatten() {
             let item = match *role {
                 Role::BindingRoot { item, .. } | Role::BindingAllocationLength { item, .. }
@@ -173,40 +195,67 @@ pub(super) fn graph(
                 Role::QueryAllocationPlaceholder { .. } => continue,
                 _ => unreachable!("prepared block child role"),
             };
-            children.entry(item).or_default().push(*child);
+            children.entry(item).or_default().push((*role, *child));
         }
 
         let mut items = region.items.iter().map(|item| {
             let assignment = matches!(item.kind, control::BlockItemKind::Assignment { .. });
-            (item.position, matches!(item.kind, control::BlockItemKind::Binding(_)) || assignment, false, assignment)
+            let materialize = match &item.kind {
+                control::BlockItemKind::Binding(binding) => Some(binding.materialization),
+                _ => None,
+            };
+            (item.position, materialize, false, assignment)
         }).collect::<Vec<_>>();
         if reference::BlockOrdinal(block) == structure.root {
             if let Some(startup) = startup {
                 items.extend(startup.steps.iter().filter_map(|step|
                     matches!(&step.kind, control::ModuleInitializationStepKind::NamespaceDispatch { .. })
-                        .then_some((step.item, false, true, false))
+                        .then_some((step.item, None, true, false))
                 ));
                 items.sort_unstable_by_key(|entry| entry.0);
             }
         }
-        for (item, installs, dispatch, assignment) in items {
+        for (item, storage, dispatch, assignment) in items {
             let start = if dispatch { Point::Dispatch { item } } else { Point::Item { block, item } };
             push(previous, start, Guard::Next);
             previous = start;
-            if let Some(mut nodes) = children.remove(&item) {
-                nodes.sort_unstable_by_key(|node| traversal(*node));
-                for child in nodes {
+            let install = Point::Install { block, item };
+            let mut nodes = children.remove(&item).unwrap_or_default();
+            nodes.sort_unstable_by_key(|(_, node)| traversal(*node));
+            if storage == Some(Storage::BeforeInitializer) {
+                let (prefix, outputs): (Vec<_>, Vec<_>) = nodes.into_iter().partition(|(role, _)| {
+                    matches!(role, Role::BindingAllocator { .. } | Role::BindingAllocationLength { .. })
+                });
+                for (_, child) in prefix {
                     push(previous, Point::Enter(child), Guard::Next);
                     previous = Point::Leave(child);
                 }
+                let attempt = Point::MaterializeBinding { block, item };
+                let failed = Point::MaterializationFailed { block, item };
+                push(previous, attempt, Guard::Next);
+                push(attempt, failed, Guard::Materialized { success: false });
+                push(failed, install, Guard::Next);
+                previous = attempt;
+                let mut guard = Guard::Materialized { success: true };
+                for (_, child) in outputs {
+                    push(previous, Point::Enter(child), guard);
+                    previous = Point::Leave(child);
+                    guard = Guard::Next;
+                }
+                push(previous, install, guard);
+                previous = install;
+                continue;
+            }
+            for (_, child) in nodes {
+                push(previous, Point::Enter(child), Guard::Next);
+                previous = Point::Leave(child);
             }
             if assignment {
                 let previous_values = Point::PreviousValues(SemanticAssignmentSite::Block { block, item });
                 push(previous, previous_values, Guard::Next);
                 previous = previous_values;
             }
-            if installs {
-                let install = Point::Install { block, item };
+            if assignment || storage.is_some() {
                 push(previous, install, Guard::Next);
                 previous = install;
             }

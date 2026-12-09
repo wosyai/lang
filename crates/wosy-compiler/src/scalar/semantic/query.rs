@@ -18,6 +18,9 @@ pub enum SemanticQuery {
     Operation { template: SemanticTemplateId, ordinal: usize },
     Invocation { template: SemanticTemplateId, ordinal: usize },
     Projection { template: SemanticTemplateId, ordinal: usize },
+    Storage { template: SemanticTemplateId, ordinal: usize },
+    Operands { template: SemanticTemplateId, parent: SemanticNode },
+    Flow(SemanticTemplateId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -51,6 +54,28 @@ pub enum SemanticFact {
     Operation { operation: SemanticOperation, ty: SemanticType, constant: Option<SemanticConstant> },
     Invocation(SemanticInvocation),
     Projection(SemanticProjection),
+    Storage(SemanticStorageFact),
+    Operands(Vec<SemanticOperand>),
+    Flow(SemanticFlow),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SemanticStorageFact {
+    Module(SemanticSymbolId),
+    Local(SemanticLocalSlot),
+    Capture { slot: usize },
+    Null,
+}
+
+impl From<SemanticStorage<'_>> for SemanticStorageFact {
+    fn from(storage: SemanticStorage<'_>) -> Self {
+        match storage {
+            SemanticStorage::Module(symbol) => Self::Module(symbol.clone()),
+            SemanticStorage::Local(slot) => Self::Local(slot),
+            SemanticStorage::Capture { slot } => Self::Capture { slot },
+            SemanticStorage::Null => Self::Null,
+        }
+    }
 }
 
 /// Version of the portable query/result contract, not a cache version.
@@ -224,6 +249,23 @@ fn compare_query(
                     _ => SemanticLookup::Absent,
                 }
             }),
+        SemanticQuery::Storage { template, ordinal } => template_body(prepared, template)
+            .bind(|body| {
+                let key = reference::OccurrenceOrdinal(*ordinal);
+                if let Some(storage) = storage::callable(body.prepared, body.symbols, key) {
+                    return SemanticLookup::Found(SemanticFact::Storage(storage.into()));
+                }
+                match body.prepared.occurrences.get(*ordinal).map(|row| row.operation) {
+                    Some(SemanticOperation::ReadName | SemanticOperation::ReadMember
+                         | SemanticOperation::NamedPlace) => SemanticLookup::Unavailable,
+                    _ => SemanticLookup::Absent,
+                }
+            }),
+        SemanticQuery::Operands { template, parent } => template_body(prepared, template)
+            .bind(|body| body.operands(*parent)
+                .map_or(SemanticLookup::Absent, |operands| SemanticLookup::Found(SemanticFact::Operands(operands)))),
+        SemanticQuery::Flow(template) => template_body(prepared, template)
+            .map(|body| SemanticFact::Flow(body.flow())),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.
         SemanticQuery::ModuleInitialization(_) | SemanticQuery::OrdinaryBody(_) =>
@@ -259,4 +301,3 @@ impl<T> SemanticLookup<T> {
         }
     }
 }
-

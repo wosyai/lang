@@ -54,3 +54,10 @@ The narrowly focused compiler tests cover positive/negative reads, layout
 independence on Native64/WASI, assignment phases, short-circuit execution
 edges, distinct closure captures, overload identity and candidate insertion,
 and lineage under text movement or ambiguous edits.
+
+Call observations include actual external linkage and explicit core type
+arguments. A fallible binding's graph separates materialization from the
+initializers that may only execute if storage exists. Storage, operand
+edges, operation values and the CFG are independently observable facts.
+The Build consumer and semantic invocation view use the same prepared
+call-ordinal target lookup.

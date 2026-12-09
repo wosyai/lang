@@ -42,6 +42,11 @@ pub(super) fn callable<'a>(
 ) -> Option<SemanticStorage<'a>> {
     use reference::{DirectDestinationIdentity as D, NamedPlaceRootIdentity as P, PlainNameIdentity as N};
     let module = |origin: &SourceSpan| symbols.symbol(&origin.source, origin.range).map(SemanticStorage::Module);
+    if let Some(origin) = body.prepared_qualified_value(ordinal)
+        .or_else(|| body.structure.qualified_places.get(&ordinal))
+    {
+        return module(origin);
+    }
     if let Some(name) = body.prepared_plain_name(ordinal) {
         return match name {
             N::Null => Some(SemanticStorage::Null),
@@ -77,6 +82,9 @@ pub(super) fn initialization<'a>(
             .get(&(local.declaration_span, local.block_span)).copied().flatten().map(SemanticStorage::Local),
         S::Module(span) => init.symbols.symbol(&init.region.source, span).map(SemanticStorage::Module),
     };
+    if let Some(origin) = init.topology.structure.qualified_places.get(&ordinal) {
+        return init.symbols.symbol(&origin.source, origin.range).map(SemanticStorage::Module);
+    }
     if let Some(name) = identities.names.get(&ordinal) {
         return match name {
             N::Null => Some(SemanticStorage::Null),

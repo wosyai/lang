@@ -174,7 +174,7 @@ impl PreparedProgram {
 }
 
 pub struct PreparedScalarProject {
-    semantic_modules: semantic::SemanticModuleIndex,
+    semantic_modules: std::sync::OnceLock<semantic::SemanticModuleIndex>,
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
 }
@@ -281,8 +281,11 @@ impl PreparedScalarProject {
                 kind: ProjectPreparationRejectionKind::StaticLookup(calls),
             });
         }
-        let semantic_modules = semantic::SemanticModuleIndex::new(&project);
-        Ok(Self { project, calls, semantic_modules })
+        Ok(Self { project, calls, semantic_modules: std::sync::OnceLock::new() })
+    }
+
+    fn semantic_modules(&self) -> &semantic::SemanticModuleIndex {
+        self.semantic_modules.get_or_init(|| semantic::SemanticModuleIndex::new(&self.project))
     }
 
     /// Start independent semantic reads scoped to exactly this snapshot.
@@ -293,19 +296,19 @@ impl PreparedScalarProject {
     pub(super) fn semantic_namespace_target(
         &self, module: &SemanticModuleId, binding: &str,
     ) -> SemanticLookup<SemanticModuleId> {
-        self.semantic_modules.namespace_target(&self.project, module, binding)
+        self.semantic_modules().namespace_target(&self.project, module, binding)
     }
 
     pub(super) fn semantic_target_layout(&self, module: &SemanticModuleId) -> SemanticLookup<ScalarTargetLayout> {
-        self.semantic_modules.module(&self.project, module).map(|module| module.target_layout)
+        self.semantic_modules().module(&self.project, module).map(|module| module.target_layout)
     }
 
     pub fn semantic_definition(&self, id: &SemanticNominalId) -> SemanticLookup<SemanticDefinition> {
-        semantic::nominal::definition(&self.semantic_modules, &self.project, id)
+        semantic::nominal::definition(self.semantic_modules(), &self.project, id)
     }
 
     pub fn semantic_layout(&self, id: &SemanticNominalId) -> SemanticLookup<SemanticLayout> {
-        semantic::nominal::layout(&self.semantic_modules, &self.project, id)
+        semantic::nominal::layout(self.semantic_modules(), &self.project, id)
     }
 
     /// Observe one module member in the accepted Prepare snapshot, without
@@ -315,7 +318,7 @@ impl PreparedScalarProject {
         module: &SemanticModuleId,
         name: &str,
     ) -> SemanticRead<SemanticType> {
-        self.semantic_modules.member(&self.project, module, name)
+        self.semantic_modules().member(&self.project, module, name)
     }
 
     /// Observe a uniquely named ordinary body together with its resolved
@@ -323,20 +326,20 @@ impl PreparedScalarProject {
     pub fn semantic_ordinary_body(&self, id: &SemanticBodyId) -> SemanticBodyRead<'_> {
         SemanticBodyRead {
             query: SemanticQuery::OrdinaryBody(id.clone()),
-            result: self.semantic_modules.body(&self.project, &self.calls, id),
+            result: self.semantic_modules().body(&self.project, &self.calls, id),
         }
     }
 
     /// Obtain ordinary, generic, or overloaded callable templates without
     /// instantiating, proving or generating an overload body.
     pub fn semantic_templates(&self, id: &SemanticBodyId) -> SemanticTemplateRead<'_> {
-        self.semantic_modules.templates(&self.project, &self.calls, id)
+        self.semantic_modules().templates(&self.project, &self.calls, id)
     }
 
     /// Observe the prepared initialization region without binding LLVM
     /// nodes or running startup validation.
     pub fn semantic_initialization(&self, module: &SemanticModuleId) -> SemanticInitializationRead<'_> {
-        self.semantic_modules.initialization(&self.project, &self.calls, module)
+        self.semantic_modules().initialization(&self.project, &self.calls, module)
     }
 
     pub fn project(&self) -> &ScalarProject {

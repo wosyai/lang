@@ -21,6 +21,154 @@ fn event(event: u64) -> SemanticRevision {
 }
 
 #[test]
+fn qualified_storage_is_selected_from_the_resolved_package() {
+    let a = source("p", "main");
+    let b = source("other", "dependency");
+    let id = SemanticBodyId { module: (&a).into(), name: "f".to_owned() };
+    let declarations = |from: &SourceIdentity, text: &str| {
+        let parsed = crate::parse_source(from.clone(), format!("%%start\n{text}\n%%end"), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        derive_scalar_declarations_from_cst(parsed.result.canonical_cst())
+    };
+    let consumer = declarations(&a, "dep = namespace other \"main.w\"; u8() f = fn { dep.value };");
+    let provider = declarations(&b, "u8 value = 7;");
+    let span = match &consumer.items[0] {
+        ScalarItem::Namespace(node) => node.span,
+        _ => panic!("namespace declaration"),
+    };
+    let edge = ScalarNamespaceBinding { binding: "dep".to_owned(), target: b.clone(), span };
+    let prepared = prepare_scalar_project(
+        vec![(consumer, vec![edge]), (provider, Vec::new())], vec![b.clone(), a],
+        ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("resolved import: {:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("f"); };
+    let value = body.occurrences().find(|row| row.operation == SemanticOperation::ReadMember).unwrap();
+    let key = SemanticQuery::Storage { template: body.template.clone().unwrap(), ordinal: value.ordinal };
+    let mut reads = prepared.semantic_queries();
+    assert!(matches!(reads.read(key), SemanticLookup::Found(SemanticFact::Storage(
+        SemanticStorageFact::Module(symbol)
+    )) if symbol.module == SemanticModuleId::from(&b) && symbol.name == "value"));
+    assert_eq!(reads.namespace_member(&id.module, "dep", "non_existent"), SemanticLookup::Absent);
+    assert_eq!(reads.finish().reads().count(), 3);
+}
+
+#[test]
+fn allocation_failure_does_not_enter_literal_or_call_initializer() {
+    let a = source("p", "attempt");
+    let id = SemanticBodyId { module: (&a).into(), name: "f".to_owned() };
+    let text = "u8(u8) emit = fn(value) { value }; i32() f = fn { u8[2] data =? [emit(2), emit(3)]; if (&data == null) { 0 } else { 1 } };";
+    let prepared = prepare(a, text, ScalarTargetLayout::NATIVE64);
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("f"); };
+    let block = body.root_block();
+    let graph = body.flow();
+    let attempt = SemanticFlowPoint::MaterializeBinding { block, item: 0 };
+    let failure = SemanticFlowPoint::MaterializationFailed { block, item: 0 };
+    let literal = body.occurrences().find(|row| row.operation == SemanticOperation::ConstructArray).unwrap();
+    assert!(graph.edges.iter().any(|edge| edge.from == attempt && edge.to == failure
+        && edge.guard == (SemanticFlowGuard::Materialized { success: false })));
+    assert!(graph.edges.iter().any(|edge| edge.from == attempt
+        && edge.to == SemanticFlowPoint::Enter(SemanticNode::Expression(literal.ordinal))
+        && edge.guard == (SemanticFlowGuard::Materialized { success: true })));
+    assert!(graph.edges.iter().any(|edge| edge.from == failure
+        && edge.to == (SemanticFlowPoint::Install { block, item: 0 })));
+}
+
+#[test]
+fn layout_core_call_retains_explicit_type_arguments() {
+    let a = source("p", "u8_size");
+    let id = SemanticBodyId { module: (&a).into(), name: "f".to_owned() };
+    let text = "u64() f = fn { core.size_of<u8>() };";
+    let before = prepare(a, text, ScalarTargetLayout::NATIVE64);
+    let after = prepare(source("p", "u64_size"), &text.replace("<u8>", "<u64>"), ScalarTargetLayout::NATIVE64);
+    let SemanticLookup::Found(body) = before.semantic_ordinary_body(&id).result else { panic!("f"); };
+    let call = body.occurrences().find(|row| row.call_target.is_some()).unwrap();
+    let key = SemanticQuery::Invocation { template: body.template.clone().unwrap(), ordinal: call.ordinal };
+    let mut reads = before.semantic_queries();
+    assert!(matches!(reads.read(key.clone()), SemanticLookup::Found(SemanticFact::Invocation(
+        SemanticInvocation { target: SemanticInvocationTarget::Core(CoreOperationId::SizeOf), type_arguments, .. }
+    )) if type_arguments == vec![SemanticType::Primitive(SemanticPrimitive::U8)]));
+    assert_eq!(reads.finish().changed(&after), vec![key]);
+}
+
+#[test]
+fn indexed_invocation_keeps_its_callable_type() {
+    let a = source("p", "indexed");
+    let id = SemanticBodyId { module: (&a).into(), name: "f".to_owned() };
+    let text = "u64() f = fn { u64()[2] results = [fn { 1 }, fn { 2 }]; results[0]() };";
+    let prepared = prepare(a, text, ScalarTargetLayout::WASM32);
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("f"); };
+    let call = body.occurrences().find(|row| row.operation == SemanticOperation::InvokePlace).unwrap();
+    assert!(matches!(body.invocation(call.ordinal), SemanticLookup::Found(SemanticInvocation {
+        target: SemanticInvocationTarget::Indirect,
+        signature: SemanticInvocationSignature { inputs, outputs }, ..
+    }) if inputs.is_empty() && outputs == vec![SemanticType::Primitive(SemanticPrimitive::U64)]));
+}
+
+#[test]
+fn linked_import_changes_even_with_same_nominal_declaration_and_signature() {
+    let a = source("p", "first_link");
+    let id = SemanticBodyId { module: (&a).into(), name: "f".to_owned() };
+    let text = "env = extern wasm \"old_module\" { i32() read; }; i32() f = fn { env.read() };";
+    let layout = ScalarTargetLayout::WASM32;
+    let before = prepare(a, text, layout);
+    let after = prepare(source("p", "new_link"), &text.replace("old_module", "new_module"), layout);
+    let SemanticLookup::Found(body) = before.semantic_ordinary_body(&id).result else { panic!("f"); };
+    let call = body.occurrences().find(|row| row.call_target.is_some()).unwrap();
+    let key = SemanticQuery::Invocation { template: body.template.clone().unwrap(), ordinal: call.ordinal };
+    let mut reads = before.semantic_queries();
+    assert!(matches!(reads.read(key.clone()), SemanticLookup::Found(SemanticFact::Invocation(
+        SemanticInvocation { target: SemanticInvocationTarget::External { link, .. }, .. }
+    )) if link.module == "old_module"));
+    assert_eq!(reads.finish().changed(&after), vec![key]);
+}
+
+#[test]
+fn unrelated_callable_edit_keeps_actual_observation_valid() {
+    let from = source("p", "original");
+    let module = SemanticModuleId::from(&from);
+    let text = "u8() first = fn() { 1 }; u8() second = fn() { 2 };";
+    let layout = ScalarTargetLayout::WASM32;
+    let before = prepare(from, text, layout);
+    let after = prepare(source("p", "edited"), &text.replace("{ 1 }", "{ 3 }"), layout);
+    let first = SemanticBodyId { module: module.clone(), name: "first".to_owned() };
+    let second = SemanticBodyId { module, name: "second".to_owned() };
+    let SemanticLookup::Found(first) = before.semantic_ordinary_body(&first).result else { panic!("first"); };
+    let SemanticLookup::Found(second) = before.semantic_ordinary_body(&second).result else { panic!("second"); };
+    let first = SemanticQuery::Operation { template: first.template.clone().unwrap(), ordinal: 0 };
+    let second = SemanticQuery::Operation { template: second.template.clone().unwrap(), ordinal: 0 };
+    let mut reads = before.semantic_queries();
+    assert!(matches!(reads.read(first.clone()), SemanticLookup::Found(SemanticFact::Operation {
+        constant: Some(SemanticConstant::Integer(value)), ..
+    }) if value == 1.into()));
+    assert!(matches!(reads.read(second), SemanticLookup::Found(SemanticFact::Operation {
+        constant: Some(SemanticConstant::Integer(value)), ..
+    }) if value == 2.into()));
+    assert_eq!(reads.finish().changed(&after), vec![first]);
+}
+
+#[test]
+fn identical_bytes_in_distinct_resolved_packages_do_not_merge_occurrences() {
+    let a = source("one", "same-content");
+    let b = source("two", "same-content");
+    let code = "%%start\nu8() f = fn() { 1 };\n%%end";
+    let module = |from: &SourceIdentity| {
+        let parsed = crate::parse_source(from.clone(), code.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty());
+        (derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())
+    };
+    let prepared = prepare_scalar_project(
+        vec![module(&a), module(&b)], vec![a.clone(), b.clone()],
+        ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("independent packages: {:?}", error.diagnostics));
+    let identity = |source: &SourceIdentity| {
+        let id = SemanticBodyId { module: source.into(), name: "f".to_owned() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("f"); };
+        body.snapshot(event(0), None).occurrence_id(0).unwrap()
+    };
+    assert_ne!(identity(&a), identity(&b));
+}
+
+#[test]
 fn layout_is_read_only_by_consumers_that_ask_for_it() {
     let from = source("p", "layout");
     let id = SemanticNominalId {

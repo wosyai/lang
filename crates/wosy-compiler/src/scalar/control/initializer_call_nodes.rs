@@ -939,20 +939,9 @@ impl<'a> CallableBodyCallNodes<'a> {
         calls: &'a FunctionCallSites,
         checked_proof: Option<CheckedForwardingProof>,
     ) -> Result<Self, String> {
-        let targets_by_ordinal: HashMap<_, _> = calls
-            .call_occurrences
-            .iter()
-            .filter_map(|call| Some((call.ordinal, &calls.sites.get(call.site)?.target)))
-            .chain(
-                calls
-                    .allocation_length_call_targets
-                    .iter()
-                    .map(|(&ordinal, target)| (ordinal, target)),
-            )
-            .collect();
         let mut nodes = Self {
             source,
-            targets: HashMap::with_capacity(targets_by_ordinal.len()),
+            targets: HashMap::with_capacity(calls.call_occurrences.len() + calls.allocation_length_call_targets.len()),
             self_tail_candidates: HashMap::with_capacity(calls.self_tail_candidates.len()),
             checked_self_tail: None,
             expression_types: HashMap::new(),
@@ -976,7 +965,7 @@ impl<'a> CallableBodyCallNodes<'a> {
             if matches!(expression, ScalarExpression::Member { .. }) {
                 return Ok(());
             }
-            let target = targets_by_ordinal.get(&ordinal).copied().ok_or_else(|| {
+            let target = calls.call_target_at(ordinal).ok_or_else(|| {
                 let span = calls.occurrences[ordinal.0].span;
                 format!(
                     "internal error: missing callable body call target in {source:?} at {}..{} (occurrence {})",

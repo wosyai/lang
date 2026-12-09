@@ -17,7 +17,7 @@ mod roots;
 mod storage;
 
 pub use flow::{SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint};
-pub use invocation::{SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget};
+pub use invocation::{SemanticExternLink, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget};
 pub use lexical::{SemanticCapture, SemanticClosure, SemanticClosureSite};
 pub use nominal::{
     SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind,
@@ -26,7 +26,7 @@ pub use nominal::{
 pub use projection::SemanticProjection;
 pub use query::{
     SemanticFact, SemanticLookup, SemanticQuery, SemanticQuerySession, SemanticRead, SemanticReads,
-    SemanticReceipt, SEMANTIC_QUERY_CONTRACT,
+    SemanticReceipt, SemanticStorageFact, SEMANTIC_QUERY_CONTRACT,
 };
 pub use roots::{SemanticClosureSnapshot, SemanticInitializationSnapshot};
 pub use storage::{SemanticLocalSlot, SemanticStorage};
@@ -230,7 +230,7 @@ pub use reference::OccurrenceEdge as SemanticOperandRole;
 
 /// Nodes are relative to the queried body or initializer snapshot. They are
 /// not file positions and not persistent keys.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum SemanticNode {
     Expression(usize),
     Place(usize),
@@ -285,7 +285,7 @@ pub enum SemanticEffect {
     Read, Write, ReadWrite,
     FormRawAddress, FormCheckedAddress(ScalarReferenceMutability),
     Allocate, Release, ReleaseRegion, Invalidate, Rebind,
-    Panic, ObserveArtifact, DeclareArtifact,
+    Panic, ObserveArtifact, DeclareArtifact, ObserveExtent, ObserveLayout, ObserveRegion,
     Invoke, InvocationRepeated,
 }
 
@@ -310,12 +310,18 @@ impl SemanticOccurrence<'_> {
                 C::SystemPanic => Some(E::Panic),
                 C::ThisArtifactId => Some(E::ObserveArtifact),
                 C::DeclareArtifact => Some(E::DeclareArtifact),
-                C::ArrayLen | C::IntTrunc | C::IntExtend | C::UintToFloat | C::SintToFloat
+                C::ArrayLen => Some(E::ObserveExtent),
+                C::SizeOf | C::AlignOf => Some(E::ObserveLayout),
+                C::GlobalRegion => Some(E::ObserveRegion),
+                C::IntTrunc | C::IntExtend | C::UintToFloat | C::SintToFloat
                 | C::FloatToSintTrunc | C::FloatToUintTrunc | C::FloatTrunc | C::FloatExtend
                 | C::Bitcast | C::Offset | C::PointerCast | C::AddWrapping | C::SubWrapping
                 | C::MulWrapping | C::DivTrunc | C::Rem | C::FloatFloor | C::FloatCeil
-                | C::FloatRoundNearest | C::SizeOf | C::AlignOf | C::GlobalRegion => None,
+                | C::FloatRoundNearest => None,
             };
+        }
+        if self.storage == Some(SemanticStorage::Null) {
+            return None;
         }
         match self.operation {
             O::Assign(Some(_)) => Some(E::ReadWrite),
@@ -336,11 +342,11 @@ pub struct SemanticBodyRead<'a> {
 }
 
 pub struct SemanticBody<'a> {
-    pub id: SemanticBodyId,
-    pub declaration: &'a ScalarFunction,
-    pub provenance: &'a SourceIdentity,
+    id: SemanticBodyId,
+    declaration: &'a ScalarFunction,
+    provenance: &'a SourceIdentity,
     pub(super) prepared: &'a reference::FunctionCallSites,
-    pub template: Option<SemanticTemplateId>,
+    template: Option<SemanticTemplateId>,
     symbols: &'a SemanticModuleIndex,
     project: &'a ScalarProject,
 }
@@ -542,7 +548,7 @@ pub struct SemanticInitializationRead<'a> {
 }
 
 pub struct SemanticInitialization<'a> {
-    pub module: SemanticModuleId,
+    module: SemanticModuleId,
     region: &'a control::ModuleInitializationRegion,
     topology: &'a control::ModuleInitializationTopology,
     symbols: &'a SemanticModuleIndex,
@@ -550,6 +556,8 @@ pub struct SemanticInitialization<'a> {
 }
 
 impl<'a> SemanticInitialization<'a> {
+    pub fn module_id(&self) -> &SemanticModuleId { &self.module }
+
     /// Data operands and authored roles, independent of CFG reachability.
     pub fn operand_graph(&self) -> Vec<SemanticOperand> {
         operand_graph(&self.topology.structure)
@@ -699,6 +707,10 @@ impl<'a> SemanticBody<'a> {
         operand_graph(&self.prepared.structure)
     }
 
+    pub fn id(&self) -> &SemanticBodyId { &self.id }
+    pub fn template_id(&self) -> Option<&SemanticTemplateId> { self.template.as_ref() }
+    pub fn provenance(&self) -> &SourceIdentity { self.provenance }
+
     pub fn closure(&self, site: SemanticClosureSite) -> SemanticLookup<SemanticClosure<'a>> {
         lexical::callable_closure(self.prepared, self.symbols, site)
     }
@@ -717,6 +729,19 @@ impl<'a> SemanticBody<'a> {
             &self.prepared.structure, row.role, reference::OccurrenceOrdinal(ordinal),
         );
         self.symbols.resolve_bound_type(self.project, ty?, &self.prepared.boundary.generics)
+    }
+
+    /// Observe operand roles for a single current node, including an empty
+    /// list for a real leaf. Nonexistent or mismatched nodes are not leaves.
+    pub fn operands(&self, parent: SemanticNode) -> Option<Vec<SemanticOperand>> {
+        let correct = match parent {
+            SemanticNode::Block(ordinal) => self.prepared.structure.blocks.get(ordinal).is_some(),
+            SemanticNode::Expression(ordinal) => self.prepared.occurrences.get(ordinal)
+                .is_some_and(|row| row.role == reference::OccurrenceRole::Expression),
+            SemanticNode::Place(ordinal) => self.prepared.occurrences.get(ordinal)
+                .is_some_and(|row| row.role == reference::OccurrenceRole::Place),
+        };
+        correct.then(|| self.operand_graph().into_iter().filter(|row| row.parent == parent).collect())
     }
 
     pub fn invocation(&self, ordinal: usize) -> SemanticLookup<SemanticInvocation> {
@@ -919,7 +944,7 @@ fn callable_occurrences<'a>(
                 _ => match body.prepared_plain_name(ordinal) {
                     Some(PlainNameIdentity::ModuleValue(origin)) =>
                         symbols.symbol(&origin.source, origin.range),
-                    _ => body.prepared_qualified_callable(ordinal)
+                    _ => body.prepared_qualified_value(ordinal)
                         .and_then(|origin| symbols.symbol(&origin.source, origin.range)),
                 },
             };

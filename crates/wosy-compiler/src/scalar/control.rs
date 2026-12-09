@@ -495,9 +495,17 @@ pub(super) enum BindingInitialization {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BindingMaterialization {
+    Infallible,
+    BeforeInitializer,
+    GeneratedArray,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct BindingRegion {
     pub(super) initialization: BindingInitialization,
+    pub(super) materialization: BindingMaterialization,
     receivers: Vec<BindingReceiverSlot>,
 }
 
@@ -518,8 +526,18 @@ impl BindingRegion {
                 ty: receiver.ty.clone(),
             },
         ));
+        let materialization = if binding.fallible_allocation_span.is_none() {
+            BindingMaterialization::Infallible
+        } else if matches!((&binding.declared_type, &binding.value),
+            (ScalarType::RuntimeArray { .. }, super::ScalarExpression::GeneratedArray { .. }))
+        {
+            BindingMaterialization::GeneratedArray
+        } else {
+            BindingMaterialization::BeforeInitializer
+        };
         Self {
             initialization,
+            materialization,
             receivers,
         }
     }

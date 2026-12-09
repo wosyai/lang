@@ -10,6 +10,7 @@ pub struct SemanticInvocationSignature {
 pub enum SemanticInvocationTarget {
     Core(CoreOperationId),
     Symbol(SemanticSymbolId),
+    External { symbol: SemanticSymbolId, link: SemanticExternLink },
     Instance(SemanticInstanceId),
     /// Generic call made from a template. Its arguments may contain scoped
     /// type parameters; no concrete instance is claimed.
@@ -22,9 +23,17 @@ pub enum SemanticInvocationTarget {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticExternLink {
+    pub kind: String,
+    pub module: String,
+    pub requires_unsafe: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SemanticInvocation {
     pub target: SemanticInvocationTarget,
     pub signature: SemanticInvocationSignature,
+    pub type_arguments: Vec<SemanticType>,
 }
 
 fn signature(
@@ -36,6 +45,41 @@ fn signature(
         inputs: row.parameters.iter().map(normalize).collect::<Option<_>>()?,
         outputs: row.outputs.outputs.iter().map(|out| normalize(&out.ty)).collect::<Option<_>>()?,
     })
+}
+
+fn external(
+    index: &SemanticModuleIndex, project: &ScalarProject, source: &SourceIdentity, span: ByteSpan,
+) -> Option<SemanticInvocationTarget> {
+    let symbol = index.symbol(source, span)?;
+    let SemanticSymbolKind::External { binding } = &symbol.kind else { return None; };
+    let module = index.exact_source(project, source)?;
+    let mut matches = module.items.iter().filter_map(|item| {
+        let ScalarItem::Extern(declaration) = item else { return None; };
+        if declaration.binding != *binding {
+            return None;
+        }
+        let function = declaration.functions.iter().find(|function| function.name_span == span)?;
+        Some((declaration, function))
+    });
+    let (declaration, function) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let ScalarExternModule::Valid(module) = &declaration.actual_module else { return None; };
+    Some(SemanticInvocationTarget::External {
+        symbol: symbol.clone(),
+        link: SemanticExternLink {
+            kind: declaration.kind.clone(), module: module.clone(), requires_unsafe: function.unsafe_marker,
+        },
+    })
+}
+
+fn type_arguments(
+    index: &SemanticModuleIndex, project: &ScalarProject, structure: &reference::OccurrenceStructure,
+    ordinal: reference::OccurrenceOrdinal, binders: &[ScalarGenericParameter],
+) -> Option<Vec<SemanticType>> {
+    structure.call_type_arguments.get(&ordinal).into_iter().flatten()
+        .map(|argument| index.resolve_bound_type(project, argument, binders)).collect()
 }
 
 fn selected(
@@ -96,9 +140,7 @@ fn describe_callable(
     let binders = &body.boundary.generics;
     let read = || {
         let signature = signature(index, project, body.checked_call_signatures.get(&key)?, binders)?;
-        let target = body.call_occurrences.binary_search_by_key(&key.0, |call| call.ordinal.0).ok()
-            .map(|position| &body.sites[body.call_occurrences[position].site].target)
-            .or_else(|| body.allocation_length_call_targets.get(&key));
+        let target = body.call_target_at(key);
         let target = match target {
             Some(ResolvedCallTarget::Core(core)) => SemanticInvocationTarget::Core(*core),
             Some(ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete }) => {
@@ -107,7 +149,7 @@ fn describe_callable(
                 selected(index, project, symbol, Some(concrete), binders, args)?
             }
             Some(ResolvedCallTarget::ExternCallable { source, declaration_span }) =>
-                SemanticInvocationTarget::Symbol(index.symbol(source, *declaration_span)?.clone()),
+                external(index, project, source, *declaration_span)?,
             Some(ResolvedCallTarget::LocalCallable(binding)) =>
                 match storage::local_or_capture(body, binding, index)? {
                     SemanticStorage::Local(slot) => SemanticInvocationTarget::Local(slot),
@@ -119,7 +161,8 @@ fn describe_callable(
             None if row.operation == SemanticOperation::InvokePlace => SemanticInvocationTarget::Indirect,
             None => return None,
         };
-        Some(SemanticInvocation { target, signature })
+        let type_arguments = type_arguments(index, project, &body.structure, key, binders)?;
+        Some(SemanticInvocation { target, signature, type_arguments })
     };
     (read(), true)
 }
@@ -145,13 +188,15 @@ pub(super) fn initialization(
             Some(Target::Core(core)) => SemanticInvocationTarget::Core(*core),
             Some(Target::Direct { declaration, concrete }) => choose(declaration, Some(concrete), &[])?,
             Some(Target::Generic { declaration, type_arguments }) => choose(declaration, None, type_arguments)?,
-            Some(Target::Extern(origin) | Target::CallableBinding(origin)) =>
+            Some(Target::Extern(origin)) => external(index, project, &origin.source, origin.range)?,
+            Some(Target::CallableBinding(origin)) =>
                 SemanticInvocationTarget::Symbol(index.symbol(&origin.source, origin.range)?.clone()),
             Some(Target::CallableField { .. }) => SemanticInvocationTarget::Indirect,
             None if row.operation == SemanticOperation::InvokePlace => SemanticInvocationTarget::Indirect,
             None => return None,
         };
-        Some(SemanticInvocation { target, signature })
+        let type_arguments = type_arguments(index, project, &init.topology.structure, key, &[])?;
+        Some(SemanticInvocation { target, signature, type_arguments })
     };
     read().map_or(SemanticLookup::Unavailable, SemanticLookup::Found)
 }
