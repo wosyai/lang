@@ -145,6 +145,26 @@ fn data_error(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io:
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
+/// Encode the versioned binary payload; the Unix transport owns its frame.
+pub fn encode<T: Serialize>(message: &Envelope<T>) -> io::Result<Vec<u8>> {
+    if message.version != PROTOCOL_VERSION {
+        return Err(data_error("unsupported protocol version"));
+    }
+    postcard::to_allocvec(message).map_err(|error| data_error(error.to_string()))
+}
+
+pub fn decode<T: DeserializeOwned>(payload: &[u8]) -> io::Result<Envelope<T>> {
+    let (envelope, remainder) = postcard::take_from_bytes::<Envelope<T>>(payload)
+        .map_err(|error| data_error(error.to_string()))?;
+    if envelope.version != PROTOCOL_VERSION {
+        return Err(data_error("unsupported protocol version"));
+    }
+    if !remainder.is_empty() {
+        return Err(data_error("unexpected trailing protocol payload"));
+    }
+    Ok(envelope)
+}
+
 /// Fixed big-endian frame length; maximum is a deployment resource setting,
 /// not an analysis or language limit. Reject the length before allocating.
 pub fn read_frame<T: DeserializeOwned>(
@@ -159,11 +179,7 @@ pub fn read_frame<T: DeserializeOwned>(
     }
     let mut payload = vec![0; len as usize];
     stream.read_exact(&mut payload)?;
-    let envelope: Envelope<T> = serde_json::from_slice(&payload).map_err(data_error)?;
-    if envelope.version != PROTOCOL_VERSION {
-        return Err(data_error("unsupported protocol version"));
-    }
-    Ok(envelope)
+    decode(&payload)
 }
 
 pub fn write_frame<T: Serialize>(
@@ -171,10 +187,7 @@ pub fn write_frame<T: Serialize>(
     message: &Envelope<T>,
     max_bytes: u32,
 ) -> io::Result<()> {
-    if message.version != PROTOCOL_VERSION {
-        return Err(data_error("unsupported protocol version"));
-    }
-    let data = serde_json::to_vec(message).map_err(data_error)?;
+    let data = encode(message)?;
     let len = u32::try_from(data.len()).map_err(data_error)?;
     if len > max_bytes {
         return Err(data_error("frame length exceeds negotiated capacity"));

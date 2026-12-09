@@ -5,3 +5,6 @@ pub mod graph;
 
 #[cfg(feature = "compiler-kernel")]
 pub mod semantic;
+
+#[cfg(unix)]
+pub mod transport;
