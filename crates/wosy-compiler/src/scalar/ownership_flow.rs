@@ -728,6 +728,12 @@ i32() inspect = fn {
         let [materialization] = access.fallible_materializations.as_slice() else {
             panic!("expected a single fallible binding");
         };
+        let windows = access.binding_windows().expect("prepared lifetime windows");
+        let [window] = windows.as_slice() else { panic!("expected a single local binding"); };
+        assert_eq!(window.attempt, Some(materialization));
+        assert_eq!(window.install, materialization.binding);
+        assert_eq!(window.scope_exit, Some(SemanticFlowPoint::Leave(SemanticNode::Block(window.block))));
+
         use super::super::SemanticFlowGuard;
         assert_eq!(materialization.success.guard, SemanticFlowGuard::Materialized { success: true });
         assert_eq!(materialization.failure.guard, SemanticFlowGuard::Materialized { success: false });

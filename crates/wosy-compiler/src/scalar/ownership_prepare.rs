@@ -474,6 +474,57 @@ pub(super) struct PreparedAccesses {
     pub(super) qualifiers: Vec<AllocationQualifier>,
 }
 
+/// The lifetime window of an authored destination, not evidence an
+/// allocation was needed or that an owner still occupies it at scope exit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct BindingWindow<'a> {
+    pub(super) block: usize,
+    pub(super) item: usize,
+    pub(super) receiver: &'a super::SemanticBindingReceiver,
+    pub(super) install: SemanticFlowPoint,
+    pub(super) scope_exit: Option<SemanticFlowPoint>,
+    pub(super) attempt: Option<&'a FallibleMaterialization>,
+    pub(super) allocator: Option<&'a AllocatorSelection>,
+}
+
+impl PreparedAccesses {
+    pub(super) fn binding_windows(&self) -> Result<Vec<BindingWindow<'_>>, MissingPlaceFact> {
+        let attempts = self.fallible_materializations.iter().map(|row| (row.binding, row))
+            .collect::<std::collections::HashMap<_, _>>();
+        let selectors = self.qualifiers.iter().filter_map(|row| match &row.receiver {
+            QualifiedReceiver::Binding { install, position, .. } => Some(((*install, *position), &row.allocator)),
+            QualifiedReceiver::Field { .. } => None,
+        }).collect::<std::collections::HashMap<_, _>>();
+
+        let mut windows = Vec::new();
+        for &(install, ref binding) in &self.bindings {
+            let SemanticFlowPoint::Install { block, item } = install else {
+                return Err(MissingPlaceFact::InvalidShape);
+            };
+            let attempt = attempts.get(&install).copied();
+            if (binding.materialization != SemanticMaterialization::Infallible) != attempt.is_some() {
+                return Err(MissingPlaceFact::InvalidShape);
+            }
+            for receiver in &binding.receivers {
+                let scope_exit = match receiver.storage {
+                    SemanticStorageFact::Local(_) => Some(SemanticFlowPoint::Leave(SemanticNode::Block(block))),
+                    // Leaving startup does not end the module slot lifetime.
+                    SemanticStorageFact::Module(_) => None,
+                    _ => return Err(MissingPlaceFact::InvalidShape),
+                };
+                let allocator = selectors.get(&(install, receiver.position)).copied();
+                if receiver.allocator.is_some() != allocator.is_some() {
+                    return Err(MissingPlaceFact::InvalidShape);
+                }
+                windows.push(BindingWindow {
+                    block, item, receiver, install, scope_exit, attempt, allocator,
+                });
+            }
+        }
+        Ok(windows)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct AssignmentOccurrence {
     pub(super) previous: SemanticFlowPoint,
