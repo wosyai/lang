@@ -9,7 +9,21 @@ use std::sync::Arc;
 pub struct ArrayCells {
     pub instance: ArrayInstance,
     pub element: SemanticType,
-    history: Option<Arc<Write>>,
+    history: WriteHistory,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WriteHistory(Option<Arc<Write>>);
+
+impl Drop for WriteHistory {
+    fn drop(&mut self) {
+        let mut remaining = self.0.take();
+        while let Some(node) = remaining.take() {
+            if let Some(mut owned) = Arc::into_inner(node) {
+                remaining = owned.before.take();
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -30,7 +44,7 @@ pub enum CellContent {
 
 impl ArrayCells {
     pub fn unwritten(instance: ArrayInstance, element: SemanticType) -> Self {
-        Self { instance, element, history: None }
+        Self { instance, element, history: WriteHistory::default() }
     }
 
     /// The caller establishes the range on the same prepared extent before
@@ -39,7 +53,7 @@ impl ArrayCells {
         Self {
             instance: self.instance.clone(),
             element: self.element.clone(),
-            history: Some(Arc::new(Write { index, value, before: self.history.clone() })),
+            history: self.history.written(index, value),
         }
     }
 
@@ -47,25 +61,39 @@ impl ArrayCells {
     /// syntactic SSA name. Reads use the nearest write on every surviving
     /// path, without enumerating the array or numeric domain.
     pub fn read(&self, path: &PathCondition, index: &Term) -> Vec<(PathCondition, CellContent)> {
+        let (results, remaining) = self.history.read(path, index);
+        let mut contents: Vec<_> = results.into_iter().map(|(path, value)| (path, CellContent::Known(value))).collect();
+        contents.extend(remaining.into_iter().map(|path| (path, CellContent::Unwritten {
+            instance: self.instance.clone(), element: self.element.clone(), index: index.clone(),
+        })));
+        contents
+    }
+}
+
+impl WriteHistory {
+    pub(crate) fn written(&self, index: Term, value: Value) -> Self {
+        Self(Some(Arc::new(Write { index, value, before: self.0.clone() })))
+    }
+
+    pub(crate) fn read(&self, path: &PathCondition, index: &Term)
+        -> (Vec<(PathCondition, Value)>, Vec<PathCondition>)
+    {
         let mut remaining = vec![path.clone()];
-        let mut writing = self.history.as_deref();
+        let mut writing = self.0.as_deref();
         let mut results = Vec::new();
         while let Some(write) = writing {
             let equals = Condition::Compare(Difference::new(index.clone(), write.index.clone()), Relation::Eq);
             let mut negative = Vec::new();
             for state in remaining {
                 results.extend(state.refine(&equals, true).into_iter().map(
-                    |path| (path, CellContent::Known(write.value.clone()))));
+                    |path| (path, write.value.clone())));
                 negative.extend(state.refine(&equals, false));
             }
-            if negative.is_empty() { return results; }
+            if negative.is_empty() { return (results, negative); }
             remaining = negative;
             writing = write.before.as_deref();
         }
-        results.extend(remaining.into_iter().map(|path| (path, CellContent::Unwritten {
-            instance: self.instance.clone(), element: self.element.clone(), index: index.clone(),
-        })));
-        results
+        (results, remaining)
     }
 }
 

@@ -72,6 +72,8 @@ pub struct ClosedReturn {
     pub observations: PlaceObservations,
 }
 pub struct ObservedCall {
+    pub parent_activation: Option<ActivationId>,
+    pub selector: SemanticInvocationTarget,
     pub observations: PlaceObservations,
     pub caller: Root,
     pub occurrence: usize,
@@ -247,10 +249,13 @@ impl PreparedExecution<'_> {
                     };
                     let start = callee_graph.entry();
                     state.trace.push(TraceStep::Call { caller: root.clone(), occurrence: ordinal, target: callee.clone() });
+                    let selector = SemanticInvocationTarget::Instance(callee.clone());
                     let activation = CallActivation::new(ids, callee, args.clone(), (),
                         state.path.clone(), &state.memory);
                     let selected = activation.id().clone();
-                    result.calls.push(ObservedCall { caller: root.clone(), occurrence: ordinal, activation, trace: state.trace.clone(),
+                    result.calls.push(ObservedCall { caller: root.clone(), occurrence: ordinal, activation, selector, trace: state.trace.clone(),
+                        parent_activation: state.frames.last().and_then(|frame|
+                            frame.returns_to.as_ref().map(|(_, id)| id.clone())),
                         observations: PlaceObservations::capture(&state),
                     });
                     state.frames.push(Frame::new(callee_graph, args.into(), Some((ordinal, selected))));
@@ -683,8 +688,9 @@ fn update_place(
         let Some(before) = observe_place(source, memory) else { return false; };
         let updated = match before {
             Value::Array(array) => {
-                let Some(array) = array.replace(index, value) else { return false; };
-                Value::Array(array)
+                let inside = super::array::within_length(index, array.length());
+                if path.fact(&inside) != ConditionFact::AlwaysTrue { return false; }
+                Value::Array(array.written(index.clone(), value))
             }
             Value::SparseArray(array) => {
                 let inside = super::array::within_length(index, array.extent.clone());
@@ -735,6 +741,13 @@ pub struct PlaceObservation {
 impl PlaceObservations {
     fn capture(state: &Arrival) -> Self {
         Self { initial_arrays: state.initial_arrays.clone(), modules: state.modules.clone() }
+    }
+
+    /// Keep the entry module bindings while sharing known initial cells
+    /// from the matching feasible return path. These are observations of
+    /// immutable initial data, not later program writes.
+    pub fn with_initial_cells_from(&self, returning: &Self) -> Self {
+        Self { initial_arrays: returning.initial_arrays.clone(), modules: self.modules.clone() }
     }
 
     pub fn read(

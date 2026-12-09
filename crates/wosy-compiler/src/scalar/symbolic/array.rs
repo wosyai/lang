@@ -2,10 +2,11 @@
 //! storage is separate from this immutable authored input.
 
 use super::{ArrayCells, ArrayInstance, Condition, Difference, PathCondition, Relation, Term, Value};
+use super::cells::WriteHistory;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub struct InitializedArray { elements: Arc<[Value]> }
+pub struct InitializedArray { elements: Arc<[Value]>, writes: WriteHistory }
 
 /// Array storage with authored runtime extent. No vector of that extent is
 /// allocated by the checker. Contents are read from the sparse write history.
@@ -41,16 +42,12 @@ pub struct ArrayProjection {
 }
 
 impl InitializedArray {
-    pub fn from_values(elements: Vec<Value>) -> Self { Self { elements: elements.into() } }
+    pub fn from_values(elements: Vec<Value>) -> Self { Self { elements: elements.into(), writes: WriteHistory::default() } }
     pub fn length(&self) -> Term { Term::constant(self.elements.len()) }
 
-    pub(crate) fn replace(&self, index: &Term, value: Value) -> Option<Self> {
-        let index = usize::try_from(index.exact_constant()?).ok()?;
-        let mut elements = self.elements.to_vec();
-        *elements.get_mut(index)? = value;
-        Some(Self::from_values(elements))
+    pub(crate) fn written(&self, index: Term, value: Value) -> Self {
+        Self { elements: Arc::clone(&self.elements), writes: self.writes.written(index, value) }
     }
-
 
     /// Split a symbolic index on the authored, initialized positions. This
     /// examines the extent of actual input data, not the integer type domain.
@@ -60,17 +57,23 @@ impl InitializedArray {
             values: Vec::new(),
             outside: path.refine(&inside, false),
         };
-        if let Some(position) = index.exact_constant().and_then(|n| usize::try_from(n).ok()) {
-            if let Some(value) = self.elements.get(position) {
-                result.values.push((path.clone(), value.clone()));
+        for within in path.refine(&inside, true) {
+            let (written, initial) = self.writes.read(&within, index);
+            result.values.extend(written);
+            for path in initial {
+                if let Some(position) = index.exact_constant().and_then(|n| usize::try_from(n).ok()) {
+                    if let Some(value) = self.elements.get(position) {
+                        result.values.push((path, value.clone()));
+                    }
+                    continue;
+                }
+                for (position, value) in self.elements.iter().enumerate() {
+                    let equals = Condition::Compare(
+                        Difference::new(index.clone(), Term::constant(position)), Relation::Eq,
+                    );
+                    result.values.extend(path.refine(&equals, true).into_iter().map(|path| (path, value.clone())));
+                }
             }
-            return result;
-        }
-        for (position, value) in self.elements.iter().enumerate() {
-            let equals = Condition::Compare(
-                Difference::new(index.clone(), Term::constant(position)), Relation::Eq,
-            );
-            result.values.extend(path.refine(&equals, true).into_iter().map(|path| (path, value.clone())));
         }
         result
     }
@@ -80,6 +83,18 @@ impl InitializedArray {
 mod tests {
     use super::*;
     use crate::symbolic::{ConditionFact, Variable};
+
+    #[test]
+    fn an_overlaid_write_does_not_modify_the_initial_snapshot() {
+        let index = Term::variable(Variable(4));
+        let path = PathCondition::default().constrain_integer(&index, 0, 1).unwrap();
+        let input = InitializedArray::from_values(vec![Value::Integer(Term::constant(11)), Value::Integer(Term::constant(22))]);
+        let written = input.written(index.clone(), Value::Integer(Term::constant(31)));
+        let result = written.project(&path, &index);
+        assert!(result.outside.is_empty());
+        assert!(matches!(&result.values[..], [(_, Value::Integer(n))] if n == &Term::constant(31)));
+        assert_eq!(input.project(&path, &index).values.len(), 2);
+    }
 
     #[test]
     fn symbolic_index_projects_the_corresponding_authored_value_only() {
