@@ -36,8 +36,23 @@ impl ArtifactInputs {
 
     /// The accepted local binary may be retained only by comparing its
     /// recorded partition and code-generation inputs with the new demand.
+    /// A changed source or patch root still requires new signed provenance
+    /// for publishing or remote acceptance, even when no local rebuild is needed.
     pub fn can_retain(&self, selected: &VerifiedArtifact) -> Result<bool, Error> {
-        Ok(selected.manifest.inputs == *self && selected.manifest.key == self.key()?)
+        let saved = &selected.manifest.inputs;
+        Ok(self.artifact == saved.artifact
+            && self.profile == saved.profile
+            && self.target == saved.target
+            && self.backend == saved.backend
+            && self.output == saved.output
+            && self.producer == saved.producer
+            && self.compiler_rules == saved.compiler_rules
+            && self.builder == saved.builder
+            && self.builder_arguments == saved.builder_arguments
+            && self.partitioned_ir == saved.partitioned_ir
+            && self.comptime_values == saved.comptime_values
+            && self.build_inputs == saved.build_inputs
+            && self.parameters == saved.parameters)
     }
 }
 

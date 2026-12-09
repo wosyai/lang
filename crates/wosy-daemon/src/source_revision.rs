@@ -16,11 +16,15 @@ pub struct ProducerSchema {
 
 #[derive(Serialize)]
 struct Configuration {
-    effective_inputs: Identity,
     project_config: Identity,
     profile: Identity,
     grammar: Identity,
     lowering: Identity,
+}
+
+#[derive(Serialize)]
+struct Provenance {
+    effective_inputs: Identity,
     git: Option<GitPackageKey>,
 }
 
@@ -49,17 +53,25 @@ impl SourcePublication {
         let mut nodes = source.nodes;
 
         let configuration = Node::new(NodeKind::ProjectConfig, serde_json::to_vec(&Configuration {
-            effective_inputs: revision.executable_inputs,
             project_config: revision.project_config,
             profile: revision.profile,
             grammar: revision.grammar,
             lowering: revision.lowering,
-            git: revision.git.as_ref().map(|git|
-                GitPackageKey::from_canonical_origin(&git.origin, &git.revision, &git.tree))
-                .transpose()?,
         })?, Vec::new())?;
         let config = configuration.id()?;
         nodes.push(configuration);
+
+        let provenance = Node::new(NodeKind::Provenance, serde_json::to_vec(&Provenance {
+            effective_inputs: revision.executable_inputs,
+            git: revision.git.as_ref().map(|git|
+                GitPackageKey::from_canonical_origin(&git.origin, &git.revision, &git.tree))
+                .transpose()?,
+        })?, vec![
+            Edge { kind: EdgeKind::About, slot: 0, to: source.executable },
+            Edge { kind: EdgeKind::About, slot: 1, to: source.annotations },
+        ])?;
+        let provenance_id = provenance.id()?;
+        nodes.push(provenance);
 
         let edges = dependency_roots.into_iter().enumerate().map(|(slot, to)|
             Ok(Edge { kind: EdgeKind::Contains, to, slot: u32::try_from(slot)
@@ -76,6 +88,7 @@ impl SourcePublication {
                 (RootKind::ExecutableSource, source.executable),
                 (RootKind::Annotations, source.annotations),
                 (RootKind::Dependencies, dep_root),
+                (RootKind::Provenance, provenance_id),
             ]),
         };
         Ok(Self { snapshot, nodes })

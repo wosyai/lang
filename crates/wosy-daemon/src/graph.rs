@@ -53,6 +53,7 @@ pub enum RootKind {
     Preparation,
     Build,
     Check,
+    Provenance,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -305,6 +306,7 @@ fn root_matches(role: RootKind, kind: NodeKind) -> bool {
         RootKind::Preparation => kind == NodeKind::Lowered,
         RootKind::Build => kind == NodeKind::Build,
         RootKind::Check => kind == NodeKind::Check,
+        RootKind::Provenance => kind == NodeKind::Provenance,
     }
 }
 
