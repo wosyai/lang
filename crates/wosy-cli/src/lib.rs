@@ -6,3 +6,6 @@ pub mod daemon_client;
 pub mod cst_store;
 
 pub mod source_plan;
+
+#[cfg(unix)]
+pub mod retention;

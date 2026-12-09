@@ -187,13 +187,17 @@ impl ClientState {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let count = tx.execute(
             "UPDATE incremental_worktree_v1 SET daemon_root=?1,delta_base=?1 WHERE name=?2
-             AND lineage=?3 AND event=?4 AND input=?5 AND executable=?6 AND annotations=?7",
+             AND lineage=?3 AND event=?4 AND input=?5 AND executable=?6 AND annotations=?7
+             AND delta_base IS ?8",
             params![
                 &root, worktree, &revision.lineage, revision.event, &revision.roots.input,
-                &revision.roots.executable, &revision.roots.annotations
+                &revision.roots.executable, &revision.roots.annotations, &revision.delta_base
             ],
         )?;
         if count != 1 { return Ok(false); }
+        if revision.delta_base.is_none() {
+            tx.execute("DELETE FROM incremental_file_base_v1 WHERE workspace=?1", params![worktree])?;
+        }
         for (package, path) in removed {
             tx.execute(
                 "DELETE FROM incremental_file_base_v1 WHERE workspace=?1 AND package=?2 AND path=?3",
