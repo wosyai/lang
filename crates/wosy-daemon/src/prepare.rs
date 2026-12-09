@@ -250,18 +250,10 @@ pub async fn prepare_revision(
     let publication = SourcePublication::prepare(
         base.as_ref(), &request.revision, &request.deltas, schema, inputs.dependency_roots,
     )?;
-    drop(base);
+    let previous = base.map(|read| read.component_children(crate::graph::RootKind::Preparation, EdgeKind::Contains))
+        .transpose()?.unwrap_or_default();
     let current = publication.publish_for_session(store, source).await?;
     let batch = {
-        let prior = if let Some(base) = request.base {
-            store.read_authorized(base, source.principal, now_unix_millis).await?.map(|(_, read)| read)
-        } else {
-            None
-        };
-        // Avoid nested asynchronous acquisition of the shared graph read
-        // barrier, so a queued collector can make progress.
-        let previous = prior.map(|read| read.component_children(crate::graph::RootKind::Preparation, EdgeKind::Contains))
-            .transpose()?.unwrap_or_default();
         let Some((_, read)) = store.read_authorized(current.wire(), source.principal, now_unix_millis).await?
             else { return Ok(PreparationResponse::ReconcileBase); };
         PrepareBatch::from_previous_asts(&read, previous, schema.lowering.0, inputs.selected_files)?
