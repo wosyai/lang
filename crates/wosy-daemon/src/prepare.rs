@@ -65,3 +65,82 @@ pub fn prepare(
     let declarations = inputs.into_iter().map(|(file, aliases)| (file.ast, aliases)).collect();
     prepare_scalar_project(declarations, initialization_order, options)
 }
+
+/// Compiler consumer boundary: both projections receive the one real
+/// prepared project in memory, while the persisted tree records its inputs.
+pub struct PreparedRevision {
+    pub snapshot: crate::graph::SnapshotId,
+    pub typed: PreparedScalarProject,
+}
+
+#[derive(Debug)]
+pub enum PrepareError {
+    Graph(Error),
+    User(ScalarProjectPreparationRejection),
+}
+
+impl From<Error> for PrepareError { fn from(error: Error) -> Self { Self::Graph(error) } }
+
+/// Useful prepare work does not require a Build or Check projection or
+/// compiler execution. Previous AST nodes have been chosen by the daemon
+/// from a workspace-authorized snapshot.
+pub struct PrepareBatch {
+    source: crate::graph::Snapshot,
+    producer: [u8; 32],
+    inputs: Vec<(LoweredFile, Vec<ScalarNamespaceBinding>)>,
+}
+
+impl PrepareBatch {
+    pub fn new(source: crate::graph::Snapshot, producer: [u8; 32]) -> Self {
+        Self { source, producer, inputs: Vec::new() }
+    }
+
+    pub fn add(&mut self, file: LoweredFile, aliases: Vec<ScalarNamespaceBinding>) {
+        self.inputs.push((file, aliases));
+    }
+
+    pub async fn finish(
+        self,
+        store: &crate::graph::GraphStore,
+        initialization_order: Vec<SourceIdentity>,
+        options: ScalarPreparationInputs,
+    ) -> Result<PreparedRevision, PrepareError> {
+        use crate::graph::RootKind;
+        let mut source = self.source;
+        // Changed source invalidates projections until their real producers
+        // attach an answer. Neither phase is synthesized here.
+        source.roots.remove(&RootKind::Build);
+        source.roots.remove(&RootKind::Check);
+        source.roots.remove(&RootKind::Comptime);
+        let mut ast_nodes = Vec::new();
+        let mut declarations = Vec::new();
+        let mut edges = Vec::new();
+        let mut routing = Vec::new();
+        for (slot, (entry, aliases)) in self.inputs.into_iter().enumerate() {
+            edges.push(Edge {
+                to: entry.value.id()?,
+                kind: EdgeKind::Contains,
+                slot: u32::try_from(slot).map_err(|_| Error::Invalid("prepare inputs exceed graph format"))?,
+            });
+            routing.push((entry.ast.source().clone(), aliases.clone()));
+            ast_nodes.push(entry.value);
+            declarations.push((entry.ast, aliases));
+        }
+        for (slot, role) in [RootKind::ProjectConfig, RootKind::ExecutableSource, RootKind::Dependencies]
+            .into_iter().enumerate()
+        {
+            if let Some(&to) = source.roots.get(&role) {
+                edges.push(Edge { to, kind: EdgeKind::DerivedFrom, slot: slot as u32 });
+            }
+        }
+        let data = serde_json::to_vec(&(
+            self.producer, options.target_layout, &initialization_order, routing,
+        )).map_err(Error::from)?;
+        let typed = prepare_scalar_project(declarations, initialization_order, options).map_err(PrepareError::User)?;
+        let root = Node::new(NodeKind::Lowered, data, edges)?;
+        source.roots.insert(RootKind::Preparation, root.id()?);
+        ast_nodes.push(root);
+        let snapshot = store.publish(&source, ast_nodes).await?;
+        Ok(PreparedRevision { snapshot, typed })
+    }
+}

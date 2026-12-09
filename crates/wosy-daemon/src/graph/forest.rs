@@ -23,6 +23,17 @@ pub struct SourceForestDelta {
     pub nodes: Vec<Node>,
 }
 
+impl GraphRead<'_> {
+    /// Locate one file from this capability, without accepting arbitrary
+    /// graph addresses or traversing sibling files.
+    pub fn selected_file(&self, package: Identity, path: &str) -> Result<Option<super::KnownFile>, Error> {
+        let slots = file_slots(file_key(package, path));
+        let chain = |root_slot| std::iter::once(root_slot).chain(slots.iter().copied()).chain([FILE])
+            .map(|slot| (EdgeKind::Contains, slot)).collect::<Vec<_>>();
+        self.known_file(&chain(EXECUTABLE_SLOT), &chain(ANNOTATIONS_SLOT))
+    }
+}
+
 impl<'a, 'g> SourceForest<'a, 'g> {
     pub fn rooted(base: Option<&'a GraphRead<'g>>) -> Result<Self, Error> {
         let (executable, annotations) = match base {
@@ -38,18 +49,10 @@ impl<'a, 'g> SourceForest<'a, 'g> {
     pub fn apply(&mut self, delta: &wosy_protocol::CstDelta) -> Result<(), Error> {
         let digest = file_key(delta.package, &delta.path);
         if !self.edited.insert(digest) { return Err(Error::Invalid("file delta repeated in one publication")); }
-        let mut slots = Vec::with_capacity(65);
-        for value in digest {
-            slots.push(u32::from(value >> 4));
-            slots.push(u32::from(value & 15));
-        }
+        let slots = file_slots(digest);
 
         let prior = if let Some(base) = self.base {
-            let path = |root_slot| {
-                std::iter::once(root_slot).chain(slots.iter().copied()).chain([FILE])
-                    .map(|slot| (EdgeKind::Contains, slot)).collect::<Vec<_>>()
-            };
-            base.known_file(&path(EXECUTABLE_SLOT), &path(ANNOTATIONS_SLOT))?
+            base.selected_file(delta.package, &delta.path)?
         } else {
             None
         };
@@ -159,4 +162,8 @@ fn file_key(package: Identity, path: &str) -> [u8; 32] {
     hash.update(&package.0);
     hash.update(path.as_bytes());
     *hash.finalize().as_bytes()
+}
+
+fn file_slots(digest: [u8; 32]) -> Vec<u32> {
+    digest.into_iter().flat_map(|byte| [u32::from(byte >> 4), u32::from(byte & 15)]).collect()
 }

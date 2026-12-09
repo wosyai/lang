@@ -87,6 +87,13 @@ impl GraphRead<'_> {
 impl KnownFile {
     pub fn executable_file(&self) -> NodeId { self.source_node }
 
+    /// Select executable provenance, not annotation bytes or a revision
+    /// event. True source positions are available from the separate tool CST.
+    pub fn executable_provenance(&self, project: String, package: String) -> wosy_syntax::SourceIdentity {
+        let digest = blake3::Hash::from_bytes(self.source.element.0).to_hex().to_string();
+        wosy_syntax::SourceIdentity::new(project, package, self.source.path.clone(), digest)
+    }
+
     pub fn canonical_cst(
         &self, source: wosy_syntax::SourceIdentity, include_annotations: bool,
     ) -> Result<wosy_syntax::CanonicalCstRoot, Error> {
