@@ -3,6 +3,8 @@ mod typing;
 mod verify;
 mod domain;
 mod rewrite;
+mod diagnostic;
+pub use diagnostic::{RefutedProofObligation, proof_obligation_diagnostic};
 pub use rewrite::{ProofRewriteFailure, rewrite_prepared_goal};
 pub use domain::{ProofDomainEngine, ProofDomainFailure, ProofReadPhase, restrict_proof_domain};
 pub use verify::{ObservedReturn, PreparedProofEngine, PreparedProofFailure, ReturnClosure, verify_prepared_returning};

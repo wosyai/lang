@@ -98,6 +98,7 @@ pub enum ProofFailureKind<F> {
     Goal(F),
     NoOutstandingGoal,
     InvalidCaseSelection,
+    MissingCasePartition,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -174,7 +175,17 @@ fn run<E: ProofEngine>(
                 }
                 ProofRule::Cases(cases) => {
                     let predicates: Vec<_> = cases.iter().map(|case| case.condition.clone()).collect();
-                    for (index, state) in engine.partition(state, &predicates).map_err(failure)? {
+                    let specialized = engine.partition(state, &predicates).map_err(failure)?;
+                    if specialized.is_empty() {
+                        // A state passed by applicable_returns was feasible.
+                        // Losing it at a split is incomplete observation, not
+                        // vacuity and not certification of any sibling path.
+                        return Err(ProofFailure {
+                            span: step.span,
+                            reason: ProofFailureKind::MissingCasePartition,
+                        });
+                    }
+                    for (index, state) in specialized {
                         let nested = match &goal {
                             GoalState::Open(current) => GoalState::Open(current.clone()),
                             GoalState::Established => GoalState::Established,
