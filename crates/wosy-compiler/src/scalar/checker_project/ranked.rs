@@ -154,10 +154,10 @@ fn self_use<'a>(
     }).collect()
 }
 
-fn check_tail(
+fn typed_tail_coordinates<'a>(
     plan: &PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>, call: OccurrenceOrdinal,
-    runtime: &ScalarBlock, proof_args: &[Coordinate<'_>],
-) -> Result<(), ProjectCheck> {
+    runtime: &'a ScalarBlock, arity: usize,
+) -> Result<Vec<Coordinate<'a>>, ProjectCheck> {
     let body = plan.typed.body;
     let structure = &body.structure;
     let mut outputs = runtime.final_expressions();
@@ -167,7 +167,7 @@ fn check_tail(
     let signature = body.checked_call_signatures.get(&call).ok_or(ProjectCheck::Unsupported)?;
     if outputs.next().is_some() || body.occurrences.get(call.0).map(|node| node.span) != Some(expression_span(expr))
         || body.resolved_call_site(call).map(|site| &site.target) != Some(plan.canonical_target)
-        || signature.parameters.len() != proof_args.len() || arguments.len() != proof_args.len()
+        || signature.parameters.len() != arity || arguments.len() != arity
         || !matches!(signature.outputs.outputs.as_slice(), [output] if &output.ty == plan.typed.result_type)
     {
         return Err(ProjectCheck::Unsupported);
@@ -178,7 +178,8 @@ fn check_tail(
         (body.occurrences.get(child.0)?.span == expression_span(expr)
             && structure.checked_types.expressions.get(child) == Some(ty)).then_some(*child)
     };
-    for ((slot, binding), expected) in rank.entries().zip(proof_args) {
+    let mut coordinates = Vec::with_capacity(arity);
+    for (slot, binding) in rank.entries() {
         if signature.parameters[slot.ordinal] != slot.ty { return Err(ProjectCheck::Unsupported); }
         let expr = &arguments[slot.ordinal];
         let arg = operand(call, OccurrenceEdge::CallArgument(slot.ordinal), expr, &slot.ty).ok_or(ProjectCheck::Unsupported)?;
@@ -188,9 +189,39 @@ fn check_tail(
         } else { arg };
         let actual = Coordinate::read(expr, &slot.ty, |expr| matches!(expr, ScalarExpression::Name { .. })
             && matches!(body.prepared_plain_name(name), Some(PlainNameIdentity::Lexical(id)) if id == binding))?;
-        if &actual != expected { return Err(ProjectCheck::Unsupported); }
+        coordinates.push(actual);
     }
-    Ok(())
+    Ok(coordinates)
+}
+
+// Over a typed integer rectangle both operations depend on only their
+// own coordinate. Their difference is affine, so distinct extrema provide
+// an exact inconsistent call or prove equality over all retained points.
+fn binary_citation_identity(
+    path: &RankLane, cited: &[Coordinate<'_>], actual: &[Coordinate<'_>], work: &mut usize,
+) -> Result<Option<[BigInt; 2]>, ProjectCheck> {
+    let (RankLane::Integers(rectangle),[first,second])=(path,cited) else {return Err(ProjectCheck::Unsupported);};
+    let [real_first,real_second]=actual else {return Err(ProjectCheck::Unsupported);};
+    let [left,right]=rectangle.0.as_slice() else {return Err(ProjectCheck::Unsupported);};
+    let Some((ll,lh))=left.extremes() else {return Ok(None);};
+    let Some((rl,rh))=right.extremes() else {return Ok(None);};
+    let evaluate=|operand:&Coordinate<'_>, start:&BigInt|->Result<BigInt,ProjectCheck>{
+        Ok(match operand {
+            Coordinate::Entry=>start.clone(),
+            Coordinate::Literal(value)=>value.as_ref().clone(),
+            Coordinate::Offset {add:true,magnitude}=>start+*magnitude,
+            Coordinate::Offset {add:false,magnitude}=>start-*magnitude,
+            _=>return Err(ProjectCheck::Unsupported),
+        })
+    };
+    for point in [[ll,rl],[lh,rh]] {
+        charge(work,8)?;
+        if evaluate(first,point[0])?!=evaluate(real_first,point[0])?
+            || evaluate(second,point[1])?!=evaluate(real_second,point[1])? {
+            return Ok(Some(point.map(Clone::clone)));
+        }
+    }
+    Ok(None)
 }
 
 // Each expression consumes only its own coordinate. Thus whenever an earlier
@@ -1065,12 +1096,36 @@ fn verify_impl<'a>(
                     return Ok(RankedInductionOutcome::StepRefuted(diagnostic));
                 }
             }
+            let actual = typed_tail_coordinates(plan,rank,output,runtime,args.len())?;
+            let mut mismatch = args != actual;
+            if mismatch && matches!((&path,args.len()),(RankLane::Integers(_),2)) {
+                let point = binary_citation_identity(&path,&args,&actual,&mut work)?;
+                mismatch = point.is_some();
+                if diagnose_binary_step {
+                    if let Some([first,second])=point {
+                        let step_span=match self_step { ScalarBlockItem::Expression(expr)=>expression_span(expr),
+                            _=>return Err(ProjectCheck::Unsupported) };
+                        let [name0,name1]=typed.input_names.as_slice() else {return Err(ProjectCheck::Unsupported);};
+                        let span=|range|wosy_syntax::SourceSpan::new(plan.proof_source.clone(),range);
+                        use crate::{DiagnosticLabel, DiagnosticLabelKind, DiagnosticSeverity};
+                        return Ok(RankedInductionOutcome::StepRefuted(Diagnostic {
+                            code:String::new(), severity:DiagnosticSeverity::Error,
+                            message:"proof obligation failed".to_owned(),labels:vec![
+                                DiagnosticLabel {kind:DiagnosticLabelKind::Primary, span:span(step_span),
+                                    message:"the cited call does not match the recursive call used by this proof step".to_owned()},
+                                DiagnosticLabel {kind:DiagnosticLabelKind::Secondary, span:span(wosy_syntax::byte_span(plan.proof)),
+                                    message:"proof declaration".to_owned()},
+                            ], notes:vec![format!("symbolic call entry: {name0} = {first}, {name1} = {second}")],
+                        }));
+                    }
+                }
+            }
             if let Some(citations) = &mut capture_citations {
                 if !path.reachable() {
                     matched_calls += 1;
                     continue;
                 }
-                if rewrite.is_none() && matches!(next, InductionPremise::NotStrict | InductionPremise::CalleeWhereUnproved) {
+                if rewrite.is_none() && (mismatch || matches!(next, InductionPremise::NotStrict | InductionPremise::CalleeWhereUnproved)) {
                     let [first, second] = args.as_slice() else { return Err(ProjectCheck::Unsupported); };
                     let [first_priority, second_priority] = rank.priorities.as_slice() else { return Err(ProjectCheck::Unsupported); };
                     let operand = |arg: &Coordinate<'_>| -> Result<BinaryCitationOperand, ProjectCheck> {
@@ -1092,7 +1147,7 @@ fn verify_impl<'a>(
                     continue;
                 }
             }
-            check_tail(plan, rank, output, runtime, &args)?;
+            if mismatch { return Err(ProjectCheck::Unsupported); }
             matched_calls += 1;
             if let Some(capture) = &mut capture {
                 let RankLane::Integers(entry) = &entry else { return Err(ProjectCheck::Unsupported); };
