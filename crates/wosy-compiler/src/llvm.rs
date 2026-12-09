@@ -516,7 +516,9 @@ pub struct ResolvedStdlibPolicies<'a> {
 #[derive(Clone, Copy)]
 enum PartitionMetadata<'a> {
     Full,
+    ResolvedFull(ResolvedStdlibPolicies<'a>),
     ExternsOnly,
+    VerifiedPolicyText,
     CliExternsOnly(ResolvedStdlibPolicies<'a>),
 }
 
@@ -525,6 +527,7 @@ impl<'a> PartitionMetadata<'a> {
         match self {
             // Policy implementations must use the mechanical primitives, not
             // recursively dispatch into their own surface lowering.
+            Self::ResolvedFull(_) | Self::VerifiedPolicyText => Self::VerifiedPolicyText,
             Self::CliExternsOnly(_) => Self::CliExternsOnly(ResolvedStdlibPolicies::default()),
             _ => Self::ExternsOnly,
         }
@@ -532,7 +535,8 @@ impl<'a> PartitionMetadata<'a> {
 
     fn checked_access(self) -> Option<&'a StdlibPolicySource> {
         match self {
-            Self::CliExternsOnly(policies) => policies.checked_access,
+            Self::ResolvedFull(policies) | Self::CliExternsOnly(policies) => policies.checked_access,
+            Self::VerifiedPolicyText => None,
             _ => {
                 #[cfg(test)]
                 return Some(test_stdlib_policies().0);
@@ -544,7 +548,8 @@ impl<'a> PartitionMetadata<'a> {
 
     fn integer_modes(self) -> Option<&'a StdlibPolicySource> {
         match self {
-            Self::CliExternsOnly(policies) => policies.integer_modes,
+            Self::ResolvedFull(policies) | Self::CliExternsOnly(policies) => policies.integer_modes,
+            Self::VerifiedPolicyText => None,
             _ => {
                 #[cfg(test)]
                 return Some(test_stdlib_policies().1);
@@ -1288,6 +1293,20 @@ pub fn emit_scalar_build_project_llvm(
         validation,
         EmissionPolicy::Prepared,
         PartitionMetadata::Full,
+        &[],
+    )
+}
+
+/// Emit verified project IR and metadata with the standard-library policies
+/// already resolved by the caller. No bundled fallback is used.
+pub fn emit_scalar_build_project_llvm_with_stdlib(
+    validation: &ScalarBuildValidation<'_>,
+    stdlib: ResolvedStdlibPolicies<'_>,
+) -> Result<LlvmPartition, String> {
+    emit_scalar_build_project_with_policy(
+        validation,
+        EmissionPolicy::Prepared,
+        PartitionMetadata::ResolvedFull(stdlib),
         &[],
     )
 }
@@ -2172,8 +2191,9 @@ fn finish_partition<'ctx>(
     }
     let text = module.print_to_string().to_string();
     let metadata = match metadata {
-        PartitionMetadata::ExternsOnly | PartitionMetadata::CliExternsOnly(_) => Vec::new(),
-        PartitionMetadata::Full => {
+        PartitionMetadata::ExternsOnly | PartitionMetadata::VerifiedPolicyText
+        | PartitionMetadata::CliExternsOnly(_) => Vec::new(),
+        PartitionMetadata::Full | PartitionMetadata::ResolvedFull(_) => {
             let target_data = inkwell::targets::TargetData::create(
                 module.get_data_layout().as_str().to_str().map_err(|error| error.to_string())?,
             );

@@ -1242,6 +1242,8 @@ fn stdlib_resolves_the_same_modules_in_selected_local_and_locked_packages() {
         ("wosy.lock", include_bytes!("../../../stdlib/wosy.lock")),
         ("wosy.meta.json", include_bytes!("../../../stdlib/wosy.meta.json")),
         ("src/bootstrap.w", include_bytes!("../../../stdlib/src/bootstrap.w")),
+        ("src/checked_access.w", include_bytes!("../../../stdlib/src/checked_access.w")),
+        ("src/integer_modes.w", include_bytes!("../../../stdlib/src/integer_modes.w")),
         ("src/wasi/preview1.w", include_bytes!("../../../stdlib/src/wasi/preview1.w")),
         ("scripts/build-wasm", include_bytes!("../../../stdlib/scripts/build-wasm")),
         ("scripts/run-wasmtime", include_bytes!("../../../stdlib/scripts/run-wasmtime")),
@@ -1350,6 +1352,7 @@ fn stdlib_resolves_the_same_modules_in_selected_local_and_locked_packages() {
     assert_eq!(standalone.iter().map(|(path, _)| path.as_path()).collect::<Vec<_>>(), [
         Path::new("src/bootstrap.w"),
         Path::new("src/wasi/preview1.w"),
+        Path::new("src/checked_access.w"),
     ]);
     assert_eq!(observations(&local_artifact, &stdlib), standalone);
     assert_eq!(observations(&consumer_artifact, &dependency_root), standalone);

@@ -3,9 +3,10 @@ use inkwell::memory_buffer::MemoryBuffer;
 use inkwell::module::Module;
 use inkwell::values::{CallSiteValue, InstructionOpcode};
 use wosy_compiler::{
-    analyze_scalar_build, derive_scalar_declarations_from_cst, emit_scalar_build_project_llvm,
+    analyze_scalar_build, derive_scalar_declarations_from_cst, emit_scalar_build_project_llvm_with_stdlib,
     parse_source, prepare_scalar_project, ScalarNamespaceBinding, ScalarPreparationInputs,
-    ScalarSourceDeclarations, ScalarTargetLayout,
+    LlvmPartition, ResolvedStdlibPolicies, ScalarBuildValidation, ScalarSourceDeclarations,
+    ScalarTargetLayout, StdlibPolicySource,
 };
 use wosy_syntax::{ByteSpan, SourceIdentity};
 
@@ -54,6 +55,21 @@ fn source(package: &str, path: &str) -> SourceIdentity {
         path.into(),
         "sample-r1".into(),
     )
+}
+
+fn emit_scalar_build_project_llvm(build: &ScalarBuildValidation<'_>) -> Result<LlvmPartition, String> {
+    let fixture = |path, text: &str| StdlibPolicySource {
+        identity: source("std", path),
+        text: text.to_owned(),
+        comment_categories: Vec::new(),
+        used: std::sync::atomic::AtomicBool::new(false),
+    };
+    let checked_access = fixture("src/checked_access.w", include_str!("../../../stdlib/src/checked_access.w"));
+    let integer_modes = fixture("src/integer_modes.w", include_str!("../../../stdlib/src/integer_modes.w"));
+    emit_scalar_build_project_llvm_with_stdlib(build, ResolvedStdlibPolicies {
+        checked_access: Some(&checked_access),
+        integer_modes: Some(&integer_modes),
+    })
 }
 
 fn namespace(binding: &str, target: &SourceIdentity) -> ScalarNamespaceBinding {
