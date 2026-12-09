@@ -24,6 +24,7 @@ struct CstRecord {
 /// from a global hash lookup or client-supplied graph node.
 pub struct KnownFile {
     source: FileHeader,
+    source_node: NodeId,
     annotations: FileHeader,
     members: BTreeMap<Identity, (NodeId, StructuralElement)>,
 }
@@ -44,6 +45,7 @@ impl GraphRead {
         match (self.follow(source_path)?, self.follow(annotations_path)?) {
             (None, None) => Ok(None),
             (Some(source), Some(annotations)) => {
+                let source_file_id = source.id()?;
                 let (source, source_node) = typed_header(source, NodeKind::File)?;
                 let (annotations, annotation_node) = typed_header(annotations, NodeKind::AnnotationTree)?;
                 if source.package != annotations.package || source.path != annotations.path {
@@ -75,10 +77,29 @@ impl GraphRead {
                         return Err(Error::Invalid("inconsistent stored CST mapping"));
                     }
                 }
-                Ok(Some(KnownFile { source, annotations, members }))
+                Ok(Some(KnownFile { source, source_node: source_file_id, annotations, members }))
             }
             _ => Err(Error::Invalid("only one prior source plane exists")),
         }
+    }
+}
+
+impl KnownFile {
+    pub fn executable_file(&self) -> NodeId { self.source_node }
+
+    pub fn canonical_cst(
+        &self, source: wosy_syntax::SourceIdentity, include_annotations: bool,
+    ) -> Result<wosy_syntax::CanonicalCstRoot, Error> {
+        if self.source.path != source.path {
+            return Err(Error::Invalid("provenance path does not match selected file"));
+        }
+        let root = wosy_protocol::source::restore_lowered(
+            self.source.element,
+            include_annotations.then_some(self.annotations.element),
+            |id| self.members.get(&id).map(|(_, element)| element.clone()),
+        )?;
+        Ok(wosy_syntax::CanonicalCstRoot::from_snapshot(
+            wosy_syntax::CanonicalCstSnapshot { source, root }))
     }
 }
 

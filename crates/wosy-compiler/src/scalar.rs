@@ -2603,6 +2603,7 @@ pub struct ScalarValidation {
     pub diagnostics: Vec<super::Diagnostic>,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct ScalarSourceDeclarations {
     source: SourceIdentity,
     items: Vec<ScalarItem>,

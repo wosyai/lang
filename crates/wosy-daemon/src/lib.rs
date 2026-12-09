@@ -8,3 +8,6 @@ pub mod semantic;
 
 #[cfg(unix)]
 pub mod transport;
+
+#[cfg(feature = "compiler-kernel")]
+pub mod prepare;
