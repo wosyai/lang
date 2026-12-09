@@ -344,7 +344,7 @@ fn adjacency(tag: u8, first: NodeId, edge: Edge, last: NodeId) -> Vec<u8> {
 
 fn read_root(tx: &Transaction, id: SnapshotId) -> Result<Option<Node>, Error> {
     let Some(value) = tx.get(key(ROOT, id.0))? else { return Ok(None); };
-    if value.as_slice() != id.0 { return Err(Error::Invalid("root index mismatch")); }
+    if value.as_slice() != (id.0).0 { return Err(Error::Invalid("root index mismatch")); }
     let node = load(tx, id.0)?;
     if node.kind != NodeKind::Snapshot { return Err(Error::Invalid("root is not a snapshot")); }
     Ok(Some(node))
