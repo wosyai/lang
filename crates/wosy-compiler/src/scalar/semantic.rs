@@ -707,17 +707,71 @@ impl SemanticAssignment {
 
 /// Structural initialization steps. These describe evaluation rather than
 /// deciding ownership, aliasing or whether a particular branch is reachable.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SemanticBindingStep {
     Uninitialized,
     Values { primary: usize, secondary: Vec<SemanticBindingValue> },
     AllocationExtent(Vec<(usize, usize)>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SemanticBindingValue {
     Evaluate { position: usize, occurrence: usize },
     Project { output: usize },
+}
+
+impl SemanticBindingStep {
+    fn from_prepared(initialization: &control::BindingInitialization) -> Self {
+        match initialization {
+            control::BindingInitialization::UninitializedRaw => Self::Uninitialized,
+            control::BindingInitialization::Outputs(values) =>
+                Self::Values {
+                    primary: values.primary.0,
+                    secondary: values.secondary.iter().map(|value| match value {
+                        control::BindingOutput::Evaluate { position, expression } =>
+                            SemanticBindingValue::Evaluate { position: *position, occurrence: expression.0 },
+                        control::BindingOutput::ProjectPrimary { output } =>
+                            SemanticBindingValue::Project { output: *output },
+                    }).collect(),
+                },
+            control::BindingInitialization::Allocation { lengths } =>
+                Self::AllocationExtent(lengths.iter().map(|length| (length.position, length.expression.0)).collect()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SemanticMaterialization {
+    Infallible,
+    BeforeInitializer,
+    GeneratedArray,
+}
+
+impl SemanticMaterialization {
+    fn from_prepared(value: control::BindingMaterialization) -> Self {
+        match value {
+            control::BindingMaterialization::Infallible => Self::Infallible,
+            control::BindingMaterialization::BeforeInitializer => Self::BeforeInitializer,
+            control::BindingMaterialization::GeneratedArray => Self::GeneratedArray,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticBindingReceiver {
+    pub position: usize,
+    pub storage: SemanticStorageFact,
+    pub ty: SemanticType,
+    pub allocator: Option<SemanticNode>,
+}
+
+/// Structural binding facts with exactly prepared receivers and operands.
+/// This fact does not decide allocation placement, lifetimes or moves.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticBindingInstall {
+    pub receivers: Vec<SemanticBindingReceiver>,
+    pub initialization: SemanticBindingStep,
+    pub materialization: SemanticMaterialization,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -861,27 +915,7 @@ impl<'a> SemanticBody<'a> {
             steps.push(match &row.kind {
                 ClosureConstruction { .. } => S::ConstructCallable { item },
                 Binding(binding) => {
-                    let initialization = match &binding.initialization {
-                        control::BindingInitialization::UninitializedRaw =>
-                            SemanticBindingStep::Uninitialized,
-                        control::BindingInitialization::Outputs(values) =>
-                            SemanticBindingStep::Values {
-                                primary: values.primary.0,
-                                secondary: values.secondary.iter().map(|value| match value {
-                                    control::BindingOutput::Evaluate { position, expression } =>
-                                        SemanticBindingValue::Evaluate {
-                                            position: *position,
-                                            occurrence: expression.0,
-                                        },
-                                    control::BindingOutput::ProjectPrimary { output } =>
-                                        SemanticBindingValue::Project { output: *output },
-                                }).collect(),
-                            },
-                        control::BindingInitialization::Allocation { lengths } =>
-                            SemanticBindingStep::AllocationExtent(
-                                lengths.iter().map(|length| (length.position, length.expression.0)).collect(),
-                            ),
-                    };
+                    let initialization = SemanticBindingStep::from_prepared(&binding.initialization);
                     S::Bind {
                         item,
                         receivers: binding.receivers().iter().map(|receiver| receiver.name.clone()).collect(),

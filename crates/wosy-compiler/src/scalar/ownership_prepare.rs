@@ -3,7 +3,7 @@
 //! re-resolve a place. All semantic reads participate in the caller's receipt.
 
 use super::{
-    ScalarReferenceMutability, SemanticAssignment, SemanticAssignmentSite, SemanticConstant,
+    ScalarReferenceMutability, SemanticAssignment, SemanticAssignmentSite, SemanticBindingInstall, SemanticConstant,
     SemanticExecutionAddress, SemanticFact,
     SemanticFlow, SemanticFlowPoint, SemanticInvocation, SemanticLookup, SemanticNode,
     SemanticOperandRole, SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
@@ -266,6 +266,7 @@ pub(super) struct PreparedAccesses {
     pub(super) places: Vec<AccessOccurrence>,
     pub(super) calls: Vec<CallOccurrence>,
     pub(super) block_assignments: Vec<AssignmentOccurrence>,
+    pub(super) bindings: Vec<(SemanticFlowPoint, SemanticBindingInstall)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -386,9 +387,23 @@ pub(super) fn place_accesses(
             _ => None,
         }
     }).collect::<std::collections::BTreeSet<_>>();
-    let block_assignments = groups.into_iter().map(|(block, item)| prepare_assignment(session, root, block, item))
+    let block_assignments = groups.iter().map(|&(block, item)| prepare_assignment(session, root, block, item))
         .collect::<Result<_, _>>()?;
-    Ok(PreparedAccesses { flow, places, calls, block_assignments })
+    let binding_points = flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter_map(|point| {
+        match point {
+            SemanticFlowPoint::Install { block, item } if !groups.contains(&(block, item)) =>
+                Some((block, item)),
+            _ => None,
+        }
+    }).collect::<std::collections::BTreeSet<_>>();
+    let bindings = binding_points.into_iter().map(|(block, item)| {
+        let fact = read(session, SemanticQuery::BindingInstall { root: root.clone(), block, item })?;
+        let SemanticFact::BindingInstall(binding) = fact else {
+            return Err(MissingPlaceFact::InvalidShape);
+        };
+        Ok((SemanticFlowPoint::Install { block, item }, binding))
+    }).collect::<Result<_, _>>()?;
+    Ok(PreparedAccesses { flow, places, calls, block_assignments, bindings })
 }
 
 #[cfg(test)]
@@ -468,9 +483,14 @@ unit() update = fn {
         let [group] = accesses.block_assignments.as_slice() else { panic!("one assignment expected"); };
         assert_eq!(group.destinations, [place]);
         assert_eq!(group.evaluations.outputs.len(), 1);
+        let [(_, binding)] = accesses.bindings.as_slice() else { panic!("one binding expected"); };
+        assert_eq!(binding.receivers.len(), 1);
+        assert!(matches!(binding.receivers[0].storage,
+            SemanticStorageFact::Local(crate::scalar::SemanticLocalSlot::Item { .. })));
         assert!(accesses.flow.edges.iter().any(|edge| edge.from == group.previous && edge.to == group.install));
         let receipts = query.finish();
         assert!(receipts.receipts().any(|receipt| matches!(receipt.query, SemanticQuery::Projection { .. })));
         assert!(receipts.receipts().any(|receipt| matches!(receipt.query, SemanticQuery::AssignmentGroup { .. })));
+        assert!(receipts.receipts().any(|receipt| matches!(receipt.query, SemanticQuery::BindingInstall { .. })));
     }
 }

@@ -24,6 +24,7 @@ pub enum SemanticQuery {
     Capture { root: SemanticExecutionAddress, slot: usize },
     /// Actual prepared projections, not a new traversal of the assignment.
     AssignmentGroup { root: SemanticExecutionAddress, block: usize, item: usize },
+    BindingInstall { root: SemanticExecutionAddress, block: usize, item: usize },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -81,6 +82,7 @@ pub enum SemanticFact {
     Flow(SemanticFlow),
     Capture(SemanticCaptureFact),
     AssignmentGroup(SemanticAssignment),
+    BindingInstall(SemanticBindingInstall),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -267,6 +269,44 @@ impl<'a> Execution<'a> {
             Self::Initialization(init) => (&init.topology.structure, &init.topology.occurrences),
             Self::Closure(closure) => (&closure.body.structure, &closure.body.occurrences),
         }
+    }
+
+    fn binding_install(&self, block: usize, item: usize) -> SemanticLookup<SemanticBindingInstall> {
+        let (structure, _) = self.structure();
+        let Some(region) = structure.blocks.get(block) else { return SemanticLookup::Absent; };
+        let Some(row) = region.items.iter().find(|row| row.position == item) else {
+            return SemanticLookup::Absent;
+        };
+        let control::BlockItemKind::Binding(binding) = &row.kind else { return SemanticLookup::Absent; };
+        let (symbols, project, binders): (_, _, &[ScalarGenericParameter]) = match self {
+            Self::Body(body) => (body.symbols, body.project, &body.prepared.boundary.generics),
+            Self::Closure(body) => (body.symbols, body.project, &body.body.boundary.generics),
+            Self::Initialization(init) => (init.symbols, init.project, &[]),
+        };
+        let receivers = binding.receivers().iter().map(|slot| {
+            let storage = match self {
+                Self::Initialization(init) if block == structure.root.0 => symbols
+                    .symbol(&init.region.source, slot.span).cloned().map(SemanticStorageFact::Module),
+                _ => structure.binding_slots.get(&(slot.span, region.span)).copied().flatten()
+                    .map(SemanticStorageFact::Local),
+            }?;
+            let ty = symbols.resolve_bound_type(project, &slot.ty, binders)?;
+            let key = (reference::OccurrenceParent::Block(reference::BlockOrdinal(block)),
+                SemanticOperandRole::BindingAllocator { item, position: slot.position });
+            let allocator = match structure.edges.get(&key) {
+                Some(reference::OccurrenceNode::Expression(ordinal)) =>
+                    Some(SemanticNode::Expression(ordinal.0)),
+                Some(_) => return None,
+                None => None,
+            };
+            Some(SemanticBindingReceiver { position: slot.position, storage, ty, allocator })
+        }).collect::<Option<Vec<_>>>();
+        let Some(receivers) = receivers else { return SemanticLookup::Unavailable; };
+        SemanticLookup::Found(SemanticBindingInstall {
+            receivers,
+            initialization: SemanticBindingStep::from_prepared(&binding.initialization),
+            materialization: SemanticMaterialization::from_prepared(binding.materialization),
+        })
     }
 
     fn assignment_group(&self, block: usize, item: usize) -> SemanticLookup<SemanticAssignment> {
@@ -481,6 +521,8 @@ fn compare_query(
             capture_fact(prepared, root, *slot).map(SemanticFact::Capture),
         SemanticQuery::AssignmentGroup { root, block, item } => execution(prepared, root)
             .bind(|scope| scope.assignment_group(*block, *item).map(SemanticFact::AssignmentGroup)),
+        SemanticQuery::BindingInstall { root, block, item } => execution(prepared, root)
+            .bind(|scope| scope.binding_install(*block, *item).map(SemanticFact::BindingInstall)),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.
         SemanticQuery::ModuleInitialization(_) | SemanticQuery::OrdinaryBody(_) =>
