@@ -2,3 +2,6 @@
 #![forbid(unsafe_code)]
 
 pub mod graph;
+
+#[cfg(feature = "compiler-kernel")]
+pub mod semantic;

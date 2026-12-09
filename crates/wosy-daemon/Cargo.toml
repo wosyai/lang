@@ -7,10 +7,14 @@ license.workspace = true
 [lib]
 path = "src/lib.rs"
 
+[features]
+compiler-kernel = ["dep:wosy-compiler"]
+
 [dependencies]
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+wosy-compiler = { workspace = true, optional = true }
 surrealkv = { version = "=1.4.0", default-features = false }
 
 [dev-dependencies]
