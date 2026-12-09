@@ -7,7 +7,11 @@ const LEASE: u8 = 8;
 const PIN: u8 = 9;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct BlobId([u8; 32]);
+pub struct BlobId(pub(super) [u8; 32]);
+
+impl BlobId {
+    pub(super) fn from_digest(bytes: [u8; 32]) -> Self { Self(bytes) }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Retainer([u8; 32]);

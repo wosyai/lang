@@ -8,6 +8,7 @@ use surrealkv::{Durability, LSMIterator, Mode, Transaction, Tree, TreeBuilder};
 
 mod retention;
 mod jobs;
+mod wire;
 pub use jobs::{JobClaim, JobId, JobPhase, JobPriority, JobRequest, JobStatus};
 pub use retention::{BlobId, CasStore, LeaseId, Retainer};
 
@@ -306,10 +307,8 @@ fn validate_root_roles(s: &Snapshot) -> Result<(), Error> {
 }
 
 fn encoded(node: &Node) -> Result<(NodeId, Vec<u8>), Error> {
-    let bytes = serde_json::to_vec(node)?;
-    let mut hasher = blake3::Hasher::new_derive_key("Wosy compiler graph node v1");
-    hasher.update(&bytes);
-    Ok((NodeId(*hasher.finalize().as_bytes()), bytes))
+    let bytes = wire::encode(node)?;
+    Ok((wire::hash(&bytes), bytes))
 }
 
 fn key(tag: u8, id: NodeId) -> Vec<u8> {
@@ -337,9 +336,8 @@ fn read_root(tx: &Transaction, id: SnapshotId) -> Result<Option<Node>, Error> {
 
 fn load(tx: &Transaction, id: NodeId) -> Result<Node, Error> {
     let stored = tx.get(key(NODE, id))?.ok_or(Error::Missing(id))?;
-    let node: Node = serde_json::from_slice(&stored)?;
-    if node.format != FORMAT || node.id()? != id { return Err(Error::Invalid("node identity mismatch")); }
-    Ok(node)
+    if wire::hash(&stored) != id { return Err(Error::Invalid("node identity mismatch")); }
+    wire::decode(&stored)
 }
 
 fn intern(tx: &mut Transaction, id: NodeId, node: &Node, bytes: &[u8]) -> Result<(), Error> {
