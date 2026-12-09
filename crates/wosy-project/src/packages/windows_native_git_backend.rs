@@ -456,7 +456,7 @@ impl Writer<'_> {
             let id = identity(&receipt).map_err(git_error)?;
             let expected = read(receipt).map_err(git_error)?;
             if expected.len() != 32 { return Err("invalid native retirement receipt".into()); }
-            match self.directory.dispose_retired_windows_generation(Path::new(&label), &expected) {
+            match self.directory.dispose_owned_windows_tree(Path::new(&label), &expected) {
                 Ok(()) => (),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                 // An old opened checkout retains its generation, including in

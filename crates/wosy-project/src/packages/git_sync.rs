@@ -91,7 +91,7 @@ pub(super) fn sync_dependencies_from(
                     if stack_changed {
                         let before = PreviousCheckout { checkout: installed.checkout, baseline: actual.working };
                         let (checkout, working) = if let Some(pristine) = pristine {
-                            downloads.replay(git, name, &pristine, &stack)?
+                            downloads.replay(git, name, pristine, &stack)?
                         } else {
                             downloads.overlay(git, name, pin, &stack)?
                         };
@@ -327,21 +327,21 @@ impl Staging {
         stack: &PatchStack,
     ) -> Result<(GitDirectory, WorkingTreeId), String> {
         let pristine = self.pristine(git, slot, pin)?;
-        self.replay(git, slot, &pristine, stack)
+        self.replay(git, slot, pristine, stack)
     }
 
     pub(super) fn replay(
         &mut self,
         git: &GitProject,
         slot: &str,
-        pristine: &PristinePackage,
+        pristine: PristinePackage,
         stack: &PatchStack,
     ) -> Result<(GitDirectory, WorkingTreeId), String> {
         if stack.is_empty() {
-            return Ok((pristine.checkout.clone(), pristine.identity.working));
+            return Ok((pristine.checkout, pristine.identity.working));
         }
         let staging = self.workspace(git)?;
-        let overlay = GitOverlay::for_pristine(git, staging, pristine);
+        let overlay = GitOverlay::for_pristine(git, staging, &pristine);
         let applied = overlay.apply(slot, &pristine.tree, stack)?;
         let destination = staging.path.join(DEPS).join(slot);
         // The pristine objects and digest remain available in the private
@@ -349,7 +349,22 @@ impl Staging {
         #[cfg(target_os = "macos")]
         staging.checkout(slot)?.empty_private_tree()
             .map_err(|error| format!("cannot clear private pristine stage for {slot}: {error}"))?;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            // Ordinary Windows checkout handles deny DELETE sharing. Release
+            // this exact read hold before reopening its private tree for
+            // retirement; neither the installed checkout nor the receiver
+            // containing the verified Git objects is touched.
+            let expected = pristine.checkout.identity().to_vec();
+            drop(pristine);
+            let parent = staging.handle.directory(Path::new(DEPS))?
+                .ok_or("missing private dependency staging directory")?;
+            if let Err(error) = parent.dispose_owned_windows_tree(Path::new(slot), &expected) {
+                staging.preserve.set(true);
+                return Err(format!("cannot retire private pristine stage for {slot}: {error}"));
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         fs::remove_dir_all(&destination)
             .map_err(|error| format!("cannot replace private pristine stage for {slot}: {error}"))?;
         let identity = overlay.materialize(&applied, &destination)?;
@@ -2009,4 +2024,15 @@ fn windows_staging_fetches_locked_git_and_holds_owned_checkout_until_last_reader
     drop(prepared);
     assert!(!root.join(&stage_name).exists(), "only owned stage should have been retired");
     assert!(root.exists() && upstream.exists());
+
+    let mut staged = Staging::default();
+    let pristine = staged.pristine(&project, "sample", &pin).unwrap();
+    let mut stack = PatchStack::load(&project.directory, "sample").unwrap();
+    stack.append(b"diff --git a/source/runner.sh b/source/runner.sh\n--- a/source/runner.sh\n+++ b/source/runner.sh\n@@ -1,2 +1,2 @@\n #!/bin/sh\n-printf 'old\\n'\n+printf 'overlay\\n'\n".to_vec()).unwrap();
+    let (checkout, working) = staged.replay(&project, "sample", pristine, &stack)
+        .expect("replay retires the native pristine checkout even though it was held for reading");
+    assert_ne!(working, expected.working);
+    assert_eq!(checkout.read_text(Path::new("source/runner.sh")).unwrap().unwrap(),
+        "#!/bin/sh\nprintf 'overlay\\n'\n");
+    assert_eq!(fs::read(upstream.join("source/runner.sh")).unwrap(), b"#!/bin/sh\nprintf 'new\\n'\n");
 }
