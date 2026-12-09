@@ -280,7 +280,7 @@ pub(super) fn update_dependencies_from(
                     }
                 };
                 let stack = PatchStack::load(&git.directory, name)?;
-                let (candidate, working) = new.replay(git, name, &pristine, &stack)?;
+                let (candidate, working) = new.replay(git, name, pristine, &stack)?;
                 let loaded = load_git(snapshot.root(), declaration, candidate.clone(), &pin, None)?;
                 let routes = FrozenRoutes::capture(&loaded.dependencies);
                 let installed = old.map(|pin| git.installed(name, pin)).transpose()?.flatten();

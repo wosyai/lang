@@ -73,9 +73,9 @@ impl GitDirectory {
     }
 
     #[cfg(windows)]
-    pub(super) fn dispose_retired_windows_generation(&self, label: &Path, expected: &[u8]) -> io::Result<()> {
+    pub(super) fn dispose_owned_windows_tree(&self, label: &Path, expected: &[u8]) -> io::Result<()> {
         if !self.detached_windows {
-            return Err(io::Error::other("native generation disposal requires a held Windows root"));
+            return Err(io::Error::other("owned tree disposal requires a held Windows root"));
         }
         one_component(label)?;
         windows_backend::PrivateStage::reopen(&self.file, label.as_os_str(), expected)?.remove_tree()

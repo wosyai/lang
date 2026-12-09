@@ -206,7 +206,7 @@ impl Preview<'_> {
             self.inspected = Some((name.clone(), InspectedSource::Git(source.clone()), manifest));
             pristine.checkout
         } else {
-            self.staging.replay(git, ".selected", &pristine, &stack)?.0
+            self.staging.replay(git, ".selected", pristine, &stack)?.0
         };
         self.checkouts.insert(name.clone(), (effective, stack.identity()));
         self.pins.packages.insert(name.clone(), pin);
@@ -228,7 +228,7 @@ impl Preview<'_> {
             let (pristine, revision) = self.staging.fetch_requirement(git, name, requirement, false)?;
             let pin = LockedPackage { source: source.clone(), revision, source_hash: pristine.identity.original_v1.clone() };
             let stack = PatchStack::load(&git.directory, name)?;
-            let effective = self.staging.replay(git, name, &pristine, &stack)?.0;
+            let effective = self.staging.replay(git, name, pristine, &stack)?.0;
             self.checkouts.insert(name.to_owned(), (effective, stack.identity()));
             self.pins.packages.insert(name.to_owned(), pin);
         }
