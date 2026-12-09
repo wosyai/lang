@@ -51,6 +51,16 @@ pub trait ProofEngine {
     fn establish(&mut self, state: &Self::State, proposition: &Self::Goal)
         -> Result<(), Self::Failure>;
 
+    /// Preserve every specialized state and observation produced by an
+    /// authoritative successful evaluation. A solver that only compares
+    /// existing facts need not specialize states.
+    fn establish_states(&mut self, state: Self::State, proposition: &Self::Goal)
+        -> Result<Vec<Self::State>, Self::Failure>
+    {
+        self.establish(&state, proposition)?;
+        Ok(vec![state])
+    }
+
     /// Insert a verified proposition into the local derivation context.
     fn with_established(&mut self, state: Self::State, proposition: &Self::Goal) -> Self::State;
 
@@ -73,6 +83,15 @@ pub trait ProofEngine {
     fn witness_obligations(
         &mut self, state: &Self::State, current: &Self::Goal, value: &Self::Witness,
     ) -> Result<(Self::Goal, Self::Goal), Self::Failure>;
+
+    /// Evaluate a witness once before proving both obligations. Every
+    /// returned state carries the same selected value for its two goals.
+    fn witness_cases(
+        &mut self, state: Self::State, current: &Self::Goal, value: &Self::Witness,
+    ) -> Result<Vec<(Self::State, Self::Goal, Self::Goal)>, Self::Failure> {
+        let (domain, predicate) = self.witness_obligations(&state, current, value)?;
+        Ok(vec![(state, domain, predicate)])
+    }
 
     /// Return all possible partitions in source order, with the author's
     /// predicates applied to each returned state. Preserve an unmatched state
@@ -112,6 +131,7 @@ impl<K> VerifiedDerivation<K> {
     }
 }
 
+#[derive(Clone)]
 enum GoalState<G> {
     Open(G),
     Established,
@@ -135,8 +155,11 @@ fn run<E: ProofEngine>(
             let failure = |reason| ProofFailure { span: step.span, reason: ProofFailureKind::Goal(reason) };
             match &step.rule {
                 ProofRule::Show(proposition) => {
-                    engine.establish(&state, proposition).map_err(failure)?;
-                    next.push(Branch { state: engine.with_established(state, proposition), goal });
+                    let states = engine.establish_states(state, proposition).map_err(failure)?;
+                    if states.is_empty() { return Err(missing_partition(step.span)); }
+                    next.extend(states.into_iter().map(|state| Branch {
+                        state: engine.with_established(state, proposition), goal: goal.clone(),
+                    }));
                 }
                 ProofRule::Use(application) => {
                     let conclusion = match engine.apply(&state, application).map_err(failure)? {
@@ -149,7 +172,8 @@ fn run<E: ProofEngine>(
                     next.push(Branch { state: engine.with_established(state, &conclusion), goal });
                 }
                 ProofRule::Rewrite { equality, occurrence } => {
-                    engine.establish(&state, equality).map_err(failure)?;
+                    let states = engine.establish_states(state, equality).map_err(failure)?;
+                    if states.is_empty() { return Err(missing_partition(step.span)); }
                     let goal = match goal {
                         GoalState::Open(current) => GoalState::Open(
                             engine.rewrite(&current, equality, occurrence).map_err(failure)?,
@@ -159,7 +183,7 @@ fn run<E: ProofEngine>(
                             reason: ProofFailureKind::NoOutstandingGoal,
                         }),
                     };
-                    next.push(Branch { state, goal });
+                    next.extend(states.into_iter().map(|state| Branch { state, goal: goal.clone() }));
                 }
                 ProofRule::Witness(value) => {
                     let GoalState::Open(current) = &goal else {
@@ -168,10 +192,17 @@ fn run<E: ProofEngine>(
                             reason: ProofFailureKind::NoOutstandingGoal,
                         });
                     };
-                    let (domain, predicate) = engine.witness_obligations(&state, current, value).map_err(failure)?;
-                    engine.establish(&state, &domain).map_err(failure)?;
-                    engine.establish(&state, &predicate).map_err(failure)?;
-                    next.push(Branch { state, goal: GoalState::Established });
+                    let cases = engine.witness_cases(state, current, value).map_err(failure)?;
+                    if cases.is_empty() { return Err(missing_partition(step.span)); }
+                    for (state, domain, predicate) in cases {
+                        let scoped = engine.establish_states(state, &domain).map_err(failure)?;
+                        if scoped.is_empty() { return Err(missing_partition(step.span)); }
+                        for state in scoped {
+                            let closes = engine.establish_states(state, &predicate).map_err(failure)?;
+                            if closes.is_empty() { return Err(missing_partition(step.span)); }
+                            next.extend(closes.into_iter().map(|state| Branch { state, goal: GoalState::Established }));
+                        }
+                    }
                 }
                 ProofRule::Cases(cases) => {
                     let predicates: Vec<_> = cases.iter().map(|case| case.condition.clone()).collect();
@@ -180,10 +211,7 @@ fn run<E: ProofEngine>(
                         // A state passed by applicable_returns was feasible.
                         // Losing it at a split is incomplete observation, not
                         // vacuity and not certification of any sibling path.
-                        return Err(ProofFailure {
-                            span: step.span,
-                            reason: ProofFailureKind::MissingCasePartition,
-                        });
+                        return Err(missing_partition(step.span));
                     }
                     for (index, state) in specialized {
                         let nested = match &goal {
@@ -204,6 +232,10 @@ fn run<E: ProofEngine>(
     Ok(branches)
 }
 
+fn missing_partition<F>(span: ByteSpan) -> ProofFailure<F> {
+    ProofFailure { span, reason: ProofFailureKind::MissingCasePartition }
+}
+
 /// The inputs have already been restricted to returning states for the same
 /// call activation and to the applicable `where` and quantified domains.
 /// No applicable returning state produces no reusable derivation.
@@ -218,8 +250,9 @@ pub fn verify_returning_states<E: ProofEngine>(
     for (state, goal) in returning_states {
         for branch in run(engine, Branch { state, goal: GoalState::Open(goal) }, steps, &mut dependencies)? {
             if let GoalState::Open(goal) = branch.goal {
-                engine.establish(&branch.state, &goal)
+                let closed = engine.establish_states(branch.state, &goal)
                     .map_err(|reason| ProofFailure { span: goal_span, reason: ProofFailureKind::Goal(reason) })?;
+                if closed.is_empty() { return Err(missing_partition(goal_span)); }
             }
             applicable = true;
         }
