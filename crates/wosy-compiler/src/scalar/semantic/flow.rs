@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum SemanticFlowPoint {
     Enter(SemanticNode),
     Execute(SemanticNode),
@@ -21,7 +21,7 @@ pub enum SemanticFlowPoint {
     Terminal,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum SemanticAssignmentSite {
     Expression { occurrence: usize },
     Block { block: usize, item: usize },

@@ -85,7 +85,7 @@ pub enum SemanticFact {
     BindingInstall(SemanticBindingInstall),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum SemanticStorageFact {
     Module(SemanticSymbolId),
     Local(SemanticLocalSlot),

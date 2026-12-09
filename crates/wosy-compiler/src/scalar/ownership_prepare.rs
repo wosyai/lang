@@ -43,7 +43,7 @@ pub(super) enum MissingPlaceFact {
     InvalidShape,
 }
 
-fn read(session: &mut SemanticQuerySession<'_>, query: SemanticQuery) -> Result<SemanticFact, MissingPlaceFact> {
+pub(super) fn read(session: &mut SemanticQuerySession<'_>, query: SemanticQuery) -> Result<SemanticFact, MissingPlaceFact> {
     match session.read(query) {
         SemanticLookup::Found(value) => Ok(value),
         SemanticLookup::Absent => Err(MissingPlaceFact::Absent),
@@ -69,7 +69,7 @@ fn child(
     Ok(value)
 }
 
-fn operation(
+pub(super) fn operation(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
     ordinal: usize,
