@@ -29,7 +29,9 @@ pub use scalar::{
     ScalarProgram, ScalarProject, ScalarProjectPreparationRejection, ScalarProjectValidation,
     ScalarSourceDeclarations, ScalarStruct, ScalarStructField, ScalarStructFieldId, ScalarStructId,
     ScalarStructLiteral, ScalarStructLiteralField, ScalarTargetLayout, ScalarType,
-    ScalarValidation, SemanticLookup, SemanticModuleId, SemanticPrimitive, SemanticQuery,
+    ResolvedCallTarget, ScalarValidation, SemanticAssignment, SemanticBody, SemanticBodyId,
+    SemanticBodyRead, SemanticControl, SemanticLookup,
+    SemanticModuleId, SemanticOccurrence, SemanticOccurrenceRole, SemanticPrimitive, SemanticQuery,
     SemanticRead, SemanticType, UnaryOperator,
 };
 

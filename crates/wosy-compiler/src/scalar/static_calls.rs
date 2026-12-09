@@ -295,6 +295,15 @@ impl PreparedScalarProject {
         self.semantic_modules.member(&self.project, module, name)
     }
 
+    /// Observe a uniquely named ordinary body together with its resolved
+    /// occurrence table. Overload/specialization selection is not implicit.
+    pub fn semantic_ordinary_body(&self, id: &SemanticBodyId) -> SemanticBodyRead<'_> {
+        SemanticBodyRead {
+            query: SemanticQuery::OrdinaryBody(id.clone()),
+            result: self.semantic_modules.body(&self.project, &self.calls, id),
+        }
+    }
+
     pub fn project(&self) -> &ScalarProject {
         &self.project
     }

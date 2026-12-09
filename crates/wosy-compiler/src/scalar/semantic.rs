@@ -30,6 +30,7 @@ impl From<&SourceIdentity> for SemanticModuleId {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum SemanticQuery {
     ModuleMember { module: SemanticModuleId, name: String },
+    OrdinaryBody(SemanticBodyId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -68,6 +69,156 @@ pub enum SemanticType {
     RuntimeArray { element: Box<Self> },
 }
 
+/// Nominal identity of a unique ordinary function. An overload family is not
+/// identified with any of its specializations.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct SemanticBodyId {
+    pub module: SemanticModuleId,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SemanticOccurrenceRole {
+    Expression,
+    Place,
+}
+
+/// Each address returned here is local to this prepared body. A consumer must
+/// not retain it as cross-revision identity without established correspondence.
+pub struct SemanticOccurrence<'a> {
+    pub ordinal: usize,
+    pub provenance: ByteSpan,
+    pub role: SemanticOccurrenceRole,
+    pub resolved_type: Option<&'a ScalarType>,
+    pub call_target: Option<&'a ResolvedCallTarget>,
+}
+
+pub struct SemanticBodyRead<'a> {
+    pub query: SemanticQuery,
+    pub result: SemanticLookup<SemanticBody<'a>>,
+}
+
+pub struct SemanticBody<'a> {
+    pub id: SemanticBodyId,
+    pub declaration: &'a ScalarFunction,
+    pub provenance: &'a SourceIdentity,
+    pub(super) prepared: &'a reference::FunctionCallSites,
+}
+
+/// Explicit assignment stages from the Prepare topology. Output projection
+/// may refer to the same producer more than once; it is not reevaluation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SemanticAssignment {
+    pub evaluations: Vec<usize>,
+    pub outputs: Vec<(usize, usize)>,
+    pub destinations: Vec<usize>,
+    pub resume: (usize, usize),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SemanticControl {
+    Branch {
+        occurrence: usize,
+        condition: usize,
+        yes: usize,
+        no: Option<usize>,
+        join: usize,
+    },
+    ShortCircuit {
+        occurrence: usize,
+        left: usize,
+        right: usize,
+        evaluate_right_when: bool,
+        bypass: bool,
+        join: usize,
+    },
+}
+
+impl<'a> SemanticBody<'a> {
+    pub fn root_block(&self) -> usize {
+        self.prepared.structure.root.0
+    }
+
+    /// Observe the ordered evaluation/projection/destination groups in one
+    /// lexical block. An absent block is different from a block with no groups.
+    pub fn assignments(&self, block: usize) -> Option<Vec<SemanticAssignment>> {
+        let prepared = self.prepared;
+        let region = prepared.structure.blocks.get(block)?;
+        let mut rows = Vec::new();
+        for item in &region.items {
+            let control::BlockItemKind::Assignment { group } = &item.kind else { continue; };
+            let assignment = prepared.assignments.get(&(group.block, group.item))?;
+            let continuation = assignment.continuation();
+            rows.push(SemanticAssignment {
+                evaluations: assignment.rhs_evaluations().map(|row| row.expression.0).collect(),
+                outputs: assignment.projected_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
+                destinations: assignment.destinations().map(|row| row.destination.0).collect(),
+                resume: (continuation.block.0, continuation.item),
+            });
+        }
+        Some(rows)
+    }
+
+    /// Prepared branch and short-circuit topology, including the actual joins.
+    /// Returns a canonical occurrence ordering independent of HashMap iteration.
+    pub fn branches(&self) -> Vec<SemanticControl> {
+        let prepared = self.prepared;
+        let mut rows = BTreeMap::new();
+        for (ordinal, region) in &prepared.conditionals {
+            use control::ConditionalRegion::*;
+            let (condition, yes, no, join) = match region {
+                Value { condition, then_block, else_block, resume, .. } =>
+                    (condition.0, then_block.0, Some(else_block.0), resume.0),
+                Unit { condition, then_block, fallthrough, .. } =>
+                    (condition.0, then_block.0, None, fallthrough.0),
+            };
+            rows.insert(ordinal.0, SemanticControl::Branch {
+                occurrence: ordinal.0, condition, yes, no, join,
+            });
+        }
+        for (ordinal, region) in &prepared.short_circuits {
+            rows.insert(ordinal.0, SemanticControl::ShortCircuit {
+                occurrence: ordinal.0,
+                left: region.left.0,
+                right: region.right.0,
+                evaluate_right_when: region.evaluate_right_when,
+                bypass: region.bypass,
+                join: region.join.0,
+            });
+        }
+        rows.into_values().collect()
+    }
+
+    /// Canonically resolved semantic data, not a second CST walk or a Build verdict.
+    pub fn occurrences(&self) -> impl Iterator<Item = SemanticOccurrence<'a>> + '_ {
+        let body = self.prepared;
+        // The indexing walk builds the call sites in occurrence order. Retain
+        // the explicit ordinal mapping rather than equating call-array indexes
+        // with semantic positions.
+        let mut targets = HashMap::new();
+        for call in &body.call_occurrences {
+            targets.insert(call.ordinal, &body.sites[call.site].target);
+        }
+        body.occurrences.iter().enumerate().map(move |(i, row)| {
+            let ordinal = reference::OccurrenceOrdinal(i);
+            let checked = &body.structure.checked_types;
+            let (role, resolved_type) = match row.role {
+                reference::OccurrenceRole::Expression =>
+                    (SemanticOccurrenceRole::Expression, checked.expressions.get(&ordinal)),
+                reference::OccurrenceRole::Place =>
+                    (SemanticOccurrenceRole::Place, checked.places.get(&ordinal)),
+            };
+            SemanticOccurrence {
+                ordinal: i,
+                provenance: row.span,
+                role,
+                resolved_type,
+                call_target: targets.get(&ordinal).copied(),
+            }
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SemanticModuleIndex {
     rows: BTreeMap<SemanticModuleId, Option<usize>>,
@@ -102,6 +253,30 @@ impl SemanticModuleIndex {
             query: SemanticQuery::ModuleMember { module: module.clone(), name: name.to_owned() },
             result,
         }
+    }
+
+    pub(super) fn body<'a>(
+        &self, project: &'a ScalarProject, calls: &'a reference::ProjectCallSiteResults,
+        id: &SemanticBodyId,
+    ) -> SemanticLookup<SemanticBody<'a>> {
+        let module = match self.rows.get(&id.module) {
+            None => return SemanticLookup::Absent,
+            Some(None) => return SemanticLookup::AmbiguousModule,
+            Some(Some(index)) => *index,
+        };
+        let source = &project.modules[module];
+        let mut matches = source.items.iter().enumerate().filter_map(|(i, item)| {
+            let ScalarItem::Function(function) = item else { return None; };
+            (function.name == id.name).then_some((i, function))
+        });
+        let Some((item, declaration)) = matches.next() else { return SemanticLookup::Absent; };
+        if matches.next().is_some() || !declaration.overload_arms.is_empty() {
+            return SemanticLookup::Unavailable;
+        }
+        let Some(prepared) = calls.function_body(module, item, None) else {
+            return SemanticLookup::Unavailable;
+        };
+        SemanticLookup::Found(SemanticBody { id: id.clone(), declaration, provenance: &source.source, prepared })
     }
 
     fn exact_source<'a>(
@@ -184,6 +359,24 @@ mod tests {
 
     fn source(package: &str, revision: &str) -> SourceIdentity {
         SourceIdentity::new("project".into(), package.into(), "main.w".into(), revision.into())
+    }
+
+    #[test]
+    fn exposes_checked_occurrences_without_running_build() {
+        let from = source("p", "first");
+        let id = SemanticBodyId { module: (&from).into(), name: "caller".into() };
+        let text = "u8(u8) id = fn(value) { value };\n u8(u8) caller = fn(input) { id(input) };";
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let prepared = prepare(from.clone(), text, layout);
+            let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else {
+                panic!("unique ordinary callable");
+            };
+            let rows = body.occurrences().collect::<Vec<_>>();
+            assert_eq!(rows.iter().filter(|row| row.call_target.is_some()).count(), 1);
+            assert!(rows.iter().any(|row| row.resolved_type.is_some_and(|ty| *ty == ScalarType::U8)));
+            assert_eq!(body.assignments(body.root_block()), Some(Vec::new()));
+            assert!(body.branches().is_empty());
+        }
     }
 
     #[test]
