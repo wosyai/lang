@@ -78,5 +78,32 @@ WOSY
             printf '%s used unpatched checked-access policy\n' "$profile" >&2
             exit 1
         fi
+        if grep -Fq 'artifact manifest is stale' "$tmp/panic"; then
+            cat "$tmp/panic" >&2
+            exit 1
+        fi
     done
+)
+
+mkdir "$tmp/no_fallback"
+(
+    cd "$tmp/no_fallback"
+    "$wosy" init
+    sed -i '/^git = /d' wosy.toml
+    printf 'version = 1\n' > wosy.lock
+    cp -R -- "$stdlib" ./stdlib
+    cp "$tmp/app/src/main.w" src/main.w
+    rm stdlib/src/checked_access.w
+    if build dev >"$tmp/missing" 2>&1; then
+        printf 'Build accepted missing checked_access.w\n' >&2
+        exit 1
+    fi
+    grep -Fq "checked access requires checked_access.w in the project's resolved std package" "$tmp/missing"
+    cp "$stdlib/src/checked_access.w" stdlib/src/checked_access.w
+    rm stdlib/src/integer_modes.w
+    if build dev >"$tmp/missing" 2>&1; then
+        printf 'Build accepted missing integer_modes.w\n' >&2
+        exit 1
+    fi
+    grep -Fq "integer modes require integer_modes.w in the project's resolved std package" "$tmp/missing"
 )
