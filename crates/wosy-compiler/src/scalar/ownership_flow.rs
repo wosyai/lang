@@ -842,6 +842,33 @@ i32() inspect = fn {
         assert_eq!(materialization.failure.guard, SemanticFlowGuard::Materialized { success: false });
         assert_ne!(materialization.success.to, materialization.failure.to);
         assert_eq!(materialization.success.from, materialization.failure.from);
+
+        // Validate only the straightforward, nonescaping local obligation
+        // corresponding to this prepared success edge. These facts do not
+        // choose materialization for other bindings.
+        use super::super::ownership_resources::{self as resources, Effect, Holder, ReleasePolicy, State, Topology};
+        let facts = lower_local_origins(&mut query, &root).expect("same prepared body");
+        let [binding] = facts.bindings.as_slice() else { panic!("expected one binding"); };
+        let success = binding.success_edge.expect("guarded success");
+        let failure = binding.failure_edge.expect("guarded failure");
+        assert_ne!(success, failure);
+        assert_eq!(facts.graph.edges[success].from, facts.points[&materialization.success.from]);
+        assert_eq!(facts.graph.edges[failure].to, facts.points[&materialization.failure.to]);
+        let end = binding.lexical_exit.expect("local endpoint");
+        assert_eq!(end, facts.completion);
+        let mut actions = BTreeMap::<_, Vec<Effect>>::new();
+        let owner = Holder(0);
+        actions.entry(success).or_default().push(Effect::Materialize(owner));
+        for (edge, _) in facts.graph.edges.iter().enumerate().filter(|(_, row)| row.to == end) {
+            actions.entry(edge).or_default().push(Effect::EndScope(owner));
+        }
+        let topology = Topology::prepared(&facts.graph);
+        let result = resources::validate_anchored(&topology, State::Unmaterialized,
+            ReleasePolicy::Individual, &[end], &actions);
+        assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
+        assert_eq!(result.at[&end], BTreeSet::from([State::Unmaterialized, State::Discharged]));
+        assert!(!result.release.is_empty());
+
     }
 
     #[test]

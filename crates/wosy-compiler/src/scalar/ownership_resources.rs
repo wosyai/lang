@@ -2,8 +2,8 @@
 //! one resource identity and every possible state reaching a point. Transfer
 //! and release are actions on that identity, not descriptions in backend IR.
 
-use super::ownership_origins::Point;
-use std::collections::{BTreeSet, VecDeque};
+use super::ownership_origins::{Graph, Point};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) struct Holder(pub(super) usize);
@@ -37,19 +37,61 @@ pub(super) enum Effect {
     EndScope(Holder),
 }
 
-pub(super) struct Edge {
-    pub(super) from: Point,
-    pub(super) to: Point,
-    pub(super) effects: Vec<Effect>,
+/// Shared topology in the original prepared-edge order. Resource actions
+/// remain a sparse overlay instead of copying this graph for every owner.
+pub(super) struct Topology {
+    pub(super) entry: Point,
+    offsets: Vec<usize>,
+    outgoing: Vec<usize>,
+    destinations: Vec<Point>,
 }
 
-pub(super) struct ResourceFlow {
-    pub(super) points: usize,
-    pub(super) entry: Point,
-    pub(super) entry_state: State,
-    pub(super) edges: Vec<Edge>,
-    pub(super) normal_exits: Vec<Point>,
-    pub(super) policy: ReleasePolicy,
+impl Topology {
+    pub(super) fn prepared(graph: &Graph) -> Self {
+        Self::from_edges(graph.points, graph.entry, graph.edges.iter().map(|row| (row.from, row.to)))
+    }
+
+    fn from_edges(points: usize, entry: Point, edges: impl Iterator<Item = (Point, Point)> + Clone) -> Self {
+        assert!(entry.0 < points);
+        let mut offsets = vec![0; points + 1];
+        for (from, to) in edges.clone() {
+            assert!(from.0 < points && to.0 < points);
+            offsets[from.0 + 1] += 1;
+        }
+        for index in 1..offsets.len() {
+            offsets[index] += offsets[index - 1];
+        }
+        let mut cursor = offsets[..points].to_vec();
+        let mut outgoing = vec![0; offsets[points]];
+        let mut destinations = Vec::with_capacity(outgoing.len());
+        for (index, (from, destination)) in edges.enumerate() {
+            outgoing[cursor[from.0]] = index;
+            cursor[from.0] += 1;
+            destinations.push(destination);
+        }
+        Self { entry, offsets, outgoing, destinations }
+    }
+
+    fn outgoing(&self, point: Point) -> &[usize] {
+        &self.outgoing[self.offsets[point.0]..self.offsets[point.0 + 1]]
+    }
+}
+
+#[cfg(test)]
+struct Edge {
+    from: Point,
+    to: Point,
+    effects: Vec<Effect>,
+}
+
+#[cfg(test)]
+struct ResourceFlow {
+    points: usize,
+    entry: Point,
+    entry_state: State,
+    edges: Vec<Edge>,
+    normal_exits: Vec<Point>,
+    policy: ReleasePolicy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -81,7 +123,7 @@ pub(super) struct ScopedRelease {
 }
 
 pub(super) struct Obligations {
-    pub(super) at: Vec<BTreeSet<State>>,
+    pub(super) at: BTreeMap<Point, BTreeSet<State>>,
     pub(super) release: BTreeSet<ScopedRelease>,
     pub(super) edge_issues: BTreeSet<EdgeIssue>,
     pub(super) exit_issues: BTreeSet<(Point, Violation)>,
@@ -133,26 +175,38 @@ fn step(
     Ok((next, None))
 }
 
-pub(super) fn validate(flow: &ResourceFlow) -> Obligations {
+pub(super) fn validate_anchored(
+    topology: &Topology,
+    entry_state: State,
+    policy: ReleasePolicy,
+    normal_exits: &[Point],
+    actions: &BTreeMap<usize, Vec<Effect>>,
+) -> Obligations {
+    assert!(actions.keys().all(|&edge| edge < topology.destinations.len()));
+    validate_with(topology, entry_state, policy, normal_exits,
+        |edge| actions.get(&edge).map_or(&[], Vec::as_slice))
+}
+
+fn validate_with<'a>(
+    topology: &Topology,
+    entry_state: State,
+    policy: ReleasePolicy,
+    normal_exits: &[Point],
+    actions: impl Fn(usize) -> &'a [Effect],
+) -> Obligations {
     let mut facts = Obligations {
-        at: vec![BTreeSet::new(); flow.points],
+        at: BTreeMap::new(),
         release: BTreeSet::new(),
         edge_issues: BTreeSet::new(),
         exit_issues: BTreeSet::new(),
     };
-    let mut outgoing = vec![Vec::new(); flow.points];
-    for (index, edge) in flow.edges.iter().enumerate() {
-        assert!(edge.to.0 < flow.points);
-        outgoing[edge.from.0].push(index);
-    }
-    facts.at[flow.entry.0].insert(flow.entry_state);
-    let mut queue = VecDeque::from([(flow.entry, flow.entry_state)]);
+    facts.at.entry(topology.entry).or_default().insert(entry_state);
+    let mut queue = VecDeque::from([(topology.entry, entry_state)]);
     while let Some((point, state)) = queue.pop_front() {
-        'edge: for &index in &outgoing[point.0] {
-            let edge = &flow.edges[index];
+        'edge: for &index in topology.outgoing(point) {
             let mut advanced = state;
-            for (action, effect) in edge.effects.iter().copied().enumerate() {
-                match step(flow.policy, advanced, effect) {
+            for (action, effect) in actions(index).iter().copied().enumerate() {
+                match step(policy, advanced, effect) {
                     Ok((next, release)) => {
                         if let Some(holder) = release {
                             facts.release.insert(ScopedRelease { edge: index, action, holder });
@@ -165,14 +219,15 @@ pub(super) fn validate(flow: &ResourceFlow) -> Obligations {
                     }
                 }
             }
-            if facts.at[edge.to.0].insert(advanced) {
-                queue.push_back((edge.to, advanced));
+            let destination = topology.destinations[index];
+            if facts.at.entry(destination).or_default().insert(advanced) {
+                queue.push_back((destination, advanced));
             }
         }
     }
-    for &point in &flow.normal_exits {
-        if facts.at[point.0].iter().any(|state| matches!(state, State::Owned(_))) {
-            let issue = match flow.policy {
+    for &point in normal_exits {
+        if facts.at.get(&point).into_iter().flatten().any(|state| matches!(state, State::Owned(_))) {
+            let issue = match policy {
                 ReleasePolicy::Individual | ReleasePolicy::IndividualAndRegion => Violation::UndischargedOwner,
                 ReleasePolicy::Region { .. } => Violation::UndischargedRegion,
             };
@@ -185,6 +240,13 @@ pub(super) fn validate(flow: &ResourceFlow) -> Obligations {
         facts.release.clear();
     }
     facts
+}
+
+#[cfg(test)]
+fn validate(flow: &ResourceFlow) -> Obligations {
+    let topology = Topology::from_edges(flow.points, flow.entry, flow.edges.iter().map(|row| (row.from, row.to)));
+    validate_with(&topology, flow.entry_state, flow.policy, &flow.normal_exits,
+        |edge| flow.edges[edge].effects.as_slice())
 }
 
 #[cfg(test)]
@@ -213,7 +275,7 @@ mod tests {
         };
         let result = validate(&flow);
         assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
-        assert_eq!(result.at[4], BTreeSet::from([State::Discharged]));
+        assert_eq!(result.at[&Point(4)], BTreeSet::from([State::Discharged]));
         assert_eq!(result.release, BTreeSet::from([
             ScopedRelease { edge: 3, action: 1, holder: Holder(1) },
             ScopedRelease { edge: 4, action: 0, holder: Holder(0) },
@@ -238,7 +300,7 @@ mod tests {
         let result = validate(&flow);
         assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
         assert!(result.release.is_empty());
-        assert_eq!(result.at[3], BTreeSet::from([State::Unmaterialized, State::Transferred]));
+        assert_eq!(result.at[&Point(3)], BTreeSet::from([State::Unmaterialized, State::Transferred]));
     }
 
     #[test]
@@ -258,7 +320,7 @@ mod tests {
         };
         let result = validate(&flow);
         assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
-        assert_eq!(result.at[3], BTreeSet::from([State::Discharged]));
+        assert_eq!(result.at[&Point(3)], BTreeSet::from([State::Discharged]));
         assert_eq!(result.release, BTreeSet::from([ScopedRelease {
             edge: 2, action: 0, holder: Holder(0),
         }]));
@@ -281,7 +343,7 @@ mod tests {
         let result = validate(&flow);
         assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
         assert!(result.release.is_empty());
-        assert_eq!(result.at[3], BTreeSet::from([State::Discharged]));
+        assert_eq!(result.at[&Point(3)], BTreeSet::from([State::Discharged]));
         assert_eq!(step(ReleasePolicy::Individual, State::Borrowed, Effect::EndScope(Holder(0))),
             Ok((State::Borrowed, None)));
         assert_eq!(step(ReleasePolicy::Individual, State::Owned(Holder(1)), Effect::ExplicitRelease(Holder(1))),
