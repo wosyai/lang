@@ -4291,6 +4291,8 @@ pub(crate) mod control;
 mod occurrence_obligations;
 #[cfg(test)]
 mod ownership_origins;
+#[cfg(test)]
+mod ownership_prepare;
 mod reference;
 pub(crate) use reference::PreparedCaptureCell;
 mod static_calls;
