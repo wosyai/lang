@@ -1,6 +1,6 @@
 # Wosy
 
-Wosy is a statically typed, ahead-of-time compiled language for programs that must be correct, portable, and reproducible. One codebase compiles through LLVM to native binaries and to WASM (`wasm-wasip1`, `wasm-wasip2`), with no implicit conversions, no hidden control flow, and builds that verify themselves.
+Wosy is a statically typed, ahead-of-time compiled language for programs that must be correct, portable, and reproducible. One codebase compiles through LLVM to native binaries and to WASM (WASI Preview 1 in the stock `wasm` profile), with no implicit conversions, no hidden control flow, and builds that verify themselves.
 
 ## Why Wosy
 
@@ -8,7 +8,9 @@ Wosy is a statically typed, ahead-of-time compiled language for programs that mu
 
 **One language, native and WASM.** The same `std.print`, `std.read_line`, `std.parse`, and `std.exit` run on both backends. The foreign surface is deliberately narrow: `wasi/preview1.w` exposes only what `bootstrap.w` needs, so portable code stays portable by construction.
 
-**Reproducible builds.** `wosy build` type-checks the full module graph, emits `partition.ll` plus the backend-matched `runtime.ll`, and publishes `artifact-manifest.json` with identities for every source, the configuration, the compiler, LLVM, and the builder toolchain. `wosy run` rehashes everything and refuses to run stale artifacts instead of silently running old code. Diagnostics carry stable codes (`S0001`, `B0001`–`B0012`, `M0001`/`M0003`, `P0001`/`P0002`) with labeled spans.
+**Reproducible builds.** `wosy build` type-checks the full module graph, emits `partition.ll` plus the backend-matched `runtime.ll`, and publishes `artifact-manifest.json` with identities for every source, the configuration, the compiler, LLVM, and the builder toolchain. `wosy run` rechecks the recorded source contents, project configuration, and configured toolchain identities before running an artifact. Diagnostics carry stable codes (`S0001`, `B0001`–`B0012`, `M0001`/`M0003`, `P0001`/`P0002`) with labeled spans.
+
+The compiler reads the `std` resolved by your project. `wosy init` installs its locked starting copy into `deps/std` without fetching it. Edit and capture changes with `wosy dep snapshot`; use `wosy dep sync` to restore the lock and apply project patches on a fresh checkout.
 
 ## Taste it
 

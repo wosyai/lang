@@ -499,20 +499,84 @@ fn declare_core_runtime<'ctx>(context: &'ctx Context, module: &Module<'ctx>) {
     }
 }
 
-#[derive(Clone, Copy)]
-enum PartitionMetadata {
-    Full,
-    ExternsOnly,
-    CliExternsOnly,
+/// Source and identity of a policy module from the project's resolved `std`.
+pub struct StdlibPolicySource {
+    pub identity: wosy_syntax::SourceIdentity,
+    pub text: String,
+    pub comment_categories: Vec<String>,
+    pub used: std::sync::atomic::AtomicBool,
 }
 
-impl PartitionMetadata {
+#[derive(Clone, Copy, Default)]
+pub struct ResolvedStdlibPolicies<'a> {
+    pub checked_access: Option<&'a StdlibPolicySource>,
+    pub integer_modes: Option<&'a StdlibPolicySource>,
+}
+
+#[derive(Clone, Copy)]
+enum PartitionMetadata<'a> {
+    Full,
+    ExternsOnly,
+    CliExternsOnly(ResolvedStdlibPolicies<'a>),
+}
+
+impl<'a> PartitionMetadata<'a> {
     fn nested_text(self) -> Self {
         match self {
-            Self::CliExternsOnly => Self::CliExternsOnly,
+            // Policy implementations must use the mechanical primitives, not
+            // recursively dispatch into their own surface lowering.
+            Self::CliExternsOnly(_) => Self::CliExternsOnly(ResolvedStdlibPolicies::default()),
             _ => Self::ExternsOnly,
         }
     }
+
+    fn checked_access(self) -> Option<&'a StdlibPolicySource> {
+        match self {
+            Self::CliExternsOnly(policies) => policies.checked_access,
+            _ => {
+                #[cfg(test)]
+                return Some(test_stdlib_policies().0);
+                #[cfg(not(test))]
+                None
+            }
+        }
+    }
+
+    fn integer_modes(self) -> Option<&'a StdlibPolicySource> {
+        match self {
+            Self::CliExternsOnly(policies) => policies.integer_modes,
+            _ => {
+                #[cfg(test)]
+                return Some(test_stdlib_policies().1);
+                #[cfg(not(test))]
+                None
+            }
+        }
+    }
+}
+
+// Raw emitter unit tests have no project/package loader. Give them explicit
+// source fixtures without shipping a production fallback.
+#[cfg(test)]
+fn test_stdlib_policies() -> (&'static StdlibPolicySource, &'static StdlibPolicySource) {
+    static SOURCES: std::sync::OnceLock<(StdlibPolicySource, StdlibPolicySource)> =
+        std::sync::OnceLock::new();
+    let (checked, integers) = SOURCES.get_or_init(|| {
+        let fixture = |path: &str, text: &str| StdlibPolicySource {
+            identity: wosy_syntax::SourceIdentity::new(
+                "wosy-toolchain".into(), "stdlib".into(), path.into(),
+                env!("CARGO_PKG_VERSION").into(),
+            ),
+            text: text.to_owned(),
+            comment_categories: Vec::new(),
+            used: std::sync::atomic::AtomicBool::new(false),
+        };
+        (
+            fixture("src/checked_access.w", include_str!("../../../stdlib/src/checked_access.w")),
+            fixture("src/integer_modes.w", include_str!("../../../stdlib/src/integer_modes.w")),
+        )
+    });
+    (checked, integers)
 }
 
 pub fn emit_scalar_llvm(validation: &ScalarValidation) -> Result<LlvmPartition, String> {
@@ -521,7 +585,7 @@ pub fn emit_scalar_llvm(validation: &ScalarValidation) -> Result<LlvmPartition, 
 
 fn emit_scalar_llvm_with_metadata(
     validation: &ScalarValidation,
-    metadata: PartitionMetadata,
+    metadata: PartitionMetadata<'_>,
 ) -> Result<LlvmPartition, String> {
     if !validation.diagnostics.is_empty() {
         return Err("cannot emit LLVM for an invalid scalar program".into());
@@ -589,8 +653,9 @@ pub fn emit_scalar_build_cli_artifact_llvm(
     validation: &ScalarBuildValidation<'_>,
     singleton: bool,
     root_exports: Option<(&wosy_syntax::SourceIdentity, &BTreeMap<String, String>)>,
+    stdlib: ResolvedStdlibPolicies<'_>,
 ) -> Result<LlvmPartition, String> {
-    let metadata = PartitionMetadata::CliExternsOnly;
+    let metadata = PartitionMetadata::CliExternsOnly(stdlib);
     if let Some((root, requested)) = root_exports {
         emit_scalar_build_wasm_root_exports_with_metadata(validation, root, requested, metadata)
     } else if singleton {
@@ -604,7 +669,7 @@ fn emit_scalar_build_wasm_root_exports_with_metadata(
     validation: &ScalarBuildValidation<'_>,
     root: &wosy_syntax::SourceIdentity,
     requested: &BTreeMap<String, String>,
-    metadata: PartitionMetadata,
+    metadata: PartitionMetadata<'_>,
 ) -> Result<LlvmPartition, String> {
     let modules = &validation.prepared().project().modules;
     let singleton = modules.len() == 1;
@@ -717,7 +782,7 @@ fn emit_wasm_root_export_wrappers<'ctx>(
 
 fn emit_scalar_build_single_module_with_metadata(
     validation: &ScalarBuildValidation<'_>,
-    metadata: PartitionMetadata,
+    metadata: PartitionMetadata<'_>,
     exports: &[WasmRootExport<'_>],
 ) -> Result<LlvmPartition, String> {
     if !validation.diagnostics().is_empty() {
@@ -782,7 +847,7 @@ fn emit_single_module_llvm<'a>(
         Option<usize>,
         &'a ScalarFunction,
     ) -> Option<&'a ScalarReferenceCfg>,
-    metadata: PartitionMetadata,
+    metadata: PartitionMetadata<'_>,
     exports: &[WasmRootExport<'_>],
 ) -> Result<LlvmPartition, String> {
     let prepared_render = generic_input.prepared_render();
@@ -1247,7 +1312,7 @@ pub fn emit_scalar_build_project_artifact_llvm(
 fn emit_scalar_build_project_with_policy(
     validation: &ScalarBuildValidation<'_>,
     policy: EmissionPolicy,
-    metadata: PartitionMetadata,
+    metadata: PartitionMetadata<'_>,
     exports: &[WasmRootExport<'_>],
 ) -> Result<LlvmPartition, String> {
     if !validation.diagnostics().is_empty() {
@@ -1284,7 +1349,7 @@ fn emit_project_llvm<'a>(
         &'a ScalarFunction,
     ) -> Option<&'a ScalarReferenceCfg>,
     project_build: Option<&'a ScalarBuildValidation<'a>>,
-    metadata: PartitionMetadata,
+    metadata: PartitionMetadata<'_>,
     exports: &[WasmRootExport<'_>],
 ) -> Result<LlvmPartition, String> {
     let mut module_ordinals = HashMap::with_capacity(project.modules.len());
@@ -2097,17 +2162,17 @@ fn finish_partition<'ctx>(
     functions: &BTreeMap<String, FunctionValue<'ctx>>,
     signatures: &BTreeMap<String, ScalarType>,
     externs: &[LlvmExternIdentity],
-    metadata: PartitionMetadata,
+    metadata: PartitionMetadata<'_>,
 ) -> Result<LlvmPartition, String> {
     omit_unobserved_global_region(&module);
     // The CLI builder still consumes and checks the resulting IR; skip only
     // the duplicate in-process verification on that artifact route.
-    if cfg!(test) || !matches!(metadata, PartitionMetadata::CliExternsOnly) {
+    if cfg!(test) || !matches!(metadata, PartitionMetadata::CliExternsOnly(_)) {
         module.verify().map_err(|error| error.to_string())?;
     }
     let text = module.print_to_string().to_string();
     let metadata = match metadata {
-        PartitionMetadata::ExternsOnly | PartitionMetadata::CliExternsOnly => Vec::new(),
+        PartitionMetadata::ExternsOnly | PartitionMetadata::CliExternsOnly(_) => Vec::new(),
         PartitionMetadata::Full => {
             let target_data = inkwell::targets::TargetData::create(
                 module.get_data_layout().as_str().to_str().map_err(|error| error.to_string())?,
@@ -6868,7 +6933,7 @@ fn link_checked_access_stdlib<'ctx>(
     context: &'ctx Context,
     module: &Module<'ctx>,
     target: ScalarTargetLayout,
-    metadata: PartitionMetadata,
+    metadata: PartitionMetadata<'_>,
 ) -> Result<(), String> {
     let helpers = [
         (CHECKED_NON_NULL, "check_non_null_address"),
@@ -6877,16 +6942,13 @@ fn link_checked_access_stdlib<'ctx>(
     if !helpers.iter().any(|(symbol, _)| module.get_function(symbol).is_some()) {
         return Ok(());
     }
-    let parsed = crate::parse_source(
-        wosy_syntax::SourceIdentity::new(
-            "wosy-toolchain".into(), "stdlib".into(), "src/checked_access.w".into(),
-            env!("CARGO_PKG_VERSION").into(),
-        ),
-        include_str!("../../../stdlib/src/checked_access.w").into(),
-        &[],
-    );
-    if !parsed.diagnostics.is_empty() {
-        return Err("bundled checked-access source has syntax diagnostics".into());
+    let policy = metadata.checked_access().ok_or(
+        "checked access requires checked_access.w in the project's resolved std package",
+    )?;
+    policy.used.store(true, std::sync::atomic::Ordering::Relaxed);
+    let parsed = crate::parse_source(policy.identity.clone(), policy.text.clone(), &policy.comment_categories);
+    if let Some(diagnostic) = parsed.diagnostics.first() {
+        return Err(format!("{}: invalid checked-access policy: {diagnostic:?}", policy.identity.path));
     }
     let helper = crate::derive_scalar_program_with_layout(&parsed.result, target);
     let ir = emit_scalar_llvm_with_metadata(&helper, metadata.nested_text())?.into_text();

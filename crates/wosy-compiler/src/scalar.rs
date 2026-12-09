@@ -2620,6 +2620,13 @@ impl ScalarSourceDeclarations {
         &self.diagnostics
     }
 
+    pub(crate) fn functions(&self) -> impl Iterator<Item = &ScalarFunction> {
+        self.items.iter().filter_map(|item| match item {
+            ScalarItem::Function(function) => Some(function),
+            _ => None,
+        })
+    }
+
     pub fn namespaces(&self) -> impl Iterator<Item = &ScalarNamespace> {
         self.items.iter().filter_map(|item| match item {
             ScalarItem::Namespace(namespace) => Some(namespace),

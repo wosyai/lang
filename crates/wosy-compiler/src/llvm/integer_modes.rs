@@ -1,7 +1,6 @@
 use super::*;
 
 const PREFIX: &str = "__wosy_std_integer_mode_";
-const SOURCE: &str = include_str!("../../../../stdlib/src/integer_modes.w");
 
 pub(super) struct ModeHelper {
     tag: &'static str,
@@ -115,18 +114,31 @@ pub(super) fn link<'ctx>(
     context: &'ctx Context,
     module: &Module<'ctx>,
     target: ScalarTargetLayout,
-    metadata: PartitionMetadata,
+    metadata: PartitionMetadata<'_>,
 ) -> Result<(), String> {
     if !module.get_functions().any(|function| function.count_basic_blocks() == 0 && function.get_name().to_bytes().starts_with(PREFIX.as_bytes())) {
         return Ok(());
     }
     let mut source = "%%start
 ".to_owned();
-    let bundled = SOURCE.strip_prefix("%%start
-")
-        .and_then(|items| items.strip_suffix("%%end
-"))
-        .ok_or("bundled integer-mode stdlib is missing source delimiters")?;
+    let policy = metadata.integer_modes().ok_or(
+        "integer modes require integer_modes.w in the project's resolved std package",
+    )?;
+    policy.used.store(true, std::sync::atomic::Ordering::Relaxed);
+    let templates = crate::parse_source(policy.identity.clone(), policy.text.clone(), &policy.comment_categories);
+    if let Some(diagnostic) = templates.diagnostics.first() {
+        return Err(format!("{}: invalid integer-mode policy: {diagnostic:?}", policy.identity.path));
+    }
+    let templates = crate::derive_scalar_declarations_from_cst(templates.result.canonical_cst());
+    if let Some(diagnostic) = templates.diagnostics().first() {
+        return Err(format!("{}: invalid integer-mode declaration: {diagnostic:?}", policy.identity.path));
+    }
+    let mut declarations = BTreeMap::new();
+    for function in templates.functions() {
+        if declarations.insert(function.name.as_str(), function.span).is_some() {
+            return Err(format!("{}: duplicate integer policy {}", policy.identity.path, function.name));
+        }
+    }
     let mut used = Vec::new();
     use IntegerArithmeticKind::*;
     use IntegerArithmeticMode::*;
@@ -142,10 +154,10 @@ pub(super) fn link<'ctx>(
                     }
                     let scalar = spec.scalar;
                     let (name, arguments) = spec.std_call();
-                    let template = bundled.split_inclusive("\n};")
-                        .find(|declaration| declaration.lines().find(|line| !line.trim().is_empty())
-                            .is_some_and(|line| line.contains(&format!(" {name} = fn("))))
-                        .ok_or_else(|| format!("integer-mode stdlib has no such policy: {name}"))?;
+                    let span = declarations.get(name)
+                        .ok_or_else(|| format!("{}: missing integer policy {name}", policy.identity.path))?;
+                    let template = policy.text.get(span.start as usize..span.end as usize)
+                        .ok_or_else(|| format!("invalid source range for integer policy {name}"))?;
                     let implementation = format!("{symbol}_policy");
                     stringify_specialization(&mut source, template, name, &implementation, scalar);
                     writeln!(source, "{scalar}({scalar}, {scalar}) {symbol} = fn(left, right) {{ {implementation}({arguments}) }};")
@@ -157,22 +169,19 @@ pub(super) fn link<'ctx>(
     }
     source.push_str("%%end\n");
     let parsed = crate::parse_source(
-        wosy_syntax::SourceIdentity::new(
-            "wosy-toolchain".into(), "stdlib".into(), "src/integer_modes.w".into(),
-            env!("CARGO_PKG_VERSION").into(),
-        ),
+        policy.identity.clone(),
         source,
-        &[],
+        &policy.comment_categories,
     );
     if let Some(diagnostic) = parsed.diagnostics.first() {
-        return Err(format!("bundled integer-mode stdlib has syntax diagnostics: {diagnostic:?}"));
+        return Err(format!("resolved integer-mode stdlib has syntax diagnostics: {diagnostic:?}"));
     }
     let helper = crate::derive_scalar_program_with_layout(&parsed.result, target);
     let ir = emit_scalar_llvm_with_metadata(&helper, metadata.nested_text())?.into_text();
     let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "integer-modes");
     let compiled = context.create_module_from_ir(buffer).map_err(|error| error.to_string())?;
     let main = compiled.get_function("main").ok_or("missing integer-mode module entry")?;
-    // The bundled source is a library; only the named overloads are used.
+    // The resolved source is a library; only the named overloads are used.
     unsafe { main.delete() };
     for function in compiled.get_functions() {
         if function.get_name().to_bytes().ends_with(b"_policy") && function.count_basic_blocks() != 0 {

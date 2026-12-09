@@ -194,7 +194,7 @@ impl GitDirectory {
         platform::mkdir(&self.file, name, 0o777)
     }
 
-    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn create_private_file(&self, name: &Path) -> io::Result<File> {
         use std::ffi::CString;
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -249,7 +249,7 @@ impl GitDirectory {
     }
 
 
-    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn ensure_subdirectories(&self, path: &Path) -> Result<Self, String> {
         if path.as_os_str().is_empty() { return Ok(self.clone()); }
         crate::PackageRelativePath::new(path.to_path_buf())?;

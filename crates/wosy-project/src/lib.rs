@@ -154,6 +154,8 @@ pub struct ResolvedPackage {
     pub patch_stack_id: Option<packages::PatchStackId>,
     pub local_root_identity: Option<PathBuf>,
     pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub comment_categories: Vec<String>,
     pub project_root: PathBuf,
     pub source_root: PathBuf,
     pub identity: SourceIdentity,
@@ -880,6 +882,7 @@ fn load_dependency_package(
         return Err(error(format!("dependency {name} source root is missing")));
     }
     let dependencies = parse_dependencies(&package_root, &resolved_name, document.get("dependencies"))?;
+    let comment_categories = manifest_comment_categories(document.as_table()).map_err(error)?;
     Ok((ResolvedPackage {
         name: resolved_name.clone(),
         git_checkout,
@@ -887,6 +890,7 @@ fn load_dependency_package(
         patch_stack_id: None,
         local_root_identity: None,
         dependencies: Vec::new(),
+        comment_categories,
         source_root: package_root.join(&source_root),
         identity: SourceIdentity::new(
             package_root.to_string_lossy().into_owned(),
@@ -1172,6 +1176,15 @@ pub fn publish_artifact(
     Ok(manifest)
 }
 
+fn manifest_comment_categories(document: &toml_edit::Table) -> Result<Vec<String>, String> {
+    let Some(comments) = document.get("comments") else { return Ok(Vec::new()); };
+    let comments = comments.as_table().ok_or("comments must be a table")?;
+    let Some(categories) = comments.get("categories") else { return Ok(Vec::new()); };
+    let categories = categories.as_array().ok_or("comments.categories must be an array")?;
+    categories.iter().map(|value| value.as_str().map(ToOwned::to_owned)
+        .ok_or_else(|| "comment categories must be strings".to_owned())).collect()
+}
+
 impl ProjectContext {
     pub fn new(
         root: PathBuf,
@@ -1232,25 +1245,7 @@ impl ProjectContext {
             .and_then(|value| value.as_str())
             .ok_or_else(|| "package.name is missing from wosy.toml".to_owned())?
             .to_owned();
-        let comment_categories = document
-            .get("comments")
-            .and_then(Item::as_table)
-            .and_then(|table| table.get("categories"))
-            .and_then(Item::as_value)
-            .and_then(|value| value.as_array())
-            .map(|array| {
-                array
-                    .iter()
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .ok_or_else(|| "comment categories must be strings".to_owned())
-                            .map(str::to_owned)
-                    })
-                    .collect::<Result<Vec<_>, String>>()
-            })
-            .transpose()?
-            .ok_or_else(|| "comments.categories is missing from wosy.toml".to_owned())?;
+        let comment_categories = manifest_comment_categories(document)?;
         Ok(Self::new(
             root.to_path_buf(),
             package,
@@ -1697,6 +1692,7 @@ mod tests {
                 git_pin_identity: None,
         patch_stack_id: None,
                 local_root_identity: None,
+                comment_categories: Vec::new(),
                 dependencies: Vec::new(),
                 name: "std".to_owned(),
                 project_root: PathBuf::from("/stdlib"),

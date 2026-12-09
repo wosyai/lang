@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use wosy_compiler::{
     analyze_scalar_build, derive_scalar_declarations_from_cst, emit_scalar_build_cli_artifact_llvm,
     parse_source_with_snapshot, prepare_scalar_project, publication, serialize_publication,
-    LlvmPartition, ParseOutput, ScalarNamespaceBinding, ScalarPreparationInputs, ScalarTargetLayout,
+    LlvmPartition, ParseOutput, ResolvedStdlibPolicies, ScalarNamespaceBinding, ScalarPreparationInputs,
+    ScalarTargetLayout, StdlibPolicySource,
 };
 use wosy_project::{
     artifact_manifest_path, discover_root, load_artifact_manifest, load_reachable_source_graph,
@@ -172,7 +173,7 @@ fn parse_command(target: Option<&str>) -> Result<bool, String> {
     let (fresh, diagnostics) = parse_source_with_snapshot(source, text, &project.comment_categories);
     persist_cst(
         &root,
-        &fresh.result().source.revision,
+        &fresh.result().source,
         &fresh.snapshot_json_serializable(),
     )?;
     let output = ParseOutput {
@@ -356,6 +357,8 @@ fn project_configuration_identity(
                 .ok_or_else(|| format!("local dependency {name} has no canonical path"))?;
             field(&mut hasher, local.as_os_str().as_encoded_bytes());
         }
+        hasher.update(&(package.comment_categories.len() as u64).to_le_bytes());
+        for category in &package.comment_categories { field(&mut hasher, category.as_bytes()); }
         hasher.update(&(package.dependencies.len() as u64).to_le_bytes());
         for dependency in &package.dependencies {
             field(&mut hasher, dependency.as_bytes());
@@ -462,6 +465,44 @@ fn observe_open_source(file: fs::File, path: &std::path::Path) -> Result<Content
     Ok(ContentRevision(hasher.finalize().to_hex().to_string()))
 }
 
+/// Load internal lowering policies through the same package binding and held
+/// checkout used for an explicit std namespace. Record their content separately
+/// so editing a local module (or changing the applied Git patches) stales Run.
+fn load_stdlib_policy(
+    root: &std::path::Path,
+    packages: &NamespacePackages<'_>,
+    configuration: &ProjectConfiguration,
+    root_categories: &[String],
+    path: &str,
+) -> Result<Option<(StdlibPolicySource, SourceObservation)>, String> {
+    let path = PackageRelativePath::source_file(path.into())?;
+    let Some(module) = packages.resolve("std", &path) else { return Ok(None); };
+    let package_root = module.dependency.map_or(root, |package| package.project_root.as_path());
+    let file = if let Some((_, checkout)) = configuration.git_package(module.package)? {
+        checkout.source(module.path.as_path())?
+    } else {
+        match fs::File::open(package_root.join(module.path.as_path())) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("cannot open std policy {}: {error}", module.path.as_path().display())),
+        }
+    };
+    let Some(mut file) = file else { return Ok(None); };
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|error| format!("cannot read std policy {}: {error}", module.path.as_path().display()))?;
+    let revision = ContentRevision(blake3::hash(text.as_bytes()).to_hex().to_string());
+    let project = module.dependency.map_or_else(
+        || root.to_string_lossy().into_owned(),
+        |package| package.identity.project.clone(),
+    );
+    let source = ProjectSourceIdentity::new(project, module.package.to_owned(), module.path.into_owned());
+    let identity = compiler_source_identity(&source, &revision);
+    let comment_categories = module.dependency.map_or(root_categories, |package| &package.comment_categories).to_vec();
+    let policy = StdlibPolicySource { identity, text, comment_categories, used: std::sync::atomic::AtomicBool::new(false) };
+    Ok(Some((policy, SourceObservation { source, content_revision: revision })))
+}
+
 fn compile_project(
     root: &std::path::Path,
     project: &ProjectContext,
@@ -487,8 +528,8 @@ fn compile_project(
     let mut texts = BTreeMap::new();
 
     while let Some((package, path, checked_git_source)) = pending.pop_front() {
-        let (package_root, project_identity) = if package == project.package {
-            (root, root_project.clone())
+        let (package_root, project_identity, comment_categories) = if package == project.package {
+            (root, root_project.clone(), &project.comment_categories)
         } else {
             let resolved = configuration
                 .resolved_packages
@@ -497,6 +538,7 @@ fn compile_project(
             (
                 resolved.project_root.as_path(),
                 resolved.identity.project.clone(),
+                &resolved.comment_categories,
             )
         };
         let source_path = package_root.join(path.as_path());
@@ -516,14 +558,14 @@ fn compile_project(
             revision.clone(),
         );
         let (fresh, diagnostics) =
-            parse_source_with_snapshot(source, text, &project.comment_categories);
+            parse_source_with_snapshot(source, text, comment_categories);
         let result = fresh.result();
         let source = &result.source;
         render_diagnostics(&result.text, &diagnostics, source);
         if !diagnostics.is_empty() {
             return Err("build rejected by syntax diagnostics".to_owned());
         }
-        persist_cst(root, &source.revision, &fresh.snapshot_json_serializable())?;
+        persist_cst(root, source, &fresh.snapshot_json_serializable())?;
         #[cfg(test)]
         routing_observations::record(|counts| counts.extractions += 1);
         let declarations = derive_scalar_declarations_from_cst(result.canonical_cst());
@@ -666,12 +708,18 @@ fn compile_project(
             }
         });
     }
+    let checked_access = load_stdlib_policy(root, &packages, configuration, &project.comment_categories, "checked_access.w")?;
+    let integer_modes = load_stdlib_policy(root, &packages, configuration, &project.comment_categories, "integer_modes.w")?;
     let llvm = emit_scalar_build_cli_artifact_llvm(
         &validation,
         graph.nodes.len() == 1,
         root_exports.as_ref().map(|(exports, source)| (source, *exports)),
+        ResolvedStdlibPolicies {
+            checked_access: checked_access.as_ref().map(|(policy, _)| policy),
+            integer_modes: integer_modes.as_ref().map(|(policy, _)| policy),
+        },
     )?;
-    let source_observations = graph
+    let mut source_observations: Vec<_> = graph
         .nodes
         .into_iter()
         .map(|node| SourceObservation {
@@ -679,6 +727,16 @@ fn compile_project(
             content_revision: node.content_revision,
         })
         .collect();
+    for (policy, observation) in checked_access.into_iter().chain(integer_modes) {
+        if !policy.used.load(std::sync::atomic::Ordering::Relaxed) { continue; }
+        if let Some(previous) = source_observations.iter().find(|existing| existing.source == observation.source) {
+            if previous.content_revision != observation.content_revision {
+                return Err("stdlib policy changed during Build".into());
+            }
+        } else {
+            source_observations.push(observation);
+        }
+    }
     Ok((llvm, source_observations))
 }
 
@@ -690,12 +748,22 @@ fn scalar_target_layout(layout: wosy_project::TargetLayout) -> ScalarTargetLayou
     }
 }
 
+fn cst_snapshot_path(root: &std::path::Path, source: &SourceIdentity) -> std::path::PathBuf {
+    let mut key = blake3::Hasher::new();
+    key.update(b"wosy-cst-source-revision-v1\0");
+    for field in [&source.project, &source.package, &source.path, &source.revision] {
+        key.update(&(field.len() as u64).to_le_bytes());
+        key.update(field.as_bytes());
+    }
+    root.join(".wosy/cst").join(format!("{}.json", key.finalize().to_hex()))
+}
+
 fn persist_cst(
     root: &std::path::Path,
-    revision: &str,
+    source: &SourceIdentity,
     snapshot: &impl serde::Serialize,
 ) -> Result<(), String> {
-    let path = root.join(".wosy/cst").join(format!("{revision}.json"));
+    let path = cst_snapshot_path(root, source);
     let create_parent = || {
         path.parent().map_or(Ok(()), |parent| {
             fs::create_dir_all(parent).map_err(|error| error.to_string())
@@ -1349,10 +1417,8 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(observations, expected);
             for observation in &observations {
-                let snapshot = project
-                    .root
-                    .join(".wosy/cst")
-                    .join(format!("{}.json", observation.content_revision.0));
+                let snapshot = cst_snapshot_path(&project.root,
+                    &compiler_source_identity(&observation.source, &observation.content_revision));
                 assert!(
                     snapshot.is_file(),
                     "missing snapshot: {}",
@@ -1360,6 +1426,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn identical_source_bytes_have_distinct_persisted_module_identities() {
+        let (project, configuration) = routing_test_project("equal-snapshot-bytes", &[
+            ("main.w", "%%start\nleft = namespace app \"left.w\";\nright = namespace app \"right.w\";\ni32 combined = left.value + right.value;\n%%end\n"),
+            ("left.w", "%%start\ni32 value = 42;\n%%end\n"),
+            ("right.w", "%%start\ni32 value = 42;\n%%end\n"),
+        ]);
+        let (_, observations) = compile_project(&project.root, &project, &configuration,
+            ScalarTargetLayout::NATIVE64, None).expect("compile distinct modules");
+        let mut paths = std::collections::BTreeSet::new();
+        for observation in &observations {
+            let expected = compiler_source_identity(&observation.source, &observation.content_revision);
+            let path = cst_snapshot_path(&project.root, &expected);
+            assert!(paths.insert(path.clone()));
+            assert_eq!(load_canonical_cst(&path).expect("read persisted module").source, expected);
+        }
+        assert_eq!(paths.len(), 3);
+        fs::remove_dir_all(&project.root).unwrap();
+    }
+
+    #[test]
+    fn build_reads_declaring_package_comment_categories_not_consumer_categories() {
+        let (project, _) = routing_test_project("dependency-comment-categories", &[
+            ("main.w", "%%start\n# ROOT: consumer category\nx = namespace library \"main.w\";\ni32 observed = x.value;\n%%end\n"),
+        ]);
+        let root = &project.root;
+        fs::create_dir_all(root.join("library/src")).unwrap();
+        fs::write(root.join("wosy.toml"), r#"
+[package]
+name = "app"
+default_target = "app"
+[comments]
+categories = ["ROOT"]
+[dependencies.library]
+path = "library"
+[builders.local]
+command = ["unused"]
+toolchain_identity = "unit"
+[runners.local]
+command = ["unused"]
+[targets.app]
+root = "main.w"
+[targets.app.artifacts.main]
+artifact = "Main"
+[targets.app.artifacts.main.profiles.dev]
+backend = "llvm"
+output = "native"
+builder = "local"
+run_runner = "local"
+[targets.app.profiles.dev]
+main_artifact = "main"
+"#).unwrap();
+        let dep_manifest = root.join("library/wosy.toml");
+        let manifest = |category| format!("[package]\nname = \"library\"\nsource_root = \"src\"\n[comments]\ncategories = [\"{category}\"]\n");
+        fs::write(root.join("library/src/main.w"), "%%start\n# LIBRARY: package category\ni32 value = 42;\n%%end\n").unwrap();
+        let compile = || {
+            let project = ProjectContext::load_parse_target(root, None).unwrap();
+            let (configuration, _) = ProjectConfiguration::load_with_manifest(root).unwrap();
+            compile_project(root, &project, &configuration, ScalarTargetLayout::NATIVE64, None)
+        };
+        fs::write(&dep_manifest, manifest("LIBRARY")).unwrap();
+        assert!(compile().is_ok());
+        fs::write(&dep_manifest, manifest("ROOT")).unwrap();
+        assert!(compile().err().unwrap().contains("syntax diagnostics"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1424,7 +1557,7 @@ mod tests {
         );
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         let root = snapshot_test_path("deep").with_extension("");
-        let path = root.join(".wosy/cst/r1.json");
+        let path = cst_snapshot_path(&root, &fresh.result().source);
         let tree = fresh.result().canonical_cst();
         let borrowed = serde_json::to_vec_pretty(&tree.snapshot_json_serializable())
             .expect("serialize borrowed CST snapshot");
@@ -1433,7 +1566,7 @@ mod tests {
         assert!(borrowed == owned, "borrowed CST snapshot changed bytes");
         persist_cst(
             &root,
-            &fresh.result().source.revision,
+            &fresh.result().source,
             &fresh.snapshot_json_serializable(),
         )
         .expect("publish archived snapshot");

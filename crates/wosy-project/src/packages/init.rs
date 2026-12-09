@@ -15,7 +15,7 @@ use super::{
     valid_package_name, GitDirectory, ProjectSnapshot,
 };
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-use super::{snapshot::MANIFEST, PackageLock, LOCKFILE};
+use super::{snapshot::MANIFEST, LockedPackage, PackageLock, LOCKFILE};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{
     ffi::OsString,
@@ -23,6 +23,61 @@ use std::{
     io::{self, Read},
     os::unix::fs::MetadataExt,
 };
+
+// Seed bytes are installed by Init only. These are exactly the stdlib subtree
+// of this reviewed public release input; Build never consumes the embedded copy.
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+const SEED_REVISION: &str = "fda843019e1fd4d25c041b38a98288f4a91d45c1";
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+const SEED_ORIGIN: &str = "https://github.com/wosyai/lang.git";
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+const SEED_FILES: &[(&str, &str)] = &[
+    (".gitignore", include_str!("../../../../stdlib/.gitignore")),
+    ("scripts/build-wasm", include_str!("../../../../stdlib/scripts/build-wasm")),
+    ("scripts/run-wasmtime", include_str!("../../../../stdlib/scripts/run-wasmtime")),
+    ("scripts/start.ll", include_str!("../../../../stdlib/scripts/start.ll")),
+    ("src/bootstrap.w", include_str!("../../../../stdlib/src/bootstrap.w")),
+    ("src/checked_access.w", include_str!("../../../../stdlib/src/checked_access.w")),
+    ("src/integer_modes.w", include_str!("../../../../stdlib/src/integer_modes.w")),
+    ("src/wasi/preview1.w", include_str!("../../../../stdlib/src/wasi/preview1.w")),
+    ("tests/smoke.w", include_str!("../../../../stdlib/tests/smoke.w")),
+    ("wosy.lock", include_str!("../../../../stdlib/wosy.lock")),
+    ("wosy.meta.json", include_str!("../../../../stdlib/wosy.meta.json")),
+    ("wosy.toml", include_str!("../../../../stdlib/wosy.toml")),
+];
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+fn stdlib_lock() -> PackageLock {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"wosy-package-source-v1\0");
+    for (path, data) in SEED_FILES {
+        hash.update(&(path.len() as u64).to_le_bytes());
+        hash.update(path.as_bytes());
+        hash.update(blake3::hash(data.as_bytes()).as_bytes());
+    }
+    let pin = LockedPackage {
+        source: crate::GitSource { origin: SEED_ORIGIN.into(), package_path: "stdlib".into() },
+        revision: super::git_wire::GitOid::parse(SEED_REVISION).expect("reviewed stdlib Git revision"),
+        source_hash: hash.finalize().to_hex().to_string(),
+    };
+    let mut lock = PackageLock::default();
+    lock.packages.insert("std".into(), pin);
+    lock
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn stdlib_receipt(project: &super::GitDirectory, checkout: &super::GitDirectory) -> Result<String, String> {
+    let lock = stdlib_lock();
+    let pin = &lock.packages["std"];
+    let tree = super::git_sync::tree_identity(checkout)?;
+    if tree.original_v1 != pin.source_hash {
+        return Err("embedded stdlib bytes do not match the init pin".into());
+    }
+    super::git_sync::overlay_receipt(
+        project, checkout, "std", pin, super::patches::PatchStack::empty().identity(),
+        tree.working, &super::git_sync::FrozenRoutes::capture(&Default::default()),
+    )
+}
 
 /// Write the supported base-language project scaffold into an existing
 /// directory, with no implicit package resolution or tooling invocation.
@@ -50,6 +105,7 @@ pub fn init_project(root: &Path) -> Result<(), String> {
 const ROOT_ENTRIES: &[&str] = &[
     "src",
     "scripts",
+    "deps",
     ".gitignore",
     LOCKFILE,
     "wosy.meta.json",
@@ -63,8 +119,8 @@ fn init_linux(root: &Path) -> Result<(), String> {
         .root()
         .file_name()
         .and_then(|name| name.to_str())
-        .filter(|name| valid_package_name(name))
-        .ok_or_else(|| "init needs a snake_case project directory name starting with a letter".to_owned())?;
+        .filter(|name| valid_package_name(name) && *name != "std")
+        .ok_or_else(|| "init needs a snake_case project directory name starting with a letter, other than std".to_owned())?;
     let project = snapshot.git_project()?;
     let physical = project
         .directory
@@ -84,7 +140,7 @@ fn init_linux(root: &Path) -> Result<(), String> {
     // discover a project before all of its inputs have been put in place.
     let mut staging = Staging::default();
     let stage = staging.workspace(&project)?;
-    write_scaffold(stage, name)?;
+    write_posix_scaffold(&stage.handle, &project.directory, name)?;
     publish_scaffold(stage, &project.directory, |_| {})
 }
 
@@ -111,12 +167,13 @@ fn scaffold_files(name: &str, host: ScaffoldHost) -> Vec<(&'static str, String)>
     };
     let manifest = include_str!("init_templates/project.toml")
         .replace("@package@", name)
+        .replace("@stdlib_origin@", SEED_ORIGIN)
         .replace("@script_command@", command)
         .replace("@script_suffix@", suffix)
         .replace("@argv_transport@", transport);
     let mut files = vec![
         (MANIFEST, manifest),
-        (LOCKFILE, PackageLock::default().render()),
+        (LOCKFILE, stdlib_lock().render()),
         ("wosy.meta.json", "{}\n".into()),
         (".gitignore", "/deps/\n/.wosy/\n/references/wosy/\n".into()),
         ("src/main.w", include_str!("init_templates/main.w").into()),
@@ -140,18 +197,37 @@ fn scaffold_files(name: &str, host: ScaffoldHost) -> Vec<(&'static str, String)>
         ],
     };
     files.extend(scripts.iter().copied().map(|(path, text)| (path, text.into())));
+    files.extend([
+        ("deps/std/.gitignore", SEED_FILES[0].1.to_owned()),
+        ("deps/std/scripts/build-wasm", SEED_FILES[1].1.to_owned()),
+        ("deps/std/scripts/run-wasmtime", SEED_FILES[2].1.to_owned()),
+        ("deps/std/scripts/start.ll", SEED_FILES[3].1.to_owned()),
+        ("deps/std/src/bootstrap.w", SEED_FILES[4].1.to_owned()),
+        ("deps/std/src/checked_access.w", SEED_FILES[5].1.to_owned()),
+        ("deps/std/src/integer_modes.w", SEED_FILES[6].1.to_owned()),
+        ("deps/std/src/wasi/preview1.w", SEED_FILES[7].1.to_owned()),
+        ("deps/std/tests/smoke.w", SEED_FILES[8].1.to_owned()),
+        ("deps/std/wosy.lock", SEED_FILES[9].1.to_owned()),
+        ("deps/std/wosy.meta.json", SEED_FILES[10].1.to_owned()),
+        ("deps/std/wosy.toml", SEED_FILES[11].1.to_owned()),
+        ("deps/.wosy-pins/std", String::new()),
+    ]);
     files
 }
 
-#[cfg(target_os = "linux")]
-fn write_scaffold(stage: &Stage, name: &str) -> Result<(), String> {
-    for directory in ["src", "scripts"] {
-        fs::create_dir(stage.path.join(directory))
-            .map_err(|error| format!("cannot stage {directory}: {error}"))?;
-    }
-    for (path, text) in scaffold_files(name, ScaffoldHost::Posix) {
-        fs::write(stage.path.join(path), text)
-            .map_err(|error| format!("cannot stage {path}: {error}"))?;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn write_posix_scaffold(stage: &GitDirectory, project: &GitDirectory, name: &str) -> Result<(), String> {
+    use std::io::Write;
+    for (path, mut text) in scaffold_files(name, ScaffoldHost::Posix) {
+        if path == "deps/.wosy-pins/std" {
+            let checkout = stage.directory(Path::new("deps/std"))?.ok_or("private std checkout disappeared")?;
+            text = stdlib_receipt(project, &checkout)?;
+        }
+        let path = Path::new(path);
+        let parent = stage.ensure_subdirectories(path.parent().expect("static scaffold path"))?;
+        parent.create_private_file(Path::new(path.file_name().expect("static scaffold filename")))
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .map_err(|error| format!("cannot stage {}: {error}", path.display()))?;
     }
     Ok(())
 }
@@ -159,6 +235,23 @@ fn write_scaffold(stage: &Stage, name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod scaffold_tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn init_publishes_a_resolvable_std_pin_with_verified_installed_sources() {
+        let temp = std::env::temp_dir().join(format!("wosy-stdlib-seed-{}", uuid::Uuid::now_v7()));
+        let root = temp.join("seeded_app");
+        fs::create_dir_all(&root).unwrap();
+        init_project(&root).expect("seed a stock project without Git commands");
+        let config = crate::ProjectConfiguration::load_with_manifest(&root).unwrap().0;
+        let (_, checkout) = config.git_package("std").unwrap().expect("ordinary locked Git std");
+        for (path, expected) in SEED_FILES {
+            assert_eq!(checkout.read_text(Path::new(path)).unwrap().as_deref(), Some(*expected));
+        }
+        drop(config);
+        super::super::sync_dependencies(&root).expect("unchanged stock std must need no network");
+        fs::remove_dir_all(temp).unwrap();
+    }
 
     #[test]
     fn custom_runners_do_not_use_stock_powershell_transport() {
@@ -195,7 +288,8 @@ command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", "scripts/
                 };
                 assert_eq!(runner.argv_transport, expected);
             }
-            assert_eq!(content(LOCKFILE), PackageLock::default().render());
+            assert_eq!(content(LOCKFILE), stdlib_lock().render());
+            assert_eq!(manifest["dependencies"]["std"]["git"].as_str(), Some(SEED_ORIGIN));
             assert_eq!(content("wosy.meta.json"), "{}\n");
             assert_eq!(manifest["targets"]["app"]["artifacts"]["main"]["profiles"]["dev"]["output"].as_str(), Some("native"));
             assert_eq!(manifest["targets"]["app"]["artifacts"]["main"]["profiles"]["wasm"]["output"].as_str(), Some("wasm-wasip1"));
@@ -231,8 +325,8 @@ fn init_darwin(root: &Path) -> Result<(), String> {
 
     let physical = root.canonicalize().map_err(|error| format!("cannot resolve project root: {error}"))?;
     let name = physical.file_name().and_then(|name| name.to_str())
-        .filter(|name| valid_package_name(name))
-        .ok_or("init needs a snake_case project directory name starting with a letter")?;
+        .filter(|name| valid_package_name(name) && *name != "std")
+        .ok_or("init needs a snake_case project directory name starting with a letter, other than std")?;
     let held = fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
         .open(&physical).map_err(|error| format!("cannot open project directory: {error}"))?;
@@ -257,27 +351,8 @@ fn init_darwin(root: &Path) -> Result<(), String> {
     let leaf = Path::new(&stage_name);
     let display = physical.join(leaf);
     let stage = project.directory(leaf)?.ok_or("private init stage disappeared")?;
-    let write = || -> Result<(), String> {
-        use std::io::Write;
-        for name in ["src", "scripts"] {
-            stage.mkdir(Path::new(name)).map_err(|error| format!("cannot stage {name}: {error}"))?;
-        }
-        let src = stage.directory(Path::new("src"))?.ok_or("staged src directory disappeared")?;
-        let scripts = stage.directory(Path::new("scripts"))?.ok_or("staged scripts directory disappeared")?;
-        for (path, text) in scaffold_files(name, ScaffoldHost::Posix) {
-            let (parent, leaf) = match path.split_once('/') {
-                Some(("src", leaf)) => (&src, leaf),
-                Some(("scripts", leaf)) => (&scripts, leaf),
-                Some(_) => return Err(format!("unexpected scaffold path: {path}")),
-                None => (&stage, path),
-            };
-            parent.create_private_file(Path::new(leaf))
-                .and_then(|mut file| file.write_all(text.as_bytes()))
-                .map_err(|error| format!("cannot stage {path}: {error}"))?;
-        }
-        Ok(())
-    };
-    write().map_err(|error| format!("{error}; recovery under {}", display.display()))?;
+    write_posix_scaffold(&stage, &project, name)
+        .map_err(|error| format!("{error}; recovery under {}", display.display()))?;
     let preserve = Cell::new(false);
     publish_held_scaffold(&stage, &display, &preserve, &project, |_| {})
         .map_err(|error| if preserve.get() { error } else { format!("{error}; recovery under {}", display.display()) })?;
@@ -305,20 +380,20 @@ enum PayloadReceipt {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl EntryReceipt {
-    fn capture(parent: &GitDirectory, name: &Path, allow_directory: bool) -> Result<Self, String> {
+    fn capture(parent: &GitDirectory, name: &Path, allowed_depth: usize) -> Result<Self, String> {
         let mut file = parent
             .open(name)?
             .ok_or_else(|| format!("staged entry {} disappeared", name.display()))?;
         let metadata = file.metadata().map_err(|error| error.to_string())?;
         let original = file.try_clone().map_err(|error| error.to_string())?;
-        let payload = if metadata.is_dir() && allow_directory {
+        let payload = if metadata.is_dir() && allowed_depth > 0 {
             let directory = GitDirectory::new(file)?;
             let mut names = directory.entries().map_err(|error| error.to_string())?;
             names.sort_unstable();
             let files = names
                 .into_iter()
                 .map(|name| {
-                    let receipt = Self::capture(&directory, Path::new(&name), false)?;
+                    let receipt = Self::capture(&directory, Path::new(&name), allowed_depth - 1)?;
                     Ok((name, receipt))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -408,7 +483,7 @@ fn publish_held_scaffold(
 ) -> Result<(), String> {
     let receipts = ROOT_ENTRIES
         .iter()
-        .map(|entry| EntryReceipt::capture(stage, Path::new(entry), true))
+        .map(|entry| EntryReceipt::capture(stage, Path::new(entry), if *entry == "deps" { 4 } else { 1 }))
         .collect::<Result<Vec<_>, _>>()?;
     for (index, entry) in ROOT_ENTRIES.iter().enumerate() {
         before_publish(entry);
@@ -484,7 +559,7 @@ mod tests {
         let project = snapshot.git_project().unwrap();
         let mut staging = Staging::default();
         let stage = staging.workspace(&project).unwrap();
-        write_scaffold(stage, "test_app").unwrap();
+        write_posix_scaffold(&stage.handle, &project.directory, "test_app").unwrap();
         let display = stage.display.clone();
         action(&root.0, stage, &project.directory);
         drop(staging);

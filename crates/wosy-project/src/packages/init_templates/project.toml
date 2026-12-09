@@ -3,6 +3,10 @@ name = "@package@"
 source_root = "src"
 default_target = "app"
 
+[dependencies.std]
+git = "@stdlib_origin@"
+path = "stdlib"
+
 [comments]
 categories = [
     "INTENT", "WHY", "ASSUMPTION", "RISK", "SOURCE", "WORKAROUND", "TODO",

@@ -1,4 +1,4 @@
-use super::{ROOT_ENTRIES, ScaffoldHost, scaffold_files, valid_package_name};
+use super::{ROOT_ENTRIES, ScaffoldHost, scaffold_files, stdlib_receipt, valid_package_name};
 use crate::packages::{
     GitDirectory, snapshot::windows::identity,
     windows_fs::{OwnedDescriptor, child, child_with_security, open_root_with_access, remove_owned,
@@ -185,9 +185,133 @@ struct Entry {
 struct ChildReceipt {
     name: &'static str,
     identity: (u64, [u8; 16]),
-    contents: Vec<u8>,
+    contents: Option<Vec<u8>>,
+    children: Vec<ChildReceipt>,
     private_acl: Vec<u8>,
     public_acl: Vec<u8>,
+}
+
+enum ScaffoldPayload<'a> {
+    File(&'a [u8]),
+    Directory(Vec<ScaffoldNode<'a>>),
+}
+
+struct ScaffoldNode<'a> {
+    name: &'static str,
+    payload: ScaffoldPayload<'a>,
+}
+
+impl<'a> ScaffoldNode<'a> {
+    fn insert(nodes: &mut Vec<Self>, path: &'static str, bytes: &'a [u8]) {
+        if let Some((name, tail)) = path.split_once('/') {
+            let index = nodes.iter().position(|node| node.name == name).unwrap_or_else(|| {
+                nodes.push(Self { name, payload: ScaffoldPayload::Directory(Vec::new()) });
+                nodes.len() - 1
+            });
+            let ScaffoldPayload::Directory(children) = &mut nodes[index].payload else {
+                unreachable!("static scaffold directory cannot replace a file");
+            };
+            Self::insert(children, tail, bytes);
+        } else {
+            nodes.push(Self { name: path, payload: ScaffoldPayload::File(bytes) });
+        }
+    }
+}
+
+struct InheritedChild {
+    acl: Vec<u8>,
+    children: Vec<InheritedChild>,
+}
+
+fn inherited_children(parent: &File, nodes: &[ScaffoldNode<'_>]) -> io::Result<Vec<InheritedChild>> {
+    nodes.iter().map(|node| {
+        let (access, kind) = match &node.payload {
+            ScaffoldPayload::File(_) => (GENERIC_READ | DELETE, FILE_NON_DIRECTORY_FILE),
+            ScaffoldPayload::Directory(_) => (
+                GENERIC_READ | DELETE | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY, FILE_DIRECTORY_FILE,
+            ),
+        };
+        let prototype = child(parent, node.name, access, 0, FILE_CREATE, kind)?;
+        let measured = (|| {
+            let acl = security(&prototype)?;
+            let children = match &node.payload {
+                ScaffoldPayload::Directory(nodes) => inherited_children(&prototype, nodes)?,
+                ScaffoldPayload::File(_) => Vec::new(),
+            };
+            Ok(InheritedChild { acl, children })
+        })();
+        let removed = remove_owned(&prototype);
+        match (measured, removed) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }).collect()
+}
+
+fn stage_children(parent: &File, nodes: &[ScaffoldNode<'_>], acls: Vec<InheritedChild>)
+    -> io::Result<Vec<ChildReceipt>> {
+    nodes.iter().zip(acls).map(|(node, inherited)| {
+        let (file, contents, children) = match &node.payload {
+            ScaffoldPayload::File(bytes) => (Entry::file(parent, node.name, bytes)?, Some(bytes.to_vec()), Vec::new()),
+            ScaffoldPayload::Directory(nodes) => {
+                let file = child(parent, node.name, GENERIC_READ | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
+                    0, FILE_CREATE, FILE_DIRECTORY_FILE)?;
+                let children = stage_children(&file, nodes, inherited.children)?;
+                (file, None, children)
+            }
+        };
+        Ok(ChildReceipt {
+            name: node.name, identity: identity(&file)?, contents, children,
+            private_acl: security(&file)?, public_acl: inherited.acl,
+        })
+    }).collect()
+}
+
+fn owned_child(parent: &File, receipt: &ChildReceipt, access: u32) -> Result<File, String> {
+    let kind = if receipt.contents.is_some() { FILE_NON_DIRECTORY_FILE } else { FILE_DIRECTORY_FILE };
+    let file = child(parent, receipt.name, access, FILE_SHARE_READ, FILE_OPEN, kind)
+        .map_err(|error| error.to_string())?;
+    if identity(&file).map_err(|error| error.to_string())? != receipt.identity {
+        return Err(format!("{} identity changed", receipt.name));
+    }
+    Ok(file)
+}
+
+fn verify_children(parent: &File, children: &[ChildReceipt], published: Option<bool>) -> Result<(), String> {
+    let directory = GitDirectory::new_detached_windows(parent.try_clone().map_err(|error| error.to_string())?)?;
+    let names = directory.entries().map_err(|error| error.to_string())?;
+    if names.len() != children.len() { return Err("unexpected directory entries".into()); }
+    for receipt in children {
+        if !names.iter().any(|observed| observed == receipt.name) {
+            return Err(format!("expected scaffold entry {} is missing", receipt.name));
+        }
+        let file = owned_child(parent, receipt, GENERIC_READ)?;
+        if let Some(published) = published {
+            let acl = security(&file).map_err(|error| error.to_string())?;
+            verify_inherited_descriptor(if published { &receipt.public_acl } else { &receipt.private_acl }, &acl)
+                .map_err(|error| format!("{}: {error}", receipt.name))?;
+        }
+        if let Some(expected) = &receipt.contents {
+            let mut bytes = Vec::new();
+            file.take(expected.len() as u64 + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+            if bytes != *expected { return Err(format!("{} contents changed", receipt.name)); }
+        } else {
+            verify_children(&file, &receipt.children, published)?;
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_children(parent: &File, children: &[ChildReceipt], published: bool) -> Result<(), String> {
+    for receipt in children {
+        let file = owned_child(parent, receipt, GENERIC_READ | WRITE_DAC)?;
+        restore_dacl(&file, if published { &receipt.public_acl } else { &receipt.private_acl })
+            .map_err(|error| format!("{}: {error}", receipt.name))?;
+        if receipt.contents.is_none() {
+            reconcile_children(&file, &receipt.children, published)?;
+        }
+    }
+    Ok(())
 }
 
 impl Entry {
@@ -215,30 +339,16 @@ impl Entry {
         }
     }
 
-    fn directory(root: &File, stage: &File, name: &'static str, children: &'static [&'static str],
-        files: &[&[u8]]) -> Result<Self, String> {
-        let access = GENERIC_READ | DELETE | FILE_ADD_FILE;
-        let (public_acl, public_children) = Self::public_acl(root, access, FILE_DIRECTORY_FILE, |parent| {
-            children.iter().map(|name| {
-                let empty = Self::file(parent, name, &[])?;
-                let acl = security(&empty);
-                remove_owned(&empty)?;
-                acl
-            }).collect::<io::Result<Vec<_>>>()
-        })?;
+    fn directory(root: &File, stage: &File, name: &'static str, children: &[ScaffoldNode<'_>])
+        -> Result<Self, String> {
+        let access = GENERIC_READ | DELETE | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+        let (public_acl, public_children) = Self::public_acl(root, access, FILE_DIRECTORY_FILE,
+            |parent| inherited_children(parent, children))?;
         let handle = child(stage, name, access | WRITE_DAC, 0, FILE_CREATE, FILE_DIRECTORY_FILE)
             .map_err(|error| format!("cannot create private {name}: {error}"))?;
         let private_acl = security(&handle).map_err(|e| e.to_string())?;
-        let mut receipts = Vec::new();
-        for ((&name, bytes), public_acl) in children.iter().zip(files).zip(public_children) {
-            let file = Self::file(&handle, name, bytes).map_err(|e| e.to_string())?;
-            receipts.push(ChildReceipt {
-                name, identity: identity(&file).map_err(|e| e.to_string())?,
-                contents: bytes.to_vec(), private_acl: security(&file).map_err(|e| e.to_string())?,
-                public_acl,
-            });
-        }
-        Ok(Self { name, handle, private_acl, public_acl, children: receipts })
+        let children = stage_children(&handle, children, public_children).map_err(|error| error.to_string())?;
+        Ok(Self { name, handle, private_acl, public_acl, children })
     }
 
     fn regular(root: &File, stage: &File, name: &'static str, bytes: &[u8]) -> Result<Self, String> {
@@ -255,15 +365,7 @@ impl Entry {
         self.verify(None)?;
         restore_dacl(&self.handle, if published { &self.public_acl } else { &self.private_acl })
             .map_err(|error| error.to_string())?;
-        for receipt in &self.children {
-            let file = child(&self.handle, receipt.name, GENERIC_READ | WRITE_DAC, FILE_SHARE_READ,
-                FILE_OPEN, FILE_NON_DIRECTORY_FILE).map_err(|error| error.to_string())?;
-            if identity(&file).map_err(|error| error.to_string())? != receipt.identity {
-                return Err(format!("{} identity changed", receipt.name));
-            }
-            restore_dacl(&file, if published { &receipt.public_acl } else { &receipt.private_acl })
-                .map_err(|error| format!("{}: {error}", receipt.name))?;
-        }
+        reconcile_children(&self.handle, &self.children, published)?;
         self.verify(Some(published))
     }
 
@@ -276,34 +378,15 @@ impl Entry {
             verify_acl(&self.handle, if published { &self.public_acl } else { &self.private_acl })?;
         }
         if self.children.is_empty() { return Ok(()); }
-        let directory = GitDirectory::new_detached_windows(self.handle.try_clone()
-            .map_err(|error| error.to_string())?)?;
-        let names = directory.entries().map_err(|error| error.to_string())?;
-        if names.len() != self.children.len() { return Err("unexpected directory entries".into()); }
-        for receipt in &self.children {
-            if !names.iter().any(|observed| observed == receipt.name) { return Err("expected scaffold file missing".into()); }
-            let file = child(&self.handle, receipt.name, GENERIC_READ, FILE_SHARE_READ,
-                FILE_OPEN, FILE_NON_DIRECTORY_FILE).map_err(|error| error.to_string())?;
-            if identity(&file).map_err(|error| error.to_string())? != receipt.identity {
-                return Err(format!("{} identity changed", receipt.name));
-            }
-            if let Some(published) = published {
-                verify_acl(&file, if published { &receipt.public_acl } else { &receipt.private_acl })
-                    .map_err(|error| format!("{}: {error}", receipt.name))?;
-            }
-            let mut bytes = Vec::new();
-            file.take(receipt.contents.len() as u64 + 1).read_to_end(&mut bytes)
-                .map_err(|error| error.to_string())?;
-            if bytes != receipt.contents { return Err(format!("{} contents changed", receipt.name)); }
-        }
-        Ok(())
+        verify_children(&self.handle, &self.children, published)
+
     }
 }
 
 pub(super) fn init_windows(root: &Path) -> Result<(), String> {
 
-    let name = root.file_name().and_then(|name| name.to_str()).filter(|name| valid_package_name(name))
-        .ok_or("init needs a snake_case project directory name starting with a letter")?;
+    let name = root.file_name().and_then(|name| name.to_str()).filter(|name| valid_package_name(name) && *name != "std")
+        .ok_or("init needs a snake_case project directory name starting with a letter, other than std")?;
     let held = open_root_with_access(root, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)
         .map_err(|error| format!("cannot access project directory: {error}"))?;
     for &entry in ROOT_ENTRIES {
@@ -370,18 +453,34 @@ pub(super) fn init_windows(root: &Path) -> Result<(), String> {
 
 fn write_scaffold(root: &File, stage: &File, name: &str) -> Result<Vec<Entry>, String> {
     let files = scaffold_files(name, ScaffoldHost::Windows);
-    let get = |path| files.iter().find(|(entry, _)| *entry == path)
-        .expect("stock Windows scaffold entry").1.as_bytes();
-    let mut entries = vec![
-        Entry::directory(root, stage, "src", &["main.w"], &[get("src/main.w")])?,
-        Entry::directory(root, stage, "scripts",
-            &["build-native.ps1", "run-native.ps1", "build-wasm.ps1", "run-wasmtime.ps1", "run-program.ps1", "start.ll"],
-            &[get("scripts/build-native.ps1"), get("scripts/run-native.ps1"), get("scripts/build-wasm.ps1"),
-                get("scripts/run-wasmtime.ps1"), get("scripts/run-program.ps1"), get("scripts/start.ll")])?,
-    ];
-    for &name in &ROOT_ENTRIES[2..] {
-        entries.push(Entry::regular(root, stage, name, get(name))?);
+    let mut nodes = Vec::new();
+    for (path, data) in &files {
+        ScaffoldNode::insert(&mut nodes, path, data.as_bytes());
     }
+    let mut entries = Vec::new();
+    for &name in ROOT_ENTRIES {
+        let node = nodes.iter().find(|node| node.name == name).expect("stock scaffold entry");
+        let entry = match &node.payload {
+            ScaffoldPayload::File(bytes) => Entry::regular(root, stage, name, bytes)?,
+            ScaffoldPayload::Directory(children) => Entry::directory(root, stage, name, children)?,
+        };
+        entries.push(entry);
+    }
+    let deps = entries.iter_mut().find(|entry| entry.name == "deps").expect("stock stdlib checkout");
+    deps.verify(Some(false))?;
+    let checkout = deps.children.iter().find(|entry| entry.name == "std").expect("stock stdlib directory");
+    let checkout = GitDirectory::new_detached_windows(owned_child(&deps.handle, checkout, GENERIC_READ)?)?;
+    let project = GitDirectory::new_detached_windows(root.try_clone().map_err(|error| error.to_string())?)?;
+    let bytes = stdlib_receipt(&project, &checkout)?.into_bytes();
+    let pins = deps.children.iter_mut().find(|entry| entry.name == ".wosy-pins").expect("seed receipt directory");
+    let pins_dir = owned_child(&deps.handle, pins, GENERIC_READ)?;
+    let receipt = pins.children.iter_mut().find(|entry| entry.name == "std").expect("seed receipt");
+    let mut file = owned_child(&pins_dir, receipt, GENERIC_WRITE)?;
+    file.write_all(&bytes).map_err(|error| error.to_string())?;
+    receipt.contents = Some(bytes);
+    drop(file);
+    deps.verify(Some(false))?;
+
     Ok(entries)
 }
 
