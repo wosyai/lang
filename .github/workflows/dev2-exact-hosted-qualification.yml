@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 4f4f63b5c0c0413da9c49632afa318d0a2a43ce8
+          ref: 82d2b80f16ca52916952460deed96424a813aaf4
           path: exact
           persist-credentials: false
       - name: Verify source and hosted runner
@@ -90,12 +90,12 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 4f4f63b5c0c0413da9c49632afa318d0a2a43ce8
+          ref: 82d2b80f16ca52916952460deed96424a813aaf4
           path: exact
           persist-credentials: false
       - name: Build and qualify exact macOS arm64
         shell: bash
         env:
-          WOSY_TEST_SHA: 4f4f63b5c0c0413da9c49632afa318d0a2a43ce8
+          WOSY_TEST_SHA: 82d2b80f16ca52916952460deed96424a813aaf4
           WOSY_TEST_CASE: darwin-git
         run: bash "$GITHUB_WORKSPACE/recipe/.github/dev2-oneoff/macos.sh"

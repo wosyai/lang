@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Expected GitHub-hosted Windows x64' }
-$exact = '4f4f63b5c0c0413da9c49632afa318d0a2a43ce8'
+$exact = '82d2b80f16ca52916952460deed96424a813aaf4'
 Set-Location (Join-Path $env:GITHUB_WORKSPACE 'exact')
 Write-Host "BEGIN $Phase source=$exact on GitHub-hosted Windows x64"
 if ((git rev-parse HEAD) -cne $exact -or (git status --porcelain --untracked-files=all)) { throw 'Git checkout differs from exact source' }
@@ -350,6 +350,11 @@ switch ($Phase) {
         Copy-Item -LiteralPath $recipePatch -Destination (Join-Path $consumer 'patches') -Recurse
         Run-Native $wosy @('dep','sync')
         $policy = Join-Path $consumer 'deps/std/src/integer_modes.w'
+        $patchedHash = (Get-FileHash -LiteralPath $policy -Algorithm SHA256).Hash
+        Run-Native $wosy @('dep','sync')
+        if ((Get-FileHash -LiteralPath $policy -Algorithm SHA256).Hash -cne $patchedHash -or (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash -cne $lockHash) {
+            throw 'Repeated patched sync did not preserve the selected policy and immutable lock'
+        }
         if (![IO.File]::ReadAllText($policy).Contains('core.add_wrapping<u8>(core.add_wrapping<u8>(left, right), 1)')) { throw 'Windows did not replay the project-owned policy patch' }
         [IO.File]::WriteAllText((Join-Path $consumer 'src/main.w'), "%%start`nu8 a = 1 +@ 10;`nif (a != 12) { core.system_panic(); };`n%%end`n")
         foreach ($profile in 'dev','wasm') {
