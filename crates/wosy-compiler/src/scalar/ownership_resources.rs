@@ -11,6 +11,7 @@ pub(super) struct Holder(pub(super) usize);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReleasePolicy {
     Individual,
+    IndividualAndRegion,
     Region { transferable: bool },
 }
 
@@ -107,8 +108,8 @@ fn step(
                 return Err(V::ExplicitReleaseNotOwned);
             }
             if !matches!((effect, policy),
-                (E::ExplicitRelease(_), ReleasePolicy::Individual)
-                | (E::ReleaseRegion(_), ReleasePolicy::Region { .. }))
+                (E::ExplicitRelease(_), ReleasePolicy::Individual | ReleasePolicy::IndividualAndRegion)
+                | (E::ReleaseRegion(_), ReleasePolicy::Region { .. } | ReleasePolicy::IndividualAndRegion))
             {
                 return Err(V::WrongReleasePolicy);
             }
@@ -124,7 +125,7 @@ fn step(
             S::Transferred
         }
         E::EndScope(holder) if state == S::Owned(holder) => match policy {
-            ReleasePolicy::Individual => return Ok((S::Discharged, Some(holder))),
+            ReleasePolicy::Individual | ReleasePolicy::IndividualAndRegion => return Ok((S::Discharged, Some(holder))),
             ReleasePolicy::Region { .. } => return Err(V::UndischargedRegion),
         },
         E::EndScope(_) => state,
@@ -172,7 +173,7 @@ pub(super) fn validate(flow: &ResourceFlow) -> Obligations {
     for &point in &flow.normal_exits {
         if facts.at[point.0].iter().any(|state| matches!(state, State::Owned(_))) {
             let issue = match flow.policy {
-                ReleasePolicy::Individual => Violation::UndischargedOwner,
+                ReleasePolicy::Individual | ReleasePolicy::IndividualAndRegion => Violation::UndischargedOwner,
                 ReleasePolicy::Region { .. } => Violation::UndischargedRegion,
             };
             facts.exit_issues.insert((point, issue));
@@ -238,6 +239,29 @@ mod tests {
         assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
         assert!(result.release.is_empty());
         assert_eq!(result.at[3], BTreeSet::from([State::Unmaterialized, State::Transferred]));
+    }
+
+    #[test]
+    fn allocator_with_both_selectors_can_use_either_release_route() {
+        let flow = ResourceFlow {
+            points: 4,
+            entry: Point(0),
+            entry_state: State::Unmaterialized,
+            policy: ReleasePolicy::IndividualAndRegion,
+            normal_exits: vec![Point(3)],
+            edges: vec![
+                edge(0, 1, vec![Effect::Materialize(Holder(0))]),
+                edge(1, 2, vec![Effect::ReleaseRegion(Holder(0))]),
+                edge(1, 3, vec![Effect::EndScope(Holder(0))]),
+                edge(2, 3, vec![Effect::EndScope(Holder(0))]),
+            ],
+        };
+        let result = validate(&flow);
+        assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
+        assert_eq!(result.at[3], BTreeSet::from([State::Discharged]));
+        assert_eq!(result.release, BTreeSet::from([ScopedRelease {
+            edge: 2, action: 0, holder: Holder(0),
+        }]));
     }
 
     #[test]
