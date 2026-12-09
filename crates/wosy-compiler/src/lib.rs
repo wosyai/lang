@@ -30,9 +30,9 @@ pub use scalar::{
     ScalarSourceDeclarations, ScalarStruct, ScalarStructField, ScalarStructFieldId, ScalarStructId,
     ScalarStructLiteral, ScalarStructLiteralField, ScalarTargetLayout, ScalarType,
     ResolvedCallTarget, ScalarValidation, SemanticAssignment, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId,
-    SemanticBodyRead, SemanticBodySnapshot, SemanticControl, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticLookup, SemanticMemberReads,
+    SemanticBodyRead, SemanticBodySnapshot, SemanticConstant, SemanticControl, SemanticEffect, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticLookup, SemanticMemberReads,
     SemanticModuleId, SemanticOccurrence, SemanticOccurrenceId, SemanticOccurrenceRole, SemanticNode, SemanticOperand, SemanticOperandRole, SemanticOperation, SemanticPrimitive, SemanticQuery,
-    SemanticRead, SemanticType, UnaryOperator,
+    SemanticRead, SemanticSymbolId, SemanticSymbolKind, SemanticType, UnaryOperator,
 };
 
 mod llvm;

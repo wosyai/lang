@@ -7786,6 +7786,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) blocks: Vec<BlockRegion>,
     pub(super) edges: HashMap<(OccurrenceParent, OccurrenceEdge), OccurrenceNode>,
     pub(super) checked_types: CheckedOccurrenceTypes,
+    pub(super) constants: HashMap<OccurrenceOrdinal, SemanticConstant>,
     callable_providers: HashMap<OccurrenceOrdinal, callable_provenance::CallableProvider>,
     pub(super) literal_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
@@ -7817,6 +7818,7 @@ impl OccurrenceStructure {
             blocks: vec![BlockRegion::new(span, Vec::new())],
             edges: HashMap::new(),
             checked_types: CheckedOccurrenceTypes::default(),
+            constants: HashMap::new(),
             callable_providers: HashMap::new(),
             literal_fields: HashMap::new(),
             value_fields: HashMap::new(),
@@ -8695,6 +8697,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             parent,
             edge,
         );
+        if let Some(value) = SemanticConstant::from_expression(expression) {
+            self.structure.constants.insert(ordinal, value);
+        }
         if matches!(expression, ScalarExpression::Match { .. } | ScalarExpression::If { .. }) {
             if let Some(types) = self.occurrence_typing.take_tail_conditional_outputs(expression) {
                 assert!(self.structure.conditional_output_projections

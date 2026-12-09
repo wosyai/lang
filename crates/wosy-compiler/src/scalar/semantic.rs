@@ -108,6 +108,19 @@ pub enum SemanticType {
     RuntimeArray { element: Box<Self> },
 }
 
+/// A resolved nominal declaration, without its spelling location or revision.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct SemanticSymbolId {
+    pub module: SemanticModuleId,
+    pub kind: SemanticSymbolKind,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum SemanticSymbolKind {
+    Function, Value, External { binding: String },
+}
+
 /// Nominal identity of a unique ordinary function. An overload family is not
 /// identified with any of its specializations.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -181,6 +194,29 @@ impl SemanticOperation {
     }
 }
 
+/// Literal operands as values, without source spelling or diagnostic spans.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SemanticConstant {
+    Integer(BigInt),
+    FloatBits(u64),
+    Boolean(bool),
+    Char(char),
+    Utf8(Vec<u8>),
+}
+
+impl SemanticConstant {
+    pub(super) fn from_expression(expression: &ScalarExpression) -> Option<Self> {
+        Some(match expression {
+            ScalarExpression::Integer { value, .. } => Self::Integer(value.clone()),
+            ScalarExpression::Float { value, .. } => Self::FloatBits(value.to_bits()),
+            ScalarExpression::Boolean { value, .. } => Self::Boolean(*value),
+            ScalarExpression::Char { value, .. } => Self::Char(*value),
+            ScalarExpression::Utf8 { value, .. } => Self::Utf8(value.clone()),
+            _ => return None,
+        })
+    }
+}
+
 pub use reference::OccurrenceEdge as SemanticOperandRole;
 
 /// Nodes are relative to the queried body or initializer snapshot. They are
@@ -225,9 +261,63 @@ pub struct SemanticOccurrence<'a> {
     pub provenance: ByteSpan,
     pub role: SemanticOccurrenceRole,
     pub operation: SemanticOperation,
+    pub constant: Option<&'a SemanticConstant>,
     pub resolved_type: Option<&'a ScalarType>,
     pub call_target: Option<&'a ResolvedCallTarget>,
     pub initializer_call: Option<SemanticInitializationCall<'a>>,
+    pub symbol: Option<&'a SemanticSymbolId>,
+}
+
+/// Immediate effect of evaluating this operation. This is not transitive,
+/// is not an alias or liveness verdict, and does not authorize elimination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SemanticEffect {
+    Read, Write, ReadWrite,
+    FormRawAddress, FormCheckedAddress(ScalarReferenceMutability),
+    Allocate, Release, ReleaseRegion, Invalidate, Rebind,
+    Panic, ObserveArtifact, DeclareArtifact,
+    Invoke, InvocationRepeated,
+}
+
+impl SemanticOccurrence<'_> {
+    pub fn immediate_effect(&self) -> Option<SemanticEffect> {
+        use SemanticEffect as E;
+        use SemanticOperation as O;
+        let core = self.call_target.and_then(|target| match target {
+            ResolvedCallTarget::Core(op) => Some(*op),
+            _ => None,
+        }).or_else(|| self.initializer_call.as_ref().and_then(SemanticInitializationCall::core_operation));
+        if let Some(core) = core {
+            use CoreOperationId as C;
+            return match core {
+                C::Alloc => Some(E::Allocate),
+                C::Free => Some(E::Release),
+                C::FreeAll => Some(E::ReleaseRegion),
+                C::Invalidate => Some(E::Invalidate),
+                C::Rebind => Some(E::Rebind),
+                C::Load => Some(E::Read),
+                C::Store => Some(E::Write),
+                C::SystemPanic => Some(E::Panic),
+                C::ThisArtifactId => Some(E::ObserveArtifact),
+                C::DeclareArtifact => Some(E::DeclareArtifact),
+                C::ArrayLen | C::IntTrunc | C::IntExtend | C::UintToFloat | C::SintToFloat
+                | C::FloatToSintTrunc | C::FloatToUintTrunc | C::FloatTrunc | C::FloatExtend
+                | C::Bitcast | C::Offset | C::PointerCast | C::AddWrapping | C::SubWrapping
+                | C::MulWrapping | C::DivTrunc | C::Rem | C::FloatFloor | C::FloatCeil
+                | C::FloatRoundNearest | C::SizeOf | C::AlignOf | C::GlobalRegion => None,
+            };
+        }
+        match self.operation {
+            O::Assign(Some(_)) => Some(E::ReadWrite),
+            O::Assign(None) => Some(E::Write),
+            O::ReadName | O::ReadMember | O::LoadPlace | O::LoadIndexedPlace => Some(E::Read),
+            O::RawAddress => Some(E::FormRawAddress),
+            O::CheckedAddress(mutability) => Some(E::FormCheckedAddress(mutability)),
+            O::InvokeName | O::InvokePlace => Some(E::Invoke),
+            O::GenerateArray => Some(E::InvocationRepeated),
+            _ => None,
+        }
+    }
 }
 
 pub struct SemanticBodyRead<'a> {
@@ -240,6 +330,7 @@ pub struct SemanticBody<'a> {
     pub declaration: &'a ScalarFunction,
     pub provenance: &'a SourceIdentity,
     pub(super) prepared: &'a reference::FunctionCallSites,
+    symbols: &'a SemanticModuleIndex,
 }
 
 /// Identity of an individual occurrence from its first unequivocally known
@@ -308,6 +399,7 @@ pub struct SemanticInitialization<'a> {
     pub module: SemanticModuleId,
     region: &'a control::ModuleInitializationRegion,
     topology: &'a control::ModuleInitializationTopology,
+    symbols: &'a SemanticModuleIndex,
 }
 
 impl<'a> SemanticInitialization<'a> {
@@ -335,14 +427,22 @@ impl<'a> SemanticInitialization<'a> {
         self.topology.occurrences.iter().enumerate().map(|(ordinal, row)| {
             let key = reference::OccurrenceOrdinal(ordinal);
             let (role, resolved_type) = checked_occurrence_type(&self.topology.structure, row.role, key);
+            let call = self.topology.call_targets.get(&key).map(SemanticInitializationCall);
+            let symbol = call.as_ref().and_then(|call| match call.0 {
+                control::ModuleInitializationCallTarget::CallableField { .. } => None,
+                _ => call.declaration_provenance()
+                    .and_then(|origin| self.symbols.symbol(&origin.source, origin.range)),
+            });
             SemanticOccurrence {
                 ordinal,
                 provenance: row.span,
                 role,
                 operation: row.operation,
+                constant: self.topology.structure.constants.get(&key),
                 resolved_type,
                 call_target: None,
-                initializer_call: self.topology.call_targets.get(&key).map(SemanticInitializationCall),
+                initializer_call: call,
+                symbol,
             }
         })
     }
@@ -588,14 +688,29 @@ impl<'a> SemanticBody<'a> {
         body.occurrences.iter().enumerate().map(move |(i, row)| {
             let ordinal = reference::OccurrenceOrdinal(i);
             let (role, resolved_type) = checked_occurrence_type(&body.structure, row.role, ordinal);
+            use reference::PlainNameIdentity;
+            let target = targets.get(&ordinal).copied();
+            let symbol = match target {
+                Some(ResolvedCallTarget::ModuleCallable { source, declaration_span, .. }
+                    | ResolvedCallTarget::ExternCallable { source, declaration_span }) =>
+                    self.symbols.symbol(source, *declaration_span),
+                _ => match body.prepared_plain_name(ordinal) {
+                    Some(PlainNameIdentity::ModuleValue(origin)) =>
+                        self.symbols.symbol(&origin.source, origin.range),
+                    _ => body.prepared_qualified_callable(ordinal)
+                        .and_then(|origin| self.symbols.symbol(&origin.source, origin.range)),
+                },
+            };
             SemanticOccurrence {
                 ordinal: i,
                 provenance: row.span,
                 role,
                 operation: row.operation,
+                constant: body.structure.constants.get(&ordinal),
                 resolved_type,
-                call_target: targets.get(&ordinal).copied(),
+                call_target: target,
                 initializer_call: None,
+                symbol,
             }
         })
     }
@@ -604,6 +719,7 @@ impl<'a> SemanticBody<'a> {
 #[derive(Default)]
 pub(super) struct SemanticModuleIndex {
     rows: BTreeMap<SemanticModuleId, Option<usize>>,
+    symbols: HashMap<SourceSpan, Option<SemanticSymbolId>>,
 }
 
 impl SemanticModuleIndex {
@@ -614,11 +730,51 @@ impl SemanticModuleIndex {
                 .and_modify(|row| *row = None)
                 .or_insert(Some(ordinal));
         }
-        Self { rows }
+        let mut symbols = HashMap::new();
+        for module in &project.modules {
+            let id = SemanticModuleId::from(&module.source);
+            if !rows.get(&id).is_some_and(Option::is_some) {
+                continue;
+            }
+            let mut add = |span, name: &str, kind| {
+                symbols.entry(SourceSpan::new(module.source.clone(), span))
+                    .and_modify(|old| *old = None)
+                    .or_insert_with(|| Some(SemanticSymbolId { module: id.clone(), kind, name: name.to_owned() }));
+            };
+            for item in &module.items {
+                match item {
+                    ScalarItem::Function(f) => add(f.name_span, &f.name, SemanticSymbolKind::Function),
+                    ScalarItem::Binding(b) => {
+                        if b.receivers.is_empty() {
+                            add(b.name_span, &b.name, SemanticSymbolKind::Value);
+                        } else {
+                            for r in &b.receivers {
+                                add(r.name_span, &r.name, SemanticSymbolKind::Value);
+                            }
+                        }
+                    }
+                    ScalarItem::Extern(e) => {
+                        for f in &e.functions {
+                            add(f.name_span, &f.name, SemanticSymbolKind::External { binding: e.binding.clone() });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (name, (span, _)) in &module.inferred_storage {
+                add(*span, name, SemanticSymbolKind::Value);
+            }
+        }
+        Self { rows, symbols }
+    }
+
+    fn symbol(&self, source: &SourceIdentity, span: ByteSpan) -> Option<&SemanticSymbolId> {
+        self.symbols.get(&SourceSpan::new(source.clone(), span)).and_then(Option::as_ref)
+
     }
 
     pub(super) fn initialization<'a>(
-        &self, calls: &'a reference::ProjectCallSiteResults, module: &SemanticModuleId,
+        &'a self, calls: &'a reference::ProjectCallSiteResults, module: &SemanticModuleId,
     ) -> SemanticInitializationRead<'a> {
         let result = match self.rows.get(module) {
             None => SemanticLookup::Absent,
@@ -628,7 +784,7 @@ impl SemanticModuleIndex {
                     Some(region) => match &region.detail {
                         control::ModuleInitializationDetail::Occurrences(topology) =>
                             SemanticLookup::Found(SemanticInitialization {
-                                module: module.clone(), region, topology,
+                                module: module.clone(), region, topology, symbols: self,
                             }),
                         control::ModuleInitializationDetail::DispatchOnly => SemanticLookup::Unavailable,
                     },
@@ -660,7 +816,7 @@ impl SemanticModuleIndex {
     }
 
     pub(super) fn body<'a>(
-        &self, project: &'a ScalarProject, calls: &'a reference::ProjectCallSiteResults,
+        &'a self, project: &'a ScalarProject, calls: &'a reference::ProjectCallSiteResults,
         id: &SemanticBodyId,
     ) -> SemanticLookup<SemanticBody<'a>> {
         let module = match self.rows.get(&id.module) {
@@ -680,7 +836,7 @@ impl SemanticModuleIndex {
         let Some(prepared) = calls.function_body(module, item, None) else {
             return SemanticLookup::Unavailable;
         };
-        SemanticLookup::Found(SemanticBody { id: id.clone(), declaration, provenance: &source.source, prepared })
+        SemanticLookup::Found(SemanticBody { id: id.clone(), declaration, provenance: &source.source, prepared, symbols: self })
     }
 
     fn exact_source<'a>(
@@ -784,7 +940,9 @@ mod tests {
                 steps.as_slice() else { panic!("one final output: {steps:?}"); };
             assert!(rows.iter().any(|row| row.ordinal == *occurrence && row.call_target.is_some()));
             let call = rows.iter().find(|row| row.call_target.is_some()).unwrap();
+            assert_eq!(call.symbol.unwrap().name, "id");
             assert_eq!(call.operation, SemanticOperation::InvokeName);
+            assert_eq!(call.immediate_effect(), Some(SemanticEffect::Invoke));
             assert!(body.operand_graph().iter().any(|edge|
                 edge.parent == SemanticNode::Expression(call.ordinal)
                     && edge.role == SemanticOperandRole::CallArgument(0)
