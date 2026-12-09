@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ArtifactKey([u8; 32]);
+pub struct ArtifactKey(pub(crate) [u8; 32]);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactInputs {
@@ -121,7 +121,15 @@ impl VerifiedArtifact {
     }
 
     pub fn graph_node(&self) -> Result<Node, Error> {
-        let inputs = &self.manifest.inputs;
+        artifact_node(&self.manifest, &self.signer, &self.signature)
+    }
+}
+
+pub(crate) fn artifact_node(manifest: &Manifest, signer: &str, signature: &[u8]) -> Result<Node, Error> {
+        if manifest.inputs.key()? != manifest.key {
+            return Err(Error::Invalid("artifact manifest key disagrees with its inputs"));
+        }
+        let inputs = &manifest.inputs;
         let derived = [
             inputs.source, inputs.dependencies, inputs.partitioned_ir, inputs.comptime_values,
             inputs.build_inputs,
@@ -132,7 +140,6 @@ impl VerifiedArtifact {
                 slot: u32::try_from(slot).map_err(|_| Error::Invalid("artifact dependency index exceeds format"))?,
             })
         }).collect::<Result<Vec<_>, Error>>()?;
-        let data = serde_json::to_vec(&(&self.manifest, &self.signer, &self.signature))?;
-        Ok(Node::new(NodeKind::ArtifactManifest, data, edges)?.with_blobs(vec![self.manifest.binary]))
-    }
+        let data = serde_json::to_vec(&(manifest, signer, signature))?;
+        Ok(Node::new(NodeKind::ArtifactManifest, data, edges)?.with_blobs(vec![manifest.binary]))
 }
