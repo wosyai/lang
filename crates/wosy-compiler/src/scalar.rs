@@ -3048,9 +3048,17 @@ fn typecheck_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
     typecheck_scalar_project_with_occurrences(project).0
 }
 
+#[cfg(test)]
 fn typecheck_scalar_project_with_occurrences(
     project: ScalarProject,
 ) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
+    let (validated, occurrences, _) = typecheck_project_and_proofs(project, &[]);
+    (validated, occurrences)
+}
+
+fn typecheck_project_and_proofs(
+    project: ScalarProject, proof_declarations: &[ProofDeclaration],
+) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>, Vec<TypedProofForBinding>) {
     let mut project = project;
     let mut diagnostics = Vec::new();
     for module in &mut project.modules {
@@ -3552,6 +3560,15 @@ fn typecheck_scalar_project_with_occurrences(
     }
     drop(module_items);
     drop(modules);
+    let typed_proofs = if diagnostics.is_empty() {
+        match proof::resolve_headers(&project, proof_declarations, &resolution_declarations, &overloads) {
+            Ok(typed) => typed,
+            Err(errors) => {
+                diagnostics.extend(errors);
+                Vec::new()
+            }
+        }
+    } else { Vec::new() };
     let occurrence_typing = if diagnostics.is_empty() {
         record_project_overload_selections(&mut project, &overloads);
         project
@@ -3576,6 +3593,7 @@ fn typecheck_scalar_project_with_occurrences(
             diagnostics,
         },
         occurrence_typing,
+        typed_proofs,
     )
 }
 
@@ -4311,7 +4329,7 @@ mod static_calls;
 mod semantic;
 mod proof;
 pub mod proof_kernel;
-pub use proof::{ProofDeclaration, ProofForBinding, ProofFormattedNode, ProofQuantifier, ProofSyntaxArm, ProofSyntaxOperation, ProofSyntaxStep, TypedProofForBinding};
+pub use proof::{PreparedProofTermType, PreparedProofUse, ProofDeclaration, ProofForBinding, ProofFormattedNode, ProofLogicalBinding, ProofQuantifier, ProofSyntaxArm, ProofSyntaxOperation, ProofSyntaxStep, ProofTypedForm, ProofTypedNode, TypedProofForBinding};
 pub use semantic::{
     SemanticAssignment, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId, SemanticBodyRead, SemanticBodySnapshot, SemanticCapture, SemanticCaptureFact, SemanticClosure, SemanticClosureIdentity, SemanticClosureSite, SemanticClosureSnapshot, SemanticConstant, SemanticControl, SemanticEffect, SemanticExecutionAddress, SemanticLexicalRoot, SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind, SemanticVariant, SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticInitializationSnapshot, SemanticExternLink, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget, SemanticLocalSlot, SemanticLookup, SemanticStorage, SemanticStorageFact, SemanticStorageIdentity, SemanticFact, SemanticQuerySession, SemanticReads, SemanticModuleId,
     SemanticOccurrence, SemanticOccurrenceId, SemanticOccurrenceRole, SemanticNode, SemanticOperand, SemanticOperandRole, SemanticOperation, SemanticPrimitive, SemanticProjection, SemanticQuery, SemanticRead, SemanticRevision, SemanticReceipt, SEMANTIC_QUERY_CONTRACT,

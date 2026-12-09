@@ -1,0 +1,473 @@
+//! Proof expressions reuse the ordinary frontend type rules. Check-only
+//! constructs get typed local definitions during inference, but these
+//! definitions do not enter executable IR or stand for any logical fact.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use rowan::{GreenNodeBuilder, Language, NodeOrToken};
+use wosy_syntax::WosyLanguage;
+
+use super::*;
+use super::super::{
+    derive_expression, derive_type, expect_module_type, expression_type_in_module_expected,
+    is_integer_type, validate_module_type, BinaryOperator, ScalarAssignmentOwners, ScalarDeclarationEnvironment, ScalarExpression,
+    ScalarInferenceBuilder, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, span_of,
+};
+use super::super::inference::PreparationOccurrenceTyping;
+use super::super::resolution::{resolve_expression_types_project, resolve_type_in_project};
+
+type Scope = BTreeMap<String, ScalarType>;
+type ProofNamespace = HashMap<(SourceIdentity, String), Vec<ScalarType>>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedProofUse {
+    pub span: ByteSpan,
+    pub declaration_source: SourceIdentity,
+    pub proof_name: String,
+    pub arguments: Vec<ByteSpan>,
+}
+
+/// Typed operation recorded for a term. Indices of nested nodes are local to
+/// the current proof snapshot; spans are diagnostics, not reuse keys.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedProofTermType {
+    pub span: ByteSpan,
+    pub ty: ScalarType,
+    pub graph: ProofTypedNode,
+    pub logical_bindings: BTreeMap<String, ProofLogicalBinding>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProofLogicalBinding {
+    Entry { expression: usize },
+    Existential {
+        name: String,
+        ty: ScalarType,
+        domain: Option<usize>,
+        predicate: usize,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProofTypedNode {
+    pub span: ByteSpan,
+    pub ty: Option<ScalarType>,
+    pub form: ProofTypedForm,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProofTypedForm {
+    Constant(SemanticConstant),
+    Read(String),
+    Logical(ProofLogicalBinding),
+    Apply { operation: SemanticOperation, operands: Vec<ProofTypedNode> },
+    Core { operation: CoreOperationId, type_arguments: Vec<ScalarType>, operands: Vec<ProofTypedNode> },
+    /// Structured ordinary language expression retained, not approximated
+    /// as a fresh value. Its transfer must use the Prepared semantics.
+    Structured(ScalarExpression),
+}
+
+fn form_for(
+    expression: &ScalarExpression,
+    occurrence: &mut PreparationOccurrenceTyping,
+    special: &HashMap<String, ProofLogicalBinding>,
+    base: u32,
+) -> ProofTypedNode {
+    let ty = occurrence.take_expression_type(expression);
+    let span = shifted(span_of(expression), base);
+    let form = if let Some(constant) = SemanticConstant::from_expression(expression) {
+        ProofTypedForm::Constant(constant)
+    } else {
+        match expression {
+            ScalarExpression::Name { name, .. } => {
+                special.get(name).map(|term| ProofTypedForm::Logical(term.clone()))
+                    .unwrap_or_else(|| ProofTypedForm::Read(name.clone()))
+            }
+            ScalarExpression::Unary { operand, .. } => ProofTypedForm::Apply {
+                operation: SemanticOperation::expression(expression),
+                operands: vec![form_for(operand, occurrence, special, base)],
+            },
+            ScalarExpression::Binary { left, right, .. } => ProofTypedForm::Apply {
+                operation: SemanticOperation::expression(expression),
+                operands: [left, right].into_iter().map(|child| form_for(child, occurrence, special, base)).collect(),
+            },
+            ScalarExpression::Call { receiver: Some(receiver), name, type_arguments, arguments, .. } if receiver == "core" => {
+                if let Some(operation) = CoreOperationId::from_name(name) {
+                    ProofTypedForm::Core {
+                        operation,
+                        type_arguments: type_arguments.iter().map(|argument| argument.ty.clone()).collect(),
+                        operands: arguments.iter().map(|child| form_for(child, occurrence, special, base)).collect(),
+                    }
+                } else {
+                    ProofTypedForm::Structured(expression.clone())
+                }
+            }
+            _ => ProofTypedForm::Structured(expression.clone()),
+        }
+    };
+    ProofTypedNode { span, ty, form }
+}
+
+struct Checker<'p> {
+    module: usize,
+    modules: &'p [ScalarModuleTyping<'p>],
+    declarations: &'p ScalarDeclarationEnvironment,
+    overloads: ScalarTypingView<'p>,
+    proof_signatures: &'p ProofNamespace,
+    owners: ScalarAssignmentOwners,
+    diagnostics: Vec<Diagnostic>,
+    terms: Vec<PreparedProofTermType>,
+    uses: Vec<PreparedProofUse>,
+}
+
+pub(super) fn check(
+    project: &ScalarProject,
+    proofs: &[ProofDeclaration],
+    bindings: &mut [TypedProofForBinding],
+    declarations: &ScalarDeclarationEnvironment,
+    overloads: &ScalarOverloadEnvironment,
+) -> Vec<Diagnostic> {
+    if proofs.is_empty() {
+        return Vec::new();
+    }
+    let modules: Vec<_> = project.modules.iter().map(|module| ScalarModuleTyping {
+        source: &module.source,
+        members: &module.members,
+        inferred_storage: &module.inferred_storage,
+        namespace_bindings: &module.namespace_bindings,
+        structs: &module.structs,
+        enums: &module.enums,
+        target_layout: module.target_layout,
+    }).collect();
+    let proof_signatures: ProofNamespace = proofs.iter().zip(bindings.iter())
+        .map(|(proof, binding)| ((proof.source.clone(), proof.name.clone()), binding.inputs.clone()))
+        .collect();
+    let mut diagnostics = Vec::new();
+    for (proof, binding) in proofs.iter().zip(bindings) {
+        let Some((module, owner)) = project.modules.iter().enumerate().find(|(_, module)| module.source == proof.source)
+        else { continue };
+        let mut check = Checker {
+            module,
+            modules: &modules,
+            declarations,
+            overloads: overloads.typing(module),
+            proof_signatures: &proof_signatures,
+            owners: ScalarAssignmentOwners::new(&[]),
+            diagnostics: Vec::new(),
+            terms: Vec::new(),
+            uses: Vec::new(),
+        };
+        let mut entry = module_scope(owner);
+        entry.extend(proof.inputs.iter().cloned().zip(binding.inputs.iter().cloned()));
+        let mut exit = entry.clone();
+        exit.extend(proof.outputs.iter().cloned().zip(binding.outputs.iter().cloned()));
+        if let Some(condition) = &proof.where_condition {
+            check.expression(condition, &entry, &entry, Some(&ScalarType::Bool));
+        }
+        for measure in &proof.decreases {
+            let ty = check.expression(measure, &entry, &entry, None);
+            if !is_integer_type(&ty) && !matches!(ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Error) {
+                check.reject(measure.span(), "proof decrease measure must be numeric");
+            }
+        }
+        for variable in &proof.quantified {
+            let ty = check.binding_type(&variable.syntax_type.syntax(), variable.syntax_type.span().start);
+            entry.insert(variable.name.clone(), ty.clone());
+            exit.insert(variable.name.clone(), ty.clone());
+            binding.quantified.push(ty);
+            if let Some(condition) = &variable.where_condition {
+                check.expression(condition, &exit, &entry, Some(&ScalarType::Bool));
+            }
+        }
+        check.expression(&proof.conclusion, &exit, &entry, Some(&ScalarType::Bool));
+        let witness_type = existential_type(&proof.conclusion, &mut check);
+        check.steps(&proof.steps, &exit, &entry, witness_type.as_ref());
+        binding.terms = check.terms;
+        binding.uses = check.uses;
+        diagnostics.extend(check.diagnostics);
+    }
+    diagnostics
+}
+
+fn existential_type(goal: &ProofFormattedNode, checker: &mut Checker<'_>) -> Option<ScalarType> {
+    let mut node = goal.syntax();
+    loop {
+        match node.kind() {
+            SyntaxKind::ProofExists => {
+                return Some(checker.binding_type(&child(&node, SyntaxKind::TypeSpec), goal.span().start));
+            }
+            SyntaxKind::Expression | SyntaxKind::Primary | SyntaxKind::Parenthesized | SyntaxKind::Unary => {
+                if node.children_with_tokens().any(|item| item.kind() == SyntaxKind::Operator) {
+                    return None;
+                }
+                let next = node.children().next()?;
+                node = next;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn module_scope(module: &ScalarModule) -> Scope {
+    let mut scope = module.members.clone();
+    scope.extend(module.inferred_storage.iter().map(|(name, (_, ty))| (name.clone(), ty.clone())));
+    for item in &module.items {
+        match item {
+            ScalarItem::Function(function) => {
+                scope.insert(function.name.clone(), function.signature.clone());
+            }
+            ScalarItem::Binding(binding) => scope.extend(binding.receivers.iter()
+                .map(|receiver| (receiver.name.clone(), receiver.ty.clone()))),
+            _ => {}
+        }
+    }
+    scope
+}
+
+fn shifted(span: ByteSpan, base: u32) -> ByteSpan {
+    ByteSpan::new(span.start + base, span.end + base)
+}
+
+fn shift_diagnostics(diagnostics: &mut [Diagnostic], source: &SourceIdentity, by: u32) {
+    for diagnostic in diagnostics {
+        for label in &mut diagnostic.labels {
+            if &label.span.source == source {
+                label.span.range = shifted(label.span.range, by);
+            }
+        }
+    }
+}
+
+impl Checker<'_> {
+    fn reject(&mut self, span: ByteSpan, message: &str) {
+        self.diagnostics.push(diagnostic(self.modules[self.module].source, span, message.into()));
+    }
+
+    fn binding_type(&mut self, node: &CstNode, base: u32) -> ScalarType {
+        let ty = resolve_type_in_project(&derive_type(node), self.declarations, self.module);
+        let start = self.diagnostics.len();
+        let module = &self.modules[self.module];
+        validate_module_type(module.source, &ty, byte_span(node), &mut self.diagnostics);
+        shift_diagnostics(&mut self.diagnostics[start..], module.source, base);
+        ty
+    }
+
+    fn expression(
+        &mut self, term: &ProofFormattedNode, scope: &Scope, entry: &Scope, expected: Option<&ScalarType>,
+    ) -> ScalarType {
+        self.expression_cursor(&term.syntax(), term.span().start, scope, entry, expected)
+    }
+
+    fn expression_cursor(
+        &mut self, cursor: &CstNode, base: u32, scope: &Scope, entry: &Scope, expected: Option<&ScalarType>,
+    ) -> ScalarType {
+        self.infer_expression(cursor, base, scope, entry, expected).0
+    }
+
+    fn infer_expression(
+        &mut self, cursor: &CstNode, base: u32, scope: &Scope, entry: &Scope, expected: Option<&ScalarType>,
+    ) -> (ScalarType, Option<ScalarType>) {
+        let mut scope = scope.clone();
+        let mut green = GreenNodeBuilder::new();
+        let mut special = HashMap::new();
+        self.project_for_typing(cursor, base, &mut scope, entry, &mut green, &mut special);
+        let projected = CstNode::new_root(green.finish());
+        let mut expression = derive_expression(&projected);
+        resolve_expression_types_project(&mut expression, self.declarations, self.module, &[]);
+        let module = &self.modules[self.module];
+        let mut local_diagnostics = Vec::new();
+        let mut inferred = ScalarInferenceBuilder::for_validation(&self.owners);
+        let names: BTreeSet<_> = scope.keys().cloned().collect();
+        let folded: BTreeMap<_, _> = scope.keys()
+            .map(|key| (key.to_ascii_lowercase(), (key.clone(), ByteSpan::new(0, 0))))
+            .collect();
+        let ty = expression_type_in_module_expected(
+            &expression, expected, &scope, &names, &folded, module,
+            self.modules, &mut local_diagnostics, false, &self.overloads, &mut inferred,
+        );
+        if let Some(expected) = expected {
+            expect_module_type(module, expected, &ty, byte_span(&projected), &mut local_diagnostics);
+        }
+        shift_diagnostics(&mut local_diagnostics, module.source, base + byte_span(cursor).start);
+        self.diagnostics.extend(local_diagnostics);
+        let (_, mut checked) = inferred.finish();
+        let mut graph = form_for(&expression, &mut checked, &special, base + byte_span(cursor).start);
+        graph.ty = Some(ty.clone());
+        let operand = match &graph.form {
+            ProofTypedForm::Apply { operation: SemanticOperation::Binary(BinaryOperator::Equal), operands } => {
+                operands.iter().find_map(|child| child.ty.clone())
+            }
+            _ => None,
+        };
+        self.terms.push(PreparedProofTermType {
+            span: shifted(byte_span(cursor), base), ty: ty.clone(), graph,
+            logical_bindings: special.into_iter().collect(),
+        });
+        (ty, operand)
+    }
+
+    fn project_for_typing(
+        &mut self, node: &CstNode, base: u32, scope: &mut Scope, entry: &Scope,
+        builder: &mut GreenNodeBuilder<'_>, special: &mut HashMap<String, ProofLogicalBinding>,
+    ) {
+        if let Some((ty, logical)) = self.special_type(node, base, scope, entry) {
+            // These are internal type-only names impossible in authored Wosy.
+            // Keeping length preserves offsets of ordinary neighboring terms.
+            let bytes: u32 = node.text_range().len().into();
+            let name = format!("\0{:0width$}", special.len(), width = (bytes as usize).saturating_sub(1));
+            special.insert(name.clone(), logical);
+            scope.insert(name.clone(), ty);
+            builder.token(WosyLanguage::kind_to_raw(SyntaxKind::Identifier), &name);
+            return;
+        }
+        builder.start_node(WosyLanguage::kind_to_raw(node.kind()));
+        for element in node.children_with_tokens() {
+            match element {
+                NodeOrToken::Node(child) => self.project_for_typing(&child, base, scope, entry, builder, special),
+                NodeOrToken::Token(token) => builder.token(WosyLanguage::kind_to_raw(token.kind()), token.text()),
+            }
+        }
+        builder.finish_node();
+    }
+
+    fn special_type(
+        &mut self, node: &CstNode, base: u32, scope: &Scope, entry: &Scope,
+    ) -> Option<(ScalarType, ProofLogicalBinding)> {
+        if node.kind() == SyntaxKind::ProofExists {
+            let name = names(node).next().expect("existential binding");
+            let ty = self.binding_type(&child(node, SyntaxKind::TypeSpec), base);
+            let mut local = scope.clone();
+            let mut local_entry = entry.clone();
+            local.insert(name.clone(), ty.clone());
+            local_entry.insert(name.clone(), ty.clone());
+            let mut expressions: Vec<_> = node.children().filter(|child| child.kind() == SyntaxKind::Expression)
+                .map(|expression| {
+                    self.expression_cursor(&expression, base, &local, &local_entry, Some(&ScalarType::Bool));
+                    self.terms.len() - 1
+                }).collect();
+            let predicate = expressions.pop().expect("existential predicate");
+            return Some((ScalarType::Bool, ProofLogicalBinding::Existential {
+                name, ty, domain: expressions.pop(), predicate,
+            }));
+        }
+        if node.kind() == SyntaxKind::Call {
+            let callee = child(node, SyntaxKind::QualifiedCall);
+            if names(&callee).eq(["core", "old"]) {
+                let span = shifted(byte_span(node), base);
+                let arguments: Vec<_> = node.children().filter(|child| child.kind() == SyntaxKind::Expression).collect();
+                let generic = node.children().any(|child| child.kind() == SyntaxKind::GenericTypeArguments);
+                if let ([argument], false) = (&arguments[..], generic) {
+                    let ty = self.expression_cursor(argument, base, entry, entry, None);
+                    return Some((ty, ProofLogicalBinding::Entry { expression: self.terms.len() - 1 }));
+                }
+                self.reject(span, "core.old expects exactly one entry-state expression");
+                // This declaration is rejected; no graph will be published.
+                return Some((ScalarType::Error, ProofLogicalBinding::Entry { expression: self.terms.len() }));
+            }
+        }
+        None
+    }
+
+    fn proof_use(&mut self, invocation: &ProofFormattedNode, scope: &Scope, entry: &Scope) {
+        let root = invocation.syntax();
+        let call = root.descendants().find(|node| node.kind() == SyntaxKind::Call)
+            .expect("core.use retains a named proof call");
+        let callee = child(&call, SyntaxKind::QualifiedCall);
+        let path: Vec<_> = names(&callee).collect();
+        let current = &self.modules[self.module];
+        let found = match path.as_slice() {
+            [name] => Some((current.source.clone(), name.clone())),
+            [namespace, name] if !super::super::is_module_private_name(name) => {
+                current.namespace_bindings.iter().find(|binding| &binding.binding == namespace)
+                    .map(|binding| (binding.target.clone(), name.clone()))
+            }
+            _ => None,
+        };
+        let Some((source, proof_name)) = found else {
+            self.reject(invocation.span(), "cannot resolve proof name in core.use");
+            return;
+        };
+        let Some(parameters) = self.proof_signatures.get(&(source.clone(), proof_name.clone())) else {
+            self.reject(invocation.span(), "core.use needs a declared proof");
+            return;
+        };
+        let args: Vec<_> = call.children().filter(|node| node.kind() == SyntaxKind::Expression).collect();
+        let generic = call.children().any(|node| node.kind() == SyntaxKind::GenericTypeArguments);
+        if args.len() != parameters.len() || generic {
+            self.reject(invocation.span(), "core.use arguments must match the proof's input positions");
+            return;
+        }
+        let parameters = parameters.clone();
+        for (arg, ty) in args.iter().zip(&parameters) {
+            self.expression_cursor(arg, invocation.span().start, scope, entry, Some(ty));
+        }
+        self.uses.push(PreparedProofUse {
+            span: invocation.span(), declaration_source: source, proof_name,
+            arguments: args.iter().map(|node| shifted(byte_span(node), invocation.span().start)).collect(),
+        });
+    }
+
+    fn steps(
+        &mut self, body: &[ProofSyntaxStep], scope: &Scope, entry: &Scope, witness_type: Option<&ScalarType>,
+    ) {
+        for step in body {
+            match &step.operation {
+                ProofSyntaxOperation::Show(proposition) => {
+                    self.expression(proposition, scope, entry, Some(&ScalarType::Bool));
+                }
+                ProofSyntaxOperation::Witness(value) => {
+                    self.expression(value, scope, entry, witness_type);
+                }
+                ProofSyntaxOperation::Rewrite { equality, context, .. } => {
+                    let (ty, operand) = self.infer_expression(
+                        &equality.syntax(), equality.span().start, scope, entry, Some(&ScalarType::Bool),
+                    );
+                    if let Some(hole_type) = operand {
+                        let mut local = scope.clone();
+                        local.insert("_".into(), hole_type);
+                        self.expression(context, &local, entry, Some(&ScalarType::Bool));
+                    } else if ty != ScalarType::Error {
+                        self.reject(equality.span(), "core.rewrite requires an equality of typed terms");
+                    }
+                }
+                ProofSyntaxOperation::If { condition, then_steps, else_steps } => {
+                    self.expression(condition, scope, entry, Some(&ScalarType::Bool));
+                    self.steps(then_steps, scope, entry, witness_type);
+                    self.steps(else_steps, scope, entry, witness_type);
+                }
+                ProofSyntaxOperation::Match { scrutinee, arms } => {
+                    let actual = self.expression(scrutinee, scope, entry, None);
+                    let ScalarType::Enum(id) = actual else {
+                        if actual != ScalarType::Error {
+                            self.reject(scrutinee.span(), "a proof match scrutinee must be an enum");
+                        }
+                        continue;
+                    };
+                    let variants = self.modules.iter().find_map(|module| {
+                        module.enums.iter().find(|decl| decl.id == id).map(|decl| decl.variants.clone())
+                    }).unwrap_or_default();
+                    let mut seen = BTreeSet::new();
+                    for arm in arms {
+                        let Some(variant) = variants.iter().find(|variant| variant.name == arm.variant) else {
+                            self.reject(arm.span, "unknown variant in proof match");
+                            continue;
+                        };
+                        if !seen.insert(arm.variant.as_str()) {
+                            self.reject(arm.span, "duplicate variant in proof match");
+                        }
+                        if variant.payload.len() != arm.parameters.len() {
+                            self.reject(arm.span, "proof match bindings must match the variant's payload arity");
+                            continue;
+                        }
+                        let mut local = scope.clone();
+                        local.extend(arm.parameters.iter().cloned().zip(variant.payload.iter().cloned()));
+                        self.steps(&arm.steps, &local, entry, witness_type);
+                    }
+                    if seen.len() != variants.len() {
+                        self.reject(scrutinee.span(), "proof match must cover each variant");
+                    }
+                }
+                ProofSyntaxOperation::Use(invocation) => self.proof_use(invocation, scope, entry),
+            }
+        }
+    }
+}

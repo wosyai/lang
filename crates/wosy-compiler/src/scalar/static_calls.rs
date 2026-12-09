@@ -267,19 +267,13 @@ impl PreparedScalarProject {
         project: ScalarProject,
         proof_declarations: Vec<ProofDeclaration>,
     ) -> Result<Self, ScalarProjectPreparationRejection> {
-        let (validation, occurrence_typing) = typecheck_scalar_project_with_occurrences(project);
+        let (validation, occurrence_typing, typed_proof_bindings) = typecheck_project_and_proofs(project, &proof_declarations);
         if !validation.diagnostics.is_empty() {
             return Err(ScalarProjectPreparationRejection::extraction_or_typing(
                 validation,
             ));
         }
         let project = validation.project;
-        let typed_proof_bindings = match proof::resolve_headers(&project, &proof_declarations) {
-            Ok(bindings) => bindings,
-            Err(diagnostics) => return Err(ScalarProjectPreparationRejection::extraction_or_typing(
-                ScalarProjectValidation { project, diagnostics }
-            )),
-        };
         let calls = reference::resolve_project_call_sites_with_occurrences(
             &project.modules,
             occurrence_typing,

@@ -1164,7 +1164,7 @@ fn resolve_block_types_project(
     }
 }
 
-fn resolve_expression_types_project(
+pub(super) fn resolve_expression_types_project(
     expression: &mut ScalarExpression,
     declarations: &ScalarDeclarationEnvironment,
     current_module: usize,
@@ -1222,7 +1222,7 @@ fn resolve_expression_types_project(
     }
 }
 
-fn resolve_type_in_project(
+pub(super) fn resolve_type_in_project(
     ty: &ScalarType,
     declarations: &ScalarDeclarationEnvironment,
     current_module: usize,

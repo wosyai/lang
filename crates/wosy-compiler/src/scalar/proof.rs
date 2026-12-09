@@ -1,4 +1,6 @@
 // Proofs are analysis-only; a declaration is never an executable item or an initializer.
+mod typing;
+pub use typing::{PreparedProofTermType, PreparedProofUse, ProofLogicalBinding, ProofTypedForm, ProofTypedNode};
 use std::collections::HashSet;
 use rowan::{GreenNode, NodeOrToken};
 use super::{ScalarItem, ScalarModule, ScalarProject, ScalarType, Diagnostic, DiagnosticLabel,
@@ -149,7 +151,8 @@ fn lower_steps(source: &SourceIdentity, node: &CstNode) -> Result<Vec<ProofSynta
                     }
                     (Some("rewrite"), Some(eq), Some(context), true) => {
                         let mut holes = context.descendants_with_tokens().filter_map(NodeOrToken::into_token)
-                            .filter(|token| token.kind() == SyntaxKind::Identifier && token.text() == "_");
+                            .filter(|token| token.kind() == SyntaxKind::Identifier && token.text() == "_")
+                            .filter(|token| token.parent().is_some_and(|node| node.kind() == SyntaxKind::Primary));
                         let hole = holes.next().filter(|_| holes.next().is_none()).ok_or_else(|| {
                             diagnostic(source, byte_span(context), "proof rewrite context must contain exactly one hole".into())
                         })?;
@@ -249,6 +252,9 @@ pub struct TypedProofForBinding {
     pub member: String,
     pub inputs: Vec<ScalarType>,
     pub outputs: Vec<ScalarType>,
+    pub quantified: Vec<ScalarType>,
+    pub terms: Vec<PreparedProofTermType>,
+    pub uses: Vec<PreparedProofUse>,
 }
 
 fn signature<'a>(
@@ -298,6 +304,8 @@ fn diagnostic(source: &SourceIdentity, span: ByteSpan, message: String) -> Diagn
 pub(super) fn resolve_headers(
     project: &ScalarProject,
     proofs: &[ProofDeclaration],
+    environment: &super::ScalarDeclarationEnvironment,
+    overloads: &super::ScalarOverloadEnvironment,
 ) -> Result<Vec<TypedProofForBinding>, Vec<Diagnostic>> {
     let mut seen_proofs = HashSet::new();
     let mut errors = Vec::new();
@@ -340,7 +348,11 @@ pub(super) fn resolve_headers(
         resolved.push(TypedProofForBinding {
             module: module.clone(), external, member: decl.target.member.clone(),
             inputs: parameters.clone(), outputs: output_types,
+            quantified: Vec::new(), terms: Vec::new(), uses: Vec::new(),
         });
+    }
+    if errors.is_empty() {
+        errors.extend(typing::check(project, proofs, &mut resolved, environment, overloads));
     }
     if errors.is_empty() { Ok(resolved) } else { Err(errors) }
 }
@@ -392,6 +404,41 @@ mod tests {
     }
 
     #[test]
+    fn build_frontend_checks_typed_proof_terms_but_does_not_verify_the_claim() {
+        let prepared = prepare_text(r#"%%start
+u8(u8) echo = fn(value) { value };
+proof impossible for echo(input) -> (output) ensures (output != core.old(input)) {}
+proof uses_it for echo(input) -> (output) ensures (true) {
+    core.use(impossible(input));
+}
+%%end"#).unwrap();
+        let typed = prepared.typed_proof_bindings();
+        let proposition = typed[0].terms.last().unwrap();
+        assert_eq!(proposition.ty, ScalarType::Bool);
+        let ProofTypedForm::Apply { operands, .. } = &proposition.graph.form else {
+            panic!("expected a comparison over an output and the entry observation")
+        };
+        let ProofTypedForm::Logical(ProofLogicalBinding::Entry { expression }) = &operands[1].form else {
+            panic!("old was not lowered to an entry observation")
+        };
+        assert!(matches!(typed[0].terms[*expression].graph.form, ProofTypedForm::Read(ref name) if name == "input"));
+        assert_eq!(typed[1].uses.len(), 1);
+        assert_eq!(typed[1].uses[0].proof_name, "impossible");
+        assert_eq!(prepared.project().modules[0].items.len(), 1);
+    }
+
+    #[test]
+    fn output_names_are_not_entry_values_and_proof_use_arguments_are_typed() {
+        for body in [
+            "proof bad for echo(input) -> (output) ensures (core.old(output) == input) {}",
+            "proof bad for echo(input) -> (output) ensures (true) { core.use(bad(false)); }",
+        ] {
+            let text = format!("%%start\nu8(u8) echo = fn(value) {{ value }};\n{body}\n%%end");
+            assert!(prepare_text(&text).is_err(), "{body}");
+        }
+    }
+
+    #[test]
     fn prepare_retains_proof_declaration_outside_executable_module_items() {
         let source = SourceIdentity::new("proj".into(), "pkg".into(), "main.w".into(), "r1".into());
         let parsed = crate::parse_source(source.clone(), r#"%%start
@@ -401,7 +448,7 @@ proof bounded
     where (input <= 10)
     forall (u64 index where index < 4)
     ensures (output == input)
-    decreases (input, index)
+    decreases (input, input)
 {
     if (input <= 10) { core.show(output == input); }
 }
