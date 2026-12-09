@@ -2710,7 +2710,10 @@ pub fn derive_scalar_declarations_from_cst(
             SyntaxKind::NamespaceDecl => items.push(ScalarItem::Namespace(derive_namespace(&node))),
             SyntaxKind::ExternDecl => items.push(ScalarItem::Extern(derive_extern(&node))),
             SyntaxKind::BindingDecl => items.push(ScalarItem::Binding(derive_binding(&node))),
-            SyntaxKind::ProofDecl => proofs.push(proof::lower_declaration(&canonical.source, &node)),
+            SyntaxKind::ProofDecl => match proof::lower_declaration(&canonical.source, &node) {
+                Ok(decl) => proofs.push(decl),
+                Err(error) => diagnostics.push(error),
+            },
             SyntaxKind::FunctionDecl if !generic_function => {
                 items.push(ScalarItem::Function(derive_function(&node)))
             }
@@ -2726,7 +2729,10 @@ pub fn derive_scalar_declarations_from_cst(
                     .any(|item| item.kind() == SyntaxKind::GenericFunctionDecl);
                 for item in item_children {
                     match item.kind() {
-                        SyntaxKind::ProofDecl => proofs.push(proof::lower_declaration(&canonical.source, &item)),
+                        SyntaxKind::ProofDecl => match proof::lower_declaration(&canonical.source, &item) {
+                            Ok(decl) => proofs.push(decl),
+                            Err(error) => diagnostics.push(error),
+                        },
                         SyntaxKind::NamespaceDecl => {
                             items.push(ScalarItem::Namespace(derive_namespace(&item)))
                         }
@@ -4305,7 +4311,7 @@ mod static_calls;
 mod semantic;
 mod proof;
 pub mod proof_kernel;
-pub use proof::{ProofDeclaration, ProofForBinding, ProofFormattedNode, ProofQuantifier, TypedProofForBinding};
+pub use proof::{ProofDeclaration, ProofForBinding, ProofFormattedNode, ProofQuantifier, ProofSyntaxArm, ProofSyntaxOperation, ProofSyntaxStep, TypedProofForBinding};
 pub use semantic::{
     SemanticAssignment, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId, SemanticBodyRead, SemanticBodySnapshot, SemanticCapture, SemanticCaptureFact, SemanticClosure, SemanticClosureIdentity, SemanticClosureSite, SemanticClosureSnapshot, SemanticConstant, SemanticControl, SemanticEffect, SemanticExecutionAddress, SemanticLexicalRoot, SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind, SemanticVariant, SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticInitializationSnapshot, SemanticExternLink, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget, SemanticLocalSlot, SemanticLookup, SemanticStorage, SemanticStorageFact, SemanticStorageIdentity, SemanticFact, SemanticQuerySession, SemanticReads, SemanticModuleId,
     SemanticOccurrence, SemanticOccurrenceId, SemanticOccurrenceRole, SemanticNode, SemanticOperand, SemanticOperandRole, SemanticOperation, SemanticPrimitive, SemanticProjection, SemanticQuery, SemanticRead, SemanticRevision, SemanticReceipt, SEMANTIC_QUERY_CONTRACT,

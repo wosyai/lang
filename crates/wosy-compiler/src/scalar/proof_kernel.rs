@@ -2,7 +2,7 @@
 //! function or evaluate a Wosy expression; state operations belong to the
 //! one symbolic engine used by Check.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use wosy_syntax::ByteSpan;
 
@@ -325,40 +325,106 @@ pub enum ProofAuthorityError<E> {
     DependencyCycle,
     NotVerifyingCurrentProof,
     UnestablishedDecrease,
+    UnverifiedDependency,
     Derivation(E),
 }
 
 /// Tracks in-flight declarations separately from fact summaries. It is local
 /// to one Check snapshot; persistence or reuse across edits is not this
 /// authority's responsibility.
-pub struct ProofAuthority<P, C, K> {
+pub struct ProofAuthority<P, C> {
     stack: Vec<ProofContext<P, C>>,
-    verified: std::collections::BTreeMap<ProofContext<P, C>, VerifiedDerivation<K>>,
+    verified: BTreeMap<ProofContext<P, C>, VerifiedDerivation<ProofContext<P, C>>>,
+    dependents: BTreeMap<ProofContext<P, C>, BTreeSet<ProofContext<P, C>>>,
+    declaration_edges: BTreeMap<P, BTreeMap<P, usize>>,
 }
 
-impl<P, C, K> Default for ProofAuthority<P, C, K> {
+impl<P, C> Default for ProofAuthority<P, C> {
     fn default() -> Self {
-        Self { stack: Vec::new(), verified: std::collections::BTreeMap::new() }
+        Self {
+            stack: Vec::new(),
+            verified: BTreeMap::new(),
+            dependents: BTreeMap::new(),
+            declaration_edges: BTreeMap::new(),
+        }
     }
 }
 
-impl<P: Ord + Clone, C: Ord + Clone, K> ProofAuthority<P, C, K> {
+impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
+    /// Retire one context and every verified derivation depending on it.
+    /// Separate activations or unrelated declarations are not touched.
+    pub fn invalidate(&mut self, context: &ProofContext<P, C>) {
+        let mut work = VecDeque::from([context.clone()]);
+        while let Some(invalidated) = work.pop_front() {
+            if let Some(consumers) = self.dependents.remove(&invalidated) {
+                work.extend(consumers);
+            }
+            let Some(certificate) = self.verified.remove(&invalidated) else { continue };
+            for dependency in certificate.dependencies {
+                if let Some(consumers) = self.dependents.get_mut(&dependency) {
+                    consumers.remove(&invalidated);
+                    if consumers.is_empty() {
+                        self.dependents.remove(&dependency);
+                    }
+                }
+                if let Some(edges) = self.declaration_edges.get_mut(&invalidated.declaration) {
+                    if let Some(count) = edges.get_mut(&dependency.declaration) {
+                        *count -= 1;
+                        if *count == 0 { edges.remove(&dependency.declaration); }
+                    }
+                    if edges.is_empty() {
+                        self.declaration_edges.remove(&invalidated.declaration);
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_declaration_path(&self, start: &P, target: &P) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut work = vec![start];
+        while let Some(now) = work.pop() {
+            if now == target {
+                return true;
+            }
+            if visited.insert(now) {
+                if let Some(edges) = self.declaration_edges.get(now) {
+                    work.extend(edges.keys());
+                }
+            }
+        }
+        false
+    }
+
     /// Supersedes any previous certificate for this context. Even when a
-    /// derivation previously succeeded, a failed or vacuous new result is
-    /// not allowed to leave that old certificate installed.
+    /// derivation previously succeeded, a failed or vacuous new result must
+    /// retire dependents of the prior proof, not silently keep old facts.
     pub fn verify<E>(
         &mut self,
         context: ProofContext<P, C>,
-        derive: impl FnOnce(&mut Self) -> Result<Option<VerifiedDerivation<K>>, E>,
+        derive: impl FnOnce(&mut Self) -> Result<Option<VerifiedDerivation<ProofContext<P, C>>>, E>,
     ) -> Result<(), ProofAuthorityError<E>> {
         if self.stack.iter().any(|active| active.declaration == context.declaration) {
             return Err(ProofAuthorityError::DependencyCycle);
         }
-        self.verified.remove(&context);
+        self.invalidate(&context);
         self.stack.push(context.clone());
         let result = derive(self);
         self.stack.pop();
         if let Some(summary) = result.map_err(ProofAuthorityError::Derivation)? {
+            for dependency in &summary.dependencies {
+                if self.has_declaration_path(&dependency.declaration, &context.declaration) {
+                    return Err(ProofAuthorityError::DependencyCycle);
+                }
+                if !self.verified.contains_key(dependency) {
+                    return Err(ProofAuthorityError::UnverifiedDependency);
+                }
+            }
+            for dependency in &summary.dependencies {
+                self.dependents.entry(dependency.clone()).or_default().insert(context.clone());
+                let edges = self.declaration_edges.entry(context.declaration.clone()).or_default();
+                *edges.entry(dependency.declaration.clone()).or_default() += 1;
+            }
             self.verified.insert(context, summary);
         }
         Ok(())
@@ -370,8 +436,10 @@ impl<P: Ord + Clone, C: Ord + Clone, K> ProofAuthority<P, C, K> {
     pub fn verified(
         &self,
         context: &ProofContext<P, C>,
-    ) -> Result<Option<&VerifiedDerivation<K>>, ProofAuthorityError<std::convert::Infallible>> {
-        if self.stack.iter().any(|active| active.declaration == context.declaration) {
+    ) -> Result<Option<&VerifiedDerivation<ProofContext<P, C>>>, ProofAuthorityError<std::convert::Infallible>> {
+        if self.stack.iter().any(|active| {
+            self.has_declaration_path(&context.declaration, &active.declaration)
+        }) {
             return Err(ProofAuthorityError::DependencyCycle);
         }
         Ok(self.verified.get(context))
@@ -383,7 +451,7 @@ impl<P: Ord + Clone, C: Ord + Clone, K> ProofAuthority<P, C, K> {
     pub fn induct<G>(
         &self, declaration: &P, conclusion: G,
         establish_strict_descent: impl FnOnce(&ProofContext<P, C>) -> bool,
-    ) -> Result<ProofUse<G, K>, ProofAuthorityError<std::convert::Infallible>> {
+    ) -> Result<ProofUse<G, ProofContext<P, C>>, ProofAuthorityError<std::convert::Infallible>> {
         let current = self.stack.last()
             .filter(|active| &active.declaration == declaration)
             .ok_or(ProofAuthorityError::NotVerifyingCurrentProof)?;
@@ -402,7 +470,7 @@ mod authority_tests {
         ProofContext { declaration, observation }
     }
 
-    fn certificate() -> VerifiedDerivation<()> {
+    fn certificate() -> VerifiedDerivation<ProofContext<&'static str, u8>> {
         VerifiedDerivation { dependencies: BTreeSet::new() }
     }
 
@@ -437,10 +505,98 @@ mod authority_tests {
     }
 
     #[test]
+    fn verified_paths_cannot_form_a_cycle_through_another_activation() {
+        let mut authority = ProofAuthority::default();
+        let older_a = key("a", 1);
+        let b = key("b", 2);
+        let newer_a = key("a", 3);
+        authority.verify(older_a.clone(), |_| Ok::<_, ()>(Some(certificate()))).unwrap();
+        authority.verify(b.clone(), |_| Ok::<_, ()>(Some(VerifiedDerivation {
+            dependencies: BTreeSet::from([older_a]),
+        }))).unwrap();
+        assert_eq!(
+            authority.verify(newer_a, |current| {
+                assert_eq!(current.verified(&b), Err(ProofAuthorityError::DependencyCycle));
+                Ok::<_, ()>(Some(VerifiedDerivation { dependencies: BTreeSet::from([b]) }))
+            }),
+            Err(ProofAuthorityError::DependencyCycle),
+        );
+    }
+
+    #[test]
+    fn invalidating_a_context_retires_only_dependents_of_that_observation() {
+        let mut authority = ProofAuthority::default();
+        let a1 = key("a", 1);
+        let a2 = key("a", 2);
+        let b = key("b", 3);
+        authority.verify(a1.clone(), |_| Ok::<_, ()>(Some(certificate()))).unwrap();
+        authority.verify(a2.clone(), |_| Ok::<_, ()>(Some(certificate()))).unwrap();
+        authority.verify(b.clone(), |_| Ok::<_, ()>(Some(VerifiedDerivation {
+            dependencies: BTreeSet::from([a1.clone()]),
+        }))).unwrap();
+        authority.invalidate(&a1);
+        assert!(authority.verified(&a1).unwrap().is_none());
+        assert!(authority.verified(&b).unwrap().is_none());
+        assert!(authority.verified(&a2).unwrap().is_some());
+    }
+
+    #[test]
     fn failed_revalidation_removes_the_previous_result_for_that_context() {
         let mut authority = ProofAuthority::default();
         authority.verify(key("bound", 1), |_| Ok::<_, ()>(Some(certificate()))).unwrap();
         assert_eq!(authority.verify(key("bound", 1), |_| Err("failed")), Err(ProofAuthorityError::Derivation("failed")));
         assert!(authority.verified(&key("bound", 1)).unwrap().is_none());
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum MeasureError<E> {
+    Empty,
+    ShapeMismatch,
+    Comparison(E),
+}
+
+/// Form a single obligation over the active path, rather than requiring one
+/// tuple coordinate to decrease in all states. The engine supplies the real
+/// typed comparison, including float rounding and unordered outcomes.
+pub fn strict_lexicographic_descent<V, G, E>(
+    next: &[V],
+    current: &[V],
+    mut equal: impl FnMut(&V, &V) -> Result<G, E>,
+    mut less: impl FnMut(&V, &V) -> Result<G, E>,
+    mut and: impl FnMut(G, G) -> G,
+    mut or: impl FnMut(G, G) -> G,
+) -> Result<G, MeasureError<E>> {
+    if next.len() != current.len() {
+        return Err(MeasureError::ShapeMismatch);
+    }
+    let mut pairs = next.iter().zip(current).rev();
+    let (smaller, larger) = pairs.next().ok_or(MeasureError::Empty)?;
+    let mut goal = less(smaller, larger).map_err(MeasureError::Comparison)?;
+    for (smaller, larger) in pairs {
+        let lower_head = less(smaller, larger).map_err(MeasureError::Comparison)?;
+        let equal_head = equal(smaller, larger).map_err(MeasureError::Comparison)?;
+        goal = or(lower_head, and(equal_head, goal));
+    }
+    Ok(goal)
+}
+
+#[cfg(test)]
+mod measure_tests {
+    use super::*;
+
+    fn descent(next: &[u8], current: &[u8]) -> Result<bool, MeasureError<()>> {
+        strict_lexicographic_descent(next, current, |x, y| Ok(x == y), |x, y| Ok(x < y),
+            |x, y| x && y, |x, y| x || y)
+    }
+
+    #[test]
+    fn lexicographic_descent_requires_a_strict_coordinate_under_its_equal_prefix() {
+        assert_eq!(descent(&[1, 9], &[2, 0]), Ok(true));
+        assert_eq!(descent(&[1, 6], &[1, 7]), Ok(true));
+        assert_eq!(descent(&[3, 0], &[2, 9]), Ok(false));
+        assert_eq!(descent(&[3, 0], &[3, 0]), Ok(false));
+        assert_eq!(descent(&[], &[]), Err(MeasureError::Empty));
+        assert_eq!(descent(&[0], &[2, 9]), Err(MeasureError::ShapeMismatch));
     }
 }

@@ -678,7 +678,10 @@ fn build_pair(
     };
     let mut inner = pair.into_inner();
     let first = inner.next();
-    if first.is_none() && !matches!(kind, SyntaxKind::Block | SyntaxKind::StructLiteral) {
+    if first.is_none() && !matches!(kind,
+        SyntaxKind::Block | SyntaxKind::StructLiteral | SyntaxKind::ProofInputs
+        | SyntaxKind::ProofOutputs | SyntaxKind::ProofBody
+    ) {
         builder.token(WosyLanguage::kind_to_raw(kind), span.as_str());
         return;
     }
@@ -1110,6 +1113,16 @@ proof has_value
             SyntaxKind::ProofIf, SyntaxKind::ProofMatch, SyntaxKind::ProofExists,
         ] {
             assert_eq!(result.root.descendants().filter(|node| node.kind() == kind).count(), 1);
+        }
+    }
+
+    #[test]
+    fn proof_zero_arguments_outputs_and_steps_remain_nodes() {
+        let source = "%%start\nproof trivial for noop() -> () ensures (true) {}\n%%end";
+        let result = parse(identity(), source.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        for kind in [SyntaxKind::ProofInputs, SyntaxKind::ProofOutputs, SyntaxKind::ProofBody] {
+            assert!(result.root.descendants().any(|node| node.kind() == kind), "{kind:?}");
         }
     }
 

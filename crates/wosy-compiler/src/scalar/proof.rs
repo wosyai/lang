@@ -1,6 +1,6 @@
 // Proofs are analysis-only; a declaration is never an executable item or an initializer.
 use std::collections::HashSet;
-use rowan::GreenNode;
+use rowan::{GreenNode, NodeOrToken};
 use super::{ScalarItem, ScalarModule, ScalarProject, ScalarType, Diagnostic, DiagnosticLabel,
     DiagnosticLabelKind, DiagnosticSeverity, SourceSpan};
 use wosy_syntax::{byte_span, ByteSpan, CstNode, SourceIdentity, SyntaxKind};
@@ -54,6 +54,7 @@ pub struct ProofDeclaration {
     pub conclusion: ProofFormattedNode,
     pub decreases: Vec<ProofFormattedNode>,
     pub body: ProofFormattedNode,
+    pub steps: Vec<ProofSyntaxStep>,
     pub span: ByteSpan,
 }
 
@@ -62,16 +63,133 @@ fn child(node: &CstNode, kind: SyntaxKind) -> CstNode {
 }
 
 fn names(node: &CstNode) -> impl Iterator<Item = String> + '_ {
-    node.children()
-        .filter(|child| child.kind() == SyntaxKind::Identifier)
-        .map(|child| child.text().to_string())
+    node.children_with_tokens().filter_map(NodeOrToken::into_token)
+        .filter(|token| token.kind() == SyntaxKind::Identifier)
+        .map(|token| token.text().to_owned())
 }
 
 fn expression(node: &CstNode) -> ProofFormattedNode {
     ProofFormattedNode::new(&child(node, SyntaxKind::Expression))
 }
 
-pub(super) fn lower_declaration(source: &SourceIdentity, node: &CstNode) -> ProofDeclaration {
+#[derive(Clone, Debug)]
+pub struct ProofSyntaxStep {
+    pub span: ByteSpan,
+    pub operation: ProofSyntaxOperation,
+}
+
+#[derive(Clone, Debug)]
+pub enum ProofSyntaxOperation {
+    Show(ProofFormattedNode),
+    Use(ProofFormattedNode),
+    Rewrite {
+        equality: ProofFormattedNode,
+        context: ProofFormattedNode,
+        hole: ByteSpan,
+    },
+    Witness(ProofFormattedNode),
+    If {
+        condition: ProofFormattedNode,
+        then_steps: Vec<ProofSyntaxStep>,
+        else_steps: Vec<ProofSyntaxStep>,
+    },
+    Match {
+        scrutinee: ProofFormattedNode,
+        arms: Vec<ProofSyntaxArm>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ProofSyntaxArm {
+    pub variant: String,
+    pub parameters: Vec<String>,
+    pub steps: Vec<ProofSyntaxStep>,
+    pub span: ByteSpan,
+}
+
+fn span_of_token(token: &wosy_syntax::CstToken) -> ByteSpan {
+    ByteSpan::new(token.text_range().start().into(), token.text_range().end().into())
+}
+
+fn is_proof_call_expression(node: &CstNode) -> bool {
+    match node.kind() {
+        SyntaxKind::Call => true,
+        SyntaxKind::Expression | SyntaxKind::Primary | SyntaxKind::Parenthesized => {
+            let mut children = node.children();
+            children.next().is_some_and(|first| is_proof_call_expression(&first))
+                && children.next().is_none()
+        }
+        _ => false,
+    }
+}
+
+fn lower_steps(source: &SourceIdentity, node: &CstNode) -> Result<Vec<ProofSyntaxStep>, Diagnostic> {
+    let mut steps = Vec::new();
+    for statement in node.children() {
+        let span = byte_span(&statement);
+        let operation = match statement.kind() {
+            SyntaxKind::Call => {
+                let callee = child(&statement, SyntaxKind::QualifiedCall);
+                let names = names(&callee).collect::<Vec<_>>();
+                let mut arguments = statement.children()
+                    .filter(|child| child.kind() == SyntaxKind::Expression);
+                let first = arguments.next();
+                let second = arguments.next();
+                let only_two = arguments.next().is_none();
+                let first_node = first.as_ref();
+                let second_node = second.as_ref();
+                let called_core = names.first().is_some_and(|name| name == "core");
+                let generic = statement.children().any(|node| node.kind() == SyntaxKind::GenericTypeArguments);
+                let op = names.get(1).filter(|_| called_core && !generic).map(String::as_str);
+                match (op, first_node, second_node, only_two) {
+                    (Some("show"), Some(prop), None, true) => ProofSyntaxOperation::Show(ProofFormattedNode::new(prop)),
+                    (Some("witness"), Some(value), None, true) => ProofSyntaxOperation::Witness(ProofFormattedNode::new(value)),
+                    (Some("use"), Some(call), None, true) if is_proof_call_expression(call) => {
+                        ProofSyntaxOperation::Use(ProofFormattedNode::new(call))
+                    }
+                    (Some("rewrite"), Some(eq), Some(context), true) => {
+                        let mut holes = context.descendants_with_tokens().filter_map(NodeOrToken::into_token)
+                            .filter(|token| token.kind() == SyntaxKind::Identifier && token.text() == "_");
+                        let hole = holes.next().filter(|_| holes.next().is_none()).ok_or_else(|| {
+                            diagnostic(source, byte_span(context), "proof rewrite context must contain exactly one hole".into())
+                        })?;
+                        ProofSyntaxOperation::Rewrite {
+                            equality: ProofFormattedNode::new(eq),
+                            context: ProofFormattedNode::new(context),
+                            hole: span_of_token(&hole),
+                        }
+                    }
+                    _ => return Err(diagnostic(source, span, "invalid proof step or argument list".into())),
+                }
+            }
+            SyntaxKind::ProofIf => {
+                let mut arms = statement.children().filter(|child| child.kind() == SyntaxKind::ProofBody);
+                let then_steps = lower_steps(source, &arms.next().expect("proof if arm"))?;
+                let else_steps = arms.next().map(|arm| lower_steps(source, &arm)).transpose()?.unwrap_or_default();
+                ProofSyntaxOperation::If { condition: expression(&statement), then_steps, else_steps }
+            }
+            SyntaxKind::ProofMatch => {
+                let arms = statement.children()
+                    .filter(|child| child.kind() == SyntaxKind::ProofMatchArm)
+                    .map(|arm| Ok(ProofSyntaxArm {
+                        variant: names(&arm).next().expect("proof match variant"),
+                        parameters: arm.children()
+                            .find(|child| child.kind() == SyntaxKind::Parameters)
+                            .map(|binding| names(&binding).collect())
+                            .unwrap_or_default(),
+                        steps: lower_steps(source, &child(&arm, SyntaxKind::ProofBody))?,
+                        span: byte_span(&arm),
+                    })).collect::<Result<_, Diagnostic>>()?;
+                ProofSyntaxOperation::Match { scrutinee: expression(&statement), arms }
+            }
+            _ => return Err(diagnostic(source, span, "invalid statement in a proof body".into())),
+        };
+        steps.push(ProofSyntaxStep { span, operation });
+    }
+    Ok(steps)
+}
+
+pub(super) fn lower_declaration(source: &SourceIdentity, node: &CstNode) -> Result<ProofDeclaration, Diagnostic> {
     let target = child(node, SyntaxKind::ProofFor);
     let path = child(&target, SyntaxKind::ProofTarget);
     let mut path_names = names(&path);
@@ -103,7 +221,9 @@ pub(super) fn lower_declaration(source: &SourceIdentity, node: &CstNode) -> Proo
             _ => {}
         }
     }
-    ProofDeclaration {
+    let body = child(node, SyntaxKind::ProofBody);
+    let steps = lower_steps(source, &body)?;
+    Ok(ProofDeclaration {
         source: source.clone(),
         name: names(node).next().expect("canonical proof name"),
         target: binding,
@@ -113,9 +233,10 @@ pub(super) fn lower_declaration(source: &SourceIdentity, node: &CstNode) -> Proo
         quantified,
         conclusion: expression(&child(node, SyntaxKind::ProofEnsures)),
         decreases,
-        body: ProofFormattedNode::new(&child(node, SyntaxKind::ProofBody)),
+        body: ProofFormattedNode::new(&body),
+        steps,
         span: byte_span(node),
-    }
+    })
 }
 
 /// A proof names a callable binding, not a particular invocation or its
@@ -160,13 +281,13 @@ fn signature<'a>(
     }
 }
 
-fn diagnostic(decl: &ProofDeclaration, span: ByteSpan, message: String) -> Diagnostic {
+fn diagnostic(source: &SourceIdentity, span: ByteSpan, message: String) -> Diagnostic {
     Diagnostic {
         code: "B0003".into(),
         severity: DiagnosticSeverity::Error,
         labels: vec![DiagnosticLabel {
             kind: DiagnosticLabelKind::Primary,
-            span: SourceSpan::new(decl.source.clone(), span),
+            span: SourceSpan::new(source.clone(), span),
             message: message.clone(),
         }],
         message,
@@ -183,7 +304,7 @@ pub(super) fn resolve_headers(
     let mut resolved = Vec::new();
     for decl in proofs {
         if !seen_proofs.insert((&decl.source, decl.name.as_str())) {
-            errors.push(diagnostic(decl, decl.span, format!("duplicate proof {}", decl.name)));
+            errors.push(diagnostic(&decl.source, decl.span, format!("duplicate proof {}", decl.name)));
         }
         let mut bound_names = HashSet::new();
         for (name, span) in decl.inputs.iter().chain(&decl.outputs)
@@ -191,13 +312,13 @@ pub(super) fn resolve_headers(
             .chain(decl.quantified.iter().map(|quantifier| (&quantifier.name, quantifier.span)))
         {
             if !bound_names.insert(name.as_str()) {
-                errors.push(diagnostic(decl, span, format!("duplicate proof binding {name}")));
+                errors.push(diagnostic(&decl.source, span, format!("duplicate proof binding {name}")));
             }
         }
         let found = project.modules.iter().find(|module| module.source == decl.source)
             .and_then(|owner| signature(project, owner, &decl.target));
         let Some((module, external, ScalarType::Callable { parameters, outputs })) = found else {
-            errors.push(diagnostic(decl, decl.target.span, format!(
+            errors.push(diagnostic(&decl.source, decl.target.span, format!(
                 "proof {} must name a callable binding", decl.name,
             )));
             continue;
@@ -211,7 +332,7 @@ pub(super) fn resolve_headers(
             output_types
         };
         if parameters.len() != decl.inputs.len() || output_types.len() != decl.outputs.len() {
-            errors.push(diagnostic(decl, decl.target.span, format!(
+            errors.push(diagnostic(&decl.source, decl.target.span, format!(
                 "proof {} binds {} inputs and {} outputs; callable requires {} inputs and {} outputs",
                 decl.name, decl.inputs.len(), decl.outputs.len(), parameters.len(), output_types.len(),
             )));
@@ -229,6 +350,47 @@ mod tests {
     use super::*;
     use crate::{derive_scalar_declarations_from_cst, prepare_scalar_project, ScalarPreparationInputs, ScalarTargetLayout};
 
+    fn prepare_text(text: &str) -> Result<crate::PreparedScalarProject, crate::ScalarProjectPreparationRejection> {
+        let source = SourceIdentity::new("project".into(), "pkg".into(), "main.w".into(), "r2".into());
+        let parsed = crate::parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+        prepare_scalar_project(
+            vec![(declarations, Vec::new())],
+            vec![source],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        )
+    }
+
+    #[test]
+    fn valid_unit_binding_keeps_empty_proof_positions_and_a_body_may_be_empty() {
+        let prepared = prepare_text("%%start\nunit() noop = fn {};\nproof trivial for noop() -> () ensures (true) {}\n%%end").unwrap();
+        let [proof] = prepared.proof_declarations() else { panic!("expected one proof") };
+        let [binding] = prepared.typed_proof_bindings() else { panic!("expected one proof binding") };
+        assert!(proof.inputs.is_empty() && proof.outputs.is_empty() && proof.steps.is_empty());
+        assert!(binding.inputs.is_empty() && binding.outputs.is_empty());
+    }
+
+    #[test]
+    fn rewrite_hole_is_structural_and_cannot_be_omitted_or_doubled() {
+        for context in ["output == input", "_ == _"] {
+            let text = format!(
+                "%%start\nu8(u8) echo = fn(value) {{ value }};\nproof same for echo(input) -> (output) ensures (output == input) {{ core.rewrite(output == input, {context}); }}\n%%end"
+            );
+            let result = prepare_text(&text);
+            let Err(rejected) = result else { panic!("invalid hole count accepted") };
+            assert!(rejected.diagnostics.iter().any(|d| d.message == "proof rewrite context must contain exactly one hole"));
+        }
+    }
+
+    #[test]
+    fn declaration_rejects_wrong_positional_arity_without_a_check_verdict() {
+        let text = "%%start\nu8(u8) echo = fn(value) { value };\nproof same for echo() -> () ensures (true) {}\n%%end";
+        let result = prepare_text(text);
+        let Err(rejected) = result else { panic!("invalid arity accepted") };
+        assert!(rejected.diagnostics.iter().any(|d| d.message.contains("callable requires 1 inputs and 1 outputs")));
+    }
+
     #[test]
     fn prepare_retains_proof_declaration_outside_executable_module_items() {
         let source = SourceIdentity::new("proj".into(), "pkg".into(), "main.w".into(), "r1".into());
@@ -241,7 +403,7 @@ proof bounded
     ensures (output == input)
     decreases (input, index)
 {
-    core.show(output == input);
+    if (input <= 10) { core.show(output == input); }
 }
 %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -259,6 +421,8 @@ proof bounded
         assert_eq!(proof.outputs, ["output"]);
         assert_eq!(proof.quantified[0].name, "index");
         assert_eq!(proof.decreases.len(), 2);
+        let [step] = proof.steps.as_slice() else { panic!("expected one case split") };
+        assert!(matches!(step.operation, ProofSyntaxOperation::If { .. }));
         let [binding] = prepared.typed_proof_bindings() else { panic!("expected one typed proof binding") };
         assert_eq!(binding.inputs, [ScalarType::U8]);
         assert_eq!(binding.outputs, [ScalarType::U8]);
