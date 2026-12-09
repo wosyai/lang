@@ -486,4 +486,75 @@ mod tests {
         drop(tx);
         graph.close().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn collection_respects_durable_pin_and_a_later_expired_lease() {
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
+        let (first, nodes) = seed(1);
+        let first_id = graph.publish(&first, nodes).await.unwrap();
+        let (second, _) = seed(2);
+        let second_id = graph.publish(&second, []).await.unwrap();
+        let owner = Retainer::from_authenticated([7; 32]);
+        let cas = CasStore::open(&dir.0.join("cas")).unwrap();
+        graph.confirm_pin(owner, "kept", first_id, &cas).await.unwrap();
+        graph.renew_lease(owner, LeaseId([1; 32]), second_id, 900).await.unwrap();
+        assert!(matches!(graph.collect_graph(800, 500).await.unwrap(),
+            Collection::Swept { roots_evicted: 0, .. }));
+        assert!(matches!(graph.collect_graph(1000, 500).await.unwrap(),
+            Collection::Swept { roots_evicted: 1, .. }));
+        assert!(graph.snapshot(second_id).unwrap().is_none());
+        graph.close().await.unwrap();
+        drop(graph);
+        let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
+        assert_eq!(graph.pins(owner).unwrap(), vec![(String::from("kept"), first_id)]);
+        assert_eq!(graph.snapshot(first_id).unwrap(), Some(first));
+        assert!(graph.snapshot(second_id).unwrap().is_none());
+        graph.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn typed_comment_delta_retains_executable_forest_after_reopen() {
+        use wosy_protocol::{source::FileStructure, Identity};
+        use wosy_syntax::{CanonicalCstSnapshotElement as Element, CanonicalCstSnapshotNode, SyntaxKind};
+
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
+        let package = Identity([1; 32]);
+        let name = "src/main.w".to_owned();
+        let make = |comment: &str| FileStructure::from_lowered(&CanonicalCstSnapshotNode {
+            kind: SyntaxKind::Root, text: String::new(),
+            children: vec![
+                Element::Token { kind: SyntaxKind::Identifier, text: String::from("main") },
+                Element::Token { kind: SyntaxKind::TypedComment, text: comment.to_owned() },
+            ],
+        }).unwrap();
+        let first = make("before");
+        let second = make("after");
+        let mut forest = SourceForest::rooted(None).unwrap();
+        forest.apply(&first.delta(package, name.clone(), None).unwrap()).unwrap();
+        let initial = forest.finish().unwrap();
+        let (mut snapshot, mut nodes) = seed(1);
+        nodes.retain(|node| !matches!(node.kind(), NodeKind::SourceTree | NodeKind::AnnotationTree));
+        snapshot.roots.insert(RootKind::ExecutableSource, initial.executable);
+        snapshot.roots.insert(RootKind::Annotations, initial.annotations);
+        nodes.extend(initial.nodes);
+        let first_id = graph.publish(&snapshot, nodes).await.unwrap();
+        graph.close().await.unwrap();
+        drop(graph);
+
+        let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
+        let base = graph.read(first_id).await.unwrap().unwrap();
+        let mut forest = SourceForest::rooted(Some(&base)).unwrap();
+        forest.apply(&second.delta(package, name, Some(&first)).unwrap()).unwrap();
+        let change = forest.finish().unwrap();
+        drop(base);
+        assert_eq!(change.executable, initial.executable);
+        assert_ne!(change.annotations, initial.annotations);
+        snapshot.event = RevisionEvent::from_producer_event([2; 32]);
+        snapshot.roots.insert(RootKind::Annotations, change.annotations);
+        let second_id = graph.publish(&snapshot, change.nodes).await.unwrap();
+        assert_ne!(first_id, second_id);
+        graph.close().await.unwrap();
+    }
 }
