@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 use surrealkv::{Durability, LSMIterator, Mode, Transaction, Tree, TreeBuilder};
 
+mod retention;
+pub use retention::{BlobId, CasStore, LeaseId, Retainer};
+
 const FORMAT: u32 = 1;
 const NODE: u8 = 1;
 const INTERN: u8 = 2;
@@ -107,6 +110,7 @@ pub struct Snapshot {
 pub enum Error {
     Store(surrealkv::Error),
     Encoding(serde_json::Error),
+    Io(std::io::Error),
     Missing(NodeId),
     Invalid(&'static str),
 }
@@ -116,6 +120,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Store(err) => write!(f, "graph storage: {err}"),
             Self::Encoding(err) => write!(f, "graph encoding: {err}"),
+            Self::Io(err) => write!(f, "graph CAS: {err}"),
             Self::Missing(node) => write!(f, "graph dependency missing: {node:?}"),
             Self::Invalid(why) => write!(f, "invalid graph: {why}"),
         }
@@ -124,6 +129,7 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 impl From<surrealkv::Error> for Error { fn from(err: surrealkv::Error) -> Self { Self::Store(err) } }
+impl From<std::io::Error> for Error { fn from(err: std::io::Error) -> Self { Self::Io(err) } }
 impl From<serde_json::Error> for Error { fn from(err: serde_json::Error) -> Self { Self::Encoding(err) } }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -134,6 +140,7 @@ pub struct Node {
     /// binary artifacts and not a source-site identity.
     data: Vec<u8>,
     edges: Vec<Edge>,
+    blobs: Vec<BlobId>,
 }
 
 impl Node {
@@ -143,7 +150,13 @@ impl Node {
         if edges.windows(2).any(|pair| (pair[0].kind, pair[0].slot) == (pair[1].kind, pair[1].slot)) {
             return Err(Error::Invalid("duplicate edge slot"));
         }
-        Ok(Self { format: FORMAT, kind, data, edges })
+        Ok(Self { format: FORMAT, kind, data, edges, blobs: Vec::new() })
+    }
+    pub fn with_blobs(mut self, mut blobs: Vec<BlobId>) -> Self {
+        blobs.sort_unstable();
+        blobs.dedup();
+        self.blobs = blobs;
+        self
     }
     pub fn kind(&self) -> NodeKind { self.kind }
     pub fn data(&self) -> &[u8] { &self.data }
@@ -177,6 +190,7 @@ impl GraphStore {
             format: FORMAT,
             kind: NodeKind::Snapshot,
             data: serde_json::to_vec(snapshot)?,
+            blobs: Vec::new(),
             edges: snapshot.roots.values().enumerate().map(|(i, &to)|
                 Edge { kind: EdgeKind::Contains, slot: i as u32, to }).collect(),
         };
