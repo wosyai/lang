@@ -179,6 +179,30 @@ pub struct SemanticAssignment {
     pub resume: (usize, usize),
 }
 
+/// Structural initialization steps. These describe evaluation rather than
+/// deciding ownership, aliasing or whether a particular branch is reachable.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SemanticBindingStep {
+    Uninitialized,
+    Values { primary: usize, secondary: Vec<SemanticBindingValue> },
+    AllocationExtent(Vec<(usize, usize)>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SemanticBindingValue {
+    Evaluate { position: usize, occurrence: usize },
+    Project { output: usize },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SemanticBlockStep {
+    ConstructCallable { item: usize },
+    Bind { item: usize, receivers: Vec<String>, initialization: SemanticBindingStep },
+    Evaluate { item: usize, occurrence: usize },
+    PublishOutput { item: usize, output: usize, occurrence: usize },
+    Assign { item: usize, stages: SemanticAssignment },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SemanticControl {
     Branch {
@@ -240,6 +264,73 @@ impl<'a> SemanticBody<'a> {
         self.prepared.structure.root.0
     }
 
+    /// The statements in actual evaluation order. Nested branches refer to
+    /// these same block ordinals and their expressions share the occurrence
+    /// table, so consumers do not rediscover lowering by walking the CST.
+    pub fn block_steps(&self, block: usize) -> Option<Vec<SemanticBlockStep>> {
+        let prepared = self.prepared;
+        let region = prepared.structure.blocks.get(block)?;
+        let mut steps = Vec::with_capacity(region.items.len());
+        for row in &region.items {
+            use control::BlockItemKind::*;
+            use SemanticBlockStep as S;
+            let item = row.position;
+            steps.push(match &row.kind {
+                ClosureConstruction { .. } => S::ConstructCallable { item },
+                Binding(binding) => {
+                    let initialization = match &binding.initialization {
+                        control::BindingInitialization::UninitializedRaw =>
+                            SemanticBindingStep::Uninitialized,
+                        control::BindingInitialization::Outputs(values) =>
+                            SemanticBindingStep::Values {
+                                primary: values.primary.0,
+                                secondary: values.secondary.iter().map(|value| match value {
+                                    control::BindingOutput::Evaluate { position, expression } =>
+                                        SemanticBindingValue::Evaluate {
+                                            position: *position,
+                                            occurrence: expression.0,
+                                        },
+                                    control::BindingOutput::ProjectPrimary { output } =>
+                                        SemanticBindingValue::Project { output: *output },
+                                }).collect(),
+                            },
+                        control::BindingInitialization::Allocation { lengths } =>
+                            SemanticBindingStep::AllocationExtent(
+                                lengths.iter().map(|length| (length.position, length.expression.0)).collect(),
+                            ),
+                    };
+                    S::Bind {
+                        item,
+                        receivers: binding.receivers().iter().map(|receiver| receiver.name.clone()).collect(),
+                        initialization,
+                    }
+                }
+                Evaluation { expression } => S::Evaluate { item, occurrence: expression.0 },
+                FinalOutput(slot) => S::PublishOutput {
+                    item,
+                    output: slot.output,
+                    occurrence: slot.expression.0,
+                },
+                Assignment { group } => S::Assign {
+                    item,
+                    stages: self.assignment(group.block, group.item)?,
+                },
+            });
+        }
+        Some(steps)
+    }
+
+    fn assignment(&self, block: reference::BlockOrdinal, item: usize) -> Option<SemanticAssignment> {
+        let assignment = self.prepared.assignments.get(&(block, item))?;
+        let continuation = assignment.continuation();
+        Some(SemanticAssignment {
+            evaluations: assignment.rhs_evaluations().map(|row| row.expression.0).collect(),
+            outputs: assignment.projected_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
+            destinations: assignment.destinations().map(|row| row.destination.0).collect(),
+            resume: (continuation.block.0, continuation.item),
+        })
+    }
+
     /// Observe the ordered evaluation/projection/destination groups in one
     /// lexical block. An absent block is different from a block with no groups.
     pub fn assignments(&self, block: usize) -> Option<Vec<SemanticAssignment>> {
@@ -248,14 +339,7 @@ impl<'a> SemanticBody<'a> {
         let mut rows = Vec::new();
         for item in &region.items {
             let control::BlockItemKind::Assignment { group } = &item.kind else { continue; };
-            let assignment = prepared.assignments.get(&(group.block, group.item))?;
-            let continuation = assignment.continuation();
-            rows.push(SemanticAssignment {
-                evaluations: assignment.rhs_evaluations().map(|row| row.expression.0).collect(),
-                outputs: assignment.projected_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
-                destinations: assignment.destinations().map(|row| row.destination.0).collect(),
-                resume: (continuation.block.0, continuation.item),
-            });
+            rows.push(self.assignment(group.block, group.item)?);
         }
         Some(rows)
     }
@@ -476,6 +560,10 @@ mod tests {
             assert_eq!(rows.iter().filter(|row| row.call_target.is_some()).count(), 1);
             assert!(rows.iter().any(|row| row.resolved_type.is_some_and(|ty| *ty == ScalarType::U8)));
             assert_eq!(body.assignments(body.root_block()), Some(Vec::new()));
+            let steps = body.block_steps(body.root_block()).expect("root block");
+            let [SemanticBlockStep::PublishOutput { output: 0, occurrence, .. }] =
+                steps.as_slice() else { panic!("one final output: {steps:?}"); };
+            assert!(rows.iter().any(|row| row.ordinal == *occurrence && row.call_target.is_some()));
             assert!(body.branches().is_empty());
         }
     }
