@@ -17,7 +17,8 @@ impl CstStore {
 
     /// Rebuild the tooling view from the committed local selection. The
     /// operation is idempotent after a process dies between database
-    /// acknowledgement and publishing current.json.
+    /// acknowledgement and publishing the selection index. The existing
+    /// current.json remains the canonical parse publication, not this index.
     pub fn publish_view(&self, state: &mut ClientState, worktree: &str, event: Identity) -> io::Result<bool> {
         state.with_acknowledged_files(worktree, event.0, |root, files| {
             self.write_view(root, event, files)
@@ -44,7 +45,7 @@ impl CstStore {
             file.sync_all()
         })();
         drop(file);
-        let result = written.and_then(|()| fs::rename(&temporary, base.join("current.json")));
+        let result = written.and_then(|()| fs::rename(&temporary, base.join("selection.json")));
         if result.is_err() { let _ = fs::remove_file(&temporary); }
         result?;
         #[cfg(unix)]
