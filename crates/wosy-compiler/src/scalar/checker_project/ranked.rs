@@ -602,9 +602,21 @@ pub(super) enum BinaryCitationOperand {
     Literal(BigInt),
 }
 
+struct BinaryRankedEntryShow {
+    span: wosy_syntax::SourceSpan,
+    accepted_lane: Option<(usize, IntegerSet)>,
+}
+
+impl BinaryRankedEntryShow {
+    fn accepts(&self, tuple: &[BigInt]) -> bool {
+        self.accepted_lane.as_ref().is_some_and(|(axis, accepted)|accepted.contains(&tuple[*axis]))
+    }
+}
+
 pub(super) struct BinaryCitationObligation {
     pub(super) proof: wosy_syntax::SourceSpan,
     pub(super) citation: wosy_syntax::SourceSpan,
+    preconditions: Vec<BinaryRankedEntryShow>,
     pub(super) inputs: [BinaryCitationOperand; 2],
     pub(super) rank: [Option<usize>; 2],
     pub(super) sum: bool,
@@ -621,6 +633,17 @@ impl BinaryCitationObligation {
         let [kind0, kind1] = types else { return None; };
         let [domain0, domain1] = where_domain else { return None; };
         if !domain0.contains(first) || !domain1.contains(second) { return Some(None); }
+        if let Some(show)=self.preconditions.iter().find(|show|!show.accepts(actual)) {
+            return Some(Some((Diagnostic {
+                code:String::new(), severity:DiagnosticSeverity::Error, message:"proof obligation failed".to_owned(),
+                labels:vec![
+                    DiagnosticLabel {kind:DiagnosticLabelKind::Primary,span:show.span.clone(),
+                        message:"the authored entry proposition is false at this step".to_owned()},
+                    DiagnosticLabel {kind:DiagnosticLabelKind::Secondary,span:self.proof.clone(),
+                        message:"proof declaration".to_owned()},
+                ], notes:vec![format!("call entry: argument 1 = {first}, argument 2 = {second}")],
+            },actual_call)));
+        }
         let values = [first, second];
         let next = std::array::from_fn::<_, 2, _>(|i| match &self.inputs[i] {
             BinaryCitationOperand::Input => values[i].clone(),
@@ -690,6 +713,17 @@ impl BinaryCitationObligation {
                 }
             }
             differences[axis]=(next-values[axis],next_slope-&deltas[axis]);
+        }
+        for show in &self.preconditions {
+            let (axis,accepted)=show.accepted_lane.as_ref()?;
+            let initial=values[*axis];
+            let slope=&deltas[*axis];
+            let (first,last)=accepted.intervals().find(|(first,last)|*first<=initial && initial<=*last)?;
+            match slope.sign() {
+                Plus=>limit=limit.min((last-initial)/slope+1u8),
+                Minus=>limit=limit.min((initial-first)/(-slope)+1u8),
+                _=>{}
+            }
         }
         let change=if self.sum {
             (&differences[0].0+&differences[1].0,&differences[0].1+&differences[1].1)
@@ -858,7 +892,9 @@ pub(super) fn binary_ordinary_prefix(
                     &guard_route, (applicability.args.is_none() || pending_leaf).then_some(recipe.domain.as_slice()), work)?
             } else { 1 };
             if let Some(citation)=authenticated_leaf {
-                let scans=recipe.domain.iter().map(IntegerSet::interval_count).sum::<usize>();
+                let scans=recipe.domain.iter().map(IntegerSet::interval_count).sum::<usize>()
+                    .saturating_add(citation.preconditions.iter().filter_map(|show|show.accepted_lane.as_ref()
+                        .map(|(_,accepted)|accepted.interval_count())).sum::<usize>());
                 charge(work,scans.saturating_mul(2).saturating_add(12))?;
                 count=citation.authenticated_run(&tuple,&recipe.domain,&deltas,&translated,count)
                     .ok_or(ProjectCheck::Unsupported)?;
@@ -1078,12 +1114,46 @@ fn verify_impl<'a>(
             }
             let (self_step, prefix) = steps.split_last().ok_or(ProjectCheck::Unsupported)?;
             let (&self_terminated, prefix_terminations) = terminations.split_last().ok_or(ProjectCheck::Unsupported)?;
+            let mut preconditions = Vec::new();
             for (show, &terminated) in prefix.iter().zip(prefix_terminations) {
                 let claim = proof_show_expression(show, terminated)?;
-                if !path.proves_entry_show(claim, typed, rank, &mut work)? {
-                    // No actual returned value is known at this recursive leaf.
-                    return Err(ProjectCheck::Unsupported);
+                if path.proves_entry_show(claim, typed, rank, &mut work)? { continue; }
+                if !diagnose_binary_step && capture_citations.is_none() { return Err(ProjectCheck::Unsupported); }
+                let RankLane::Integers(active)=&path else {return Err(ProjectCheck::Unsupported);};
+                let [left,right]=active.0.as_slice() else {return Err(ProjectCheck::Unsupported);};
+                let mut point=[left.extremes().ok_or(ProjectCheck::Unsupported)?.0.clone(),
+                    right.extremes().ok_or(ProjectCheck::Unsupported)?.0.clone()];
+                let lane=match proof_input_condition::<true>(claim,&typed.input_names,typed.body,false)? {
+                    CheckerPredicate::Boolean(false)=>None,
+                    CheckerPredicate::Integer(condition)=>{
+                        let axis=rank.entries().position(|(slot,key)|slot.ty==condition.ty && *key==condition.binding)
+                            .ok_or(ProjectCheck::Unsupported)?;
+                        let relation=IntegerRelation::from_operator(&condition.operator).ok_or(ProjectCheck::Unsupported)?;
+                        charge(&mut work,active.0[axis].interval_count())?;
+                        let rejected=active.0[axis].keep_relation(relation.complement(),&condition.bound);
+                        point[axis]=rejected.extremes().ok_or(ProjectCheck::Unsupported)?.0.clone();
+                        Some((axis,IntegerSet::from_type(&condition.ty).ok_or(ProjectCheck::Unsupported)?
+                            .keep_relation(relation,&condition.bound)))
+                    }
+                    _=>return Err(ProjectCheck::Unsupported),
+                };
+                let ScalarBlockItem::Expression(show)=show else {return Err(ProjectCheck::Unsupported);};
+                let span=|range|wosy_syntax::SourceSpan::new(plan.proof_source.clone(),range);
+                let authored=span(expression_span(show));
+                if diagnose_binary_step {
+                    use crate::{DiagnosticLabel,DiagnosticLabelKind,DiagnosticSeverity};
+                    let [first,second]=typed.input_names.as_slice() else {return Err(ProjectCheck::Unsupported);};
+                    return Ok(RankedInductionOutcome::StepRefuted(Diagnostic {
+                        code:String::new(),severity:DiagnosticSeverity::Error,message:"proof obligation failed".to_owned(),
+                        labels:vec![
+                            DiagnosticLabel {kind:DiagnosticLabelKind::Primary,span:authored,
+                                message:"the authored entry proposition is false at this step".to_owned()},
+                            DiagnosticLabel {kind:DiagnosticLabelKind::Secondary,span:span(wosy_syntax::byte_span(plan.proof)),
+                                message:"proof declaration".to_owned()},
+                        ],notes:vec![format!("symbolic call entry: {first} = {}, {second} = {}",point[0],point[1])],
+                    }));
                 }
+                preconditions.push(BinaryRankedEntryShow{span:authored,accepted_lane:lane});
             }
             let args = self_use(plan.name, self_step, self_terminated, typed, rank)?;
             let next = path.transition(&entry, rank, &args, &mut work)?;
@@ -1125,7 +1195,8 @@ fn verify_impl<'a>(
                     matched_calls += 1;
                     continue;
                 }
-                if rewrite.is_none() && (mismatch || matches!(next, InductionPremise::NotStrict | InductionPremise::CalleeWhereUnproved)) {
+                if rewrite.is_some() && !preconditions.is_empty() { return Err(ProjectCheck::Unsupported); }
+                if rewrite.is_none() && (!preconditions.is_empty() || mismatch || matches!(next, InductionPremise::NotStrict | InductionPremise::CalleeWhereUnproved)) {
                     let [first, second] = args.as_slice() else { return Err(ProjectCheck::Unsupported); };
                     let [first_priority, second_priority] = rank.priorities.as_slice() else { return Err(ProjectCheck::Unsupported); };
                     let operand = |arg: &Coordinate<'_>| -> Result<BinaryCitationOperand, ProjectCheck> {
@@ -1139,7 +1210,7 @@ fn verify_impl<'a>(
                     let ScalarBlockItem::Expression(step) = self_step else { return Err(ProjectCheck::Unsupported); };
                     let span = |range| wosy_syntax::SourceSpan::new(plan.proof_source.clone(), range);
                     if citations.insert(output, BinaryCitationObligation {
-                        proof: span(wosy_syntax::byte_span(plan.proof)), citation: span(expression_span(step)),
+                        proof: span(wosy_syntax::byte_span(plan.proof)), citation: span(expression_span(step)), preconditions,
                         inputs: [operand(first)?, operand(second)?], rank: [*first_priority, *second_priority],
                         sum: rank.sum,
                     }).is_some() { return Err(ProjectCheck::Unsupported); }
