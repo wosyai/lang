@@ -1,6 +1,6 @@
 //! Transfer of typed values over the prepared CFG. Unhandled transfer is
 //! unfinished work for the evaluator, never a public Check result.
-use super::{ActivationId, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, ReturningState, BooleanInput, Condition, ConditionFact, EdgePath, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
+use super::{ActivationId, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, ReturningState, Relation, BooleanInput, Condition, ConditionFact, EdgePath, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root,
     CoreOperationId, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
@@ -72,6 +72,7 @@ pub struct ClosedReturn {
     pub observations: PlaceObservations,
 }
 pub struct ObservedCall {
+    pub observations: PlaceObservations,
     pub caller: Root,
     pub occurrence: usize,
     pub activation: CallActivation<Value, ()>,
@@ -111,7 +112,7 @@ impl PreparedExecution<'_> {
     pub fn partition_callable(&mut self, root: &Root, path: PathCondition, arguments: &[Value])
         -> SemanticLookup<ExecutionPartition>
     {
-        self.evaluate(root, path, arguments, &mut EvaluationIds::default())
+        self.evaluate(root, path, arguments, &mut EvaluationIds::default(), Memory::default(), PlaceObservations::default())
     }
 
     /// Start an unused ordinary callable with typed arbitrary inputs. Types
@@ -132,11 +133,25 @@ impl PreparedExecution<'_> {
             arguments.push(value);
             path = next;
         }
-        self.evaluate(&Root::Callable(template.clone()), path, &arguments, &mut ids)
+        self.evaluate(&Root::Callable(template.clone()), path, &arguments, &mut ids,
+            Memory::default(), PlaceObservations::default())
+    }
+
+    /// Evaluate another prepared region with the remembered memory and
+    /// observation state. All writes are confined to persistent successor
+    /// snapshots; the input snapshot and previous runtime states are unchanged.
+    pub fn partition_region(
+        &mut self, execution: &ExecutionPartition, root: &Root, path: PathCondition,
+        arguments: &[Value], memory: &Memory<Value>, observations: &PlaceObservations,
+        ids: &mut EvaluationIds,
+    ) -> SemanticLookup<ExecutionPartition> {
+        if !execution.matches_prepared(self.prepared) { return SemanticLookup::Unavailable; }
+        self.evaluate(root, path, arguments, ids, memory.clone(), observations.clone())
     }
 
     fn evaluate(
         &mut self, root: &Root, path: PathCondition, arguments: &[Value], ids: &mut EvaluationIds,
+        memory: Memory<Value>, observations: PlaceObservations,
     ) -> SemanticLookup<ExecutionPartition> {
         let graph = match self.graph(root) {
             SemanticLookup::Found(graph) => graph,
@@ -148,7 +163,7 @@ impl PreparedExecution<'_> {
         let root_frame = Frame::new(Arc::clone(&graph), arguments.to_vec().into(), None);
         let mut graphs = HashMap::from([(root.clone(), Arc::clone(&graph))]);
         let mut work = VecDeque::from([(graph.entry(), Arrival {
-            path, frames: vec![root_frame], memory: Memory::default(), modules: HashMap::new(), initial_arrays: InitialArrays::new(), trace: PathTrace::default(),
+            path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays, trace: PathTrace::default(),
         })]);
         let mut result = ExecutionPartition {
             returns: Vec::new(), calls: Vec::new(), call_returns: Vec::new(),
@@ -235,7 +250,9 @@ impl PreparedExecution<'_> {
                     let activation = CallActivation::new(ids, callee, args.clone(), (),
                         state.path.clone(), &state.memory);
                     let selected = activation.id().clone();
-                    result.calls.push(ObservedCall { caller: root.clone(), occurrence: ordinal, activation, trace: state.trace.clone() });
+                    result.calls.push(ObservedCall { caller: root.clone(), occurrence: ordinal, activation, trace: state.trace.clone(),
+                        observations: PlaceObservations::capture(&state),
+                    });
                     state.frames.push(Frame::new(callee_graph, args.into(), Some((ordinal, selected))));
                     work.push_back((start, state));
                     continue;
@@ -276,7 +293,7 @@ impl PreparedExecution<'_> {
                     result.call_returns.push(ReturningState {
                         activation, outputs: outputs.clone(),
                         memory: state.memory.clone(), path: state.path.clone(),
-                        observations: PlaceObservations(state.initial_arrays.clone()),
+                        observations: PlaceObservations::capture(&state),
                     });
                     let node = Node::Expression(ordinal);
                     let parent = state.frames.last_mut().expect("caller frame");
@@ -284,7 +301,7 @@ impl PreparedExecution<'_> {
                     parent.values.insert(node, outputs);
                     work.push_back((Point::Leave(node), state));
                 } else {
-                    result.returns.push(ClosedReturn { path: state.path, outputs, memory: state.memory, trace: state.trace, observations: PlaceObservations(state.initial_arrays) });
+                    result.returns.push(ClosedReturn { path: state.path, outputs, memory: state.memory, trace: state.trace, observations: PlaceObservations { initial_arrays: state.initial_arrays, modules: state.modules } });
                 }
                 continue;
             }
@@ -551,6 +568,24 @@ impl PreparedExecution<'_> {
                 let [(_, value)] = partition.values.as_slice() else { return None; };
                 Some(vec![value.clone()])
             }
+            Op::Binary(op @ (Bin::Equal | Bin::NotEqual | Bin::Less | Bin::LessEqual | Bin::Greater | Bin::GreaterEqual)) => {
+                let left = one(&state.values, child(Role::BinaryLeft)?)?;
+                let right = one(&state.values, child(Role::BinaryRight)?)?;
+                let relation = match op {
+                    Bin::Equal => Relation::Eq, Bin::NotEqual => Relation::Ne,
+                    Bin::Less => Relation::Lt, Bin::LessEqual => Relation::Le,
+                    Bin::Greater => Relation::Gt, Bin::GreaterEqual => Relation::Ge,
+                    _ => unreachable!("comparison operator"),
+                };
+                let op = match (left, right) {
+                    (Value::Integer(_), Value::Integer(_)) => PureOp::CompareIntegers(relation),
+                    (Value::Bool(_), Value::Bool(_)) => PureOp::CompareBooleans(relation),
+                    _ => return None,
+                };
+                let partition = op.transfer(path, &[left.clone(), right.clone()])?;
+                let [(_, answer)] = partition.values.as_slice() else { return None; };
+                Some(vec![answer.clone()])
+            }
             Op::SelectValue | Op::SelectUnit => {
                 let selected = match path.fact(boolean(Role::Condition)?) {
                     AlwaysTrue => Role::ThenBranch,
@@ -686,8 +721,11 @@ type InitialArrays = HashMap<ArrayInstance, InitialCells>;
 
 /// Pure reads use the same observation cache for immutable initial array
 /// values across entry and return. Only the selected memory snapshot differs.
-#[derive(Clone)]
-pub struct PlaceObservations(InitialArrays);
+#[derive(Clone, Default)]
+pub struct PlaceObservations {
+    initial_arrays: InitialArrays,
+    modules: HashMap<SemanticSymbolId, CellId>,
+}
 
 pub struct PlaceObservation {
     pub values: Vec<(PathCondition, Value, PlaceObservations)>,
@@ -695,12 +733,16 @@ pub struct PlaceObservation {
 }
 
 impl PlaceObservations {
+    fn capture(state: &Arrival) -> Self {
+        Self { initial_arrays: state.initial_arrays.clone(), modules: state.modules.clone() }
+    }
+
     pub fn read(
         &self, place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>, ids: &mut EvaluationIds,
     ) -> Option<PlaceObservation> {
-        let read = read_place(place, path, memory, &self.0, ids)?;
+        let read = read_place(place, path, memory, &self.initial_arrays, ids)?;
         Some(PlaceObservation {
-            values: read.values.into_iter().map(|(path, value, initial)| (path, value, Self(initial))).collect(),
+            values: read.values.into_iter().map(|(path, value, initial)| (path, value, Self { initial_arrays: initial, modules: self.modules.clone() })).collect(),
             outside: read.outside,
         })
     }
@@ -855,6 +897,24 @@ mod tests {
         assert_eq!(result.calls[0].activation.id(), &result.call_returns[0].activation);
         let answer = &result.returns[0];
         assert_eq!(answer.path.fact(answer.outputs[0].as_bool().unwrap()), ConditionFact::AlwaysFalse);
+        let call = &result.calls[0];
+        let root = Root::Callable(call.activation.target.template.clone());
+        let SemanticLookup::Found(region) = evaluator.partition_region(
+            &result, &root, call.activation.entry_path.clone(), &call.activation.arguments,
+            call.activation.entry_memory(), &call.observations, &mut EvaluationIds::default(),
+        ) else { panic!("same prepared graph must be available"); };
+        assert!(region.pending.is_empty());
+        let [returned] = region.returns.as_slice() else { panic!("one reentrant return"); };
+        assert_eq!(returned.path.fact(returned.outputs[0].as_bool().unwrap()), ConditionFact::AlwaysFalse);
+    }
+
+    #[test]
+    fn typed_primitive_comparisons_reuse_the_fact_of_the_taken_branch() {
+        let result = execute("ordered", "bool(u8) ordered = fn(x) { if x < 9 { x != 9 } else { x >= 9 } };",
+            &[Value::Integer(Term::constant(2))]);
+        assert!(result.pending.is_empty());
+        let [state] = result.returns.as_slice() else { panic!("one outcome"); };
+        assert_eq!(state.path.fact(state.outputs[0].as_bool().unwrap()), ConditionFact::AlwaysTrue);
     }
 
     #[test]
