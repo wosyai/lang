@@ -39,12 +39,14 @@ git -C "$tmp/upstream" -c user.name=Fixture -c user.email=fixture@example.invali
 u8(u8) mode = fn(value) {
 	value +@ 10
 };
-u8(u64) select = fn(index) {
-	u8[2] bytes = [42, 43];
+u8(u64, u64) select = fn(size, index) {
+	u8[size] bytes;
+	bytes[0] = 42;
+	bytes[1] = 43;
 	bytes[index]
 };
 u8 a = mode(1);
-u8 b = select(1);
+u8 b = select(2, 1);
 if (a != 11 || b != 43) { core.system_panic(); };
 %%end
 WOSY
