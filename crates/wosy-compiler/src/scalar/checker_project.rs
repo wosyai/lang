@@ -12804,7 +12804,7 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
     fn verify_case_on_returns(
         &mut self, body: &FunctionCallSites, function: &ScalarFunction, source: &SourceIdentity, position: usize,
         proof: &MainFlowProofCase<'_>, steps: &case_splits::CaseShows<'_>, returned: &ActualCallResult,
-        domain: &IntegerSet, work: &mut usize, cite: impl FnMut(u32, &IntegerSet, &mut usize) -> Option<bool>,
+        domain: &IntegerSet, work: &mut usize, cite: impl FnMut(u32, &IntegerSet, &mut usize) -> Option<case_splits::Citation<BigInt>>,
     ) -> Result<(), ProjectCheck> {
         use super::checker_flow::{verify_partitioned_call_return, PartitionedProofGoal};
         match steps.check_partitions(body, returned, domain, work, cite).ok_or(ProjectCheck::Unsupported)? {
@@ -12890,7 +12890,13 @@ impl<'a> SelectedSymbolicProof<'a, '_> {
                     let index = *cohort.peers.get(&declaration)?;
                     let cited = &domains[index];
                     charge_call_work(work, 1usize.saturating_add(active.interval_count()).saturating_add(cited.interval_count()))?;
-                    active.is_subset_of(cited).then_some(verdicts[index].established)
+                    if let Some(missing)=active.first_uncovered_from(cited) {
+                        Some(case_splits::Citation::Outside(missing))
+                    } else if verdicts[index].established {
+                        Some(case_splits::Citation::Established)
+                    } else {
+                        Some(case_splits::Citation::FailedPeer)
+                    }
                 })?;
         }
         Ok(Some(true))
@@ -15314,7 +15320,9 @@ impl ActualIntegerObserver for MainFlowProofObserver<'_> {
                             match steps.check_actual(entry, value, |declaration| {
                                 let (cohort, points) = case_points.as_ref()?;
                                 let peer = &points[*cohort.peers.get(&declaration)?];
-                                peer.admitted.then_some(peer.established)
+                                Some(if !peer.admitted { case_splits::Citation::Outside(()) }
+                                    else if peer.established { case_splits::Citation::Established }
+                                    else { case_splits::Citation::FailedPeer })
                             }) {
                                 None => { self.incomplete = true; return; }
                                 Some(case_splits::Verdict::Blocked) => continue,
@@ -42860,9 +42868,19 @@ i8(i8) identity = fn(value) { value }; i8 out = identity(8);
         assert_eq!(&ordered_reached[step.start as usize..step.end as usize], "core.show(out == 8)");
 
         let weak_caller = clamp.replace("input > 10", "input > 12");
-        assert!(matches!(run(&weak_caller, package), Err(ProjectCheck::Unsupported)));
+        let weak=run(&weak_caller,package).unwrap();
+        let symbolic=weak.symbolic_diagnostic.unwrap();
+        let step=symbolic.failed_step.unwrap().range;
+        assert_eq!(&weak_caller[step.start as usize..step.end as usize],"core.use(high(x))");
+        let eleven=BigInt::from(11);
+        assert!(symbolic.witness.intervals_at(0,0).unwrap().eq([(&eleven,&eleven)]));
+        assert!(weak.additional_symbolic_diagnostics.is_empty());
         let weak_reached = weak_caller.replace("%%end", "u8 captured = clamp(11); %%end");
-        assert!(matches!(run(&weak_reached, main), Err(ProjectCheck::Unsupported)));
+        let weak=run(&weak_reached,main).unwrap();
+        let [actual]=weak.diagnostics.as_slice() else {panic!("the reached citation must fail exactly once");};
+        let step=actual.failed_step.as_ref().unwrap().range;
+        assert_eq!(&weak_reached[step.start as usize..step.end as usize],"core.use(high(x))");
+        assert_eq!(actual.invocation.arguments,[(ScalarType::U8,eleven)]);
         let covered = weak_caller.replace("%%end", "u8 captured = clamp(13); %%end");
         assert!(run(&covered, main).unwrap().diagnostics.is_empty());
 
