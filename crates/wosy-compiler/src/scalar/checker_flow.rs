@@ -11670,6 +11670,23 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
             }
             result
         };
+        #[cfg(feature = "internal-checker")]
+        let terminal_unit_branch = COLLECT && tail.is_none() && calls.checker_returns_unit()
+            && next == region.items.len()
+            && matches!(item.kind, BlockItemKind::FinalOutput(slot)
+                if slot.output == 0 && slot.item == item.position
+                    && region.final_outputs().nth(1).is_none()
+                    && structure.checked_types.expressions.get(&slot.expression) == Some(&ScalarType::Unit)
+                    && structure.edges.get(&(OccurrenceParent::Block(block), OccurrenceEdge::FinalOutput {
+                        item: slot.item, output: 0,
+                    })) == Some(&OccurrenceNode::Expression(slot.expression))
+                    && matches!(calls.conditionals.get(&slot.expression),
+                        Some(ConditionalRegion::Value { condition, .. }) if
+                            matches!(structure.checker_branches.get(condition),
+                                Some(CheckerPredicate::Boolean(_) | CheckerPredicate::Integer(_)))
+                            || structure.checker_ordinary_integer_comparisons.contains_key(condition)));
+        #[cfg(not(feature = "internal-checker"))]
+        let terminal_unit_branch = false;
         match item.kind {
             // Closure construction has no authenticated symbolic transfer yet.
             BlockItemKind::ClosureConstruction { span } => {
@@ -11682,7 +11699,12 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                 let _ = span;
                 return None;
             },
-            BlockItemKind::Evaluation { expression } => {
+            // A terminal conditional returning only Unit still takes
+            // the original typed branches; there is no scalar output.
+            BlockItemKind::Evaluation { expression }
+            | BlockItemKind::FinalOutput(FinalOutputSlot { expression, .. })
+                if terminal_unit_branch || matches!(item.kind, BlockItemKind::Evaluation { .. }) =>
+            {
                 #[cfg(feature = "internal-checker")]
                 if COLLECT && !USE_IMPORTED_BOUND {
                     if let Some((_,site))=calls.array_extent_rebind_region(expression) {
@@ -12511,6 +12533,8 @@ fn drive_integer_block<'a, const USE_IMPORTED_BOUND: bool, const COLLECT: bool, 
                     path = incoming;
                 }
             }
+            // Evaluation always satisfies the guard above.
+            BlockItemKind::Evaluation { .. } => return None,
             BlockItemKind::FinalOutput(slot) => {
                 #[cfg(feature = "internal-checker")]
                 if branches.last().is_some_and(|frame| frame.value_assignment.is_some()) {
@@ -16383,6 +16407,83 @@ fn compute_row_integer_operation(
     Some(ComputedRowInteger::Affine(axis, transform))
 }
 
+// Partition by exact arithmetic preimages, not the result hull. A
+// retained affine relation keeps the old input/copies correlated with the
+// value even at 128 bits; the partition is constant-sized.
+#[cfg(feature = "internal-checker")]
+fn machine_affine_row_pieces(
+    mut row: IntegerRow, operation: AuthoredIntegerOperation,
+    left: IntegerCalculationOperand<'_>, right: IntegerCalculationOperand<'_>,
+    min: &BigInt, max: &BigInt, work: &mut usize,
+) -> Option<Vec<(IntegerRow, ComputedRowInteger)>> {
+    use crate::scalar::{IntegerArithmeticKind as Kind, IntegerArithmeticMode as Mode};
+    if let Some(exact) = compute_row_integer_operation(&row, operation, left, right, min, max) {
+        return Some(vec![(row, exact)]);
+    }
+    let (kind, mode) = match operation {
+        AuthoredIntegerOperation::WrappingAdd => (Kind::Add, Mode::Wrapping),
+        AuthoredIntegerOperation::MachineMode(kind @ (Kind::Add | Kind::Subtract), mode) => (kind, mode),
+        _ => return None,
+    };
+    // This refinement updates aliases and affine coordinates. A sum
+    // factor on other coordinates needs its own inverse refinement.
+    if row.entry.is_some() || row.has_closed_radix() || row.has_joint_orders() || row.has_additive_forms() {
+        return None;
+    }
+    let left_exact = singleton_calculation_operand(&row, left);
+    let right_exact = singleton_calculation_operand(&row, right);
+    let fits = |value: &BigInt| min <= value && value <= max;
+    let (axis, reflected, offset) = match (kind, left_exact, right_exact) {
+        (Kind::Add, None, Some(value)) if fits(value) => (left.1?, false, value.clone()),
+        (Kind::Add, Some(value), None) if fits(value) => (right.1?, false, value.clone()),
+        (Kind::Subtract, None, Some(value)) if fits(value) => (left.1?, false, -value),
+        (Kind::Subtract, Some(value), None) if fits(value) => (right.1?, true, value.clone()),
+        _ => return None,
+    };
+    let relation = |operator| IntegerRelation::from_operator(&operator);
+    let (below, above, low_bound, high_bound) = if reflected {
+        (relation(BinaryOperator::Greater)?, relation(BinaryOperator::Less)?, &offset - min, &offset - max)
+    } else {
+        (relation(BinaryOperator::Less)?, relation(BinaryOperator::Greater)?, min - &offset, max - &offset)
+    };
+    let input = row.get(axis)?;
+    charge_call_work(work, input.interval_count().saturating_mul(2).saturating_add(3))?;
+    let (low, remaining) = input.split_relation(below, &low_bound);
+    let (high, middle) = remaining.split_relation(above, &high_bound);
+    let width = max - min + 1u8;
+    let transform = |translation| IntegerAffineTransform::unit(reflected, translation);
+    let lower = match mode {
+        Mode::Saturating => ComputedRowInteger::Singleton(min.clone()),
+        Mode::Wrapping => ComputedRowInteger::Affine(axis, transform(&offset + &width)),
+    };
+    let upper = match mode {
+        Mode::Saturating => ComputedRowInteger::Singleton(max.clone()),
+        Mode::Wrapping => ComputedRowInteger::Affine(axis, transform(&offset - &width)),
+    };
+    let middle_output = ComputedRowInteger::Affine(axis, transform(offset));
+    let short = [(low, lower), (middle, middle_output), (high, upper)];
+    let count = short.iter().filter(|(domain, _)| !domain.is_empty()).count();
+    if count == 0 { return Some(Vec::new()); }
+    let mut result = Vec::with_capacity(count);
+    // Borrow the source once for splitting; copy the live row only for
+    // another nonempty preimage, retaining its original path identity.
+    let mut entries = short.into_iter().filter(|(domain, _)| !domain.is_empty());
+    for (preimage, value) in entries.by_ref().take(count - 1) {
+        charge_call_work(work, row.len().saturating_add(row.equal_axes().len()))?;
+        let mut piece = row.clone();
+        piece.charge_affine_replacement(axis, preimage.interval_count(), work)?;
+        piece.replace_domain(axis, Rc::new(preimage));
+        result.push((piece, value));
+    }
+    let (preimage, value) = entries.next()?;
+    if count > 1 {
+        row.charge_affine_replacement(axis, preimage.interval_count(), work)?;
+        row.replace_domain(axis, Rc::new(preimage));
+    }
+    result.push((row, value));
+    Some(result)
+}
+
 #[cfg(feature = "internal-checker")]
 fn realize_radix_rows(rows: Vec<IntegerRow>, work: &mut usize) -> Option<Vec<IntegerRow>> {
     let mut realized = Vec::with_capacity(rows.len());
@@ -16774,6 +16875,26 @@ impl IntegerInputs {
         // cell and one pass through the input rows. Integer types end at 128 bits.
         charge_call_work(work, self.0.len().saturating_mul(5).saturating_add(1))?;
         let (min, max) = super::typecheck::integer_bounds(ty)?;
+        use crate::scalar::IntegerArithmeticKind as Kind;
+        if matches!(operation, AuthoredIntegerOperation::WrappingAdd
+            | AuthoredIntegerOperation::MachineMode(Kind::Add | Kind::Subtract, _))
+        {
+            let mut updated = Vec::new();
+            for row in std::mem::take(&mut self.0) {
+                for (mut piece, value) in machine_affine_row_pieces(row, operation, left, right, &min, &max, work)? {
+                    match value {
+                        ComputedRowInteger::Singleton(value) => piece.push(Rc::new(IntegerSet::singleton(&value))),
+                        ComputedRowInteger::Affine(axis, transform) => {
+                            let plan = piece.prepare_affine(axis, &piece[axis], &Rc::new(transform), work)?;
+                            piece.append_affine(plan);
+                        }
+                    }
+                    updated.push(piece);
+                }
+            }
+            self.0 = updated;
+            return Some(());
+        }
         for row in &mut self.0 {
             match compute_row_integer_operation(row, operation, left, right, &min, &max)? {
                 ComputedRowInteger::Singleton(value) => row.push(Rc::new(IntegerSet::singleton(&value))),

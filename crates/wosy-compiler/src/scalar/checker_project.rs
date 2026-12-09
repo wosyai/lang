@@ -19011,6 +19011,20 @@ fn ordinary_unit_arithmetic_effect(
                     || (literal_shift_safe && matches!(operands.as_slice(),
                         [Operand::Lexical(_), Operand::Literal(_)] | [Operand::Literal(_), Operand::Lexical(_)]));
             }
+            Local::Arithmetic {
+                operator: BinaryOperator::IntegerMode(
+                    crate::scalar::IntegerArithmeticKind::Add | crate::scalar::IntegerArithmeticKind::Subtract, _,
+                ),
+                operands,
+            } => {
+                // The bounded-report path can transport the same exact
+                // piecewise affine relation as an exhaustive Check. Admit
+                // only bindings whose original operands provide that plan.
+                let piecewise = matches!(operands.as_slice(),
+                    [Operand::Lexical(_), Operand::Literal(_)] | [Operand::Literal(_), Operand::Lexical(_)]);
+                additive |= piecewise;
+                only_additive &= piecewise;
+            }
             Local::Arithmetic { operator: BinaryOperator::Multiply, operands } => {
                 let literal_scale = matches!(operands.as_slice(),
                     [Operand::Lexical(_), Operand::Literal(_)] | [Operand::Literal(_), Operand::Lexical(_)]);
