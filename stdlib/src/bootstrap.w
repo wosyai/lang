@@ -193,31 +193,11 @@ ReadLineStatus(u8) _read_line_zero_capacity = fn(first) {
 	status
 };
 
-(u8[], u64, bool, bool, ReadLineStatus)(u8[], u8, u64, u64, bool, bool, ReadLineStatus) _read_line_payload_step = fn(bytes, byte, max_bytes, length, pending_cr, reading, status) {
-	u64 one = core.int_extend<u64>(1);
-	u8 lf = 10;
-	u8 cr = 13;
-	if (byte == lf) {
-		pending_cr = false;
-		reading = false;
-	} else {
-		if (pending_cr) {
-			status = _read_line_capacity_status(length, max_bytes, status);
-			if (length < max_bytes) { bytes[length] = cr; length = length + one; };
-		};
-		pending_cr = byte == cr;
-		if (!pending_cr) {
-			status = _read_line_capacity_status(length, max_bytes, status);
-			if (length < max_bytes) { bytes[length] = byte; length = length + one; };
-		};
-	};
-	if (status == ReadLineStatus::limit_exceeded) { reading = false; };
-	bytes, length, pending_cr, reading, status
-};
-
 (u8[], u64, bool, bool, ReadLineStatus)(u8[], *!u8, u64, u64, bool, bool, ReadLineStatus) _read_line_allocated_step = fn(bytes, view, max_bytes, length, pending_cr, reading, status) {
 	u64 zero = core.int_extend<u64>(0);
 	u64 one = core.int_extend<u64>(1);
+	u8 lf = 10;
+	u8 cr = 13;
 	u64 count = zero;
 	bool complete = false;
 	unsafe { count, complete = read_into(&?*view, one); };
@@ -228,9 +208,24 @@ ReadLineStatus(u8) _read_line_zero_capacity = fn(first) {
 		if (count == zero) {
 			reading = false;
 		} else {
-			bytes, length, pending_cr, reading, status = _read_line_payload_step(bytes, *view, max_bytes, length, pending_cr, reading, status);
+			u8 byte = *view;
+			if (byte == lf) {
+				pending_cr = false;
+				reading = false;
+			} else {
+				if (pending_cr) {
+					status = _read_line_capacity_status(length, max_bytes, status);
+					if (length < max_bytes) { bytes[length] = cr; length = length + one; };
+				};
+				pending_cr = byte == cr;
+				if (!pending_cr) {
+					status = _read_line_capacity_status(length, max_bytes, status);
+					if (length < max_bytes) { bytes[length] = byte; length = length + one; };
+				};
+			};
 		};
 	};
+	if (status == ReadLineStatus::limit_exceeded) { reading = false; };
 	bytes, length, pending_cr, reading, status
 };
 
@@ -257,12 +252,19 @@ ReadLineStatus(u8) _read_line_zero_capacity = fn(first) {
 	u64 one = core.int_extend<u64>(1);
 	u8[1] scratch = [0];
 	u8[max_bytes] bytes;
-	bytes[zero] = first;
-	u64 length = one;
-	bool pending_cr = false;
+	u64 length = zero;
+	bool pending_cr = first == 13;
 	ReadLineStatus status = ReadLineStatus::line;
+	if (!pending_cr) { bytes[length] = first; length = length + one; };
 	if (prefetched) {
-		bytes, length, pending_cr, reading, status = _read_line_payload_step(bytes, second, max_bytes, length, pending_cr, reading, status);
+		bytes[length] = first;
+		length = length + one;
+		pending_cr = second == 13;
+		if (!pending_cr) {
+			status = _read_line_capacity_status(length, max_bytes, status);
+			if (length < max_bytes) { bytes[length] = second; length = length + one; };
+			if (status == ReadLineStatus::limit_exceeded) { reading = false; };
+		};
 	};
 	u64 two = core.int_extend<u64>(2);
 	*!u8 view = &!scratch[0];
@@ -333,24 +335,23 @@ ReadLineStatus(u8) _read_line_zero_capacity = fn(first) {
 							&empty, status
 						} else { null, status }
 					} else {
+						bool have_second = false;
+						u8 second = 0;
 						if (first == 13) {
 							count, complete = _read_line_prefix_next(&!scratch[0]);
-							if (!complete) {
-								null, ReadLineStatus::io_error
-							} else {
-								bool have_second = count != zero;
-								u8 second = scratch[0];
-								if (have_second && second == 10) {
-									utf8 empty = { .data = null; .length = zero; };
-									&empty, ReadLineStatus::line
-								} else {
-									*utf8 text, ReadLineStatus status = _read_line_allocated(max_bytes, first, have_second, have_second, second);
-									text, status
-								}
-							}
+							have_second = count != zero;
+							second = scratch[0];
+						};
+						if (!complete) {
+							null, ReadLineStatus::io_error
 						} else {
-							*utf8 text, ReadLineStatus status = _read_line_allocated(max_bytes, first, true, false, 0);
-							text, status
+							if (have_second && second == 10) {
+								utf8 empty = { .data = null; .length = zero; };
+								&empty, ReadLineStatus::line
+							} else {
+								*utf8 text, ReadLineStatus status = _read_line_allocated(max_bytes, first, first != 13 || have_second, have_second, second);
+								text, status
+							}
 						}
 					}
 				}
