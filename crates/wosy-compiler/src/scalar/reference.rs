@@ -12154,7 +12154,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     ) -> Option<(BinaryOperator, [(OccurrenceOrdinal, Option<std::borrow::Cow<'syntax, BigInt>>); 2])> {
         let ScalarExpression::Binary { operator, left, right, .. } = expression else { return None; };
         if !(matches!(operator, BinaryOperator::Add | BinaryOperator::IntegerMode(crate::scalar::IntegerArithmeticKind::Add, crate::scalar::IntegerArithmeticMode::Wrapping) | BinaryOperator::Subtract)
-            || allow_finite && matches!(operator, BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Remainder))
+            || allow_finite && matches!(operator, BinaryOperator::Multiply | BinaryOperator::Divide
+                | BinaryOperator::Remainder | BinaryOperator::IntegerMode(..)))
         {
             return None;
         }
@@ -12851,7 +12852,7 @@ impl StructuralWalker<'_, '_> {
                         {
                             self.structure.observed_f64_binary.insert(ordinal,(left,operator.clone(),right));
                         } else if is_integer_type(lhs) && lhs==rhs && lhs==output
-                            && matches!(operator,BinaryOperator::IntegerMode(crate::scalar::IntegerArithmeticKind::Add, crate::scalar::IntegerArithmeticMode::Wrapping)|BinaryOperator::BitAnd|BinaryOperator::BitXor
+                            && matches!(operator,BinaryOperator::IntegerMode(..)|BinaryOperator::BitAnd|BinaryOperator::BitXor
                                 |BinaryOperator::BitOr|BinaryOperator::ShiftLeft|BinaryOperator::ShiftRight) {
                             self.structure.prepared_machine_integer_binary.insert(ordinal,(left,operator.clone(),right));
                         } else if lhs==rhs && matches!(lhs,ScalarType::Enum(_)) && *output==ScalarType::Bool

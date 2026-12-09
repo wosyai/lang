@@ -1541,6 +1541,7 @@ impl<'a> ScopedAuthoredReturn<'a> for NamedAuthoredReturn<'a> {
 enum AuthoredIntegerOperation {
     Add,
     WrappingAdd,
+    MachineMode(crate::scalar::IntegerArithmeticKind, crate::scalar::IntegerArithmeticMode),
     Subtract,
     Multiply,
     Divide,
@@ -1553,6 +1554,7 @@ impl AuthoredIntegerOperation {
         Some(match operator {
             BinaryOperator::Add => Self::Add,
             BinaryOperator::IntegerMode(crate::scalar::IntegerArithmeticKind::Add, crate::scalar::IntegerArithmeticMode::Wrapping) => Self::WrappingAdd,
+            BinaryOperator::IntegerMode(kind, mode) => Self::MachineMode(*kind, *mode),
             BinaryOperator::Subtract => Self::Subtract,
             BinaryOperator::Multiply => Self::Multiply,
             BinaryOperator::Divide => Self::Divide,
@@ -1569,6 +1571,31 @@ impl AuthoredIntegerOperation {
             (Self::Add, left, right) => left.as_ref() + right.as_ref(),
             (Self::WrappingAdd, left, right) =>
                 super::typecheck::wrapping_integer_sum(left.as_ref(), right.as_ref(), min, max)?,
+            (Self::MachineMode(kind, mode), left, right) => {
+                use crate::scalar::{IntegerArithmeticKind as Kind, IntegerArithmeticMode as Mode};
+                use num_bigint::Sign::{Minus, NoSign};
+                // This typed operator lowers to a reserved std helper,
+                // not a user overload. Mirror its value, not runtime work.
+                let (left, right) = (left.as_ref(), right.as_ref());
+                let value = match kind {
+                    Kind::Add => left + right,
+                    Kind::Subtract => left - right,
+                    Kind::Multiply => left * right,
+                    Kind::Divide | Kind::Remainder if right.sign() == NoSign => return None,
+                    Kind::Divide => left / right,
+                    Kind::Remainder => left % right,
+                };
+                match mode {
+                    Mode::Saturating => value.max(min.clone()).min(max.clone()),
+                    Mode::Wrapping => {
+                        // Reduce relative to the lower bound of the
+                        // original type; BigInt remainder can be negative.
+                        let width = max - min + BigInt::from(1u8);
+                        let offset = (value - min) % &width;
+                        if offset.sign() == Minus { min + offset + width } else { min + offset }
+                    }
+                }
+            }
             (Self::Subtract, Cow::Owned(left), Cow::Owned(right)) => left - right,
             (Self::Subtract, Cow::Owned(left), right) => left - right.as_ref(),
             (Self::Subtract, left, Cow::Owned(right)) => left.as_ref() - right,
