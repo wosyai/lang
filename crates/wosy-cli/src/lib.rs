@@ -2,3 +2,5 @@
 
 #[cfg(unix)]
 pub mod daemon_client;
+
+pub mod cst_store;

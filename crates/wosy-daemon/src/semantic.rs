@@ -237,6 +237,6 @@ mod tests {
         let key = SemanticQuery::Operation { root: template.into(), ordinal: occurrence.ordinal };
         assert!(matches!(session.read(key), SemanticLookup::Found(_)));
         let observations = capture(&session.finish(), |_| Some(a.clone())).unwrap();
-        assert!(!revalidate(&later, &observations, |_| Some(b)).unwrap());
+        assert!(!revalidate(&later, &observations, |_| Some(b.clone())).unwrap());
     }
 }
