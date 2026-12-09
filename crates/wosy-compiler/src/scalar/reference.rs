@@ -7787,6 +7787,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) edges: HashMap<(OccurrenceParent, OccurrenceEdge), OccurrenceNode>,
     pub(super) checked_types: CheckedOccurrenceTypes,
     pub(super) constants: HashMap<OccurrenceOrdinal, SemanticConstant>,
+    pub(super) call_type_arguments: HashMap<OccurrenceOrdinal, Vec<ScalarType>>,
     pub(super) match_arms: HashMap<OccurrenceOrdinal, Vec<Option<u32>>>,
     pub(super) binding_slots: HashMap<(ByteSpan, ByteSpan), Option<SemanticLocalSlot>>,
     callable_providers: HashMap<OccurrenceOrdinal, callable_provenance::CallableProvider>,
@@ -7827,6 +7828,7 @@ impl OccurrenceStructure {
             edges: HashMap::new(),
             checked_types: CheckedOccurrenceTypes::default(),
             constants: HashMap::new(),
+            call_type_arguments: HashMap::new(),
             match_arms: HashMap::new(),
             binding_slots: HashMap::new(),
             callable_providers: HashMap::new(),
@@ -9280,7 +9282,10 @@ impl StructuralWalker<'_, '_> {
                 }
             }
 
-            ScalarExpression::Call { arguments, .. } => {
+            ScalarExpression::Call { arguments, type_arguments, .. } => {
+                if !type_arguments.is_empty() {
+                    self.structure.call_type_arguments.insert(ordinal, type_arguments.iter().map(|arg| arg.ty.clone()).collect());
+                }
                 if let Some(signature) = self.occurrence_typing.take_call(expression) {
                     self.checked_call_signatures.insert(ordinal, signature);
                 }

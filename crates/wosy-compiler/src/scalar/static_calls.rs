@@ -290,6 +290,16 @@ impl PreparedScalarProject {
         SemanticQuerySession::new(self)
     }
 
+    pub(super) fn semantic_namespace_target(
+        &self, module: &SemanticModuleId, binding: &str,
+    ) -> SemanticLookup<SemanticModuleId> {
+        self.semantic_modules.namespace_target(&self.project, module, binding)
+    }
+
+    pub(super) fn semantic_target_layout(&self, module: &SemanticModuleId) -> SemanticLookup<ScalarTargetLayout> {
+        self.semantic_modules.module(&self.project, module).map(|module| module.target_layout)
+    }
+
     /// Observe one module member in the accepted Prepare snapshot, without
     /// running build validation or generating code.
     pub fn semantic_module_member(
@@ -318,7 +328,7 @@ impl PreparedScalarProject {
     /// Observe the prepared initialization region without binding LLVM
     /// nodes or running startup validation.
     pub fn semantic_initialization(&self, module: &SemanticModuleId) -> SemanticInitializationRead<'_> {
-        self.semantic_modules.initialization(&self.calls, module)
+        self.semantic_modules.initialization(&self.project, &self.calls, module)
     }
 
     pub fn project(&self) -> &ScalarProject {

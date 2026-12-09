@@ -7,6 +7,8 @@ use super::*;
 use serde::{Deserialize, Serialize};
 
 mod flow;
+mod invocation;
+pub use invocation::{SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget};
 mod lexical;
 mod storage;
 pub use storage::{SemanticLocalSlot, SemanticStorage};
@@ -41,6 +43,8 @@ pub enum SemanticQuery {
     ModuleInitialization(SemanticModuleId),
     CallableTemplates(SemanticBodyId),
     InitializationSteps(SemanticModuleId),
+    NamespaceTarget { module: SemanticModuleId, binding: String },
+    TargetLayout(SemanticModuleId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -67,6 +71,8 @@ pub enum SemanticFact {
     MemberType(SemanticType),
     CallableTemplates(Vec<SemanticTemplateId>),
     InitializationSteps(Vec<SemanticInitializationStep>),
+    NamespaceTarget(SemanticModuleId),
+    TargetLayout(ScalarTargetLayout),
 }
 
 /// Actual reads issued against exactly one accepted Prepare snapshot.
@@ -89,6 +95,20 @@ impl<'a> SemanticQuerySession<'a> {
         let fact = compare_query(self.prepared, &query);
         self.receipts.rows.insert(query, fact.clone());
         fact
+    }
+
+    /// Resolve through the exact namespace selected by the prepared package
+    /// graph. If the binding is absent, no target-member read is recorded.
+    pub fn namespace_member(
+        &mut self, module: &SemanticModuleId, binding: &str, name: &str,
+    ) -> SemanticLookup<SemanticFact> {
+        match self.read(SemanticQuery::NamespaceTarget { module: module.clone(), binding: binding.to_owned() }) {
+            SemanticLookup::Found(SemanticFact::NamespaceTarget(target)) =>
+                self.read(SemanticQuery::ModuleMember { module: target, name: name.to_owned() }),
+            SemanticLookup::Absent => SemanticLookup::Absent,
+            SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,
+            _ => SemanticLookup::Unavailable,
+        }
     }
 
     pub fn finish(self) -> SemanticReads {
@@ -130,6 +150,10 @@ fn compare_query(
             prepared.semantic_initialization(module).result.map(|initialization| {
                 SemanticFact::InitializationSteps(initialization.steps().collect())
             }),
+        SemanticQuery::NamespaceTarget { module, binding } =>
+            prepared.semantic_namespace_target(module, binding).map(SemanticFact::NamespaceTarget),
+        SemanticQuery::TargetLayout(module) =>
+            prepared.semantic_target_layout(module).map(SemanticFact::TargetLayout),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.
         SemanticQuery::ModuleInitialization(_) | SemanticQuery::OrdinaryBody(_) =>
@@ -138,7 +162,7 @@ fn compare_query(
 }
 
 impl<T> SemanticLookup<T> {
-    fn map<U>(self, map: impl FnOnce(T) -> U) -> SemanticLookup<U> {
+    pub(super) fn map<U>(self, map: impl FnOnce(T) -> U) -> SemanticLookup<U> {
         match self {
             Self::Found(value) => SemanticLookup::Found(map(value)),
             Self::Absent => SemanticLookup::Absent,
@@ -438,6 +462,7 @@ pub struct SemanticBody<'a> {
     pub(super) prepared: &'a reference::FunctionCallSites,
     pub template: Option<SemanticTemplateId>,
     symbols: &'a SemanticModuleIndex,
+    project: &'a ScalarProject,
 }
 
 /// Identity of an individual occurrence from its first unequivocally known
@@ -514,6 +539,7 @@ pub struct SemanticInitialization<'a> {
     region: &'a control::ModuleInitializationRegion,
     topology: &'a control::ModuleInitializationTopology,
     symbols: &'a SemanticModuleIndex,
+    project: &'a ScalarProject,
 }
 
 impl<'a> SemanticInitialization<'a> {
@@ -531,6 +557,10 @@ impl<'a> SemanticInitialization<'a> {
             matches!(self.topology.call_targets.get(&reference::OccurrenceOrdinal(ordinal)),
                 Some(control::ModuleInitializationCallTarget::Core(CoreOperationId::SystemPanic)))
         })
+    }
+
+    pub fn invocation(&self, ordinal: usize) -> SemanticLookup<SemanticInvocation> {
+        invocation::initialization(self, ordinal)
     }
 
     pub fn steps(&self) -> impl Iterator<Item = SemanticInitializationStep> + '_ {
@@ -656,6 +686,10 @@ impl<'a> SemanticBody<'a> {
 
     pub fn flow(&self) -> SemanticFlow {
         callable_flow(self.prepared)
+    }
+
+    pub fn invocation(&self, ordinal: usize) -> SemanticLookup<SemanticInvocation> {
+        invocation::callable(self.prepared, self.symbols, self.project, ordinal)
     }
 
     /// Carry identities forward when the enclosing declaration and its exact
@@ -924,8 +958,60 @@ impl SemanticModuleIndex {
 
     }
 
+    fn indexed_function<'a>(&self, project: &'a ScalarProject, id: &SemanticBodyId) -> Option<&'a ScalarFunction> {
+        let index = self.rows.get(&id.module).copied().flatten()?;
+        let mut matches = project.modules[index].items.iter().filter_map(|item| {
+            let ScalarItem::Function(function) = item else { return None; };
+            (function.name == id.name).then_some(function)
+        });
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    }
+
+    fn template_id(
+        &self, project: &ScalarProject, id: &SemanticBodyId, declaration: &ScalarFunction,
+    ) -> Option<SemanticTemplateId> {
+        Some(SemanticTemplateId {
+            function: id.clone(),
+            generic_arity: declaration.generic_parameters.len(),
+            signature: self.resolve_bound_type(project, &declaration.signature, &declaration.generic_parameters)?,
+        })
+    }
+
+    pub(super) fn module<'a>(
+        &self, project: &'a ScalarProject, id: &SemanticModuleId,
+    ) -> SemanticLookup<&'a ScalarModule> {
+        match self.rows.get(id) {
+            None => SemanticLookup::Absent,
+            Some(None) => SemanticLookup::AmbiguousModule,
+            Some(Some(ordinal)) => SemanticLookup::Found(&project.modules[*ordinal]),
+        }
+    }
+
+    pub(super) fn namespace_target(
+        &self, project: &ScalarProject, id: &SemanticModuleId, name: &str,
+    ) -> SemanticLookup<SemanticModuleId> {
+        let module = match self.module(project, id) {
+            SemanticLookup::Found(module) => module,
+            SemanticLookup::Absent => return SemanticLookup::Absent,
+            SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
+            SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+        };
+        let mut rows = module.namespace_bindings.iter().filter(|row| row.binding == name);
+        let Some(first) = rows.next() else { return SemanticLookup::Absent; };
+        let target = SemanticModuleId::from(&first.target);
+        if rows.next().is_some() {
+            return SemanticLookup::Unavailable;
+        }
+        match self.module(project, &target) {
+            SemanticLookup::Found(actual) if actual.source == first.target => SemanticLookup::Found(target),
+            SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,
+            _ => SemanticLookup::Unavailable,
+        }
+    }
+
     pub(super) fn initialization<'a>(
-        &'a self, calls: &'a reference::ProjectCallSiteResults, module: &SemanticModuleId,
+        &'a self, project: &'a ScalarProject, calls: &'a reference::ProjectCallSiteResults, module: &SemanticModuleId,
     ) -> SemanticInitializationRead<'a> {
         let result = match self.rows.get(module) {
             None => SemanticLookup::Absent,
@@ -935,7 +1021,7 @@ impl SemanticModuleIndex {
                     Some(region) => match &region.detail {
                         control::ModuleInitializationDetail::Occurrences(topology) =>
                             SemanticLookup::Found(SemanticInitialization {
-                                module: module.clone(), region, topology, symbols: self,
+                                module: module.clone(), region, topology, symbols: self, project,
                             }),
                         control::ModuleInitializationDetail::DispatchOnly => SemanticLookup::Unavailable,
                     },
@@ -987,7 +1073,7 @@ impl SemanticModuleIndex {
         let Some(prepared) = calls.function_body(module, item, None) else {
             return SemanticLookup::Unavailable;
         };
-        SemanticLookup::Found(SemanticBody { id: id.clone(), declaration, provenance: &source.source, prepared, template: None, symbols: self })
+        SemanticLookup::Found(SemanticBody { id: id.clone(), declaration, provenance: &source.source, prepared, template: None, symbols: self, project })
     }
 
     pub(super) fn templates<'a>(
@@ -1023,10 +1109,9 @@ impl SemanticModuleIndex {
         };
         let mut templates: Vec<SemanticTemplate<'_>> = Vec::with_capacity(declarations.len());
         for (arm, declaration) in declarations {
-            let Some(signature) = self.resolve_bound_type(project, &declaration.signature, &declaration.generic_parameters) else {
+            let Some(template) = self.template_id(project, id, declaration) else {
                 return SemanticLookup::Unavailable;
             };
-            let template = SemanticTemplateId { function: id.clone(), generic_arity: declaration.generic_parameters.len(), signature };
             if templates.iter().any(|row| row.id == template) {
                 return SemanticLookup::Unavailable;
             }
@@ -1035,7 +1120,7 @@ impl SemanticModuleIndex {
                 id: template.clone(),
                 body: SemanticBody {
                     id: id.clone(), declaration, provenance: &source.source,
-                    prepared, template: Some(template), symbols: self,
+                    prepared, template: Some(template), symbols: self, project,
                 },
             });
         }
@@ -1174,6 +1259,9 @@ mod tests {
             assert_eq!(call.symbol.unwrap().name, "id");
             assert_eq!(call.operation, SemanticOperation::InvokeName);
             assert_eq!(call.immediate_effect(), Some(SemanticEffect::Invoke));
+            let SemanticLookup::Found(invocation) = body.invocation(call.ordinal).clone() else { panic!("resolved invocation"); };
+            assert!(matches!(invocation.target, SemanticInvocationTarget::Instance(id) if id.template.function.name == "id"));
+            assert_eq!(invocation.signature.outputs, vec![SemanticType::Primitive(SemanticPrimitive::U8)]);
             assert!(body.operand_graph().iter().any(|edge|
                 edge.parent == SemanticNode::Expression(call.ordinal)
                     && edge.role == SemanticOperandRole::CallArgument(0)
@@ -1292,8 +1380,10 @@ mod tests {
                 module: module.clone(), name: "not_a_function".to_owned(),
             });
             assert_eq!(session.read(missing_template), SemanticLookup::Absent);
+            assert_eq!(session.namespace_member(&module, "absent_namespace", "unread"), SemanticLookup::Absent);
             let reads = session.finish();
-            assert_eq!(reads.reads().count(), 3);
+            assert_eq!(reads.reads().count(), 4);
+            assert!(!reads.reads().any(|(query, _)| matches!(query, SemanticQuery::ModuleMember { name, .. } if name == "unread")));
             assert!(reads.changed(&before).is_empty());
             assert_eq!(reads.changed(&after), vec![missing.query]);
             let other_package = SemanticModuleId::from(&source("other", "r1"));

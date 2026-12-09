@@ -23,7 +23,7 @@ fn lexical_slot(
         .get(&(binding.declaration_span, binding.block_span)).copied().flatten()
 }
 
-fn local_or_capture<'a>(
+pub(super) fn local_or_capture<'a>(
     body: &reference::FunctionCallSites, binding: &ReferenceBindingId,
     symbols: &'a SemanticModuleIndex,
 ) -> Option<SemanticStorage<'a>> {
