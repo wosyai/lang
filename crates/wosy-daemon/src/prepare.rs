@@ -80,6 +80,8 @@ pub fn prepare(
 pub struct PreparedRevision {
     pub snapshot: crate::graph::SnapshotId,
     pub typed: PreparedScalarProject,
+    pub files_rederived: usize,
+    pub files_reused: usize,
 }
 
 #[derive(Debug)]
@@ -171,12 +173,15 @@ impl PrepareBatch {
         let mut declarations = Vec::new();
         let mut edges = Vec::new();
         let mut routing = Vec::new();
+        let mut files_rederived = 0;
+        let mut files_reused = 0;
         for (slot, (entry, aliases)) in self.inputs.into_iter().enumerate() {
             edges.push(Edge {
                 to: entry.value.id()?,
                 kind: EdgeKind::Contains,
                 slot: u32::try_from(slot).map_err(|_| Error::Invalid("prepare inputs exceed graph format"))?,
             });
+            if entry.reused { files_reused += 1; } else { files_rederived += 1; }
             routing.push((entry.ast.source().clone(), aliases.clone()));
             ast_nodes.push(entry.value);
             declarations.push((entry.ast, aliases));
@@ -196,7 +201,7 @@ impl PrepareBatch {
         source.roots.insert(RootKind::Preparation, root.id()?);
         ast_nodes.push(root);
         let snapshot = store.publish_with_lease(&source, ast_nodes, Some(grant)).await?;
-        Ok(PreparedRevision { snapshot, typed })
+        Ok(PreparedRevision { snapshot, typed, files_rederived, files_reused })
     }
 }
 
@@ -290,5 +295,81 @@ pub(crate) fn compiler_diagnostic(diagnostic: wosy_compiler::Diagnostic) -> wosy
             message: label.message,
         }).collect(),
         notes: diagnostic.notes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{graph::{GraphStore, LeaseGrant, LeaseId, Retainer}, source_revision::ProducerSchema};
+    use wosy_protocol::{source::FileStructure, Identity, WorkspaceRevision};
+
+    fn file(path: &str, name: &str, value: u8) -> FileStructure {
+        let source = SourceIdentity::new("worktree".into(), "main".into(), path.into(), String::new());
+        let parsed = wosy_syntax::parse(source, format!("%%start\ni32() {name} = fn {{ {value} }};\n%%end\n"), &[]);
+        assert!(parsed.errors.is_empty());
+        FileStructure::from_lowered(&parsed.canonical_cst().snapshot().root).unwrap()
+    }
+
+    fn plan(files: &[(&str, &FileStructure)], package: Identity) -> ResolvedInputs {
+        ResolvedInputs {
+            dependency_roots: vec![],
+            selected_files: files.iter().map(|(path, _)| SelectedSource {
+                package, path: (*path).into(), project_name: "worktree".into(),
+                package_name: "main".into(), bindings: vec![],
+            }).collect(),
+            initialization_order: files.iter().map(|(path, structure)| SourceIdentity::new(
+                "worktree".into(), "main".into(), (*path).into(),
+                blake3::Hash::from_bytes(structure.executable.0).to_hex().to_string(),
+            )).collect(),
+            target: ScalarPreparationInputs { target_layout: wosy_compiler::ScalarTargetLayout::NATIVE64 },
+        }
+    }
+
+    #[tokio::test]
+    async fn reloaded_source_graph_rederives_only_the_edited_files_ast() {
+        let directory = std::env::temp_dir().join(format!("wosy-incremental-prepare-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _remove = Remove(directory.clone());
+        let store = GraphStore::open(&directory, 1_048_576, 1_048_576).await.unwrap();
+        let a = file("a.w", "f", 42);
+        let b = file("b.w", "g", 17);
+        let edited = file("b.w", "g", 18);
+        let package = Identity([4; 32]);
+        let schema = ProducerSchema { grammar: Identity([5; 32]), lowering: Identity([6; 32]) };
+        let principal = Retainer::from_authenticated([3; 32]);
+        let scope = || PreparationScope {
+            source: LeaseGrant { principal, lease: LeaseId([1; 32]), expires_unix_millis: 1000 },
+            prepared: LeaseGrant { principal, lease: LeaseId([2; 32]), expires_unix_millis: 1000 },
+            now_unix_millis: 500,
+            schema,
+        };
+        let revision = |event: u8| WorkspaceRevision {
+            event: Identity([event; 32]), executable_inputs: Identity([event; 32]), git: None,
+            project_config: Identity([1; 32]), dependencies: Identity([2; 32]),
+            grammar: schema.grammar, lowering: schema.lowering, profile: Identity([3; 32]),
+        };
+        let PreparationResponse::Prepared(cold) = prepare_revision(&store, scope(), PreparationRequest {
+            base: None, revision: revision(1), deltas: vec![
+                a.delta(package, "a.w".into(), None).unwrap(),
+                b.delta(package, "b.w".into(), None).unwrap(),
+            ],
+        }, plan(&[("a.w", &a), ("b.w", &b)], package)).await.unwrap() else { panic!("initial Prepare was rejected"); };
+        assert_eq!((cold.files_rederived, cold.files_reused), (2, 0));
+        let base = cold.snapshot.wire();
+        drop(cold);
+        store.close().await.unwrap();
+        drop(store);
+        let store = GraphStore::open(&directory, 1_048_576, 1_048_576).await.unwrap();
+        let PreparationResponse::Prepared(warm) = prepare_revision(&store, scope(), PreparationRequest {
+            base: Some(base), revision: revision(2),
+            deltas: vec![edited.delta(package, "b.w".into(), Some(&b)).unwrap()],
+        }, plan(&[("a.w", &a), ("b.w", &edited)], package)).await.unwrap() else { panic!("edited Prepare was rejected"); };
+        assert_eq!((warm.files_rederived, warm.files_reused), (1, 1));
+        store.close().await.unwrap();
     }
 }
