@@ -73,6 +73,7 @@ pub enum PreparedProofRule {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedProofArm {
+    pub span: ByteSpan,
     pub tag: u32,
     pub parameters: Vec<String>,
     pub steps: Vec<PreparedProofStep>,
@@ -668,9 +669,14 @@ impl Checker<'_> {
                             self.reject(arm.span, "proof match bindings must match the variant's payload arity");
                             continue;
                         }
+                        if arm.parameters.iter().collect::<BTreeSet<_>>().len() != arm.parameters.len() {
+                            self.reject(arm.span, "duplicate payload binding in proof match");
+                            continue;
+                        }
                         let mut local = scope.clone();
                         local.extend(&arm.parameters, &variant.payload, |position| PreparedProofInput::MatchPayload { arm: arm.span, position });
                         normalized_arms.push(PreparedProofArm {
+                            span: arm.span,
                             tag: variant.tag,
                             parameters: arm.parameters.clone(),
                             steps: self.steps(&arm.steps, &local, entry, witness_type),
