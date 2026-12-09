@@ -39,6 +39,24 @@ pub enum SourceDeltaPlan {
 }
 
 impl GraphRead<'_> {
+    pub(super) fn source_header(
+        &self,
+        source_path: &[(EdgeKind, u32)],
+        expected_package: Identity,
+        expected_path: &str,
+        project_name: String,
+        package_name: String,
+    ) -> Result<Option<(NodeId, wosy_syntax::SourceIdentity)>, Error> {
+        let Some(node) = self.follow(source_path)? else { return Ok(None); };
+        let id = node.id()?;
+        let (header, _) = typed_header(node, NodeKind::File)?;
+        if header.package != expected_package || header.path != expected_path {
+            return Err(Error::Invalid("source header differs from selected package and path"));
+        }
+        let digest = blake3::Hash::from_bytes(header.element.0).to_hex().to_string();
+        Ok(Some((id, wosy_syntax::SourceIdentity::new(project_name, package_name, header.path, digest))))
+    }
+
     pub fn known_file(
         &self, source_path: &[(EdgeKind, u32)], annotations_path: &[(EdgeKind, u32)],
     ) -> Result<Option<KnownFile>, Error> {

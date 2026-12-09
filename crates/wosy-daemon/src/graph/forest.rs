@@ -24,6 +24,21 @@ pub struct SourceForestDelta {
 }
 
 impl GraphRead<'_> {
+    /// Read only the executable header; a warm Prepare does not traverse
+    /// any CST elements or annotation nodes for this file.
+    pub fn selected_file_provenance(
+        &self,
+        package: Identity,
+        path: &str,
+        project_name: String,
+        package_name: String,
+    ) -> Result<Option<(NodeId, wosy_syntax::SourceIdentity)>, Error> {
+        let slots = file_slots(file_key(package, path));
+        let chain = std::iter::once(EXECUTABLE_SLOT).chain(slots).chain([FILE])
+            .map(|slot| (EdgeKind::Contains, slot)).collect::<Vec<_>>();
+        self.source_header(&chain, package, path, project_name, package_name)
+    }
+
     /// Locate one file from this capability, without accepting arbitrary
     /// graph addresses or traversing sibling files.
     pub fn selected_file(&self, package: Identity, path: &str) -> Result<Option<super::KnownFile>, Error> {

@@ -27,6 +27,22 @@ impl LoweredFile {
     pub fn reused(&self) -> bool { self.reused }
 }
 
+fn retained_file(
+    current: crate::graph::NodeId,
+    source: &SourceIdentity,
+    producer: [u8; 32],
+    previous: Option<&Node>,
+) -> Result<Option<LoweredFile>, Error> {
+    let dependency = Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: current };
+    let Some(cached) = previous.filter(|node| node.kind() == NodeKind::Ast && node.edges() == [dependency])
+        else { return Ok(None); };
+    let entry: FileAst = serde_json::from_slice(cached.data())?;
+    if entry.producer == producer && entry.declarations.source() == source {
+        return Ok(Some(LoweredFile { value: cached.clone(), ast: entry.declarations, reused: true }));
+    }
+    Ok(None)
+}
+
 /// Verify custody, revision and producer before reading a saved AST.
 /// The candidate is selected by the daemon from a prior authorized root.
 pub fn derive_file(
@@ -35,17 +51,10 @@ pub fn derive_file(
     producer: [u8; 32],
     previous: Option<&Node>,
 ) -> Result<LoweredFile, Error> {
-    let dependency = Edge {
-        kind: EdgeKind::DerivedFrom,
-        slot: 0,
-        to: file.executable_file(),
-    };
-    if let Some(cached) = previous.filter(|node| node.kind() == NodeKind::Ast && node.edges() == [dependency]) {
-        let entry: FileAst = serde_json::from_slice(cached.data())?;
-        if entry.producer == producer && entry.declarations.source() == &source {
-            return Ok(LoweredFile { value: cached.clone(), ast: entry.declarations, reused: true });
-        }
+    if let Some(cached) = retained_file(file.executable_file(), &source, producer, previous)? {
+        return Ok(cached);
     }
+    let dependency = Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: file.executable_file() };
     let executable = file.canonical_cst(source, false)?;
     let entry = FileAst {
         producer,
@@ -128,10 +137,16 @@ impl PrepareBatch {
         }
         let mut batch = Self::new(current.selected_snapshot()?, producer);
         for entry in files {
-            let file = current.selected_file(entry.package, &entry.path)?
-                .ok_or(Error::Invalid("resolved source is absent from the accepted snapshot"))?;
-            let source = file.executable_provenance(entry.project_name, entry.package_name);
-            let ast = derive_file(&file, source, producer, previous_asts.get(&file.executable_file()))?;
+            let (file_id, source) = current.selected_file_provenance(
+                entry.package, &entry.path, entry.project_name, entry.package_name,
+            )?.ok_or(Error::Invalid("resolved source is absent from the accepted snapshot"))?;
+            let ast = if let Some(cached) = retained_file(file_id, &source, producer, previous_asts.get(&file_id))? {
+                cached
+            } else {
+                let file = current.selected_file(entry.package, &entry.path)?
+                    .ok_or(Error::Invalid("accepted source header has no complete file"))?;
+                derive_file(&file, source, producer, None)?
+            };
             batch.add(ast, entry.bindings);
         }
         Ok(batch)
