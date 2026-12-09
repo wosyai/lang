@@ -29,7 +29,8 @@ pub use scalar::{
     ScalarProgram, ScalarProject, ScalarProjectPreparationRejection, ScalarProjectValidation,
     ScalarSourceDeclarations, ScalarStruct, ScalarStructField, ScalarStructFieldId, ScalarStructId,
     ScalarStructLiteral, ScalarStructLiteralField, ScalarTargetLayout, ScalarType,
-    ScalarValidation, UnaryOperator,
+    ScalarValidation, SemanticLookup, SemanticModuleId, SemanticPrimitive, SemanticQuery,
+    SemanticRead, SemanticType, UnaryOperator,
 };
 
 mod llvm;

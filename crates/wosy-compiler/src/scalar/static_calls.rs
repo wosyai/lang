@@ -174,6 +174,7 @@ impl PreparedProgram {
 }
 
 pub struct PreparedScalarProject {
+    semantic_modules: semantic::SemanticModuleIndex,
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
 }
@@ -280,7 +281,18 @@ impl PreparedScalarProject {
                 kind: ProjectPreparationRejectionKind::StaticLookup(calls),
             });
         }
-        Ok(Self { project, calls })
+        let semantic_modules = semantic::SemanticModuleIndex::new(&project);
+        Ok(Self { project, calls, semantic_modules })
+    }
+
+    /// Observe one module member in the accepted Prepare snapshot, without
+    /// running build validation or generating code.
+    pub fn semantic_module_member(
+        &self,
+        module: &SemanticModuleId,
+        name: &str,
+    ) -> SemanticRead<SemanticType> {
+        self.semantic_modules.member(&self.project, module, name)
     }
 
     pub fn project(&self) -> &ScalarProject {

@@ -4292,6 +4292,8 @@ mod occurrence_obligations;
 mod reference;
 pub(crate) use reference::PreparedCaptureCell;
 mod static_calls;
+mod semantic;
+pub use semantic::{SemanticLookup, SemanticModuleId, SemanticPrimitive, SemanticQuery, SemanticRead, SemanticType};
 pub(crate) use reference::aggregate::{AggregateReservations, ClosedAggregates, ClosedBody, ClosedCall, ClosedInitializer, ClosedInitializerInput, ClosedInput, ClosedReturn};
 pub(crate) use static_calls::{BoundLexicalCallable, PreparedProgram};
 pub use static_calls::{
