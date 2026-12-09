@@ -21,3 +21,6 @@ pub mod resources;
 pub mod source_revision;
 
 pub mod projection;
+
+#[cfg(feature = "compiler-kernel")]
+pub mod session;
