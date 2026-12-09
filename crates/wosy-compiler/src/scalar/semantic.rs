@@ -685,12 +685,24 @@ fn checked_occurrence_type(
 
 /// Explicit assignment stages from the Prepare topology. Output projection
 /// may refer to the same producer more than once; it is not reevaluation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SemanticAssignment {
     pub evaluations: Vec<usize>,
     pub outputs: Vec<(usize, usize)>,
     pub destinations: Vec<usize>,
     pub resume: (usize, usize),
+}
+
+impl SemanticAssignment {
+    fn from_group(assignment: &control::AssignmentGroup) -> Self {
+        let continuation = assignment.continuation();
+        Self {
+            evaluations: assignment.rhs_evaluations().map(|row| row.expression.0).collect(),
+            outputs: assignment.projected_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
+            destinations: assignment.destinations().map(|row| row.destination.0).collect(),
+            resume: (continuation.block.0, continuation.item),
+        }
+    }
 }
 
 /// Structural initialization steps. These describe evaluation rather than
@@ -892,14 +904,7 @@ impl<'a> SemanticBody<'a> {
     }
 
     fn assignment(&self, block: reference::BlockOrdinal, item: usize) -> Option<SemanticAssignment> {
-        let assignment = self.prepared.assignments.get(&(block, item))?;
-        let continuation = assignment.continuation();
-        Some(SemanticAssignment {
-            evaluations: assignment.rhs_evaluations().map(|row| row.expression.0).collect(),
-            outputs: assignment.projected_outputs().map(|row| (row.producer.expression.0, row.output)).collect(),
-            destinations: assignment.destinations().map(|row| row.destination.0).collect(),
-            resume: (continuation.block.0, continuation.item),
-        })
+        self.prepared.assignments.get(&(block, item)).map(SemanticAssignment::from_group)
     }
 
     /// Observe the ordered evaluation/projection/destination groups in one

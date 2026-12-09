@@ -3,8 +3,9 @@
 //! re-resolve a place. All semantic reads participate in the caller's receipt.
 
 use super::{
-    ScalarReferenceMutability, SemanticConstant, SemanticExecutionAddress, SemanticFact,
-    SemanticFlow, SemanticFlowPoint, SemanticLookup, SemanticNode,
+    ScalarReferenceMutability, SemanticAssignment, SemanticAssignmentSite, SemanticConstant,
+    SemanticExecutionAddress, SemanticFact,
+    SemanticFlow, SemanticFlowPoint, SemanticInvocation, SemanticLookup, SemanticNode,
     SemanticOperandRole, SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
 };
@@ -28,6 +29,7 @@ pub(super) enum PlaceStep {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PreparedPlace {
+    pub(super) owner: SemanticExecutionAddress,
     pub(super) root: PlaceRoot,
     pub(super) steps: Vec<PlaceStep>,
     pub(super) ty: SemanticType,
@@ -145,7 +147,94 @@ pub(super) fn prepare_place(
         (tag, _, _) = operation(session, root, current)?;
     };
     steps.reverse();
-    Ok(PreparedPlace { root: resolved_root, steps, ty })
+    Ok(PreparedPlace { owner: root.clone(), root: resolved_root, steps, ty })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum IndexRelation {
+    Same,
+    Distinct,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PlaceRelation {
+    Equal,
+    AncestorOverlap,
+    Disjoint,
+    Unknown,
+}
+
+/// Compare direct storage shapes at the point of a request. Dereference
+/// origins and capture bindings must be resolved to their actual referents
+/// before the solver can use this result to exclude a candidate conflict.
+pub(super) fn relate_direct_places(
+    left: &PreparedPlace,
+    right: &PreparedPlace,
+    mut indexes: impl FnMut(SemanticNode, SemanticNode) -> IndexRelation,
+) -> PlaceRelation {
+    use PlaceRelation as Relation;
+    use SemanticStorageFact as Storage;
+    let (PlaceRoot::Storage(left_root), PlaceRoot::Storage(right_root)) = (&left.root, &right.root)
+    else {
+        return Relation::Unknown;
+    };
+    let only_storage_slots = left.steps.is_empty() && right.steps.is_empty();
+    let root_relation = match (left_root, right_root) {
+        (Storage::Module(a), Storage::Module(b)) => Some(a == b),
+        (Storage::Local(a), Storage::Local(b)) if left.owner == right.owner => Some(a == b),
+        (Storage::Local(_), Storage::Module(_)) | (Storage::Module(_), Storage::Local(_)) =>
+            Some(false),
+        // The current contract has not traced these bindings to a single
+        // activation or captured outer storage cell.
+        _ => None,
+    };
+    match root_relation {
+        Some(true) => {}
+        Some(false) if only_storage_slots => return Relation::Disjoint,
+        // Distinct slots can lead to the same backing. The transfer/loan
+        // engine, not this structural operation, resolves that ownership.
+        Some(false) | None => return Relation::Unknown,
+    }
+    let mut unknown = false;
+    for (l, r) in left.steps.iter().zip(&right.steps) {
+        let compared = match (l, r) {
+            (PlaceStep::Field(SemanticProjection::Field {
+                owner: a_owner, name: a_name, bits: a_bits, raw_receiver: false,
+            }), PlaceStep::Field(SemanticProjection::Field {
+                owner: b_owner, name: b_name, bits: b_bits, raw_receiver: false,
+            })) if a_owner == b_owner => {
+                if a_name == b_name {
+                    IndexRelation::Same
+                } else if a_bits.is_none() && b_bits.is_none() {
+                    IndexRelation::Distinct
+                } else {
+                    IndexRelation::Unknown
+                }
+            }
+            (PlaceStep::Index { constant: Some(SemanticConstant::Integer(a)), .. },
+             PlaceStep::Index { constant: Some(SemanticConstant::Integer(b)), .. }) => {
+                if a == b { IndexRelation::Same } else { IndexRelation::Distinct }
+            }
+            (PlaceStep::Index { operand: a, .. }, PlaceStep::Index { operand: b, .. })
+                if left.owner == right.owner => indexes(*a, *b),
+            // Different opaque projection kinds cannot be used as a proof
+            // of layout disjointness.
+            _ => return Relation::Unknown,
+        };
+        match compared {
+            IndexRelation::Same => {}
+            IndexRelation::Distinct => return Relation::Disjoint,
+            IndexRelation::Unknown => unknown = true,
+        }
+    }
+    if unknown {
+        Relation::Unknown
+    } else if left.steps.len() == right.steps.len() {
+        Relation::Equal
+    } else {
+        Relation::AncestorOverlap
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,6 +252,85 @@ pub(super) struct AccessOccurrence {
     pub(super) place: PreparedPlace,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CallOccurrence {
+    pub(super) selection: SemanticFlowPoint,
+    pub(super) execution: SemanticFlowPoint,
+    pub(super) call: SemanticInvocation,
+    pub(super) arguments: Vec<(usize, SemanticNode)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedAccesses {
+    pub(super) flow: SemanticFlow,
+    pub(super) places: Vec<AccessOccurrence>,
+    pub(super) calls: Vec<CallOccurrence>,
+    pub(super) block_assignments: Vec<AssignmentOccurrence>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AssignmentOccurrence {
+    pub(super) previous: SemanticFlowPoint,
+    pub(super) install: SemanticFlowPoint,
+    pub(super) evaluations: SemanticAssignment,
+    pub(super) destinations: Vec<PreparedPlace>,
+}
+
+fn prepare_assignment(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    block: usize,
+    item: usize,
+) -> Result<AssignmentOccurrence, MissingPlaceFact> {
+    let SemanticFact::AssignmentGroup(evaluations) = read(session, SemanticQuery::AssignmentGroup {
+        root: root.clone(), block, item,
+    })? else {
+        return Err(MissingPlaceFact::InvalidShape);
+    };
+    let destinations = evaluations.destinations.iter().map(|&ordinal| prepare_place(session, root, ordinal))
+        .collect::<Result<_, _>>()?;
+    Ok(AssignmentOccurrence {
+        previous: SemanticFlowPoint::PreviousValues(SemanticAssignmentSite::Block { block, item }),
+        install: SemanticFlowPoint::Install { block, item },
+        evaluations,
+        destinations,
+    })
+}
+
+fn prepare_call(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    ordinal: usize,
+) -> Result<CallOccurrence, MissingPlaceFact> {
+    let node = SemanticNode::Expression(ordinal);
+    let SemanticFact::Invocation(call) = read(session, SemanticQuery::Invocation {
+        root: root.clone(), ordinal,
+    })? else {
+        return Err(MissingPlaceFact::InvalidShape);
+    };
+    let SemanticFact::Operands(operands) = read(session, SemanticQuery::Operands {
+        root: root.clone(), parent: node,
+    })? else {
+        return Err(MissingPlaceFact::InvalidShape);
+    };
+    let mut arguments = Vec::new();
+    for operand in operands {
+        if let SemanticOperandRole::CallArgument(position) = operand.role {
+            arguments.push((position, operand.child));
+        }
+    }
+    arguments.sort_unstable_by_key(|(position, _)| *position);
+    if arguments.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(MissingPlaceFact::InvalidShape);
+    }
+    Ok(CallOccurrence {
+        selection: SemanticFlowPoint::SelectInvocation { occurrence: ordinal },
+        execution: SemanticFlowPoint::Execute(node),
+        call,
+        arguments,
+    })
+}
+
 /// Collect the place-based operations that evaluate at an actual CFG point.
 /// A checked address is an intent, not an issuance: the allocation state
 /// may resolve the value to null on this path. Assignment effects are
@@ -170,7 +338,7 @@ pub(super) struct AccessOccurrence {
 pub(super) fn place_accesses(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
-) -> Result<(SemanticFlow, Vec<AccessOccurrence>), MissingPlaceFact> {
+) -> Result<PreparedAccesses, MissingPlaceFact> {
     let SemanticFact::Flow(flow) = read(session, SemanticQuery::Flow(root.clone()))? else {
         return Err(MissingPlaceFact::InvalidShape);
     };
@@ -181,7 +349,8 @@ pub(super) fn place_accesses(
             _ => None,
         }
     }).collect::<std::collections::BTreeSet<_>>();
-    let mut rows = Vec::new();
+    let mut places = Vec::new();
+    let mut calls = Vec::new();
     for ordinal in ordinals {
         let tag = match operation(session, root, ordinal) {
             Ok((operation, _, _)) => operation,
@@ -190,6 +359,9 @@ pub(super) fn place_accesses(
             Err(cause) => return Err(cause),
         };
         let node = SemanticNode::Expression(ordinal);
+        if matches!(tag, SemanticOperation::InvokeName | SemanticOperation::InvokePlace) {
+            calls.push(prepare_call(session, root, ordinal)?);
+        }
         let (point, role, intent) = match tag {
             SemanticOperation::CheckedAddress(mode) =>
                 (SemanticFlowPoint::Execute(node), SemanticOperandRole::ExpressionPlace, AccessIntent::Borrow(mode)),
@@ -205,9 +377,18 @@ pub(super) fn place_accesses(
         let SemanticNode::Place(place) = child(session, root, node, role)? else {
             return Err(MissingPlaceFact::InvalidShape);
         };
-        rows.push(AccessOccurrence { point, intent, place: prepare_place(session, root, place)? });
+        places.push(AccessOccurrence { point, intent, place: prepare_place(session, root, place)? });
     }
-    Ok((flow, rows))
+    let groups = flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter_map(|point| {
+        match point {
+            SemanticFlowPoint::PreviousValues(SemanticAssignmentSite::Block { block, item }) =>
+                Some((block, item)),
+            _ => None,
+        }
+    }).collect::<std::collections::BTreeSet<_>>();
+    let block_assignments = groups.into_iter().map(|(block, item)| prepare_assignment(session, root, block, item))
+        .collect::<Result<_, _>>()?;
+    Ok(PreparedAccesses { flow, places, calls, block_assignments })
 }
 
 #[cfg(test)]
@@ -241,10 +422,13 @@ u8() inspect = fn {
         let [template] = templates.as_slice() else { panic!("expected one inspect template"); };
         let root = SemanticExecutionAddress::Callable(template.id.clone());
         let mut query = prepared.semantic_queries();
-        let (flow, rows) = place_accesses(&mut query, &root).expect("typed accesses");
-        let [read] = rows.as_slice() else { panic!("expected one indexed read: {rows:?}"); };
+        let accesses = place_accesses(&mut query, &root).expect("typed accesses");
+        let [read] = accesses.places.as_slice() else {
+            panic!("expected one indexed read: {:?}", accesses.places);
+        };
         assert_eq!(read.intent, AccessIntent::Observe);
-        assert!(flow.edges.iter().any(|edge| edge.to == read.point));
+        assert!(accesses.calls.is_empty());
+        assert!(accesses.flow.edges.iter().any(|edge| edge.to == read.point));
         assert!(query.finish().receipts().any(|receipt| matches!(receipt.query,
             SemanticQuery::Flow(_))));
     }
@@ -280,7 +464,13 @@ unit() update = fn {
             PlaceStep::Field(SemanticProjection::Field { name, .. }),
             PlaceStep::Index { constant: Some(SemanticConstant::Integer(value)), .. },
         ] if name == "bytes" && value == &1.into()));
-        assert!(query.finish().receipts().any(|receipt| matches!(receipt.query,
-            SemanticQuery::Projection { .. })));
+        let accesses = place_accesses(&mut query, &root).expect("typed block assignment");
+        let [group] = accesses.block_assignments.as_slice() else { panic!("one assignment expected"); };
+        assert_eq!(group.destinations, [place]);
+        assert_eq!(group.evaluations.outputs.len(), 1);
+        assert!(accesses.flow.edges.iter().any(|edge| edge.from == group.previous && edge.to == group.install));
+        let receipts = query.finish();
+        assert!(receipts.receipts().any(|receipt| matches!(receipt.query, SemanticQuery::Projection { .. })));
+        assert!(receipts.receipts().any(|receipt| matches!(receipt.query, SemanticQuery::AssignmentGroup { .. })));
     }
 }

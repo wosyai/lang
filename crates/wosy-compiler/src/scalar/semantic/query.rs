@@ -22,6 +22,8 @@ pub enum SemanticQuery {
     Operands { root: SemanticExecutionAddress, parent: SemanticNode },
     Flow(SemanticExecutionAddress),
     Capture { root: SemanticExecutionAddress, slot: usize },
+    /// Actual prepared projections, not a new traversal of the assignment.
+    AssignmentGroup { root: SemanticExecutionAddress, block: usize, item: usize },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -78,6 +80,7 @@ pub enum SemanticFact {
     Operands(Vec<SemanticOperand>),
     Flow(SemanticFlow),
     Capture(SemanticCaptureFact),
+    AssignmentGroup(SemanticAssignment),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -264,6 +267,16 @@ impl<'a> Execution<'a> {
             Self::Initialization(init) => (&init.topology.structure, &init.topology.occurrences),
             Self::Closure(closure) => (&closure.body.structure, &closure.body.occurrences),
         }
+    }
+
+    fn assignment_group(&self, block: usize, item: usize) -> SemanticLookup<SemanticAssignment> {
+        let key = (reference::BlockOrdinal(block), item);
+        let group = match self {
+            Self::Body(body) => body.prepared.assignments.get(&key),
+            Self::Initialization(init) => init.topology.assignments.get(&key),
+            Self::Closure(closure) => closure.body.assignments.get(&key),
+        };
+        group.map(SemanticAssignment::from_group).map_or(SemanticLookup::Absent, SemanticLookup::Found)
     }
 
     fn invocation(&self, ordinal: usize) -> SemanticLookup<SemanticInvocation> {
@@ -466,6 +479,8 @@ fn compare_query(
             .map(|body| SemanticFact::Flow(body.flow())),
         SemanticQuery::Capture { root, slot } =>
             capture_fact(prepared, root, *slot).map(SemanticFact::Capture),
+        SemanticQuery::AssignmentGroup { root, block, item } => execution(prepared, root)
+            .bind(|scope| scope.assignment_group(*block, *item).map(SemanticFact::AssignmentGroup)),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.
         SemanticQuery::ModuleInitialization(_) | SemanticQuery::OrdinaryBody(_) =>
