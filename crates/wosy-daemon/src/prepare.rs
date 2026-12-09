@@ -102,6 +102,7 @@ impl PrepareBatch {
     pub async fn finish(
         self,
         store: &crate::graph::GraphStore,
+        grant: crate::graph::LeaseGrant,
         initialization_order: Vec<SourceIdentity>,
         options: ScalarPreparationInputs,
     ) -> Result<PreparedRevision, PrepareError> {
@@ -140,7 +141,7 @@ impl PrepareBatch {
         let root = Node::new(NodeKind::Lowered, data, edges)?;
         source.roots.insert(RootKind::Preparation, root.id()?);
         ast_nodes.push(root);
-        let snapshot = store.publish(&source, ast_nodes).await?;
+        let snapshot = store.publish_with_lease(&source, ast_nodes, Some(grant)).await?;
         Ok(PreparedRevision { snapshot, typed })
     }
 }
