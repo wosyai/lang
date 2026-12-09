@@ -4,6 +4,9 @@
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
+use wosy_syntax::SyntaxKind;
+
+pub mod source;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
@@ -28,8 +31,10 @@ pub struct GitSource {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum StructuralElement {
-    Token { kind: u16, text: String },
-    Node { kind: u16, children: Vec<Identity> },
+    Token { kind: SyntaxKind, text: String },
+    Node { kind: SyntaxKind, children: Vec<Identity> },
+    Annotation { ordinal: u32, payload: String },
+    AnnotationRoot { entries: Vec<Identity> },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
