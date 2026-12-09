@@ -9,7 +9,7 @@ use super::{
     SemanticFlow, SemanticFlowPoint, SemanticNode, SemanticOperandRole, SemanticOperation, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum OriginKey {
@@ -486,6 +486,105 @@ pub(super) fn returned_loan_candidates(facts: &LocalOriginFacts) -> BTreeMap<usi
     }).collect()
 }
 
+/// A checked resource operand's provenance graph. Keep every loan and
+/// reborrow step: a matching allocation root alone is not release authority.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct ResourceProvenance {
+    pub(super) roots: BTreeSet<Loan>,
+    pub(super) external: BTreeSet<Loan>,
+    pub(super) parents: BTreeMap<Loan, Vec<Loan>>,
+    pub(super) operand: Vec<Loan>,
+    pub(super) incomplete: bool,
+}
+
+fn reaching_loans(solver: &mut Origins<'_>, point: Point, origin: Origin) -> Vec<Loan> {
+    let proposed = solver.candidates_at(point).filter_map(|(loan, source)|
+        (source == origin).then_some(loan)).collect::<Vec<_>>();
+    proposed.into_iter().filter(|&loan|
+        solver.resolve_live(Candidate { point, origin, loan }) == OriginVerdict::ReachesPoint
+    ).collect()
+}
+
+/// Query only the checked operands of real resource operations and follow
+/// their contributing parent loans at each issuance, not the current point.
+/// Separate unresolved boundaries from opaque raw roots; neither is local
+/// evidence. A cycle also cannot serve as its own evidence.
+pub(super) fn resource_provenance(
+    facts: &LocalOriginFacts,
+) -> Vec<(ResourceObservation, Option<ResourceProvenance>)> {
+    let mut solver = Origins::new(&facts.graph);
+    facts.resource_observations.iter().copied().map(|observation| {
+        let trace = observation.checked_origin.map(|origin| {
+            checked_provenance(facts, &mut solver, observation.point, origin)
+        });
+        (observation, trace)
+    }).collect()
+}
+
+fn checked_provenance(
+    facts: &LocalOriginFacts,
+    solver: &mut Origins<'_>,
+    point: Point,
+    origin: Origin,
+) -> ResourceProvenance {
+    let operand = reaching_loans(solver, point, origin);
+    let mut work = VecDeque::from(operand.clone());
+    let mut trace = ResourceProvenance { incomplete: operand.is_empty(), operand, ..Default::default() };
+    let mut seen = BTreeSet::new();
+    while let Some(loan) = work.pop_front() {
+        if !seen.insert(loan) {
+            continue;
+        }
+        match facts.sites.get(loan.0).filter(|site| site.loan == loan) {
+            Some(site) => match &site.place.root {
+                PlaceRoot::Storage(_) | PlaceRoot::Captured(_) => { trace.roots.insert(loan); }
+                PlaceRoot::CheckedReference { value: SemanticNode::Expression(occurrence), .. } => {
+                    let parents = facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 })
+                        .map_or_else(Vec::new, |&origin| reaching_loans(solver, site.creation, origin));
+                    trace.incomplete |= parents.is_empty();
+                    work.extend(parents.iter().copied());
+                    trace.parents.insert(loan, parents);
+                }
+                PlaceRoot::CheckedReference { .. } | PlaceRoot::RawPointer { .. } =>
+                    trace.incomplete = true,
+            },
+            None => {
+                if facts.incoming_loans.iter().any(|row| row.loan == loan)
+                    || facts.call_loans.iter().any(|row| row.loan == loan)
+                {
+                    trace.external.insert(loan);
+                } else {
+                    trace.incomplete = true;
+                }
+            }
+        }
+    }
+    // Loops can feed earlier issues of the same site back to the
+    // point. Retain those edges and require a later path-sensitive
+    // consumer rather than claiming a timeless release authority.
+    let mut active = BTreeMap::new();
+    for (&child, parents) in &trace.parents {
+        active.entry(child).or_insert(0usize);
+        for &parent in parents {
+            *active.entry(parent).or_default() += 1;
+        }
+    }
+    let mut leaves: VecDeque<_> = active.iter().filter_map(|(&loan, &count)| (count == 0).then_some(loan)).collect();
+    let mut unprocessed = active.len();
+    while let Some(loan) = leaves.pop_front() {
+        unprocessed -= 1;
+        for parent in trace.parents.get(&loan).into_iter().flatten() {
+            let count = active.get_mut(parent).expect("parent counted");
+            *count -= 1;
+            if *count == 0 {
+                leaves.push_back(*parent);
+            }
+        }
+    }
+    trace.incomplete |= unprocessed != 0;
+    trace
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PotentialBorrowConflict {
     pub(super) issuer: Loan,
@@ -594,6 +693,25 @@ u8() inspect = fn {
         assert!(matches!(site.place.root, PlaceRoot::Storage(_)));
         let mut pass = Origins::new(&facts.graph);
         assert_eq!(pass.resolve_live(Candidate { point, origin, loan: site.loan }), OriginVerdict::ReachesPoint);
+    }
+
+    #[test]
+    fn checked_operand_keeps_the_prepared_local_loan_as_its_root() {
+        let (facts, point, origin) = borrow_probe(r#"
+u8() inspect = fn {
+    u8 data = 4;
+    *u8 alias = &data;
+    *alias
+};
+"#);
+        let mut pass = Origins::new(&facts.graph);
+        let trace = checked_provenance(&facts, &mut pass, point, origin);
+        let loan = facts.sites[0].loan;
+        assert_eq!(trace.operand, vec![loan]);
+        assert_eq!(trace.roots, BTreeSet::from([loan]));
+        assert!(trace.parents.is_empty());
+        assert!(trace.external.is_empty());
+        assert!(!trace.incomplete);
     }
 
     #[test]
