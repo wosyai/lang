@@ -304,6 +304,12 @@ impl PreparedScalarProject {
         }
     }
 
+    /// Observe the prepared initialization region without binding LLVM
+    /// nodes or running startup validation.
+    pub fn semantic_initialization(&self, module: &SemanticModuleId) -> SemanticInitializationRead<'_> {
+        self.semantic_modules.initialization(&self.calls, module)
+    }
+
     pub fn project(&self) -> &ScalarProject {
         &self.project
     }

@@ -31,6 +31,7 @@ impl From<&SourceIdentity> for SemanticModuleId {
 pub enum SemanticQuery {
     ModuleMember { module: SemanticModuleId, name: String },
     OrdinaryBody(SemanticBodyId),
+    ModuleInitialization(SemanticModuleId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -129,6 +130,7 @@ pub struct SemanticOccurrence<'a> {
     pub role: SemanticOccurrenceRole,
     pub resolved_type: Option<&'a ScalarType>,
     pub call_target: Option<&'a ResolvedCallTarget>,
+    pub initializer_call: Option<SemanticInitializationCall<'a>>,
 }
 
 pub struct SemanticBodyRead<'a> {
@@ -166,6 +168,97 @@ pub struct SemanticBodySnapshot {
 impl SemanticBodySnapshot {
     pub fn occurrence_id(&self, ordinal: usize) -> Option<&SemanticOccurrenceId> {
         self.ids.get(ordinal)
+    }
+}
+
+/// Executed module items in Prepare order, including namespace dispatch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SemanticInitializationStep {
+    Dispatch { item: usize, binding: String, target: Option<SemanticModuleId> },
+    Binding { item: usize },
+    Evaluate { item: usize },
+}
+
+/// The checked invocation receives a typed target even when its invocation
+/// mechanism differs from that used inside an ordinary callable.
+pub struct SemanticInitializationCall<'a>(&'a control::ModuleInitializationCallTarget);
+
+impl SemanticInitializationCall<'_> {
+    pub fn core_operation(&self) -> Option<CoreOperationId> {
+        match self.0 {
+            control::ModuleInitializationCallTarget::Core(op) => Some(*op),
+            _ => None,
+        }
+    }
+
+    pub fn declaration_provenance(&self) -> Option<&SourceSpan> {
+        use control::ModuleInitializationCallTarget as Target;
+        match self.0 {
+            Target::Direct { declaration, .. } | Target::Generic { declaration, .. }
+            | Target::Extern(declaration) | Target::CallableBinding(declaration) => Some(declaration),
+            Target::CallableField { receiver, .. } => Some(receiver),
+            Target::Core(_) => None,
+        }
+    }
+}
+
+pub struct SemanticInitializationRead<'a> {
+    pub query: SemanticQuery,
+    pub result: SemanticLookup<SemanticInitialization<'a>>,
+}
+
+pub struct SemanticInitialization<'a> {
+    pub module: SemanticModuleId,
+    region: &'a control::ModuleInitializationRegion,
+    topology: &'a control::ModuleInitializationTopology,
+}
+
+impl<'a> SemanticInitialization<'a> {
+    pub fn steps(&self) -> impl Iterator<Item = SemanticInitializationStep> + '_ {
+        use control::{ModuleInitializationStepKind as Step, NamespaceTarget};
+        self.region.steps.iter().map(|step| match &step.kind {
+            Step::NamespaceDispatch { binding, target, .. } => {
+                let target = match target {
+                    NamespaceTarget::Bound(source) => Some(source.into()),
+                    NamespaceTarget::Unbound => None,
+                };
+                SemanticInitializationStep::Dispatch { item: step.item, binding: binding.clone(), target }
+            }
+            Step::BindingInitialization => SemanticInitializationStep::Binding { item: step.item },
+            Step::ExecutableItem => SemanticInitializationStep::Evaluate { item: step.item },
+        })
+    }
+
+    pub fn occurrences(&self) -> impl Iterator<Item = SemanticOccurrence<'a>> + '_ {
+        self.topology.occurrences.iter().enumerate().map(|(ordinal, row)| {
+            let key = reference::OccurrenceOrdinal(ordinal);
+            let (role, resolved_type) = checked_occurrence_type(&self.topology.structure, row.role, key);
+            SemanticOccurrence {
+                ordinal,
+                provenance: row.span,
+                role,
+                resolved_type,
+                call_target: None,
+                initializer_call: self.topology.call_targets.get(&key).map(SemanticInitializationCall),
+            }
+        })
+    }
+
+    pub fn call_outputs(&self, ordinal: usize) -> Option<&'a ScalarOutputSequence> {
+        Some(&self.topology.checked_call_signatures.get(&reference::OccurrenceOrdinal(ordinal))?.outputs)
+    }
+}
+
+fn checked_occurrence_type(
+    structure: &reference::OccurrenceStructure,
+    role: reference::OccurrenceRole,
+    ordinal: reference::OccurrenceOrdinal,
+) -> (SemanticOccurrenceRole, Option<&ScalarType>) {
+    match role {
+        reference::OccurrenceRole::Expression =>
+            (SemanticOccurrenceRole::Expression, structure.checked_types.expressions.get(&ordinal)),
+        reference::OccurrenceRole::Place =>
+            (SemanticOccurrenceRole::Place, structure.checked_types.places.get(&ordinal)),
     }
 }
 
@@ -386,19 +479,14 @@ impl<'a> SemanticBody<'a> {
         }
         body.occurrences.iter().enumerate().map(move |(i, row)| {
             let ordinal = reference::OccurrenceOrdinal(i);
-            let checked = &body.structure.checked_types;
-            let (role, resolved_type) = match row.role {
-                reference::OccurrenceRole::Expression =>
-                    (SemanticOccurrenceRole::Expression, checked.expressions.get(&ordinal)),
-                reference::OccurrenceRole::Place =>
-                    (SemanticOccurrenceRole::Place, checked.places.get(&ordinal)),
-            };
+            let (role, resolved_type) = checked_occurrence_type(&body.structure, row.role, ordinal);
             SemanticOccurrence {
                 ordinal: i,
                 provenance: row.span,
                 role,
                 resolved_type,
                 call_target: targets.get(&ordinal).copied(),
+                initializer_call: None,
             }
         })
     }
@@ -418,6 +506,28 @@ impl SemanticModuleIndex {
                 .or_insert(Some(ordinal));
         }
         Self { rows }
+    }
+
+    pub(super) fn initialization<'a>(
+        &self, calls: &'a reference::ProjectCallSiteResults, module: &SemanticModuleId,
+    ) -> SemanticInitializationRead<'a> {
+        let result = match self.rows.get(module) {
+            None => SemanticLookup::Absent,
+            Some(None) => SemanticLookup::AmbiguousModule,
+            Some(Some(ordinal)) => {
+                match calls.initialization_region(*ordinal) {
+                    Some(region) => match &region.detail {
+                        control::ModuleInitializationDetail::Occurrences(topology) =>
+                            SemanticLookup::Found(SemanticInitialization {
+                                module: module.clone(), region, topology,
+                            }),
+                        control::ModuleInitializationDetail::DispatchOnly => SemanticLookup::Unavailable,
+                    },
+                    None => SemanticLookup::Unavailable,
+                }
+            }
+        };
+        SemanticInitializationRead { query: SemanticQuery::ModuleInitialization(module.clone()), result }
     }
 
     pub(super) fn member(
@@ -565,6 +675,25 @@ mod tests {
                 steps.as_slice() else { panic!("one final output: {steps:?}"); };
             assert!(rows.iter().any(|row| row.ordinal == *occurrence && row.call_target.is_some()));
             assert!(body.branches().is_empty());
+        }
+    }
+
+    #[test]
+    fn initializer_exposes_order_and_checked_invocation_without_build() {
+        for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+            let from = source("p", "init");
+            let module = SemanticModuleId::from(&from);
+            let prepared = prepare(from, "u8() id = fn() { 7 }; u8 a = id(); u8 b = a;", layout);
+            let read = prepared.semantic_initialization(&module);
+            assert_eq!(read.query, SemanticQuery::ModuleInitialization(module));
+            let SemanticLookup::Found(init) = read.result else { panic!("typed initializer"); };
+            assert_eq!(init.steps().collect::<Vec<_>>(), vec![
+                SemanticInitializationStep::Binding { item: 1 },
+                SemanticInitializationStep::Binding { item: 2 },
+            ]);
+            let row = init.occurrences().find(|row| row.initializer_call.is_some()).expect("prepared call");
+            assert!(row.initializer_call.unwrap().declaration_provenance().is_some());
+            assert_eq!(init.call_outputs(row.ordinal).unwrap().outputs[0].ty, ScalarType::U8);
         }
     }
 
