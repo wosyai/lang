@@ -94,6 +94,12 @@ impl SourcePublication {
         Ok(Self { snapshot, nodes })
     }
 
+    pub async fn publish_for_session(
+        self, store: &GraphStore, grant: crate::graph::LeaseGrant,
+    ) -> Result<SnapshotId, Error> {
+        store.publish_with_lease(&self.snapshot, self.nodes, Some(grant)).await
+    }
+
     pub async fn publish(self, store: &GraphStore) -> Result<SnapshotId, Error> {
         store.publish(&self.snapshot, self.nodes).await
     }

@@ -20,7 +20,7 @@ pub use impact::Affected;
 pub use forest::{SourceForest, SourceForestDelta};
 pub use collect::Collection;
 pub use jobs::{JobClaim, JobId, JobPhase, JobPriority, JobRequest, JobStatus};
-pub use retention::{BlobId, CasStore, LeaseId, Retainer};
+pub use retention::{BlobId, CasStore, LeaseId, LeaseGrant, Retainer};
 
 const FORMAT: u32 = 1;
 const NODE: u8 = 1;
@@ -42,6 +42,10 @@ impl RevisionEvent {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct SnapshotId(NodeId);
+
+impl SnapshotId {
+    pub fn wire(self) -> wosy_protocol::Identity { wosy_protocol::Identity((self.0).0) }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum RootKind {
@@ -200,6 +204,14 @@ impl GraphStore {
     /// Recomputable publications are visible atomically and need not await fsync.
     /// A RootKind describes the role of a root, independently from the graph node's hash.
     pub async fn publish(&self, snapshot: &Snapshot, nodes: impl IntoIterator<Item = Node>) -> Result<SnapshotId, Error> {
+        self.publish_with_lease(snapshot, nodes, None).await
+    }
+
+    /// An externally issued root and the recipient's temporary retention
+    /// become visible in the same transaction.
+    pub async fn publish_with_lease(
+        &self, snapshot: &Snapshot, nodes: impl IntoIterator<Item = Node>, grant: Option<LeaseGrant>,
+    ) -> Result<SnapshotId, Error> {
         let _publication = self.publication.read().await;
         validate_root_roles(snapshot)?;
         let root = Node {
@@ -246,6 +258,7 @@ impl GraphStore {
                 intern(&mut tx, *node_id, node, bytes)?;
             }
             tx.set(key(ROOT, id), id.0.to_vec())?;
+            if let Some(grant) = grant { retention::write_lease(&mut tx, grant, SnapshotId(id))?; }
             match tx.commit().await {
                 Ok(()) => return Ok(SnapshotId(id)),
                 Err(surrealkv::Error::TransactionWriteConflict | surrealkv::Error::TransactionRetry) => continue,
@@ -267,6 +280,22 @@ impl GraphStore {
         let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
         if read_root(&tx, id)?.is_none() { return Ok(None); }
         Ok(Some(GraphRead { tx, root: id.0, _access: access }))
+    }
+
+    /// A wire root does not itself authorize traversal. Both lookup and
+    /// authorization use one graph read transaction and retention barrier.
+    pub async fn read_authorized(
+        &self,
+        root: wosy_protocol::Identity,
+        principal: Retainer,
+        now_unix_millis: u64,
+    ) -> Result<Option<(SnapshotId, GraphRead<'_>)>, Error> {
+        let id = SnapshotId(NodeId(root.0));
+        let Some(read) = self.read(id).await? else { return Ok(None); };
+        if !retention::has_authority(&read.tx, id, principal, now_unix_millis)? {
+            return Ok(None);
+        }
+        Ok(Some((id, read)))
     }
 
     /// Server-side reverse dependency index, not exposed on the client transport.

@@ -1,7 +1,7 @@
 use super::{load, read_root, Error, GraphStore, SnapshotId};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
-use surrealkv::{Durability, LSMIterator, Mode};
+use surrealkv::{Durability, LSMIterator, Mode, Transaction};
 
 pub(super) const LEASE: u8 = 8;
 pub(super) const PIN: u8 = 9;
@@ -23,6 +23,14 @@ impl Retainer {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LeaseId(pub [u8; 32]);
+
+#[derive(Clone, Copy, Debug)]
+pub struct LeaseGrant {
+    pub principal: Retainer,
+    pub lease: LeaseId,
+    /// Host-selected expiration; this is never assigned by the wire decoder.
+    pub expires_unix_millis: u64,
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Lease {
@@ -115,6 +123,36 @@ fn retained_key(namespace: u8, owner: Retainer, name: &[u8]) -> Vec<u8> {
     let mut key = owner_prefix(namespace, owner);
     key.extend_from_slice(name);
     key
+}
+
+pub(super) fn write_lease(tx: &mut Transaction, grant: LeaseGrant, root: SnapshotId) -> Result<(), Error> {
+    let key = retained_key(LEASE, grant.principal, &grant.lease.0);
+    tx.get_for_update(&key)?;
+    tx.set(key, serde_json::to_vec(&Lease { root, expires_unix_millis: grant.expires_unix_millis })?)?;
+    Ok(())
+}
+
+pub(super) fn has_authority(
+    tx: &Transaction, root: SnapshotId, principal: Retainer, now_unix_millis: u64,
+) -> Result<bool, Error> {
+    for namespace in [LEASE, PIN] {
+        let start = owner_prefix(namespace, principal);
+        let end = super::prefix_end(&start);
+        let mut scan = tx.range(start, end)?;
+        scan.seek_first()?;
+        while scan.valid() {
+            let value = scan.value()?;
+            let valid = if namespace == LEASE {
+                let row: Lease = serde_json::from_slice(&value)?;
+                row.root == root && row.expires_unix_millis > now_unix_millis
+            } else {
+                serde_json::from_slice::<SnapshotId>(&value)? == root
+            };
+            if valid { return Ok(true); }
+            scan.next()?;
+        }
+    }
+    Ok(false)
 }
 
 impl GraphStore {
