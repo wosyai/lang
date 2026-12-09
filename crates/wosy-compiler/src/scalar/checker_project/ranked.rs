@@ -385,7 +385,7 @@ pub(super) fn verify_capped_wide<'a>(
         return Err(ProjectCheck::Unsupported);
     }
     let mut captured = None;
-    if !matches!(verify_impl(plan, rank, Some(&mut captured), false)?, RankedInductionOutcome::Premise(InductionPremise::Established)) {
+    if !matches!(verify_impl(plan, rank, Some(&mut captured), false, None)?, RankedInductionOutcome::Premise(InductionPremise::Established)) {
         return Err(ProjectCheck::Unsupported);
     }
     captured.ok_or(ProjectCheck::Unsupported)
@@ -565,6 +565,124 @@ fn binary_prefix_cycle_count(
     u128::try_from(maximum_cycles.ok_or(ProjectCheck::Unsupported)?).map_err(|_| ProjectCheck::Unsupported)
 }
 
+pub(super) enum BinaryCitationOperand {
+    Input,
+    Offset(BigInt),
+    Literal(BigInt),
+}
+
+pub(super) struct BinaryCitationObligation {
+    pub(super) proof: wosy_syntax::SourceSpan,
+    pub(super) citation: wosy_syntax::SourceSpan,
+    pub(super) inputs: [BinaryCitationOperand; 2],
+    pub(super) rank: [Option<usize>; 2],
+    pub(super) sum: bool,
+}
+
+impl BinaryCitationObligation {
+    pub(super) fn exact_failure(
+        &self, types: &[ScalarType], actual: &[BigInt], where_domain: &[IntegerSet],
+        actual_call: Option<wosy_syntax::SourceSpan>, runtime_next: &[BigInt],
+    ) -> Option<Option<(Diagnostic, Option<wosy_syntax::SourceSpan>)>> {
+        use std::cmp::Ordering;
+        use crate::{DiagnosticLabel, DiagnosticLabelKind, DiagnosticSeverity};
+        let [first, second] = actual else { return None; };
+        let [kind0, kind1] = types else { return None; };
+        let [domain0, domain1] = where_domain else { return None; };
+        if !domain0.contains(first) || !domain1.contains(second) { return Some(None); }
+        let values = [first, second];
+        let next = std::array::from_fn::<_, 2, _>(|i| match &self.inputs[i] {
+            BinaryCitationOperand::Input => values[i].clone(),
+            BinaryCitationOperand::Offset(offset) => values[i] + offset,
+            BinaryCitationOperand::Literal(literal) => literal.clone(),
+        });
+        let reason = if !integer_literal_fits_type(&next[0], kind0)
+            || !integer_literal_fits_type(&next[1], kind1)
+        {
+            "this citation does not produce representable typed arguments"
+        } else if !domain0.contains(&next[0]) || !domain1.contains(&next[1]) {
+            "the cited arguments do not satisfy the proof's where condition"
+        } else {
+            let descent = if self.sum {
+                &next[0] + &next[1] < first + second
+            } else {
+                let mut ranked = self.rank.iter().enumerate().filter_map(|(axis, priority)| {
+                    (*priority).map(|order| (order, next[axis].cmp(values[axis])))
+                }).filter(|(_, order)| *order != Ordering::Equal);
+                ranked.by_ref().min_by_key(|(priority, _)| *priority)
+                    .is_some_and(|(_, order)| order == Ordering::Less)
+            };
+            if descent {
+                if next == runtime_next { return Some(None); }
+                "the cited call does not match the recursive call used by this proof step"
+            } else { "the cited step does not establish strict descent" }
+        };
+        Some(Some((Diagnostic {
+            code: String::new(), severity: DiagnosticSeverity::Error, message: "proof obligation failed".to_owned(),
+            labels: vec![
+                DiagnosticLabel { kind: DiagnosticLabelKind::Primary, span: self.citation.clone(), message: reason.to_owned() },
+                DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: self.proof.clone(), message: "proof declaration".to_owned() },
+            ],
+            notes: vec![format!("call entry: argument 1 = {first}, argument 2 = {second}")],
+        }, actual_call)))
+    }
+    // Called only when the current frame authenticated the citation.
+    // Return the number of consecutive frames for which both original
+    // tuples, the cited entry and the proof rank remain in that lane.
+    fn authenticated_run(
+        &self, arguments: &[BigInt], where_domain: &[IntegerSet],
+        deltas: &[BigInt; 2], runtime_translates: &[bool; 2],
+        candidate: u128,
+    ) -> Option<u128> {
+        use num_bigint::Sign::{Minus, Plus};
+        let [left,right]=arguments else {return None;};
+        let [left_domain,right_domain]=where_domain else {return None;};
+        let values=[left,right];
+        let domains=[left_domain,right_domain];
+        let zero=BigInt::default();
+        let mut limit=BigInt::from(candidate);
+        let mut differences: [(BigInt,BigInt);2]=std::array::from_fn(|_|(BigInt::default(),BigInt::default()));
+        for axis in 0..2 {
+            let (next, next_slope)=match &self.inputs[axis] {
+                BinaryCitationOperand::Input=>(values[axis].clone(),&deltas[axis]),
+                BinaryCitationOperand::Offset(offset)=>(values[axis]+offset,&deltas[axis]),
+                BinaryCitationOperand::Literal(literal)=>(literal.clone(),&zero),
+            };
+            let actual_slope=if runtime_translates[axis] {&deltas[axis]}else{&zero};
+            if next_slope != actual_slope {return Some(1);}
+            for (initial, slope) in [(values[axis],&deltas[axis]),(&next,next_slope)] {
+                let (first,last)=domains[axis].intervals().find(|(first,last)|*first<=initial && initial<=*last)?;
+                match slope.sign() {
+                    Plus=> limit=limit.min((last-initial)/slope+1u8),
+                    Minus=>limit=limit.min((initial-first)/(-slope)+1u8),
+                    _=>{}
+                }
+            }
+            differences[axis]=(next-values[axis],next_slope-&deltas[axis]);
+        }
+        let change=if self.sum {
+            (&differences[0].0+&differences[1].0,&differences[0].1+&differences[1].1)
+        } else {
+            let mut ranked=[(self.rank[0],&differences[0]),(self.rank[1],&differences[1])];
+            ranked.sort_by_key(|(priority,_)|*priority);
+            let mut decisive=None;
+            for (priority,(offset,slope)) in ranked {
+                if priority.is_none(){continue;}
+                if offset.sign() != num_bigint::Sign::NoSign {
+                    decisive=Some((offset.clone(),slope.clone()));break;
+                }
+                if slope.sign() != num_bigint::Sign::NoSign {return Some(1);}
+            }
+            decisive?
+        };
+        if change.0.sign() != Minus {return None;}
+        if change.1.sign() == Plus {
+            limit=limit.min((-change.0-1u8)/change.1+1u8);
+        }
+        u128::try_from(limit).ok()
+    }
+}
+
 pub(super) fn binary_ordinary_prefix(
     body: &FunctionCallSites, target: PreparedCallable, source: &SourceIdentity,
     args: &[&BigInt], recipe: &BinaryRankedValue, work: &mut usize,
@@ -593,7 +711,7 @@ pub(super) fn binary_ordinary_prefix(
     let mut phases=Vec::<BinaryPrefixPhase>::new();
     let mut marks=[HashMap::<BigInt,usize>::new(),HashMap::new()];
     let mut seen=HashSet::new();
-    let mut applicability=BinaryProofApplicability {args:None,suffix:None,returned_at:None};
+    let mut applicability=BinaryProofApplicability {args:None,suffix:None,returned_at:None, failed_step:None};
     let value='outer: loop {
         charge(work,tuple.len().saturating_add(1))?;
         let arguments=tuple.iter().collect::<Vec<_>>();
@@ -603,7 +721,8 @@ pub(super) fn binary_ordinary_prefix(
             if let Some(value)=&recipe.value {break value.clone();}
         }
         if !seen.insert(tuple.clone()) { return Err(ProjectCheck::Unsupported); }
-        let possible_proof_domain=applicability.args.is_none().then_some(recipe.domain.as_slice());
+        let pending_citation=applicability.failed_step.is_none() && !recipe.citations.is_empty();
+        let possible_proof_domain=(applicability.args.is_none() || pending_citation).then_some(recipe.domain.as_slice());
         for moving in 0..2 {
             let fixed=1-moving;
             let Some(&begin)=marks[moving].get(&tuple[fixed]) else {continue;};
@@ -688,13 +807,31 @@ pub(super) fn binary_ordinary_prefix(
                 next.push(value);
             }
             let site=at(output)?;
+            let mut authenticated_leaf = None;
+            let pending_leaf = if pending_citation {
+                if let Some(citation)=recipe.citations.get(&output) {
+                    let invoked = pending.last().map(|frame| frame.last_site().clone());
+                    applicability.failed_step = Some(citation.exact_failure(&parameter_types, &tuple, &recipe.domain,
+                        invoked, &next).ok_or(ProjectCheck::Unsupported)?).flatten();
+                    if applicability.failed_step.is_none() && recipe.admits(target,&arguments) {
+                        authenticated_leaf=Some(citation);
+                        false
+                    } else { applicability.failed_step.is_none() }
+                } else { false }
+            } else { false };
             let deltas = [&next[0] - &tuple[0], &next[1] - &tuple[1]];
-            let count = if translated.iter().zip(&deltas).all(|(known, delta)| *known || delta.bits() == 0)
+            let mut count = if translated.iter().zip(&deltas).all(|(known, delta)| *known || delta.bits() == 0)
                 && !guard_route.is_empty()
             {
                 binary_prefix_translation_count(&signature.parameters, ids, structure, &tuple, &deltas,
-                    &guard_route, applicability.args.is_none().then_some(recipe.domain.as_slice()), work)?
+                    &guard_route, (applicability.args.is_none() || pending_leaf).then_some(recipe.domain.as_slice()), work)?
             } else { 1 };
+            if let Some(citation)=authenticated_leaf {
+                let scans=recipe.domain.iter().map(IntegerSet::interval_count).sum::<usize>();
+                charge(work,scans.saturating_mul(2).saturating_add(12))?;
+                count=citation.authenticated_run(&tuple,&recipe.domain,&deltas,&translated,count)
+                    .ok_or(ProjectCheck::Unsupported)?;
+            }
             if count > 1 {
                 let depth = BigInt::from(count);
                 for (axis, delta) in deltas.iter().enumerate() {
@@ -736,19 +873,27 @@ pub(super) fn binary_ordinary_prefix(
 pub(super) fn verify<'a>(
     plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>,
 ) -> Result<RankedInductionOutcome<'a>, ProjectCheck> {
-    verify_impl(plan, rank, None, false)
+    verify_impl(plan, rank, None, false, None)
 }
 
 pub(super) fn verify_binary_step_diagnostic<'a>(
     plan: &'a PlannedModuleProof<'_>, rank:&TypedInductionRank<'_>,
 )->Result<RankedInductionOutcome<'a>,ProjectCheck> {
-    verify_impl(plan,rank,None,rank.entries().len()==2&&rank.float_entry().is_none())
+    verify_impl(plan,rank,None,rank.entries().len()==2&&rank.float_entry().is_none(), None)
+}
+
+pub(super) fn verify_reached_binary<'a>(
+    plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>,
+    citations: &mut HashMap<OccurrenceOrdinal, BinaryCitationObligation>,
+) -> Result<RankedInductionOutcome<'a>, ProjectCheck> {
+    verify_impl(plan, rank, None, false, Some(citations))
 }
 
 fn verify_impl<'a>(
     plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>,
     mut capture: Option<&mut Option<CappedTailRecipe>>,
     diagnose_binary_step: bool,
+    mut capture_citations: Option<&mut HashMap<OccurrenceOrdinal, BinaryCitationObligation>>,
 ) -> Result<RankedInductionOutcome<'a>, ProjectCheck> {
     let typed = &plan.typed;
     let body = typed.body;
@@ -918,6 +1063,33 @@ fn verify_impl<'a>(
                 // the return expression used to close this proof.
                 if let Some(diagnostic)=exact_binary_step_diagnostic(plan,rank,self_step,&path,&entry,&args,&next,&mut work)? {
                     return Ok(RankedInductionOutcome::StepRefuted(diagnostic));
+                }
+            }
+            if let Some(citations) = &mut capture_citations {
+                if !path.reachable() {
+                    matched_calls += 1;
+                    continue;
+                }
+                if rewrite.is_none() && matches!(next, InductionPremise::NotStrict | InductionPremise::CalleeWhereUnproved) {
+                    let [first, second] = args.as_slice() else { return Err(ProjectCheck::Unsupported); };
+                    let [first_priority, second_priority] = rank.priorities.as_slice() else { return Err(ProjectCheck::Unsupported); };
+                    let operand = |arg: &Coordinate<'_>| -> Result<BinaryCitationOperand, ProjectCheck> {
+                        Ok(match arg {
+                            Coordinate::Entry => BinaryCitationOperand::Input,
+                            Coordinate::Offset {add, magnitude} => BinaryCitationOperand::Offset(if *add { (*magnitude).clone() } else { -*magnitude }),
+                            Coordinate::Literal(value) => BinaryCitationOperand::Literal(value.as_ref().clone()),
+                            _ => return Err(ProjectCheck::Unsupported),
+                        })
+                    };
+                    let ScalarBlockItem::Expression(step) = self_step else { return Err(ProjectCheck::Unsupported); };
+                    let span = |range| wosy_syntax::SourceSpan::new(plan.proof_source.clone(), range);
+                    if citations.insert(output, BinaryCitationObligation {
+                        proof: span(wosy_syntax::byte_span(plan.proof)), citation: span(expression_span(step)),
+                        inputs: [operand(first)?, operand(second)?], rank: [*first_priority, *second_priority],
+                        sum: rank.sum,
+                    }).is_some() { return Err(ProjectCheck::Unsupported); }
+                    matched_calls += 1;
+                    continue;
                 }
             }
             check_tail(plan, rank, output, runtime, &args)?;

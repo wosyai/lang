@@ -11853,6 +11853,7 @@ pub struct MainFlowProofReceipt {
     pub additional_symbolic_diagnostics: Vec<SymbolicProofDiagnostic>,
     /// A failing proof step has a feasible entry but does not require a callable return.
     pub symbolic_step_diagnostics: Vec<Diagnostic>,
+    pub actual_step_diagnostics: Vec<Diagnostic>,
     pub entry_evidence: Option<Box<ScalarOrderedEntryEvidence>>,
 }
 
@@ -16132,7 +16133,7 @@ fn plain_ordered_receipt(run: PreparedOrderedRun<ProofFreeOrderedEvidence>) -> R
         mixed_context_after_scalar: None,
         active: run.active, directives: run.directives, diagnostics: Vec::new(), contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None, aggregate_diagnostics: Vec::new(),
         symbolic_diagnostic: None, additional_symbolic_diagnostics: Vec::new(),
-        symbolic_step_diagnostics: run.symbolic_step_diagnostics,
+        actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics: run.symbolic_step_diagnostics,
         entry_evidence: run.entry_evidence,
     })
 }
@@ -16294,7 +16295,7 @@ fn run_mixed_scalar_contextual(
         mixed_context_after_scalar: report.mixed_context_after_scalar, active: report.active, directives: report.directives,
         diagnostics: report.actual.observed.diagnostics, contextual_diagnostic: contextual.next(),
         additional_contextual_diagnostics: contextual.collect(), pointer_effect_diagnostic: None,
-        aggregate_diagnostics: Vec::new(), symbolic_diagnostic, additional_symbolic_diagnostics, symbolic_step_diagnostics: report.symbolic_step_diagnostics, entry_evidence: report.entry_evidence,
+        aggregate_diagnostics: Vec::new(), symbolic_diagnostic, additional_symbolic_diagnostics, actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics: report.symbolic_step_diagnostics, entry_evidence: report.entry_evidence,
     })
 }
 
@@ -16426,7 +16427,7 @@ fn contextual_ordered_receipt(mut report:PreparedOrderedRun<ProofFreeOrderedEvid
         mixed_context_after_scalar: None,
         active: report.active, directives: report.directives, diagnostics: Vec::new(), contextual_diagnostic,
         additional_contextual_diagnostics: rest.collect(), pointer_effect_diagnostic: None, aggregate_diagnostics: Vec::new(),
-        symbolic_diagnostic: None, additional_symbolic_diagnostics: Vec::new(), symbolic_step_diagnostics: Vec::new(), entry_evidence: None,
+        symbolic_diagnostic: None, additional_symbolic_diagnostics: Vec::new(), actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics: Vec::new(), entry_evidence: None,
     })
 }
 
@@ -20777,7 +20778,7 @@ impl PreparedStartupAuthoredCheck {
                 active, mixed_context_after_scalar: None, directives, diagnostics: Vec::new(),
                 contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None,
                 aggregate_diagnostics: Vec::new(), symbolic_diagnostic: None, additional_symbolic_diagnostics: Vec::new(),
-                symbolic_step_diagnostics: Vec::new(),
+                actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics: Vec::new(),
                 entry_evidence: None,
             }, Some(completion),
         ))
@@ -21721,7 +21722,7 @@ fn run_private_contextual_startup(
         active: true, mixed_context_after_scalar: None, directives: if selected.is_some() { effects.records } else { Vec::new() },
         diagnostics: Vec::new(), contextual_diagnostic, additional_contextual_diagnostics: diagnostic.collect(),
         pointer_effect_diagnostic: None, aggregate_diagnostics: Vec::new(), symbolic_diagnostic: None,
-        additional_symbolic_diagnostics: Vec::new(), symbolic_step_diagnostics: Vec::new(), entry_evidence: None,
+        additional_symbolic_diagnostics: Vec::new(), actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics: Vec::new(), entry_evidence: None,
     }, selected))
 }
 
@@ -22036,7 +22037,7 @@ fn run_private_mixed_root_context(
         active: true, mixed_context_after_scalar: Some(order), directives: effects.records,
         diagnostics: evidence.observed.diagnostics, contextual_diagnostic, additional_contextual_diagnostics: contextual.collect(),
         pointer_effect_diagnostic: None, aggregate_diagnostics: Vec::new(), symbolic_diagnostic,
-        additional_symbolic_diagnostics, symbolic_step_diagnostics: Vec::new(), entry_evidence: None,
+        additional_symbolic_diagnostics, actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics: Vec::new(), entry_evidence: None,
     }, end))
 }
 
@@ -22154,7 +22155,7 @@ fn run_private_citation_catalog(
     Ok((MainFlowProofReceipt {
         active, mixed_context_after_scalar: None, directives: effects.records, diagnostics: evidence.observed.diagnostics,
         contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None,
-        aggregate_diagnostics: Vec::new(), symbolic_diagnostic, additional_symbolic_diagnostics, symbolic_step_diagnostics: effects.symbolic_step_diagnostics, entry_evidence: None,
+        aggregate_diagnostics: Vec::new(), symbolic_diagnostic, additional_symbolic_diagnostics, actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics: effects.symbolic_step_diagnostics, entry_evidence: None,
     }, end))
 }
 
@@ -22800,7 +22801,8 @@ fn run_private_named_after_startup_in_mode(
         } else if plan.typed.body.boundary.parameters.len()==2 {
             if !plans.is_empty() || expected.is_some() || qualified {return Err(ProjectCheck::Unsupported);}
             let rank=plan.typed.measure.as_ref().ok_or(ProjectCheck::Unsupported)?;
-            let outcome=plan.verify_induction_return_witness(rank)?;
+            let mut citations=HashMap::new();
+            let outcome=ranked::verify_reached_binary(plan, rank, &mut citations)?;
             let TypedProofGoal::Literal {operator:BinaryOperator::Equal,bound,..}=&plan.typed.goal
                 else {return Err(ProjectCheck::Unsupported);};
             let where_guard=checked_scalar_guard_slots_with_arity::<true>(plan.typed.body,
@@ -22810,6 +22812,7 @@ fn run_private_named_after_startup_in_mode(
                 vec![IntegerSet::default();2]
             } else {where_guard.integer_rectangle(plan.typed.body,&mut work).ok_or(ProjectCheck::Unsupported)?};
             let (verified,refutation)=match outcome {
+                RankedInductionOutcome::Premise(InductionPremise::Established|InductionPremise::Unreachable) if !citations.is_empty()=>(None,None),
                 RankedInductionOutcome::Premise(InductionPremise::Established|InductionPremise::Unreachable)=>
                     (Some(VerifiedInductionExactReturn {target:plan.target,result_type:plan.typed.result_type,
                         value:bound,where_guard,used:false}),None),
@@ -22828,7 +22831,7 @@ fn run_private_named_after_startup_in_mode(
                 RankedInductionOutcome::NoApplicable=>(None,None),
                 _=>return Err(ProjectCheck::Unsupported),
             };
-            let recipe=BinaryRankedValue {target:plan.target,domain,value:verified.as_ref().map(|rank|rank.value.clone()),refutation,
+            let recipe=BinaryRankedValue {target:plan.target,domain,value:verified.as_ref().map(|rank|rank.value.clone()),refutation,citations,
                 nested_edges:nested_rank_edges.iter().map(|&(_,_,span)|span).collect(),all_authored,
                 observed_applicability:HashMap::new()};
             (verified,None,Some(recipe))
@@ -22876,10 +22879,12 @@ fn run_private_named_after_startup_in_mode(
         active = true;
     }
     let mut binary_diagnostics=Vec::new();
+    let mut actual_step_diagnostics=Vec::new();
     if let Some(recipe)=trace.binary_ranked_value.as_ref().filter(|value|value.value.is_none()) {
-        let (observed, diagnostics)=recipe.review_unsummarized_calls(&trace.ranked_observations,&owner.source,ranked_sites.len())?;
+        let (observed, diagnostics, steps)=recipe.review_unsummarized_calls(&trace.ranked_observations,&owner.source,ranked_sites.len())?;
         active |= observed;
         binary_diagnostics=diagnostics;
+        actual_step_diagnostics=steps;
     }
     let mut effects = OrderedFailures { records, ..OrderedFailures::default() };
     let observed_count=trace.named_observations.len();
@@ -22993,7 +22998,7 @@ fn run_private_named_after_startup_in_mode(
     Ok((MainFlowProofReceipt {
         active, directives: effects.records, diagnostics, contextual_diagnostic: None,
         additional_contextual_diagnostics: Vec::new(), mixed_context_after_scalar: None, pointer_effect_diagnostic: None,
-        aggregate_diagnostics: Vec::new(), symbolic_diagnostic, additional_symbolic_diagnostics, symbolic_step_diagnostics: effects.symbolic_step_diagnostics, entry_evidence: None,
+        aggregate_diagnostics: Vec::new(), symbolic_diagnostic, additional_symbolic_diagnostics, actual_step_diagnostics, symbolic_step_diagnostics: effects.symbolic_step_diagnostics, entry_evidence: None,
     }, end))
 }
 
@@ -23003,6 +23008,7 @@ struct BinaryRankedValue {
     domain: Vec<IntegerSet>,
     value: Option<BigInt>,
     refutation:Option<BinaryRankedRefutation>,
+    citations:HashMap<OccurrenceOrdinal,ranked::BinaryCitationObligation>,
     nested_edges:HashSet<ByteSpan>,
     // Record the actual covered entry separately from the original call.
     // A retained suffix does not mean the outer entry was applicable.
@@ -23015,6 +23021,7 @@ struct BinaryProofApplicability {
     args:Option<Vec<BigInt>>,
     suffix:Option<wosy_syntax::SourceSpan>,
     returned_at:Option<wosy_syntax::SourceSpan>,
+    failed_step:Option<(Diagnostic,Option<wosy_syntax::SourceSpan>)>,
 }
 
 #[cfg(feature = "internal-checker")]
@@ -23031,11 +23038,12 @@ struct BinaryRankedRefutation {
 impl BinaryRankedValue {
     fn review_unsummarized_calls(
         &self, observed:&[failure_search::StartupProofObservation], root:&SourceIdentity, direct:usize,
-    )->Result<(bool,Vec<MainFlowProofDiagnostic>),ProjectCheck> {
+    )->Result<(bool,Vec<MainFlowProofDiagnostic>,Vec<Diagnostic>),ProjectCheck> {
         if self.value.is_some() || self.observed_applicability.len()!=observed.len()
             || observed.iter().filter(|entry|!self.nested_edges.contains(&entry.site.range)).count()!=direct
         {return Err(ProjectCheck::Unsupported);}
         let mut diagnostics=Vec::new();
+        let mut steps=Vec::new();
         let mut active=false;
         for (index, actual) in observed.iter().enumerate() {
             let entry=self.observed_applicability.get(&index).ok_or(ProjectCheck::Unsupported)?;
@@ -23044,10 +23052,21 @@ impl BinaryRankedValue {
                 || actual.parameters.iter().zip(&actual.arguments).any(|(ty,value)|!integer_literal_fits_type(value,ty))
             {return Err(ProjectCheck::Unsupported);}
             let Some(args)=entry.args.as_ref() else {continue;};
-            let rejected=self.refutation.as_ref().ok_or(ProjectCheck::Unsupported)?;
             if args.len()!=actual.parameters.len() || !self.admits(actual.target,&args.iter().collect::<Vec<_>>())
                 || entry.returned_at.is_none() {return Err(ProjectCheck::Unsupported);}
             active=true;
+            if let Some((failure, reached)) = &entry.failed_step {
+                let mut failure = failure.clone();
+                failure.labels.push(crate::DiagnosticLabel { kind: crate::DiagnosticLabelKind::Secondary,
+                    span: reached.as_ref().unwrap_or(&actual.site).clone(), message: "applicable call".to_owned() });
+                if reached.is_some() {
+                    failure.labels.push(crate::DiagnosticLabel { kind: crate::DiagnosticLabelKind::Secondary,
+                        span: actual.site.clone(), message: "outer call".to_owned() });
+                }
+                steps.push(failure);
+                continue;
+            }
+            let Some(rejected)=self.refutation.as_ref() else {continue;};
             let failed_step=if entry.returned_at.as_ref()==Some(&rejected.returned_at)
                 && actual.returned==rejected.witnessed_return {rejected.failed_step.clone()} else {None};
             if actual.returned==rejected.expected && failed_step.is_none() {continue;}
@@ -23061,7 +23080,7 @@ impl BinaryRankedValue {
                 }),
             });
         }
-        Ok((active,diagnostics))
+        Ok((active,diagnostics,steps))
     }
     fn admits(&self,target:PreparedCallable,actual:&[&BigInt])->bool {
         self.target==target && actual.len()==self.domain.len()

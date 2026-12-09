@@ -195,7 +195,7 @@ pub(super) fn run_with_checkpoint<Scalar: ScalarCatalogEvidence>(
         mixed_context_after_scalar: None,
         active, directives, diagnostics: scalar.actual, contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None,
         aggregate_diagnostics, symbolic_diagnostic: scalar.symbolic,
-        additional_symbolic_diagnostics: scalar.additional, symbolic_step_diagnostics, entry_evidence,
+        additional_symbolic_diagnostics: scalar.additional, actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics, entry_evidence,
     })
 }
 
@@ -299,6 +299,6 @@ fn run_capped_typed_walk<E: OrderedRunEvidence>(
         diagnostics:scalar.actual, contextual_diagnostic:None,
         additional_contextual_diagnostics:Vec::new(), pointer_effect_diagnostic:None,
         aggregate_diagnostics, symbolic_diagnostic:scalar.symbolic,
-        additional_symbolic_diagnostics:scalar.additional, symbolic_step_diagnostics:effects.symbolic_step_diagnostics, entry_evidence:None,
+        additional_symbolic_diagnostics:scalar.additional, actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics:effects.symbolic_step_diagnostics, entry_evidence:None,
     },completion))
 }

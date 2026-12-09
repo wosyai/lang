@@ -1466,6 +1466,7 @@ fn ordered_check_diagnostics(
             notes,
         }
     });
+    let actual = actual.chain(report.actual_step_diagnostics.iter().cloned());
     let symbolic = symbolic.chain(report.symbolic_step_diagnostics.iter().cloned());
     let contextual = report.contextual_diagnostic.iter().chain(&report.additional_contextual_diagnostics).map(|failure| {
         let mut labels = vec![
