@@ -38,7 +38,7 @@ pub enum SourceDeltaPlan {
     },
 }
 
-impl GraphRead {
+impl GraphRead<'_> {
     pub fn known_file(
         &self, source_path: &[(EdgeKind, u32)], annotations_path: &[(EdgeKind, u32)],
     ) -> Result<Option<KnownFile>, Error> {

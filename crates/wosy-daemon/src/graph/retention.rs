@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
 use surrealkv::{Durability, LSMIterator, Mode};
 
-const LEASE: u8 = 8;
-const PIN: u8 = 9;
+pub(super) const LEASE: u8 = 8;
+pub(super) const PIN: u8 = 9;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct BlobId(pub(super) [u8; 32]);
@@ -25,9 +25,9 @@ impl Retainer {
 pub struct LeaseId(pub [u8; 32]);
 
 #[derive(Serialize, Deserialize)]
-struct Lease {
-    root: SnapshotId,
-    expires_unix_millis: u64,
+pub(super) struct Lease {
+    pub(super) root: SnapshotId,
+    pub(super) expires_unix_millis: u64,
 }
 
 pub struct CasStore {
@@ -122,6 +122,7 @@ impl GraphStore {
     pub async fn renew_lease(
         &self, principal: Retainer, lease: LeaseId, root: SnapshotId, expires_unix_millis: u64,
     ) -> Result<(), Error> {
+        let _publication = self.publication.read().await;
         let key = retained_key(LEASE, principal, &lease.0);
         loop {
             let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
@@ -142,6 +143,7 @@ impl GraphStore {
         &self, principal: Retainer, name: &str, root: SnapshotId, cas: &CasStore,
     ) -> Result<(), Error> {
         if name.is_empty() { return Err(Error::Invalid("pin name is empty")); }
+        let _publication = self.publication.read().await;
         let key = retained_key(PIN, principal, name.as_bytes());
         loop {
             let mut tx = self.tree.begin()?.with_durability(Durability::Immediate);
@@ -170,6 +172,7 @@ impl GraphStore {
     }
 
     pub async fn unpin(&self, principal: Retainer, name: &str) -> Result<(), Error> {
+        let _publication = self.publication.read().await;
         let key = retained_key(PIN, principal, name.as_bytes());
         loop {
             let mut tx = self.tree.begin()?.with_durability(Durability::Immediate);

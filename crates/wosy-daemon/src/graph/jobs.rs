@@ -2,7 +2,7 @@ use super::{key, read_root, Error, GraphStore, NodeId, SnapshotId, NODE};
 use serde::{Deserialize, Serialize};
 use surrealkv::{Durability, Mode};
 
-const JOB: u8 = 7;
+pub(super) const JOB: u8 = 7;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct JobId([u8; 32]);
@@ -53,13 +53,13 @@ pub enum JobStatus {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct Job {
-    request: JobRequest,
+pub(super) struct Job {
+    pub(super) request: JobRequest,
     // Different snapshots may retain the same query. A single vanished
     // snapshot must not cancel work still useful to another retained root.
-    consumers: Vec<SnapshotId>,
+    pub(super) consumers: Vec<SnapshotId>,
     priority: JobPriority,
-    status: JobStatus,
+    pub(super) status: JobStatus,
 }
 
 fn job_key(id: JobId) -> Vec<u8> {
@@ -77,6 +77,7 @@ impl GraphStore {
     pub async fn enqueue(
         &self, snapshot: SnapshotId, request: JobRequest, priority: JobPriority,
     ) -> Result<JobId, Error> {
+        let _publication = self.publication.read().await;
         let id = request.id()?;
         let address = job_key(id);
         loop {
@@ -152,6 +153,7 @@ impl GraphStore {
     async fn change_job(
         &self, id: JobId, change: impl Fn(&mut Job, &mut surrealkv::Transaction) -> Result<bool, Error>,
     ) -> Result<bool, Error> {
+        let _publication = self.publication.read().await;
         let address = job_key(id);
         loop {
             let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);

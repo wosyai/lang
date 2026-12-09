@@ -11,6 +11,8 @@ mod jobs;
 mod sources;
 pub use sources::{KnownFile, SourceDeltaPlan};
 mod wire;
+mod collect;
+pub use collect::Collection;
 pub use jobs::{JobClaim, JobId, JobPhase, JobPriority, JobRequest, JobStatus};
 pub use retention::{BlobId, CasStore, LeaseId, Retainer};
 
@@ -171,6 +173,7 @@ impl Node {
 
 pub struct GraphStore {
     tree: Tree,
+    publication: tokio::sync::RwLock<()>,
 }
 
 impl GraphStore {
@@ -182,7 +185,7 @@ impl GraphStore {
             .with_enable_vlog(false)
             .with_versioning(false, 0)
             .build_async().await?;
-        Ok(Self { tree })
+        Ok(Self { tree, publication: tokio::sync::RwLock::new(()) })
     }
 
     pub async fn close(&self) -> Result<(), Error> { Ok(self.tree.close().await?) }
@@ -190,6 +193,7 @@ impl GraphStore {
     /// Recomputable publications are visible atomically and need not await fsync.
     /// A RootKind describes the role of a root, independently from the graph node's hash.
     pub async fn publish(&self, snapshot: &Snapshot, nodes: impl IntoIterator<Item = Node>) -> Result<SnapshotId, Error> {
+        let _publication = self.publication.read().await;
         validate_root_roles(snapshot)?;
         let root = Node {
             format: FORMAT,
@@ -251,10 +255,11 @@ impl GraphStore {
 
     /// Internal access is relative to a published snapshot, never a protocol
     /// operation permitting clients to fetch by arbitrary global content hash.
-    pub fn read(&self, id: SnapshotId) -> Result<Option<GraphRead>, Error> {
+    pub async fn read(&self, id: SnapshotId) -> Result<Option<GraphRead<'_>>, Error> {
+        let access = self.publication.read().await;
         let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
         if read_root(&tx, id)?.is_none() { return Ok(None); }
-        Ok(Some(GraphRead { tx, root: id.0 }))
+        Ok(Some(GraphRead { tx, root: id.0, _access: access }))
     }
 
     /// Server-side reverse dependency index, not exposed on the client transport.
@@ -264,12 +269,13 @@ impl GraphStore {
     }
 }
 
-pub struct GraphRead {
+pub struct GraphRead<'a> {
+    _access: tokio::sync::RwLockReadGuard<'a, ()>,
     tx: Transaction,
     root: NodeId,
 }
 
-impl GraphRead {
+impl GraphRead<'_> {
     /// Follow exact child links from the authorized root.
     pub fn follow(&self, path: &[(EdgeKind, u32)]) -> Result<Option<Node>, Error> {
         let mut node = load(&self.tx, self.root)?;
@@ -457,7 +463,7 @@ mod tests {
         let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
         assert_eq!(graph.snapshot(a_id).unwrap(), Some(a));
         assert_eq!(graph.snapshot(b_id).unwrap(), Some(b));
-        assert_eq!(graph.read(a_id).unwrap().unwrap().follow(&[(EdgeKind::Contains, 1)])
+        assert_eq!(graph.read(a_id).await.unwrap().unwrap().follow(&[(EdgeKind::Contains, 1)])
             .unwrap().unwrap().id().unwrap(), source);
         graph.close().await.unwrap();
     }
