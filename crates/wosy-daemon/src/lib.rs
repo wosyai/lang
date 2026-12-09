@@ -11,3 +11,5 @@ pub mod transport;
 
 #[cfg(feature = "compiler-kernel")]
 pub mod prepare;
+
+pub mod artifact;
