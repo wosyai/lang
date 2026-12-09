@@ -17,6 +17,7 @@ pub struct Published {
 
 pub enum Attempt {
     Published(Published),
+    PreparationRejected(Published),
     ReconcileBase,
 }
 
@@ -48,6 +49,12 @@ where
     let response = daemon.request(Request::Prepare { base: source.base, revision: wire, lowered: source.deltas }).await?;
     let (preparation, fragments) = match response {
         Response::Prepared { preparation, fragments } => (preparation, fragments),
+        Response::PreparationRejected { source_snapshot, diagnostics } => {
+            acknowledge(state, worktree, &local, source_snapshot, &source.edited_files, &source.removed)?;
+            return Ok(Attempt::PreparationRejected(Published {
+                snapshot: source_snapshot, outcome: Outcome::Rejected, diagnostics, artifacts: Vec::new(),
+            }));
+        }
         Response::MissingBase => {
             if let Some(base) = source.base {
                 state.daemon_root_missing(worktree, &local, base.0).map_err(io::Error::other)?;
@@ -72,11 +79,7 @@ where
         {
             // Even rejected commands can have an accepted source snapshot.
             // Source retention is not the command's semantic verdict.
-            if !state.acknowledge_files(worktree, &local, snapshot.0, &source.edited_files, &source.removed)
-                .map_err(io::Error::other)?
-            {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "a newer workspace observation replaced this command"));
-            }
+            acknowledge(state, worktree, &local, snapshot, &source.edited_files, &source.removed)?;
             Ok(Attempt::Published(Published { snapshot, outcome, diagnostics, artifacts }))
         }
         Response::MissingBase => {
@@ -88,4 +91,18 @@ where
         Response::Failed { message } => Err(io::Error::other(message)),
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "daemon did not publish the requested projection")),
     }
+}
+
+fn acknowledge(
+    state: &mut ClientState,
+    worktree: &str,
+    revision: &Revision,
+    snapshot: Identity,
+    edits: &[wosy_project::incremental_state::FileRoots],
+    removals: &[([u8; 32], String)],
+) -> io::Result<()> {
+    if state.acknowledge_files(worktree, revision, snapshot.0, edits, removals).map_err(io::Error::other)? {
+        return Ok(());
+    }
+    Err(io::Error::new(io::ErrorKind::Interrupted, "a newer workspace observation replaced this command"))
 }

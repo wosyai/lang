@@ -209,6 +209,10 @@ pub struct ResolvedInputs {
 
 pub enum PreparationResponse {
     Prepared(PreparedRevision),
+    Rejected {
+        source_snapshot: crate::graph::SnapshotId,
+        diagnostics: Vec<wosy_protocol::Diagnostic>,
+    },
     ReconcileBase,
 }
 
@@ -258,5 +262,33 @@ pub async fn prepare_revision(
             else { return Ok(PreparationResponse::ReconcileBase); };
         PrepareBatch::from_previous_asts(&read, previous, schema.lowering.0, inputs.selected_files)?
     };
-    Ok(PreparationResponse::Prepared(batch.finish(store, prepared, inputs.initialization_order, inputs.target).await?))
+    match batch.finish(store, prepared, inputs.initialization_order, inputs.target).await {
+        Ok(value) => Ok(PreparationResponse::Prepared(value)),
+        Err(PrepareError::User(rejection)) => Ok(PreparationResponse::Rejected {
+            source_snapshot: current,
+            diagnostics: rejection.into_ordered_diagnostics().into_iter().map(compiler_diagnostic).collect(),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn compiler_diagnostic(diagnostic: wosy_compiler::Diagnostic) -> wosy_protocol::Diagnostic {
+    use wosy_compiler::{DiagnosticLabelKind, DiagnosticSeverity};
+    use wosy_protocol::{Diagnostic, DiagnosticLabel, Severity};
+    let severity = match diagnostic.severity {
+        DiagnosticSeverity::Error => Severity::Error,
+        DiagnosticSeverity::Warning => Severity::Warning,
+        DiagnosticSeverity::Note => Severity::Note,
+    };
+    Diagnostic {
+        code: diagnostic.code,
+        message: diagnostic.message,
+        severity,
+        labels: diagnostic.labels.into_iter().map(|label| DiagnosticLabel {
+            primary: label.kind == DiagnosticLabelKind::Primary,
+            canonical_base_span: label.span,
+            message: label.message,
+        }).collect(),
+        notes: diagnostic.notes,
+    }
 }

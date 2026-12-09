@@ -132,13 +132,26 @@ pub enum Response {
     Retained,
     Pins(Vec<(String, Identity)>),
     Failed { message: String },
+    PreparationRejected { source_snapshot: Identity, diagnostics: Vec<Diagnostic> },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub code: String,
     pub message: String,
-    pub source: Option<Identity>,
+    pub severity: Severity,
+    pub labels: Vec<DiagnosticLabel>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Severity { Error, Warning, Note }
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiagnosticLabel {
+    pub primary: bool,
+    pub canonical_base_span: wosy_syntax::SourceSpan,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
