@@ -159,10 +159,28 @@ pub(super) struct Staging {
     pending: Vec<PendingInstall>,
     retirements: Vec<Retirement>,
     #[cfg(windows)]
-    fixture_modes: BTreeMap<String, BTreeSet<String>>,
+    windows_trees: BTreeMap<String, WindowsStagedTree>,
     tips: BTreeMap<String, (PathBuf, GitOid)>,
     exact: BTreeMap<(String, GitOid), PathBuf>,
     ancestry: BTreeSet<(String, GitOid, GitOid)>,
+}
+
+#[cfg(windows)]
+struct WindowsStagedTree {
+    pristine_source: String,
+    effective_modes: BTreeSet<String>,
+    stack: PatchStackId,
+}
+
+#[cfg(windows)]
+impl WindowsStagedTree {
+    fn pristine(identity: &TreeIdentity) -> Self {
+        Self {
+            pristine_source: identity.original_v1.clone(),
+            effective_modes: identity.executable_paths.clone(),
+            stack: PatchStack::empty().identity(),
+        }
+    }
 }
 
 /// Exact fetched Git object tree and the identities recorded while extracting
@@ -340,6 +358,8 @@ impl Staging {
         if stack.is_empty() {
             return Ok((pristine.checkout, pristine.identity.working));
         }
+        #[cfg(windows)]
+        let pristine_source = pristine.identity.original_v1.clone();
         let staging = self.workspace(git)?;
         let overlay = GitOverlay::for_pristine(git, staging, &pristine);
         let applied = overlay.apply(slot, &pristine.tree, stack)?;
@@ -368,7 +388,14 @@ impl Staging {
         fs::remove_dir_all(&destination)
             .map_err(|error| format!("cannot replace private pristine stage for {slot}: {error}"))?;
         let identity = overlay.materialize(&applied, &destination)?;
-        Ok((staging.checkout(slot)?, identity.working))
+        let checkout = staging.checkout(slot)?;
+        #[cfg(windows)]
+        self.windows_trees.insert(slot.to_owned(), WindowsStagedTree {
+            pristine_source,
+            effective_modes: identity.executable_paths,
+            stack: stack.identity(),
+        });
+        Ok((checkout, identity.working))
     }
 
     pub(super) fn workspace(&mut self, git: &GitProject) -> Result<&Stage, String> {
@@ -411,7 +438,7 @@ impl Staging {
         let staging = self.stage.as_ref().expect("prepared checkout staging");
         let result = staging.fetched(git, slot, repository, &checkout, source, revision)?;
         #[cfg(windows)]
-        self.fixture_modes.insert(slot.to_owned(), result.identity.executable_paths.clone());
+        self.windows_trees.insert(slot.to_owned(), WindowsStagedTree::pristine(&result.identity));
         Ok(result)
     }
 
@@ -501,7 +528,7 @@ impl Staging {
         let staging = self.stage.as_ref().expect("prepared checkout staging");
         let pristine = staging.fetched(git, slot, repository, &checkout, source, &revision)?;
         #[cfg(windows)]
-        self.fixture_modes.insert(slot.to_owned(), pristine.identity.executable_paths.clone());
+        self.windows_trees.insert(slot.to_owned(), WindowsStagedTree::pristine(&pristine.identity));
         Ok((pristine, revision))
     }
 
@@ -575,18 +602,23 @@ impl Staging {
         if checkout != entry.expected_checkout || dirs.read_text(&Path::new(PINS).join(name))?.as_deref() != Some(&entry.expected_receipt) {
             return Err("private sync stage identity changed".into());
         }
-        let modes = self.fixture_modes.get(name).ok_or_else(|| "staged Git modes missing".to_owned())?;
+        let tree = self.windows_trees.get(name).ok_or("staged Git tree evidence missing")?;
+        let modes = &tree.effective_modes;
         let actual = tree_identity_using(&checkout, |path, _| modes.contains(path))?;
-        if actual.original_v1 != pin.source_hash || actual.working != entry.expected_working
-            || actual.executable_paths != *modes {
-            return Err("private sync staged checkout does not match exact pin".into());
+        // The lock seals the pristine Git input. Patches are allowed to
+        // change the effective contents and modes, which must instead match
+        // the tree emitted by replay. Keep both checks independent.
+        if tree.pristine_source != pin.source_hash
+            || (tree.stack == PatchStack::empty().identity() && actual.original_v1 != pin.source_hash)
+            || actual.working != entry.expected_working || actual.executable_paths != *modes {
+            return Err("private sync checkout differs from its pinned source or replayed tree".into());
+        }
+        let mut record: OverlayReceipt = serde_json::from_str(&entry.expected_receipt).map_err(|error| error.to_string())?;
+        if record.stack != tree.stack || record.baseline != actual.working
+            || record.seal != record.seal_for(&InstallEvidence::new(project, &checkout, name, pin)) {
+            return Err("private sync expected authenticated prepared tree receipt".into());
         }
         let entry = self.pending.swap_remove(position);
-        let mut record: OverlayReceipt = serde_json::from_str(&entry.expected_receipt).map_err(|error| error.to_string())?;
-        if record.stack != PatchStack::empty().identity()
-            || record.seal != record.seal_for(&InstallEvidence::new(project, &checkout, name, pin)) {
-            return Err("private sync expected authenticated pristine receipt".into());
-        }
         let path = checkout.descriptor_path().map_err(|error| error.to_string())?;
         let id = checkout.identity().to_vec();
         drop(entry);
