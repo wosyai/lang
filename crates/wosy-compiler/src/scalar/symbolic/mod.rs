@@ -28,3 +28,11 @@ pub use extent::{ArrayExtents, ArrayInstance, Extent, ExtentObservation};
 mod flow;
 
 pub use flow::{EdgePath, ExecutionGraph};
+
+mod state;
+
+pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState, CellVersion, EvaluationIds, Memory, ReturningState};
+
+mod evaluate;
+
+pub use evaluate::{ClosedReturn, ExecutionPartition, ObservedCall, PendingExecution, Value};

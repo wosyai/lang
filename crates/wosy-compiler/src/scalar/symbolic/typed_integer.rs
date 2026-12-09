@@ -36,6 +36,33 @@ impl IntegerType {
         Some((path, term))
     }
 
+    /// Exact machine result of adding a fixed displacement to one value
+    /// drawn from this machine domain, expressed as at most two path cells.
+    pub fn wrapping_translation(
+        &self, path: &PathCondition, term: &Term, displacement: impl Into<BigInt>,
+    ) -> Option<Vec<(PathCondition, Term)>> {
+        let domain = Condition::And(
+            Box::new(Condition::Compare(
+                Difference::new(term.clone(), Term::constant(self.low.clone())), Relation::Ge,
+            )),
+            Box::new(Condition::Compare(
+                Difference::new(term.clone(), Term::constant(self.high.clone())), Relation::Le,
+            )),
+        );
+        if path.fact(&domain) != ConditionFact::AlwaysTrue { return None; }
+        let width = &self.high - &self.low + BigInt::from(1);
+        let offset = (displacement.into() % &width + &width) % &width;
+        let translated = term.translate(offset);
+        let no_wrap = Condition::Compare(Difference::new(
+            translated.clone(), Term::constant(self.high.clone()),
+        ), Relation::Le);
+        let wrapped = translated.translate(-width);
+        let mut outcomes: Vec<_> = path.refine(&no_wrap, true).into_iter()
+            .map(|path| (path, translated.clone())).collect();
+        outcomes.extend(path.refine(&no_wrap, false).into_iter().map(|path| (path, wrapped.clone())));
+        Some(outcomes)
+    }
+
     /// Construct an affine translation only if all relevant states establish
     /// that it preserves the machine result. None requests the exact or
     /// refined implementation of the operation; it is not an input value.
@@ -58,6 +85,21 @@ impl IntegerType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapping_add_keeps_the_overflow_relation_without_walking_machine_values() {
+        let ty = IntegerType::from_primitive(SemanticPrimitive::U8).unwrap();
+        let (path, a) = ty.constrain_input(&PathCondition::default(), Variable(0)).unwrap();
+        let results = ty.wrapping_translation(&path, &a, 1).unwrap();
+        let guard = Condition::Compare(Difference::new(a.clone(), Term::constant(255)), Relation::Eq);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0.fact(&guard), ConditionFact::AlwaysFalse);
+        assert_eq!(results[1].0.fact(&guard), ConditionFact::AlwaysTrue);
+        let wraps_zero = Condition::Compare(
+            Difference::new(results[1].1.clone(), Term::constant(0)), Relation::Eq,
+        );
+        assert_eq!(results[1].0.fact(&wraps_zero), ConditionFact::AlwaysTrue);
+    }
 
     #[test]
     fn same_translation_is_justified_only_inside_its_machine_domain() {

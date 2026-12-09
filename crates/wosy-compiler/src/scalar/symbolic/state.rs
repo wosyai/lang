@@ -1,0 +1,225 @@
+//! Persistent cell store and activation snapshots for one symbolic execution.
+//! A new execution owns a new identity space; these IDs are not cache keys.
+
+use std::sync::Arc;
+use num_bigint::BigUint;
+
+use super::super::SemanticInstanceId;
+use super::PathCondition;
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CellId(BigUint);
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CellVersion(BigUint);
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ActivationId(BigUint);
+
+/// Share this source across sibling paths: copying a memory snapshot must
+/// never reset the allocator or give two effects the same identity.
+#[derive(Debug, Default)]
+pub struct EvaluationIds { sequence: BigUint }
+
+impl EvaluationIds {
+    fn next(&mut self) -> BigUint {
+        self.sequence += 1_u32;
+        self.sequence.clone()
+    }
+
+    pub fn activation(&mut self) -> ActivationId { ActivationId(self.next()) }
+
+    pub(crate) fn change(&mut self) -> CellVersion { CellVersion(self.next()) }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CellState<V> {
+    /// Symbolic domain from the type; no value has yet been installed.
+    Unwritten,
+    Initialized(V),
+    /// Disjoint from Unwritten: a released instance is no longer live.
+    Released,
+}
+
+pub struct CellObservation<'a, V> {
+    pub version: &'a CellVersion,
+    pub state: &'a CellState<V>,
+}
+
+#[derive(Debug)]
+struct Node<V> {
+    id: CellId,
+    version: CellVersion,
+    state: Arc<CellState<V>>,
+    left: Link<V>,
+    right: Link<V>,
+    height: usize,
+}
+type Link<V> = Option<Arc<Node<V>>>;
+
+/// Cloning a snapshot is constant time and replacing one cell rewrites only
+/// the balanced tree path. Values in older snapshots are not overwritten.
+#[derive(Debug)]
+pub struct Memory<V> { root: Link<V> }
+
+impl<V> Clone for Memory<V> {
+    fn clone(&self) -> Self { Self { root: self.root.clone() } }
+}
+impl<V> Default for Memory<V> {
+    fn default() -> Self { Self { root: None } }
+}
+
+impl<V> Memory<V> {
+    pub fn reserve(&mut self, ids: &mut EvaluationIds) -> CellId {
+        let id = CellId(ids.next());
+        self.set(id.clone(), ids.change(), CellState::Unwritten);
+        id
+    }
+
+    /// Snapshot observations expose the exact version without re-reading or
+    /// writing the program's hypothetical state.
+    pub fn observe(&self, id: &CellId) -> Option<CellObservation<'_, V>> {
+        let mut node = self.root.as_deref();
+        while let Some(found) = node {
+            match id.cmp(&found.id) {
+                std::cmp::Ordering::Less => node = found.left.as_deref(),
+                std::cmp::Ordering::Greater => node = found.right.as_deref(),
+                std::cmp::Ordering::Equal => return Some(CellObservation {
+                    version: &found.version, state: found.state.as_ref(),
+                }),
+            }
+        }
+        None
+    }
+
+    pub fn write(&mut self, ids: &mut EvaluationIds, id: &CellId, value: V) -> bool {
+        self.transition(ids, id, CellState::Initialized(value))
+    }
+
+    pub fn release(&mut self, ids: &mut EvaluationIds, id: &CellId) -> bool {
+        self.transition(ids, id, CellState::Released)
+    }
+
+    fn transition(&mut self, ids: &mut EvaluationIds, id: &CellId, state: CellState<V>) -> bool {
+        match self.observe(id) {
+            Some(CellObservation { state: CellState::Unwritten | CellState::Initialized(_), .. }) => {
+                self.set(id.clone(), ids.change(), state);
+                true
+            }
+            None | Some(CellObservation { state: CellState::Released, .. }) => false,
+        }
+    }
+
+    fn set(&mut self, id: CellId, version: CellVersion, state: CellState<V>) {
+        self.root = Some(insert(&self.root, id, version, Arc::new(state)));
+    }
+}
+
+fn height<V>(link: &Link<V>) -> usize { link.as_ref().map_or(0, |node| node.height) }
+
+fn build<V>(id: CellId, version: CellVersion, state: Arc<CellState<V>>, left: Link<V>, right: Link<V>)
+    -> Arc<Node<V>>
+{
+    let height = height(&left).max(height(&right)) + 1;
+    Arc::new(Node { id, version, state, left, right, height })
+}
+fn rebuild<V>(node: &Node<V>, left: Link<V>, right: Link<V>) -> Arc<Node<V>> {
+    build(node.id.clone(), node.version.clone(), node.state.clone(), left, right)
+}
+
+fn left<V>(node: &Node<V>) -> Arc<Node<V>> {
+    let pivot = node.right.as_ref().expect("right-heavy node");
+    let lower = rebuild(node, node.left.clone(), pivot.left.clone());
+    rebuild(pivot, Some(lower), pivot.right.clone())
+}
+fn right<V>(node: &Node<V>) -> Arc<Node<V>> {
+    let pivot = node.left.as_ref().expect("left-heavy node");
+    let lower = rebuild(node, pivot.right.clone(), node.right.clone());
+    rebuild(pivot, pivot.left.clone(), Some(lower))
+}
+
+fn balance<V>(node: Arc<Node<V>>) -> Arc<Node<V>> {
+    if height(&node.left) > height(&node.right) + 1 {
+        let child = node.left.as_ref().expect("left-heavy node");
+        if height(&child.right) > height(&child.left) {
+            return right(&rebuild(&node, Some(left(child)), node.right.clone()));
+        }
+        return right(&node);
+    }
+    if height(&node.right) > height(&node.left) + 1 {
+        let child = node.right.as_ref().expect("right-heavy node");
+        if height(&child.left) > height(&child.right) {
+            return left(&rebuild(&node, node.left.clone(), Some(right(child))));
+        }
+        return left(&node);
+    }
+    node
+}
+
+fn insert<V>(tree: &Link<V>, id: CellId, version: CellVersion, state: Arc<CellState<V>>) -> Arc<Node<V>> {
+    use std::cmp::Ordering::*;
+    let Some(node) = tree.as_ref() else { return build(id, version, state, None, None); };
+    match id.cmp(&node.id) {
+        Less => balance(rebuild(node, Some(insert(&node.left, id, version, state)), node.right.clone())),
+        Greater => balance(rebuild(node, node.left.clone(), Some(insert(&node.right, id, version, state)))),
+        Equal => build(id, version, state, node.left.clone(), node.right.clone()),
+    }
+}
+
+/// Snapshot borrowed by proof consumers to observe the selected activation's
+/// entry state. A different call with equal arguments still has another ID.
+pub struct CallActivation<V, C> {
+    id: ActivationId,
+    pub target: SemanticInstanceId,
+    pub arguments: Vec<V>,
+    pub context: C,
+    pub entry_path: PathCondition,
+    entry_memory: Memory<V>,
+}
+
+impl<V, C> CallActivation<V, C> {
+    pub fn new(
+        ids: &mut EvaluationIds, target: SemanticInstanceId, arguments: Vec<V>,
+        context: C, entry_path: PathCondition, memory: &Memory<V>,
+    ) -> Self {
+        Self { id: ids.activation(), target, arguments, context, entry_path, entry_memory: memory.clone() }
+    }
+
+    pub fn id(&self) -> &ActivationId { &self.id }
+    pub fn entry_memory(&self) -> &Memory<V> { &self.entry_memory }
+}
+
+pub struct ReturningState<V> {
+    pub activation: ActivationId,
+    pub outputs: Vec<V>,
+    pub memory: Memory<V>,
+    pub path: PathCondition,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_memory_retains_only_its_original_observations() {
+        let mut ids = EvaluationIds::default();
+        let mut mem = Memory::default();
+        let cells: Vec<_> = (0..128).map(|_| mem.reserve(&mut ids)).collect();
+        assert!(height(&mem.root) <= 9);
+        assert!(mem.write(&mut ids, &cells[5], 70));
+        let entry_snapshot = mem.clone();
+        let mut sibling = mem.clone();
+        assert!(mem.write(&mut ids, &cells[5], 71));
+        assert!(sibling.write(&mut ids, &cells[5], 72));
+        let old = entry_snapshot.observe(&cells[5]).unwrap();
+        assert_eq!(old.state, &CellState::Initialized(70));
+        assert_ne!(mem.observe(&cells[5]).unwrap().version, sibling.observe(&cells[5]).unwrap().version);
+        assert_ne!(old.version, mem.observe(&cells[5]).unwrap().version);
+        assert!(mem.release(&mut ids, &cells[5]));
+        assert_eq!(mem.observe(&cells[5]).unwrap().state, &CellState::Released);
+        assert!(!mem.write(&mut ids, &cells[5], 73));
+        assert_eq!(sibling.observe(&cells[5]).unwrap().state, &CellState::Initialized(72));
+        assert_eq!(mem.observe(&cells[44]).unwrap().state, &CellState::Unwritten);
+        assert_ne!(ids.activation(), ids.activation());
+    }
+}

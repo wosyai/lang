@@ -1,0 +1,403 @@
+//! Transfer of typed values over the prepared CFG. Unhandled transfer is
+//! unfinished work for the evaluator, never a public Check result.
+use super::{ActivationId, CallActivation, EvaluationIds, Memory, ReturningState, BooleanInput, Condition, ConditionFact, EdgePath, ExecutionGraph, IntegerType, ObservedOperation, PathCondition, PreparedExecution, Term};
+use super::super::{BinaryOperator as Bin, SemanticConstant, SemanticExecutionAddress as Root,
+    CoreOperationId, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, SemanticLocalSlot, SemanticLookup,
+    SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
+    SemanticStorageFact, SemanticType, UnaryOperator};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub enum Value { Bool(Condition), Integer(Term), Unit }
+
+impl Value {
+    pub fn input_bool(input: BooleanInput) -> Self { Self::Bool(Condition::Input(input)) }
+    pub fn as_bool(&self) -> Option<&Condition> {
+        match self { Self::Bool(value) => Some(value), _ => None }
+    }
+}
+
+#[derive(Clone)]
+enum Selected {
+    Concrete(SemanticInstanceId),
+    Core(CoreOperationId, SemanticType),
+}
+
+#[derive(Clone)]
+struct Frame {
+    graph: Arc<ExecutionGraph>,
+    arguments: Arc<[Value]>,
+    values: HashMap<Node, Vec<Value>>,
+    selected: HashMap<usize, Selected>,
+    returns_to: Option<(usize, ActivationId)>,
+}
+
+impl Frame {
+    fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[Value]>, returns_to: Option<(usize, ActivationId)>) -> Self {
+        Self { graph, arguments, values: HashMap::new(), selected: HashMap::new(), returns_to }
+    }
+}
+
+#[derive(Clone)]
+struct Arrival {
+    path: PathCondition,
+    frames: Vec<Frame>,
+    memory: Memory<Value>,
+}
+
+pub struct ClosedReturn {
+    pub path: PathCondition,
+    pub outputs: Vec<Value>,
+    pub memory: Memory<Value>,
+}
+pub struct ObservedCall {
+    pub caller: Root,
+    pub occurrence: usize,
+    pub activation: CallActivation<Value, ()>,
+}
+pub struct PendingExecution {
+    pub root: Root,
+    pub point: Point,
+    pub path: PathCondition,
+}
+
+#[derive(Default)]
+pub struct ExecutionPartition {
+    pub returns: Vec<ClosedReturn>,
+    /// Entry snapshots are drawn from actual calls reached in this
+    /// partition; the presence of an entry is not a verified proof summary.
+    pub calls: Vec<ObservedCall>,
+    pub call_returns: Vec<ReturningState<Value>>,
+    /// Work that must be resolved before this state space is closed.
+    /// Never converted to success or a fabricated witness.
+    pub pending: Vec<PendingExecution>,
+}
+
+impl PreparedExecution<'_> {
+    /// Start at a prepared callable and preserve arrivals across joins.
+    /// Never rerun source interpretation outside the prepared graph.
+    pub fn partition_callable(&mut self, root: &Root, path: PathCondition, arguments: &[Value])
+        -> SemanticLookup<ExecutionPartition>
+    {
+        let graph = match self.graph(root) {
+            SemanticLookup::Found(graph) => graph,
+            SemanticLookup::Absent => return SemanticLookup::Absent,
+            SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
+            SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+        };
+        let graph = Arc::new(graph);
+        let root_frame = Frame::new(Arc::clone(&graph), arguments.to_vec().into(), None);
+        let mut graphs = HashMap::from([(root.clone(), Arc::clone(&graph))]);
+        let mut ids = EvaluationIds::default();
+        let mut work = VecDeque::from([(graph.entry(), Arrival {
+            path, frames: vec![root_frame], memory: Memory::default(),
+        })]);
+        let mut result = ExecutionPartition::default();
+        while let Some((point, mut state)) = work.pop_front() {
+            let frame = state.frames.last_mut().expect("live execution frame");
+            let graph = Arc::clone(&frame.graph);
+            let root = graph.root();
+            // Callable selection precedes evaluation of its arguments.
+            if let Point::SelectInvocation { occurrence } = point {
+                let SemanticLookup::Found(invocation) = self.invocation(root, occurrence) else {
+                    result.pending.push(PendingExecution { root: root.clone(), point, path: state.path });
+                    continue;
+                };
+                let selected = match invocation.target {
+                    SemanticInvocationTarget::Instance(instance) => Selected::Concrete(instance),
+                    SemanticInvocationTarget::Core(operation) => {
+                        let [ty] = invocation.signature.outputs.as_slice() else {
+                            result.pending.push(PendingExecution { root: root.clone(), point, path: state.path });
+                            continue;
+                        };
+                        Selected::Core(operation, ty.clone())
+                    }
+                    _ => {
+                        result.pending.push(PendingExecution { root: root.clone(), point, path: state.path });
+                        continue;
+                    }
+                };
+                frame.selected.insert(occurrence, selected);
+            } else if let Point::Execute(Node::Expression(ordinal)) = point {
+                if let Some(selected) = frame.selected.remove(&ordinal) {
+                    let Some(args) = self.call_arguments(root, ordinal, frame) else {
+                        result.pending.push(PendingExecution { root: root.clone(), point, path: state.path });
+                        continue;
+                    };
+                    let callee = match selected {
+                        Selected::Concrete(callee) => callee,
+                        Selected::Core(operation, ty) => {
+                            let Some(outcomes) = mechanical_core(operation, &ty, &state.path, &args) else {
+                                result.pending.push(PendingExecution { root: root.clone(), point, path: state.path });
+                                continue;
+                            };
+                            let node = Node::Expression(ordinal);
+                            for (path, value) in outcomes {
+                                let mut next = state.clone();
+                                next.path = path;
+                                next.frames.last_mut().expect("core invocation frame").values.insert(node, vec![value]);
+                                work.push_back((Point::Leave(node), next));
+                            }
+                            continue;
+                        }
+                    };
+                    let target = Root::Callable(callee.template.clone());
+                    // An active cycle is work for the context-sensitive
+                    // fixpoint, not a failed call or a depth limit.
+                    if state.frames.iter().any(|frame| frame.graph.root() == &target) {
+                        result.pending.push(PendingExecution { root: root.clone(), point, path: state.path });
+                        continue;
+                    }
+                    let callee_graph = match graphs.get(&target) {
+                        Some(graph) => Arc::clone(graph),
+                        None => {
+                            let SemanticLookup::Found(flow) = self.graph(&target) else {
+                                result.pending.push(PendingExecution { root: root.clone(), point, path: state.path });
+                                continue;
+                            };
+                            let flow = Arc::new(flow);
+                            graphs.insert(target, Arc::clone(&flow));
+                            flow
+                        }
+                    };
+                    let start = callee_graph.entry();
+                    let activation = CallActivation::new(&mut ids, callee, args.clone(), (),
+                        state.path.clone(), &state.memory);
+                    let selected = activation.id().clone();
+                    result.calls.push(ObservedCall { caller: root.clone(), occurrence: ordinal, activation });
+                    state.frames.push(Frame::new(callee_graph, args.into(), Some((ordinal, selected))));
+                    work.push_back((start, state));
+                    continue;
+                }
+                if !self.transfer(root, point, frame, &state.path) {
+                    result.pending.push(PendingExecution { root: root.clone(), point, path: state.path });
+                    continue;
+                }
+            } else if !self.transfer(root, point, frame, &state.path) {
+                result.pending.push(PendingExecution { root: root.clone(), point, path: state.path });
+                continue;
+            }
+            if point == graph.completion() {
+                let Point::Leave(node) = point else { unreachable!("Prepare completion is a leave"); };
+                let mut returned = state.frames.pop().expect("returning frame");
+                let outputs = returned.values.remove(&node).expect("successful block exit has outputs");
+                if let Some((ordinal, activation)) = returned.returns_to {
+                    result.call_returns.push(ReturningState {
+                        activation, outputs: outputs.clone(),
+                        memory: state.memory.clone(), path: state.path.clone(),
+                    });
+                    let node = Node::Expression(ordinal);
+                    let parent = state.frames.last_mut().expect("caller frame");
+                    parent.values.insert(node, outputs);
+                    work.push_back((Point::Leave(node), state));
+                } else {
+                    result.returns.push(ClosedReturn { path: state.path, outputs, memory: state.memory });
+                }
+                continue;
+            }
+            let frame = state.frames.last().expect("active execution frame");
+            for candidate in graph.partition(point, &state.path, |guard| match guard {
+                Guard::Boolean { condition, value } => {
+                    let formula = one(&frame.values, Node::Expression(condition))?.as_bool()?.clone();
+                    Some(if value { formula } else { Condition::Not(Box::new(formula)) })
+                }
+                _ => None,
+            }) {
+                match candidate {
+                    EdgePath::Feasible { edge, path } => {
+                        let mut next = state.clone();
+                        next.path = path;
+                        work.push_back((edge.to, next));
+                    }
+                    EdgePath::Deferred { edge, path } =>
+                        result.pending.push(PendingExecution { root: root.clone(), point: edge.from, path }),
+                }
+            }
+        }
+        SemanticLookup::Found(result)
+    }
+
+    fn call_arguments(&mut self, root: &Root, ordinal: usize, frame: &Frame) -> Option<Vec<Value>> {
+        let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(ordinal))
+            else { return None; };
+        let mut inputs = operands.into_iter().filter_map(|operand| match operand.role {
+            Role::CallArgument(slot) => Some((slot, operand.child)), _ => None,
+        }).collect::<Vec<_>>();
+        inputs.sort_unstable_by_key(|(slot, _)| *slot);
+        inputs.into_iter().map(|(_, child)| one(&frame.values, child).cloned()).collect()
+    }
+
+    fn transfer(&mut self, root: &Root, point: Point, state: &mut Frame, path: &PathCondition) -> bool {
+        match point {
+            Point::Enter(_) | Point::Item { .. } => true,
+            Point::Leave(node @ Node::Block(_)) => {
+                let SemanticLookup::Found(operands) = self.operands(root, node) else { return false; };
+                let mut outputs: Vec<_> = operands.iter().filter_map(|operand|
+                    if let Role::FinalOutput { output, .. } = operand.role {
+                        Some((output, operand.child))
+                    } else { None }
+                ).collect();
+                outputs.sort_by_key(|(slot, _)| *slot);
+                let mut values = Vec::new();
+                for (_, child) in outputs {
+                    let Some(observed) = state.values.get(&child) else { return false; };
+                    values.extend_from_slice(observed);
+                }
+                state.values.insert(node, values);
+                true
+            }
+            Point::Leave(_) => true,
+            Point::Execute(node @ Node::Expression(ordinal)) => {
+                let SemanticLookup::Found(op) = self.operation(root, ordinal) else { return false; };
+                let Some(values) = self.eval_observed(root, node, &op, state, path)
+                else { return false; };
+                state.values.insert(node, values);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn eval_observed(&mut self, root: &Root, node: Node, op: &ObservedOperation,
+        state: &Frame, path: &PathCondition,
+    ) -> Option<Vec<Value>> {
+        if let Some(constant) = &op.constant {
+            return match constant {
+                SemanticConstant::Boolean(value) => Some(vec![Value::Bool(Condition::Constant(*value))]),
+                SemanticConstant::Integer(value) => Some(vec![Value::Integer(Term::constant(value.clone()))]),
+                _ => None,
+            };
+        }
+        if op.operation == Op::ReadName {
+            let Node::Expression(ordinal) = node else { return None; };
+            return match self.storage(root, ordinal) {
+                SemanticLookup::Found(SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position })) =>
+                    Some(vec![state.arguments.get(position)?.clone()]),
+                _ => None,
+            };
+        }
+        let SemanticLookup::Found(operands) = self.operands(root, node) else { return None; };
+        let child = |role| operands.iter().find(|operand| operand.role == role).map(|operand| operand.child);
+        let boolean = |role| one(&state.values, child(role)?)?.as_bool();
+        use ConditionFact::*;
+        match op.operation {
+            Op::Unary(UnaryOperator::LogicalNot) =>
+                Some(vec![Value::Bool(Condition::Not(Box::new(boolean(Role::UnaryOperand)?.clone())))]),
+            Op::Binary(op @ (Bin::And | Bin::Or)) => {
+                let left = boolean(Role::BinaryLeft)?.clone();
+                let fact = path.fact(&left);
+                let skipped = (op == Bin::And && fact == AlwaysFalse) || (op == Bin::Or && fact == AlwaysTrue);
+                if skipped { return Some(vec![Value::Bool(left)]); }
+                let left = Box::new(left);
+                let right = Box::new(boolean(Role::BinaryRight)?.clone());
+                let out = if op == Bin::And { Condition::And(left, right) } else { Condition::Or(left, right) };
+                Some(vec![Value::Bool(out)])
+            }
+            Op::SelectValue | Op::SelectUnit => {
+                let selected = match path.fact(boolean(Role::Condition)?) {
+                    AlwaysTrue => Role::ThenBranch,
+                    AlwaysFalse => Role::ElseBranch,
+                    BothPossible => return None,
+                };
+                if op.operation == Op::SelectUnit { Some(vec![Value::Unit]) }
+                else { state.values.get(&child(selected)?).cloned() }
+            }
+            Op::Block => state.values.get(&child(Role::BlockBody)?).cloned(),
+            // Surface arithmetic must use the selected stdlib overload.
+            _ => None,
+        }
+    }
+}
+
+fn mechanical_core(
+    operation: CoreOperationId, ty: &SemanticType, path: &PathCondition, arguments: &[Value],
+) -> Option<Vec<(PathCondition, Value)>> {
+    let SemanticType::Primitive(primitive) = ty else { return None; };
+    let ty = IntegerType::from_primitive(*primitive)?;
+    let [Value::Integer(left), Value::Integer(right)] = arguments else { return None; };
+    let outcomes = match operation {
+        CoreOperationId::AddWrapping => {
+            if let Some(displacement) = right.exact_constant() {
+                ty.wrapping_translation(path, left, displacement.clone())?
+            } else {
+                ty.wrapping_translation(path, right, left.exact_constant()?.clone())?
+            }
+        }
+        CoreOperationId::SubWrapping =>
+            ty.wrapping_translation(path, left, -right.exact_constant()?)?,
+        _ => return None,
+    };
+    Some(outcomes.into_iter().map(|(path, term)| (path, Value::Integer(term))).collect())
+}
+
+fn one(values: &HashMap<Node, Vec<Value>>, node: Node) -> Option<&Value> {
+    match values.get(&node)?.as_slice() { [value] => Some(value), _ => None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        derive_scalar_declarations_from_cst, parse_source, prepare_scalar_project,
+        ScalarPreparationInputs, ScalarTargetLayout, SemanticBodyId, SemanticQuery,
+    };
+    use wosy_syntax::SourceIdentity;
+
+    #[test]
+    fn named_call_returns_its_own_boolean_result_to_its_caller() {
+        let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
+        let id = SemanticBodyId { module: (&source).into(), name: "caller".into() };
+        let source_code = "%%start\nbool(bool) negate = fn(a) { !a };\nbool(bool) caller = fn(a) { negate(a) };\n%%end";
+        let parsed = parse_source(source.clone(), source_code.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("Prepare failed: {:?}", error.diagnostics));
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result
+            else { panic!("missing caller"); };
+        let root: Root = body.template_id().unwrap().clone().into();
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(result) = evaluator.partition_callable(&root, PathCondition::default(),
+            &[Value::Bool(Condition::Constant(true))]) else { panic!("missing flow"); };
+        assert!(result.pending.is_empty());
+        assert_eq!(result.returns.len(), 1);
+        assert_eq!(result.calls.len(), 1);
+        assert_eq!(result.call_returns.len(), 1);
+        assert_eq!(result.calls[0].activation.id(), &result.call_returns[0].activation);
+        let answer = &result.returns[0];
+        assert_eq!(answer.path.fact(answer.outputs[0].as_bool().unwrap()), ConditionFact::AlwaysFalse);
+    }
+
+    #[test]
+    fn short_circuit_does_not_observe_an_unentered_operand() {
+        let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
+        let body_id = SemanticBodyId { module: (&source).into(), name: "f".into() };
+        let parsed = parse_source(source.clone(),
+            "%%start\nbool(bool,bool) f = fn(a,b) { a && b };\n%%end".to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty());
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("Prepare failed: {:?}", error.diagnostics));
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&body_id).result
+            else { panic!("missing f"); };
+        let root: Root = body.template_id().unwrap().clone().into();
+        let skipped = body.occurrences().find(|row| row.storage == Some(crate::SemanticStorage::Local(
+            SemanticLocalSlot::Parameter { position: 1 }
+        ))).unwrap().ordinal;
+        let lookup = SemanticQuery::Operation { root: root.clone(), ordinal: skipped };
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(result) = evaluator.partition_callable(&root, PathCondition::default(),
+            &[Value::Bool(Condition::Constant(false)), Value::input_bool(BooleanInput(0))])
+            else { panic!("missing execution"); };
+        assert!(result.pending.is_empty());
+        assert_eq!(result.returns.len(), 1);
+        let returned = &result.returns[0];
+        assert_eq!(returned.path.fact(returned.outputs[0].as_bool().unwrap()), ConditionFact::AlwaysFalse);
+        assert!(!evaluator.finish().reads().any(|(observed, _)| observed == &lookup));
+    }
+}
