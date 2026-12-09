@@ -6,7 +6,7 @@ use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurre
 use super::{
     ScalarReferenceMutability, SemanticBindingStep, SemanticBindingValue, SemanticCaptureFact,
     SemanticExecutionAddress, SemanticFact, SemanticLocalSlot,
-    SemanticFlow, SemanticFlowPoint, SemanticNode, SemanticOperandRole, SemanticOperation, SemanticQuery, SemanticQuerySession,
+    SemanticFlow, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticOperandRole, SemanticOperation, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -69,6 +69,57 @@ pub(super) struct LocalOriginFacts {
     pub(super) calls: Vec<DeferredInvocation>,
     pub(super) checked_returns: Vec<(usize, Point, Origin)>,
     pub(super) resource_observations: Vec<ResourceObservation>,
+    pub(super) completion: Point,
+    pub(super) bindings: Vec<BindingSite>,
+}
+
+/// A destination's guarded creation and lexical exit expressed in the
+/// same edge index as the loan graph. A binding is not an allocated owner
+/// until the placement decision supplies that proof.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct BindingSite {
+    pub(super) storage: SemanticStorageFact,
+    pub(super) ty: SemanticType,
+    pub(super) position: usize,
+    pub(super) install: Point,
+    pub(super) success_edge: Option<usize>,
+    pub(super) failure_edge: Option<usize>,
+    pub(super) lexical_exit: Option<Point>,
+    pub(super) allocator: Option<ownership_prepare::AllocatorSelection>,
+}
+
+fn lower_binding_sites(
+    access: &ownership_prepare::PreparedAccesses,
+    points: &HashMap<SemanticFlowPoint, Point>,
+) -> Result<Vec<BindingSite>, LoweringError> {
+    let mut index = HashMap::new();
+    for (ordinal, edge) in access.flow.edges.iter().enumerate() {
+        if let SemanticFlowGuard::Materialized { success } = edge.guard {
+            if index.insert((edge.from, success), (ordinal, edge.to)).is_some() {
+                return Err(LoweringError::InvalidPoint);
+            }
+        }
+    }
+    let find = |edge: super::SemanticFlowEdge, success| index.get(&(edge.from, success))
+        .filter(|(_, destination)| *destination == edge.to)
+        .map(|(ordinal, _)| *ordinal).ok_or(LoweringError::InvalidPoint);
+    access.binding_windows()?.into_iter().map(|site| {
+        let install = points.get(&site.install).copied().ok_or(LoweringError::InvalidPoint)?;
+        let lexical_exit = site.scope_exit.map(|point|
+            points.get(&point).copied().ok_or(LoweringError::InvalidPoint)).transpose()?;
+        let (success_edge, failure_edge) = match site.attempt {
+            Some(attempt) => (
+                Some(find(attempt.success, true)?),
+                Some(find(attempt.failure, false)?),
+            ),
+            None => (None, None),
+        };
+        Ok(BindingSite {
+            storage: site.receiver.storage.clone(), ty: site.receiver.ty.clone(),
+            position: site.receiver.position, install, success_edge, failure_edge, lexical_exit,
+            allocator: site.allocator.cloned(),
+        })
+    }).collect()
 }
 
 /// A resource transition observed at an actual call; an origin is an
@@ -411,6 +462,8 @@ pub(super) fn lower_local_origins(
         }
     }
 
+    let bindings = lower_binding_sites(&access, &points)?;
+    let completion = points.get(&access.flow.completion).copied().ok_or(LoweringError::InvalidPoint)?;
     let resource_observations = access.resource_intents.into_iter().map(|(point, intent)| {
         let reference = match intent {
             ResourceIntent::ReleaseChecked { reference } | ResourceIntent::Invalidate { reference }
@@ -466,7 +519,7 @@ pub(super) fn lower_local_origins(
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     Ok(LocalOriginFacts {
         graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
-        checked_returns, resource_observations,
+        checked_returns, resource_observations, completion, bindings,
     })
 }
 
