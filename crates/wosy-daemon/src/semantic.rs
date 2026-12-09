@@ -2,7 +2,7 @@
 //! from the real compiler, never reinterprets ASTs or makes proof decisions.
 
 use crate::graph::{Edge, EdgeKind, Error, Node, NodeKind};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use wosy_compiler::{
     PreparedScalarProject, SemanticInstanceId, SemanticLookup, SemanticOccurrenceId, SemanticQuery,
     SemanticReads, SemanticReceipt, SemanticTemplateId, SEMANTIC_QUERY_CONTRACT,
@@ -99,45 +99,46 @@ pub fn revalidate(
     Ok(previous.len() == current.len() && previous.iter().zip(&current).all(|(a, b)| a.unchanged(b)))
 }
 
-/// Re-read only recorded addresses. The consumer still must compare or
-/// re-establish every positional anchor using the *current* live snapshot.
-pub fn reread(
-    prepared: &PreparedScalarProject,
-    previous: &Observation,
-    current_site: Option<SemanticOccurrenceId>,
-) -> Result<Observation, Error> {
-    let mut reader = prepared.semantic_queries();
-    let read = SemanticReceipt {
-        contract: SEMANTIC_QUERY_CONTRACT,
-        query: previous.read.query.clone(),
-        result: reader.read(previous.read.query.clone()),
-    };
-    Observation::new(read, current_site)
+/// A producer supplies its actual serde type, not pre-encoded bytes. The
+/// schema names that contract within the typed node kind.
+pub trait PersistedCompilerValue: Serialize + DeserializeOwned {
+    const KIND: NodeKind;
+    const SCHEMA: &'static str;
 }
 
 #[derive(Serialize, Deserialize)]
-struct Derivation {
+struct Derivation<T> {
+    schema: String,
     producer: [u8; 32],
     subject: Subject,
-    value: Vec<u8>,
+    value: T,
 }
 
 /// Return a producer-authored previous value only if the semantic version,
 /// current attachment site, observed inputs and explicit context edges all
 /// agree. The caller supplies only nodes from the authorized previous root.
-pub fn reusable_value(
+pub fn reusable_value<T: PersistedCompilerValue>(
     previous: &Node,
     receipt_nodes: &[Node],
-    kind: NodeKind,
     producer: [u8; 32],
     subject: &Subject,
     mut current_dependencies: Vec<Edge>,
     prepared: &PreparedScalarProject,
     locate: impl FnMut(&SemanticQuery) -> Option<SemanticOccurrenceId>,
-) -> Result<Option<Vec<u8>>, Error> {
-    if previous.kind() != kind { return Ok(None); }
-    let stored: Derivation = serde_json::from_slice(previous.data())?;
-    if stored.producer != producer || &stored.subject != subject { return Ok(None); }
+) -> Result<Option<T>, Error> {
+    if previous.kind() != T::KIND { return Ok(None); }
+    // Inspect envelope identities without decoding a potentially incompatible
+    // producer value. Typed decoding occurs only after actual revalidation.
+    #[derive(Deserialize)]
+    struct Header {
+        schema: String,
+        producer: [u8; 32],
+        subject: Subject,
+    }
+    let stored: Header = serde_json::from_slice(previous.data())?;
+    if stored.schema != T::SCHEMA || stored.producer != producer || &stored.subject != subject {
+        return Ok(None);
+    }
     if current_dependencies.iter().any(|edge| edge.kind == EdgeKind::Uses) {
         return Err(Error::Invalid("receipt edges are supplied separately"));
     }
@@ -154,17 +155,18 @@ pub fn reusable_value(
         }
         observations.push(serde_json::from_slice(receipt.data())?);
     }
-    Ok(revalidate(prepared, &observations, locate)?.then_some(stored.value))
+    if !revalidate(prepared, &observations, locate)? { return Ok(None); }
+    let verified: Derivation<T> = serde_json::from_slice(previous.data())?;
+    Ok(Some(verified.value))
 }
 
 /// A result and each of its observations become separate graph nodes, so two
 /// consumers of one observation can share it and reach it via reverse edges.
 /// Extra dependencies can reference other typed facts and contextual state.
-pub fn encode_derivation(
-    kind: NodeKind,
+pub fn encode_derivation<T: PersistedCompilerValue>(
     producer: [u8; 32],
     subject: &Subject,
-    canonical_value: &[u8],
+    value: &T,
     observations: &[Observation],
     mut dependencies: Vec<Edge>,
 ) -> Result<(Node, Vec<Node>), Error> {
@@ -178,8 +180,10 @@ pub fn encode_derivation(
         dependencies.push(Edge { kind: EdgeKind::Uses, slot, to: node.id()? });
         nodes.push(node);
     }
-    let data = serde_json::to_vec(&Derivation { producer, subject: subject.clone(), value: canonical_value.to_vec() })?;
-    Ok((Node::new(kind, data, dependencies)?, nodes))
+    let data = serde_json::to_vec(&Derivation {
+        schema: T::SCHEMA.to_owned(), producer, subject: subject.clone(), value,
+    })?;
+    Ok((Node::new(T::KIND, data, dependencies)?, nodes))
 }
 
 #[cfg(test)]
