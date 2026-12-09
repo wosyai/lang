@@ -64,6 +64,12 @@ pub trait ProofEngine {
     /// Insert a verified proposition into the local derivation context.
     fn with_established(&mut self, state: Self::State, proposition: &Self::Goal) -> Self::State;
 
+    /// Applying a verified contextual fact can specialize the state into
+    /// several distinct feasible partitions. Keep their exact observations.
+    fn with_established_states(&mut self, state: Self::State, proposition: &Self::Goal) -> Vec<Self::State> {
+        vec![self.with_established(state, proposition)]
+    }
+
     /// Use application is resolved by the same call-entry/exit observations as
     /// ordinary analysis. The backend must verify domain applicability,
     /// dependencies and (for induction) strict descent before returning a fact.
@@ -157,9 +163,11 @@ fn run<E: ProofEngine>(
                 ProofRule::Show(proposition) => {
                     let states = engine.establish_states(state, proposition).map_err(failure)?;
                     if states.is_empty() { return Err(missing_partition(step.span)); }
-                    next.extend(states.into_iter().map(|state| Branch {
-                        state: engine.with_established(state, proposition), goal: goal.clone(),
-                    }));
+                    for state in states {
+                        let updated = engine.with_established_states(state, proposition);
+                        if updated.is_empty() { return Err(missing_partition(step.span)); }
+                        next.extend(updated.into_iter().map(|state| Branch { state, goal: goal.clone() }));
+                    }
                 }
                 ProofRule::Use(application) => {
                     let conclusion = match engine.apply(&state, application).map_err(failure)? {
@@ -169,7 +177,9 @@ fn run<E: ProofEngine>(
                         }
                         ProofUse::Induction { conclusion } => conclusion,
                     };
-                    next.push(Branch { state: engine.with_established(state, &conclusion), goal });
+                    let specialized = engine.with_established_states(state, &conclusion);
+                    if specialized.is_empty() { return Err(missing_partition(step.span)); }
+                    next.extend(specialized.into_iter().map(|state| Branch { state, goal: goal.clone() }));
                 }
                 ProofRule::Rewrite { equality, occurrence } => {
                     let states = engine.establish_states(state, equality).map_err(failure)?;
