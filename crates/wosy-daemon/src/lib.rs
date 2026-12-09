@@ -17,3 +17,5 @@ pub mod artifact;
 pub mod comptime;
 
 pub mod resources;
+
+pub mod source_revision;
