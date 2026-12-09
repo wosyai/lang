@@ -385,21 +385,213 @@ pub(super) fn verify_capped_wide<'a>(
         return Err(ProjectCheck::Unsupported);
     }
     let mut captured = None;
-    if !matches!(verify_impl(plan, rank, Some(&mut captured))?, RankedInductionOutcome::Premise(InductionPremise::Established)) {
+    if !matches!(verify_impl(plan, rank, Some(&mut captured), false)?, RankedInductionOutcome::Premise(InductionPremise::Established)) {
         return Err(ProjectCheck::Unsupported);
     }
     captured.ok_or(ProjectCheck::Unsupported)
 }
 
+/// An exact ordinary prefix starts outside a declared proof's where
+/// region. It may return on its own or reach a new applicable invocation.
+/// No proof claim is used before that actual entry.
+pub(super) struct BinaryOrdinaryPrefix {
+    pub(super) value: BigInt,
+    pub(super) steps: Vec<failure_search::PathStep>,
+    pub(super) applicability: BinaryProofApplicability,
+}
+
+// An exact progression can skip only while all earlier source decisions
+// remain unchanged. Stop on the first reachable where-domain entry or
+// the first step outside one of the current guard intervals, whichever
+// is earlier. This never uses a proof fact to justify an outside call.
+fn binary_prefix_translation_count(
+    ty: &ScalarType, ids: &[ReferenceBindingId], structure: &OccurrenceStructure,
+    args: &[BigInt], axis: usize, delta: &BigInt, guard_route: &[(OccurrenceOrdinal, bool)],
+    possible_proof_domain: Option<&[IntegerSet]>, work: &mut usize,
+) -> Result<u128, ProjectCheck> {
+    use num_bigint::Sign;
+    let (minimum, maximum) = integer_bounds(ty).ok_or(ProjectCheck::Unsupported)?;
+    let start = &args[axis];
+    let rising = delta.sign() == Sign::Plus;
+    let step = if rising { delta.clone() } else { -delta };
+    if step.sign() != Sign::Plus { return Err(ProjectCheck::Unsupported); }
+    let mut count = if rising { (&maximum - start) / &step } else { (start - &minimum) / &step };
+    let mut guarded = false;
+    for &(condition, taken) in guard_route {
+        charge(work, 3)?;
+        let Some(CheckerPredicate::Integer(guard)) = structure.checker_branches.get(&condition) else { continue; };
+        if guard.binding != ids[axis] { continue; }
+        if guard.ty != *ty { return Err(ProjectCheck::Unsupported); }
+        let relation = IntegerRelation::from_operator(&guard.operator).ok_or(ProjectCheck::Unsupported)?;
+        let domain = IntegerSet::from_type(ty).ok_or(ProjectCheck::Unsupported)?
+            .keep_relation(if taken { relation } else { relation.complement() }, &guard.bound);
+        let (low, high) = domain.intervals().find(|(low, high)| *low <= start && start <= *high)
+            .ok_or(ProjectCheck::Unsupported)?;
+        let available = if rising { (high - start) / &step } else { (start - low) / &step };
+        count = count.min(available + 1u8);
+        guarded = true;
+    }
+    if !guarded || count <= BigInt::from(1u8) { return Ok(1); }
+    if let Some(domain) = possible_proof_domain {
+        if domain.len() != args.len() { return Err(ProjectCheck::Unsupported); }
+        if domain.iter().zip(args).enumerate().all(|(i, (allowed, value))| i == axis || allowed.contains(value)) {
+            for (lo, hi) in domain[axis].intervals() {
+                charge(work, 3)?;
+                let distance = if rising { lo - start } else { start - hi };
+                let steps = if distance <= BigInt::from(0u8) { BigInt::from(1u8) }
+                    else { ((distance + &step - 1u8) / &step).max(BigInt::from(1u8)) };
+                let reached = start + delta * &steps;
+                if lo <= &reached && &reached <= hi { count = count.min(steps); }
+            }
+        }
+    }
+    u128::try_from(count).map_err(|_| ProjectCheck::Unsupported)
+}
+
+pub(super) fn binary_ordinary_prefix(
+    body: &FunctionCallSites, target: PreparedCallable, source: &SourceIdentity,
+    args: &[&BigInt], recipe: &BinaryRankedValue, work: &mut usize,
+) -> Result<BinaryOrdinaryPrefix, ProjectCheck> {
+    if recipe.target != target || args.len()!=2 || body.boundary.parameters.len()!=2
+        || !body.checker_pure_calling_frame() || body.contextual_formal().is_some()
+        || !body.structure.module_storage_uses.is_empty() || !body.callable_escapes.is_empty()
+        || !body.assignments.is_empty() || !body.allocation_length_calls.is_empty()
+        || !body.structure.checker_directives.is_empty()
+        || body.structure.blocks.iter().any(|block| block.unsafe_context)
+    { return Err(ProjectCheck::Unsupported); }
+    let [result]=body.boundary.results.as_slice() else { return Err(ProjectCheck::Unsupported); };
+    let ids=body.boundary.checker_parameter_bindings.as_deref().ok_or(ProjectCheck::Unsupported)?;
+    if ids.len()!=2 || !is_integer_type(&result.ty) { return Err(ProjectCheck::Unsupported); }
+    let mut tuple=args.iter().map(|value|(*value).clone()).collect::<Vec<_>>();
+    if !tuple.iter().zip(&body.boundary.parameters).all(|(value,formal)|integer_literal_fits_type(value,&formal.ty))
+    { return Err(ProjectCheck::Unsupported); }
+    let structure=&body.structure;
+    let at=|site:OccurrenceOrdinal| body.occurrences.get(site.0).map(|slot|
+        wosy_syntax::SourceSpan::new(source.clone(),slot.span)).ok_or(ProjectCheck::Unsupported);
+    let literal=|site:OccurrenceOrdinal| structure.prepared_range_literals.get(&site)
+        .or_else(||structure.checker_integer_literals.get(&site));
+    let mut steps=Vec::new();
+    let mut pending=Vec::new();
+    let mut seen=HashSet::new();
+    let mut applicability=BinaryProofApplicability {args:None,suffix:None,returned_at:None};
+    let value='outer: loop {
+        charge(work,tuple.len().saturating_add(1))?;
+        let arguments=tuple.iter().collect::<Vec<_>>();
+        if applicability.args.is_none() && recipe.admits(target,&arguments) {
+            applicability.args=Some(tuple.clone());
+            applicability.suffix=pending.last().map(|(site, _): &(wosy_syntax::SourceSpan, u128)| site.clone());
+            if let Some(value)=&recipe.value {break value.clone();}
+        }
+        if !seen.insert(tuple.clone()) { return Err(ProjectCheck::Unsupported); }
+        let frame_start = steps.len();
+        let mut guard_route = Vec::new();
+        let mut block=structure.root;
+        loop {
+            charge(work,1)?;
+            let output=ranked_output_at(body,block,&result.ty).ok_or(ProjectCheck::Unsupported)?;
+            if let Some(ConditionalRegion::Value { condition,then_block,else_block,.. })=body.conditionals.get(&output) {
+                let guard=structure.checker_branches.get(condition).ok_or(ProjectCheck::Unsupported)?;
+                let taken=match guard {
+                    CheckerPredicate::Boolean(value)=>*value,
+                    CheckerPredicate::Integer(guard)=>{
+                        let slot=ids.iter().position(|binding|binding==&guard.binding).ok_or(ProjectCheck::Unsupported)?;
+                        if body.boundary.parameters[slot].ty!=guard.ty { return Err(ProjectCheck::Unsupported); }
+                        let relation=IntegerRelation::from_operator(&guard.operator).ok_or(ProjectCheck::Unsupported)?;
+                        relation.accepts(tuple[slot].cmp(&guard.bound))
+                    }
+                    _=>return Err(ProjectCheck::Unsupported),
+                };
+                guard_route.push((*condition, taken));
+                steps.push(failure_search::PathStep::Branch{condition:at(*condition)?,accepted:taken});
+                block=if taken{*then_block}else{*else_block};
+                continue;
+            }
+            if let Some(value)=literal(output) {
+                if !integer_literal_fits_type(value,&result.ty) { return Err(ProjectCheck::Unsupported); }
+                let returned_at=at(output)?;
+                steps.push(failure_search::PathStep::Output(returned_at.clone()));
+                applicability.returned_at=Some(returned_at);
+                break 'outer value.clone();
+            }
+            let signature=body.checked_call_signatures.get(&output).ok_or(ProjectCheck::Unsupported)?;
+            if structure.checker_direct_targets.get(&output)!=Some(&target)
+                || !body.self_tail_candidates.contains(&output)
+                || !signature.parameters.iter().eq(body.boundary.parameters.iter().map(|formal|&formal.ty))
+                || !matches!(signature.outputs.outputs.as_slice(),[returned] if returned.ty==result.ty)
+            { return Err(ProjectCheck::Unsupported); }
+            let mut next=Vec::new();
+            let mut translated = [false; 2];
+            for (slot,ty) in signature.parameters.iter().enumerate() {
+                charge(work,1)?;
+                let OccurrenceNode::Expression(site)=structure.edges.get(&(
+                    OccurrenceParent::Expression(output),OccurrenceEdge::CallArgument(slot),
+                )).ok_or(ProjectCheck::Unsupported)? else { return Err(ProjectCheck::Unsupported); };
+                let own_formal=|at|matches!(body.prepared_plain_name(at),
+                    Some(PlainNameIdentity::Lexical(binding)) if binding==&ids[slot]);
+                if structure.checked_types.expressions.get(site)!=Some(ty) { return Err(ProjectCheck::Unsupported); }
+                let value=if let Some(value)=literal(*site) { value.clone() }
+                    else if own_formal(*site) {tuple[slot].clone()}
+                    else {
+                        let (left,op,right)=structure.prepared_range_binary.get(site)
+                            .or_else(||structure.prepared_machine_integer_binary.get(site)).ok_or(ProjectCheck::Unsupported)?;
+                        if !own_formal(*left) || [left,right].iter().any(|at| structure.checked_types.expressions.get(*at)!=Some(ty))
+                        { return Err(ProjectCheck::Unsupported); }
+                        let magnitude=literal(*right).ok_or(ProjectCheck::Unsupported)?;
+                        translated[slot] = true;
+                        match op { BinaryOperator::Add=>&tuple[slot]+magnitude,
+                            BinaryOperator::Subtract=>&tuple[slot]-magnitude, _=>return Err(ProjectCheck::Unsupported) }
+                    };
+                if !integer_literal_fits_type(&value,ty) { return Err(ProjectCheck::Unsupported); }
+                next.push(value);
+            }
+            let site=at(output)?;
+            let mut count = 1;
+            if let Some(moving) = tuple.iter().zip(&next).position(|(old, new)| old != new) {
+                let other = 1 - moving;
+                if translated[moving] && next[other] == tuple[other] && !guard_route.is_empty() {
+                    let delta = &next[moving] - &tuple[moving];
+                    count = binary_prefix_translation_count(&signature.parameters[moving], ids, structure,
+                        &tuple, moving, &delta, &guard_route,
+                        applicability.args.is_none().then_some(recipe.domain.as_slice()), work)?;
+                    if count > 1 { next[moving] = &tuple[moving] + delta * BigInt::from(count); }
+                }
+            }
+            if count > 1 {
+                let decisions = Rc::new(steps.split_off(frame_start));
+                steps.push(failure_search::PathStep::RepeatedPureTail {
+                    decisions, backedge: site.clone(), depth: count,
+                });
+            } else {
+                steps.push(failure_search::PathStep::Call(site.clone()));
+            }
+            pending.push((site, count));
+            tuple=next;
+            break;
+        }
+    };
+    for (site, count) in pending.into_iter().rev() {
+        steps.push(if count == 1 { failure_search::PathStep::Return(site) }
+            else { failure_search::PathStep::RepeatedPureTailReturns { backedge: site, depth: count } });
+    }
+    Ok(BinaryOrdinaryPrefix{value,steps,applicability})
+}
+
 pub(super) fn verify<'a>(
     plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>,
 ) -> Result<RankedInductionOutcome<'a>, ProjectCheck> {
-    verify_impl(plan, rank, None)
+    verify_impl(plan, rank, None, false)
+}
+
+pub(super) fn verify_binary_step_diagnostic<'a>(
+    plan: &'a PlannedModuleProof<'_>, rank:&TypedInductionRank<'_>,
+)->Result<RankedInductionOutcome<'a>,ProjectCheck> {
+    verify_impl(plan,rank,None,rank.entries().len()==2&&rank.float_entry().is_none())
 }
 
 fn verify_impl<'a>(
     plan: &'a PlannedModuleProof<'_>, rank: &TypedInductionRank<'_>,
     mut capture: Option<&mut Option<CappedTailRecipe>>,
+    diagnose_binary_step: bool,
 ) -> Result<RankedInductionOutcome<'a>, ProjectCheck> {
     let typed = &plan.typed;
     let body = typed.body;
@@ -561,9 +753,18 @@ fn verify_impl<'a>(
                 }
             }
             let args = self_use(plan.name, self_step, self_terminated, typed, rank)?;
+            let next = path.transition(&entry, rank, &args, &mut work)?;
+            if diagnose_binary_step && matches!(next,InductionPremise::NotStrict|InductionPremise::CalleeWhereUnproved) {
+                // A failing authored edge is not a candidate runtime
+                // recurrence result. Show a point that actually fails
+                // the step before asking whether the citation matches
+                // the return expression used to close this proof.
+                if let Some(diagnostic)=exact_binary_step_diagnostic(plan,rank,self_step,&path,&entry,&args,&next,&mut work)? {
+                    return Ok(RankedInductionOutcome::StepRefuted(diagnostic));
+                }
+            }
             check_tail(plan, rank, output, runtime, &args)?;
             matched_calls += 1;
-            let next = path.transition(&entry, rank, &args, &mut work)?;
             if let Some(capture) = &mut capture {
                 let RankLane::Integers(entry) = &entry else { return Err(ProjectCheck::Unsupported); };
                 if capture.is_some() { return Err(ProjectCheck::Unsupported); }
@@ -604,6 +805,61 @@ fn verify_impl<'a>(
     Ok(if !entry.reachable() { RankedInductionOutcome::NoApplicable }
         else if let Some(base) = failure { RankedInductionOutcome::Refuted(base) }
         else { RankedInductionOutcome::Premise(premise) })
+}
+
+fn exact_binary_step_diagnostic(
+    plan:&PlannedModuleProof<'_>, rank:&TypedInductionRank<'_>, step:&ScalarBlockItem,
+    path:&RankLane, entry:&RankLane, arguments:&[Coordinate<'_>], reason:&InductionPremise, work:&mut usize,
+)->Result<Option<Diagnostic>,ProjectCheck> {
+    use crate::{DiagnosticLabel,DiagnosticLabelKind,DiagnosticSeverity};
+    use wosy_syntax::SourceSpan;
+    let (RankLane::Integers(path),RankLane::Integers(domain))=(path,entry) else {return Ok(None);};
+    let [left,right]=path.0.as_slice() else {return Ok(None);};
+    let (Some((ll,lh)),Some((rl,rh)))=(left.extremes(),right.extremes()) else {return Ok(None);};
+    let step_span=match step {ScalarBlockItem::Expression(expression)=>expression_span(expression),_=>return Ok(None)};
+    let predicate=match reason {
+        InductionPremise::NotStrict=>"the cited step does not establish strict descent",
+        InductionPremise::CalleeWhereUnproved=>"the cited arguments do not satisfy the proof's where condition",
+        _=>return Ok(None),
+    };
+    let mut candidates = [(ll, rl), (ll, rh), (lh, rl), (lh, rh)]
+        .map(|(left, right)| [left.clone(), right.clone()]).to_vec();
+    if *reason == InductionPremise::CalleeWhereUnproved {
+        // Global extrema can both enter the where domain while a
+        // translated interval crosses an interior hole. Find a real
+        // witness by pulling the first uncovered value back to its axis.
+        for (axis, ((active, allowed), argument)) in path.0.iter()
+            .zip(&domain.0).zip(arguments).enumerate()
+        {
+            let Coordinate::Offset { add, magnitude } = argument else { continue; };
+            let offset = if *add { (*magnitude).clone() } else { -*magnitude };
+            let probes = (usize::BITS - allowed.interval_count().leading_zeros()) as usize + 1;
+            charge(work, active.interval_count().saturating_mul(probes))?;
+            if let Some(outside) = active.intervals().find_map(|(lo, hi)|
+                allowed.first_uncovered_in_interval(&(lo + &offset), &(hi + &offset)))
+            {
+                let mut point = [ll.clone(), rl.clone()];
+                point[axis] = outside - offset;
+                candidates.push(point);
+            }
+        }
+    }
+    for [l, r] in candidates {
+        let point = Rectangle(vec![IntegerSet::singleton(&l), IntegerSet::singleton(&r)]);
+        if transition(rank, domain, &point, arguments, work)? != *reason { continue; }
+        let span = |range| SourceSpan::new(plan.proof_source.clone(), range);
+        let [first, second] = plan.typed.input_names.as_slice() else { return Ok(None); };
+        return Ok(Some(Diagnostic {
+            code: String::new(), severity: DiagnosticSeverity::Error, message: "proof obligation failed".to_owned(),
+            labels: vec![
+                DiagnosticLabel { kind: DiagnosticLabelKind::Primary, span: span(step_span), message: predicate.to_owned() },
+                DiagnosticLabel { kind: DiagnosticLabelKind::Secondary, span: span(wosy_syntax::byte_span(plan.proof)),
+                    message: "proof declaration".to_owned() },
+            ],
+            notes: vec![format!("symbolic call entry: {first} = {l}, {second} = {r}")],
+        }));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

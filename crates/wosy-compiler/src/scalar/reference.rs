@@ -14943,7 +14943,10 @@ impl Iterator for ReferenceStateBatch {
 
 enum ReferenceIncomingStates {
     Linear { destination: CfgPointId, states: Vec<ReferenceEdgeState> },
-    Indexed(Vec<Vec<ReferenceEdgeState>>),
+    Indexed {
+        slots: Vec<Vec<ReferenceEdgeState>>,
+        spare: Vec<ReferenceEdgeState>,
+    },
 }
 
 impl ReferenceIncomingStates {
@@ -14951,7 +14954,7 @@ impl ReferenceIncomingStates {
         if linear {
             Self::Linear { destination: CfgPointId(0), states: Vec::new() }
         } else {
-            Self::Indexed(vec![Vec::new(); point_count])
+            Self::Indexed { slots: vec![Vec::new(); point_count], spare: Vec::new() }
         }
     }
 
@@ -14961,18 +14964,37 @@ impl ReferenceIncomingStates {
                 debug_assert!(states.is_empty() || destination.0 >= cursor);
                 (!states.is_empty()).then_some(*destination)
             }
-            Self::Indexed(slots) => slots[cursor..].iter().position(|slot| !slot.is_empty())
+            Self::Indexed { slots, .. } => slots[cursor..].iter().position(|slot| !slot.is_empty())
                 .map(|offset| CfgPointId(cursor + offset)),
         }
     }
 
     fn take(&mut self, id: CfgPointId) -> ReferenceStateBatch {
-        let linear = matches!(self, Self::Linear { .. });
-        let slot = self.slot(id);
-        if linear && slot.len() == 1 {
-            ReferenceStateBatch::Single(slot.pop())
-        } else {
-            ReferenceStateBatch::Many(std::mem::take(slot).into_iter())
+        match self {
+            Self::Linear { destination, states } => {
+                debug_assert_eq!(*destination, id);
+                if states.len() == 1 {
+                    ReferenceStateBatch::Single(states.pop())
+                } else {
+                    ReferenceStateBatch::Many(std::mem::take(states).into_iter())
+                }
+            }
+            Self::Indexed { slots, spare } => {
+                let mut states = std::mem::take(&mut slots[id.0]);
+                if states.len() == 1 {
+                    let state = states.pop();
+                    // Most points in a branched graph still carry just one
+                    // reaching state. Move it into the batch and keep one
+                    // ordinary-size buffer for the next queued successor.
+                    // Do not pin the capacity of an unusually wide join.
+                    if states.capacity() <= 4 && spare.capacity() == 0 {
+                        *spare = states;
+                    }
+                    ReferenceStateBatch::Single(state)
+                } else {
+                    ReferenceStateBatch::Many(states.into_iter())
+                }
+            }
         }
     }
 
@@ -14983,7 +15005,13 @@ impl ReferenceIncomingStates {
                 *destination = id;
                 states
             }
-            Self::Indexed(slots) => &mut slots[id.0],
+            Self::Indexed { slots, spare } => {
+                let slot = &mut slots[id.0];
+                if slot.capacity() == 0 {
+                    *slot = std::mem::take(spare);
+                }
+                slot
+            }
         }
     }
 }
@@ -15016,6 +15044,37 @@ fn linear_incoming_slot_preserves_gaps_and_distinct_ordered_states() {
     assert_eq!(incoming.next_forward(5), None);
     incoming.slot(CfgPointId(7)).push(ReferenceEdgeState::default());
     assert_eq!(incoming.next_forward(5), Some(CfgPointId(7)));
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_incoming_recycles_single_states_without_mixing_branch_slots() {
+    let mut incoming = ReferenceIncomingStates::new(8, false);
+    let entry = CfgPointId(0);
+    let left = CfgPointId(2);
+    let right = CfgPointId(4);
+    let join = CfgPointId(7);
+    let state = |origin| ReferenceEdgeState {
+        value: Some(BTreeSet::from([ReferenceOriginId(origin)])),
+        ..Default::default()
+    };
+
+    incoming.slot(entry).push(state(0));
+    let buffer = incoming.slot(entry).as_ptr();
+    let first = incoming.take(entry);
+    assert!(first.as_slice() == &[state(0)]);
+    incoming.slot(right).push(state(2));
+    assert_eq!(incoming.slot(right).as_ptr(), buffer);
+    incoming.slot(left).push(state(1));
+    assert_eq!(incoming.next_forward(1), Some(left));
+    assert!(incoming.take(left).as_slice() == &[state(1)]);
+    assert_eq!(incoming.next_forward(3), Some(right));
+    assert!(incoming.take(right).as_slice() == &[state(2)]);
+
+    incoming.slot(join).push(state(1));
+    incoming.slot(join).push(state(2));
+    assert!(incoming.take(join).as_slice() == &[state(1), state(2)]);
+    assert_eq!(incoming.next_forward(1), None);
 }
 
 fn require_available_fallible_read(
@@ -15566,7 +15625,12 @@ fn transfer_reference_facts_with_module_effects(
         .filter(|_| aggregate_expiry_allowed)
         .map(|(facts, _, _, _)| facts.value_deadlines(&last_use));
     let point_count = cfg.points.len();
-    let mut observed = None;
+    // A forward point's incoming edges are consumed together. Keep only
+    // changed snapshots rather than allocating a full flow-point slot for
+    // every node on the first observation. Cyclic replay still needs indexed
+    // storage because it can revisit an already observed point.
+    let mut forward_observed = Vec::new();
+    let mut revisited_observed = None;
     let mut incoming = ReferenceIncomingStates::new(point_count, strictly_forward && unbranched);
     incoming.slot(CfgPointId(0)).push(ReferenceEdgeState {
         aggregate: aggregate.as_ref().map(|(facts, _, _, _)| facts.entry_state()),
@@ -15641,10 +15705,13 @@ fn transfer_reference_facts_with_module_effects(
         let incoming_count = states.as_slice().len();
         let mut local_access_conflicts = None;
         let keep_in_place = keep_forward_point_in_place(&original_points[id.0].kind, ordinary_forward, incoming_count);
+        let mut forward_snapshot = None;
         let mut snapshot = if keep_in_place {
             None
+        } else if strictly_forward {
+            Some(&mut forward_snapshot)
         } else {
-            Some(&mut observed.get_or_insert_with(|| vec![None::<ReferenceFlowPoint>; point_count])[id.0])
+            Some(&mut revisited_observed.get_or_insert_with(|| vec![None::<ReferenceFlowPoint>; point_count])[id.0])
         };
         if strictly_forward && incoming_count == 1
             && matches!(&original_points[id.0].kind, CfgPointKind::MoveThrough { place, .. }
@@ -18072,10 +18139,13 @@ fn transfer_reference_facts_with_module_effects(
                 }
             }
         }
+        forward_observed.extend(forward_snapshot);
     }
     drop(incoming);
-    for (point, observed) in cfg.points.iter_mut().zip(observed.into_iter().flatten()) {
-        let Some(mut observed) = observed else { continue };
+    for mut observed in forward_observed.into_iter()
+        .chain(revisited_observed.into_iter().flatten().flatten())
+    {
+        let point = &mut cfg.points[observed.id.0];
         let canonical_move = matches!(&observed.kind, CfgPointKind::MoveThrough { place, candidates, .. }
             if !matches!(place, ScalarPlace::Dereference { .. }) && candidates.len() == 1)
             && fallback.as_ref().map_or_else(
@@ -24901,7 +24971,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                         {
                             self.structure.observed_f64_binary.insert(ordinal,(left,operator.clone(),right));
                         } else if is_integer_type(lhs) && lhs==rhs && lhs==output
-                            && matches!(operator,BinaryOperator::IntegerMode(crate::scalar::IntegerArithmeticKind::Add, crate::scalar::IntegerArithmeticMode::Wrapping)|BinaryOperator::BitAnd|BinaryOperator::BitXor
+                            && matches!(operator,BinaryOperator::IntegerMode(..)|BinaryOperator::BitAnd|BinaryOperator::BitXor
                                 |BinaryOperator::BitOr|BinaryOperator::ShiftLeft|BinaryOperator::ShiftRight) {
                             self.structure.prepared_machine_integer_binary.insert(ordinal,(left,operator.clone(),right));
                         } else if lhs==rhs && matches!(lhs,ScalarType::Enum(_)) && *output==ScalarType::Bool
@@ -25393,7 +25463,8 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
     ) -> Option<(BinaryOperator, [(OccurrenceOrdinal, Option<std::borrow::Cow<'syntax, BigInt>>); 2])> {
         let ScalarExpression::Binary { operator, left, right, .. } = expression else { return None; };
         if !(matches!(operator, BinaryOperator::Add | BinaryOperator::IntegerMode(crate::scalar::IntegerArithmeticKind::Add, crate::scalar::IntegerArithmeticMode::Wrapping) | BinaryOperator::Subtract)
-            || allow_finite && matches!(operator, BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Remainder))
+            || allow_finite && matches!(operator, BinaryOperator::Multiply | BinaryOperator::Divide
+                | BinaryOperator::Remainder | BinaryOperator::IntegerMode(..)))
         {
             return None;
         }
@@ -30814,18 +30885,19 @@ fn derive_function_specialized_copy_policies<'a>(
             continue;
         }
         let substitutions = match concrete {
-            ConcreteCallSelection::Overload(selection) => selection.substitutions.clone(),
+            ConcreteCallSelection::Overload(selection) =>
+                std::borrow::Cow::Borrowed(&selection.substitutions),
             ConcreteCallSelection::Declaration => {
                 if type_arguments.len() != template.generic_parameters.len() {
                     errors.push(error());
                     continue;
                 }
-                template
+                std::borrow::Cow::Owned(template
                     .generic_parameters
                     .iter()
                     .zip(type_arguments)
                     .map(|(parameter, argument)| (parameter.name.clone(), argument.ty.clone()))
-                    .collect()
+                    .collect())
             }
         };
         if template

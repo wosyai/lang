@@ -702,7 +702,7 @@ impl<'a> Cohort<'a> {
             active, directives: effects.records, diagnostics: actual, mixed_context_after_scalar: None,
             contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(),
             aggregate_diagnostics, pointer_effect_diagnostic: None, symbolic_diagnostic: diagnostic,
-            additional_symbolic_diagnostics: additional, entry_evidence: None,
+            additional_symbolic_diagnostics: additional, symbolic_step_diagnostics: Vec::new(), entry_evidence: None,
         }, completion))
     }
 }

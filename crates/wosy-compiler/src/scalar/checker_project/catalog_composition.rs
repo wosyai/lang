@@ -179,23 +179,23 @@ pub(super) fn run_with_checkpoint<Scalar: ScalarCatalogEvidence>(
     scalar: Scalar, arrays: Option<&array_quantifier::Cohort<'_>>,
     checkpoint: Option<&mut MainFlowStartupExchange<'_>>,
 ) -> Result<MainFlowProofReceipt, ProjectCheck> {
-    let (active, directives, scalar, aggregate_diagnostics, entry_evidence) = if let Some(arrays) = arrays {
+    let (active, directives, scalar, aggregate_diagnostics, entry_evidence, symbolic_step_diagnostics) = if let Some(arrays) = arrays {
         let evidence = WithArrays { scalar, array: array_quantifier::Evidence::new(arrays)? };
         let run = run_prepared_ordered_check(&prepared.prepared, scope, startup_count, OrderedReachPolicy::Closed, evidence)?;
         let (scalar, array) = run.symbolic;
         let aggregate = run.actual.array.into_diagnostics(scope, array)?;
-        (run.active, run.directives, run.actual.scalar.into_diagnostics(scalar), aggregate, run.entry_evidence)
+        (run.active, run.directives, run.actual.scalar.into_diagnostics(scalar), aggregate, run.entry_evidence, run.symbolic_step_diagnostics)
     } else {
         let run = run_prepared_ordered_check_profiles::<_, false, false>(
             &prepared.prepared, scope, startup_count, OrderedReachPolicy::Closed, scalar, OrderedFailures::default(), checkpoint,
         )?;
-        (run.active, run.directives, run.actual.into_diagnostics(run.symbolic), Vec::new(), run.entry_evidence)
+        (run.active, run.directives, run.actual.into_diagnostics(run.symbolic), Vec::new(), run.entry_evidence, run.symbolic_step_diagnostics)
     };
     Ok(MainFlowProofReceipt {
         mixed_context_after_scalar: None,
         active, directives, diagnostics: scalar.actual, contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None,
         aggregate_diagnostics, symbolic_diagnostic: scalar.symbolic,
-        additional_symbolic_diagnostics: scalar.additional, entry_evidence,
+        additional_symbolic_diagnostics: scalar.additional, symbolic_step_diagnostics, entry_evidence,
     })
 }
 
@@ -299,6 +299,6 @@ fn run_capped_typed_walk<E: OrderedRunEvidence>(
         diagnostics:scalar.actual, contextual_diagnostic:None,
         additional_contextual_diagnostics:Vec::new(), pointer_effect_diagnostic:None,
         aggregate_diagnostics, symbolic_diagnostic:scalar.symbolic,
-        additional_symbolic_diagnostics:scalar.additional, entry_evidence:None,
+        additional_symbolic_diagnostics:scalar.additional, symbolic_step_diagnostics:effects.symbolic_step_diagnostics, entry_evidence:None,
     },completion))
 }
