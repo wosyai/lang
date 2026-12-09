@@ -12,6 +12,8 @@ mod sources;
 pub use sources::{KnownFile, SourceDeltaPlan};
 mod wire;
 mod collect;
+mod forest;
+pub use forest::{SourceForest, SourceForestDelta};
 pub use collect::Collection;
 pub use jobs::{JobClaim, JobId, JobPhase, JobPriority, JobRequest, JobStatus};
 pub use retention::{BlobId, CasStore, LeaseId, Retainer};

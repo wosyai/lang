@@ -1,0 +1,162 @@
+//! Immutable directory index. A source edit only rewrites its path in the
+//! executable or annotation forest; unchanged sibling nodes are reused.
+
+use super::{load, Edge, EdgeKind, Error, GraphRead, Node, NodeId, NodeKind, SourceDeltaPlan};
+use std::collections::{BTreeMap, BTreeSet};
+use wosy_protocol::Identity;
+
+const EXECUTABLE_SLOT: u32 = 1;
+const ANNOTATIONS_SLOT: u32 = 2;
+const FILE: u32 = 16;
+
+pub struct SourceForest<'a, 'g> {
+    base: Option<&'a GraphRead<'g>>,
+    executable: Option<NodeId>,
+    annotations: Option<NodeId>,
+    pending: BTreeMap<NodeId, Node>,
+    edited: BTreeSet<[u8; 32]>,
+}
+
+pub struct SourceForestDelta {
+    pub executable: NodeId,
+    pub annotations: NodeId,
+    pub nodes: Vec<Node>,
+}
+
+impl<'a, 'g> SourceForest<'a, 'g> {
+    pub fn rooted(base: Option<&'a GraphRead<'g>>) -> Result<Self, Error> {
+        let (executable, annotations) = match base {
+            Some(base) => (
+                base.follow(&[(EdgeKind::Contains, EXECUTABLE_SLOT)])?.map(|node| node.id()).transpose()?,
+                base.follow(&[(EdgeKind::Contains, ANNOTATIONS_SLOT)])?.map(|node| node.id()).transpose()?,
+            ),
+            None => (None, None),
+        };
+        Ok(Self { base, executable, annotations, pending: BTreeMap::new(), edited: BTreeSet::new() })
+    }
+
+    pub fn apply(&mut self, delta: &wosy_protocol::CstDelta) -> Result<(), Error> {
+        let digest = file_key(delta.package, &delta.path);
+        if !self.edited.insert(digest) { return Err(Error::Invalid("file delta repeated in one publication")); }
+        let mut slots = Vec::with_capacity(65);
+        for value in digest {
+            slots.push(u32::from(value >> 4));
+            slots.push(u32::from(value & 15));
+        }
+
+        let prior = if let Some(base) = self.base {
+            let path = |root_slot| {
+                std::iter::once(root_slot).chain(slots.iter().copied()).chain([FILE])
+                    .map(|slot| (EdgeKind::Contains, slot)).collect::<Vec<_>>()
+            };
+            base.known_file(&path(EXECUTABLE_SLOT), &path(ANNOTATIONS_SLOT))?
+        } else {
+            None
+        };
+
+        let (executable, annotations) = match SourceDeltaPlan::from_lowered(delta, prior.as_ref())? {
+            SourceDeltaPlan::Remove => (None, None),
+            SourceDeltaPlan::Replace { executable, annotations, nodes } => {
+                for node in nodes { self.pending.insert(node.id()?, node); }
+                (Some(executable), Some(annotations))
+            }
+        };
+        self.executable = self.edit(self.executable, &slots, executable, NodeKind::SourceTree)?;
+        self.annotations = self.edit(self.annotations, &slots, annotations, NodeKind::AnnotationTree)?;
+        Ok(())
+    }
+
+    fn edit(
+        &mut self, old: Option<NodeId>, slots: &[u32], replacement: Option<NodeId>, plane: NodeKind,
+    ) -> Result<Option<NodeId>, Error> {
+        let mut path = Vec::with_capacity(slots.len() + 1);
+        let mut node = old;
+        for &slot in slots.iter().chain([&FILE]) {
+            let original = node;
+            let index = match original {
+                Some(id) => self.find_index(id, plane)?,
+                None => BTreeMap::new(),
+            };
+            node = index.get(&slot).copied();
+            path.push((slot, index, original));
+        }
+        let mut current = replacement;
+        while let Some((slot, mut index, original)) = path.pop() {
+            if index.get(&slot).copied() == current {
+                current = original;
+                continue;
+            }
+            if let Some(node) = current { index.insert(slot, node); }
+            else { index.remove(&slot); }
+            current = if index.is_empty() {
+                None
+            } else {
+                let node = index_node(plane, index)?;
+                let id = node.id()?;
+                self.pending.insert(id, node);
+                Some(id)
+            };
+        }
+        Ok(current)
+    }
+
+    fn find_index(&self, id: NodeId, plane: NodeKind) -> Result<BTreeMap<u32, NodeId>, Error> {
+        let retained;
+        let node = match self.pending.get(&id) {
+            Some(node) => node,
+            None => {
+                let base = self.base.ok_or(Error::Missing(id))?;
+                retained = load(&base.tx, id)?;
+                &retained
+            }
+        };
+        if node.kind() != plane || !node.data().is_empty() {
+            return Err(Error::Invalid("source forest index type mismatch"));
+        }
+        node.edges().iter().map(|edge| {
+            if edge.kind != EdgeKind::Contains || edge.slot > FILE {
+                return Err(Error::Invalid("unexpected source forest edge"));
+            }
+            Ok((edge.slot, edge.to))
+        }).collect()
+    }
+
+    pub fn finish(mut self) -> Result<SourceForestDelta, Error> {
+        let roots = self.executable.into_iter().zip(self.annotations).next();
+        let (executable, annotations) = if let Some(roots) = roots {
+            roots
+        } else if self.executable.is_none() && self.annotations.is_none() {
+            let executable = index_node(NodeKind::SourceTree, BTreeMap::new())?;
+            let annotations = index_node(NodeKind::AnnotationTree, BTreeMap::new())?;
+            let ids = (executable.id()?, annotations.id()?);
+            self.pending.insert(ids.0, executable);
+            self.pending.insert(ids.1, annotations);
+            ids
+        } else {
+            return Err(Error::Invalid("source and annotations forest disagree"));
+        };
+        let mut nodes = Vec::new();
+        let mut roots = vec![executable, annotations];
+        while let Some(id) = roots.pop() {
+            // Only new, still reachable records. Older nodes are already
+            // closed and do not require traversing the old source tree.
+            if let Some(node) = self.pending.remove(&id) {
+                roots.extend(node.edges().iter().map(|edge| edge.to));
+                nodes.push(node);
+            }
+        }
+        Ok(SourceForestDelta { executable, annotations, nodes })
+    }
+}
+
+fn index_node(plane: NodeKind, index: BTreeMap<u32, NodeId>) -> Result<Node, Error> {
+    Node::new(plane, Vec::new(), index.into_iter().map(|(slot, to)|
+        Edge { kind: EdgeKind::Contains, slot, to }).collect())
+}
+
+fn file_key(package: Identity, path: &str) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new_derive_key("Wosy root-relative source address v1");
+    hash.update(&package.0);
+    hash.update(path.as_bytes());
+    *hash.finalize().as_bytes()
+}
