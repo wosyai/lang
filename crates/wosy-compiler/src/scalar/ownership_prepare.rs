@@ -5,7 +5,8 @@
 use super::{
     CoreOperationId, ScalarReferenceMutability, SemanticAssignment, SemanticAssignmentSite, SemanticBindingInstall, SemanticConstant,
     SemanticExecutionAddress, SemanticFact,
-    SemanticFlow, SemanticFlowPoint, SemanticInvocation, SemanticInvocationTarget, SemanticLookup, SemanticNode,
+    SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocation,
+    SemanticInvocationTarget, SemanticLookup, SemanticMaterialization, SemanticNode,
     SemanticOperandRole, SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
 };
@@ -313,6 +314,57 @@ fn ordinary_core(core: CoreOperationId) -> Result<Option<ResourceIntent>, Missin
     }
 }
 
+/// Materialization in source flow, with both original edges. A resource may
+/// become owned on the success edge; the failure edge is not an acquisition.
+/// Retain the exact binding receiver data separately for alias/escape work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FallibleMaterialization {
+    pub(super) binding: SemanticFlowPoint,
+    pub(super) success: SemanticFlowEdge,
+    pub(super) failure: SemanticFlowEdge,
+}
+
+fn fallible_materializations(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    flow: &SemanticFlow,
+    bindings: &[(SemanticFlowPoint, SemanticBindingInstall)],
+) -> Result<Vec<FallibleMaterialization>, MissingPlaceFact> {
+    let mut outcomes = std::collections::HashMap::<_, (Option<_>, Option<_>)>::new();
+    for &edge in &flow.edges {
+        let SemanticFlowGuard::Materialized { success } = edge.guard else { continue; };
+        let branches = outcomes.entry(edge.from).or_default();
+        let slot = if success { &mut branches.0 } else { &mut branches.1 };
+        if slot.replace(edge).is_some() {
+            return Err(MissingPlaceFact::InvalidShape);
+        }
+    }
+    let mut materializations = Vec::new();
+    for &(binding, ref installed) in bindings {
+        let SemanticFlowPoint::Install { block, item } = binding else {
+            return Err(MissingPlaceFact::InvalidShape);
+        };
+        let attempt = match installed.materialization {
+            SemanticMaterialization::Infallible => continue,
+            SemanticMaterialization::BeforeInitializer =>
+                SemanticFlowPoint::MaterializeBinding { block, item },
+            SemanticMaterialization::GeneratedArray => {
+                let owner = SemanticNode::Block(block);
+                let SemanticNode::Expression(occurrence) = child(session, root, owner,
+                    SemanticOperandRole::BindingRoot { item, output: 0 })? else {
+                    return Err(MissingPlaceFact::InvalidShape);
+                };
+                SemanticFlowPoint::MaterializeGenerator { occurrence }
+            }
+        };
+        let Some((Some(success), Some(failure))) = outcomes.remove(&attempt) else {
+            return Err(MissingPlaceFact::InvalidShape);
+        };
+        materializations.push(FallibleMaterialization { binding, success, failure });
+    }
+    Ok(materializations)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PreparedAccesses {
     pub(super) flow: SemanticFlow,
@@ -321,6 +373,7 @@ pub(super) struct PreparedAccesses {
     pub(super) resource_intents: Vec<(SemanticFlowPoint, ResourceIntent)>,
     pub(super) block_assignments: Vec<AssignmentOccurrence>,
     pub(super) bindings: Vec<(SemanticFlowPoint, SemanticBindingInstall)>,
+    pub(super) fallible_materializations: Vec<FallibleMaterialization>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -456,11 +509,15 @@ pub(super) fn place_accesses(
             return Err(MissingPlaceFact::InvalidShape);
         };
         Ok((SemanticFlowPoint::Install { block, item }, binding))
-    }).collect::<Result<_, _>>()?;
+    }).collect::<Result<Vec<_>, _>>()?;
+    let materializations = fallible_materializations(session, root, &flow, &bindings)?;
     let resource_intents = calls.iter().filter_map(|call| {
         call.resource_intent().transpose().map(|intent| intent.map(|intent| (call.execution, intent)))
     }).collect::<Result<_, _>>()?;
-    Ok(PreparedAccesses { flow, places, calls, resource_intents, block_assignments, bindings })
+    Ok(PreparedAccesses {
+        flow, places, calls, resource_intents, block_assignments, bindings,
+        fallible_materializations: materializations,
+    })
 }
 
 #[cfg(test)]

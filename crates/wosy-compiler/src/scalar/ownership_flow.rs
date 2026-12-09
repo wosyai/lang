@@ -1,14 +1,14 @@
 //! Translate prepared execution points into the origin dataflow vocabulary.
 //! This module does not validate the language or issue a Build verdict.
 
-use super::ownership_origins::{Assignment, Edge, Graph, Issuance, Loan, Origin, Point};
-use super::ownership_prepare::{self, AccessIntent, MissingPlaceFact, PlaceRoot, PreparedPlace};
+use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point, PrecisionStats};
+use super::ownership_prepare::{self, AccessIntent, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace};
 use super::{
-    SemanticBindingStep, SemanticBindingValue, SemanticExecutionAddress, SemanticFact,
-    SemanticFlowPoint, SemanticNode, SemanticOperation, SemanticQuery, SemanticQuerySession,
+    ScalarReferenceMutability, SemanticBindingStep, SemanticBindingValue, SemanticExecutionAddress, SemanticFact,
+    SemanticFlow, SemanticFlowPoint, SemanticNode, SemanticOperandRole, SemanticOperation, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum OriginKey {
@@ -20,6 +20,7 @@ pub(super) enum OriginKey {
 pub(super) struct BorrowSite {
     pub(super) loan: Loan,
     pub(super) creation: Point,
+    pub(super) mode: ScalarReferenceMutability,
     pub(super) place: PreparedPlace,
 }
 
@@ -53,6 +54,7 @@ struct PointEffects {
 struct LocalLowering {
     keys: HashMap<OriginKey, Origin>,
     effects: HashMap<SemanticFlowPoint, PointEffects>,
+    edge_copies: BTreeMap<usize, Vec<Assignment>>,
     uses: HashSet<(SemanticFlowPoint, Origin)>,
     unresolved: HashSet<OriginKey>,
 }
@@ -83,6 +85,58 @@ impl LocalLowering {
     }
 }
 
+fn merge_reference_output(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    flow: &SemanticFlow,
+    incoming: &HashMap<SemanticFlowPoint, Vec<usize>>,
+    lower: &mut LocalLowering,
+    ordinal: usize,
+) -> Result<(), LoweringError> {
+    use SemanticNode as Node;
+    use SemanticOperandRole as Role;
+    let node = Node::Expression(ordinal);
+    let SemanticFact::Operands(operands) = ownership_prepare::read(session,
+        SemanticQuery::Operands { root: root.clone(), parent: node },
+    )? else {
+        return Err(LoweringError::InvalidPoint);
+    };
+    let mut contributed = false;
+    let destination = lower.value(ordinal, 0);
+    for operand in operands {
+        if !matches!(operand.role, Role::ThenBranch | Role::ElseBranch | Role::MatchArm(_) | Role::BlockBody) {
+            continue;
+        }
+        let Node::Block(_) = operand.child else { return Err(LoweringError::InvalidPoint); };
+        let SemanticFact::Operands(children) = ownership_prepare::read(session,
+            SemanticQuery::Operands { root: root.clone(), parent: operand.child },
+        )? else {
+            return Err(LoweringError::InvalidPoint);
+        };
+        let mut outputs = children.iter().filter(|row| matches!(row.role, Role::FinalOutput { output: 0, .. }));
+        let Some(producer) = outputs.next() else { return Err(LoweringError::UnsupportedReferenceTransport); };
+        let Node::Expression(source) = producer.child else { return Err(LoweringError::InvalidPoint); };
+        if outputs.next().is_some() {
+            return Err(LoweringError::InvalidPoint);
+        }
+        let mut joining = incoming.get(&SemanticFlowPoint::Execute(node)).into_iter().flatten().copied()
+            .filter(|&edge| flow.edges[edge].from == SemanticFlowPoint::Leave(operand.child));
+        let Some(edge) = joining.next() else { return Err(LoweringError::InvalidPoint); };
+        if joining.next().is_some() {
+            return Err(LoweringError::InvalidPoint);
+        }
+        // The chosen branch supplies the value on its own incoming edge,
+        // not as one union assignment after all program paths have joined.
+        let value = lower.value(source, 0);
+        lower.edge_copies.entry(edge).or_default().push(Assignment { destination, sources: vec![value] });
+        contributed = true;
+    }
+    if !contributed {
+        return Err(LoweringError::UnsupportedReferenceTransport);
+    }
+    Ok(())
+}
+
 pub(super) fn lower_local_origins(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
@@ -106,6 +160,10 @@ pub(super) fn lower_local_origins(
         });
     }
 
+    let mut incoming = HashMap::<_, Vec<_>>::new();
+    for (index, edge) in access.flow.edges.iter().enumerate() {
+        incoming.entry(edge.to).or_default().push(index);
+    }
     let mut lower = LocalLowering::default();
     let mut sites = Vec::new();
     for row in &access.places {
@@ -123,13 +181,13 @@ pub(super) fn lower_local_origins(
         if let Some(parent) = parent {
             lower.uses.insert((row.point, parent));
         }
-        if matches!(row.intent, AccessIntent::Borrow(_)) {
+        if let AccessIntent::Borrow(mode) = row.intent {
             let loan = Loan(sites.len());
             let destination = OriginKey::Value { occurrence, output: 0 };
             let origin = lower.origin(destination.clone());
             lower.assignment(row.point, destination, parent.into_iter().collect())?;
             lower.effects.entry(row.point).or_default().issues.push(Issuance { origin, loan });
-            sites.push(BorrowSite { loan, creation: points[&row.point], place: row.place.clone() });
+            sites.push(BorrowSite { loan, creation: points[&row.point], mode, place: row.place.clone() });
         }
     }
 
@@ -145,6 +203,8 @@ pub(super) fn lower_local_origins(
         let destination = OriginKey::Value { occurrence: ordinal, output: 0 };
         match tag {
             SemanticOperation::CheckedAddress(_) => (),
+            SemanticOperation::SelectValue | SemanticOperation::Block | SemanticOperation::Match =>
+                merge_reference_output(session, root, &access.flow, &incoming, &mut lower, ordinal)?,
             SemanticOperation::ReadName => {
                 let storage = ownership_prepare::read(session, SemanticQuery::Storage {
                     root: root.clone(), ordinal,
@@ -205,9 +265,9 @@ pub(super) fn lower_local_origins(
         }
     }
 
-    let produced = lower.effects.values().flat_map(|effects| {
-        effects.assignments.iter().map(|assignment| assignment.destination)
-    }).collect::<HashSet<_>>();
+    let produced = lower.effects.values().flat_map(|effects| &effects.assignments)
+        .chain(lower.edge_copies.values().flatten())
+        .map(|assignment| assignment.destination).collect::<HashSet<_>>();
     if lower.keys.iter().any(|(key, value)| lower.unresolved.contains(key) || !produced.contains(value)) {
         return Err(LoweringError::UnsupportedReferenceTransport);
     }
@@ -218,13 +278,15 @@ pub(super) fn lower_local_origins(
         origins: lower.keys.len(),
         entry: points[&access.flow.entry],
         uses,
-        edges: access.flow.edges.into_iter().map(|edge| {
+        edges: access.flow.edges.into_iter().enumerate().map(|(index, edge)| {
             let effects = lower.effects.get(&edge.from);
+            let assignments = effects.into_iter().flat_map(|effects| &effects.assignments)
+                .chain(lower.edge_copies.get(&index).into_iter().flatten())
+                .map(|row| Assignment { destination: row.destination, sources: row.sources.clone() }).collect();
             Edge {
                 from: points[&edge.from],
                 to: points[&edge.to],
-                assignments: effects.map_or_else(Vec::new, |effects| effects.assignments.iter()
-                    .map(|row| Assignment { destination: row.destination, sources: row.sources.clone() }).collect()),
+                assignments,
                 issues: effects.map_or_else(Vec::new, |effects| effects.issues.iter()
                     .map(|row| Issuance { origin: row.origin, loan: row.loan }).collect()),
             }
@@ -233,10 +295,60 @@ pub(super) fn lower_local_origins(
     Ok(LocalOriginFacts { graph, keys: lower.keys, points, sites })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PotentialBorrowConflict {
+    pub(super) issuer: Loan,
+    pub(super) existing: Loan,
+    pub(super) location: Point,
+    pub(super) overlap: PlaceRelation,
+}
+
+/// Narrow down issuance conflicts using the structural place, mode and
+/// first-stage origin/liveness data. The output is still a candidate for the
+/// caller's actual loan authority and resource-state validation, especially
+/// through a checked-reference root.
+pub(super) fn borrow_conflicts(
+    facts: &LocalOriginFacts,
+    mut compare_indexes: impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
+) -> (Vec<PotentialBorrowConflict>, PrecisionStats) {
+    let mut solver = Origins::new(&facts.graph);
+    let mut result = Vec::new();
+    for issued in &facts.sites {
+        let point = issued.creation;
+        let mut candidates = BTreeMap::<Loan, Vec<Origin>>::new();
+        for (loan, origin) in solver.candidates_at(point) {
+            let active = &facts.sites[loan.0];
+            if issued.loan != active.loan
+                && (issued.mode == ScalarReferenceMutability::Mutable
+                    || active.mode == ScalarReferenceMutability::Mutable)
+            {
+                candidates.entry(loan).or_default().push(origin);
+            }
+        }
+        for (loan, candidates) in candidates {
+            let active = &facts.sites[loan.0];
+            let overlap = ownership_prepare::relate_direct_places(
+                &issued.place, &active.place,
+                |left, right| compare_indexes(point, left, right),
+            );
+            if overlap == PlaceRelation::Disjoint {
+                continue;
+            }
+            if candidates.into_iter().any(|origin| solver.resolve(Candidate {
+                point, origin, loan: active.loan,
+            }) == OriginVerdict::ReachesPoint) {
+                result.push(PotentialBorrowConflict {
+                    issuer: issued.loan, existing: active.loan, location: point, overlap,
+                });
+            }
+        }
+    }
+    (result, solver.stats())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scalar::ownership_origins::{Candidate, OriginVerdict, Origins};
     use crate::scalar::{
         derive_scalar_declarations_from_cst, prepare_scalar_project, ScalarPreparationInputs,
         ScalarTargetLayout, SemanticBodyId,
@@ -289,6 +401,60 @@ u8() inspect = fn {
         assert!(matches!(site.place.root, PlaceRoot::Storage(_)));
         let mut pass = Origins::new(&facts.graph);
         assert_eq!(pass.resolve_live(Candidate { point, origin, loan: site.loan }), OriginVerdict::ReachesPoint);
+    }
+
+    #[test]
+    fn fallible_materialization_keeps_distinct_success_and_failure_edges() {
+        let (prepared, root) = prepare(r#"
+u8(u8) emit = fn(value) { value };
+i32() inspect = fn {
+    u8[2] data =? [emit(2), emit(3)];
+    if (&data == null) { 0 } else { 1 }
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let access = ownership_prepare::place_accesses(&mut query, &root).expect("prepared fallible binding");
+        let [materialization] = access.fallible_materializations.as_slice() else {
+            panic!("expected a single fallible binding");
+        };
+        use super::super::SemanticFlowGuard;
+        assert_eq!(materialization.success.guard, SemanticFlowGuard::Materialized { success: true });
+        assert_eq!(materialization.failure.guard, SemanticFlowGuard::Materialized { success: false });
+        assert_ne!(materialization.success.to, materialization.failure.to);
+        assert_eq!(materialization.success.from, materialization.failure.from);
+    }
+
+    #[test]
+    fn conditional_shared_reference_retains_an_origin_for_each_branch() {
+        let (facts, point, origin) = borrow_probe(r#"
+u8(bool) inspect = fn(choose) {
+    u8 first = 4;
+    u8 second = 5;
+    *u8 selected = if (choose) { &first } else { &second };
+    *selected
+};
+"#);
+        let [first, second] = facts.sites.as_slice() else { panic!("expected two distinct births"); };
+        let mut pass = Origins::new(&facts.graph);
+        for site in [first, second] {
+            assert_eq!(pass.resolve_live(Candidate { point, origin, loan: site.loan }), OriginVerdict::ReachesPoint);
+        }
+    }
+
+    #[test]
+    fn independently_borrowed_direct_scalars_avoid_precise_conflict_analysis() {
+        let (facts, _, _) = borrow_probe(r#"
+u8() inspect = fn {
+    u8 first = 4;
+    u8 second = 5;
+    *!u8 left = &!first;
+    *!u8 right = &!second;
+    *left + *right
+};
+"#);
+        let (candidates, stats) = borrow_conflicts(&facts, |_, _, _| IndexRelation::Unknown);
+        assert!(candidates.is_empty());
+        assert_eq!(stats.candidates_refined, 0);
     }
 
     #[test]

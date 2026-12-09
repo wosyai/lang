@@ -71,7 +71,7 @@ pub(super) struct Origins<'a> {
     incoming: Vec<Vec<usize>>,
     reachable: Vec<bool>,
     global: Vec<BTreeSet<Loan>>,
-    live: HashSet<(Point, Origin)>,
+    live: Vec<BTreeSet<Origin>>,
     stats: PrecisionStats,
 }
 
@@ -124,11 +124,11 @@ impl<'a> Origins<'a> {
         // Ordinary backwards liveness carries one origin at a time; it has
         // no point-specific subset relation and never visits an unreachable
         // predecessor. Record only pairs demanded by an actual use.
-        let mut live = HashSet::new();
+        let mut live = vec![BTreeSet::new(); graph.points];
         let mut demand = graph.uses.clone();
         while let Some((point, origin)) = demand.pop() {
             assert!(origin.0 < graph.origins);
-            if !reachable[point.0] || !live.insert((point, origin)) {
+            if !reachable[point.0] || !live[point.0].insert(origin) {
                 continue;
             }
             for &index in &incoming[point.0] {
@@ -149,10 +149,18 @@ impl<'a> Origins<'a> {
     /// operation. The location-sensitive pass refines loan reachability, not
     /// whether a semantically absent use should be manufactured.
     pub(super) fn resolve_live(&mut self, candidate: Candidate) -> OriginVerdict {
-        if !self.live.contains(&(candidate.point, candidate.origin)) {
+        if !self.live[candidate.point.0].contains(&candidate.origin) {
             return OriginVerdict::NotLiveAtPoint;
         }
         self.resolve(candidate)
+    }
+
+    /// First-stage candidates only. This does not materialize a per-point
+    /// loan relation and does not prove that any loan reaches this point.
+    pub(super) fn candidates_at(&self, point: Point) -> impl Iterator<Item = (Loan, Origin)> + '_ {
+        self.live[point.0].iter().copied().flat_map(|origin| {
+            self.global[origin.0].iter().copied().map(move |loan| (loan, origin))
+        })
     }
 
     pub(super) fn resolve(&mut self, candidate: Candidate) -> OriginVerdict {
