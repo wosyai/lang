@@ -1,11 +1,36 @@
 //! Pure value projection of a fully initialized array literal. General array
 //! storage is separate from this immutable authored input.
 
-use super::{Condition, Difference, PathCondition, Relation, Term, Value};
+use super::{ArrayCells, ArrayInstance, Condition, Difference, PathCondition, Relation, Term, Value};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct InitializedArray { elements: Arc<[Value]> }
+
+/// Array storage with authored runtime extent. No vector of that extent is
+/// allocated by the checker. Contents are read from the sparse write history.
+#[derive(Clone, Debug)]
+pub struct SparseArray {
+    pub extent: Term,
+    pub cells: ArrayCells,
+}
+
+impl SparseArray {
+    pub fn unwritten(instance: ArrayInstance, element: super::super::SemanticType, extent: Term) -> Self {
+        Self { extent, cells: ArrayCells::unwritten(instance, element) }
+    }
+}
+
+pub(crate) fn within_length(index: &Term, length: Term) -> Condition {
+    Condition::And(
+        Box::new(Condition::Compare(
+            Difference::new(index.clone(), Term::constant(0)), Relation::Ge,
+        )),
+        Box::new(Condition::Compare(
+            Difference::new(index.clone(), length), Relation::Lt,
+        )),
+    )
+}
 
 #[derive(Default)]
 pub struct ArrayProjection {
@@ -19,17 +44,18 @@ impl InitializedArray {
     pub fn from_values(elements: Vec<Value>) -> Self { Self { elements: elements.into() } }
     pub fn length(&self) -> Term { Term::constant(self.elements.len()) }
 
+    pub(crate) fn replace(&self, index: &Term, value: Value) -> Option<Self> {
+        let index = usize::try_from(index.exact_constant()?).ok()?;
+        let mut elements = self.elements.to_vec();
+        *elements.get_mut(index)? = value;
+        Some(Self::from_values(elements))
+    }
+
+
     /// Split a symbolic index on the authored, initialized positions. This
     /// examines the extent of actual input data, not the integer type domain.
     pub fn project(&self, path: &PathCondition, index: &Term) -> ArrayProjection {
-        let inside = Condition::And(
-            Box::new(Condition::Compare(
-                Difference::new(index.clone(), Term::constant(0)), Relation::Ge,
-            )),
-            Box::new(Condition::Compare(
-                Difference::new(index.clone(), self.length()), Relation::Lt,
-            )),
-        );
+        let inside = within_length(index, self.length());
         let mut result = ArrayProjection {
             values: Vec::new(),
             outside: path.refine(&inside, false),

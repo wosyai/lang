@@ -5,7 +5,7 @@ use std::sync::Arc;
 use num_bigint::BigUint;
 
 use super::super::SemanticInstanceId;
-use super::PathCondition;
+use super::{ArrayInstance, PathCondition};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CellId(BigUint);
@@ -22,10 +22,12 @@ pub struct ActivationId(BigUint);
 pub struct EvaluationIds { sequence: BigUint }
 
 impl EvaluationIds {
-    fn next(&mut self) -> BigUint {
+    pub(crate) fn next(&mut self) -> BigUint {
         self.sequence += 1_u32;
         self.sequence.clone()
     }
+
+    pub fn array_instance(&mut self) -> ArrayInstance { ArrayInstance(self.next()) }
 
     pub fn activation(&mut self) -> ActivationId { ActivationId(self.next()) }
 

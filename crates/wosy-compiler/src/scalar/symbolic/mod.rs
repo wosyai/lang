@@ -3,7 +3,7 @@
 
 mod integer;
 
-pub use integer::{Difference, IntegerSpace, Relation, Term, Variable};
+pub use integer::{Difference, IntegerBounds, IntegerSpace, Relation, Term, Variable};
 
 mod condition;
 
@@ -43,4 +43,12 @@ pub use pure::{PureOp, PurePartition};
 
 mod array;
 
-pub use array::{ArrayProjection, InitializedArray};
+pub use array::{ArrayProjection, InitializedArray, SparseArray};
+
+mod cells;
+
+pub use cells::{ArrayCells, CellContent, InitialCellOutcome, InitialCells};
+
+mod precision;
+
+pub use precision::{observe_scalar, ScalarPrecision, TypedObservation};

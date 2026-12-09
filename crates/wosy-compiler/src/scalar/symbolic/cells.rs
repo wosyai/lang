@@ -1,0 +1,139 @@
+//! Read-over-write partitions for typed array instances. Unwritten is a
+//! value-domain request, distinct from an out-of-extent access.
+
+use super::{ArrayInstance, Condition, EvaluationIds, Difference, PathCondition, Relation, Term, Value};
+use super::super::SemanticType;
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct ArrayCells {
+    pub instance: ArrayInstance,
+    pub element: SemanticType,
+    history: Option<Arc<Write>>,
+}
+
+#[derive(Debug)]
+struct Write {
+    index: Term,
+    value: Value,
+    before: Option<Arc<Write>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum CellContent {
+    Known(Value),
+    /// Query the initial symbolic cell of this instance/index. The caller
+    /// must preserve identical unwritten cells, rather than assume zero or
+    /// create unrelated fresh variables on each read.
+    Unwritten { instance: ArrayInstance, element: SemanticType, index: Term },
+}
+
+impl ArrayCells {
+    pub fn unwritten(instance: ArrayInstance, element: SemanticType) -> Self {
+        Self { instance, element, history: None }
+    }
+
+    /// The caller establishes the range on the same prepared extent before
+    /// recording a write. ArrayCells does not define an unchecked policy.
+    pub fn written(&self, index: Term, value: Value) -> Self {
+        Self {
+            instance: self.instance.clone(),
+            element: self.element.clone(),
+            history: Some(Arc::new(Write { index, value, before: self.history.clone() })),
+        }
+    }
+
+    /// Follow equality of symbolic indices, not equality of provenance or a
+    /// syntactic SSA name. Reads use the nearest write on every surviving
+    /// path, without enumerating the array or numeric domain.
+    pub fn read(&self, path: &PathCondition, index: &Term) -> Vec<(PathCondition, CellContent)> {
+        let mut remaining = vec![path.clone()];
+        let mut writing = self.history.as_deref();
+        let mut results = Vec::new();
+        while let Some(write) = writing {
+            let equals = Condition::Compare(Difference::new(index.clone(), write.index.clone()), Relation::Eq);
+            let mut negative = Vec::new();
+            for state in remaining {
+                results.extend(state.refine(&equals, true).into_iter().map(
+                    |path| (path, CellContent::Known(write.value.clone()))));
+                negative.extend(state.refine(&equals, false));
+            }
+            if negative.is_empty() { return results; }
+            remaining = negative;
+            writing = write.before.as_deref();
+        }
+        results.extend(remaining.into_iter().map(|path| (path, CellContent::Unwritten {
+            instance: self.instance.clone(), element: self.element.clone(), index: index.clone(),
+        })));
+        results
+    }
+}
+
+/// Allocation-time data is observed lazily, then remembered in its analysis
+/// path. These observations are not language writes or effects.
+#[derive(Clone, Debug)]
+pub struct InitialCells { memo: ArrayCells }
+
+pub struct InitialCellOutcome {
+    pub state: InitialCells,
+    pub path: PathCondition,
+    pub value: Value,
+}
+
+impl InitialCells {
+    pub fn empty(instance: ArrayInstance, element: SemanticType) -> Self {
+        Self { memo: ArrayCells::unwritten(instance, element) }
+    }
+
+    /// Returns all compatible observations. On a previously unseen cell,
+    /// obtains the complete type domain and remembers its symbolic input.
+    pub fn observe(&self, ids: &mut EvaluationIds, path: &PathCondition, index: &Term)
+        -> Option<Vec<InitialCellOutcome>>
+    {
+        self.memo.read(path, index).into_iter().map(|(path, read)| {
+            let outcome = match read {
+                CellContent::Known(value) => InitialCellOutcome { state: self.clone(), path, value },
+                CellContent::Unwritten { element, index, .. } => {
+                    let (path, value) = super::evaluate::fresh_typed(&element, &path, ids)?;
+                    let state = Self { memo: self.memo.written(index, value.clone()) };
+                    InitialCellOutcome { state, path, value }
+                }
+            };
+            Some(outcome)
+        }).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SemanticPrimitive, symbolic::Variable};
+
+    #[test]
+    fn ordinary_unwritten_cells_get_full_u8_domain_and_reuse_the_same_input() {
+        let index = Term::variable(Variable(0));
+        let mut ids = EvaluationIds::default();
+        let cells = InitialCells::empty(ArrayInstance(1_u32.into()), SemanticType::Primitive(SemanticPrimitive::U8));
+        let first = cells.observe(&mut ids, &PathCondition::default(), &index).unwrap().remove(0);
+        let Value::Integer(value) = first.value else { panic!("integer domain"); };
+        let equals_zero = Condition::Compare(Difference::new(value.clone(), Term::constant(0)), Relation::Eq);
+        assert_eq!(first.path.fact(&equals_zero), super::super::ConditionFact::BothPossible);
+        let second = first.state.observe(&mut ids, &first.path, &index).unwrap();
+        assert!(matches!(&second[..], [x] if matches!(&x.value, Value::Integer(observed) if observed == &value)));
+    }
+
+    #[test]
+    fn read_implications_follow_same_index_and_preserve_the_unwritten_domain() {
+        let path = PathCondition::default();
+        let i = Term::variable(Variable(1));
+        let j = Term::variable(Variable(2));
+        let initial = ArrayCells::unwritten(ArrayInstance(1_u32.into()), SemanticType::Primitive(SemanticPrimitive::U8));
+        let updated = initial.written(i.clone(), Value::Integer(Term::constant(7)));
+        let result = updated.read(&path, &i);
+        assert!(matches!(&result[..], [(_, CellContent::Known(Value::Integer(term)))] if term == &Term::constant(7)));
+        let result = updated.read(&path, &j);
+        assert_eq!(result.iter().filter(|(_, value)| matches!(value, CellContent::Known(_))).count(), 1);
+        assert_eq!(result.iter().filter(|(_, value)| matches!(value, CellContent::Unwritten { .. })).count(), 2);
+        assert!(matches!(&initial.read(&path, &i)[..], [(_, CellContent::Unwritten { .. })]));
+    }
+}

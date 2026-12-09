@@ -4,15 +4,25 @@
 
 use super::{Difference, IntegerSpace, Relation};
 use std::collections::BTreeMap;
+use num_bigint::BigUint;
 
 /// Identity of a Boolean input in the current evaluation, not a source site.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct BooleanInput(pub u64);
 
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum BooleanName {
+    Input(BooleanInput),
+    Generated(BigUint),
+}
+
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Condition {
     Constant(bool),
     Input(BooleanInput),
+    /// A fresh Bool introduced inside this execution, not a user argument ID.
+    Generated(BigUint),
     Compare(Difference, Relation),
     Not(Box<Self>),
     And(Box<Self>, Box<Self>),
@@ -31,7 +41,7 @@ pub enum ConditionFact {
 #[derive(Clone, Debug, Default)]
 pub struct PathCondition {
     integers: IntegerSpace,
-    booleans: BTreeMap<BooleanInput, bool>,
+    booleans: BTreeMap<BooleanName, bool>,
 }
 
 impl PathCondition {
@@ -50,12 +60,8 @@ impl PathCondition {
     pub fn refine(&self, condition: &Condition, truth: bool) -> Vec<Self> {
         match condition {
             Condition::Constant(value) => (*value == truth).then_some(self.clone()).into_iter().collect(),
-            Condition::Input(input) => {
-                if self.booleans.get(input).is_some_and(|value| *value != truth) { return vec![]; }
-                let mut state = self.clone();
-                state.booleans.insert(*input, truth);
-                vec![state]
-            }
+            Condition::Input(input) => self.with_bool(BooleanName::Input(*input), truth),
+            Condition::Generated(id) => self.with_bool(BooleanName::Generated(id.clone()), truth),
             Condition::Compare(terms, op) => self.integers
                 .refine(terms, if truth { *op } else { op.negate() })
                 .into_iter().map(|integers| Self { integers, booleans: self.booleans.clone() }).collect(),
@@ -77,6 +83,13 @@ impl PathCondition {
                 }
             }
         }
+    }
+
+    fn with_bool(&self, name: BooleanName, truth: bool) -> Vec<Self> {
+        if self.booleans.get(&name).is_some_and(|value| *value != truth) { return vec![]; }
+        let mut state = self.clone();
+        state.booleans.insert(name, truth);
+        vec![state]
     }
 
     fn rhs(&self, left: &Condition, left_truth: bool, right: &Condition, right_truth: bool) -> Vec<Self> {

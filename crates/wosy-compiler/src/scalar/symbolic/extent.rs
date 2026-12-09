@@ -2,10 +2,11 @@
 //! type, reserved capacity, source occurrence, or current storage slot.
 
 use super::{CellVersion, Condition, ConditionFact, Difference, EvaluationIds, PathCondition, Relation, Term};
+use num_bigint::BigUint;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ArrayInstance(pub u64);
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ArrayInstance(pub(crate) BigUint);
 
 #[derive(Clone, Debug)]
 pub enum Extent {
@@ -22,7 +23,7 @@ pub struct ExtentObservation {
 
 impl ExtentObservation {
     pub fn term(&self) -> &Term { &self.len }
-    pub fn instance(&self) -> ArrayInstance { self.instance }
+    pub fn instance(&self) -> &ArrayInstance { &self.instance }
     pub fn version(&self) -> &CellVersion { &self.version }
 }
 
@@ -43,19 +44,19 @@ impl ArrayExtents {
         }
     }
 
-    pub fn observe(&self, instance: ArrayInstance) -> Option<ExtentObservation> {
-        let (version, extent) = self.current.get(&instance)?;
+    pub fn observe(&self, instance: &ArrayInstance) -> Option<ExtentObservation> {
+        let (version, extent) = self.current.get(instance)?;
         let len = match extent {
             Extent::Fixed(value) => Term::constant(*value),
             Extent::Runtime(term) => term.clone(),
         };
-        Some(ExtentObservation { instance, version: version.clone(), len })
+        Some(ExtentObservation { instance: instance.clone(), version: version.clone(), len })
     }
 
     /// Model the runtime extent update; records that describe the previous
     /// version remain useful as old integer values but not as current bounds.
-    pub fn rebind(&mut self, ids: &mut EvaluationIds, instance: ArrayInstance, len: Term) -> bool {
-        let Some((version, Extent::Runtime(current))) = self.current.get_mut(&instance) else {
+    pub fn rebind(&mut self, ids: &mut EvaluationIds, instance: &ArrayInstance, len: Term) -> bool {
+        let Some((version, Extent::Runtime(current))) = self.current.get_mut(instance) else {
             return false;
         };
         *version = ids.change();
@@ -66,7 +67,7 @@ impl ArrayExtents {
     pub fn proves_index_in_bounds(
         &self, path: &PathCondition, current_extent: &ExtentObservation, index: &Term,
     ) -> bool {
-        let Some(current) = self.observe(current_extent.instance) else { return false; };
+        let Some(current) = self.observe(&current_extent.instance) else { return false; };
         if current.version != current_extent.version || current.len != current_extent.len { return false; }
         let condition = Condition::And(
             Box::new(Condition::Compare(Difference::new(index.clone(), Term::constant(0)), Relation::Ge)),
@@ -83,33 +84,33 @@ mod tests {
 
     #[test]
     fn rebind_changes_which_length_supports_a_current_bound() {
-        let id = ArrayInstance(1);
+        let id = ArrayInstance(1_u32.into());
         let mut extents = ArrayExtents::default();
         let mut ids = EvaluationIds::default();
         let idx = Term::variable(Variable(0));
         let bound = Term::variable(Variable(1));
-        assert!(extents.install(&mut ids, id, Extent::Runtime(bound.clone())));
+        assert!(extents.install(&mut ids, id.clone(), Extent::Runtime(bound.clone())));
         let path = PathCondition::default()
             .constrain_integer(&idx, 0, u64::MAX).unwrap()
             .refine(&Condition::Compare(Difference::new(idx.clone(), bound), Relation::Lt), true)
             .remove(0);
-        let old = extents.observe(id).unwrap();
+        let old = extents.observe(&id).unwrap();
         assert!(extents.proves_index_in_bounds(&path, &old, &idx));
-        assert!(extents.rebind(&mut ids, id, Term::constant(0)));
+        assert!(extents.rebind(&mut ids, &id, Term::constant(0)));
         assert!(!extents.proves_index_in_bounds(&path, &old, &idx));
-        assert!(!extents.proves_index_in_bounds(&path, &extents.observe(id).unwrap(), &idx));
+        assert!(!extents.proves_index_in_bounds(&path, &extents.observe(&id).unwrap(), &idx));
     }
 
     #[test]
     fn equally_sized_sibling_rebindings_are_not_the_same_extent_event() {
-        let id = ArrayInstance(1);
+        let id = ArrayInstance(1_u32.into());
         let mut ids = EvaluationIds::default();
         let mut left = ArrayExtents::default();
-        assert!(left.install(&mut ids, id, Extent::Runtime(Term::constant(1))));
+        assert!(left.install(&mut ids, id.clone(), Extent::Runtime(Term::constant(1))));
         let mut right = left.clone();
-        assert!(left.rebind(&mut ids, id, Term::constant(2)));
-        assert!(right.rebind(&mut ids, id, Term::constant(2)));
-        let old = left.observe(id).unwrap();
+        assert!(left.rebind(&mut ids, &id, Term::constant(2)));
+        assert!(right.rebind(&mut ids, &id, Term::constant(2)));
+        let old = left.observe(&id).unwrap();
         let path = PathCondition::default();
         assert!(!right.proves_index_in_bounds(&path, &old, &Term::constant(1)));
     }
@@ -118,11 +119,11 @@ mod tests {
     fn fixed_extent_does_not_change_and_instances_stay_separate() {
         let mut extents = ArrayExtents::default();
         let mut ids = EvaluationIds::default();
-        assert!(extents.install(&mut ids, ArrayInstance(1), Extent::Fixed(3)));
-        assert!(extents.install(&mut ids, ArrayInstance(2), Extent::Runtime(Term::constant(0))));
-        assert!(!extents.rebind(&mut ids, ArrayInstance(1), Term::constant(0)));
-        let old = extents.observe(ArrayInstance(1)).unwrap();
-        let actual = extents.observe(ArrayInstance(2)).unwrap();
+        assert!(extents.install(&mut ids, ArrayInstance(1_u32.into()), Extent::Fixed(3)));
+        assert!(extents.install(&mut ids, ArrayInstance(2_u32.into()), Extent::Runtime(Term::constant(0))));
+        assert!(!extents.rebind(&mut ids, &ArrayInstance(1_u32.into()), Term::constant(0)));
+        let old = extents.observe(&ArrayInstance(1_u32.into())).unwrap();
+        let actual = extents.observe(&ArrayInstance(2_u32.into())).unwrap();
         let path = PathCondition::default();
         assert!(extents.proves_index_in_bounds(&path, &old, &Term::constant(2)));
         assert!(!extents.proves_index_in_bounds(&path, &actual, &Term::constant(2)));
