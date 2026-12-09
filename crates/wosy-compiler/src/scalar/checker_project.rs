@@ -13342,8 +13342,8 @@ impl SymbolicRootProof for SelectedSymbolicProof<'_, '_> {
     const ENABLED: bool = true;
 
     fn seed(&self, roots: &mut HashMap<usize, HashSet<usize>>, reached: &HashSet<PreparedCallable>) {
-        for &(module, item) in std::iter::once(&self.watched.first.0).chain(self.watched.other.keys()) {
-            if !reached.contains(&(module, item)) {
+        for (&(module,item),group) in std::iter::once((&self.watched.first.0,&self.watched.first.1)).chain(&self.watched.other) {
+            if group.symbolic_identity_edges || !reached.contains(&(module,item)) {
                 roots.entry(module).or_default().insert(item);
             }
         }
@@ -14681,6 +14681,7 @@ struct MainFlowProofTarget<'a> {
     qualified_closed_leaf: bool,
     seen: bool,
     required_nested: usize,
+    symbolic_identity_edges: bool,
     observed_nested: HashSet<wosy_syntax::SourceSpan>,
     literal_leaf: Option<ProofLiteralType>,
     result_pair: bool,
@@ -14740,7 +14741,7 @@ impl<'a> MainFlowProofTarget<'a> {
         };
         Self { citation_output_type, exact_citations: None, has_case_citations, case_citations: None,
             qualified_leaf, literal_leaf, result_pair, nested_observation_work, cases, quantified_return, issuer: None, qualified_issuer: None, qualified_closed_leaf: false, seen: false,
-            required_nested: 0, observed_nested: HashSet::new() }
+            required_nested: 0, symbolic_identity_edges: false, observed_nested: HashSet::new() }
     }
 
     fn requires_named_root_coverage(&self) -> bool {
@@ -14908,7 +14909,11 @@ impl<'a> MainFlowProofObserver<'a> {
                         && covers_dormant_literal_forwarders(prepared,*target).is_some();
                     if !dormant_forwarded {
                         if unsupported || !scalar { return Err(ProjectCheck::Unsupported); }
-                        group.required_nested=sites;
+                        let independent=if group.literal_leaf.is_some() {
+                            exact_unlaunched_identity_literal_edges(prepared,*target).unwrap_or_default()
+                        } else { 0 };
+                        group.required_nested=sites.checked_sub(independent).ok_or(ProjectCheck::Unsupported)?;
+                        group.symbolic_identity_edges=independent!=0;
                     }
                 }
             }
@@ -14941,6 +14946,76 @@ impl<'a> MainFlowProofObserver<'a> {
             && self.first.1.complete(reached.contains(&self.first.0))
             && self.other.iter().all(|(target, proofs)| proofs.complete(reached.contains(target)))
     }
+}
+
+// A source reference cannot invent a runtime receipt. A private wrapper with
+// no ingress enters only as an independently selected source root. If its
+// first real call passes every original argument unchanged, its clause
+// covers the callee's full typed entry lane. Keep that symbolic lane even
+// when the same callee was also invoked by a distinct runtime path.
+#[cfg(feature = "internal-checker")]
+fn exact_unlaunched_identity_literal_edges(
+    prepared: &PreparedCheckerProject, target: PreparedCallable,
+) -> Option<usize> {
+    use super::reference::{OccurrenceEdge,OccurrenceNode,OccurrenceParent,PlainNameIdentity};
+    use source_call_census::SourceCallCensus;
+    let (project,calls)=prepared.parts();
+    let [module]=project.modules.as_slice() else {return None;};
+    if target.0!=0 || prepared.has_outside_dispatch() || calls.has_callable_value_uses
+        || module.items.iter().any(|item|matches!(item,ScalarItem::Extern(_))) {return None;}
+    let exact=calls.exact_nested_scalar_proof_sites(target)?;
+    let leaf=calls.function_body(target.0,target.1,None)?;
+    let [out]=leaf.boundary.results.as_slice() else {return None;};
+    let literal=ProofLiteralType::of(&out.ty)?;
+    if !pure_literal_proof_leaf(leaf,literal) {return None;}
+    let mut candidates=HashMap::new();
+    for (item,entry) in module.items.iter().enumerate() {
+        let ScalarItem::Function(function)=entry else {continue;};
+        if (0,item)==target || prepared.may_enter_independently((0,item))
+            || !function.generic_parameters.is_empty() || !function.overload_arms.is_empty() {continue;}
+        let Some(body)=calls.function_body(0,item,None) else {continue;};
+        let candidate=|| {
+            if body.contextual_formal().is_some() || !body.structure.module_storage_uses.is_empty()
+                || !body.callable_escapes.is_empty() {return None;}
+            let block=body.structure.blocks.get(body.structure.root.0)?;
+            if block.unsafe_context {return None;}
+            let first=block.items.first()?;
+            let site=match &first.kind {
+                BlockItemKind::Binding(binding)=>{
+                    let ([receiver],BindingInitialization::Outputs(outputs))=
+                        (binding.receivers(),&binding.initialization) else {return None;};
+                    if receiver.contextual_storage.is_some() || receiver.ty!=out.ty || !outputs.secondary.is_empty() {return None;}
+                    outputs.primary
+                }
+                BlockItemKind::FinalOutput(slot) if slot.output==0
+                    && matches!(body.boundary.results.as_slice(),[result] if result.ty==out.ty)=>slot.expression,
+                _=>return None,
+            };
+            let signature=body.checked_call_signatures.get(&site)?;
+            if authenticate_prepared_direct_edge(project,calls,0,body,site,signature)!=Some(target) {return None;}
+            let bindings=body.boundary.checker_parameter_bindings.as_deref()?;
+            if body.boundary.parameters.len()!=signature.parameters.len() || bindings.len()!=signature.parameters.len()
+                || !body.boundary.parameters.iter().zip(&signature.parameters).all(|(from,to)|&from.ty==to) {return None;}
+            for (slot,binding) in bindings.iter().enumerate() {
+                let OccurrenceNode::Expression(arg)=body.structure.edges.get(&(
+                    OccurrenceParent::Expression(site),OccurrenceEdge::CallArgument(slot)))? else {return None;};
+                if !matches!(body.prepared_plain_name(*arg),Some(PlainNameIdentity::Lexical(got)) if got==binding)
+                    || body.structure.checked_types.expressions.get(arg)!=signature.parameters.get(slot) {return None;}
+            }
+            let span=wosy_syntax::SourceSpan::new(module.source.clone(),body.occurrences.get(site.0)?.span);
+            exact.contains(&span).then_some(span)
+        };
+        if let Some(span)=candidate(){candidates.insert((0,item),span);}
+    }
+    if candidates.is_empty(){return Some(0);}
+    let census=SourceCallCensus::build(project,calls,candidates.keys().copied())?;
+    if census.foreign_or_indirect!=0 {return None;}
+    let mut verified=HashSet::new();
+    for (owner,span) in candidates {
+        let ingress=census.uses.get(&owner)?;
+        if ingress.sites.is_empty() && ingress.escapes.is_empty() {verified.insert(span);}
+    }
+    Some(verified.len())
 }
 
 #[cfg(feature = "internal-checker")]
@@ -16637,6 +16712,16 @@ fn run_named_configured_check_with_checkpoint<const LOCAL_CATALOGS: bool>(
     observer.dormant_arithmetic_peers =
         configured_dormant_arithmetic_peers(prepared, scope, &selected).unwrap_or_default();
     observer.finish_plans(&prepared.prepared, scope)?;
+    if scope==ScalarCheckerScope::CurrentPackage && cohort.is_none()
+        && std::iter::once(&observer.first.1).chain(observer.other.values()).any(|group|group.symbolic_identity_edges)
+    {
+        // The exact enrolled ordinary lane contains separate actual and
+        // independent contexts even when they target the same declaration.
+        // Use that original typed walk before execution, with every
+        // authored path admitted in the exhaustive command.
+        return catalog_composition::run_uncapped_typed_named_identities(
+            prepared,scope,NamedOrderedEvidence {observed:observer});
+    }
     catalog_composition::run_with_checkpoint(
         &prepared, scope, startup_count, NamedOrderedEvidence { observed: observer }, cohort.as_ref(), checkpoint,
     )
