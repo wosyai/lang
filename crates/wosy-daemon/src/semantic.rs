@@ -89,7 +89,13 @@ pub fn revalidate(
 ) -> Result<bool, Error> {
     let mut reader = prepared.semantic_queries();
     for old in previous { reader.read(old.read.query.clone()); }
-    let current = capture(&reader.finish(), locate)?;
+    let current = match capture(&reader.finish(), locate) {
+        Ok(rows) => rows,
+        // Unavailable sites/read comparisons are ordinary derivation misses,
+        // never evidence qualifying reuse or rejecting the user's program.
+        Err(Error::Invalid(_)) => return Ok(false),
+        Err(err) => return Err(err),
+    };
     Ok(previous.len() == current.len() && previous.iter().zip(&current).all(|(a, b)| a.unchanged(b)))
 }
 
@@ -109,20 +115,61 @@ pub fn reread(
     Observation::new(read, current_site)
 }
 
+#[derive(Serialize, Deserialize)]
+struct Derivation {
+    producer: [u8; 32],
+    subject: Subject,
+    value: Vec<u8>,
+}
+
+/// Return a producer-authored previous value only if the semantic version,
+/// current attachment site, observed inputs and explicit context edges all
+/// agree. The caller supplies only nodes from the authorized previous root.
+pub fn reusable_value(
+    previous: &Node,
+    receipt_nodes: &[Node],
+    kind: NodeKind,
+    producer: [u8; 32],
+    subject: &Subject,
+    mut current_dependencies: Vec<Edge>,
+    prepared: &PreparedScalarProject,
+    locate: impl FnMut(&SemanticQuery) -> Option<SemanticOccurrenceId>,
+) -> Result<Option<Vec<u8>>, Error> {
+    if previous.kind() != kind { return Ok(None); }
+    let stored: Derivation = serde_json::from_slice(previous.data())?;
+    if stored.producer != producer || &stored.subject != subject { return Ok(None); }
+    if current_dependencies.iter().any(|edge| edge.kind == EdgeKind::Uses) {
+        return Err(Error::Invalid("receipt edges are supplied separately"));
+    }
+    current_dependencies.sort_unstable();
+    if !previous.edges().iter().filter(|edge| edge.kind != EdgeKind::Uses).eq(current_dependencies.iter()) {
+        return Ok(None);
+    }
+    let stored_reads: Vec<_> = previous.edges().iter().filter(|edge| edge.kind == EdgeKind::Uses).collect();
+    if stored_reads.len() != receipt_nodes.len() { return Ok(None); }
+    let mut observations = Vec::new();
+    for (receipt, edge) in receipt_nodes.iter().zip(stored_reads) {
+        if receipt.kind() != NodeKind::ReadReceipt || receipt.id()? != edge.to {
+            return Ok(None);
+        }
+        observations.push(serde_json::from_slice(receipt.data())?);
+    }
+    Ok(revalidate(prepared, &observations, locate)?.then_some(stored.value))
+}
+
 /// A result and each of its observations become separate graph nodes, so two
 /// consumers of one observation can share it and reach it via reverse edges.
 /// Extra dependencies can reference other typed facts and contextual state.
 pub fn encode_derivation(
     kind: NodeKind,
+    producer: [u8; 32],
     subject: &Subject,
     canonical_value: &[u8],
     observations: &[Observation],
     mut dependencies: Vec<Edge>,
 ) -> Result<(Node, Vec<Node>), Error> {
-    #[derive(Serialize)]
-    struct Derivation<'a> {
-        subject: &'a Subject,
-        value: &'a [u8],
+    if dependencies.iter().any(|edge| edge.kind == EdgeKind::Uses) {
+        return Err(Error::Invalid("explicit dependencies cannot use the receipt relation"));
     }
     let mut nodes = Vec::new();
     for (slot, observation) in observations.iter().enumerate() {
@@ -131,6 +178,6 @@ pub fn encode_derivation(
         dependencies.push(Edge { kind: EdgeKind::Uses, slot, to: node.id()? });
         nodes.push(node);
     }
-    let data = serde_json::to_vec(&Derivation { subject, value: canonical_value })?;
+    let data = serde_json::to_vec(&Derivation { producer, subject: subject.clone(), value: canonical_value.to_vec() })?;
     Ok((Node::new(kind, data, dependencies)?, nodes))
 }
