@@ -374,6 +374,13 @@ pub enum ProofAuthorityError<E> {
     Derivation(E),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProofVerificationStatus {
+    NotVerified,
+    NoApplicableStates,
+    Verified,
+}
+
 /// Tracks in-flight declarations separately from fact summaries. It is local
 /// to one Check snapshot; persistence or reuse across edits is not this
 /// authority's responsibility.
@@ -381,6 +388,7 @@ pub struct ProofAuthority<P, C> {
     stack: Vec<ProofContext<P, C>>,
     verified: BTreeMap<ProofContext<P, C>, VerifiedDerivation<ProofContext<P, C>>>,
     dependents: BTreeMap<ProofContext<P, C>, BTreeSet<ProofContext<P, C>>>,
+    empty: BTreeSet<ProofContext<P, C>>,
     declaration_edges: BTreeMap<P, BTreeMap<P, usize>>,
 }
 
@@ -390,6 +398,7 @@ impl<P, C> Default for ProofAuthority<P, C> {
             stack: Vec::new(),
             verified: BTreeMap::new(),
             dependents: BTreeMap::new(),
+            empty: BTreeSet::new(),
             declaration_edges: BTreeMap::new(),
         }
     }
@@ -401,6 +410,7 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
     pub fn invalidate(&mut self, context: &ProofContext<P, C>) {
         let mut work = VecDeque::from([context.clone()]);
         while let Some(invalidated) = work.pop_front() {
+            self.empty.remove(&invalidated);
             if let Some(consumers) = self.dependents.remove(&invalidated) {
                 work.extend(consumers);
             }
@@ -471,6 +481,8 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
                 *edges.entry(dependency.declaration.clone()).or_default() += 1;
             }
             self.verified.insert(context, summary);
+        } else {
+            self.empty.insert(context);
         }
         Ok(())
     }
@@ -490,6 +502,18 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         Ok(self.verified.get(context))
     }
 
+    pub fn status(&self, context: &ProofContext<P, C>)
+        -> Result<ProofVerificationStatus, ProofAuthorityError<std::convert::Infallible>>
+    {
+        if self.verified(context)?.is_some() {
+            Ok(ProofVerificationStatus::Verified)
+        } else if self.empty.contains(context) {
+            Ok(ProofVerificationStatus::NoApplicableStates)
+        } else {
+            Ok(ProofVerificationStatus::NotVerified)
+        }
+    }
+
     /// Apply the conclusion of an already verified proof to the selected
     /// concrete context. `instantiate` must establish the proof's entry
     /// domain for every incoming state and return a conclusion over this
@@ -500,11 +524,10 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         context: &ProofContext<P, C>,
         instantiate: impl FnOnce(&C) -> Result<Option<G>, E>,
     ) -> Result<ProofUse<G, ProofContext<P, C>>, ProofAuthorityError<E>> {
-        let available = self.verified(context)
-            .map_err(|_| ProofAuthorityError::DependencyCycle)?
-            .is_some();
-        if !available {
-            return Err(ProofAuthorityError::UnverifiedDependency);
+        match self.status(context).map_err(|_| ProofAuthorityError::DependencyCycle)? {
+            ProofVerificationStatus::Verified => {}
+            ProofVerificationStatus::NoApplicableStates => return Err(ProofAuthorityError::OutsideApplicability),
+            ProofVerificationStatus::NotVerified => return Err(ProofAuthorityError::UnverifiedDependency),
         }
         let conclusion = instantiate(&context.observation)
             .map_err(ProofAuthorityError::Derivation)?
@@ -545,6 +568,21 @@ mod authority_tests {
 
     fn key(declaration: &str, observation: u8) -> ProofContext<&str, u8> {
         ProofContext { declaration, observation }
+    }
+
+    #[test]
+    fn verified_empty_domain_supplies_no_fact_and_is_not_pending_verification() {
+        let mut authority = ProofAuthority::default();
+        let context = key("empty", 1);
+        authority.verify(context.clone(), |_| Ok::<_, ()>(None)).unwrap();
+        assert_eq!(authority.status(&context), Ok(ProofVerificationStatus::NoApplicableStates));
+        assert!(authority.verified(&context).unwrap().is_none());
+        let result = authority.apply_verified(&context, |_| -> Result<Option<u8>, ()> {
+            panic!("a vacuous proof cannot supply a conclusion");
+        });
+        assert!(matches!(result, Err(ProofAuthorityError::OutsideApplicability)));
+        authority.invalidate(&context);
+        assert_eq!(authority.status(&context), Ok(ProofVerificationStatus::NotVerified));
     }
 
     #[test]
