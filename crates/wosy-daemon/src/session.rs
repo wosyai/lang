@@ -3,7 +3,7 @@
 //! compiler verdicts, current operands, or resolved project inputs.
 use crate::{
     comptime::{accept_results, ExpectedInvocation},
-    graph::{Error, GraphStore, Node, NodeId, Retainer, SnapshotId},
+    graph::{Error, GraphStore, LeaseGrant, Node, NodeId, Retainer, RootKind, SnapshotId},
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedInputs},
 };
 use std::collections::BTreeSet;
@@ -28,14 +28,15 @@ pub trait CompilerProducers {
 
     fn select_comptime(&mut self, prepared: &PreparedRevision) -> Result<SelectedComptime, Error>;
 
-    async fn derive(
+    fn derive(
         &mut self,
         store: &GraphStore,
+        grant: LeaseGrant,
         prepared: PreparedRevision,
         comptime_root: NodeId,
         unpublished_comptime: Vec<Node>,
         projection: Projection,
-    ) -> Result<ProjectionResult, Error>;
+    ) -> impl std::future::Future<Output = Result<ProjectionResult, Error>>;
 }
 
 struct Pending {
@@ -94,10 +95,38 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                     self.pending = Some(pending);
                     return Err(Error::Invalid("derivation does not name the selected preparation"));
                 }
+                let prepared_snapshot = {
+                    let Some((_, authorized)) = self.store.read_authorized(
+                        preparation, self.principal, scope.now_unix_millis,
+                    ).await? else { return Ok(Response::MissingBase); };
+                    authorized.selected_snapshot()?
+                };
                 let (root, mut nodes) = accept_results(preparation, pending.invocations, comptime)?;
                 let root_id = root.id()?;
                 nodes.push(root);
-                let result = self.producers.derive(self.store, pending.prepared, root_id, nodes, projection).await?;
+                let result = self.producers.derive(
+                    self.store, scope.prepared, pending.prepared, root_id, nodes, projection,
+                ).await?;
+                let Some((_, authorized)) = self.store.read_authorized(
+                    result.root.wire(), self.principal, scope.now_unix_millis,
+                ).await? else { return Err(Error::Invalid("producer returned no retained result root")); };
+                let selected = authorized.selected_snapshot()?;
+                if selected.event != prepared_snapshot.event
+                    || selected.roots.get(&RootKind::Comptime) != Some(&root_id)
+                    || [RootKind::ProjectConfig, RootKind::ExecutableSource, RootKind::Annotations,
+                        RootKind::Dependencies, RootKind::Preparation, RootKind::Provenance].into_iter()
+                        .any(|role| selected.roots.get(&role) != prepared_snapshot.roots.get(&role))
+                {
+                    return Err(Error::Invalid("producer output does not belong to this derivation"));
+                }
+                let matches_projection = match projection {
+                    Projection::Parse => result.artifacts.is_empty(),
+                    Projection::Build => selected.roots.contains_key(&RootKind::Build),
+                    Projection::Check => result.artifacts.is_empty() && selected.roots.contains_key(&RootKind::Check),
+                };
+                if !matches_projection {
+                    return Err(Error::Invalid("producer did not publish the requested projection"));
+                }
                 Ok(Response::Published {
                     snapshot: result.root.wire(),
                     projection,
