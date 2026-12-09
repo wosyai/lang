@@ -108,6 +108,12 @@ pub struct ComptimeFragment {
     pub evaluator_ir: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Outcome {
+    Accepted,
+    Rejected,
+}
+
 /// Responses return command data, never a connection to the compiler graph.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Response {
@@ -118,6 +124,7 @@ pub enum Response {
     Published {
         snapshot: Identity,
         projection: Projection,
+        outcome: Outcome,
         diagnostics: Vec<Diagnostic>,
         artifacts: Vec<Artifact>,
     },

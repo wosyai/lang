@@ -9,3 +9,6 @@ pub mod source_plan;
 
 #[cfg(unix)]
 pub mod retention;
+
+#[cfg(unix)]
+pub mod incremental_session;

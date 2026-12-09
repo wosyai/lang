@@ -1,0 +1,91 @@
+//! The client pipeline owns both observation and comptime execution; the
+//! daemon owns preparation and the requested independent derivation.
+use crate::{daemon_client::DaemonClient, source_plan::SourcePlan};
+use std::{future::Future, io};
+use wosy_project::incremental_state::{ClientState, Revision};
+use wosy_protocol::{
+    Artifact, ComptimeFragment, ComptimeResult, Diagnostic, Identity, Outcome, Projection,
+    Request, Response, WorkspaceRevision,
+};
+
+pub struct Published {
+    pub snapshot: Identity,
+    pub outcome: Outcome,
+    pub diagnostics: Vec<Diagnostic>,
+    pub artifacts: Vec<Artifact>,
+}
+
+pub enum Attempt {
+    Published(Published),
+    ReconcileBase,
+}
+
+pub struct RequestedRevision {
+    pub wire: WorkspaceRevision,
+    pub local: Revision,
+    pub source: SourcePlan,
+    pub projection: Projection,
+}
+
+pub async fn execute<F, Fut>(
+    daemon: &mut DaemonClient,
+    state: &mut ClientState,
+    worktree: &str,
+    request: RequestedRevision,
+    mut execute_comptime: F,
+) -> io::Result<Attempt>
+where
+    F: FnMut(Identity, ComptimeFragment) -> Fut,
+    Fut: Future<Output = io::Result<ComptimeResult>>,
+{
+    let RequestedRevision { wire, local, source, projection } = request;
+    if wire.event != Identity(local.event_id())
+        || source.base != local.delta_base.map(Identity)
+        || wire.executable_inputs != Identity(local.roots.input)
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "wire snapshot and local observation disagree"));
+    }
+    let response = daemon.request(Request::Prepare { base: source.base, revision: wire, lowered: source.deltas }).await?;
+    let (preparation, fragments) = match response {
+        Response::Prepared { preparation, fragments } => (preparation, fragments),
+        Response::MissingBase => {
+            if let Some(base) = source.base {
+                state.daemon_root_missing(worktree, &local, base.0).map_err(io::Error::other)?;
+            }
+            return Ok(Attempt::ReconcileBase);
+        }
+        Response::Failed { message } => return Err(io::Error::other(message)),
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon preparation response")),
+    };
+    let mut comptime = Vec::new();
+    for fragment in fragments {
+        let expected = (fragment.fragment, fragment.specialization);
+        let value = execute_comptime(preparation, fragment).await?;
+        if (value.fragment, value.specialization) != expected || value.preparation != preparation {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime result does not match prepared specialization"));
+        }
+        comptime.push(value);
+    }
+    match daemon.request(Request::Derive { preparation, comptime, projection }).await? {
+        Response::Published { snapshot, projection: served, outcome, diagnostics, artifacts }
+            if served == projection =>
+        {
+            // Even rejected commands can have an accepted source snapshot.
+            // Source retention is not the command's semantic verdict.
+            if !state.acknowledge_files(worktree, &local, snapshot.0, &source.edited_files, &source.removed)
+                .map_err(io::Error::other)?
+            {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "a newer workspace observation replaced this command"));
+            }
+            Ok(Attempt::Published(Published { snapshot, outcome, diagnostics, artifacts }))
+        }
+        Response::MissingBase => {
+            if let Some(base) = source.base {
+                state.daemon_root_missing(worktree, &local, base.0).map_err(io::Error::other)?;
+            }
+            Ok(Attempt::ReconcileBase)
+        }
+        Response::Failed { message } => Err(io::Error::other(message)),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "daemon did not publish the requested projection")),
+    }
+}
