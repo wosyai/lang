@@ -111,6 +111,19 @@ pub enum SyntaxKind {
     BitFieldWidth,
     AllocatorQualifier,
     FallibleAllocationOperator,
+    ProofDecl,
+    ProofFor,
+    ProofInputs,
+    ProofOutputs,
+    ProofWhere,
+    ProofForall,
+    ProofEnsures,
+    ProofDecreases,
+    ProofBody,
+    ProofIf,
+    ProofMatch,
+    ProofMatchArm,
+    ProofExists,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -221,6 +234,19 @@ impl Language for WosyLanguage {
             98 => SyntaxKind::BitFieldWidth,
             99 => SyntaxKind::AllocatorQualifier,
             100 => SyntaxKind::FallibleAllocationOperator,
+            101 => SyntaxKind::ProofDecl,
+            102 => SyntaxKind::ProofFor,
+            103 => SyntaxKind::ProofInputs,
+            104 => SyntaxKind::ProofOutputs,
+            105 => SyntaxKind::ProofWhere,
+            106 => SyntaxKind::ProofForall,
+            107 => SyntaxKind::ProofEnsures,
+            108 => SyntaxKind::ProofDecreases,
+            109 => SyntaxKind::ProofBody,
+            110 => SyntaxKind::ProofIf,
+            111 => SyntaxKind::ProofMatch,
+            112 => SyntaxKind::ProofMatchArm,
+            113 => SyntaxKind::ProofExists,
             _ => panic!("invalid syntax kind: {}", raw.0),
         }
     }
@@ -532,6 +558,15 @@ pub fn parse(source: SourceIdentity, text: String, configured_comments: &[String
     }
     builder.finish_node();
     let root = CstNode::new_root(builder.finish());
+    for node in root.descendants().filter(|node| node.kind() == SyntaxKind::ProofExists) {
+        if !node.ancestors().any(|ancestor| ancestor.kind() == SyntaxKind::ProofDecl) {
+            let range = node.text_range();
+            errors.push(SyntaxError {
+                span: ByteSpan::new(range.start().into(), range.end().into()),
+                message: "exists is only valid in proof expressions".into(),
+            });
+        }
+    }
     let canonical_root = CanonicalCstRoot::new(source.clone(), root.clone());
     ParseResult {
         source,
@@ -936,6 +971,19 @@ fn kind(rule: Rule) -> SyntaxKind {
         Rule::fallible_allocation_operator => SyntaxKind::FallibleAllocationOperator,
         Rule::namespace_decl => SyntaxKind::NamespaceDecl,
         Rule::item => SyntaxKind::Item,
+        Rule::proof_decl => SyntaxKind::ProofDecl,
+        Rule::proof_for => SyntaxKind::ProofFor,
+        Rule::proof_inputs => SyntaxKind::ProofInputs,
+        Rule::proof_outputs => SyntaxKind::ProofOutputs,
+        Rule::proof_where => SyntaxKind::ProofWhere,
+        Rule::proof_forall => SyntaxKind::ProofForall,
+        Rule::proof_ensures => SyntaxKind::ProofEnsures,
+        Rule::proof_decreases => SyntaxKind::ProofDecreases,
+        Rule::proof_body => SyntaxKind::ProofBody,
+        Rule::proof_if => SyntaxKind::ProofIf,
+        Rule::proof_match => SyntaxKind::ProofMatch,
+        Rule::proof_match_arm => SyntaxKind::ProofMatchArm,
+        Rule::proof_exists => SyntaxKind::ProofExists,
         Rule::type_spec | Rule::runtime_element_type => SyntaxKind::TypeSpec,
         Rule::callable_type => SyntaxKind::CallableType,
         Rule::callable_type_suffix => SyntaxKind::CallableTypeSuffix,
@@ -1038,6 +1086,37 @@ mod tests {
     fn identity() -> SourceIdentity {
         SourceIdentity::new("p".into(), "pkg".into(), "src/main.w".into(), "r1".into())
     }
+    #[test]
+    fn proof_headers_steps_and_exists_are_distinct_cst_nodes() {
+        let source = r#"%%start
+proof has_value
+    for module.make(x) -> (items, flag)
+    where (x > 0)
+    forall (u64 i where i < x)
+    ensures (flag && exists (u64 j where j < x) { items[j] == i })
+    decreases (x, i) {
+        if (flag) { core.witness(i); } else { core.show(false); }
+        match (flag) { Yes { core.show(flag); } No { core.show(!flag); } }
+    }
+%%end"#;
+        let result = parse(identity(), source.into(), &[]);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        for kind in [
+            SyntaxKind::ProofDecl, SyntaxKind::ProofFor, SyntaxKind::ProofWhere,
+            SyntaxKind::ProofForall, SyntaxKind::ProofEnsures, SyntaxKind::ProofDecreases,
+            SyntaxKind::ProofIf, SyntaxKind::ProofMatch, SyntaxKind::ProofExists,
+        ] {
+            assert_eq!(result.root.descendants().filter(|node| node.kind() == kind).count(), 1);
+        }
+    }
+
+    #[test]
+    fn exists_is_not_valid_in_ordinary_base_code() {
+        let source = "%%start\nbool x = exists (u8 i) { i == 1 };\n%%end";
+        let result = parse(identity(), source.into(), &[]);
+        assert!(result.errors.iter().any(|error| error.message == "exists is only valid in proof expressions"));
+    }
+
     #[test]
     fn borrowed_snapshot_preserves_pretty_json_bytes() {
         for (text, valid) in [
