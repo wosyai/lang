@@ -17,6 +17,8 @@ pub(in super::super) enum PathStep {
     // followed later by the matching number of ordinary returns.
     RepeatedPureTail { decisions: Rc<Vec<PathStep>>, backedge: SourceSpan, depth: u128 },
     RepeatedPureTailReturns { backedge: SourceSpan, depth: u128 },
+    RepeatedPureTailCycle { phases: Rc<Vec<PathStep>>, depth: u128 },
+    RepeatedPureTailCycleReturns { phases: Rc<Vec<(SourceSpan, u128)>>, depth: u128 },
     Namespace { binding: SourceSpan, target: SourceIdentity },
     Call(SourceSpan),
     Return(SourceSpan),

@@ -28,6 +28,11 @@ main_artifact = "main"
 """
 
 cases=(
+    ("periodic-counter", "u64", 10**15, 2, 1),
+    ("periodic-offset", "u64", 10**15+1, 3, 1),
+    ("periodic-reset", "u64", 10**15, 9, 1),
+    ("periodic-rising", "i64", -10**15, 2, 1),
+    ("periodic-outside", "u64", 5, 2, 1),
     ("small", "u64", 6, 2, 1),
     ("ordinary-long", "u64", 10**15, 2, 1),
     ("different-axis-outside", "u64", 10**15, 9, 1),
@@ -70,11 +75,23 @@ for target,(case,ty,major,minor,stride),depth,(bad,theorem),scope,quota in produ
                                 'if(major<0){if(minor>0){descend(major+1,minor-1)}else{descend(major+1,0)}}')
         steps=steps.replace('if(p<0){core.use(rank(p+1,s));}',
                             'if(p<0){if(s>0){core.use(rank(p+1,s-1));}else{core.use(rank(p+1,0));}}')
+    if case.startswith("periodic-"):
+        inner='if(minor<3){descend(major-1,minor+1)}else{descend(major-1,0)}'
+        statement='if(s<3){core.use(rank(p-1,s+1));}else{core.use(rank(p-1,0));}'
+        runtime='if(major>0){'+inner+'}else{if(minor>0){descend(0,minor-1)}else{7}}'
+        steps='if(p>0){'+statement+'}else{if(s>0){core.use(rank(0,s-1));}else{core.show('+goal+');}}'
+        if case=="periodic-rising":
+            runtime='if(major<0){'+inner.replace('major-1','major+1')+'}else{'+runtime+'}'
+            steps='if(p<0){'+statement.replace('p-1','p+1')+'}else{'+steps+'}'
     expected=7
     if case=="outside-only":
         expected=9
         runtime='if(major>4){if(major<1000000000000000){descend(major+1,minor)}else{9}}else{'+runtime+'}'
         steps='if(p>4){if(p<1000000000000000){core.use(rank(p+1,s));}else{core.show('+goal+');}}else{'+steps+'}'
+    if case=="periodic-outside":
+        expected=9
+        runtime='if(major>4){if(major<1000000000000000){'+inner.replace('major-1','major+1')+'}else{9}}else{'+runtime+'}'
+        steps='if(p>4){if(p<1000000000000000){'+statement.replace('p-1','p+1')+'}else{core.show('+goal+');}}else{'+steps+'}'
     restriction="p >= 0 && " if ty.startswith("i") else ""
     relation="!=" if bad else "=="
     directive=f'core.require(result {relation} {expected},{{.stdout="";.stderr="VALUE";.code=113;.files=[{{.path="value.json";.state=result;}}];}});'
@@ -102,6 +119,8 @@ proof rank for descend(p,s) -> (out)
                 "signed-wide":(0,2), "unsigned-wide":(4,2),
                 "both-enter-together":(3,3), "second-enters-last":(1,3),
                 "first-enters-last":(4,2), "different-strides":(1,3), "opposite-directions":(0,2),
+                "periodic-counter":(4,2), "periodic-offset":(4,0),
+                "periodic-reset":(4,3), "periodic-rising":(0,2),
             }[case]
             entry=f"call entry: argument 1 = {first[0]}, argument 2 = {first[1]}".encode()
             assert entry in result.stderr,(case,entry,result.stderr)

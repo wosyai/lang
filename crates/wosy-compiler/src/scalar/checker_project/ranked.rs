@@ -476,6 +476,95 @@ fn binary_prefix_translation_count(
     u128::try_from(count).map_err(|_| ProjectCheck::Unsupported)
 }
 
+struct BinaryPrefixPhase {
+    initial: [BigInt; 2],
+    last: [BigInt; 2],
+    after: [BigInt; 2],
+    original_guards: Vec<(OccurrenceOrdinal, bool)>,
+    translated: [bool; 2],
+    event_start: usize,
+    call: wosy_syntax::SourceSpan,
+    depth: u128,
+}
+
+enum BinaryTailPending {
+    Edge(wosy_syntax::SourceSpan, u128),
+    Cycle { last_call: wosy_syntax::SourceSpan, reverse_calls: Rc<Vec<(wosy_syntax::SourceSpan, u128)>>, depth: u128 },
+}
+
+impl BinaryTailPending {
+    fn last_site(&self) -> &wosy_syntax::SourceSpan {
+        match self { Self::Edge(site, _) | Self::Cycle { last_call: site, .. } => site }
+    }
+}
+
+// A second coordinate can cycle while the first makes net progress.
+// The phases below already represent exact affine segments. Translate
+// their extrema by the cycle shift; prove the entire cycle keeps every
+// original guard, not just the entry and exit. A possible where hit
+// terminates compression before that cycle so normal stepping finds the
+// exact applicable tuple, even if the phase hull was conservative.
+fn binary_prefix_cycle_count(
+    types: &[ScalarType], ids: &[ReferenceBindingId], structure: &OccurrenceStructure,
+    phases: &[BinaryPrefixPhase], moving: usize, delta: &BigInt,
+    possible_proof_domain: Option<&[IntegerSet]>, work: &mut usize,
+) -> Result<u128, ProjectCheck> {
+    use num_bigint::Sign::{Minus, NoSign};
+    if phases.is_empty() || delta.sign() == NoSign { return Ok(0); }
+    let rising = delta.sign() != Minus;
+    let stride = if rising { delta.clone() } else { -delta };
+    let (minimum, maximum) = integer_bounds(&types[moving]).ok_or(ProjectCheck::Unsupported)?;
+    let fixed = 1 - moving;
+    let mut maximum_cycles: Option<BigInt> = None;
+    for phase in phases {
+        charge(work, 5)?;
+        if !phase.translated[moving] { return Ok(0); }
+        let first = &phase.initial[moving] + delta;
+        let last = &phase.last[moving] + delta;
+        let after = &phase.after[moving] + delta;
+        let source_low = (&first).min(&last);
+        let source_high = (&first).max(&last);
+        let low = source_low.min(&after);
+        let high = source_high.max(&after);
+        if low < &minimum || high > &maximum { return Ok(0); }
+        let width = if rising { &maximum - high } else { low - &minimum };
+        let width_count = width / &stride + 1u8;
+        let mut limit = maximum_cycles.take().map_or(width_count.clone(), |n| n.min(width_count));
+        for &(guard_site, taken) in &phase.original_guards {
+            charge(work, 4)?;
+            let Some(CheckerPredicate::Integer(guard)) = structure.checker_branches.get(&guard_site) else { continue; };
+            if guard.binding != ids[moving] { continue; }
+            if guard.ty != types[moving] { return Err(ProjectCheck::Unsupported); }
+            let relation = IntegerRelation::from_operator(&guard.operator).ok_or(ProjectCheck::Unsupported)?;
+            let known = IntegerSet::from_type(&guard.ty).ok_or(ProjectCheck::Unsupported)?
+                .keep_relation(if taken { relation } else { relation.complement() }, &guard.bound);
+            let Some((left, right)) = known.intervals().find(|(l,r)| *l <= source_low && source_high <= *r)
+                else { return Ok(0); };
+            let guard_room = if rising { right - source_high } else { source_low - left };
+            limit = limit.min(guard_room / &stride + 1u8);
+        }
+        if let Some(domain) = possible_proof_domain {
+            let [_, _] = domain else { return Err(ProjectCheck::Unsupported); };
+            let other_first = &phase.initial[fixed];
+            let other_last = &phase.last[fixed];
+            if domain[fixed].first_intersection_point(other_first.min(other_last), other_first.max(other_last)).is_some() {
+                for (left, right) in domain[moving].intervals() {
+                    charge(work, 4)?;
+                    let (first, last) = if rising { (left - source_high, right - source_low) }
+                        else { (source_low - right, source_high - left) };
+                    if last.sign() == Minus { continue; }
+                    let end = last / &stride;
+                    let start = if first.sign() == Minus { BigInt::default() } else { (first + &stride - 1u8) / &stride };
+                    if start <= end { limit = limit.min(start); }
+                }
+            }
+        }
+        if limit <= BigInt::from(1u8) { return Ok(0); }
+        maximum_cycles = Some(limit);
+    }
+    u128::try_from(maximum_cycles.ok_or(ProjectCheck::Unsupported)?).map_err(|_| ProjectCheck::Unsupported)
+}
+
 pub(super) fn binary_ordinary_prefix(
     body: &FunctionCallSites, target: PreparedCallable, source: &SourceIdentity,
     args: &[&BigInt], recipe: &BinaryRankedValue, work: &mut usize,
@@ -494,12 +583,15 @@ pub(super) fn binary_ordinary_prefix(
     if !tuple.iter().zip(&body.boundary.parameters).all(|(value,formal)|integer_literal_fits_type(value,&formal.ty))
     { return Err(ProjectCheck::Unsupported); }
     let structure=&body.structure;
+    let parameter_types=body.boundary.parameters.iter().map(|formal| formal.ty.clone()).collect::<Vec<_>>();
     let at=|site:OccurrenceOrdinal| body.occurrences.get(site.0).map(|slot|
         wosy_syntax::SourceSpan::new(source.clone(),slot.span)).ok_or(ProjectCheck::Unsupported);
     let literal=|site:OccurrenceOrdinal| structure.prepared_range_literals.get(&site)
         .or_else(||structure.checker_integer_literals.get(&site));
     let mut steps=Vec::new();
-    let mut pending=Vec::new();
+    let mut pending=Vec::<BinaryTailPending>::new();
+    let mut phases=Vec::<BinaryPrefixPhase>::new();
+    let mut marks=[HashMap::<BigInt,usize>::new(),HashMap::new()];
     let mut seen=HashSet::new();
     let mut applicability=BinaryProofApplicability {args:None,suffix:None,returned_at:None};
     let value='outer: loop {
@@ -507,10 +599,33 @@ pub(super) fn binary_ordinary_prefix(
         let arguments=tuple.iter().collect::<Vec<_>>();
         if applicability.args.is_none() && recipe.admits(target,&arguments) {
             applicability.args=Some(tuple.clone());
-            applicability.suffix=pending.last().map(|(site, _): &(wosy_syntax::SourceSpan, u128)| site.clone());
+            applicability.suffix=pending.last().map(|pending| pending.last_site().clone());
             if let Some(value)=&recipe.value {break value.clone();}
         }
         if !seen.insert(tuple.clone()) { return Err(ProjectCheck::Unsupported); }
+        let possible_proof_domain=applicability.args.is_none().then_some(recipe.domain.as_slice());
+        for moving in 0..2 {
+            let fixed=1-moving;
+            let Some(&begin)=marks[moving].get(&tuple[fixed]) else {continue;};
+            let Some(first)=phases.get(begin) else {continue;};
+            let delta=&tuple[moving]-&first.initial[moving];
+            let cycle=&phases[begin..];
+            if cycle.len() < 2 {continue;}
+            let repeat=binary_prefix_cycle_count(&parameter_types,
+                ids, structure, cycle, moving, &delta, possible_proof_domain, work)?;
+            if repeat==0 {continue;}
+            charge(work, steps.len().saturating_sub(first.event_start).saturating_add(cycle.len()))?;
+            let recorded=Rc::new(steps[first.event_start..].to_vec());
+            steps.push(failure_search::PathStep::RepeatedPureTailCycle { phases:recorded, depth:repeat });
+            let last_call=cycle.last().ok_or(ProjectCheck::Unsupported)?.call.clone();
+            let reverse_calls=Rc::new(cycle.iter().rev().map(|phase|(phase.call.clone(),phase.depth)).collect());
+            pending.push(BinaryTailPending::Cycle{last_call,reverse_calls,depth:repeat});
+            tuple[moving]+=delta*BigInt::from(repeat);
+            phases.clear();
+            marks.iter_mut().for_each(|map|map.clear());
+            continue 'outer;
+        }
+        for moving in 0..2 {marks[moving].insert(tuple[1-moving].clone(),phases.len());}
         let frame_start = steps.len();
         let mut guard_route = Vec::new();
         let mut block=structure.root;
@@ -558,7 +673,7 @@ pub(super) fn binary_ordinary_prefix(
                     Some(PlainNameIdentity::Lexical(binding)) if binding==&ids[slot]);
                 if structure.checked_types.expressions.get(site)!=Some(ty) { return Err(ProjectCheck::Unsupported); }
                 let value=if let Some(value)=literal(*site) { value.clone() }
-                    else if own_formal(*site) {tuple[slot].clone()}
+                    else if own_formal(*site) {translated[slot]=true; tuple[slot].clone()}
                     else {
                         let (left,op,right)=structure.prepared_range_binary.get(site)
                             .or_else(||structure.prepared_machine_integer_binary.get(site)).ok_or(ProjectCheck::Unsupported)?;
@@ -582,7 +697,7 @@ pub(super) fn binary_ordinary_prefix(
             } else { 1 };
             if count > 1 {
                 let depth = BigInt::from(count);
-                for (axis, delta) in deltas.into_iter().enumerate() {
+                for (axis, delta) in deltas.iter().enumerate() {
                     next[axis] = &tuple[axis] + delta * &depth;
                 }
             }
@@ -594,14 +709,26 @@ pub(super) fn binary_ordinary_prefix(
             } else {
                 steps.push(failure_search::PathStep::Call(site.clone()));
             }
-            pending.push((site, count));
+            charge(work, 6)?;
+            phases.push(BinaryPrefixPhase {
+                initial: [tuple[0].clone(), tuple[1].clone()],
+                last: [&next[0]-&deltas[0], &next[1]-&deltas[1]],
+                after: [next[0].clone(), next[1].clone()],
+                original_guards: guard_route, translated, event_start: frame_start,
+                call: site.clone(), depth: count,
+            });
+            pending.push(BinaryTailPending::Edge(site, count));
             tuple=next;
             break;
         }
     };
-    for (site, count) in pending.into_iter().rev() {
-        steps.push(if count == 1 { failure_search::PathStep::Return(site) }
-            else { failure_search::PathStep::RepeatedPureTailReturns { backedge: site, depth: count } });
+    for tail in pending.into_iter().rev() {
+        steps.push(match tail {
+            BinaryTailPending::Edge(site, 1) => failure_search::PathStep::Return(site),
+            BinaryTailPending::Edge(site, depth) => failure_search::PathStep::RepeatedPureTailReturns { backedge: site, depth },
+            BinaryTailPending::Cycle {reverse_calls,depth,..} =>
+                failure_search::PathStep::RepeatedPureTailCycleReturns {phases:reverse_calls,depth},
+        });
     }
     Ok(BinaryOrdinaryPrefix{value,steps,applicability})
 }
