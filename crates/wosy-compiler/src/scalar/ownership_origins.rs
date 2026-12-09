@@ -38,6 +38,9 @@ pub(super) struct Graph {
     pub(super) points: usize,
     pub(super) origins: usize,
     pub(super) entry: Point,
+    /// Abstract origins supplied by the caller, not allocations or
+    /// locally issued loans. The caller must prove their actual authority.
+    pub(super) incoming_loans: Vec<Issuance>,
     pub(super) edges: Vec<Edge>,
     /// Origins whose current values are used immediately at these points.
     pub(super) uses: Vec<(Point, Origin)>,
@@ -99,6 +102,11 @@ impl<'a> Origins<'a> {
         let mut subset = vec![BTreeSet::new(); graph.origins];
         let mut global = vec![BTreeSet::new(); graph.origins];
         let mut queue = VecDeque::new();
+        for issue in &graph.incoming_loans {
+            if global[issue.origin.0].insert(issue.loan) {
+                queue.push_back((issue.origin, issue.loan));
+            }
+        }
         for edge in graph.edges.iter().filter(|edge| reachable[edge.from.0]) {
             let mut destinations = BTreeSet::new();
             for assignment in &edge.assignments {
@@ -176,6 +184,11 @@ impl<'a> Origins<'a> {
                 continue;
             }
             self.stats.point_origins_examined += 1;
+            if point == self.graph.entry && self.graph.incoming_loans.iter()
+                .any(|issue| issue.origin == origin && issue.loan == loan)
+            {
+                return OriginVerdict::ReachesPoint;
+            }
             for &index in &self.incoming[point.0] {
                 let edge = &self.graph.edges[index];
                 if !self.reachable[edge.from.0] {
@@ -212,7 +225,7 @@ mod tests {
 
     #[test]
     fn refine_only_relevant_observations() {
-        let graph = Graph { points: 6, origins: 3, entry: Point(0), edges: vec![
+        let graph = Graph { points: 6, origins: 3, entry: Point(0), incoming_loans: vec![], edges: vec![
             edge(0, 1, vec![], vec![Issuance { origin: Origin(0), loan: Loan(0) }]),
             edge(1, 2, vec![Assignment { destination: Origin(1), sources: vec![Origin(0)] }], vec![]),
             edge(1, 3, vec![], vec![]),
@@ -231,7 +244,7 @@ mod tests {
 
     #[test]
     fn grouped_transfer_reads_previous_origins() {
-        let graph = Graph { points: 3, origins: 2, entry: Point(0), edges: vec![
+        let graph = Graph { points: 3, origins: 2, entry: Point(0), incoming_loans: vec![], edges: vec![
             edge(0, 1, vec![], vec![
                 Issuance { origin: Origin(0), loan: Loan(0) },
                 Issuance { origin: Origin(1), loan: Loan(1) },
@@ -250,7 +263,7 @@ mod tests {
 
     #[test]
     fn use_demand_does_not_survive_strong_update() {
-        let graph = Graph { points: 4, origins: 2, entry: Point(0), edges: vec![
+        let graph = Graph { points: 4, origins: 2, entry: Point(0), incoming_loans: vec![], edges: vec![
             edge(0, 1, vec![], vec![
                 Issuance { origin: Origin(0), loan: Loan(0) },
                 Issuance { origin: Origin(1), loan: Loan(1) },
@@ -267,7 +280,7 @@ mod tests {
 
     #[test]
     fn cyclic_flow_reaches_a_fixpoint_without_a_cutoff() {
-        let graph = Graph { points: 4, origins: 2, entry: Point(0), edges: vec![
+        let graph = Graph { points: 4, origins: 2, entry: Point(0), incoming_loans: vec![], edges: vec![
             edge(0, 1, vec![], vec![Issuance { origin: Origin(0), loan: Loan(0) }]),
             edge(1, 2, vec![Assignment { destination: Origin(1), sources: vec![Origin(0)] }], vec![]),
             edge(2, 1, vec![], vec![]),

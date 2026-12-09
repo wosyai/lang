@@ -25,7 +25,7 @@ pub use nominal::{
 };
 pub use projection::SemanticProjection;
 pub use query::{
-    SemanticCaptureFact, SemanticFact, SemanticLookup, SemanticQuery, SemanticQuerySession, SemanticRead, SemanticReads,
+    SemanticCaptureFact, SemanticPublishedOutput, SemanticFact, SemanticLookup, SemanticQuery, SemanticQuerySession, SemanticRead, SemanticReads,
     SemanticReceipt, SemanticStorageFact, SemanticExecutionAddress, SemanticLexicalRoot, SEMANTIC_QUERY_CONTRACT,
 };
 pub use roots::{SemanticClosureSnapshot, SemanticInitializationSnapshot};

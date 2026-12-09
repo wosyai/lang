@@ -4,7 +4,8 @@
 use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point, PrecisionStats};
 use super::ownership_prepare::{self, AccessIntent, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace};
 use super::{
-    ScalarReferenceMutability, SemanticBindingStep, SemanticBindingValue, SemanticExecutionAddress, SemanticFact,
+    ScalarReferenceMutability, SemanticBindingStep, SemanticBindingValue, SemanticCaptureFact,
+    SemanticExecutionAddress, SemanticFact, SemanticLocalSlot,
     SemanticFlow, SemanticFlowPoint, SemanticNode, SemanticOperandRole, SemanticOperation, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
 };
@@ -24,6 +25,20 @@ pub(super) struct BorrowSite {
     pub(super) place: PreparedPlace,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum IncomingSource {
+    Parameter { position: usize, ty: SemanticType },
+    Capture(SemanticCaptureFact),
+    Module { storage: SemanticStorageFact, ty: SemanticType },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct IncomingLoan {
+    pub(super) loan: Loan,
+    pub(super) origin: Origin,
+    pub(super) source: IncomingSource,
+}
+
 /// These rows describe local flow. Interprocedural effects and memory
 /// materialization remain separate inputs, not guessed from a local shape.
 pub(super) struct LocalOriginFacts {
@@ -31,6 +46,8 @@ pub(super) struct LocalOriginFacts {
     pub(super) keys: HashMap<OriginKey, Origin>,
     pub(super) points: HashMap<SemanticFlowPoint, Point>,
     pub(super) sites: Vec<BorrowSite>,
+    pub(super) incoming_loans: Vec<IncomingLoan>,
+    pub(super) checked_returns: Vec<(usize, Point, Origin)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,18 +124,16 @@ fn merge_reference_output(
         if !matches!(operand.role, Role::ThenBranch | Role::ElseBranch | Role::MatchArm(_) | Role::BlockBody) {
             continue;
         }
-        let Node::Block(_) = operand.child else { return Err(LoweringError::InvalidPoint); };
-        let SemanticFact::Operands(children) = ownership_prepare::read(session,
-            SemanticQuery::Operands { root: root.clone(), parent: operand.child },
+        let Node::Block(block) = operand.child else { return Err(LoweringError::InvalidPoint); };
+        let SemanticFact::PublishedOutputs(outputs) = ownership_prepare::read(session,
+            SemanticQuery::PublishedOutputs { root: root.clone(), block },
         )? else {
             return Err(LoweringError::InvalidPoint);
         };
-        let mut outputs = children.iter().filter(|row| matches!(row.role, Role::FinalOutput { output: 0, .. }));
-        let Some(producer) = outputs.next() else { return Err(LoweringError::UnsupportedReferenceTransport); };
-        let Node::Expression(source) = producer.child else { return Err(LoweringError::InvalidPoint); };
-        if outputs.next().is_some() {
-            return Err(LoweringError::InvalidPoint);
-        }
+        let Some(producer) = outputs.iter().find(|row| row.position == 0) else {
+            return Err(LoweringError::UnsupportedReferenceTransport);
+        };
+        let Node::Expression(source) = producer.producer else { return Err(LoweringError::InvalidPoint); };
         let mut joining = incoming.get(&SemanticFlowPoint::Execute(node)).into_iter().flatten().copied()
             .filter(|&edge| flow.edges[edge].from == SemanticFlowPoint::Leave(operand.child));
         let Some(edge) = joining.next() else { return Err(LoweringError::InvalidPoint); };
@@ -127,7 +142,7 @@ fn merge_reference_output(
         }
         // The chosen branch supplies the value on its own incoming edge,
         // not as one union assignment after all program paths have joined.
-        let value = lower.value(source, 0);
+        let value = lower.value(source, producer.projection);
         lower.edge_copies.entry(edge).or_default().push(Assignment { destination, sources: vec![value] });
         contributed = true;
     }
@@ -135,6 +150,55 @@ fn merge_reference_output(
         return Err(LoweringError::UnsupportedReferenceTransport);
     }
     Ok(())
+}
+
+fn retain_return_origins(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    flow: &SemanticFlow,
+    lower: &mut LocalLowering,
+) -> Result<Vec<(usize, SemanticFlowPoint, Origin)>, LoweringError> {
+    let SemanticFlowPoint::Leave(SemanticNode::Block(block)) = flow.completion else {
+        return Err(LoweringError::InvalidPoint);
+    };
+    let SemanticFact::PublishedOutputs(outputs) = ownership_prepare::read(session,
+        SemanticQuery::PublishedOutputs { root: root.clone(), block },
+    )? else {
+        return Err(LoweringError::InvalidPoint);
+    };
+    // Prefer the callable's published signature. For a nested lexical root,
+    // each producer itself carries the same type fact in the live snapshot.
+    let signature = match root {
+        SemanticExecutionAddress::Callable(template) => match &template.signature {
+            SemanticType::Callable { outputs, .. } => Some(outputs),
+            _ => return Err(LoweringError::InvalidPoint),
+        },
+        _ => None,
+    };
+    let mut retained = Vec::new();
+    for output in outputs {
+        let SemanticNode::Expression(ordinal) = output.producer else {
+            return Err(LoweringError::InvalidPoint);
+        };
+        let ty = if let Some(signature) = signature {
+            signature.get(output.position).cloned().ok_or(LoweringError::InvalidPoint)?
+        } else if output.projection == 0 {
+            ownership_prepare::operation(session, root, ordinal)?.1
+        } else {
+            let SemanticFact::Invocation(call) = ownership_prepare::read(session,
+                SemanticQuery::Invocation { root: root.clone(), ordinal },
+            )? else {
+                return Err(LoweringError::UnsupportedReferenceTransport);
+            };
+            call.signature.outputs.get(output.projection).cloned().ok_or(LoweringError::InvalidPoint)?
+        };
+        if matches!(ty, SemanticType::CheckedReference { .. }) {
+            let origin = lower.value(ordinal, output.projection);
+            lower.uses.insert((flow.completion, origin));
+            retained.push((output.position, flow.completion, origin));
+        }
+    }
+    Ok(retained)
 }
 
 pub(super) fn lower_local_origins(
@@ -191,6 +255,7 @@ pub(super) fn lower_local_origins(
         }
     }
 
+    let mut incoming_loans = BTreeMap::new();
     for point in ordered_points {
         let Flow::Execute(SemanticNode::Expression(ordinal)) = point else { continue; };
         let (tag, ty, _) = ownership_prepare::operation(session, root, ordinal)?;
@@ -213,7 +278,27 @@ pub(super) fn lower_local_origins(
                 if storage == SemanticStorageFact::Null {
                     lower.assignment(point, destination, Vec::new())?;
                 } else {
-                    let source = lower.origin(OriginKey::Slot(storage));
+                    let source = lower.origin(OriginKey::Slot(storage.clone()));
+                    if !incoming_loans.contains_key(&source) {
+                        let external = match storage {
+                            SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position }) =>
+                                Some(IncomingSource::Parameter { position, ty }),
+                            SemanticStorageFact::Capture { slot } => {
+                                let result = ownership_prepare::read(session,
+                                    SemanticQuery::Capture { root: root.clone(), slot })?;
+                                let SemanticFact::Capture(capture) = result else {
+                                    return Err(LoweringError::InvalidPoint);
+                                };
+                                Some(IncomingSource::Capture(capture))
+                            }
+                            SemanticStorageFact::Module(_) => Some(IncomingSource::Module { storage, ty }),
+                            _ => None,
+                        };
+                        if let Some(provenance) = external {
+                            let loan = Loan(sites.len() + incoming_loans.len());
+                            incoming_loans.insert(source, IncomingLoan { loan, origin: source, source: provenance });
+                        }
+                    }
                     lower.uses.insert((point, source));
                     lower.assignment(point, destination, vec![source])?;
                 }
@@ -265,9 +350,13 @@ pub(super) fn lower_local_origins(
         }
     }
 
+    let checked_returns = retain_return_origins(session, root, &access.flow, &mut lower)?
+        .into_iter().map(|(position, point, origin)| (position, points[&point], origin)).collect();
     let produced = lower.effects.values().flat_map(|effects| &effects.assignments)
         .chain(lower.edge_copies.values().flatten())
-        .map(|assignment| assignment.destination).collect::<HashSet<_>>();
+        .map(|assignment| assignment.destination)
+        .chain(incoming_loans.keys().copied())
+        .collect::<HashSet<_>>();
     if lower.keys.iter().any(|(key, value)| lower.unresolved.contains(key) || !produced.contains(value)) {
         return Err(LoweringError::UnsupportedReferenceTransport);
     }
@@ -277,6 +366,9 @@ pub(super) fn lower_local_origins(
         points: points.len(),
         origins: lower.keys.len(),
         entry: points[&access.flow.entry],
+        incoming_loans: incoming_loans.values().map(|port| Issuance {
+            origin: port.origin, loan: port.loan,
+        }).collect(),
         uses,
         edges: access.flow.edges.into_iter().enumerate().map(|(index, edge)| {
             let effects = lower.effects.get(&edge.from);
@@ -292,7 +384,24 @@ pub(super) fn lower_local_origins(
             }
         }).collect(),
     };
-    Ok(LocalOriginFacts { graph, keys: lower.keys, points, sites })
+    let mut incoming_loans = incoming_loans.into_values().collect::<Vec<_>>();
+    incoming_loans.sort_unstable_by_key(|port| port.loan);
+    Ok(LocalOriginFacts { graph, keys: lower.keys, points, sites, incoming_loans, checked_returns })
+}
+
+/// Possible provenance for a returned reference. This does not establish
+/// that a local allocation may escape, that a reference is non-null, or
+/// that a caller may inherit the underlying obligation.
+pub(super) fn returned_loan_candidates(facts: &LocalOriginFacts) -> BTreeMap<usize, Vec<Loan>> {
+    let mut solver = Origins::new(&facts.graph);
+    facts.checked_returns.iter().map(|&(position, point, origin)| {
+        let keep = solver.candidates_at(point).filter_map(|(loan, source)| (source == origin).then_some(loan))
+            .collect::<Vec<_>>();
+        let reached = keep.into_iter().filter(|&loan| solver.resolve_live(Candidate {
+            point, origin, loan,
+        }) == OriginVerdict::ReachesPoint).collect();
+        (position, reached)
+    }).collect()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -317,28 +426,30 @@ pub(super) fn borrow_conflicts(
         let point = issued.creation;
         let mut candidates = BTreeMap::<Loan, Vec<Origin>>::new();
         for (loan, origin) in solver.candidates_at(point) {
-            let active = &facts.sites[loan.0];
-            if issued.loan != active.loan
-                && (issued.mode == ScalarReferenceMutability::Mutable
-                    || active.mode == ScalarReferenceMutability::Mutable)
-            {
+            // Incoming abstract ports cannot be assumed disjoint. Their
+            // underlying authority is resolved by the selected caller.
+            if issued.loan != loan && facts.sites.get(loan.0).is_none_or(|active| {
+                issued.mode == ScalarReferenceMutability::Mutable
+                    || active.mode == ScalarReferenceMutability::Mutable
+            }) {
                 candidates.entry(loan).or_default().push(origin);
             }
         }
         for (loan, candidates) in candidates {
-            let active = &facts.sites[loan.0];
-            let overlap = ownership_prepare::relate_direct_places(
-                &issued.place, &active.place,
-                |left, right| compare_indexes(point, left, right),
-            );
+            let overlap = facts.sites.get(loan.0).map_or(PlaceRelation::Unknown, |active| {
+                ownership_prepare::relate_direct_places(
+                    &issued.place, &active.place,
+                    |left, right| compare_indexes(point, left, right),
+                )
+            });
             if overlap == PlaceRelation::Disjoint {
                 continue;
             }
             if candidates.into_iter().any(|origin| solver.resolve(Candidate {
-                point, origin, loan: active.loan,
+                point, origin, loan,
             }) == OriginVerdict::ReachesPoint) {
                 result.push(PotentialBorrowConflict {
-                    issuer: issued.loan, existing: active.loan, location: point, overlap,
+                    issuer: issued.loan, existing: loan, location: point, overlap,
                 });
             }
         }
@@ -422,6 +533,19 @@ i32() inspect = fn {
         assert_eq!(materialization.failure.guard, SemanticFlowGuard::Materialized { success: false });
         assert_ne!(materialization.success.to, materialization.failure.to);
         assert_eq!(materialization.success.from, materialization.failure.from);
+    }
+
+    #[test]
+    fn returned_reference_keeps_the_formal_origin_without_claiming_its_referent() {
+        let (prepared, root) = prepare(r#"
+*u8(*u8) inspect = fn(input) { input };
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared return");
+        let [incoming] = facts.incoming_loans.as_slice() else { panic!("one incoming port expected"); };
+        assert!(facts.sites.is_empty());
+        assert!(matches!(incoming.source, IncomingSource::Parameter { position: 0, .. }));
+        assert_eq!(returned_loan_candidates(&facts), BTreeMap::from([(0, vec![incoming.loan])]));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! re-resolve a place. All semantic reads participate in the caller's receipt.
 
 use super::{
-    CoreOperationId, ScalarReferenceMutability, SemanticAssignment, SemanticAssignmentSite, SemanticBindingInstall, SemanticConstant,
+    CoreOperationId, ScalarReferenceMutability, SemanticAssignment, SemanticAssignmentSite, SemanticBindingInstall, SemanticCaptureFact, SemanticConstant,
     SemanticExecutionAddress, SemanticFact,
     SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocation,
     SemanticInvocationTarget, SemanticLookup, SemanticMaterialization, SemanticNode,
@@ -14,6 +14,7 @@ use super::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum PlaceRoot {
     Storage(SemanticStorageFact),
+    Captured(SemanticCaptureFact),
     CheckedReference { value: SemanticNode, ty: SemanticType },
     RawPointer { value: SemanticNode, ty: SemanticType },
 }
@@ -107,7 +108,17 @@ pub(super) fn prepare_place(
                 })? else {
                     return Err(MissingPlaceFact::InvalidShape);
                 };
-                break PlaceRoot::Storage(storage);
+                break match storage {
+                    SemanticStorageFact::Capture { slot } => {
+                        let SemanticFact::Capture(capture) = read(session, SemanticQuery::Capture {
+                            root: root.clone(), slot,
+                        })? else {
+                            return Err(MissingPlaceFact::InvalidShape);
+                        };
+                        PlaceRoot::Captured(capture)
+                    }
+                    storage => PlaceRoot::Storage(storage),
+                };
             }
             SemanticOperation::IndirectPlace { .. } => {
                 let value @ SemanticNode::Expression(pointer) = child(
