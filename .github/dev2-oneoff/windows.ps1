@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Expected GitHub-hosted Windows x64' }
-$exact = '25db31fe47ac23b97e5760c06e2dad08e3e25b7d'
+$exact = '9eb5aaf6168ffd8e5bd059cda3e4227010fae4c3'
 Set-Location (Join-Path $env:GITHUB_WORKSPACE 'exact')
 Write-Host "BEGIN $Phase source=$exact on GitHub-hosted Windows x64"
 if ((git rev-parse HEAD) -cne $exact -or (git status --porcelain --untracked-files=all)) { throw 'Git checkout differs from exact source' }
