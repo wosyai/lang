@@ -181,3 +181,62 @@ pub fn encode_derivation(
     let data = serde_json::to_vec(&Derivation { producer, subject: subject.clone(), value: canonical_value.to_vec() })?;
     Ok((Node::new(kind, data, dependencies)?, nodes))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wosy_compiler::{
+        derive_scalar_declarations_from_cst, prepare_scalar_project, ScalarPreparationInputs,
+        ScalarTargetLayout, SemanticBodyId, SemanticModuleId, SemanticRevision,
+    };
+    use wosy_syntax::{parse, SourceIdentity};
+
+    fn prepared(text: &str, rev: &str) -> (PreparedScalarProject, SemanticModuleId) {
+        let source = SourceIdentity::new("p".to_owned(), "main".to_owned(), "main.w".to_owned(), rev.to_owned());
+        let module = SemanticModuleId::from(&source);
+        let parse = parse(source.clone(), format!("%%start\n{text}\n%%end\n"), &[]);
+        assert!(parse.errors.is_empty());
+        let declarations = derive_scalar_declarations_from_cst(parse.canonical_cst());
+        let output = prepare_scalar_project(
+            vec![(declarations, Vec::new())], vec![source],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap();
+        (output, module)
+    }
+
+    #[test]
+    fn real_prepare_negative_lookup_is_invalidated_by_new_declaration() {
+        let (first, module) = prepared("u8 value = 7;", "first");
+        let (after, _) = prepared("u8 value = 7; u8 added = 8;", "after");
+        let key = SemanticQuery::ModuleMember { module, name: "added".to_owned() };
+        let mut session = first.semantic_queries();
+        assert_eq!(session.read(key), SemanticLookup::Absent);
+        let reads = capture(&session.finish(), |_| None).unwrap();
+        assert!(revalidate(&first, &reads, |_| None).unwrap());
+        assert!(!revalidate(&after, &reads, |_| None).unwrap());
+    }
+
+    #[test]
+    fn restored_source_bytes_do_not_authenticate_an_unproven_site() {
+        let (first, module) = prepared("i32() f = fn { 42 };", "same-bytes");
+        let (later, _) = prepared("i32() f = fn { 42 };", "same-bytes");
+        let id = SemanticBodyId { module, name: "f".to_owned() };
+        let SemanticLookup::Found(before) = first.semantic_ordinary_body(&id).result
+            else { panic!("missing function") };
+        let SemanticLookup::Found(after) = later.semantic_ordinary_body(&id).result
+            else { panic!("missing function") };
+        let occurrence = before.occurrences().next().unwrap();
+        let template = before.template.clone().unwrap();
+        let before_lineage = before.snapshot(SemanticRevision { lineage: "worktree".into(), event: 1 }, None);
+        let after_lineage = after.snapshot(SemanticRevision { lineage: "worktree".into(), event: 3 },
+            Some(&before_lineage));
+        let a = before_lineage.occurrence_id(occurrence.ordinal).unwrap();
+        let b = after_lineage.occurrence_id(occurrence.ordinal).unwrap();
+        assert_ne!(a, b);
+        let mut session = first.semantic_queries();
+        let key = SemanticQuery::Operation { root: template.into(), ordinal: occurrence.ordinal };
+        assert!(matches!(session.read(key), SemanticLookup::Found(_)));
+        let observations = capture(&session.finish(), |_| Some(a.clone())).unwrap();
+        assert!(!revalidate(&later, &observations, |_| Some(b)).unwrap());
+    }
+}
