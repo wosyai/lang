@@ -27,7 +27,7 @@ use std::{
 // Seed bytes are installed by Init only. These are exactly the stdlib subtree
 // of this reviewed public release input; Build never consumes the embedded copy.
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-const SEED_REVISION: &str = "fda843019e1fd4d25c041b38a98288f4a91d45c1";
+const SEED_REVISION: &str = "374f7e659a00b1aabdc0c8d069a568bffd83d8bb";
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 const SEED_ORIGIN: &str = "https://github.com/wosyai/lang.git";
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
