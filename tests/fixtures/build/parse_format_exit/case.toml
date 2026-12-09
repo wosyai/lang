@@ -58,3 +58,11 @@ exit = 0
 stdout = "expected/parse_float_roundtrip.stdout"
 stderr = "expected/empty"
 exact = true
+
+[[assert]]
+source = "project/src/parse_float_scale.w"
+command = ["wosy", "run", "app"]
+exit = 0
+stdout = "expected/parse_float_scale.stdout"
+stderr = "expected/empty"
+exact = true

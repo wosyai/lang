@@ -76,6 +76,15 @@ stdout = "expected/read_line_crlf.stdout"
 exact = true
 
 [[assert]]
+source = "project/src/read_line_crlf_large_limit.w"
+fd_read = [
+  { capacity = 1, bytes = [13], errno = 0 },
+  { capacity = 1, bytes = [10], errno = 0 },
+]
+stdout = "expected/read_line_crlf_large_limit.stdout"
+exact = true
+
+[[assert]]
 source = "project/src/read_line_cr_x.w"
 fd_read = [
   { capacity = 1, bytes = [13], errno = 0 },
