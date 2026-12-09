@@ -2605,6 +2605,7 @@ pub struct ScalarValidation {
 
 pub struct ScalarSourceDeclarations {
     source: SourceIdentity,
+    proofs: Vec<ProofDeclaration>,
     items: Vec<ScalarItem>,
     structs: Vec<ScalarStruct>,
     enums: Vec<ScalarEnum>,
@@ -2682,6 +2683,7 @@ pub fn derive_scalar_declarations_from_cst(
         return ScalarSourceDeclarations {
             source: canonical.source.clone(),
             items,
+            proofs: Vec::new(),
             structs: Vec::new(),
             enums: Vec::new(),
             diagnostics,
@@ -2701,12 +2703,14 @@ pub fn derive_scalar_declarations_from_cst(
     let enums = enum_prefix.into_iter().chain(enum_descendants).enumerate()
         .map(|(index, node)| derive_enum(node, ScalarEnumId { source: canonical.source.clone(), index }))
         .collect();
+    let mut proofs = Vec::new();
     let mut generic_function = false;
     for node in source_root.children() {
         match node.kind() {
             SyntaxKind::NamespaceDecl => items.push(ScalarItem::Namespace(derive_namespace(&node))),
             SyntaxKind::ExternDecl => items.push(ScalarItem::Extern(derive_extern(&node))),
             SyntaxKind::BindingDecl => items.push(ScalarItem::Binding(derive_binding(&node))),
+            SyntaxKind::ProofDecl => proofs.push(proof::lower_declaration(&canonical.source, &node)),
             SyntaxKind::FunctionDecl if !generic_function => {
                 items.push(ScalarItem::Function(derive_function(&node)))
             }
@@ -2722,6 +2726,7 @@ pub fn derive_scalar_declarations_from_cst(
                     .any(|item| item.kind() == SyntaxKind::GenericFunctionDecl);
                 for item in item_children {
                     match item.kind() {
+                        SyntaxKind::ProofDecl => proofs.push(proof::lower_declaration(&canonical.source, &item)),
                         SyntaxKind::NamespaceDecl => {
                             items.push(ScalarItem::Namespace(derive_namespace(&item)))
                         }
@@ -2756,6 +2761,7 @@ pub fn derive_scalar_declarations_from_cst(
     ScalarSourceDeclarations {
         source: canonical.source.clone(),
         items,
+        proofs,
         structs,
         enums,
         diagnostics,
@@ -2780,6 +2786,7 @@ fn typecheck_scalar_program_with_occurrences(
         structs,
         enums,
         mut diagnostics,
+        ..
     } = declarations;
     let mut program = ScalarProgram {
         source,
@@ -3572,6 +3579,7 @@ pub fn prepare_scalar_project(
     inputs: ScalarPreparationInputs,
 ) -> Result<PreparedScalarProject, ScalarProjectPreparationRejection> {
     let mut modules = Vec::with_capacity(declarations.len());
+    let mut proofs = Vec::new();
     let mut diagnostics = Vec::new();
     for (declarations, namespace_bindings) in declarations {
         let ScalarSourceDeclarations {
@@ -3580,7 +3588,9 @@ pub fn prepare_scalar_project(
             structs,
             enums,
             diagnostics: extraction_diagnostics,
+            proofs: module_proofs,
         } = declarations;
+        proofs.extend(module_proofs);
         let mut module = ScalarModule::new(source, items, namespace_bindings);
         module.structs = structs;
         module.enums = enums;
@@ -3598,7 +3608,7 @@ pub fn prepare_scalar_project(
             },
         ));
     }
-    PreparedScalarProject::new(project)
+    PreparedScalarProject::with_proof_declarations(project, proofs)
 }
 
 pub fn validate_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
@@ -4293,6 +4303,8 @@ mod reference;
 pub(crate) use reference::PreparedCaptureCell;
 mod static_calls;
 mod semantic;
+mod proof;
+pub use proof::{ProofDeclaration, ProofForBinding, ProofFormattedNode, ProofQuantifier};
 pub use semantic::{
     SemanticAssignment, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId, SemanticBodyRead, SemanticBodySnapshot, SemanticCapture, SemanticCaptureFact, SemanticClosure, SemanticClosureIdentity, SemanticClosureSite, SemanticClosureSnapshot, SemanticConstant, SemanticControl, SemanticEffect, SemanticExecutionAddress, SemanticLexicalRoot, SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind, SemanticVariant, SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticInitializationSnapshot, SemanticExternLink, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget, SemanticLocalSlot, SemanticLookup, SemanticStorage, SemanticStorageFact, SemanticStorageIdentity, SemanticFact, SemanticQuerySession, SemanticReads, SemanticModuleId,
     SemanticOccurrence, SemanticOccurrenceId, SemanticOccurrenceRole, SemanticNode, SemanticOperand, SemanticOperandRole, SemanticOperation, SemanticPrimitive, SemanticProjection, SemanticQuery, SemanticRead, SemanticRevision, SemanticReceipt, SEMANTIC_QUERY_CONTRACT,

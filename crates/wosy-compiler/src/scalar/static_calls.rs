@@ -33,6 +33,7 @@ impl PreparedProgram {
                 structs: program.structs.clone(),
                 enums: program.enums.clone(),
                 diagnostics: Vec::new(),
+                proofs: Vec::new(),
             },
             program.target_layout,
         )
@@ -174,6 +175,7 @@ impl PreparedProgram {
 }
 
 pub struct PreparedScalarProject {
+    proof_declarations: Vec<ProofDeclaration>,
     semantic_modules: std::sync::OnceLock<semantic::SemanticModuleIndex>,
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
@@ -257,6 +259,13 @@ impl PreparedScalarProject {
     }
 
     pub(crate) fn new(project: ScalarProject) -> Result<Self, ScalarProjectPreparationRejection> {
+        Self::with_proof_declarations(project, Vec::new())
+    }
+
+    pub(super) fn with_proof_declarations(
+        project: ScalarProject,
+        proof_declarations: Vec<ProofDeclaration>,
+    ) -> Result<Self, ScalarProjectPreparationRejection> {
         let (validation, occurrence_typing) = typecheck_scalar_project_with_occurrences(project);
         if !validation.diagnostics.is_empty() {
             return Err(ScalarProjectPreparationRejection::extraction_or_typing(
@@ -281,7 +290,10 @@ impl PreparedScalarProject {
                 kind: ProjectPreparationRejectionKind::StaticLookup(calls),
             });
         }
-        Ok(Self { project, calls, semantic_modules: std::sync::OnceLock::new() })
+        Ok(Self {
+            project, calls, proof_declarations,
+            semantic_modules: std::sync::OnceLock::new(),
+        })
     }
 
     fn semantic_modules(&self) -> &semantic::SemanticModuleIndex {
@@ -340,6 +352,11 @@ impl PreparedScalarProject {
     /// nodes or running startup validation.
     pub fn semantic_initialization(&self, module: &SemanticModuleId) -> SemanticInitializationRead<'_> {
         self.semantic_modules().initialization(&self.project, &self.calls, module)
+    }
+
+    /// Check-only declarations retained separately from executable module items.
+    pub fn proof_declarations(&self) -> &[ProofDeclaration] {
+        &self.proof_declarations
     }
 
     pub fn project(&self) -> &ScalarProject {
