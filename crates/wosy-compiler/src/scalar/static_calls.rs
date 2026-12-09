@@ -285,6 +285,11 @@ impl PreparedScalarProject {
         Ok(Self { project, calls, semantic_modules })
     }
 
+    /// Start independent semantic reads scoped to exactly this snapshot.
+    pub fn semantic_queries(&self) -> SemanticQuerySession<'_> {
+        SemanticQuerySession::new(self)
+    }
+
     /// Observe one module member in the accepted Prepare snapshot, without
     /// running build validation or generating code.
     pub fn semantic_module_member(
@@ -302,6 +307,12 @@ impl PreparedScalarProject {
             query: SemanticQuery::OrdinaryBody(id.clone()),
             result: self.semantic_modules.body(&self.project, &self.calls, id),
         }
+    }
+
+    /// Obtain ordinary, generic, or overloaded callable templates without
+    /// instantiating, proving or generating an overload body.
+    pub fn semantic_templates(&self, id: &SemanticBodyId) -> SemanticTemplateRead<'_> {
+        self.semantic_modules.templates(&self.project, &self.calls, id)
     }
 
     /// Observe the prepared initialization region without binding LLVM

@@ -4294,9 +4294,9 @@ pub(crate) use reference::PreparedCaptureCell;
 mod static_calls;
 mod semantic;
 pub use semantic::{
-    SemanticAssignment, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId, SemanticBodyRead, SemanticBodySnapshot, SemanticConstant, SemanticControl, SemanticEffect, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticLookup, SemanticMemberReads, SemanticModuleId,
+    SemanticAssignment, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId, SemanticBodyRead, SemanticBodySnapshot, SemanticConstant, SemanticControl, SemanticEffect, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticLookup, SemanticFact, SemanticQuerySession, SemanticReads, SemanticModuleId,
     SemanticOccurrence, SemanticOccurrenceId, SemanticOccurrenceRole, SemanticNode, SemanticOperand, SemanticOperandRole, SemanticOperation, SemanticPrimitive, SemanticQuery, SemanticRead,
-    SemanticSymbolId, SemanticSymbolKind, SemanticType,
+    SemanticInstanceId, SemanticSymbolId, SemanticSymbolKind, SemanticTemplate, SemanticTemplateId, SemanticTemplateRead, SemanticType,
 };
 pub(crate) use reference::aggregate::{AggregateReservations, ClosedAggregates, ClosedBody, ClosedCall, ClosedInitializer, ClosedInitializerInput, ClosedInput, ClosedReturn};
 pub(crate) use static_calls::{BoundLexicalCallable, PreparedProgram};

@@ -7787,6 +7787,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) edges: HashMap<(OccurrenceParent, OccurrenceEdge), OccurrenceNode>,
     pub(super) checked_types: CheckedOccurrenceTypes,
     pub(super) constants: HashMap<OccurrenceOrdinal, SemanticConstant>,
+    pub(super) match_arms: HashMap<OccurrenceOrdinal, Vec<Option<u32>>>,
     callable_providers: HashMap<OccurrenceOrdinal, callable_provenance::CallableProvider>,
     pub(super) literal_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
     pub(super) value_fields: HashMap<OccurrenceOrdinal, ScalarStructFieldId>,
@@ -7819,6 +7820,7 @@ impl OccurrenceStructure {
             edges: HashMap::new(),
             checked_types: CheckedOccurrenceTypes::default(),
             constants: HashMap::new(),
+            match_arms: HashMap::new(),
             callable_providers: HashMap::new(),
             literal_fields: HashMap::new(),
             value_fields: HashMap::new(),
@@ -9230,6 +9232,7 @@ impl StructuralWalker<'_, '_> {
                 }
             }
             ScalarExpression::Match { scrutinee, arms, .. } => {
+                self.structure.match_arms.insert(ordinal, arms.iter().map(|arm| arm.tag).collect());
                 self.expression_at(scrutinee, names, types, parent, OccurrenceEdge::MatchScrutinee)?;
                 for (index, arm) in arms.iter().enumerate() {
                     let mut arm_names = names.clone();
