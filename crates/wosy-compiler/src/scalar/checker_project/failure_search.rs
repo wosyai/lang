@@ -13,6 +13,10 @@ pub(in super::super) enum PathStep {
     /// same branch and call each time another depth is selected.
     IndependentlyRankedPrefix { prefix:Rc<IndependentRankedPrefix>, depth:BigInt },
     RankedSourceEdge { guard:SourceSpan, backedge:SourceSpan, accepted:bool, depth:u128 },
+    // Exact repetitions of the same original branches and self-call,
+    // followed later by the matching number of ordinary returns.
+    RepeatedPureTail { decisions: Rc<Vec<PathStep>>, backedge: SourceSpan, depth: u128 },
+    RepeatedPureTailReturns { backedge: SourceSpan, depth: u128 },
     Namespace { binding: SourceSpan, target: SourceIdentity },
     Call(SourceSpan),
     Return(SourceSpan),

@@ -400,6 +400,54 @@ pub(super) struct BinaryOrdinaryPrefix {
     pub(super) applicability: BinaryProofApplicability,
 }
 
+// An exact progression can skip only while all earlier source decisions
+// remain unchanged. Stop on the first reachable where-domain entry or
+// the first step outside one of the current guard intervals, whichever
+// is earlier. This never uses a proof fact to justify an outside call.
+fn binary_prefix_translation_count(
+    ty: &ScalarType, ids: &[ReferenceBindingId], structure: &OccurrenceStructure,
+    args: &[BigInt], axis: usize, delta: &BigInt, guard_route: &[(OccurrenceOrdinal, bool)],
+    possible_proof_domain: Option<&[IntegerSet]>, work: &mut usize,
+) -> Result<u128, ProjectCheck> {
+    use num_bigint::Sign;
+    let (minimum, maximum) = integer_bounds(ty).ok_or(ProjectCheck::Unsupported)?;
+    let start = &args[axis];
+    let rising = delta.sign() == Sign::Plus;
+    let step = if rising { delta.clone() } else { -delta };
+    if step.sign() != Sign::Plus { return Err(ProjectCheck::Unsupported); }
+    let mut count = if rising { (&maximum - start) / &step } else { (start - &minimum) / &step };
+    let mut guarded = false;
+    for &(condition, taken) in guard_route {
+        charge(work, 3)?;
+        let Some(CheckerPredicate::Integer(guard)) = structure.checker_branches.get(&condition) else { continue; };
+        if guard.binding != ids[axis] { continue; }
+        if guard.ty != *ty { return Err(ProjectCheck::Unsupported); }
+        let relation = IntegerRelation::from_operator(&guard.operator).ok_or(ProjectCheck::Unsupported)?;
+        let domain = IntegerSet::from_type(ty).ok_or(ProjectCheck::Unsupported)?
+            .keep_relation(if taken { relation } else { relation.complement() }, &guard.bound);
+        let (low, high) = domain.intervals().find(|(low, high)| *low <= start && start <= *high)
+            .ok_or(ProjectCheck::Unsupported)?;
+        let available = if rising { (high - start) / &step } else { (start - low) / &step };
+        count = count.min(available + 1u8);
+        guarded = true;
+    }
+    if !guarded || count <= BigInt::from(1u8) { return Ok(1); }
+    if let Some(domain) = possible_proof_domain {
+        if domain.len() != args.len() { return Err(ProjectCheck::Unsupported); }
+        if domain.iter().zip(args).enumerate().all(|(i, (allowed, value))| i == axis || allowed.contains(value)) {
+            for (lo, hi) in domain[axis].intervals() {
+                charge(work, 3)?;
+                let distance = if rising { lo - start } else { start - hi };
+                let steps = if distance <= BigInt::from(0u8) { BigInt::from(1u8) }
+                    else { ((distance + &step - 1u8) / &step).max(BigInt::from(1u8)) };
+                let reached = start + delta * &steps;
+                if lo <= &reached && &reached <= hi { count = count.min(steps); }
+            }
+        }
+    }
+    u128::try_from(count).map_err(|_| ProjectCheck::Unsupported)
+}
+
 pub(super) fn binary_ordinary_prefix(
     body: &FunctionCallSites, target: PreparedCallable, source: &SourceIdentity,
     args: &[&BigInt], recipe: &BinaryRankedValue, work: &mut usize,
@@ -431,10 +479,12 @@ pub(super) fn binary_ordinary_prefix(
         let arguments=tuple.iter().collect::<Vec<_>>();
         if applicability.args.is_none() && recipe.admits(target,&arguments) {
             applicability.args=Some(tuple.clone());
-            applicability.suffix=pending.last().cloned();
+            applicability.suffix=pending.last().map(|(site, _): &(wosy_syntax::SourceSpan, u128)| site.clone());
             if let Some(value)=&recipe.value {break value.clone();}
         }
         if !seen.insert(tuple.clone()) { return Err(ProjectCheck::Unsupported); }
+        let frame_start = steps.len();
+        let mut guard_route = Vec::new();
         let mut block=structure.root;
         loop {
             charge(work,1)?;
@@ -451,6 +501,7 @@ pub(super) fn binary_ordinary_prefix(
                     }
                     _=>return Err(ProjectCheck::Unsupported),
                 };
+                guard_route.push((*condition, taken));
                 steps.push(failure_search::PathStep::Branch{condition:at(*condition)?,accepted:taken});
                 block=if taken{*then_block}else{*else_block};
                 continue;
@@ -469,6 +520,7 @@ pub(super) fn binary_ordinary_prefix(
                 || !matches!(signature.outputs.outputs.as_slice(),[returned] if returned.ty==result.ty)
             { return Err(ProjectCheck::Unsupported); }
             let mut next=Vec::new();
+            let mut translated = [false; 2];
             for (slot,ty) in signature.parameters.iter().enumerate() {
                 charge(work,1)?;
                 let OccurrenceNode::Expression(site)=structure.edges.get(&(
@@ -485,6 +537,7 @@ pub(super) fn binary_ordinary_prefix(
                         if !own_formal(*left) || [left,right].iter().any(|at| structure.checked_types.expressions.get(*at)!=Some(ty))
                         { return Err(ProjectCheck::Unsupported); }
                         let magnitude=literal(*right).ok_or(ProjectCheck::Unsupported)?;
+                        translated[slot] = true;
                         match op { BinaryOperator::Add=>&tuple[slot]+magnitude,
                             BinaryOperator::Subtract=>&tuple[slot]-magnitude, _=>return Err(ProjectCheck::Unsupported) }
                     };
@@ -492,13 +545,34 @@ pub(super) fn binary_ordinary_prefix(
                 next.push(value);
             }
             let site=at(output)?;
-            steps.push(failure_search::PathStep::Call(site.clone()));
-            pending.push(site);
+            let mut count = 1;
+            if let Some(moving) = tuple.iter().zip(&next).position(|(old, new)| old != new) {
+                let other = 1 - moving;
+                if translated[moving] && next[other] == tuple[other] && !guard_route.is_empty() {
+                    let delta = &next[moving] - &tuple[moving];
+                    count = binary_prefix_translation_count(&signature.parameters[moving], ids, structure,
+                        &tuple, moving, &delta, &guard_route,
+                        applicability.args.is_none().then_some(recipe.domain.as_slice()), work)?;
+                    if count > 1 { next[moving] = &tuple[moving] + delta * BigInt::from(count); }
+                }
+            }
+            if count > 1 {
+                let decisions = Rc::new(steps.split_off(frame_start));
+                steps.push(failure_search::PathStep::RepeatedPureTail {
+                    decisions, backedge: site.clone(), depth: count,
+                });
+            } else {
+                steps.push(failure_search::PathStep::Call(site.clone()));
+            }
+            pending.push((site, count));
             tuple=next;
             break;
         }
     };
-    for site in pending.into_iter().rev() { steps.push(failure_search::PathStep::Return(site)); }
+    for (site, count) in pending.into_iter().rev() {
+        steps.push(if count == 1 { failure_search::PathStep::Return(site) }
+            else { failure_search::PathStep::RepeatedPureTailReturns { backedge: site, depth: count } });
+    }
     Ok(BinaryOrdinaryPrefix{value,steps,applicability})
 }
 
