@@ -323,6 +323,7 @@ pub(super) struct ScalarInferenceBuilder<'a> {
     float_literal_shapes: HashMap<*const ScalarExpression, bool>,
     in_module_initialization: bool,
     lexical_callable: Option<ByteSpan>,
+    private_runtime_read_formal: Option<String>,
     private_runtime_write_formal: Option<String>,
     nominate_local_runtime_write: bool,
     nominate_private_mutable_projection: bool,
@@ -344,6 +345,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
             float_literal_shapes: HashMap::new(),
             in_module_initialization: false,
             lexical_callable: None,
+            private_runtime_read_formal: None,
             private_runtime_write_formal: None,
             nominate_local_runtime_write: false,
             nominate_private_mutable_projection: false,
@@ -851,6 +853,18 @@ impl<'a> ScalarInferenceBuilder<'a> {
             && matches!(item, ScalarItem::Function(function) if function.overload_arms.is_empty()
                 && !function.generic_parameters.is_empty() && !function.body.unsafe_context
                 && super::typecheck::is_module_private_name(&function.name));
+        self.private_runtime_read_formal = match item {
+            ScalarItem::Function(function) if !self.suppress_checked_occurrences
+                && !function.body.unsafe_context && function.overload_arms.is_empty()
+                && function.generic_parameters.is_empty()
+                && super::typecheck::is_module_private_name(&function.name)
+                && matches!(&function.signature, ScalarType::Callable { parameters, outputs }
+                    if super::private_runtime_read_signature(parameters, &outputs.outputs)) =>
+            {
+                function.parameters.first().cloned()
+            }
+            _ => None,
+        };
         self.private_runtime_write_formal = match item {
             ScalarItem::Function(function) if !self.suppress_checked_occurrences && function.overload_arms.is_empty()
                 && ((function.generic_parameters.is_empty() && super::typecheck::is_module_private_name(&function.name))
@@ -868,6 +882,22 @@ impl<'a> ScalarInferenceBuilder<'a> {
             }
             _ => None,
         };
+    }
+
+    // This only admits a candidate to typed preparation. The reference analysis
+    // must still pair the exact formal with its originating extent, and lowering
+    // must require that receipt and emit the ordinary checked access.
+    pub(super) fn nominate_private_runtime_shared_read(
+        &mut self, base: &ScalarPlace, index_type: &ScalarType,
+    ) -> bool {
+        let eligible = !self.suppress_checked_occurrences && *index_type == ScalarType::U64
+            && matches!((self.private_runtime_read_formal.as_deref(), base),
+                (Some(formal), ScalarPlace::Dereference { pointer, raw_explicit: false, .. })
+                    if matches!(pointer.as_ref(), ScalarExpression::Name { name, .. } if name == formal));
+        if eligible {
+            self.occurrences.needs_checked_access = true;
+        }
+        eligible
     }
 
     pub(super) fn allows_private_runtime_write_candidate(&self, base: &ScalarPlace) -> bool {

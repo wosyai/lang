@@ -4393,9 +4393,30 @@ fn store_runtime_allocation<'ctx, 'module>(
     // access/lifetime plan actually nominates the local direct/split layout.
     // In particular ordinary reassignment writes a descriptor, never a
     // descriptor into a pointer-only slot.
-    if !tracked_extent && !widened && !generated && !private_literal && relay_unwind.is_none() {
+    // A mutable whole owner transferred as a grouped argument must keep
+    // the complete descriptor on local reassignment. The grouped call packs
+    // its address and extent from that same value, and an indexed use still
+    // checks against the extent in the captured descriptor.
+    let grouped_mutable_descriptor = grouped_extent && mutable
+        && construction == RuntimeArrayConstructionKind::Ordinary
+        && projected_standard.is_none()
+        && state.aggregate.as_ref().is_some_and(|aggregate| !aggregate.plan().guarded_array_descriptor_leaf);
+    if (!tracked_extent || grouped_mutable_descriptor) && !widened && !generated
+        && !private_literal && relay_unwind.is_none()
+    {
         let destination = entry_storage_alloca(context, state, &receiver.ty, &receiver.name)?;
         state.builder.build_store(destination, receipt).map_err(builder_error)?;
+        if grouped_mutable_descriptor {
+            let live = entry_alloca(
+                state, context.bool_type().into(), &format!("{}_live", receiver.name),
+            )?;
+            state.builder.build_store(live, context.bool_type().const_int(1, false))
+                .map_err(builder_error)?;
+            // Whole-descriptor storage does not change the allocation identity
+            // or its canonical failure-arm receipt.
+            aggregate_transfer::record_failure_allocation(state, binding, &receiver.name, receipt, live)?;
+            state.runtime_array_live.insert(receiver.name.clone(), live);
+        }
         state.storage.insert(receiver.name.clone(), (destination, receiver.ty.clone()));
         state.runtime_array_owners.insert(receiver.name.clone(), true);
         state.runtime_array_allocations.insert(receiver.name.clone(), false);
@@ -5315,13 +5336,19 @@ fn emit_function<'ctx, 'module>(
             };
             let argument = if index == 0 && aggregate_plan.is_some_and(|plan| plan.borrowed_extent_observer.is_some() || plan.private_runtime_access_formal.is_some()) {
                 aggregate_transfer::extract_borrowed_extent_formal(context, &mut state, argument)?
-            } else if let Some(declaration) = array_descriptor_observer
-                .or_else(|| aggregate_plan.and_then(|plan| plan.grouped_owning_extent)).filter(|_| index == 0) {
+            } else if index == 0 && aggregate_plan.is_some_and(|plan| plan.grouped_owning_extent.is_some()) {
+                // These formals are moved and returned as whole owners. A split
+                // observer slot cannot serve their later descriptor loads.
+                if !argument.is_struct_value()
+                    || argument.into_struct_value().get_type() != runtime_array::descriptor_type(context)
+                { return Err("grouped owning formal lost its complete descriptor".into()); }
+                argument
+            } else if let Some(declaration) = array_descriptor_observer.filter(|_| index == 0) {
                 let (backing, extent) = aggregate_transfer::extract_observing_array_formal(
                     context, builder, argument,
                 )?;
                 let indexed = aggregate_plan.is_some_and(|plan|
-                    plan.array_descriptor_index_observer || plan.grouped_owning_extent.is_some());
+                    plan.array_descriptor_index_observer);
                 state.local_runtime_extents.insert(slot, (declaration, LocalRuntimeExtent::OwningFormal(extent), indexed));
                 backing
             } else {
@@ -5899,13 +5926,19 @@ fn emit_project_function<'ctx, 'module>(
             };
             let argument = if index == 0 && aggregate_plan.is_some_and(|plan| plan.borrowed_extent_observer.is_some() || plan.private_runtime_access_formal.is_some()) {
                 aggregate_transfer::extract_borrowed_extent_formal(context, &mut state, argument)?
-            } else if let Some(declaration) = array_descriptor_observer
-                .or_else(|| aggregate_plan.and_then(|plan| plan.grouped_owning_extent)).filter(|_| index == 0) {
+            } else if index == 0 && aggregate_plan.is_some_and(|plan| plan.grouped_owning_extent.is_some()) {
+                // These formals are moved and returned as whole owners. A split
+                // observer slot cannot serve their later descriptor loads.
+                if !argument.is_struct_value()
+                    || argument.into_struct_value().get_type() != runtime_array::descriptor_type(context)
+                { return Err("grouped owning formal lost its complete descriptor".into()); }
+                argument
+            } else if let Some(declaration) = array_descriptor_observer.filter(|_| index == 0) {
                 let (backing, extent) = aggregate_transfer::extract_observing_array_formal(
                     context, builder, argument,
                 )?;
                 let indexed = aggregate_plan.is_some_and(|plan|
-                    plan.array_descriptor_index_observer || plan.grouped_owning_extent.is_some());
+                    plan.array_descriptor_index_observer);
                 state.local_runtime_extents.insert(slot, (declaration, LocalRuntimeExtent::OwningFormal(extent), indexed));
                 backing
             } else {

@@ -637,6 +637,30 @@ pub(super) fn place_pointer<'ctx, 'module>(
             } else {
                 (place_pointer(context, state, base, project)?, None)
             };
+            // A sealed owning formal stores its component backing in a slot.
+            // Load that backing before pairing it with the original extent. The
+            // extent capture below still checks the exact declaration and load.
+            let base_pointer = if guarded_extent.is_none() && formal_pair.is_none() {
+                match base.as_ref() {
+                    crate::ScalarPlace::Name { name, .. }
+                        if state.runtime_array_allocations.get(name) == Some(&false)
+                            && state.storage.get(name).is_some_and(|(slot, ty)|
+                                *slot == base_pointer && ty == &base_type
+                                    && matches!(ty, ScalarType::RuntimeArray { .. }))
+                            && state.local_runtime_extents.get(&base_pointer).is_some_and(
+                                |(declaration, extent, checked)| *checked
+                                    && matches!(extent, LocalRuntimeExtent::OwningFormal(_))
+                                    && state.body_call_nodes.and_then(|nodes|
+                                        nodes.lexical_place_declaration(base)) == Some(*declaration)) =>
+                    {
+                        state.builder.build_load(
+                            context.ptr_type(inkwell::AddressSpace::default()),
+                            base_pointer, "indexed_formal_backing",
+                        ).map_err(builder_error)?.into_pointer_value()
+                    }
+                    _ => base_pointer,
+                }
+            } else { base_pointer };
             let fallback = guarded_extent.map(|_| (
                 "guarded_index_out_of_bounds", "guarded_index_panic", "guarded_index_continue",
             ));

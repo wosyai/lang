@@ -1611,18 +1611,23 @@ fn emit_prepared_call<'ctx, 'module>(
         if state.body_call_nodes.and_then(|nodes| nodes.lexical_expression_declaration(argument)) != Some(declaration) {
             return Err("grouped owning extent changed its lexical owner".into());
         }
-        let [EmitValue::Basic(BasicValueEnum::PointerValue(backing)), tail @ ..] = values.as_slice() else {
+        let [EmitValue::Basic(owner), tail @ ..] = values.as_slice() else {
             return Err("grouped owning extent lost its backing argument".into());
         };
-        let extent = memory::capture_grouped_owning_extent(context, state, name, declaration, *backing)?
-            .ok_or("grouped owning call lacks an authenticated array extent")?;
-        let pair = context.struct_type(&[context.ptr_type(AddressSpace::default()).into(),
-            context.i64_type().into()], false);
-        let value = state.builder.build_insert_value(pair.get_undef(), *backing, 0, "grouped_array_backing")
-            .map_err(builder_error)?.into_struct_value();
-        let value = state.builder.build_insert_value(value, extent, 1, "grouped_array_argument")
-            .map_err(builder_error)?;
-        let mut args = vec![BasicMetadataValueEnum::from(value.into_struct_value())];
+        let descriptor_type = runtime_array::descriptor_type(context);
+        let descriptor = match *owner {
+            BasicValueEnum::PointerValue(backing) => {
+                let extent = memory::capture_grouped_owning_extent(context, state, name, declaration, backing)?
+                    .ok_or("grouped owning call lacks an authenticated array extent")?;
+                runtime_array::descriptor(context, state.builder, backing, extent)?
+            }
+            BasicValueEnum::StructValue(row)
+                if row.get_type() == descriptor_type
+                    && state.storage.get(name).is_some_and(|(_, ty)|
+                        matches!(ty, ScalarType::RuntimeArray { .. })) => row,
+            _ => return Err("grouped owning extent lost its authenticated argument representation".into()),
+        };
+        let mut args = vec![BasicMetadataValueEnum::from(descriptor)];
         for value in tail {
             let EmitValue::Basic(value) = value else {
                 return Err("grouped owning transfer lost a scalar input lane".into());
@@ -1634,7 +1639,7 @@ fn emit_prepared_call<'ctx, 'module>(
             return Err("missing grouped owning transfer output signature".into());
         };
         if function.get_linkage() != Linkage::Internal || function.count_params() as usize != args.len()
-            || function.get_type().get_param_types().first() != Some(&pair.into())
+            || function.get_type().get_param_types().first() != Some(&descriptor_type.into())
         {
             return Err("grouped owning transfer changed its private formal ABI".into());
         }

@@ -195,7 +195,7 @@ pub(super) fn run_with_checkpoint<Scalar: ScalarCatalogEvidence>(
         mixed_context_after_scalar: None,
         active, directives, diagnostics: scalar.actual, contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), pointer_effect_diagnostic: None,
         aggregate_diagnostics, symbolic_diagnostic: scalar.symbolic,
-        additional_symbolic_diagnostics: scalar.additional, symbolic_step_diagnostics, entry_evidence,
+        additional_symbolic_diagnostics: scalar.additional, actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics, entry_evidence,
     })
 }
 
@@ -209,25 +209,35 @@ pub(super) fn run_capped_typed(
 ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ProjectCheck> {
     if let Some(arrays) = arrays {
         let evidence = WithArrays { scalar, array: array_quantifier::Evidence::new(arrays)? };
-        run_capped_typed_walk(owner, scope, cap, evidence, plans, Some(arrays), |actual, (scalar, array)| {
+        run_capped_typed_walk(owner, scope, cap, false, evidence, plans, Some(arrays), |actual, (scalar, array)| {
             Ok((actual.scalar.into_diagnostics(scalar), actual.array.into_diagnostics(scope, array)?))
         })
     } else {
-        run_capped_typed_walk(owner, scope, cap, scalar, plans, None, |actual, scalar| {
+        run_capped_typed_walk(owner, scope, cap, false, scalar, plans, None, |actual, scalar| {
             Ok((actual.into_diagnostics(scalar), Vec::new()))
         })
     }
 }
 
+pub(super) fn run_uncapped_typed_named_identities(
+    owner:&PreparedProofModule, scope:ScalarCheckerScope, scalar:NamedOrderedEvidence<'_>,
+) -> Result<MainFlowProofReceipt,ProjectCheck> {
+    let (report,completion)=run_capped_typed_walk(owner,scope,None,true,scalar,&[],None,|actual,symbolic|
+        Ok((actual.into_diagnostics(symbolic),Vec::new())))?;
+    if completion!=StartupAuthoredCompletion::Exhausted {return Err(ProjectCheck::Unsupported);}
+    Ok(report)
+}
+
 fn run_capped_typed_walk<E: OrderedRunEvidence>(
     owner: &PreparedProofModule, scope: ScalarCheckerScope, cap: Option<std::num::NonZeroUsize>,
-    evidence: E, plans: &[PlannedModuleProof<'_>], arrays: Option<&array_quantifier::Cohort<'_>>,
+    all_authored: bool, evidence: E, plans: &[PlannedModuleProof<'_>], arrays: Option<&array_quantifier::Cohort<'_>>,
     finish: impl FnOnce(E, E::SymbolicReport) -> Result<(ScalarDiagnostics, Vec<AggregateProofDiagnostic>), ProjectCheck>,
 ) -> Result<(MainFlowProofReceipt, StartupAuthoredCompletion), ProjectCheck> {
     let (project,calls)=owner.prepared.parts();
     let (root,ordinals)=package_startup_order(project,&project.modules)?;
     let mut trace=match cap {
         Some(cap)=>failure_search::StartUpSearch::with_named_boundary_coverage(root,cap),
+        None if all_authored=>failure_search::StartUpSearch::all_authored(root),
         None=>failure_search::StartUpSearch::formal_only(root),
     };
     trace.proof_free_scalar_initializers=true;
@@ -289,7 +299,9 @@ fn run_capped_typed_walk<E: OrderedRunEvidence>(
         proof.complete()?;
         E::finish_symbolic(proof)
     } else { E::SymbolicReport::default() };
-    if cap.map_or(0,std::num::NonZeroUsize::get).checked_sub(trace.remaining())!=Some(effects.records.len()) {
+    let selected=if trace.is_unbounded(){Some(trace.selected_count())}
+        else {cap.map_or(0,std::num::NonZeroUsize::get).checked_sub(trace.remaining())};
+    if selected!=Some(effects.records.len()) {
         return Err(ProjectCheck::Unsupported);
     }
     effects.finalize_selected_outputs(false)?;
@@ -299,6 +311,6 @@ fn run_capped_typed_walk<E: OrderedRunEvidence>(
         diagnostics:scalar.actual, contextual_diagnostic:None,
         additional_contextual_diagnostics:Vec::new(), pointer_effect_diagnostic:None,
         aggregate_diagnostics, symbolic_diagnostic:scalar.symbolic,
-        additional_symbolic_diagnostics:scalar.additional, symbolic_step_diagnostics:effects.symbolic_step_diagnostics, entry_evidence:None,
+        additional_symbolic_diagnostics:scalar.additional, actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics:effects.symbolic_step_diagnostics, entry_evidence:None,
     },completion))
 }

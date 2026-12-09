@@ -7990,6 +7990,12 @@ fn projected_path_type_in_module(
                 diagnostics,
             );
             match base_type {
+                ScalarType::RuntimeArray { element, .. }
+                    if !access.writable && !access.unsafe_context
+                        && inference.nominate_private_runtime_shared_read(base, &index_type) =>
+                {
+                    *element
+                }
                 ScalarType::RuntimeArray { ref element, .. } if matches!(base.as_ref(), ScalarPlace::Dereference { .. })
                     && !inference.allows_private_runtime_write_candidate(base.as_ref())
                     && !inference.nominates_local_runtime_write(base, index, &index_type, element,

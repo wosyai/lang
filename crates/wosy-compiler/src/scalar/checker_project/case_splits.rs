@@ -10,9 +10,15 @@ pub(super) struct CaseShows<'a> {
 
 enum Step<'a> {
     Show(ByteSpan, Claim<'a>),
-    Use { declaration: u32, equality: &'a BigInt },
+    Use { declaration: u32, equality: &'a BigInt, span: ByteSpan },
     Split(Condition, Vec<Step<'a>>, Vec<Step<'a>>),
     Match(Vec<(IntegerSet, Vec<Step<'a>>)>),
+}
+
+pub(super) enum Citation<P> {
+    Established,
+    FailedPeer,
+    Outside(P),
 }
 
 pub(super) enum Verdict<F> {
@@ -188,7 +194,7 @@ impl<'a> CaseShows<'a> {
     pub(super) fn has_citations(&self) -> bool { self.has_citations }
 
     pub(super) fn check_actual(
-        &self, input: &BigInt, returned: &BigInt, cite: impl Fn(u32) -> Option<bool>,
+        &self, input: &BigInt, returned: &BigInt, cite: impl Fn(u32) -> Option<Citation<()>>,
     ) -> Option<Verdict<ByteSpan>> {
         let mut pending = vec![self.steps.as_slice()];
         while let Some(steps) = pending.pop() {
@@ -198,9 +204,11 @@ impl<'a> CaseShows<'a> {
                 Step::Show(span, claim) => {
                     if !claim.holds(input, returned)? { return Some(Verdict::Refuted(*span)); }
                 }
-                Step::Use { declaration, .. } => {
-                    if !cite(*declaration)? { return Some(Verdict::Blocked); }
-                }
+                Step::Use { declaration, span, .. } => match cite(*declaration)? {
+                    Citation::Established => {}
+                    Citation::FailedPeer => return Some(Verdict::Blocked),
+                    Citation::Outside(()) => return Some(Verdict::Refuted(*span)),
+                },
                 Step::Split(condition, yes, no) =>
                     pending.push(if condition.holds(input) { yes } else { no }),
                 Step::Match(arms) => {
@@ -214,7 +222,7 @@ impl<'a> CaseShows<'a> {
 
     pub(super) fn check_partitions<'body>(
         &self, producer: &'body FunctionCallSites, returned: &ActualCallResult, domain: &IntegerSet, work: &mut usize,
-        mut cite: impl FnMut(u32, &IntegerSet, &mut usize) -> Option<bool>,
+        mut cite: impl FnMut(u32, &IntegerSet, &mut usize) -> Option<Citation<BigInt>>,
     ) -> Option<Verdict<(SymbolicLiteralFailure<'body>, ByteSpan)>> {
         check_partitions(&self.steps, producer, returned, domain, work, &mut cite)
     }
@@ -592,7 +600,9 @@ fn compile<'a>(
                     return Err(ProjectCheck::Unsupported);
                 }
                 work.has_citations = true;
-                Step::Use { declaration: wosy_syntax::byte_span(peer.proof).start, equality }
+                let ScalarBlockItem::Expression(expression)=item else {return Err(ProjectCheck::Unsupported);};
+                Step::Use { declaration: wosy_syntax::byte_span(peer.proof).start, equality,
+                    span: super::super::typecheck::expression_span(expression) }
             }
             ScalarBlockItem::Expression(expression) => {
                 let claim = proof_show_expression(item, terminated)?;
@@ -630,7 +640,7 @@ fn compile<'a>(
 
 fn check_partitions<'body>(
     steps: &[Step<'_>], producer: &'body FunctionCallSites, returned: &ActualCallResult,
-    domain: &IntegerSet, work: &mut usize, cite: &mut impl FnMut(u32, &IntegerSet, &mut usize) -> Option<bool>,
+    domain: &IntegerSet, work: &mut usize, cite: &mut impl FnMut(u32, &IntegerSet, &mut usize) -> Option<Citation<BigInt>>,
 ) -> Option<Verdict<(SymbolicLiteralFailure<'body>, ByteSpan)>> {
     #[derive(Clone)]
     enum Domain<'a> {
@@ -673,9 +683,15 @@ fn check_partitions<'body>(
                             return Some(Verdict::Refuted((failure, *span)));
                         }
                     }
-                    Step::Use { declaration, .. } => {
-                        if !cite(*declaration, domain.read(), work)? { return Some(Verdict::Blocked); }
-                    }
+                    Step::Use { declaration, span, .. } => match cite(*declaration, domain.read(), work)? {
+                        Citation::Established => {}
+                        Citation::FailedPeer => return Some(Verdict::Blocked),
+                        Citation::Outside(witness) => {
+                            if !domain.read().contains(&witness) {return None;}
+                            let failure=Claim::False.verify(producer,returned,&IntegerSet::singleton(&witness),work)??;
+                            return Some(Verdict::Refuted((failure,*span)));
+                        }
+                    },
                     Step::Match(arms) => pending.push(Frame::Match(arms, domain)),
                     Step::Split(Condition::Boolean(guard), yes, no) =>
                         pending.push(Frame::Steps(if *guard { yes } else { no }, domain)),

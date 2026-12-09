@@ -1068,7 +1068,7 @@ pub(super) fn definition_type<'ctx>(
         if args.len() != parameters.len() {
             return Err("unexpected grouped owning extent sidecar".into());
         }
-        args[0] = array_descriptor_type(context).into();
+        args[0] = runtime_array::descriptor_type(context).into();
         let returned = original.get_return_type().ok_or("missing grouped owning result lanes")?;
         return Ok(returned.fn_type(&args, false));
     }

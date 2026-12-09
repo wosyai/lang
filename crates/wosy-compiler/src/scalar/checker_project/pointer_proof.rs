@@ -210,7 +210,7 @@ impl Plan {
         Ok((MainFlowProofReceipt {
             mixed_context_after_scalar: None, active: true, directives: effects.records, diagnostics: Vec::new(),
             contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(), aggregate_diagnostics: Vec::new(),
-            symbolic_diagnostic: None, additional_symbolic_diagnostics: Vec::new(), symbolic_step_diagnostics: Vec::new(), entry_evidence: None,
+            symbolic_diagnostic: None, additional_symbolic_diagnostics: Vec::new(), actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics: Vec::new(), entry_evidence: None,
             pointer_effect_diagnostic: None,
         }, completion))
     }
@@ -223,7 +223,7 @@ impl Plan {
             mixed_context_after_scalar: None,
             active: run.active, directives: run.directives, diagnostics: Vec::new(), contextual_diagnostic: None, additional_contextual_diagnostics: Vec::new(),
             aggregate_diagnostics: Vec::new(), symbolic_diagnostic: None,
-            additional_symbolic_diagnostics: Vec::new(), symbolic_step_diagnostics: Vec::new(), entry_evidence: run.entry_evidence,
+            additional_symbolic_diagnostics: Vec::new(), actual_step_diagnostics: Vec::new(), symbolic_step_diagnostics: Vec::new(), entry_evidence: run.entry_evidence,
             pointer_effect_diagnostic: run.symbolic,
         })
     }
