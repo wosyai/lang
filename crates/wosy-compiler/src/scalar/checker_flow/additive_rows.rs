@@ -157,6 +157,28 @@ impl IntegerRow {
         append_additive_form(self,form,lo,hi)
     }
 
+    pub(super) fn append_rank_result_formula(
+        &mut self,terms:&[(super::projected_history_cursor::Atom,BigInt)],ty:&ScalarType,work:&mut usize,
+    )->Option<()> {
+        use super::projected_history_cursor::Atom;
+        if self.entry.is_some() || self.has_closed_radix() {return None;}
+        let mut form=AdditiveForm::constant(BigInt::default());
+        for (atom,coefficient) in terms {
+            let piece=match atom {
+                Atom::Axis(axis)=>self.additive_form(*axis)?,
+                Atom::Literal(value)=>AdditiveForm::constant(value.clone()),
+                Atom::Affine(axis,map)=>self.additive_form(*axis)?
+                    .scale(&BigInt::from(if map.reflected {-1} else {1}))
+                    .binary(AdditiveForm::constant(map.offset.clone()),false),
+            };
+            charge_call_work(work,1)?;
+            form=form.binary(piece.scale(coefficient),false);
+        }
+        let (min,max)=super::super::typecheck::integer_bounds(ty)?;
+        let (low,high)=checked_additive_bounds(self,&form,&min,&max,work)?;
+        append_additive_form(self,form,low,high)
+    }
+
     pub(super) fn append_symbolic_integer_tree(
         &mut self, tape:&ExactIntegerTree<'_>,work:&mut usize,
     )->Option<()> {

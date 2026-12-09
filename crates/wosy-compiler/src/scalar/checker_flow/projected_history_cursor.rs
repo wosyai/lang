@@ -553,7 +553,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                             let called=tracker.boundary(span,false);
                             let returned=tracker.boundary(span,true);
                             tracker.charge(lanes.len().checked_mul(2)?)?;
-                            for (mut typed_lane,result) in lanes {
+                            'typed_lanes: for (mut typed_lane,result) in lanes {
                                 // Two formals can denote the same actual. A
                                 // split on either formal restricts that one
                                 // actual, including every occurrence of it.
@@ -565,7 +565,7 @@ pub(in super::super) fn drive_finite_history<'p>(
                                         let common=match typed_lane[left].intersection(&typed_lane[right]) {
                                             IntegerIntersection::Changed(set)=>Rc::new(set),
                                             IntegerIntersection::Unchanged=>Rc::clone(&typed_lane[left]),
-                                            IntegerIntersection::Empty=>return None,
+                                            IntegerIntersection::Empty=>continue 'typed_lanes,
                                         };
                                         typed_lane[left]=Rc::clone(&common);
                                         typed_lane[right]=common;
@@ -574,13 +574,29 @@ pub(in super::super) fn drive_finite_history<'p>(
                                 let mut base=row.clone();
                                 tracker.append(&mut base,called);
                                 tracker.append(&mut base,CallableHistoryStep::UnresolvedRankedReturn(history_id));
-                                let value=match result {
-                                    ProjectedOutput::Literal(value)=>GroupResultOrigin::Literal(value),
-                                    ProjectedOutput::Formal(slot)=>GroupResultOrigin::Parameter(slot),
+                                let (values,formula)=match result {
+                                    ProjectedOutput::Literal(value)=>(vec![GroupResultOrigin::Literal(value)],None),
+                                    ProjectedOutput::Formal(slot)=>(vec![GroupResultOrigin::Parameter(slot)],None),
+                                    ProjectedOutput::Additive(terms)=>(Vec::new(),Some(terms.into_iter()
+                                        .map(|(at,coefficient)|Some((operands.get(at)?.clone(),coefficient)))
+                                        .collect::<Option<Vec<_>>>()?)),
                                 };
-                                let lane=GroupedReturnLane {entry:typed_lane,orders:orders.clone(),values:vec![value],history:base.callable_history};
-                                let mut resumed=apply_grouped_lane(&base,&operands,None,1,output_axis,lane,&mut fuel)?;
-                                for row in &mut resumed.0 {tracker.append(row,returned);}
+                                let count=values.len();
+                                let lane=GroupedReturnLane {entry:typed_lane,orders:orders.clone(),values,history:base.callable_history};
+                                let mut resumed=apply_grouped_lane(&base,&operands,None,count,output_axis,lane,&mut fuel)?;
+                                for row in &mut resumed.0 {
+                                    if let Some(formula)=&formula {row.append_rank_result_formula(formula,ty,&mut fuel)?;}
+                                    tracker.append(row,returned);
+                                }
+                                if formula.is_some() {
+                                    // A verified affine result is another original typed
+                                    // coordinate in this frame, not an independent range.
+                                    roots.allow_ordinary_integer_locals = true;
+                                    roots.allow_extended_scalar_locals = true;
+                                    roots.closed_additive_guards = true;
+                                    roots.ordinary_local_work.get_or_insert(0);
+                                    roots.ordinary_comparison_work.get_or_insert(0);
+                                }
                                 output.append(&mut resumed.0);
                             }
                         }

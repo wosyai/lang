@@ -19,7 +19,9 @@ struct Stage {
     zero_required:bool,
 }
 
-pub(in crate::scalar) enum ProjectedOutput { Literal(BigInt), Formal(usize) }
+pub(in crate::scalar) enum ProjectedOutput {
+    Literal(BigInt), Formal(usize), Additive(Vec<(usize,BigInt)>),
+}
 pub(in crate::scalar) struct Plan {
     stages:Vec<Stage>,
     base:Base,
@@ -176,9 +178,9 @@ impl Plan {
         Some((depths,output))
     }
 
-    // This projection is exact when a returned formal has not changed.
-    // For every changed but unobserved scalar, evaluate an enclosure of its
-    // entire reached range, not just the net final value.
+    // Seal the complete typed arithmetic envelope before projecting a
+    // returned formal. An exact final formula alone cannot certify that
+    // every intermediate written value stays inside its original type.
     pub(in crate::scalar) fn projected_output(
         &self,body:&FunctionCallSites,domains:&[Rc<IntegerSet>],work:&mut usize,
     ) -> Option<Vec<(Vec<Rc<IntegerSet>>,ProjectedOutput)>> {
@@ -211,8 +213,37 @@ impl Plan {
             Base::Constant(value) => return Some(vec![(domains.to_vec(),ProjectedOutput::Literal(value.clone()))]),
             Base::Forward(slot) => *slot,
         };
-        if self.stages.iter().any(|stage|stage.increments.iter().any(|(changed,_)|*changed==slot)) {
-            return None; // Keep the exact affine **result** relation for its own transfer.
+        let deltas=self.stages.iter().filter_map(|stage|stage.increments.iter()
+            .find(|(changed,delta)|*changed==slot && delta.bits()!=0)
+            .map(|(_,delta)|(stage.counter,delta))).collect::<Vec<_>>();
+        if !deltas.is_empty() {
+            // Each sign lane yields a linear result over the original
+            // coordinates. The intermediate checked step envelope above
+            // is still necessary; the formula is not runtime arithmetic.
+            use super::super::symbolic_integer::IntegerIntersection;
+            let mut working=vec![(domains.to_vec(),vec![(slot,BigInt::from(1u8))])];
+            for (counter,delta) in deltas {
+                let (low,high)=original.get(counter)?;
+                let mut next=Vec::new();
+                for (mut inputs,mut terms) in working {
+                    super::super::checker_flow::charge_call_work(work,1)?;
+                    if high<=&zero {next.push((inputs,terms));continue;}
+                    if low>=&zero {terms.push((counter,delta.clone()));next.push((inputs,terms));continue;}
+                    let IntegerIntersection::Changed(positive)=inputs[counter].intersection(
+                        &IntegerSet::closed_interval(BigInt::from(1u8),high.clone())?) else {return None;};
+                    let IntegerIntersection::Changed(nonpositive)=inputs[counter].intersection(
+                        &IntegerSet::closed_interval(low.clone(),zero.clone())?) else {return None;};
+                    let mut other=inputs.clone();
+                    other[counter]=Rc::new(positive);
+                    let mut other_terms=terms.clone();
+                    other_terms.push((counter,delta.clone()));
+                    inputs[counter]=Rc::new(nonpositive);
+                    next.push((inputs,terms));
+                    next.push((other,other_terms));
+                }
+                working=next;
+            }
+            return Some(working.into_iter().map(|(inputs,terms)|(inputs,ProjectedOutput::Additive(terms))).collect());
         }
         if !self.stages.iter().any(|stage|stage.counter==slot) {
             return Some(vec![(domains.to_vec(),ProjectedOutput::Formal(slot))]);
