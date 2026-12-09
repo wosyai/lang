@@ -3,7 +3,7 @@
 
 use crate::graph::{Edge, EdgeKind, Error, Node, NodeKind};
 use serde::{Deserialize, Serialize};
-use wosy_compiler::scalar::{
+use wosy_compiler::{
     PreparedScalarProject, SemanticInstanceId, SemanticLookup, SemanticOccurrenceId, SemanticQuery,
     SemanticReads, SemanticReceipt, SemanticTemplateId, SEMANTIC_QUERY_CONTRACT,
 };

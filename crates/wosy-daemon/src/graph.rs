@@ -7,6 +7,8 @@ use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 use surrealkv::{Durability, LSMIterator, Mode, Transaction, Tree, TreeBuilder};
 
 mod retention;
+mod jobs;
+pub use jobs::{JobClaim, JobId, JobPhase, JobPriority, JobRequest, JobStatus};
 pub use retention::{BlobId, CasStore, LeaseId, Retainer};
 
 const FORMAT: u32 = 1;
@@ -208,6 +210,18 @@ impl GraphStore {
         let order = closed_batch(id, &batch)?;
         loop {
             let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
+            for (role, child) in &snapshot.roots {
+                let actual = match batch.get(child) {
+                    Some((node, _)) => node.kind,
+                    None => {
+                        tx.get_for_update(key(NODE, *child))?.ok_or(Error::Missing(*child))?;
+                        load(&tx, *child)?.kind
+                    }
+                };
+                if !root_matches(*role, actual) {
+                    return Err(Error::Invalid("snapshot root role disagrees with node type"));
+                }
+            }
             for node_id in &order {
                 let (node, bytes) = &batch[node_id];
                 for edge in &node.edges {
@@ -263,6 +277,19 @@ impl GraphRead {
             node = load(&self.tx, edge.to)?;
         }
         Ok(Some(node))
+    }
+}
+
+fn root_matches(role: RootKind, kind: NodeKind) -> bool {
+    match role {
+        RootKind::ProjectConfig => kind == NodeKind::ProjectConfig,
+        RootKind::ExecutableSource => kind == NodeKind::SourceTree,
+        RootKind::Annotations => kind == NodeKind::AnnotationTree,
+        RootKind::Dependencies => kind == NodeKind::Dependency,
+        RootKind::Comptime => kind == NodeKind::Comptime,
+        RootKind::Preparation => kind == NodeKind::Lowered,
+        RootKind::Build => kind == NodeKind::Build,
+        RootKind::Check => kind == NodeKind::Check,
     }
 }
 
