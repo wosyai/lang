@@ -1,1 +1,197 @@
+//! Versioned client/daemon message boundary for incremental compilation.
+//! ASTs, compiler facts, partitioned IR and database handles are not inputs.
+#![forbid(unsafe_code)]
 
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::io::{self, Read, Write};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Wire identities are opaque. A daemon resolves them only in the supplied
+/// snapshot/workspace context, not as permission for global graph traversal.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct Identity(pub [u8; 32]);
+
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Envelope<T> {
+    pub version: u16,
+    pub request: u64,
+    pub body: T,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GitSource {
+    pub origin: String,
+    pub revision: String,
+    pub tree: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum StructuralElement {
+    Token { kind: u16, text: String },
+    Node { kind: u16, children: Vec<Identity> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CstAddition {
+    pub id: Identity,
+    pub element: StructuralElement,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CstDelta {
+    pub package: Identity,
+    pub path: String,
+    pub previous_file: Option<Identity>,
+    /// None removes the file; Some names its new lowered CST root.
+    pub file: Option<Identity>,
+    pub annotations: Option<Identity>,
+    pub additions: Vec<CstAddition>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceRevision {
+    /// Revision event is not the hash of file bytes; A→B→A are three events.
+    pub event: Identity,
+    pub executable_inputs: Identity,
+    pub git: Option<GitSource>,
+    pub project_config: Identity,
+    pub dependencies: Identity,
+    pub grammar: Identity,
+    pub lowering: Identity,
+    pub profile: Identity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ComptimeResult {
+    pub preparation: Identity,
+    pub fragment: Identity,
+    pub specialization: Identity,
+    pub effective_inputs: Identity,
+    pub value: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Projection {
+    Parse,
+    Build,
+    Check,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Request {
+    Prepare {
+        base: Option<Identity>,
+        revision: WorkspaceRevision,
+        lowered: Vec<CstDelta>,
+    },
+    Derive {
+        preparation: Identity,
+        comptime: Vec<ComptimeResult>,
+        projection: Projection,
+    },
+    Renew { root: Identity, lease: Identity },
+    Pin { root: Identity, name: String },
+    Unpin { name: String },
+    ListPins,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ComptimeFragment {
+    pub fragment: Identity,
+    pub specialization: Identity,
+    pub evaluator_ir: Vec<u8>,
+}
+
+/// Responses return command data, never a connection to the compiler graph.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Response {
+    Prepared {
+        preparation: Identity,
+        fragments: Vec<ComptimeFragment>,
+    },
+    Published {
+        snapshot: Identity,
+        projection: Projection,
+        diagnostics: Vec<Diagnostic>,
+        artifacts: Vec<Artifact>,
+    },
+    MissingBase,
+    Retained,
+    Pins(Vec<(String, Identity)>),
+    Failed { message: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub code: String,
+    pub message: String,
+    pub source: Option<Identity>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Artifact {
+    pub key: Identity,
+    pub partition: Identity,
+    pub build_ir: Option<Vec<u8>>,
+}
+
+fn data_error(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+/// Fixed big-endian frame length; maximum is a deployment resource setting,
+/// not an analysis or language limit. Reject the length before allocating.
+pub fn read_frame<T: DeserializeOwned>(
+    mut stream: impl Read,
+    max_bytes: u32,
+) -> io::Result<Envelope<T>> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len);
+    if len == 0 || len > max_bytes {
+        return Err(data_error("frame length exceeds negotiated capacity"));
+    }
+    let mut payload = vec![0; len as usize];
+    stream.read_exact(&mut payload)?;
+    let envelope: Envelope<T> = serde_json::from_slice(&payload).map_err(data_error)?;
+    if envelope.version != PROTOCOL_VERSION {
+        return Err(data_error("unsupported protocol version"));
+    }
+    Ok(envelope)
+}
+
+pub fn write_frame<T: Serialize>(
+    mut stream: impl Write,
+    message: &Envelope<T>,
+    max_bytes: u32,
+) -> io::Result<()> {
+    if message.version != PROTOCOL_VERSION {
+        return Err(data_error("unsupported protocol version"));
+    }
+    let data = serde_json::to_vec(message).map_err(data_error)?;
+    let len = u32::try_from(data.len()).map_err(data_error)?;
+    if len > max_bytes {
+        return Err(data_error("frame length exceeds negotiated capacity"));
+    }
+    stream.write_all(&len.to_be_bytes())?;
+    stream.write_all(&data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_messages_preserve_boundaries_and_sequence_identity() {
+        let mut stream = Vec::new();
+        let first = Envelope { version: PROTOCOL_VERSION, request: 17, body: Request::ListPins };
+        let second = Envelope { version: PROTOCOL_VERSION, request: 18, body: Request::Unpin { name: "old".to_owned() } };
+        write_frame(&mut stream, &first, 4096).unwrap();
+        write_frame(&mut stream, &second, 4096).unwrap();
+        let mut bytes = stream.as_slice();
+        assert_eq!(read_frame::<Request>(&mut bytes, 4096).unwrap(), first);
+        assert_eq!(read_frame::<Request>(&mut bytes, 4096).unwrap(), second);
+        assert!(bytes.is_empty());
+    }
+}

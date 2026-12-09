@@ -1,1 +1,4 @@
+//! Canonical daemon-side compiler graph. Database access remains internal to the daemon.
+#![forbid(unsafe_code)]
 
+pub mod graph;

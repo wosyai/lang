@@ -1,0 +1,440 @@
+//! Immutable, content-addressed compiler graph. One database transaction publishes
+//! new nodes, both adjacency directions, and the root. No compiler verdict is
+//! synthesized here.
+
+use serde::{Deserialize, Serialize};
+use std::{collections::{BTreeMap, BTreeSet}, path::Path};
+use surrealkv::{Durability, LSMIterator, Mode, Transaction, Tree, TreeBuilder};
+
+const FORMAT: u32 = 1;
+const NODE: u8 = 1;
+const INTERN: u8 = 2;
+const OUT: u8 = 3;
+const IN: u8 = 4;
+const ROOT: u8 = 5;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct NodeId([u8; 32]);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct RevisionEvent([u8; 32]);
+
+impl RevisionEvent {
+    /// Issued by the revision producer. Must not be derived from source bytes.
+    pub fn from_producer_event(bytes: [u8; 32]) -> Self { Self(bytes) }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct SnapshotId(NodeId);
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum RootKind {
+    ProjectConfig,
+    ExecutableSource,
+    Annotations,
+    Dependencies,
+    Comptime,
+    Preparation,
+    Build,
+    Check,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum NodeKind {
+    Snapshot,
+    ProjectConfig,
+    SourceTree,
+    AnnotationTree,
+    File,
+    Token,
+    Cst,
+    Ast,
+    Lowered,
+    Ir,
+    Flow,
+    Resolution,
+    Type,
+    Ownership,
+    Borrow,
+    Dependency,
+    Relation,
+    Constraint,
+    AbstractState,
+    Possibility,
+    ProofSummary,
+    Requirement,
+    Witness,
+    PackageSource,
+    PackagePatch,
+    TargetInput,
+    Comptime,
+    Build,
+    Check,
+    ArtifactPartition,
+    ArtifactManifest,
+    Recording,
+    Provenance,
+    ReadReceipt,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum EdgeKind {
+    Contains = 1,
+    DerivedFrom = 2,
+    About = 3,
+    Violates = 4,
+    Uses = 5,
+    AppliesTo = 6,
+    Retains = 7,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct Edge {
+    pub kind: EdgeKind,
+    /// An ordering within this relation, for example the child's CST position.
+    pub slot: u32,
+    pub to: NodeId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub event: RevisionEvent,
+    pub roots: BTreeMap<RootKind, NodeId>,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Store(surrealkv::Error),
+    Encoding(serde_json::Error),
+    Missing(NodeId),
+    Invalid(&'static str),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(err) => write!(f, "graph storage: {err}"),
+            Self::Encoding(err) => write!(f, "graph encoding: {err}"),
+            Self::Missing(node) => write!(f, "graph dependency missing: {node:?}"),
+            Self::Invalid(why) => write!(f, "invalid graph: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+impl From<surrealkv::Error> for Error { fn from(err: surrealkv::Error) -> Self { Self::Store(err) } }
+impl From<serde_json::Error> for Error { fn from(err: serde_json::Error) -> Self { Self::Encoding(err) } }
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    format: u32,
+    kind: NodeKind,
+    /// Producer-specific deterministic semantic encoding, not arbitrary
+    /// binary artifacts and not a source-site identity.
+    data: Vec<u8>,
+    edges: Vec<Edge>,
+}
+
+impl Node {
+    pub fn new(kind: NodeKind, data: Vec<u8>, mut edges: Vec<Edge>) -> Result<Self, Error> {
+        if kind == NodeKind::Snapshot { return Err(Error::Invalid("use publish for snapshots")); }
+        edges.sort_unstable();
+        if edges.windows(2).any(|pair| (pair[0].kind, pair[0].slot) == (pair[1].kind, pair[1].slot)) {
+            return Err(Error::Invalid("duplicate edge slot"));
+        }
+        Ok(Self { format: FORMAT, kind, data, edges })
+    }
+    pub fn kind(&self) -> NodeKind { self.kind }
+    pub fn data(&self) -> &[u8] { &self.data }
+    pub fn edges(&self) -> &[Edge] { &self.edges }
+    pub fn id(&self) -> Result<NodeId, Error> { Ok(encoded(self)?.0) }
+}
+
+pub struct GraphStore {
+    tree: Tree,
+}
+
+impl GraphStore {
+    pub async fn open(path: &Path, block_cache_bytes: u64, memtable_bytes: usize) -> Result<Self, Error> {
+        let tree = TreeBuilder::new()
+            .with_path(path.to_path_buf())
+            .with_block_cache_capacity(block_cache_bytes)
+            .with_max_memtable_size(memtable_bytes)
+            .with_enable_vlog(false)
+            .with_versioning(false, 0)
+            .build_async().await?;
+        Ok(Self { tree })
+    }
+
+    pub async fn close(&self) -> Result<(), Error> { Ok(self.tree.close().await?) }
+
+    /// Recomputable publications are visible atomically and need not await fsync.
+    /// A RootKind describes the role of a root, independently from the graph node's hash.
+    pub async fn publish(&self, snapshot: &Snapshot, nodes: impl IntoIterator<Item = Node>) -> Result<SnapshotId, Error> {
+        validate_root_roles(snapshot)?;
+        let root = Node {
+            format: FORMAT,
+            kind: NodeKind::Snapshot,
+            data: serde_json::to_vec(snapshot)?,
+            edges: snapshot.roots.values().enumerate().map(|(i, &to)|
+                Edge { kind: EdgeKind::Contains, slot: i as u32, to }).collect(),
+        };
+        let (id, root_bytes) = encoded(&root)?;
+        let mut batch = BTreeMap::new();
+        for node in nodes {
+            let (id, bytes) = encoded(&node)?;
+            if let Some((_, previous)) = batch.insert(id, (node, bytes.clone())) {
+                if previous != bytes { return Err(Error::Invalid("content identity collision")); }
+            }
+        }
+        batch.insert(id, (root, root_bytes));
+        // Reject detached supplied nodes and cyclic new dependency chains.
+        // Previously published nodes already have closed immutable dependencies.
+        let order = closed_batch(id, &batch)?;
+        loop {
+            let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
+            for node_id in &order {
+                let (node, bytes) = &batch[node_id];
+                for edge in &node.edges {
+                    if !batch.contains_key(&edge.to) && tx.get_for_update(key(NODE, edge.to))?.is_none() {
+                        return Err(Error::Missing(edge.to));
+                    }
+                }
+                intern(&mut tx, *node_id, node, bytes)?;
+            }
+            tx.set(key(ROOT, id), id.0.to_vec())?;
+            match tx.commit().await {
+                Ok(()) => return Ok(SnapshotId(id)),
+                Err(surrealkv::Error::TransactionWriteConflict | surrealkv::Error::TransactionRetry) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    pub fn snapshot(&self, id: SnapshotId) -> Result<Option<Snapshot>, Error> {
+        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+        let Some(root) = read_root(&tx, id)? else { return Ok(None); };
+        Ok(Some(serde_json::from_slice(root.data())?))
+    }
+
+    /// Internal access is relative to a published snapshot, never a protocol
+    /// operation permitting clients to fetch by arbitrary global content hash.
+    pub fn read(&self, id: SnapshotId) -> Result<Option<GraphRead>, Error> {
+        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+        if read_root(&tx, id)?.is_none() { return Ok(None); }
+        Ok(Some(GraphRead { tx, root: id.0 }))
+    }
+
+    /// Server-side reverse dependency index, not exposed on the client transport.
+    pub fn parents(&self, to: NodeId) -> Result<Vec<(NodeId, u32)>, Error> {
+        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+        reverse(&tx, to)
+    }
+}
+
+pub struct GraphRead {
+    tx: Transaction,
+    root: NodeId,
+}
+
+impl GraphRead {
+    /// Follow exact child links from the authorized root.
+    pub fn follow(&self, path: &[(EdgeKind, u32)]) -> Result<Option<Node>, Error> {
+        let mut node = load(&self.tx, self.root)?;
+        for &(kind, slot) in path {
+            let Some(edge) = node.edges.iter().find(|edge| (edge.kind, edge.slot) == (kind, slot)) else {
+                return Ok(None);
+            };
+            node = load(&self.tx, edge.to)?;
+        }
+        Ok(Some(node))
+    }
+}
+
+fn validate_root_roles(s: &Snapshot) -> Result<(), Error> {
+    for required in [RootKind::ProjectConfig, RootKind::ExecutableSource, RootKind::Annotations, RootKind::Dependencies] {
+        if !s.roots.contains_key(&required) { return Err(Error::Invalid("incomplete snapshot")); }
+    }
+    if (s.roots.contains_key(&RootKind::Build) || s.roots.contains_key(&RootKind::Check))
+        && (!s.roots.contains_key(&RootKind::Comptime) || !s.roots.contains_key(&RootKind::Preparation))
+    {
+        return Err(Error::Invalid("projection missing preparation or comptime roots"));
+    }
+    Ok(())
+}
+
+fn encoded(node: &Node) -> Result<(NodeId, Vec<u8>), Error> {
+    let bytes = serde_json::to_vec(node)?;
+    let mut hasher = blake3::Hasher::new_derive_key("Wosy compiler graph node v1");
+    hasher.update(&bytes);
+    Ok((NodeId(*hasher.finalize().as_bytes()), bytes))
+}
+
+fn key(tag: u8, id: NodeId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(33);
+    key.push(tag);
+    key.extend_from_slice(&id.0);
+    key
+}
+
+fn adjacency(tag: u8, first: NodeId, edge: Edge, last: NodeId) -> Vec<u8> {
+    let mut key = key(tag, first);
+    key.push(edge.kind as u8);
+    key.extend_from_slice(&last.0);
+    key.extend_from_slice(&edge.slot.to_be_bytes());
+    key
+}
+
+fn read_root(tx: &Transaction, id: SnapshotId) -> Result<Option<Node>, Error> {
+    let Some(value) = tx.get(key(ROOT, id.0))? else { return Ok(None); };
+    if value.as_slice() != id.0 { return Err(Error::Invalid("root index mismatch")); }
+    let node = load(tx, id.0)?;
+    if node.kind != NodeKind::Snapshot { return Err(Error::Invalid("root is not a snapshot")); }
+    Ok(Some(node))
+}
+
+fn load(tx: &Transaction, id: NodeId) -> Result<Node, Error> {
+    let stored = tx.get(key(NODE, id))?.ok_or(Error::Missing(id))?;
+    let node: Node = serde_json::from_slice(&stored)?;
+    if node.format != FORMAT || node.id()? != id { return Err(Error::Invalid("node identity mismatch")); }
+    Ok(node)
+}
+
+fn intern(tx: &mut Transaction, id: NodeId, node: &Node, bytes: &[u8]) -> Result<(), Error> {
+    if let Some(known) = tx.get_for_update(key(INTERN, id))? {
+        if known.as_slice() != id.0 || tx.get(key(NODE, id))?.as_deref() != Some(bytes) {
+            return Err(Error::Invalid("interned content mismatch"));
+        }
+        return Ok(());
+    }
+    tx.set(key(NODE, id), bytes.to_vec())?;
+    tx.set(key(INTERN, id), id.0.to_vec())?;
+    for &edge in &node.edges {
+        tx.set(adjacency(OUT, id, edge, edge.to), Vec::new())?;
+        tx.set(adjacency(IN, edge.to, edge, id), Vec::new())?;
+    }
+    Ok(())
+}
+
+fn prefix_end(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    while end.last() == Some(&u8::MAX) { end.pop(); }
+    // Namespace tags are below 255, so an upper bound always exists.
+    *end.last_mut().expect("graph namespace") += 1;
+    end
+}
+
+fn reverse(tx: &Transaction, to: NodeId) -> Result<Vec<(NodeId, u32)>, Error> {
+    let prefix = key(IN, to);
+    let end = prefix_end(&prefix);
+    let mut iter = tx.range(prefix, end)?;
+    let mut result = Vec::new();
+    iter.seek_first()?;
+    while iter.valid() {
+        let k = iter.key().user_key();
+        if k.len() != 70 { return Err(Error::Invalid("edge index length")); }
+        let mut id = [0; 32];
+        id.copy_from_slice(&k[34..66]);
+        let mut slot = [0; 4];
+        slot.copy_from_slice(&k[66..]);
+        result.push((NodeId(id), u32::from_be_bytes(slot)));
+        iter.next()?;
+    }
+    Ok(result)
+}
+
+fn closed_batch(root: NodeId, batch: &BTreeMap<NodeId, (Node, Vec<u8>)>) -> Result<Vec<NodeId>, Error> {
+    let mut pending = vec![(root, false)];
+    let mut active = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut order = Vec::new();
+    while let Some((id, exiting)) = pending.pop() {
+        if exiting {
+            active.remove(&id);
+            visited.insert(id);
+            order.push(id);
+        } else if let Some((node, _)) = batch.get(&id) {
+            if visited.contains(&id) { continue; }
+            if !active.insert(id) { return Err(Error::Invalid("cycle in graph delta")); }
+            pending.push((id, true));
+            pending.extend(node.edges.iter().rev().map(|edge| (edge.to, false)));
+        }
+    }
+    if order.len() != batch.len() { return Err(Error::Invalid("detached node in graph delta")); }
+    Ok(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            static COUNT: AtomicU64 = AtomicU64::new(0);
+            let count = COUNT.fetch_add(1, Ordering::Relaxed);
+            let temp = std::env::temp_dir().join(format!("wosy-graph-{}-{count}", std::process::id()));
+            std::fs::create_dir(&temp).unwrap();
+            Self(temp)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn leaf(kind: NodeKind, b: u8) -> Node {
+        Node::new(kind, vec![b], Vec::new()).unwrap()
+    }
+
+    fn seed(event: u8) -> (Snapshot, Vec<Node>) {
+        let entries = [
+            (RootKind::ProjectConfig, leaf(NodeKind::ProjectConfig, 0)),
+            (RootKind::ExecutableSource, leaf(NodeKind::SourceTree, 0)),
+            (RootKind::Annotations, leaf(NodeKind::AnnotationTree, 0)),
+            (RootKind::Dependencies, leaf(NodeKind::Dependency, 0)),
+        ];
+        let roots = entries.iter().map(|(k, n)| (*k, n.id().unwrap())).collect();
+        let nodes = entries.into_iter().map(|(_, node)| node).collect();
+        (Snapshot { event: RevisionEvent::from_producer_event([event; 32]), roots }, nodes)
+    }
+
+    #[tokio::test]
+    async fn reopen_shares_unchanged_nodes_but_distinguishes_revision_events() {
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
+        let (a, nodes) = seed(1);
+        let a_id = graph.publish(&a, nodes).await.unwrap();
+        let (b, _) = seed(2);
+        let b_id = graph.publish(&b, []).await.unwrap();
+        assert_ne!(a_id, b_id);
+        let source = a.roots[&RootKind::ExecutableSource];
+        assert_eq!(graph.parents(source).unwrap().len(), 2);
+        graph.close().await.unwrap();
+        drop(graph);
+        let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
+        assert_eq!(graph.snapshot(a_id).unwrap(), Some(a));
+        assert_eq!(graph.snapshot(b_id).unwrap(), Some(b));
+        assert_eq!(graph.read(a_id).unwrap().unwrap().follow(&[(EdgeKind::Contains, 1)])
+            .unwrap().unwrap().id().unwrap(), source);
+        graph.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unreachable_or_missing_node_never_publishes_a_root() {
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
+        let (snapshot, mut nodes) = seed(1);
+        nodes.push(leaf(NodeKind::AnnotationTree, 1));
+        assert!(matches!(graph.publish(&snapshot, nodes).await, Err(Error::Invalid(_))));
+        assert!(matches!(graph.publish(&snapshot, []).await, Err(Error::Missing(_))));
+        let tx = graph.tree.begin_with_mode(Mode::ReadOnly).unwrap();
+        let mut roots = tx.range(vec![ROOT], vec![ROOT + 1]).unwrap();
+        roots.seek_first().unwrap();
+        assert!(!roots.valid());
+        drop(roots);
+        drop(tx);
+        graph.close().await.unwrap();
+    }
+}
