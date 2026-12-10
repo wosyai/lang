@@ -654,7 +654,7 @@ i32(i32) use_opaque = fn(input) {
             module.get_function(&symbol).unwrap().print_to_string().to_string()
         };
         let producer = function_with_suffix(&module, "manufacture");
-        let producer_ir = render("manufacture");
+        let producer_ir = render("choose_packet");
         let allocate = direct_calls(&module, &producer);
         assert_eq!(allocate.iter().filter(|name| *name == "__wosy_core_alloc").count(), 1);
         assert!(producer_ir.contains("returned_owned_slot"), "{producer_ir}");
