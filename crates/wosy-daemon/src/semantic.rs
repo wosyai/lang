@@ -66,6 +66,22 @@ impl Observation {
             && self.read == current.read
     }
 
+    /// Only these addressed results are independently meaningful outside
+    /// the producer's occurrence context. An anchor never upgrades a
+    /// snapshot-relative fact into a portable value by itself.
+    fn nominal_only(&self) -> bool {
+        use SemanticFact as F;
+        use SemanticLookup::{Absent, Found};
+        use SemanticQuery as Q;
+        self.site.is_none() && matches!((&self.read.query, &self.read.result),
+            (Q::ModuleMember { .. }, Found(F::MemberType(_)) | Absent)
+            | (Q::NamespaceTarget { .. }, Found(F::NamespaceTarget(_)) | Absent)
+            | (Q::TargetLayout(_), Found(F::TargetLayout(_)) | Absent)
+            | (Q::NominalDefinition(_), Found(F::Definition(_)) | Absent)
+            | (Q::NominalLayout(_), Found(F::Layout(_)) | Absent)
+        )
+    }
+
     fn graph_nodes(&self) -> Result<(Node, Option<Node>), Error> {
         let identity = ReadIdentity {
             query: self.read.query.clone(), contract: self.read.contract, site: self.site.clone(),
@@ -138,6 +154,9 @@ pub fn revalidate(
 pub trait PersistedCompilerValue: Serialize + DeserializeOwned {
     const KIND: NodeKind;
     const SCHEMA: &'static str;
+    /// Explicitly opt in only for a schema whose payload cannot contain
+    /// source positions, frame/local slots, or snapshot-relative identities.
+    const NOMINAL_ONLY: bool = false;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -176,9 +195,11 @@ fn reusable_value<T: PersistedCompilerValue>(
         occurrence_context: RevisionEvent,
     }
     let stored: Header = serde_json::from_slice(previous.data())?;
-    if stored.schema != T::SCHEMA || stored.producer != producer || &stored.subject != subject
-        || stored.occurrence_context != occurrence_context
-    {
+    if stored.schema != T::SCHEMA || stored.producer != producer || &stored.subject != subject {
+        return Ok(None);
+    }
+    let different_context = stored.occurrence_context != occurrence_context;
+    if different_context && (!T::NOMINAL_ONLY || matches!(subject, Subject::Occurrence(_))) {
         return Ok(None);
     }
     if current_dependencies.iter().any(|edge| edge.kind == EdgeKind::Uses) {
@@ -196,6 +217,9 @@ fn reusable_value<T: PersistedCompilerValue>(
             return Ok(None);
         }
         observations.push(Observation::from_graph(receipt, fact.as_ref())?);
+    }
+    if different_context && (observations.is_empty() || !observations.iter().all(Observation::nominal_only)) {
+        return Ok(None);
     }
     if !revalidate(prepared, &observations, locate)? { return Ok(None); }
     let verified: Derivation<T> = serde_json::from_slice(previous.data())?;
@@ -235,6 +259,11 @@ pub fn encode_derivation<T: PersistedCompilerValue>(
 ) -> Result<(Node, Vec<Node>), Error> {
     if observations.is_empty() && dependencies.is_empty() {
         return Err(Error::Invalid("derived semantic output requires an observed compiler input"));
+    }
+    if T::NOMINAL_ONLY && (matches!(subject, Subject::Occurrence(_)) || observations.is_empty()
+        || !observations.iter().all(Observation::nominal_only))
+    {
+        return Err(Error::Invalid("portable semantic output requires only nominal typed read evidence"));
     }
     if dependencies.iter().any(|edge| edge.kind == EdgeKind::Uses) {
         return Err(Error::Invalid("explicit dependencies cannot use the receipt relation"));
@@ -303,6 +332,45 @@ mod tests {
         let reads = capture(&session.finish(), |_| None).unwrap();
         assert!(revalidate(&first, &reads, |_| None).unwrap());
         assert!(!revalidate(&after, &reads, |_| None).unwrap());
+    }
+
+    #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+    struct SignaturePolicy(wosy_compiler::SemanticType);
+
+    impl PersistedCompilerValue for SignaturePolicy {
+        const KIND: NodeKind = NodeKind::PreparedFact;
+        const SCHEMA: &'static str = "fixture:nominal-signature-policy-v1";
+        const NOMINAL_ONLY: bool = true;
+    }
+
+    #[test]
+    fn nominal_producer_reuses_equal_inputs_after_unrelated_edit_not_after_selected_type_changes() {
+        let (first, module) = prepared("i32() stable = fn { 42 }; u8 other = 1;", "first");
+        let (later, _) = prepared("i32() stable = fn { 42 }; u8 other = 7;", "unrelated");
+        let (changed, _) = prepared("i32() stable = fn { 42 }; bool other = true;", "member-type");
+        let id = SemanticBodyId { module: module.clone(), name: "stable".into() };
+        let SemanticLookup::Found(body) = first.semantic_ordinary_body(&id).result else { panic!("stable callable"); };
+        let subject = Subject::Callable(body.template_id().unwrap().clone());
+        let mut observations = first.semantic_queries();
+        let SemanticLookup::Found(SemanticFact::MemberType(ty)) =
+            observations.read(SemanticQuery::ModuleMember { module, name: "other".into() })
+        else { panic!("nominal observation"); };
+        let observations = capture(&observations.finish(), |_| None).unwrap();
+        let (receipt, fact) = observations[0].graph_nodes().unwrap();
+        let producer = [1; 32];
+        let before = RevisionEvent::from_producer_event([4; 32]);
+        let after = RevisionEvent::from_producer_event([5; 32]);
+        let value = SignaturePolicy(ty);
+        let stored = Node::new(NodeKind::PreparedFact, serde_json::to_vec(&Derivation {
+            schema: SignaturePolicy::SCHEMA.into(), producer, subject: subject.clone(),
+            occurrence_context: before, value: &value,
+        }).unwrap(), vec![Edge { kind: EdgeKind::Uses, slot: 0, to: receipt.id().unwrap() }]).unwrap();
+        let receipts = [(receipt, fact)];
+        let reuse = |candidate: &PreparedScalarProject| reusable_value::<SignaturePolicy>(
+            &stored, &receipts, producer, &subject, after, vec![], candidate, |_| None,
+        ).unwrap();
+        assert_eq!(reuse(&later), Some(value));
+        assert_eq!(reuse(&changed), None);
     }
 
     #[test]
