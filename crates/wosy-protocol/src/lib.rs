@@ -190,6 +190,7 @@ pub struct DiagnosticLabel {
 pub struct Artifact {
     pub key: Identity,
     pub partition: Identity,
+    pub codegen: Identity,
     pub build_ir: Option<Vec<u8>>,
 }
 

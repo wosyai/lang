@@ -34,26 +34,23 @@ impl ArtifactInputs {
         Ok(ArtifactKey(*hash.finalize().as_bytes()))
     }
 
-    /// The accepted local binary may be retained only by comparing its
-    /// recorded partition and code-generation inputs with the new demand.
-    /// A changed source or patch root still requires new signed provenance
-    /// for publishing or remote acceptance, even when no local rebuild is needed.
-    pub fn can_retain(&self, selected: &VerifiedArtifact) -> Result<bool, Error> {
-        let saved = &selected.manifest.inputs;
-        Ok(self.artifact == saved.artifact
-            && self.profile == saved.profile
-            && self.target == saved.target
-            && self.backend == saved.backend
-            && self.output == saved.output
-            && self.producer == saved.producer
-            && self.compiler_rules == saved.compiler_rules
-            && self.builder == saved.builder
-            && self.builder_arguments == saved.builder_arguments
-            && self.partitioned_ir == saved.partitioned_ir
-            && self.comptime_values == saved.comptime_values
-            && self.build_inputs == saved.build_inputs
-            && self.parameters == saved.parameters)
+    /// Code generation compares only inputs that can change the binary.
+    /// Source revision and lock/patch receipts stay in the signed full key.
+    pub fn codegen_identity(&self) -> Result<wosy_protocol::Identity, Error> {
+        let mut hash = blake3::Hasher::new_derive_key("Wosy artifact codegen inputs v1");
+        let variant = (&self.artifact, &self.profile, &self.target, &self.backend, &self.output);
+        let compiler = (self.producer, self.compiler_rules, self.builder, &self.builder_arguments);
+        let program = (self.partitioned_ir, self.comptime_values, self.build_inputs, &self.parameters);
+        hash.update(&serde_json::to_vec(&(variant, compiler, program))?);
+        Ok(wosy_protocol::Identity(*hash.finalize().as_bytes()))
     }
+
+    /// Keeping a verified local binary does not authorize it under a new
+    /// signed provenance record. Remote acceptance still checks the full key.
+    pub fn can_retain(&self, selected: &VerifiedArtifact) -> Result<bool, Error> {
+        Ok(self.codegen_identity()? == selected.manifest.inputs.codegen_identity()?)
+    }
+
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

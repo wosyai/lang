@@ -15,3 +15,5 @@ pub mod incremental_session;
 
 #[cfg(unix)]
 pub mod workspace_observer;
+
+pub mod artifact_selection;
