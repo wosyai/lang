@@ -28,6 +28,9 @@ impl CompileParameterValue {
     /// same finite number parser as authored Wosy expressions. No coercion
     /// from an invalid override into an absent configuration is allowed.
     pub fn contextual_override(expected: &SemanticType, text: &str) -> Option<Self> {
+        if matches!(expected, SemanticType::Array { .. }) {
+            return canonical_array_override(expected, text);
+        }
         let constant = match expected {
             SemanticType::Primitive(SemanticPrimitive::Bool) => match text {
                 "true" => SemanticConstant::Boolean(true),
@@ -56,6 +59,50 @@ impl CompileParameterValue {
         };
         Some(Self::Scalar(constant))
     }
+}
+
+/// Parse array overrides through the ordinary base-language CST. A
+/// selected command-line spelling is data only: no assignment, application,
+/// allocation, name or executable code is accepted as a parameter element.
+fn canonical_array_override(expected: &SemanticType, text: &str) -> Option<CompileParameterValue> {
+    use super::super::{derive_scalar_declarations_from_cst, ScalarExpression, ScalarItem, UnaryOperator};
+    let text = text.trim();
+    let prefix = "%%start\nu8 parameter_value = ";
+    let source = wosy_syntax::SourceIdentity::new("configuration".into(), "configuration".into(),
+        "compiled_parameter.w".into(), "input".into());
+    let parsed = crate::parse_source(source, format!("{prefix}{text};\n%%end"), &[]);
+    if !parsed.diagnostics.is_empty() { return None; }
+    let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+    if !declarations.diagnostics.is_empty() { return None; }
+    let [ScalarItem::Binding(binding)] = declarations.items.as_slice() else { return None; };
+    let span = super::super::expression_span(&binding.value);
+    if usize::try_from(span.start).ok()? != prefix.len()
+        || usize::try_from(span.end).ok()? != prefix.len().checked_add(text.len())? { return None; }
+
+    fn constant(ty: &SemanticType, expr: &ScalarExpression) -> Option<CompileParameterValue> {
+        match (ty, expr) {
+            (SemanticType::Array { element, length }, ScalarExpression::ArrayLiteral { elements, .. })
+                if usize::try_from(*length).ok()? == elements.len() =>
+                Some(CompileParameterValue::Array(elements.iter().map(|value|
+                    constant(element, value)).collect::<Option<Vec<_>>>()?)),
+            (_, ScalarExpression::Unary { operator: UnaryOperator::Negate, operand, .. }) => {
+                let value = match SemanticConstant::from_expression(operand)? {
+                    SemanticConstant::Integer(value) => SemanticConstant::Integer(-value),
+                    SemanticConstant::FloatBits(bits) => SemanticConstant::FloatBits(bits ^ (1_u64 << 63)),
+                    _ => return None,
+                };
+                let value = CompileParameterValue::Scalar(value);
+                value.fits_scalar_type(ty).then_some(value)
+            }
+            (_, expression) => {
+                let value = CompileParameterValue::Scalar(SemanticConstant::from_expression(expression)?);
+                value.fits_scalar_type(ty).then_some(value)
+            }
+        }
+    }
+
+    let value = constant(expected, &binding.value)?;
+    matches!(value, CompileParameterValue::Array(_)).then_some(value)
 }
 
 /// Structured configuration or CLI text, supplied by the authorized host.

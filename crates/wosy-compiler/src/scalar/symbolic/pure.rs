@@ -7,6 +7,8 @@ use super::{Condition, Difference, IntegerType, PathCondition, Relation, Symboli
 #[derive(Clone, Debug)]
 pub enum PureOp {
     Not,
+    BitwiseNot(IntegerType),
+    NegateFloat,
     And,
     Or,
     CompareIntegers(Relation),
@@ -41,6 +43,18 @@ impl PureOp {
         });
         match (self, inputs) {
             (Not, [Value::Bool(cond)]) => one(Value::Bool(Condition::Not(Box::new(cond.clone())))),
+            (BitwiseNot(ty), [operand]) => {
+                let input = as_difference(operand)?;
+                let bounds = integer_bounds(path, operand)?;
+                if bounds.low.as_ref()? < ty.low() || bounds.high.as_ref()? > ty.high() {
+                    return None;
+                }
+                // For both signed and unsigned N-bit integers, complement
+                // equals MIN + MAX - input in the mathematical domain.
+                one(difference_value(path, &input.negate().translate(ty.low() + ty.high())))
+            },
+            (NegateFloat, [Value::Float32(bits)]) => one(Value::Float32(*bits ^ (1 << 31))),
+            (NegateFloat, [Value::Float64(bits)]) => one(Value::Float64(*bits ^ (1 << 63))),
             (And, [Value::Bool(left), Value::Bool(right)]) =>
                 one(Value::Bool(Condition::And(Box::new(left.clone()), Box::new(right.clone())))),
             (Or, [Value::Bool(left), Value::Bool(right)]) =>
@@ -318,6 +332,25 @@ mod numeric_tests {
         assert_eq!(integer_result(PureOp::Remainder(i8_type), &path, &[n(-7), n(3)]),
             Term::constant(-1));
         assert_eq!(integer_result(PureOp::IntTrunc(u8_type), &path, &[n(259)]), Term::constant(3));
+    }
+
+    #[test]
+    fn wide_complement_remains_related_to_its_unenumerated_input() {
+        use crate::symbolic::{ConditionFact, Variable};
+        for primitive in [SemanticPrimitive::I128, SemanticPrimitive::U128] {
+            let ty = IntegerType::from_primitive(primitive).unwrap();
+            let (path, term) = ty.constrain_input(&PathCondition::default(), Variable(0)).unwrap();
+            let value = Value::Integer(term);
+            let new = PureOp::BitwiseNot(ty.clone()).transfer(&path, std::slice::from_ref(&value)).unwrap();
+            let [(_, complement)] = new.values.as_slice() else { panic!("unique exact complement"); };
+            let twice = PureOp::BitwiseNot(ty).transfer(&path, std::slice::from_ref(complement)).unwrap();
+            let [(_, twice)] = twice.values.as_slice() else { panic!("unique reflected input"); };
+            let relation = PureOp::CompareIntegers(Relation::Eq).transfer(&path, &[value, twice.clone()]).unwrap();
+            let [(_, Value::Bool(equal))] = relation.values.as_slice() else { panic!("typed relation"); };
+            assert_eq!(path.fact(equal), ConditionFact::AlwaysTrue);
+        }
+        let negated = PureOp::NegateFloat.transfer(&PathCondition::default(), &[Value::Float64(0)]).unwrap();
+        assert!(matches!(negated.values.as_slice(), [(_, Value::Float64(bits))] if *bits == (-0.0f64).to_bits()));
     }
 
     #[test]

@@ -99,6 +99,61 @@ impl SelectedCallee {
 struct CapturedCell {
     origin: SemanticCaptureFact,
     cell: CellId,
+    deferred: Option<Arc<DeferredLexicalInput>>,
+}
+
+#[derive(Clone, Debug)]
+struct DeferredLexicalInput {
+    key: usize,
+    authority: Arc<()>,
+    owner: Root,
+    locals: Arc<HashMap<SemanticLocalSlot, CellId>>,
+    captures: Arc<[CapturedCell]>,
+    arguments: Arc<[RegionInput]>,
+}
+
+enum DemandedInput {
+    Parameter { position: usize, key: usize, cell: Option<CellId> },
+    Capture { lexical: Arc<DeferredLexicalInput>, cell: CellId },
+}
+
+impl DemandedInput {
+    fn key(&self) -> usize {
+        match self {
+            Self::Parameter { key, .. } => *key,
+            Self::Capture { lexical, .. } => lexical.key,
+        }
+    }
+
+    fn memo(&self) -> Option<&CellId> {
+        match self {
+            Self::Parameter { cell, .. } => cell.as_ref(),
+            Self::Capture { cell, .. } => Some(cell),
+        }
+    }
+}
+
+struct LexicalInputs<'a> {
+    authority: &'a Arc<()>,
+    owner: &'a Root,
+    locals: &'a Arc<HashMap<SemanticLocalSlot, CellId>>,
+    captures: &'a Arc<[CapturedCell]>,
+    arguments: &'a Arc<[RegionInput]>,
+}
+
+impl<'a> LexicalInputs<'a> {
+    fn live(owner: &'a Root, frame: &'a Frame) -> Self {
+        Self { authority: &frame.demand_authority, owner, locals: &frame.locals, captures: &frame.captures, arguments: &frame.arguments }
+    }
+
+    fn deferred(origin: &'a DeferredLexicalInput) -> Self {
+        Self { authority: &origin.authority, owner: &origin.owner, locals: &origin.locals, captures: &origin.captures, arguments: &origin.arguments }
+    }
+
+    fn retain(&self, key: usize) -> Arc<DeferredLexicalInput> {
+        Arc::new(DeferredLexicalInput { key, authority: Arc::clone(self.authority), owner: self.owner.clone(), locals: Arc::clone(self.locals),
+            captures: Arc::clone(self.captures), arguments: Arc::clone(self.arguments) })
+    }
 }
 
 
@@ -115,7 +170,7 @@ pub struct SymbolicClosure {
 struct SavedContractEntry {
     memory: Memory<Value>,
     modules: HashMap<SemanticSymbolId, CellId>,
-    locals: HashMap<SemanticLocalSlot, CellId>,
+    locals: Arc<HashMap<SemanticLocalSlot, CellId>>,
     initialized: BTreeSet<SemanticModuleId>,
 }
 
@@ -292,7 +347,7 @@ impl Value {
 
 /// A check-only parameter can be observed lazily on the exact path where
 /// Prepare reaches its read or address. Runtime call arguments remain Ready.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum RegionInput {
     Ready(Value),
     Demand(usize),
@@ -311,39 +366,52 @@ pub struct RegionDemand<'a> {
     pub path: &'a PathCondition,
     pub memory: &'a Memory<Value>,
     pub observations: &'a PlaceObservations,
-    frame: &'a Frame,
+    lexical: LexicalInputs<'a>,
 }
 
 impl RegionDemand<'_> {
-    /// Observe a lexical slot already present at this exact demand point.
-    /// This neither evaluates a pending operand nor manufactures a place.
+    /// Observe a value already present in the exact originating lexical
+    /// frame; neither an unresolved key nor a missing cell is invented.
     pub fn ready_local(&self, slot: &SemanticLocalSlot) -> Option<&Value> {
-        stored_value(&SemanticStorageFact::Local(slot.clone()), self.frame,
-            &self.observations.modules, self.memory)
+        if let Some(cell) = self.lexical.locals.get(slot) {
+            return initialized_cell(cell, self.memory);
+        }
+        let SemanticLocalSlot::Parameter { position } = slot else { return None; };
+        self.lexical.arguments.get(*position)?.ready()
     }
 
     pub fn ready_local_place(&self, slot: &SemanticLocalSlot) -> Option<SymbolicPlace> {
-        let cell = self.frame.locals.get(slot)?;
+        let cell = self.lexical.locals.get(slot)?;
         let observed = self.memory.observe(cell)?;
         (!matches!(observed.state, CellState::Released)).then(|| SymbolicPlace::Cell(cell.clone()))
     }
 
-    /// Borrow a cell using its prepared ultimate lexical origin. Only the
-    /// live frame producing this demand may provide this environment.
+    /// Borrow the original typed lexical cell. Reaching a deferred capture
+    /// in another proof region does not change the key or its owner.
     fn capture_cell(&self, origin: &SemanticCaptureFact) -> Option<CapturedCell> {
-        let cell = match &origin.storage {
-            SemanticStorageFact::Local(slot) if &origin.owner == self.root => self.frame.locals.get(slot)?,
-            SemanticStorageFact::Module(symbol) => self.observations.modules.get(symbol)?,
-            SemanticStorageFact::Local(_) => &self.frame.captures.iter()
-                .find(|capture| &capture.origin == origin)?.cell,
+        let (cell, deferred) = match &origin.storage {
+            SemanticStorageFact::Local(slot) if &origin.owner == self.lexical.owner => {
+                let cell = self.lexical.locals.get(slot)?;
+                let deferred = match slot {
+                    SemanticLocalSlot::Parameter { position } => match self.lexical.arguments.get(*position)? {
+                        RegionInput::Demand(key) => Some(self.lexical.retain(*key)),
+                        RegionInput::Ready(_) => None,
+                    },
+                    _ => None,
+                };
+                (cell, deferred)
+            }
+            SemanticStorageFact::Module(symbol) => (self.observations.modules.get(symbol)?, None),
+            SemanticStorageFact::Local(_) => {
+                let retained = self.lexical.captures.iter().find(|capture| &capture.origin == origin)?;
+                (&retained.cell, retained.deferred.clone())
+            }
             _ => return None,
         };
-        let state = self.memory.observe(cell)?.state;
-        if matches!(state, CellState::Released) { return None; }
-        Some(CapturedCell { origin: origin.clone(), cell: cell.clone() })
+        if matches!(self.memory.observe(cell)?.state, CellState::Released) { return None; }
+        Some(CapturedCell { origin: origin.clone(), cell: cell.clone(), deferred })
     }
 }
-
 
 pub struct RegionObservedOperand<'a> {
     pub role: Role,
@@ -552,22 +620,29 @@ struct Frame {
     graph: Arc<ExecutionGraph>,
     instance: Option<ActivationTarget>,
     captures: Arc<[CapturedCell]>,
+    has_capture_demands: bool,
     arguments: Arc<[RegionInput]>,
+    demand_authority: Arc<()>,
     demand_count: usize,
     values: HashMap<Node, Vec<Value>>,
     match_views: HashMap<usize, SymbolicEnum>,
     generations: HashMap<usize, Generation>,
     selected: HashMap<usize, Selected>,
-    locals: HashMap<SemanticLocalSlot, CellId>,
+    locals: Arc<HashMap<SemanticLocalSlot, CellId>>,
     contracts: HashMap<usize, (Contract, SavedContractEntry)>,
     returns_to: Option<Resume>,
     frozen_indices: [FrozenIndex; 2],
 }
 
 impl Frame {
-    fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>) -> Self {
+    fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>, demand_authority: Arc<()>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, captures: Arc::from([]), arguments, demand_count, values: HashMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), contracts: HashMap::new(), returns_to, frozen_indices: Default::default() }
+        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default() }
+    }
+
+    fn attach_captures(&mut self, captures: Arc<[CapturedCell]>) {
+        self.has_capture_demands = captures.iter().any(|capture| capture.deferred.is_some());
+        self.captures = captures;
     }
 }
 
@@ -841,6 +916,14 @@ impl PreparedExecution<'_> {
                 // initial-cell domain, not a host vector of the extent.
                 let array = SparseArray::unwritten(ids.array_instance(), *element.clone(), Term::constant(*length));
                 Some(vec![(path.clone(), Value::SparseArray(array))])
+            }
+            SemanticType::RuntimeArray { element } => {
+                // An arbitrary runtime array owns a length and a lazy
+                // identity, not an array of possible U64-sized allocations.
+                let length_type = SemanticType::Primitive(SemanticPrimitive::U64);
+                let (path, Value::Integer(extent)) = fresh_typed(&length_type, path, ids)? else { return None; };
+                let array = SparseArray::unwritten(ids.array_instance(), *element.clone(), extent);
+                Some(vec![(path, Value::SparseArray(array))])
             }
             SemanticType::Struct { module, name } => {
                 let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
@@ -1118,9 +1201,10 @@ impl PreparedExecution<'_> {
                     observations: observations.clone(),
                 })
         } else { None };
-        let mut root_frame = Frame::new(Arc::clone(&graph), arguments, None);
+        let demand_authority = Arc::new(());
+        let mut root_frame = Frame::new(Arc::clone(&graph), arguments, None, Arc::clone(&demand_authority));
         root_frame.instance = root_call.as_ref().map(|call| call.activation.target.clone());
-        root_frame.captures = root_captures;
+        root_frame.attach_captures(root_captures);
         let mut graphs = HashMap::from([(root.clone(), Arc::clone(&graph))]);
         let mut initialized = observations.initialized;
         if let Root::ModuleInitialization(module) = root { initialized.insert(module.clone()); }
@@ -1229,11 +1313,15 @@ impl PreparedExecution<'_> {
                         }
                     }
                 }
-                if let Some((position, input)) = self.demanded_parameter(root, point, frame) {
+                if let Some(request) = self.demanded_input(root, point, frame, &state.memory) {
                     let observations = PlaceObservations::capture(&state);
-                    let input = RegionDemand { input, root, point, path: &state.path,
-                        memory: &state.memory, observations: &observations,
-                        frame: state.frames.last().expect("demand lexical frame"),
+                    let lexical = match &request {
+                        DemandedInput::Parameter { .. } =>
+                            LexicalInputs::live(root, state.frames.last().expect("demand lexical frame")),
+                        DemandedInput::Capture { lexical, .. } => LexicalInputs::deferred(lexical),
+                    };
+                    let input = RegionDemand { input: request.key(), root, point, path: &state.path,
+                        memory: &state.memory, observations: &observations, lexical,
                     };
                     let boundary = ids.input_boundary();
                     let outcomes = resolver.demand(self, input, ids);
@@ -1255,9 +1343,14 @@ impl PreparedExecution<'_> {
                                 };
                                 next.initial_arrays = initial_arrays;
                                 merge_evidence(&mut next.evidence, &outcome.observations.evidence);
-                                let frame = next.frames.last_mut().expect("demand frame");
-                                Arc::make_mut(&mut frame.arguments)[position] = RegionInput::Ready(outcome.value);
-                                frame.demand_count -= 1;
+                                if let Some(cell) = request.memo() {
+                                    if !next.memory.write(ids, cell, outcome.value.clone()) { continue; }
+                                }
+                                if let DemandedInput::Parameter { position, .. } = &request {
+                                    let frame = next.frames.last_mut().expect("demand frame");
+                                    Arc::make_mut(&mut frame.arguments)[*position] = RegionInput::Ready(outcome.value);
+                                    frame.demand_count -= 1;
+                                }
                                 admitted.push(next.path.clone());
                                 work.schedule((point, next), current_activation.as_ref());
                             }
@@ -1331,7 +1424,7 @@ impl PreparedExecution<'_> {
                         };
                         let start = scope.entry();
                         state.trace.push(TraceStep::Dispatch { from: module.clone(), item, into: target });
-                        state.frames.push(Frame::new(scope, Arc::from([]), Some(Resume::Initialization { resume: edge.to })));
+                        state.frames.push(Frame::new(scope, Arc::from([]), Some(Resume::Initialization { resume: edge.to }), Arc::clone(&demand_authority)));
                         work.schedule((start, state), current_activation.as_ref());
                     } else {
                         work.schedule((edge.to, state), current_activation.as_ref());
@@ -1916,10 +2009,10 @@ impl PreparedExecution<'_> {
                             observations: PlaceObservations::capture(&state),
                         });
                         let mut child = Frame::new(callee_graph, ready_inputs(&args),
-                            Some(Resume::Call { occurrence: ordinal, activation: selected.clone() }));
+                            Some(Resume::Call { occurrence: ordinal, activation: selected.clone() }), Arc::clone(&demand_authority));
                         child.instance = Some(selected_target);
                         if let SelectedCallee::Lexical(closure) = callee {
-                            child.captures = Arc::clone(&closure.captures);
+                            child.attach_captures(Arc::clone(&closure.captures));
                         }
                         state.frames.push(child);
                         work.start(selected, current_activation.as_ref(), observation_row, (start, state));
@@ -2226,23 +2319,53 @@ impl PreparedExecution<'_> {
             };
             let cell = state.memory.reserve(ids);
             if !state.memory.write(ids, &cell, binding) { return false; }
-            frame.locals.insert(slot, cell);
+            Arc::make_mut(&mut frame.locals).insert(slot, cell);
         }
         true
     }
 
-    fn demanded_parameter(&mut self, root: &Root, point: Point, frame: &Frame) -> Option<(usize, usize)> {
-        if frame.demand_count == 0 {
+    fn demanded_input(&mut self, root: &Root, point: Point, frame: &Frame, memory: &Memory<Value>) -> Option<DemandedInput> {
+        if frame.demand_count == 0 && !frame.has_capture_demands {
             return None;
         }
-        let Point::Execute(Node::Expression(ordinal) | Node::Place(ordinal)) = point else { return None; };
-        let SemanticLookup::Found(operation) = self.operation(root, ordinal) else { return None; };
-        if !matches!(operation.operation, Op::ReadName | Op::NamedPlace) { return None; }
-        let SemanticLookup::Found(SemanticStorageFact::Local(local @ SemanticLocalSlot::Parameter { position }))
-            = self.storage(root, ordinal) else { return None; };
-        if frame.locals.contains_key(&local) { return None; }
-        let RegionInput::Demand(key) = frame.arguments.get(position)? else { return None; };
-        Some((position, *key))
+        let storage = match point {
+            Point::Execute(Node::Expression(ordinal) | Node::Place(ordinal)) => {
+                let SemanticLookup::Found(operation) = self.operation(root, ordinal) else { return None; };
+                if !matches!(operation.operation, Op::ReadName | Op::NamedPlace | Op::ReadMember | Op::FieldPlace) {
+                    return None;
+                }
+                let SemanticLookup::Found(storage) = self.storage(root, ordinal) else { return None; };
+                storage
+            }
+            Point::SelectInvocation { occurrence } => {
+                let SemanticLookup::Found(invocation) = self.invocation(root, occurrence) else { return None; };
+                match invocation.target {
+                    SemanticInvocationTarget::Local(slot) => SemanticStorageFact::Local(slot),
+                    SemanticInvocationTarget::Capture { slot } => SemanticStorageFact::Capture { slot },
+                    SemanticInvocationTarget::Field { receiver, .. } => receiver,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        match storage {
+            SemanticStorageFact::Local(local @ SemanticLocalSlot::Parameter { position }) => {
+                let RegionInput::Demand(key) = frame.arguments.get(position)? else { return None; };
+                let cell = frame.locals.get(&local);
+                if let Some(cell) = cell {
+                    if !matches!(memory.observe(cell)?.state, CellState::Unwritten) { return None; }
+                }
+                Some(DemandedInput::Parameter { position, key: *key, cell: cell.cloned() })
+            }
+            SemanticStorageFact::Capture { slot } => {
+                let capture = frame.captures.get(slot)?;
+                if !matches!(memory.observe(&capture.cell)?.state, CellState::Unwritten) { return None; }
+                let lexical = capture.deferred.as_ref()?;
+                if !Arc::ptr_eq(&lexical.authority, &frame.demand_authority) { return None; }
+                Some(DemandedInput::Capture { lexical: Arc::clone(lexical), cell: capture.cell.clone() })
+            }
+            _ => None,
+        }
     }
 
     fn read_at(
@@ -2374,6 +2497,20 @@ impl PreparedExecution<'_> {
     fn static_parameter_literal(&mut self, root: &Root, occurrence: usize) -> Option<CompileParameterValue> {
         let SemanticLookup::Found(operation) = self.operation(root, occurrence) else { return None; };
         if let Some(scalar) = operation.constant { return Some(CompileParameterValue::Scalar(scalar)); }
+        if operation.operation == Op::Unary(UnaryOperator::Negate) {
+            // The grammar represents a signed literal as unary minus
+            // plus its magnitude. Do not evaluate an arbitrary operand.
+            let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(occurrence)) else { return None; };
+            let operand = operands.into_iter().find(|operand| operand.role == Role::UnaryOperand)?;
+            let Node::Expression(operand) = operand.child else { return None; };
+            let SemanticLookup::Found(ObservedOperation { constant: Some(constant), .. }) =
+                self.operation(root, operand) else { return None; };
+            return Some(CompileParameterValue::Scalar(match constant {
+                SemanticConstant::Integer(value) => SemanticConstant::Integer(-value),
+                SemanticConstant::FloatBits(bits) => SemanticConstant::FloatBits(bits ^ (1_u64 << 63)),
+                _ => return None,
+            }));
+        }
         if operation.operation != Op::ConstructArray { return None; }
         let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(occurrence)) else { return None; };
         let mut indexed = operands.into_iter().map(|operand| match (operand.role, operand.child) {
@@ -2416,7 +2553,7 @@ impl PreparedExecution<'_> {
                 // A self-reference is the very cell installed by this
                 // declaration, not a later declaration or another frame.
                 let cell = memory.reserve(ids);
-                state.locals.insert(slot, cell.clone());
+                Arc::make_mut(&mut state.locals).insert(slot, cell.clone());
                 let Some(closure) = self.construct_closure(root, SemanticClosureSite::LocalFunction { block, item },
                     &signature, state, modules, memory, ids) else { return false; };
                 memory.write(ids, &cell, Value::Closure(closure))
@@ -2516,7 +2653,7 @@ impl PreparedExecution<'_> {
                     let cell = old.unwrap_or_else(|| memory.reserve(ids));
                     if initial.is_some_and(|value| !memory.write(ids, &cell, value)) { return false; }
                     match receiver.storage {
-                        SemanticStorageFact::Local(local) => { state.locals.insert(local, cell); }
+                        SemanticStorageFact::Local(local) => { Arc::make_mut(&mut state.locals).insert(local, cell); }
                         SemanticStorageFact::Module(symbol) => { modules.insert(symbol, cell); }
                         _ => unreachable!("storage rejected before installation"),
                     }
@@ -2564,26 +2701,50 @@ impl PreparedExecution<'_> {
                 SemanticLookup::Absent => break,
                 SemanticLookup::Unavailable | SemanticLookup::AmbiguousModule => return None,
             };
-            let cell = match &origin.storage {
-                SemanticStorageFact::Module(symbol) => modules.get(symbol)?.clone(),
+            let (cell, deferred) = match &origin.storage {
+                SemanticStorageFact::Module(symbol) => (modules.get(symbol)?.clone(), None),
                 SemanticStorageFact::Local(slot) if &origin.owner == owner => {
-                    match parent.locals.get(slot) {
+                    let cell = match parent.locals.get(slot) {
                         Some(cell) => cell.clone(),
                         None => {
                             let SemanticLocalSlot::Parameter { position } = slot else { return None; };
-                            let value = parent.arguments.get(*position)?.ready()?.clone();
+                            let input = parent.arguments.get(*position)?;
                             let cell = memory.reserve(ids);
-                            if !memory.write(ids, &cell, value) { return None; }
-                            parent.locals.insert(slot.clone(), cell.clone());
+                            if let RegionInput::Ready(value) = input {
+                                if !memory.write(ids, &cell, value.clone()) { return None; }
+                            }
+                            Arc::make_mut(&mut parent.locals).insert(slot.clone(), cell.clone());
                             cell
                         }
-                    }
+                    };
+                    let deferred = match slot {
+                        SemanticLocalSlot::Parameter { position } => match parent.arguments.get(*position)? {
+                            RegionInput::Demand(key) =>
+                                Some(LexicalInputs::live(owner, parent).retain(*key)),
+                            RegionInput::Ready(_) => None,
+                        },
+                        _ => None,
+                    };
+                    (cell, deferred)
                 }
-                SemanticStorageFact::Local(_) => parent.captures.iter().find(|capture|
-                    capture.origin.owner == origin.owner && capture.origin.storage == origin.storage)?.cell.clone(),
+                SemanticStorageFact::Local(_) => {
+                    let inherited = parent.captures.iter().find(|capture|
+                        capture.origin.owner == origin.owner && capture.origin.storage == origin.storage)?;
+                    (inherited.cell.clone(), inherited.deferred.clone())
+                }
                 _ => return None,
             };
-            captures.push(CapturedCell { origin, cell });
+            captures.push(CapturedCell { origin, cell, deferred });
+        }
+        // Capturing several parameters may reserve several cells.
+        // Snapshot their final common lexical descriptors, not the partial
+        // map seen while visiting an earlier capture in isolation.
+        for capture in &mut captures {
+            if &capture.origin.owner == owner {
+                if let Some(prior) = &capture.deferred {
+                    capture.deferred = Some(LexicalInputs::live(owner, parent).retain(prior.key));
+                }
+            }
         }
         Some(Arc::new(SymbolicClosure {
             target: ActivationTarget::Lexical {
@@ -2610,7 +2771,7 @@ impl PreparedExecution<'_> {
                     let value = frame.arguments.get(position)?.ready()?.clone();
                     let cell = memory.reserve(ids);
                     if !memory.write(ids, &cell, value) { return None; }
-                    frame.locals.insert(local, cell.clone());
+                    Arc::make_mut(&mut frame.locals).insert(local, cell.clone());
                     SymbolicPlace::Cell(cell)
                 } else {
                     SymbolicPlace::Unbound(SemanticStorageFact::Local(local))
@@ -2729,6 +2890,19 @@ impl PreparedExecution<'_> {
                 let partition = PureOp::Not.transfer(path, &[operand])?;
                 let [(_, value)] = partition.values.as_slice() else { return None; };
                 Some(vec![value.clone()])
+            },
+            Op::Unary(operator @ (UnaryOperator::BitwiseNot | UnaryOperator::Negate)) => {
+                let value = one(&state.values, child(Role::UnaryOperand)?)?;
+                let operation = match (operator, &op.ty) {
+                    (UnaryOperator::BitwiseNot, SemanticType::Primitive(primitive)) =>
+                        PureOp::BitwiseNot(IntegerType::from_primitive(*primitive)?),
+                    (UnaryOperator::Negate, SemanticType::Primitive(SemanticPrimitive::F32 | SemanticPrimitive::F64)) =>
+                        PureOp::NegateFloat,
+                    _ => return None,
+                };
+                let partition = operation.transfer(path, std::slice::from_ref(value))?;
+                let [(_, result)] = partition.values.as_slice() else { return None; };
+                Some(vec![result.clone()])
             },
             Op::Binary(op @ (Bin::And | Bin::Or)) => {
                 let left = boolean(Role::BinaryLeft)?.clone();
@@ -2992,7 +3166,7 @@ fn update_place(
     let cell = match place {
         SymbolicPlace::Cell(cell) => cell,
         SymbolicPlace::Unbound(SemanticStorageFact::Local(local)) =>
-            frame.locals.entry(local).or_insert_with(|| memory.reserve(ids)).clone(),
+            Arc::make_mut(&mut frame.locals).entry(local).or_insert_with(|| memory.reserve(ids)).clone(),
         SymbolicPlace::Unbound(SemanticStorageFact::Module(symbol)) =>
             modules.entry(symbol).or_insert_with(|| memory.reserve(ids)).clone(),
         SymbolicPlace::Unbound(_) | SymbolicPlace::Field { .. } | SymbolicPlace::Index { .. }
@@ -3211,10 +3385,12 @@ impl PlaceObservations {
                 Value::Enumeration(row) => pending.extend(row.payload.iter()),
                 Value::SparseArray(array) => {
                     let instance = &array.cells.instance;
-                    if !boundary.includes(&instance.0) || array.extent.exact_constant().is_none() {
-                        return None;
-                    }
+                    if !boundary.includes(&instance.0) { return None; }
                     if !owned.insert(instance.clone()) { continue; }
+                    if array.extent.exact_constant().is_none() {
+                        if !array.extent.is_binder_since(boundary) { return None; }
+                        projected = projected.project_input_out(&Value::Integer(array.extent.clone()))?;
+                    }
                     if let Some(memo) = self.initial_arrays.get(instance) {
                         for read in memo.reads() {
                             if !read.index.uses_preexisting_inputs(boundary) { return None; }
@@ -3414,6 +3590,47 @@ mod tests {
     }
 
     #[test]
+    fn closure_demands_the_same_captured_value_only_at_first_actual_read() {
+        #[derive(Default)]
+        struct DeferredReads(usize);
+        impl RegionInputs for DeferredReads {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, demand: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> {
+                assert_eq!(demand.input, 49);
+                assert!(matches!(demand.root, Root::Closure { .. }));
+                self.0 += 1;
+                Some(vec![RegionInputOutcome { value: Value::Integer(Term::constant(6)),
+                    path: demand.path.clone(), observations: demand.observations.clone() }])
+            }
+        }
+        let source = SourceIdentity::new("p".into(), "fixture".into(), "main.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            u8(u8, bool) captured = fn(value, take) {
+                u8() twice = fn { core.add_wrapping<u8>(value, value) };
+                if (take) { twice() } else { 0 }
+            };
+        %%end"#.into(), &[]);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let body = SemanticBodyId { module: (&source).into(), name: "captured".into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&body).result else { panic!("typed closure"); };
+        let root: Root = body.template_id().unwrap().clone().into();
+        let mut executor = PreparedExecution::new(&prepared);
+        for (take, calls, expected) in [(false, 0, 0), (true, 1, 12)] {
+            let mut host = DeferredReads::default();
+            let args = Arc::from([RegionInput::Demand(49), RegionInput::Ready(Value::Bool(Condition::Constant(take)))]);
+            let SemanticLookup::Found(run) = executor.partition_callable_with_inputs(&root, PathCondition::default(), args, &mut host)
+                else { panic!("concrete root"); };
+            assert!(run.pending.is_empty(), "closure did not lose its lexical input");
+            assert_eq!(host.0, calls);
+            let [returned] = run.returns.as_slice() else { panic!("one actual return"); };
+            assert!(matches!(returned.outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(expected)));
+        }
+    }
+
+    #[test]
     fn observed_scalar_identity_retains_float_bits_and_array_history() {
         let path = PathCondition::default();
         assert!(!path.same_observed_value(&Value::Float64(0), &Value::Float64((-0.0f64).to_bits())));
@@ -3421,6 +3638,30 @@ mod tests {
         assert!(path.same_observed_value(&Value::Array(original.clone()), &Value::Array(original.clone())));
         assert!(!path.same_observed_value(&Value::Array(original.clone()),
             &Value::Array(original.written(Term::constant(0), Value::Integer(Term::constant(10))))));
+    }
+
+    #[test]
+    fn runtime_array_binder_extents_are_typed_without_allocating_elements() {
+        let source = SourceIdentity::new("p".into(), "pkg".into(), "main.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), "%%start
+%%end".into(), &[]);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let ty = SemanticType::RuntimeArray { element: Box::new(SemanticType::Primitive(SemanticPrimitive::U8)) };
+        let mut ids = EvaluationIds::default();
+        let boundary = ids.input_boundary();
+        let start = PathCondition::default();
+        let [(path, binder)]: [(PathCondition, Value); 1] = evaluator.typed_value_partitions(&ty, &start, &mut ids).unwrap().try_into().unwrap();
+        let Value::SparseArray(array) = &binder else { panic!("lazy runtime array"); };
+        let extent = path.integers().bounds(&array.extent);
+        assert_eq!(extent.low, Some(0.into()));
+        assert_eq!(extent.high, Some(u64::MAX.into()));
+        let (projected, _) = PlaceObservations::default().project_quantified_input_out(&path, &binder, &boundary)
+            .expect("the runtime extent belongs only to the binder");
+        assert!(projected.covers(&start) && start.covers(&projected));
     }
 
     #[test]
