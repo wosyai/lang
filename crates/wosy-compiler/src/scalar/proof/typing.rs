@@ -136,6 +136,7 @@ pub struct ProofInvocationShape {
     pub name: String,
     pub receiver: Option<String>,
     pub binding: Option<PreparedProofInput>,
+    pub lexical_binding: Option<(ByteSpan, usize)>,
     pub type_arguments: Vec<ScalarType>,
     pub overload: Option<ScalarOverloadSelection>,
     pub overload_origin: Option<(usize, usize)>,
@@ -160,7 +161,13 @@ pub enum ProofTypedForm {
     },
     Apply { operation: SemanticOperation, operands: Vec<ProofTypedNode> },
     ReadMember { receiver: String, name: String, enum_tag: Option<u32> },
-    ExpressionBlock { terminated: Vec<bool>, expressions: Vec<ProofTypedNode> },
+    ExpressionBlock { unsafe_context: bool, terminated: Vec<bool>, expressions: Vec<ProofTypedNode> },
+    LexicalCallable {
+        declaration: Option<(ByteSpan, String, ScalarType, Vec<String>)>,
+        formals: ByteSpan,
+        parameters: Vec<String>,
+        body: Box<ProofTypedNode>,
+    },
     BindShape {
         binder: ByteSpan,
         receivers: Vec<(String, ScalarType, bool, bool)>,
@@ -276,12 +283,36 @@ fn block_form(
             span: shifted(assignment.span, base), ty: None,
             form: assignment_form(assignment, occurrence, &local, special, base)?,
         }),
-        ScalarBlockItem::LocalFunction(_) => None,
+        ScalarBlockItem::LocalFunction(function) => {
+            let declared = shifted(function.name_span, base);
+            let formals = shifted(function.span, base);
+            local.parameters.remove(&function.name);
+            local.lexical_reads.insert(function.name.clone(), (declared, 0));
+            Some(ProofTypedNode { span: formals, ty: None, form: ProofTypedForm::LexicalCallable {
+                declaration: Some((declared, function.name.clone(), function.signature.clone(),
+                    function.generic_parameters.iter().map(|parameter| parameter.name.clone()).collect())),
+                formals,
+                parameters: function.parameters.clone(),
+                body: Box::new(callable_body(&function.body, &function.parameters, formals, occurrence, &local, special, base)),
+            } })
+        },
     }).collect::<Option<Vec<_>>>();
     let form = expressions.map_or(ProofTypedForm::Structured(SemanticOperation::Block), |expressions|
-        ProofTypedForm::ExpressionBlock { terminated: block.terminated_items.clone(), expressions }
+        ProofTypedForm::ExpressionBlock { unsafe_context: block.unsafe_context, terminated: block.terminated_items.clone(), expressions }
     );
     ProofTypedNode { span: shifted(block.span, base), ty: None, form }
+}
+
+fn callable_body(
+    body: &ScalarBlock, parameters: &[String], binder: ByteSpan, occurrence: &PreparationOccurrenceTyping,
+    scope: &Scope, special: &HashMap<String, ProofLogicalBinding>, base: u32,
+) -> ProofTypedNode {
+    let mut local = scope.clone();
+    for (position, parameter) in parameters.iter().enumerate() {
+        local.parameters.remove(parameter);
+        local.lexical_reads.insert(parameter.clone(), (binder, position));
+    }
+    block_form(body, occurrence, &local, special, base)
 }
 
 fn form_for(
@@ -334,6 +365,17 @@ fn form_for(
                     block_form(then_branch, occurrence, scope, special, base)],
             },
             ScalarExpression::Block(block) => block_form(block, occurrence, scope, special, base).form,
+            ScalarExpression::CallableLiteral(literal) => ProofTypedForm::LexicalCallable {
+                declaration: None,
+                formals: span,
+                parameters: literal.parameters.clone(),
+                body: Box::new(callable_body(&literal.body, &literal.parameters, span, occurrence, scope, special, base)),
+            },
+            ScalarExpression::RawAddress { place, .. } | ScalarExpression::CheckedAddress { place, .. } =>
+                projected_place(place, occurrence, scope, special, base).map_or_else(
+                    || ProofTypedForm::Structured(SemanticOperation::expression(expression)),
+                    |place| ProofTypedForm::Apply { operation: SemanticOperation::expression(expression), operands: vec![place] },
+                ),
             ScalarExpression::Assignment(assignment) => assignment_form(assignment, occurrence, scope, special, base)
                 .unwrap_or_else(|| ProofTypedForm::Structured(SemanticOperation::expression(expression))),
             ScalarExpression::StructLiteral { fields, .. } => ProofTypedForm::StructFields {
@@ -374,6 +416,7 @@ fn form_for(
                 ProofTypedForm::Invoke {
                     callee: ProofInvocationShape {
                         name: name.clone(), receiver: receiver.clone(), binding: resolved,
+                        lexical_binding: scope.lexical_reads.get(receiver.as_ref().unwrap_or(name)).copied(),
                         type_arguments: type_arguments.iter().map(|argument| argument.ty.clone()).collect(),
                         overload: checked.and_then(|call| call.overload.clone()).or_else(|| overload_selection.clone()),
                         overload_origin: checked.and_then(|call| call.overload_origin),

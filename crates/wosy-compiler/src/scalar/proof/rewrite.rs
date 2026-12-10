@@ -2,7 +2,7 @@
 //! equality as a proposition; this operation only selects its occurrence.
 
 use super::{PreparedProofInput, PreparedProofTermType, ProofLogicalBinding, ProofTypedForm, ProofTypedNode};
-use super::super::{BinaryOperator, SemanticOperation, ScalarType};
+use super::super::{BinaryOperator, SemanticOperation, ScalarType, scalar_type_identity};
 use wosy_syntax::ByteSpan;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,7 +68,7 @@ fn fill(
         F::Bound(PreparedProofInput::RewriteHole) => {
             if *seen { return Err(ProofRewriteFailure::MultipleHoles); }
             *seen = true;
-            if context.ty.is_some() && context.ty != replacement.ty {
+            if context.ty.is_some() && !same_type(context.ty.as_ref(), replacement.ty.as_ref()) {
                 return Err(ProofRewriteFailure::DifferentTypes);
             }
             return Ok(replacement.clone());
@@ -81,9 +81,13 @@ fn fill(
             binder: *binder, variant: variant.clone(), tag: *tag, names: names.clone(),
             body: Box::new(fill(body, replacement, terms, seen)?),
         },
-        F::ExpressionBlock { terminated, expressions } => F::ExpressionBlock {
-            terminated: terminated.clone(),
+        F::ExpressionBlock { unsafe_context, terminated, expressions } => F::ExpressionBlock {
+            unsafe_context: *unsafe_context, terminated: terminated.clone(),
             expressions: expressions.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
+        },
+        F::LexicalCallable { declaration, formals, parameters, body } => F::LexicalCallable {
+            declaration: declaration.clone(), formals: *formals, parameters: parameters.clone(),
+            body: Box::new(fill(body, replacement, terms, seen)?),
         },
         F::BindShape { binder, receivers, origin, fallible, allocated, operands } => F::BindShape {
             binder: *binder, receivers: receivers.clone(), origin: origin.clone(), fallible: *fallible, allocated: *allocated,
@@ -177,15 +181,23 @@ fn same_binder(left: &ByteSpan, right: &ByteSpan, scopes: &[(ByteSpan, ByteSpan)
         .map_or(left == right, |(before, after)| before == left && after == right)
 }
 
+fn same_type(left: Option<&ScalarType>, right: Option<&ScalarType>) -> bool {
+    left.map(scalar_type_identity) == right.map(scalar_type_identity)
+}
+
+fn same_types(left: &[ScalarType], right: &[ScalarType]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(a,b)| same_type(Some(a), Some(b)))
+}
+
 fn same_shape_in_scope(
     left: &ProofTypedNode, right: &ProofTypedNode, terms: &[PreparedProofTermType],
     binders: &[(ByteSpan, ByteSpan)],
 ) -> bool {
     use ProofTypedForm as F;
-    if left.ty != right.ty { return false; }
+    if !same_type(left.ty.as_ref(), right.ty.as_ref()) { return false; }
     if let Some(left) = existential_shape(&left.form, terms) {
         let Some(right) = existential_shape(&right.form, terms) else { return false; };
-        if left.name != right.name || left.ty != right.ty { return false; }
+        if left.name != right.name || !same_type(Some(left.ty), Some(right.ty)) { return false; }
         let mut scoped = binders.to_vec();
         scoped.push((left.binder, right.binder));
         let same_domain = match (left.domain, right.domain) {
@@ -223,20 +235,39 @@ fn same_shape_in_scope(
             scoped.push((*a, *b));
             same_shape_in_scope(x, y, terms, &scoped)
         }
-        (F::ExpressionBlock { terminated: a, expressions: lhs }, F::ExpressionBlock { terminated: b, expressions: rhs }) => {
-            if a != b || lhs.len() != rhs.len() { return false; }
+        (F::ExpressionBlock { unsafe_context: au, terminated: a, expressions: lhs },
+         F::ExpressionBlock { unsafe_context: bu, terminated: b, expressions: rhs }) => {
+            if au != bu || a != b || lhs.len() != rhs.len() { return false; }
             let mut local = binders.to_vec();
             for (left, right) in lhs.iter().zip(rhs) {
                 if !same_shape_in_scope(left, right, terms, &local) { return false; }
-                if let (F::BindShape { binder: a, .. }, F::BindShape { binder: b, .. }) = (&left.form, &right.form) {
-                    local.push((*a, *b));
+                match (&left.form, &right.form) {
+                    (F::BindShape { binder: a, .. }, F::BindShape { binder: b, .. })
+                    | (F::LexicalCallable { declaration: Some((a, ..)), .. },
+                       F::LexicalCallable { declaration: Some((b, ..)), .. }) => local.push((*a, *b)),
+                    _ => {},
                 }
             }
             true
         }
         (F::BindShape { receivers: a, origin: ao, fallible: af, allocated: aa, operands: lhs, .. },
          F::BindShape { receivers: b, origin: bo, fallible: bf, allocated: ba, operands: rhs, .. }) =>
-            a == b && ao == bo && af == bf && aa == ba && equal_operands(lhs, rhs),
+            ao == bo && af == bf && aa == ba && a.len() == b.len() && a.iter().zip(b).all(
+                |((an, at, ac, ae),(bn, bt, bc, be))| an == bn && ac == bc && ae == be && same_type(Some(at), Some(bt))
+            ) && equal_operands(lhs, rhs),
+        (F::LexicalCallable { declaration: a, formals: af, parameters: ap, body: lhs },
+         F::LexicalCallable { declaration: b, formals: bf, parameters: bp, body: rhs }) => {
+            if ap != bp { return false; }
+            let mut local = binders.to_vec();
+            match (a,b) {
+                (Some((a, an, at, ag)), Some((b, bn, bt, bg)))
+                    if an == bn && ag == bg && same_type(Some(at), Some(bt)) => local.push((*a,*b)),
+                (None, None) => {},
+                _ => return false,
+            }
+            local.push((*af, *bf));
+            same_shape_in_scope(lhs, rhs, terms, &local)
+        }
         (F::AssignShape { operator: a, targets: lhs, values: lv },
          F::AssignShape { operator: b, targets: rhs, values: rv }) =>
             a == b && equal_operands(lhs, rhs) && equal_operands(lv, rv),
@@ -249,9 +280,17 @@ fn same_shape_in_scope(
             a == b && equal_operands(lhs, rhs),
         (F::Core { operation: a, type_arguments: ta, operands: lhs },
             F::Core { operation: b, type_arguments: tb, operands: rhs }) =>
-            a == b && ta == tb && equal_operands(lhs, rhs),
-        (F::Invoke { callee: a, operands: lhs }, F::Invoke { callee: b, operands: rhs }) =>
-            a == b && equal_operands(lhs, rhs),
+            a == b && same_types(ta, tb) && equal_operands(lhs, rhs),
+        (F::Invoke { callee: a, operands: lhs }, F::Invoke { callee: b, operands: rhs }) => {
+            let same_lexical = match (a.lexical_binding, b.lexical_binding) {
+                (None, None) => true,
+                (Some((a, i)), Some((b, j))) => i == j && same_binder(&a, &b, binders),
+                _ => false,
+            };
+            a.name == b.name && a.receiver == b.receiver && a.binding == b.binding && same_lexical
+                && same_types(&a.type_arguments, &b.type_arguments) && a.overload == b.overload
+                && a.overload_origin == b.overload_origin && equal_operands(lhs, rhs)
+        }
         (F::IndexedInvoke { place: a, operands: lhs }, F::IndexedInvoke { place: b, operands: rhs }) =>
             same_shape_in_scope(a, b, terms, binders) && equal_operands(lhs, rhs),
         (F::ValueField { name: a, receiver: r, indices: lhs }, F::ValueField { name: b, receiver: s, indices: rhs }) =>
