@@ -9296,12 +9296,14 @@ impl StructuralWalker<'_, '_> {
         for (producer, expression) in evaluations.iter_mut().zip(&assignment.values) {
             let exact = match expression {
                 ScalarExpression::Assignment(previous) => Some(previous.targets.len()),
-                ScalarExpression::Block(block) => Some(block.final_output_values.len()),
+                // An ordinary empty block may still be a unit value in
+                // a value position. Zero physical size is not zero lanes.
+                ScalarExpression::Block(block) => Some(block.final_output_values.len().max(1)),
                 ScalarExpression::UnitIf { .. } => Some(0),
                 ScalarExpression::Match { .. } | ScalarExpression::If { .. } =>
                     self.structure.conditional_output_projections.get(&producer.expression).map(|row| row.types.len())
                         .or_else(|| self.structure.checked_types.expressions.get(&producer.expression)
-                            .map(|ty| usize::from(!matches!(ty, ScalarType::Unit)))),
+                            .map(|_| 1)),
                 ScalarExpression::Call { .. } | ScalarExpression::IndexedCall { .. } =>
                     self.checked_call_signatures.get(&producer.expression)
                         .map(|signature| signature.outputs.outputs.len()),
