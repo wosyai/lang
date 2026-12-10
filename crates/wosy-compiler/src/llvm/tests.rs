@@ -168,6 +168,40 @@ if (inspect() != 1) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_startup_cell_retires_at_the_authored_inner_scope() {
+    let source = r#"%%start
+struct Packet { u8 pad; u8 value; }
+*u8() make = fn {
+    Packet packet = { .pad = 2; .value = 7; };
+    &packet.value
+};
+u8 value = if (true) {
+    *u8 item = make();
+    if (item != null) { *item } else { 0 }
+} else { 0 };
+if (value != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(rows.len(), 1, "{target:?}");
+        assert_eq!(rows[0].calls.len(), 1, "{target:?}");
+        assert!(matches!(rows[0].calls[0], (crate::scalar::PreparedTransportCaller::Startup(_),
+            crate::scalar::PreparedTransportUse::Retain(_))), "{target:?}");
+        let plans = rows.into_iter().map(|row|
+            super::owner_receipt::ProjectedProducerDefinition::from_prepared_row(transport.prepared(), row)).collect::<Vec<_>>();
+        let plans = plans.iter().collect::<Vec<_>>();
+        let ir = render_prepared_partition(&prepared, &plans)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        run_linked_ownership_fixture("local-startup-transport", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_emission_instance_distinguishes_same_width_types() {
     let prepared = prepare_initializer_test(r#"%%start
 generic Z;

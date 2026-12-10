@@ -569,10 +569,9 @@ impl<'ctx> InstalledProjectedCall<'ctx> {
         self, context: &'ctx Context, builder: &Builder<'ctx>,
         prepared: &crate::PreparedScalarProject, scope: &crate::SemanticExecutionAddress,
         instance: Option<&crate::SemanticInstanceId>, executed: crate::SemanticFlowPoint,
-        nodes: &CallableBodyCallNodes<'_>, block: &ScalarBlock,
+        leave: crate::SemanticFlowPoint,
         receivers: &crate::scalar::ProjectedRetainedReceivers<'_>,
     ) -> Result<(), String> {
-        let leave = nodes.semantic_scope_exit(block).ok_or("parked receipt has no prepared lexical exit")?;
         let presence = receivers.normal_scope_retirement(prepared, scope, instance, executed, leave, self.owner_lane)
             .ok_or("parked receipt cannot retire on this scope edge")?;
         // This edge's status can differ from birth. The scope plan
@@ -587,13 +586,12 @@ pub(super) fn move_projected_call_into_binding<'ctx>(
     published: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
     prepared: &crate::PreparedScalarProject, scope: &crate::SemanticExecutionAddress,
     instance: Option<&crate::SemanticInstanceId>, executed: crate::SemanticFlowPoint,
-    nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding,
+    installed: crate::SemanticFlowPoint, receiver_count: usize,
     receivers: &crate::scalar::ProjectedRetainedReceivers<'_>,
 ) -> Result<InstalledProjectedCall<'ctx>, String> {
-    let installed = nodes.semantic_binding_install(binding).ok_or("projected receiving group has no prepared installation")?;
     let mut group = None;
     let mut lanes = BTreeSet::new();
-    for receiver in 0..binding.receivers.len() {
+    for receiver in 0..receiver_count {
         let Some((lane, owner, presence)) = receivers.bind_receiver(
             prepared, scope, instance, executed, installed, receiver,
         ) else { continue; };
@@ -1015,8 +1013,10 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 }
                 ProjectedCallerDefinition::Lexical(..) =>
                     return Err("projected lexical caller has no exact supported entry".into()),
-                ProjectedCallerDefinition::Startup(module) if matches!(authorization, ProjectedCallUse::Discard(_))
-                    && authorization.caller_instance().is_none() => {
+                ProjectedCallerDefinition::Startup(module) if authorization.caller_instance().is_none()
+                    && (matches!(authorization, ProjectedCallUse::Discard(_))
+                        || matches!(authorization, ProjectedCallUse::Retain(row)
+                            if row.startup_block_retirement(self.prepared, self.scope, self.instance))) => {
                     self.prepared.project().modules.get(module).map(|row| Scope::ModuleInitialization((&row.source).into()))
                 }
                 ProjectedCallerDefinition::Startup(_) =>
@@ -1619,26 +1619,14 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         &mut self, context: &'ctx Context, builder: &Builder<'ctx>,
         nodes: &InitializerCallNodes<'_>, binding: &crate::ScalarBinding,
     ) -> Result<(), String> {
-        let ProjectedCallUse::Discard(authorization) = self.authorization else { return Ok(()); };
-        if !nodes.matches_semantic_startup(authorization.caller()) ||
-            nodes.semantic_binding_install(binding) != Some(self.install)
-        {
-            return Ok(());
-        }
-        let (_, release) = authorization.exact_binding(self.prepared, self.producer, self.authorization.caller_instance(), self.producer_instance)
-            .ok_or("missing exact initializer discard edge")?;
-        retire_projected_call_at(context, builder, &mut self.staged, self.prepared,
-            authorization.caller(), self.authorization.caller_instance(), self.executed, release, authorization)?;
-        if !self.staged.is_empty() {
-            return Err("initializer has unmatched physical ownership transport".into());
-        }
-        Ok(())
+        if !nodes.matches_semantic_startup(self.authorization.caller()) { return Ok(()); }
+        let Some(installed) = nodes.semantic_binding_install(binding) else { return Ok(()); };
+        self.finish_binding(context, builder, installed, binding.receivers.len())
     }
 
     pub(super) fn owns_binding_receiver(
-        &self, nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding, receiver: usize,
+        &self, installed: crate::SemanticFlowPoint, receiver: usize,
     ) -> bool {
-        let Some(installed) = nodes.semantic_binding_install(binding) else { return false; };
         match self.authorization {
             ProjectedCallUse::Retain(authorization) => installed == self.install &&
                 authorization.bind_receiver(self.prepared, authorization.caller(), self.authorization.caller_instance(), self.executed,
@@ -1650,11 +1638,11 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
     }
 
     pub(super) fn finish_binding(
-        &mut self, context: &'ctx Context, state: &EmitState<'ctx, '_>,
-        nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding,
+        &mut self, context: &'ctx Context, builder: &Builder<'ctx>,
+        installed: crate::SemanticFlowPoint, receiver_count: usize,
     ) -> Result<(), String> {
         if let ProjectedCallUse::Relay(relay) = self.authorization {
-            if relay.local_install().is_some_and(|expected| nodes.semantic_binding_install(binding) == Some(expected)) {
+            if relay.local_install() == Some(installed) {
                 if self.staged.is_empty() || self.relay_bound {
                     return Err("a binding relay lost its unique incoming owner receipt".into());
                 }
@@ -1662,18 +1650,18 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             }
             return Ok(());
         }
-        if nodes.semantic_binding_install(binding) != Some(self.install) { return Ok(()); }
+        if installed != self.install { return Ok(()); }
         match self.authorization {
             ProjectedCallUse::Discard(authorization) => {
                 let (_, release) = authorization.exact_binding(self.prepared, self.producer, self.authorization.caller_instance(), self.producer_instance)
                     .ok_or("missing exact discard edge")?;
-                retire_projected_call_at(context, state.builder, &mut self.staged, self.prepared,
+                retire_projected_call_at(context, builder, &mut self.staged, self.prepared,
                     authorization.caller(), self.authorization.caller_instance(), self.executed, release, authorization)?;
             }
             ProjectedCallUse::Retain(authorization) => {
                 if self.parked.is_some() { return Err("projected binding still carries a previous owner".into()); }
                 self.parked = Some(move_projected_call_into_binding(&mut self.staged,
-                    self.prepared, authorization.caller(), self.authorization.caller_instance(), self.executed, nodes, binding, authorization)?);
+                    self.prepared, authorization.caller(), self.authorization.caller_instance(), self.executed, installed, receiver_count, authorization)?);
             }
             ProjectedCallUse::Relay(_) => return Err("returned owner is not a local receiver".into()),
         }
@@ -1683,7 +1671,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         if let Some(discard) = self.discard_alongside_retained {
             let (_, release) = discard.exact_binding(self.prepared, self.producer, self.authorization.caller_instance(), self.producer_instance)
                 .ok_or("missing exact discard endpoint alongside retained backing")?;
-            retire_projected_call_at(context, state.builder, &mut self.staged, self.prepared,
+            retire_projected_call_at(context, builder, &mut self.staged, self.prepared,
                 discard.caller(), self.authorization.caller_instance(), self.executed, release, discard)?;
         }
         if !self.staged.is_empty() {
@@ -1721,6 +1709,26 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         Ok(())
     }
 
+    pub(super) fn finish_retained_scope(
+        &mut self, context: &'ctx Context, builder: &Builder<'ctx>, leave: crate::SemanticFlowPoint,
+    ) -> Result<(), String> {
+        let ProjectedCallUse::Retain(authorization) = self.authorization else {
+            return Err("lexical scope does not own a retained projected result".into());
+        };
+        let (_, _, expected) = authorization.exact_binding(self.prepared, self.producer, self.authorization.caller_instance(), self.producer_instance)
+            .ok_or("missing exact cleanup edge")?;
+        if leave != expected { return Ok(()); }
+        let authored_count = authorization.explicit_binding(
+            self.prepared, self.producer, authorization.caller_instance(), self.producer_instance)
+            .map_or(0, |(_, _, authored)| authored.len());
+        if authored_count != self.authored_releases_emitted.len() {
+            return Err("conditional cleanup lost the exact authored retirement".into());
+        }
+        let parked = self.parked.take().ok_or("chosen projected scope exit has no original backing")?;
+        parked.retire_at_normal_scope_exit(context, builder, self.prepared, authorization.caller(),
+            self.authorization.caller_instance(), self.executed, leave, authorization)
+    }
+
     pub(super) fn finish_scope(
         &mut self, context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
         nodes: &CallableBodyCallNodes<'_>, block: &ScalarBlock,
@@ -1728,20 +1736,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         let Some(leave) = nodes.semantic_scope_exit(block) else { return Ok(()); };
         match self.authorization {
             ProjectedCallUse::Discard(_) => Ok(()),
-            ProjectedCallUse::Retain(authorization) => {
-                let (_, _, expected) = authorization.exact_binding(self.prepared, self.producer, self.authorization.caller_instance(), self.producer_instance)
-                    .ok_or("missing exact cleanup edge")?;
-                if leave != expected { return Ok(()); }
-                let authored_count = authorization.explicit_binding(
-                    self.prepared, self.producer, authorization.caller_instance(), self.producer_instance)
-                    .map_or(0, |(_, _, authored)| authored.len());
-                if authored_count != self.authored_releases_emitted.len() {
-                    return Err("conditional cleanup lost the exact authored retirement".into());
-                }
-                let parked = self.parked.take().ok_or("chosen projected scope exit has no original backing")?;
-                parked.retire_at_normal_scope_exit(context, state.builder, self.prepared, authorization.caller(),
-                    self.authorization.caller_instance(), self.executed, nodes, block, authorization)
-            }
+            ProjectedCallUse::Retain(_) => self.finish_retained_scope(context, state.builder, leave),
             ProjectedCallUse::Relay(relay) => {
                 if leave != self.install { return Ok(()); }
                 if relay.local_install().is_some() && !self.relay_bound {

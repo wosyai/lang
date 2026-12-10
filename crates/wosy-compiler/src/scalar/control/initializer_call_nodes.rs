@@ -17,6 +17,8 @@ mod initializer_facts_tests;
 pub(crate) struct InitializerCallNodes<'a> {
     #[cfg(test)]
     semantic_bindings: HashMap<*const ScalarBinding, BlockPosition>,
+    #[cfg(test)]
+    semantic_blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     source: &'a SourceIdentity,
     targets: HashMap<*const ScalarExpression, (usize, &'a ModuleInitializationCallTarget)>,
     members: HashMap<*const ScalarExpression, BoundInitializerMember<'a>>,
@@ -121,6 +123,8 @@ impl<'a> InitializerCallNodes<'a> {
         let mut nodes = Self {
             #[cfg(test)]
             semantic_bindings: HashMap::new(),
+            #[cfg(test)]
+            semantic_blocks: HashMap::new(),
             source: &region.source,
             targets: HashMap::with_capacity(topology.calls.len()),
             members: HashMap::with_capacity(topology.identities.members.len()),
@@ -284,7 +288,7 @@ impl<'a> InitializerCallNodes<'a> {
             .into_iter().filter_map(|(key, occurrence)|
                 imported.get(&occurrence).map(|site| (key, *site))).collect();
         #[cfg(test)]
-        { nodes.semantic_bindings = proof.bindings; }
+        { nodes.semantic_bindings = proof.bindings; nodes.semantic_blocks = proof.blocks; }
         nodes.lexical_constructions = proof.lexical_constructions;
         #[cfg(test)]
         { nodes.lexical_sites = proof.lexical_sites; }
@@ -336,6 +340,12 @@ impl<'a> InitializerCallNodes<'a> {
     pub(crate) fn semantic_binding_install(&self, binding: &ScalarBinding) -> Option<super::super::SemanticFlowPoint> {
         let position = self.semantic_bindings.get(&std::ptr::from_ref(binding))?;
         Some(super::super::SemanticFlowPoint::Install { block: position.block.0, item: position.item })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn semantic_scope_exit(&self, block: &ScalarBlock) -> Option<super::super::SemanticFlowPoint> {
+        let position = self.semantic_blocks.get(&std::ptr::from_ref(block))?;
+        Some(super::super::SemanticFlowPoint::Leave(super::super::SemanticNode::Block(position.0)))
     }
 
     #[cfg(test)]

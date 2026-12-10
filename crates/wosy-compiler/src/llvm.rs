@@ -3034,11 +3034,9 @@ fn store_binding_outputs<'ctx, 'module>(
         }
         transition_runtime_array_binding_initialization(state, name, ty, &binding.value, position)?;
         #[cfg(test)]
-        let projected_owner = state.body_call_nodes.and_then(|nodes| {
-            let install = nodes.semantic_binding_install(binding)?;
-            let site = state.projected_callers.installed_at(install)?;
-            state.projected_callers.call(site).map(|caller| (caller, nodes))
-        }).is_some_and(|(caller, nodes)| caller.owns_binding_receiver(nodes, binding, position));
+        let projected_owner = projected_installation(state, binding)
+            .and_then(|(install, site)| state.projected_callers.call(site).map(|caller| (caller, install)))
+            .is_some_and(|(caller, install)| caller.owns_binding_receiver(install, position));
         #[cfg(not(test))]
         let projected_owner = false;
         if !projected_owner {
@@ -5050,6 +5048,14 @@ fn emit_project_block_at<'ctx, 'module>(
         let mut caller = state.projected_callers.remove(site).ok_or("missing anchored ownership route")?;
         caller.finish_scope(context, state, nodes, block)?;
         state.projected_callers.replace(caller);
+    } else if state.body_call_nodes.is_none() {
+        if let Some((leave, site)) = state.initializer_nodes.and_then(|nodes| {
+            let leave = nodes.semantic_scope_exit(block)?;
+            Some((leave, state.projected_callers.leaving_at(leave)?))
+        }) {
+            let caller = state.projected_callers.call_mut(site).ok_or("missing anchored startup scope route")?;
+            caller.finish_retained_scope(context, state.builder, leave)?;
+        }
     }
     ownership::release_scope_named_objects(context, state, &storage_scope)?;
     if matches!(emission, BlockEmission::Return(_)) {
@@ -7424,6 +7430,18 @@ fn emit_block_item<'ctx, 'module>(
     }
 }
 
+#[cfg(test)]
+fn projected_installation(
+    state: &EmitState<'_, '_>, binding: &crate::ScalarBinding,
+) -> Option<(crate::SemanticFlowPoint, crate::SemanticFlowPoint)> {
+    let install = if let Some(nodes) = state.body_call_nodes {
+        nodes.semantic_binding_install(binding)?
+    } else {
+        state.initializer_nodes?.semantic_binding_install(binding)?
+    };
+    Some((install, state.projected_callers.installed_at(install)?))
+}
+
 fn emit_project_block_item<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -7492,12 +7510,9 @@ fn emit_project_block_item<'ctx, 'module>(
             let value = emit_project_binding_value(context, state, binding, module, modules)?;
             store_binding_outputs(context, state, binding, value)?;
             #[cfg(test)]
-            if let Some((nodes, site)) = state.body_call_nodes.and_then(|nodes| {
-                let endpoint = nodes.semantic_binding_install(binding)?;
-                Some((nodes, state.projected_callers.installed_at(endpoint)?))
-            }) {
+            if let Some((install, site)) = projected_installation(state, binding) {
                 let mut caller = state.projected_callers.remove(site).ok_or("missing anchored ownership route")?;
-                caller.finish_binding(context, state, nodes, binding)?;
+                caller.finish_binding(context, state.builder, install, binding.receivers.len())?;
                 state.projected_callers.replace(caller);
             }
             Ok(EmitValue::Unit)

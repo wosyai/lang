@@ -908,6 +908,20 @@ impl ProjectedRetainedReceivers<'_> {
         Some((read.executed, install?, retirement.edge.to))
     }
 
+    /// Only transient block bindings can settle on an initializer
+    /// Leave(Block). A module-owned binding requires a shutdown plan.
+    pub(crate) fn startup_block_retirement(
+        &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
+        producer_instance: Option<&super::SemanticInstanceId>,
+    ) -> bool {
+        matches!(self.caller.scope, super::SemanticExecutionAddress::ModuleInitialization(_))
+            && self.use_site.effects.authored_edges.is_empty()
+            && self.use_site.effects.retained_aliases.iter().all(|(_, port)|
+                matches!(port, ResourcePort::Binding { storage: super::SemanticStorageFact::Local(_), .. }))
+            && self.exact_binding(prepared, producer, None, producer_instance).is_some_and(|(_, _, leave)|
+                matches!(leave, SemanticFlowPoint::Leave(SemanticNode::Block(_))))
+    }
+
     /// An authored checked free takes the original owner exactly once;
     /// this route must never masquerade as a lexical cleanup endpoint.
     pub(crate) fn explicit_binding(
