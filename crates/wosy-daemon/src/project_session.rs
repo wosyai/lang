@@ -94,6 +94,14 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
         self.engines.comptime(store, plan, prepared)
     }
 
+    fn admit_watches<'a>(
+        &self, selected: impl IntoIterator<Item = &'a crate::comptime::FragmentAnchor>,
+        reports: Vec<wosy_protocol::comptime_key::WatchReport>,
+    ) -> Result<BTreeMap<wosy_protocol::ComptimeDeclaration, crate::comptime::WatchEvidence>, Error> {
+        self.plan.as_ref().ok_or(Error::Invalid("no authenticated compiler project plan"))?
+            .admit_comptime_watch_round(selected, reports)
+    }
+
     fn validate_comptime(&mut self, store: &GraphStore, prepared: &PreparedRevision, requested: &ExpectedInvocation,
         value: &ComptimeValue) -> Result<(), Error> {
         let plan = self.plan.as_ref().ok_or(Error::Invalid("no authenticated compiler project plan"))?;

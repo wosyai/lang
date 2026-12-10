@@ -185,6 +185,7 @@ pub enum Request {
         maximum_bytes: u32,
     },
     ReadWitness { root: Identity, witness: Identity, offset: u64, maximum_bytes: u32 },
+    ReportComptimeWatches { batch: comptime_key::WatchBatch },
 }
 
 /// A named declaration in the consuming project's installed resolution.
@@ -255,6 +256,8 @@ pub enum Response {
     WitnessChunk {
         witness: Identity, digest: Identity, offset: u64, total_bytes: u64, bytes: Vec<u8>,
     },
+    ComptimeWatchesNeeded { challenge: comptime_key::WatchChallenge, lease: RootLease },
+
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -342,10 +342,15 @@ impl ComptimeInputs {
     /// this admitted context so reinserting a warm result still owns them.
     #[cfg(feature = "compiler-kernel")]
     pub fn install_watches(&mut self, evidence: WatchEvidence) -> Vec<Node> {
-        self.watch_rules = evidence.rules;
-        self.matching_files = evidence.files;
-        self.watch_fingerprints = Some(evidence.fingerprints);
+        self.apply_watches(&evidence);
         evidence.nodes
+    }
+
+    #[cfg(feature = "compiler-kernel")]
+    pub(crate) fn apply_watches(&mut self, evidence: &WatchEvidence) {
+        self.watch_rules = evidence.rules;
+        self.matching_files.clone_from(&evidence.files);
+        self.watch_fingerprints = Some(evidence.fingerprints.clone());
     }
 
     #[cfg(feature = "compiler-kernel")]

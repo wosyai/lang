@@ -112,7 +112,7 @@ pub(crate) async fn serve_registered<P: crate::session::CompilerProducers + Send
         let scope = selected_scope()?;
         let session = Arc::clone(&session);
         let cas = Arc::clone(&cas);
-        let compilation = matches!(request, Request::Prepare { .. } | Request::Derive { .. });
+        let compilation = matches!(request, Request::Prepare { .. } | Request::ReportComptimeWatches { .. } | Request::Derive { .. });
         let mut retention_budget = None;
         let previous = if compilation { &mut parked } else { &mut retention_budget };
         if !storage.can_fit_with_preparation(estimated, previous.as_ref()) {

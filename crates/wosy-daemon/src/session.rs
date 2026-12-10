@@ -2,13 +2,13 @@
 //! supplies the resolution and producers; the wire never provides facts,
 //! compiler verdicts, current operands, or resolved project inputs.
 use crate::{
-    comptime::{accept_with_source, bind_retained_values, ComptimeInputs, ComptimeValue, EvaluatorCode, ExpectedInvocation, FragmentAnchor},
+    comptime::{accept_with_source, bind_retained_values, ComptimeInputs, ComptimeValue, EvaluatorCode, ExpectedInvocation, FragmentAnchor, WatchEvidence},
     graph::{Error, GraphStore, JobClaim, JobStatus, LeaseGrant, Node, Retainer, RootKind, SnapshotId},
     projection::{admit_projection, restore_projection, ReadyProjection, RestoredProjection, BuildRecord, CheckRecord, Producer},
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedConfiguration, ResolvedRouting, RoutingError, SourceCatalog},
 };
 use std::collections::{BTreeMap, BTreeSet};
-use wosy_protocol::{Artifact, ComptimeFragment, Diagnostic, Outcome, Projection, Request, Response, RootLease};
+use wosy_protocol::{Artifact, ComptimeDeclaration, ComptimeFragment, Diagnostic, Outcome, Projection, Request, Response, RootLease};
 
 /// Descriptor supplied by the real compiler emitter. Do not allocate
 /// evaluator wire bytes before authorizing and ranking the prior graph.
@@ -109,6 +109,11 @@ pub trait CompilerProducers {
 
     fn select_comptime(&mut self, store: &GraphStore, prepared: &PreparedRevision) -> Result<SelectedComptime, Error>;
 
+    fn admit_watches<'a>(
+        &self, selected: impl IntoIterator<Item = &'a FragmentAnchor>,
+        reports: Vec<wosy_protocol::comptime_key::WatchReport>,
+    ) -> Result<BTreeMap<ComptimeDeclaration, WatchEvidence>, Error>;
+
     /// Validate the compiler's concrete type and canonical value encoding
     /// before any evaluator output becomes an immutable compiler input.
     fn validate_comptime(
@@ -138,19 +143,29 @@ struct Pending {
     projection: Projection,
 }
 
+struct PendingWatches {
+    prepared: PreparedRevision,
+    selected: SelectedComptime,
+    prior: Option<wosy_protocol::Identity>,
+    challenge: wosy_protocol::comptime_key::WatchChallenge,
+    lease: RootLease,
+    projection: Projection,
+}
+
 pub struct Session<P> {
     store: std::sync::Arc<GraphStore>,
     producers: P,
     principal: Retainer,
     pending: Option<Pending>,
+    pending_watches: Option<PendingWatches>,
 }
 
 impl<P: CompilerProducers> Session<P> {
     pub fn new(store: std::sync::Arc<GraphStore>, principal: Retainer, producers: P) -> Self {
-        Self { store, principal, producers, pending: None }
+        Self { store, principal, producers, pending: None, pending_watches: None }
     }
 
-    pub(crate) fn has_preparation(&self) -> bool { self.pending.is_some() }
+    pub(crate) fn has_preparation(&self) -> bool { self.pending.is_some() || self.pending_watches.is_some() }
 
     pub(crate) async fn read_partition(
         &self, cas: &crate::graph::CasStore, now: u64, selected: crate::partition::Selection,
@@ -240,7 +255,7 @@ impl<P: CompilerProducers> Session<P> {
                 })
             }
             Request::Prepare { base, revision, lowered, projection } => {
-                if self.pending.is_some() {
+                if self.has_preparation() {
                     return Err(Error::Invalid("prior preparation has not been consumed"));
                 }
                 if projection == Projection::Parse {
@@ -265,21 +280,20 @@ impl<P: CompilerProducers> Session<P> {
                     }
                     Ok(PreparationResponse::Prepared(prepared)) => {
                         let selected = self.producers.select_comptime(&self.store, &prepared)?;
-                        let prior = if let Some(previous) = base.filter(|_| !selected.invocations.is_empty()) {
-                            self.store.read_authorized(previous, self.principal, now).await?
-                        } else { None };
-                        let (expected, missing, evidence) = selected.schedule(
-                            prior.as_ref().map(|(_, selected)| selected),
-                        ).await?;
-                        let sources: BTreeMap<_, _> = evidence.iter()
-                            .filter(|node| node.kind() == crate::graph::NodeKind::ComptimeSource)
-                            .map(|node| node.id().map(|id| (id.wire().0, id))).collect::<Result<_, _>>()?;
-                        if expected.iter().any(|row| !sources.contains_key(&row.fragment.0)) {
-                            return Err(Error::Invalid("comptime invocation lacks a selected authored source node"));
+                        if selected.invocations.is_empty() {
+                            return self.begin_evaluation(prepared, selected, base, now, prepared_lease, projection).await;
                         }
-                        let preparation = prepared.snapshot.wire();
-                        self.pending = Some(Pending { prepared, invocations: expected, evidence, sources, projection });
-                        Ok(Response::Prepared { preparation, lease: prepared_lease, fragments: missing })
+                        let challenge = wosy_protocol::comptime_key::WatchChallenge {
+                            preparation: prepared.snapshot.wire(),
+                            declarations: selected.invocations.iter().map(|row| row.inputs.declaration())
+                                .collect::<BTreeSet<_>>().into_iter().collect(),
+                        };
+                        challenge.validate()?;
+                        self.pending_watches = Some(PendingWatches {
+                            prepared, selected, prior: base, challenge: challenge.clone(),
+                            lease: prepared_lease, projection,
+                        });
+                        Ok(Response::ComptimeWatchesNeeded { challenge, lease: prepared_lease })
                     }
                     Err(crate::prepare::PrepareError::Graph(Error::ObservationChanged)) => Ok(Response::ObservationChanged),
                     Err(crate::prepare::PrepareError::Graph(error)) => Err(error),
@@ -287,6 +301,30 @@ impl<P: CompilerProducers> Session<P> {
                         Err(Error::Invalid("Prepare rejection lacked its committed source root"))
                     }
                 }
+            }
+            Request::ReportComptimeWatches { batch } => {
+                let Some(mut pending) = self.pending_watches.take() else {
+                    return Ok(Response::MissingPreparation);
+                };
+                pending.challenge.admits(&batch)?;
+                if self.store.read_authorized(batch.preparation, self.principal, scope.now_unix_millis).await?.is_none() {
+                    return Ok(Response::MissingPreparation);
+                }
+                let admitted = match self.producers.admit_watches(
+                    pending.selected.invocations.iter().map(|row| row.authored.as_ref()), batch.reports,
+                ) {
+                    Ok(ready) => ready,
+                    Err(Error::ObservationChanged) => return Ok(Response::ObservationChanged),
+                    Err(error) => return Err(error),
+                };
+                for row in &mut pending.selected.invocations {
+                    let evidence = admitted.get(&row.inputs.declaration())
+                        .ok_or(Error::Invalid("verified watch reports lost a selected declaration"))?;
+                    row.inputs.apply_watches(evidence);
+                }
+                pending.selected.evidence.extend(admitted.into_values().flat_map(|row| row.nodes));
+                self.begin_evaluation(pending.prepared, pending.selected, pending.prior,
+                    scope.now_unix_millis, pending.lease, pending.projection).await
             }
             Request::Derive { preparation, comptime, projection } => {
                 if projection == Projection::Parse {
@@ -418,6 +456,25 @@ impl<P: CompilerProducers> Session<P> {
             _ => Err(Error::Invalid("retention requires the host's authenticated retention dispatcher")),
         }
     }
+    async fn begin_evaluation(
+        &mut self, prepared: PreparedRevision, selected: SelectedComptime,
+        base: Option<wosy_protocol::Identity>, now: u64, lease: RootLease, projection: Projection,
+    ) -> Result<Response, Error> {
+        let prior = if let Some(previous) = base.filter(|_| !selected.invocations.is_empty()) {
+            self.store.read_authorized(previous, self.principal, now).await?
+        } else { None };
+        let (expected, missing, evidence) = selected.schedule(prior.as_ref().map(|(_, selected)| selected)).await?;
+        let sources: BTreeMap<_, _> = evidence.iter()
+            .filter(|node| node.kind() == crate::graph::NodeKind::ComptimeSource)
+            .map(|node| node.id().map(|id| (id.wire().0, id))).collect::<Result<_, _>>()?;
+        if expected.iter().any(|row| !sources.contains_key(&row.fragment.0)) {
+            return Err(Error::Invalid("comptime invocation lacks a selected authored source node"));
+        }
+        let preparation = prepared.snapshot.wire();
+        self.pending = Some(Pending { prepared, invocations: expected, evidence, sources, projection });
+        Ok(Response::Prepared { preparation, lease, fragments: missing })
+    }
+
 }
 
 fn wire_lease(grant: LeaseGrant) -> RootLease {
