@@ -155,8 +155,10 @@ impl FloatIntegerProjection {
                 if let Some(exact) = super::pure::exact_integer_value(path, right) {
                     return Self::compare(path, left, &Value::Integer(Term::constant(exact)), relation);
                 }
-                return Self::compare(path, &Value::Integer(Term::constant(super::pure::exact_integer_value(path, left)?)),
-                    right, relation);
+                if let Some(exact) = super::pure::exact_integer_value(path, left) {
+                    return Self::compare(path, &Value::Integer(Term::constant(exact)), right, relation);
+                }
+                return compare_integer_enclosures(path, left, right, relation);
             }
             (Value::FloatIntegerProjection(image), other) => (image, other, relation),
             (other, Value::FloatIntegerProjection(image)) => (image, other, reverse_relation(relation)),
@@ -174,11 +176,17 @@ impl FloatIntegerProjection {
         if let Some(exact) = super::pure::exact_integer_value(path, &Value::FloatIntegerProjection(image.clone())) {
             return super::pure::integer_comparison(path, &Value::Integer(Term::constant(exact)), other, relation);
         }
-        let a = image.bounds(path)?;
-        let b = super::pure::integer_bounds(path, other)?;
-        IntegerBounds { low: a.low.zip(b.high).map(|(x, y)| x - y),
-            high: a.high.zip(b.low).map(|(x, y)| x - y) }.decide_zero(relation).map(Condition::Constant)
+        compare_integer_enclosures(path, &Value::FloatIntegerProjection(image.clone()), other, relation)
     }
+}
+
+fn compare_integer_enclosures(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
+    -> Option<Condition>
+{
+    let a = super::pure::integer_bounds(path, left)?;
+    let b = super::pure::integer_bounds(path, right)?;
+    IntegerBounds { low: a.low.zip(b.high).map(|(x, y)| x - y),
+        high: a.high.zip(b.low).map(|(x, y)| x - y) }.decide_zero(relation).map(Condition::Constant)
 }
 
 pub(super) fn integer(value: &Value) -> Option<BigInt> {

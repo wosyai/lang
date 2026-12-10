@@ -124,15 +124,54 @@ impl FiniteOrder {
         }
     }
 
+    fn enclosing_ranks(path: &PathCondition, value: &Value) -> Option<(Self, (u64, u64))> {
+        let rank = |value| u64::try_from(Self::observe(&value)?.1.exact_constant()?).ok();
+        match value {
+            Value::FloatProjection(image) => Some((image.order(), image.rank_bounds(path)?)),
+            Value::IntegerFloat(image) => {
+                let bounds = super::pure::integer_bounds(path, image.integer())?;
+                Some((image.order(), (rank(image.at(&bounds.low?)?)?, rank(image.at(&bounds.high?)?)?)))
+            }
+            Value::RoundedIntegerFloat(image) => {
+                let bounds = super::pure::integer_bounds(path, image.integer())?;
+                Some((image.order(), (rank(image.at(&bounds.low?)?)?, rank(image.at(&bounds.high?)?)?)))
+            }
+            ordinary => {
+                let (order, rank) = Self::rank_expression(ordinary)?;
+                let bounds = super::pure::integer_bounds(path, &rank)?;
+                Some((order, (u64::try_from(bounds.low?).ok()?, u64::try_from(bounds.high?).ok()?)))
+            }
+        }
+    }
+
+    /// An exact decision when all values of the two rank enclosures
+    /// agree on the relation. Numeric order coalesces the two zeros;
+    /// representation order keeps them separate.
+    fn rank_bounds_fact(path: &PathCondition, left: &Value, right: &Value,
+                        relation: Relation, representation: bool) -> Option<Condition> {
+        let (order, (a_lo, a_hi)) = Self::enclosing_ranks(path, left)?;
+        let (other, (b_lo, b_hi)) = Self::enclosing_ranks(path, right)?;
+        if order != other { return None; }
+        let zero = if representation { None } else { order.negative_zero_rank() };
+        let normalized = |rank| BigInt::from(rank - u64::from(zero.is_some_and(|zero| rank > zero)));
+        super::IntegerBounds {
+            low: Some(normalized(a_lo) - normalized(b_hi)),
+            high: Some(normalized(a_hi) - normalized(b_lo)),
+        }.decide_zero(relation).map(Condition::Constant)
+    }
+
     pub(super) fn same_representation(path: &PathCondition, left: &Value, right: &Value) -> Option<Condition> {
         if matches!(left, Value::FloatProjection(_)) || matches!(right, Value::FloatProjection(_)) {
-            return super::FloatProjection::compare(path, left, right, Relation::Eq, true);
+            return super::FloatProjection::compare(path, left, right, Relation::Eq, true)
+                .or_else(|| Self::rank_bounds_fact(path, left, right, Relation::Eq, true));
         }
         if matches!(left, Value::RoundedIntegerFloat(_)) || matches!(right, Value::RoundedIntegerFloat(_)) {
-            return compare_rounded_integer(path, left, right, Relation::Eq, true);
+            return compare_rounded_integer(path, left, right, Relation::Eq, true)
+                .or_else(|| Self::rank_bounds_fact(path, left, right, Relation::Eq, true));
         }
         if matches!(left, Value::IntegerFloat(_)) || matches!(right, Value::IntegerFloat(_)) {
-            return compare_integer_float(path, left, right, Relation::Eq, true);
+            return compare_integer_float(path, left, right, Relation::Eq, true)
+                .or_else(|| Self::rank_bounds_fact(path, left, right, Relation::Eq, true));
         }
         let (order, left) = Self::rank_expression(left)?;
         let (right_order, right) = Self::rank_expression(right)?;
@@ -159,13 +198,16 @@ impl FiniteOrder {
 
     pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value, relation: Relation) -> Option<Condition> {
         if matches!(left, Value::FloatProjection(_)) || matches!(right, Value::FloatProjection(_)) {
-            return super::FloatProjection::compare(path, left, right, relation, false);
+            return super::FloatProjection::compare(path, left, right, relation, false)
+                .or_else(|| Self::rank_bounds_fact(path, left, right, relation, false));
         }
         if matches!(left, Value::RoundedIntegerFloat(_)) || matches!(right, Value::RoundedIntegerFloat(_)) {
-            return compare_rounded_integer(path, left, right, relation, false);
+            return compare_rounded_integer(path, left, right, relation, false)
+                .or_else(|| Self::rank_bounds_fact(path, left, right, relation, false));
         }
         if matches!(left, Value::IntegerFloat(_)) || matches!(right, Value::IntegerFloat(_)) {
-            return compare_integer_float(path, left, right, relation, false);
+            return compare_integer_float(path, left, right, relation, false)
+                .or_else(|| Self::rank_bounds_fact(path, left, right, relation, false));
         }
         let (order, left) = Self::rank_expression(left)?;
         let (right_order, right) = Self::rank_expression(right)?;

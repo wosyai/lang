@@ -51,14 +51,18 @@ impl IntegerFloat {
 
     pub(super) fn exact(&self, path: &PathCondition) -> Option<Value> {
         let integer = super::pure::exact_integer_value(path, &self.integer)?;
-        if integer == BigInt::ZERO && self.negative_zero {
+        self.at(&integer)
+    }
+
+    pub(super) fn at(&self, integer: &BigInt) -> Option<Value> {
+        if integer == &BigInt::ZERO && self.negative_zero {
             return match self.order {
                 FiniteOrder::F32 => Some(Value::Float32((-0.0f32).to_bits())),
                 FiniteOrder::F64 => Some(Value::Float64((-0.0f64).to_bits())),
                 FiniteOrder::Char => None,
             };
         }
-        float_from_integer(self.order, &integer)
+        float_from_integer(self.order, integer)
     }
 }
 

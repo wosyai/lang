@@ -3594,6 +3594,14 @@ fn float_rounding_projects_integral_values_without_losing_negative_zero() {
             (floor <= input) && (input <= ceil)
                 && (floor <= near) && (near <= ceil) && !(ceil < floor)
         };
+        bool(f64, f64) verify_separated = fn(first, second) {
+            if (first >= -100.0 && first <= -10.0 && second >= 10.0 && second <= 100.0) {
+                f64 left = core.float_floor(first);
+                f64 right = core.float_ceil(second);
+                (left < right) && (left != right)
+                    && (core.float_to_sint_trunc<i64>(left) < core.float_to_sint_trunc<i64>(right))
+            } else { true }
+        };
         bool(f64) verify_gates = fn(input) {
             bool floor_ok = (core.float_floor(input) <= 0.0) == (input < 1.0);
             bool nearest_ok = (core.float_floor(core.float_round_nearest(input)) > 1.0) == (input >= 1.5);
@@ -3617,7 +3625,7 @@ fn float_rounding_projects_integral_values_without_losing_negative_zero() {
         body.template_id().unwrap().clone()
     };
     let mut eval = PreparedExecution::new(&prepared);
-    for name in ["verify_gates", "verify_brackets"] {
+    for name in ["verify_gates", "verify_brackets", "verify_separated"] {
         let SemanticLookup::Found(verified) = eval.partition_symbolic_callable(&root(name))
             else { panic!("track the authored rounding conditions"); };
         assert!(verified.pending.is_empty(), "{:?}", verified.pending.iter().map(|row| row.point).collect::<Vec<_>>());
