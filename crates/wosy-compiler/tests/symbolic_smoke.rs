@@ -2080,6 +2080,32 @@ fn multiplication_normalizes_a_wide_modular_coefficient_before_refining() {
 }
 
 #[test]
+fn affine_division_truncates_toward_zero_on_both_sides_of_zero() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::I16).unwrap();
+    let input = Term::variable(Variable(605));
+    let path = PathCondition::default().constrain_integer(&input, -100, 100).unwrap();
+    let number = |n| Value::Integer(Term::constant(n));
+    let doubled = PureOp::MulWrapping(ty.clone()).transfer(&path, &[Value::Integer(input.clone()), number(2)]).unwrap();
+    let [(path, doubled)] = doubled.values.as_slice() else { panic!("one exact band"); };
+    let odd = PureOp::AddWrapping(ty.clone()).transfer(path, &[doubled.clone(), number(1)]).unwrap();
+    let [(path, odd)] = odd.values.as_slice() else { panic!("one exact odd band"); };
+    let quotients = PureOp::DivTrunc(ty.clone()).transfer(path, &[odd.clone(), number(-2)]).unwrap();
+    assert_eq!(quotients.values.len(), 2);
+    for (path, quotient) in quotients.values {
+        let negative = path.integers().bounds(&input).high.is_some_and(|n| n < num_bigint::BigInt::ZERO);
+        let expected = Value::IntegerDifference(Difference::new(
+            Term::constant(if negative { -1 } else { 0 }), input.clone(),
+        ));
+        let equality = PureOp::CompareIntegers(Relation::Eq).transfer(&path, &[quotient, expected]).unwrap();
+        assert!(matches!(equality.values.as_slice(), [(path, Value::Bool(condition))]
+            if path.fact(condition) == ConditionFact::AlwaysTrue));
+        let remainder = PureOp::Remainder(ty.clone()).transfer(&path, &[odd.clone(), number(-2)]).unwrap();
+        assert!(matches!(remainder.values.as_slice(), [(_, Value::Integer(result))]
+            if result.exact_constant() == Some(&num_bigint::BigInt::from(if negative { -1 } else { 1 }))));
+    }
+}
+
+#[test]
 fn authored_numeric_output_preserves_the_observed_stride() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "strided-witness.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
@@ -2293,4 +2319,32 @@ fn prepared_compound_modes_use_the_same_policy_and_yield_the_previous_value() {
     assert!(matches!(run.calls[0].site, ObservedCallSite::Compound { site: SemanticAssignmentSite::Block { .. }, lane: 0, .. }));
     assert!(matches!(run.calls[2].site, ObservedCallSite::Compound { site: SemanticAssignmentSite::Expression { .. }, lane: 0, .. }));
     assert!(run.completed_call(2, run.calls[2].activation.id()).is_some_and(|row| !row.open));
+}
+
+#[test]
+fn unfinished_main_cannot_make_a_real_callee_a_fallback_symbolic_root() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "unfinished-main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        env = extern wasm "env" { u8() read; };
+        unit(u8) later = fn(value) {
+            core.require(value == 7, {.stdout = ""; .stderr = "dynamic call only"; .code = 1; .files = [];});
+        };
+        u8 left = env.read();
+        u8 right = env.read();
+        u8 value = core.mul_wrapping<u8>(left, right);
+        later(value);
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+        ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("typed package startup"); };
+    let SemanticLookup::Found(main) = &roots.main else { panic!("actual startup"); };
+    assert!(!main.pending.is_empty(), "unresolved nonlinear transfer precedes the real call");
+    assert!(roots.additional.is_empty() && roots.additional_bindings.is_empty(),
+        "do not replace a still-possible real call with arbitrary fallback inputs");
+    assert!(engine.finish_closed_contracts(&roots).unwrap().is_none());
 }

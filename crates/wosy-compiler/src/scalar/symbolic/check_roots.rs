@@ -131,11 +131,27 @@ impl CheckRoots {
         None
     }
 
-    fn ready_witness(&self) -> Option<&ContractFailure> {
-        self.partitions().find_map(|execution| execution.contract_failures.iter().find(|witness|
+    fn has_missing_sibling(&self, execution: &ExecutionPartition) -> bool {
+        // A root preselected at package scope may not have an executable
+        // result for every startup snapshot yet. For such a root the
+        // authored report's full set of sibling paths is not established.
+        let incomplete_group = |contexts: &[RootContext]| {
+            contexts.iter().any(|context| matches!(&context.execution,
+                SemanticLookup::Found(run) if std::ptr::eq(run, execution)))
+                && contexts.iter().any(|context| !matches!(context.execution, SemanticLookup::Found(_)))
+        };
+        self.additional.iter().any(|work| incomplete_group(&work.contexts))
+            || self.additional_bindings.iter().any(|work| incomplete_group(&work.contexts))
+    }
+
+    fn ready_witness(&self) -> Option<(&ExecutionPartition, &ContractFailure)> {
+        self.partitions().filter(|execution| !execution.contract_failures.is_empty() && !self.has_missing_sibling(execution))
+            .find_map(|execution| execution.contract_failures.iter().find(|witness|
             !uses_unexpanded_summary(witness)
                 && structural_counts(witness).is_some()
-                && !execution.pending.iter().any(|open| open.trace.could_extend_to(&witness.trace))))
+                && !self.partitions().filter(|other| execution.same_structural_root(other)).any(|sibling|
+                    sibling.pending.iter().any(|open| open.trace.could_extend_to(&witness.trace))))
+            .map(|witness| (execution, witness)))
     }
 
 }
@@ -212,8 +228,8 @@ impl PreparedExecution<'_> {
         // Similarly, a concrete check failure does not need to finish an
         // unrelated call. Wait if unfinished work can still affect the
         // precision of this same structural report.
-        if let Some(first) = roots.ready_witness() {
-            let output = self.output_for_structural_path(roots, first)?;
+        if let Some((execution, first)) = roots.ready_witness() {
+            let output = self.output_for_structural_path(roots, execution, first)?;
             let span = match self.location(&first.root, first.occurrence) {
                 SemanticLookup::Found(span) => Some(span), _ => None,
             };
@@ -224,11 +240,12 @@ impl PreparedExecution<'_> {
         Ok((Some(CheckVerdict::Success), None))
     }
 
-    fn output_for_structural_path(&mut self, roots: &CheckRoots, first: &ContractFailure)
+    fn output_for_structural_path(&mut self, roots: &CheckRoots, execution: &ExecutionPartition, first: &ContractFailure)
         -> Result<AuthoredCheckOutput, AuthoredOutputError>
     {
         let counts = structural_counts(first).ok_or(AuthoredOutputError::StateNotRefined)?;
-        let same = roots.violations().filter(|other|
+        let same = roots.partitions().filter(|other| execution.same_structural_root(other))
+            .flat_map(|other| &other.contract_failures).filter(|other|
             other.root == first.root && other.occurrence == first.occurrence && other.kind == first.kind
             && other.trace.same_structure(&first.trace));
         if counts.is_empty() {
@@ -255,8 +272,10 @@ impl PreparedExecution<'_> {
     {
         if !roots.is_closed() { return Ok(None); }
         if !roots.belongs_to(self.prepared) { return Err(AuthoredOutputError::MismatchedPreparedSnapshot); }
-        let Some(first) = roots.violations().next() else { return Ok(Some(ClosedContracts::NoViolation)); };
-        self.output_for_structural_path(roots, first).map(|output| Some(ClosedContracts::FirstViolation(output)))
+        let Some((execution, first)) = roots.ready_witness() else {
+            return Ok(if roots.violations().next().is_some() { None } else { Some(ClosedContracts::NoViolation) });
+        };
+        self.output_for_structural_path(roots, execution, first).map(|output| Some(ClosedContracts::FirstViolation(output)))
     }
 
     pub fn check_roots(
@@ -268,6 +287,12 @@ impl PreparedExecution<'_> {
         let mut result = CheckRoots { main, additional: Vec::new(), additional_bindings: Vec::new(), missing_templates: Vec::new() };
         if coverage == RootCoverage::MainFlowOnly { return SemanticLookup::Found(result); }
 
+        // A call hidden behind unfinished main-flow work can make a
+        // fallback root inapplicable. A diagnostic at a fabricated
+        // fallback input cannot preempt that actual call context.
+        if !matches!(&result.main, SemanticLookup::Found(main) if main.pending.is_empty()) {
+            return SemanticLookup::Found(result);
+        }
         let SemanticLookup::Found(callables) = self.package_callables(root) else {
             return SemanticLookup::Unavailable;
         };
@@ -326,10 +351,18 @@ impl PreparedExecution<'_> {
                 used.extend(run.used_templates().cloned());
                 used_bindings.extend(run.used_callable_bindings().cloned());
             }
+            let reachability_open = contexts.iter().any(|ctx| !matches!(&ctx.execution,
+                SemanticLookup::Found(run) if run.pending.is_empty()));
             match candidate {
                 CandidateRoot::Template(template) => result.additional.push(AdditionalRoot { template, contexts }),
                 CandidateRoot::Binding(symbol) => result.additional_bindings.push(AdditionalBindingRoot { symbol, contexts }),
             }
+            // A later candidate may still receive a real call from this
+            // root, through any selected callable/capture. Until that
+            // reachability is classified, neither a fallback diagnostic
+            // nor a success is justified for the later candidate.
+            if reachability_open { break; }
+
         }
         SemanticLookup::Found(result)
     }

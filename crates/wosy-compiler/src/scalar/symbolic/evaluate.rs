@@ -1045,6 +1045,7 @@ pub struct ObservationEffect {
 }
 
 pub struct ExecutionPartition {
+    entry_root: Root,
     pub root_call: Option<RootCall>,
     pub returns: Vec<ClosedReturn>,
     /// Entry snapshots are drawn from actual calls reached in this
@@ -1074,6 +1075,16 @@ pub struct ExecutionPartition {
 }
 
 impl ExecutionPartition {
+    pub(super) fn same_structural_root(&self, other: &Self) -> bool {
+        if self.entry_root != other.entry_root { return false; }
+        match (&self.root_call, &other.root_call) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left.selector == right.selector
+                && left.activation.target.type_arguments() == right.activation.target.type_arguments(),
+            _ => false,
+        }
+    }
+
     /// True/false only for a declaration actually reached in this run.
     /// Staticness across all analyzed roots is checked by the package job.
     pub fn artifact_declaration_is_uniform(&self, root: &Root, occurrence: usize) -> Option<bool> {
@@ -1774,6 +1785,7 @@ impl PreparedExecution<'_> {
             trace: PathTrace::default(),
         }));
         let mut result = ExecutionPartition {
+            entry_root: root.clone(),
             root_call,
             returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), observations_by_activation: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), completions_by_observation: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
             declared_artifacts: BTreeMap::new(),

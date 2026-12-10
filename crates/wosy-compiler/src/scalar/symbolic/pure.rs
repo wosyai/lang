@@ -235,11 +235,7 @@ impl PureOp {
                     } });
                 }
                 if let Value::ScaledInteger(value) = left {
-                    if &value.scale % &right == BigInt::ZERO && &value.bias % &right == BigInt::ZERO {
-                        let quotient = ScaledInteger { term: value.term.clone(),
-                            scale: &value.scale / &right, bias: &value.bias / &right };
-                        return one(if remainder { zero } else { scaled_value(path, &quotient) });
-                    }
+                    if let Some(affine) = divide_affine(path, value, &right, remainder) { return Some(affine); }
                 }
                 let limits = integer_bounds(path, left)?;
                 let first = limits.low? / &right;
@@ -529,6 +525,43 @@ fn combine_scaled(path: &PathCondition, left: &Value, right: &Value, subtract: b
         (&lhs.scale - &rhs.scale, &lhs.bias + &rhs.bias + &rhs.scale * delta)
     };
     Some(ScaledInteger { term: lhs.term, scale, bias })
+}
+
+/// Divide an affine value without enumerating the input. If the varying
+/// coefficient is a multiple of the divisor, only the fixed remainder and
+/// the sign of the actual numerator determine truncation.
+fn divide_affine(
+    path: &PathCondition, value: &ScaledInteger, divisor: &BigInt, remainder: bool,
+) -> Option<PurePartition> {
+    let negative_divisor = divisor < &BigInt::ZERO;
+    let magnitude = if negative_divisor { -divisor } else { divisor.clone() };
+    if &value.scale % &magnitude != BigInt::ZERO { return None; }
+    let residue = ((&value.bias % &magnitude) + &magnitude) % &magnitude;
+    let floor = ScaledInteger {
+        term: value.term.clone(), scale: &value.scale / &magnitude, bias: (&value.bias - &residue) / &magnitude,
+    };
+    let result = |row: &PathCondition, correction: bool| {
+        if remainder {
+            let result = if correction { &residue - &magnitude } else { residue.clone() };
+            return Value::Integer(Term::constant(result));
+        }
+        let truncated = if correction { floor.translated(1.into()) } else { floor.clone() };
+        let truncated = if negative_divisor { truncated.negated() } else { truncated };
+        scaled_value(row, &truncated)
+    };
+    let values = if residue == BigInt::ZERO {
+        vec![(path.clone(), result(path, false))]
+    } else {
+        let negative_numerator = value.compare_to(&BigInt::ZERO, Relation::Lt);
+        [false, true].into_iter().flat_map(|negative| {
+            let result = &result;
+            path.refine(&negative_numerator, negative).into_iter().map(move |row| {
+                let value = result(&row, negative);
+                (row, value)
+            })
+        }).collect()
+    };
+    Some(PurePartition { values, arithmetic_violation: vec![] })
 }
 
 fn wrap_scaled(ty: &IntegerType, path: &PathCondition, mut scaled: ScaledInteger) -> Option<PurePartition> {
