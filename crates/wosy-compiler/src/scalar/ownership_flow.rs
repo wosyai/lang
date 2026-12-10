@@ -1649,6 +1649,40 @@ i32(i32)(i32) inspect = fn(amount) {
     }
 
     #[test]
+    fn misaddressed_runtime_answers_do_not_change_a_prepared_branch() {
+        use super::super::ownership_analysis::{derive_from_roots_with_runtime_facts, EdgeEvidence,
+            RuntimeEdgeObservation, RuntimeFacts};
+        use super::super::ownership_summaries::SummarySource;
+        struct Reversed;
+        impl RuntimeFacts for Reversed {
+            fn compare_indexes(&mut self, _: &Context, _: IndexComparison<SemanticFlowPoint>) -> IndexRelation {
+                IndexRelation::Unknown
+            }
+            fn compare_literal(&mut self, _: &Context, _: super::super::ownership_index::LiteralIndexComparison<'_>) -> IndexRelation {
+                IndexRelation::Unknown
+            }
+            fn observe_edges(&mut self, _: &Context, edges: &[super::super::SemanticFlowEdge])
+                -> Vec<RuntimeEdgeObservation>
+            {
+                edges.iter().rev().map(|&query| RuntimeEdgeObservation {
+                    query, relation: EdgeEvidence::Impossible, reads: None,
+                }).collect()
+            }
+        }
+        let (prepared, root) = prepare(r#"
+*u8(bool, *u8, *u8) inspect = fn(pick, first, second) {
+    if (pick) { first } else { second }
+};
+"#);
+        let caller = Context::validated(&root, None).expect("prepared root");
+        let derivation = derive_from_roots_with_runtime_facts(&prepared, [caller.clone()], Reversed)
+            .expect("source branches");
+        assert_eq!(derivation.analysis.returns[&(caller.clone(), 0)],
+            BTreeSet::from([SummarySource::Formal(1), SummarySource::Formal(2)]));
+        assert!(derivation.analysis.runtime_evidence.get(&caller).is_none_or(Vec::is_empty));
+    }
+
+    #[test]
     fn runtime_evidence_can_remove_only_the_proven_impossible_predecessor() {
         use super::super::ownership_analysis::{EdgeEvidence, RuntimeFacts};
         struct KnownAlways;
