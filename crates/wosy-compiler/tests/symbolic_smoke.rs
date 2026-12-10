@@ -3209,3 +3209,47 @@ fn a_callable_input_can_be_transported_without_supposing_its_body() {
     assert!(wosy_compiler::symbolic::PlaceObservations::default()
         .project_quantified_input_out(&path, value, &boundary).is_some());
 }
+
+#[test]
+fn an_exact_integer_float_image_keeps_the_full_integer_domain_and_real_zero_bits() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "integer-float-image.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f32(u16) projected = fn(input) { core.uint_to_float<f32>(input) };
+        bool(u16) contract = fn(input) {
+            f32 value = projected(input);
+            f64 widened = core.float_extend<f64>(value);
+            u16 recovered = core.float_to_uint_trunc<u16>(widened);
+            (value < 127.5) == (input <= 127)
+                && (127.5 < value) == (input >= 128)
+                && recovered == input
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let extract = |name| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name,
+        }).result else { panic!("typed float conversion function"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(contract) = evaluator.partition_symbolic_callable(&extract("contract".into()))
+        else { panic!("prepare the authoritative typed symbols"); };
+    assert!(contract.pending.is_empty(), "{:?}", contract.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(!contract.returns.is_empty());
+    assert!(contract.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+
+    let SemanticLookup::Found(projection) = evaluator.partition_symbolic_callable(&extract("projected".into()))
+        else { panic!("project the exact integer domain"); };
+    let root = projection.root_call.as_ref().unwrap();
+    let [Value::Integer(input)] = &root.activation.arguments[..] else { panic!("canonical u16 input"); };
+    let [row] = &projection.returns[..] else { panic!("one injective finite image"); };
+    let [value @ Value::IntegerFloat(_)] = &row.outputs[..] else { panic!("retain the real integer"); };
+    let zero = row.path.constrain_integer(input, 0, 0).expect("input zero is admissible");
+    assert!(zero.same_observed_value(value, &Value::Float32(0.0f32.to_bits())));
+    assert!(!zero.same_observed_value(value, &Value::Float32((-0.0f32).to_bits())));
+}

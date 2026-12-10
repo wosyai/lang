@@ -17,6 +17,7 @@ fn bits(primitive: P) -> Option<u32> {
 }
 
 pub(super) fn exact_scalar(path: &PathCondition, value: &Value) -> Option<Value> {
+    if let Value::IntegerFloat(image) = value { return image.exact(path); }
     let (order, term) = FiniteOrder::rank_expression(value)?;
     let bounds = super::pure::integer_bounds(path, &term)?;
     let low = bounds.low?;
@@ -114,7 +115,7 @@ pub(super) fn bitcast_numeric(
     value_from_bits(output, observed_bits(path, input, value)?)
 }
 
-fn trunc_integer(value: f64) -> BigInt {
+pub(super) fn trunc_integer(value: f64) -> BigInt {
     let bits = value.to_bits();
     let exponent = ((bits >> 52) & 0x7ff) as i32;
     if exponent < 1023 { return 0.into(); }
@@ -259,6 +260,28 @@ pub(super) fn transfer(
         return Some(result);
     }
     use CoreOperationId::*;
+    let SemanticType::Primitive(primitive) = output else { return None; };
+    if matches!(operation, UintToFloat | SintToFloat) {
+        if let Some(image) = super::IntegerFloat::new(float_order(*primitive)?, path, value) {
+            return Some(Value::IntegerFloat(image));
+        }
+    }
+    if let Value::IntegerFloat(image) = value {
+        let integer = image.integer();
+        return match operation {
+            FloatToSintTrunc | FloatToUintTrunc => {
+                let target = IntegerType::from_primitive(*primitive)?;
+                let bounds = super::pure::integer_bounds(path, integer)?;
+                (&bounds.low? >= target.low() && &bounds.high? <= target.high()).then(|| integer.clone())
+            }
+            FloatTrunc | FloatExtend => Some(Value::IntegerFloat(super::IntegerFloat::new(
+                float_order(*primitive)?, path, integer,
+            )?)),
+            FloatFloor | FloatCeil | FloatRoundNearest
+                if float_order(*primitive)? == image.order() => Some(value.clone()),
+            _ => None,
+        };
+    }
     // For monotonically ordered IEEE and integer conversions, identical
     // *representations* at the endpoints certify every value in between.
     // The exact transfer still owns poison/range checks; this does not

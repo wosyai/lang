@@ -41,6 +41,7 @@ pub enum Value {
     Char(char),
     Float32(u32),
     Float64(u64),
+    IntegerFloat(super::IntegerFloat),
     OrderedScalar { order: FiniteOrder, rank: Term },
     ReflectedFloat { order: FiniteOrder, original_rank: Term },
     Array(InitializedArray),
@@ -402,8 +403,7 @@ impl PathCondition {
                 let partition = op.transfer(self, &[left.clone(), right.clone()])?;
                 match partition.values.as_slice() { [(_, Bool(test))] => Some(test.clone()), _ => None }
             }
-            (Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. } | ReflectedFloat { .. },
-             Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. } | ReflectedFloat { .. }) => {
+            (left, right) if FiniteOrder::of(left).is_some() && FiniteOrder::of(right).is_some() => {
                 FiniteOrder::same_representation(self, left, right)
             }
             (ArtifactId(left), ArtifactId(right)) => Some(Condition::Constant(left == right)),
@@ -439,8 +439,7 @@ impl PathCondition {
                 (Bool(_), Bool(_)) if entails(PureOp::CompareBooleans(Relation::Eq), left, right) => (),
                 (left, right) if left.is_integer() && right.is_integer()
                     && entails(PureOp::CompareIntegers(Relation::Eq), left, right) => (),
-                (Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. } | ReflectedFloat { .. },
-                 Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. } | ReflectedFloat { .. }) => {
+                (left, right) if FiniteOrder::of(left).is_some() && FiniteOrder::of(right).is_some() => {
                     let Some(same) = FiniteOrder::same_representation(self, left, right) else { return false; };
                     if self.fact(&same) != ConditionFact::AlwaysTrue { return false; }
                 }
@@ -4923,8 +4922,7 @@ impl PreparedExecution<'_> {
                     (left, right) if left.is_integer() && right.is_integer() =>
                         PureOp::CompareIntegers(relation),
                     (Value::Bool(_), Value::Bool(_)) => PureOp::CompareBooleans(relation),
-                    (Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. } | Value::ReflectedFloat { .. },
-                     Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. } | Value::ReflectedFloat { .. }) =>
+                    (left, right) if FiniteOrder::of(left).is_some() && FiniteOrder::of(right).is_some() =>
                         PureOp::CompareScalars(relation),
                     (Value::Null | Value::Place(_) | Value::OpaqueRawPointer(_),
                      Value::Null | Value::Place(_) | Value::OpaqueRawPointer(_))

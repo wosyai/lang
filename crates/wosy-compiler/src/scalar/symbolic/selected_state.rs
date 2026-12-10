@@ -116,12 +116,12 @@ impl PreparedExecution<'_> {
                 } else { select_ranked(FiniteOrder::Char, values)? }
             }
             SemanticType::Primitive(SemanticPrimitive::F32) => {
-                if let Some(exact) = unique(values, |value| match value { Value::Float32(bits) => Some(*bits), _ => None }) {
+                if let Some(exact) = exact_float_cells(values, |value| match value { Value::Float32(bits) => Some(bits), _ => None }) {
                     SelectedValue::Float32(exact)
                 } else { select_ranked(FiniteOrder::F32, values)? }
             }
             SemanticType::Primitive(SemanticPrimitive::F64) => {
-                if let Some(exact) = unique(values, |value| match value { Value::Float64(bits) => Some(*bits), _ => None }) {
+                if let Some(exact) = exact_float_cells(values, |value| match value { Value::Float64(bits) => Some(bits), _ => None }) {
                     SelectedValue::Float64(exact)
                 } else { select_ranked(FiniteOrder::F64, values)? }
             }
@@ -303,6 +303,13 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
         Some(IntegerInterval { low: bounds.low?, high: bounds.high? })
     }).collect::<Option<Vec<_>>>()?;
     Some(SelectedValue::FiniteScalar { order, intervals: disjoint(intervals) })
+}
+
+fn exact_float_cells<T: Ord>(
+    values: &[(PathCondition, Value)], mut pick: impl FnMut(Value) -> Option<T>,
+) -> Option<Vec<T>> {
+    Some(values.iter().map(|(path, value)| pick(super::machine_scalar::exact_scalar(path, value)?))
+        .collect::<Option<BTreeSet<_>>>()?.into_iter().collect())
 }
 
 fn unique<T: Ord>(values: &[(PathCondition, Value)], mut pick: impl FnMut(&Value) -> Option<T>) -> Option<Vec<T>> {

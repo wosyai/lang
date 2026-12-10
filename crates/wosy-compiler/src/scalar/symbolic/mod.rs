@@ -45,7 +45,7 @@ pub use parameter::{CompileParameterInput, CompileParameterSelection, CompilePar
 
 mod scalar_order;
 mod machine_scalar;
-pub use scalar_order::FiniteOrder;
+pub use scalar_order::{FiniteOrder, IntegerFloat};
 
 mod pure;
 
