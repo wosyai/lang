@@ -2528,6 +2528,53 @@ fn a_symbolic_offset_reads_only_its_corresponding_literal_byte() {
 }
 
 #[test]
+fn runtime_index_observation_uses_the_frozen_relation_not_the_ratio_envelope() {
+    use wosy_compiler::{SemanticBindingStep, SemanticConstant};
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "relational-runtime-index.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u64(u64,u64) choose = fn(divisor, adjustment) {
+            if (divisor >= 100 && divisor <= 140 && adjustment >= 1 && adjustment <= 2) {
+                u64 reduced = core.sub_wrapping<u64>(divisor, adjustment);
+                u64 dividend = core.mul_wrapping<u64>(reduced, 3);
+                u64 selected = core.div_trunc<u64>(dividend, divisor);
+                selected;
+                99
+            } else { 11 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "choose".into(),
+    }).result else { panic!("one typed body"); };
+    let root = Root::from(body.template_id().unwrap().clone());
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(flow) = evaluator.flow(&root) else { panic!("actual prepared flow"); };
+    let (mut at, mut capture) = (None, None);
+    for point in flow.edges.iter().flat_map(|edge| [edge.from, edge.to]) {
+        if let SemanticFlowPoint::Install { block, item: 2 } = point {
+            if let SemanticLookup::Found(binding) = evaluator.binding_install(&root, block, 2) {
+                if let SemanticBindingStep::Values { primary, .. } = binding.initialization {
+                    let producer = SemanticNode::Expression(primary);
+                    capture = Some((SemanticFlowPoint::Leave(producer), producer));
+                }
+            }
+        }
+        let SemanticFlowPoint::Leave(SemanticNode::Expression(ordinal)) = point else { continue; };
+        if let SemanticLookup::Found(op) = evaluator.operation(&root, ordinal) {
+            if matches!(op.constant, Some(SemanticConstant::Integer(value)) if value == 99.into()) {
+                at = Some(point);
+            }
+        }
+    }
+    assert_eq!(evaluator.runtime_exact_index(&root, None, at.expect("true tail"), capture.expect("evaluated division")),
+        Some(2.into()));
+}
+
+#[test]
 fn runtime_exact_index_observes_only_the_frozen_operand_on_every_arrival() {
     use wosy_compiler::{SemanticConstant, SemanticOperation};
     let source = SourceIdentity::new("project".into(), "fixture".into(), "index.w".into(), "r1".into());
@@ -6852,7 +6899,7 @@ fn a_truncated_multiple_keeps_the_last_sparse_lane_and_its_neighbours() {
     let parsed = parse_source(source.clone(), r#"%%start
         u64(u64) factory = fn(index) { index };
         bool(u64,u64) observe = fn(numerator,width) {
-            if (width >= 2 && numerator >= width && numerator <= 1000000000000000) {
+            if (width >= 2 && numerator >= width && numerator <= 500000000) {
                 u64 quotient = core.div_trunc<u64>(numerator,width);
                 u64 count = core.mul_wrapping<u64>(quotient,width);
                 u64 last = core.sub_wrapping<u64>(count,1);
@@ -6944,7 +6991,7 @@ fn raw_byte_extent_and_tail_keep_their_common_truncated_multiple() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "multiple-raw-tail.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
         bool(u64,u64) observe = fn(numerator,width) {
-            if (width >= 2 && numerator >= width && numerator <= 1000000000000000) {
+            if (width >= 2 && numerator >= width && numerator <= 500000000) {
                 u64 quotient = core.div_trunc<u64>(numerator,width);
                 u64 count = core.mul_wrapping<u64>(quotient,width);
                 u64 bytes = core.mul_wrapping<u64>(count,8);

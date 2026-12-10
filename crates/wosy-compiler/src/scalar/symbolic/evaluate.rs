@@ -2635,7 +2635,8 @@ impl PreparedExecution<'_> {
                             }
                             if *at == point {
                                 observed.observe(frozen.value().and_then(|value|
-                                    super::pure::exact_integer_value(&state.path, value)));
+                                    ArrayIndex::observed(&state.path, value))
+                                    .and_then(|index| index.singleton(&state.path)));
                             }
                         }
                         Some(RuntimeProbe::CallContinuations { desired, reached }) if desired.contains(&point) => {
