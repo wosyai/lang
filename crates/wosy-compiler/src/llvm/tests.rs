@@ -523,6 +523,53 @@ if (inspect() != 7 || retired != 1) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_named_owners_share_an_endpoint_not_an_allocation() {
+    let source = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Packet { u8 value; }
+u8 retired = 0;
+u8 before_exit = 99;
+u8() inspect = fn {
+    Heap heap = {
+        .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+        .free = fn(address) {
+            retired = core.add_wrapping<u8>(retired, 1);
+            unsafe { core.free(address, core.global_region()); };
+        };
+    };
+    $heap Packet first = { .value = 3; };
+    $heap Packet second = { .value = 4; };
+    u8 seen = core.add_wrapping<u8>(first.value, second.value);
+    before_exit = retired;
+    seen
+};
+u8 result = inspect();
+if (result != 7 || before_exit != 0 || retired != 2) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let authored = transport.named_scope_retirements().filter(|(scope, _, _)|
+            matches!(scope, crate::SemanticExecutionAddress::Callable(template) if template.function.name == "inspect"))
+            .map(|(_, _, row)| row).collect::<Vec<_>>();
+        let [first, second] = authored.as_slice() else {
+            panic!("{target:?}: expected two separate owner retirements, got {authored:?}");
+        };
+        assert_ne!(first.installed, second.installed);
+        assert_eq!(first.endpoint, second.endpoint);
+        let (checked_access, integer_modes) = super::test_stdlib_policies();
+        let ir = super::emit_prepared_owner_transport(&prepared, &transport,
+            super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
+        // Callback counts at the owner endpoint, not an invented ordering
+        // promise for two independent scopes which end on the same edge.
+        run_linked_ownership_fixture("named-separate-owners-one-endpoint", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_named_fallible_scope_reuses_the_actual_materialization_receipt() {
     let source = r#"%%start
 struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
