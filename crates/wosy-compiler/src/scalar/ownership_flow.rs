@@ -613,6 +613,9 @@ pub(super) fn lower_origins_with_demand(
             if !matches!(place.ty, SemanticType::CheckedReference { .. }) {
                 continue;
             }
+            if group.evaluations.compound.is_some() {
+                return Err(LoweringError::UnsupportedReferenceTransport);
+            }
             let Some(path) = super::ownership_subplaces::place_path(place) else {
                 return Err(LoweringError::UnsupportedReferenceTransport);
             };

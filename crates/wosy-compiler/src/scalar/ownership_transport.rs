@@ -65,6 +65,7 @@ pub(super) fn transfer_uses(
         }
     }
     for group in &access.block_assignments {
+        if group.evaluations.compound.is_some() { continue; }
         if group.destinations.len() != group.evaluations.outputs.len() {
             return Err(LoweringError::InvalidPoint);
         }

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::reference::{BlockOrdinal, OccurrenceMetadata, OccurrenceOrdinal, OccurrenceStructure};
 use super::{
-    ConcreteCallSelection, CoreOperationId, ScalarBinding, ScalarEnumId, ScalarItem,
+    BinaryOperator, ConcreteCallSelection, CoreOperationId, ScalarBinding, ScalarEnumId, ScalarItem,
     ScalarNamespaceBinding, ScalarOutputSequence, ScalarOverloadSelection, ScalarStructFieldId,
     ScalarType,
 };
@@ -367,6 +367,8 @@ pub(crate) fn module_initialization_region(
 pub(super) struct AssignmentEvaluation {
     pub(super) position: usize,
     pub(super) expression: OccurrenceOrdinal,
+    /// All value lanes from this one evaluation, including lane zero.
+    pub(super) output_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -393,8 +395,8 @@ pub(super) struct AssignmentSlot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct AssignmentGroup {
     pub(super) span: ByteSpan,
+    pub(super) compound: Option<BinaryOperator>,
     evaluations: Vec<AssignmentEvaluation>,
-    projections: Vec<AssignmentProjection>,
     slots: Vec<AssignmentSlot>,
     next: BlockPosition,
 }
@@ -402,15 +404,15 @@ pub(super) struct AssignmentGroup {
 impl AssignmentGroup {
     pub(super) fn new(
         span: ByteSpan,
+        compound: Option<BinaryOperator>,
         evaluations: Vec<AssignmentEvaluation>,
-        projections: Vec<AssignmentProjection>,
         slots: Vec<AssignmentSlot>,
         next: BlockPosition,
     ) -> Self {
         Self {
             span,
+            compound,
             evaluations,
-            projections,
             slots,
             next,
         }
@@ -420,8 +422,17 @@ impl AssignmentGroup {
         self.evaluations.iter()
     }
 
-    pub(super) fn projected_outputs(&self) -> std::slice::Iter<'_, AssignmentProjection> {
-        self.projections.iter()
+    /// Additional lanes already observed from the same evaluation.
+    pub(super) fn projected_outputs(&self) -> impl Iterator<Item = AssignmentProjection> + '_ {
+        self.evaluations.iter().flat_map(|&producer| (1..producer.output_count)
+            .map(move |output| AssignmentProjection { producer, output }))
+    }
+
+    /// The actual RHS replacements in authored order. No evaluation and
+    /// no allocation of an auxiliary projection table is needed.
+    pub(super) fn produced_outputs(&self) -> impl Iterator<Item = AssignmentProjection> + '_ {
+        self.evaluations.iter().flat_map(|&producer| (0..producer.output_count)
+            .map(move |output| AssignmentProjection { producer, output }))
     }
 
     pub(super) fn destinations(&self) -> std::slice::Iter<'_, AssignmentSlot> {

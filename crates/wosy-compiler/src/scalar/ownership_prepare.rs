@@ -908,7 +908,9 @@ pub(super) fn place_accesses(
         .collect::<Result<_, _>>()?;
     for group in &block_assignments {
         places.extend(group.destinations.iter().cloned().map(|place| AccessOccurrence {
-            point: group.previous, intent: AccessIntent::Snapshot, place,
+            point: group.previous,
+            intent: if group.evaluations.compound.is_some() { AccessIntent::Observe } else { AccessIntent::Snapshot },
+            place,
         }));
         places.extend(group.destinations.iter().cloned().map(|place| AccessOccurrence {
             point: group.install, intent: AccessIntent::Write, place,

@@ -842,8 +842,8 @@ if (true) { flag, number = reverse(); };
             assert_eq!(evaluations.len(), 1);
             assert_eq!(evaluations[0].position, 0);
             assert_eq!(
-                group.projected_outputs().copied().collect::<Vec<_>>(),
-                [AssignmentProjection {
+                group.projected_outputs().collect::<Vec<_>>(),
+                [crate::scalar::control::AssignmentProjection {
                     producer: evaluations[0],
                     output: 1
                 }]
