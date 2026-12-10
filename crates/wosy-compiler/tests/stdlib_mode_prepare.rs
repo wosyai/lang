@@ -250,3 +250,51 @@ fn regular_binary_routes_use_the_prepared_authored_policy_in_check_and_build() {
         }
     }
 }
+
+#[test]
+fn a_patched_regular_requirement_keeps_its_std_source_and_stays_out_of_llvm() {
+    use wosy_compiler::{SemanticLookup, symbolic::{ClosedContracts, EvaluationIds, PreparedExecution,
+        RegionDemand, RegionInputOutcome, RegionInputs, RootCoverage}};
+
+    struct NoDemands;
+    impl RegionInputs for NoDemands {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+    }
+    let program = SourceIdentity::new("project".into(), "fixture".into(), "patch-provenance.w".into(), "caller".into());
+    let parsed = parse_source(program.clone(), "%%start\nu16 selected = 2 + 3;\n%%end".into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let policy_source = SourceIdentity::new("project".into(), "std".into(),
+        "src/integer_modes.w".into(), "patch-with-contract".into());
+    let policy_text = include_str!("../../../stdlib/src/integer_modes.w")
+        .replacen("core.require(result >= left,", "core.require(false,", 1)
+        .replacen("integer addition overflows", "this authored patch denies the add", 1);
+    let policy = StdlibPolicySource {
+        identity: policy_source.clone(), text: policy_text,
+        comment_categories: vec![], used: AtomicBool::new(false),
+    };
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![program.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
+        .with_effective_integer_policy(&policy).expect("accept this project's actual patch");
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(
+        &(&program).into(), RootCoverage::MainFlowOnly, &mut NoDemands,
+    ) else { panic!("typed patched invocation"); };
+    let SemanticLookup::Found(main) = &roots.main else { panic!("real caller flow"); };
+    assert_eq!(main.contract_failures.len(), 1);
+    let failure = &main.contract_failures[0];
+    let SemanticLookup::Found(span) = engine.location(&failure.root, failure.occurrence)
+        else { panic!("actual authored policy span"); };
+    assert_eq!(span.source, policy_source);
+    let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
+        else { panic!("effective authored requirement must refute"); };
+    assert_eq!(output.stderr, "this authored patch denies the add");
+
+    let emitted = analyze_scalar_build(&prepared);
+    assert!(emitted.diagnostics().is_empty(), "{:?}", emitted.diagnostics());
+    let ir = emit_scalar_build_cli_artifact_llvm(&emitted, false, None, ResolvedStdlibPolicies::default())
+        .expect("Build may not require Check success").to_text();
+    assert!(!ir.contains("this authored patch denies the add"));
+}
