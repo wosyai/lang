@@ -46,6 +46,9 @@ enum Constant {
     Unit,
     Bool(bool),
     Integer(num_bigint::BigInt),
+    Char(char),
+    Float32(u32),
+    Float64(u64),
 }
 
 impl Constant {
@@ -57,12 +60,13 @@ impl Constant {
                 ConditionFact::AlwaysFalse => false,
                 ConditionFact::BothPossible => return None,
             })),
-            Value::Integer(value) => {
-                let bounds = path.integers().bounds(value);
-                let low = bounds.low?;
-                (bounds.high? == low).then_some(Self::Integer(low))
-            }
-            _ => None,
+            value if value.is_integer() => Some(Self::Integer(super::pure::exact_integer_value(path, value)?)),
+            value => match super::machine_scalar::exact_scalar(path, value)? {
+                Value::Char(value) => Some(Self::Char(value)),
+                Value::Float32(bits) => Some(Self::Float32(bits)),
+                Value::Float64(bits) => Some(Self::Float64(bits)),
+                _ => None,
+            },
         }
     }
 
@@ -71,10 +75,14 @@ impl Constant {
             Self::Unit => Value::Unit,
             Self::Bool(value) => Value::Bool(Condition::Constant(*value)),
             Self::Integer(value) => Value::Integer(Term::constant(value.clone())),
+            Self::Char(value) => Value::Char(*value),
+            Self::Float32(bits) => Value::Float32(*bits),
+            Self::Float64(bits) => Value::Float64(*bits),
         }
     }
 }
 
+#[derive(Clone)]
 enum ReturnFormula {
     Constant(Constant),
     Argument(usize),
@@ -118,32 +126,49 @@ pub(super) fn prove_exact_cycle(
     let first = base.returns.first()?;
     let base_inputs = &root_entry.activation.arguments;
     if first.outputs.len() != outputs.len() { return None; }
-    let formulas = outputs.iter().enumerate().map(|(slot, output_type)| {
+    let candidates = outputs.iter().enumerate().map(|(slot, output_type)| {
+        let mut alternatives = Vec::new();
         if let Some(value) = Constant::observed(&first.outputs[slot], &first.path) {
             if base.returns.iter().all(|row| row.outputs.get(slot)
                 .and_then(|candidate| Constant::observed(candidate, &row.path)).as_ref() == Some(&value))
             {
-                return Some(ReturnFormula::Constant(value));
+                alternatives.push(ReturnFormula::Constant(value));
             }
         }
-        // A value-dependent hypothesis is fitted only where all mechanical
-        // base returns equal the same prepared input at its exact ABI type.
-        parameters.iter().enumerate().find(|(position, ty)| *ty == output_type
+        // A base value such as zero may also equal a live input on its
+        // base path. Neither the constant nor that input is privileged
+        // before the full step proves it, including every requirement.
+        alternatives.extend(parameters.iter().enumerate().filter(|(position, ty)| *ty == output_type
             && base.returns.iter().all(|row| row.outputs.get(slot).is_some_and(|value|
                 row.path.same_observed_value(value, &base_inputs[*position]))))
-            .map(|(position, _)| ReturnFormula::Argument(position))
+            .map(|(position, _)| ReturnFormula::Argument(position)));
+        (!alternatives.is_empty()).then_some(alternatives)
     }).collect::<Option<Vec<_>>>()?;
 
-    let (path, inputs) = arbitrary_scalars(parameters, &PathCondition::default(), ids)?;
-    let SemanticLookup::Found(induction) = evaluator.evaluate_with_purpose(
-        EvalPurpose::ProofConditioned, &root, path, ready_inputs(&inputs), ids, Memory::default(),
-        PlaceObservations::default(), &mut Step { template, parameters, formulas: &formulas },
-    ) else { return None; };
-    if !induction.pending.is_empty() || !induction.terminal_paths.is_empty()
-        || !induction.contract_failures.is_empty() || !induction.narrow_discards.is_empty()
-        || induction.conditional_returns.is_empty() || induction.returns.is_empty()
-        || !induction.returns.iter().all(|returned| matches_outputs(&formulas, &inputs, returned))
-    { return None; }
+    // Search only the finite, source-derived family justified by the
+    // base rows and ABI. No value-domain enumeration and no attempt cap.
+    // All output lanes belong to one hypothesis: later branch behavior
+    // is allowed to depend on more than one recursive return lane.
+    let mut selection = vec![0; candidates.len()];
+    let (formulas, induction) = loop {
+        let formulas = candidates.iter().zip(&selection).map(|(row, index)| row[*index].clone()).collect::<Vec<_>>();
+        let (path, inputs) = arbitrary_scalars(parameters, &PathCondition::default(), ids)?;
+        if let SemanticLookup::Found(induction) = evaluator.evaluate_with_purpose(
+            EvalPurpose::ProofConditioned, &root, path, ready_inputs(&inputs), ids, Memory::default(),
+            PlaceObservations::default(), &mut Step { template, parameters, formulas: &formulas },
+        ) {
+            if induction.pending.is_empty() && induction.terminal_paths.is_empty()
+                && induction.contract_failures.is_empty() && induction.narrow_discards.is_empty()
+                && !induction.conditional_returns.is_empty() && !induction.returns.is_empty()
+                && induction.returns.iter().all(|row| matches_outputs(&formulas, &inputs, row))
+            {
+                break (formulas, induction);
+            }
+        }
+        let next = selection.iter().zip(&candidates).rposition(|(index, row)| index + 1 < row.len())?;
+        selection[next] += 1;
+        selection[next + 1..].fill(0);
+    };
     // Every concrete helper that contributed to the judgment matters to
     // the proof observer when compressing additional recursive activations.
     let mut templates = BTreeSet::from([template.clone()]);

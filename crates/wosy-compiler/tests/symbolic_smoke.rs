@@ -4684,3 +4684,63 @@ fn exact_aligned_float_translation_keeps_original_positive_and_negative_ranks() 
     assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn recursive_summary_validates_an_input_relation_even_when_its_base_is_constant() {
+    struct AllowPureCount;
+    impl RegionInputs for AllowPureCount {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_cycle_summary(&self, templates: &[wosy_compiler::SemanticTemplateId]) -> bool {
+            templates.iter().all(|template| matches!(template.function.name.as_str(), "restore_count" | "negative_zero"))
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "recursive-input-formula.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u64(u64) restore_count = fn(count) {
+            if (count == 0) { 0 }
+            else {
+                u64 smaller = core.sub_wrapping<u64>(count, 1);
+                core.add_wrapping<u64>(restore_count(smaller), 1)
+            }
+        };
+        f32(u64) negative_zero = fn(count) {
+            if (count == 0) { -0.0 }
+            else { negative_zero(core.sub_wrapping<u64>(count, 1)) }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "restore_count".into(),
+    }).result else { panic!("typed ordinary recursive relation"); };
+    let root = body.template_id().unwrap().clone().into();
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let u64_type = IntegerType::from_primitive(SemanticPrimitive::U64).unwrap();
+    let (path, arg) = u64_type.constrain_input(&PathCondition::default(), Variable(0)).unwrap();
+    let SemanticLookup::Found(run) = evaluator.partition_callable_with_inputs(&root, path,
+        Arc::from([RegionInput::Ready(Value::Integer(arg))]), &mut AllowPureCount)
+        else { panic!("actual prepared recursive root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let [input] = run.root_call.as_ref().unwrap().activation.arguments.as_slice() else { panic!("typed input"); };
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row| row.path.same_observed_value(&row.outputs[0], input)));
+    assert!(run.returns.iter().any(|row| row.trace.steps().iter()
+        .any(|step| matches!(step, TraceStep::ExactInduction { .. }))));
+
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "negative_zero".into(),
+    }).result else { panic!("typed recursive float constant"); };
+    let root = body.template_id().unwrap().clone().into();
+    let (path, arg) = u64_type.constrain_input(&PathCondition::default(), Variable(0)).unwrap();
+    let SemanticLookup::Found(run) = evaluator.partition_callable_with_inputs(&root, path,
+        Arc::from([RegionInput::Ready(Value::Integer(arg))]), &mut AllowPureCount)
+        else { panic!("actual recursive F32 flow"); };
+    assert!(run.pending.is_empty());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Float32(0x8000_0000)])));
+    assert!(run.returns.iter().any(|row| row.trace.steps().iter()
+        .any(|step| matches!(step, TraceStep::ExactInduction { .. }))));
+}
