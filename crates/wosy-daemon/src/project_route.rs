@@ -172,6 +172,53 @@ impl CommandPlan {
         Ok(ConfiguredParameter { value, dependency })
     }
 
+    /// Reconcile the real semantic type observations with the package-local
+    /// comptime declarations in the exact same selected CST. Span equality
+    /// binds the current read only; it never authenticates later revisions.
+    pub fn comptime_sources(
+        &self, selected: &crate::graph::GraphRead<'_>,
+        typing: &[crate::prepare::ComptimeTypingInput],
+    ) -> Result<Vec<crate::comptime::FragmentAnchor>, Error> {
+        use crate::comptime::AuthoredFragment;
+        use std::collections::HashSet;
+        let mut sources = HashSet::new();
+        let mut fragments = std::collections::BTreeMap::<_, crate::comptime::FragmentAnchor>::new();
+        let package_for = |source: &CompilerSource| {
+            self.package_sources.get(&(source.project.clone(), source.package.clone())).copied()
+                .ok_or(Error::Invalid("comptime source belongs to an unselected package"))
+        };
+        for input in typing {
+            let source = &input.observation.source;
+            if sources.insert(source) {
+                for anchor in AuthoredFragment::selected_anchors(selected, package_for(source)?, source)? {
+                    let authored = anchor.authored();
+                    let address = (authored.package, authored.identifier.clone());
+                    if let Some(prior) = fragments.get(&address) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!(
+                            "duplicate comptime identifier {:?} in package {:?}: {} and {}",
+                            authored.identifier, authored.source.package,
+                            prior.authored().source.path, authored.source.path,
+                        )).into());
+                    }
+                    fragments.insert(address, anchor);
+                }
+            }
+        }
+        let mut selected_sites = std::collections::BTreeSet::new();
+        for input in typing {
+            let observation = &input.observation;
+            let address = (package_for(&observation.source)?, observation.site.identifier.clone());
+            let fragment = fragments.get(&address)
+                .ok_or(Error::Invalid("typed comptime observation has no selected source declaration"))?;
+            let authored = fragment.authored();
+            if authored.source != observation.source || authored.span != observation.site.span {
+                return Err(Error::Invalid("typed comptime observation belongs to a different authored site"));
+            }
+            selected_sites.insert(address);
+        }
+        Ok(fragments.into_iter().filter_map(|(address, fragment)| selected_sites.contains(&address).then_some(fragment)).collect())
+    }
+
     pub fn source_metadata<'read, 'graph>(
         &'read self, selected: &'read crate::graph::GraphRead<'graph>,
         authority: &'read crate::source_metadata::LanguageAuthority,

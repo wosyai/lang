@@ -11540,4 +11540,8 @@ fn unresolved_compile_time_fragment_is_never_a_runtime_scalar_expression() {
     };
     assert!(pending.comptime_type_observations().iter().any(|observed|
         observed.site.identifier == "fixture" && observed.result == ScalarType::I32));
+    let candidate = pending.into_comptime_preparation().expect("comptime alone has typed static inputs");
+    let module = SemanticModuleId::from(&cst.source);
+    let member = candidate.semantic_queries().read(SemanticQuery::ModuleMember { module, name: "value".into() });
+    assert!(matches!(member, SemanticLookup::Found(SemanticFact::MemberType(_))));
 }

@@ -4376,6 +4376,7 @@ pub(crate) use static_calls::{BoundLexicalCallable, PreparedProgram};
 pub use static_calls::{
     analyze_scalar_build, PreparedScalarProject, ScalarBuildValidation,
     ScalarProjectPreparationRejection,
+    ScalarComptimePreparation,
 };
 fn derive_type(node: &CstNode) -> ScalarType {
     let actual = if matches!(node.kind(), SyntaxKind::TypeSpec | SyntaxKind::Punctuation) {

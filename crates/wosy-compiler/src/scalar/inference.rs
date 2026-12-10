@@ -107,8 +107,8 @@ pub(super) enum CheckedMember {
 }
 
 impl PreparationOccurrenceTyping {
-    pub(super) fn into_comptime_types(self) -> impl Iterator<Item = ComptimeTypeObservation> {
-        self.comptime_types.into_values().flatten()
+    pub(super) fn take_comptime_types(&mut self) -> impl Iterator<Item = ComptimeTypeObservation> {
+        std::mem::take(&mut self.comptime_types).into_values().flatten()
     }
 
     pub(super) fn take_literal_field(

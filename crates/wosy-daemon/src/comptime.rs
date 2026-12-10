@@ -15,6 +15,18 @@ pub struct AuthoredFragment {
     pub span: wosy_syntax::ByteSpan,
 }
 
+/// Current source capability separate from the compiler's lexical AST.
+pub struct FragmentAnchor {
+    authored: AuthoredFragment,
+    node: Node,
+}
+
+impl FragmentAnchor {
+    pub fn authored(&self) -> &AuthoredFragment { &self.authored }
+    pub fn node(&self) -> &Node { &self.node }
+    pub fn into_node(self) -> Node { self.node }
+}
+
 pub struct DiscoveredFragment {
     authored: AuthoredFragment,
     node: Node,
@@ -44,10 +56,32 @@ impl DiscoveredFragment {
 impl AuthoredFragment {
     /// Resolve only files actually authorized by this project's current
     /// source root, using the canonical CST already stored there.
+    pub fn selected_anchors(
+        graph: &crate::graph::GraphRead<'_>, package: wosy_protocol::Identity,
+        source: &wosy_syntax::SourceIdentity,
+    ) -> Result<Vec<FragmentAnchor>, Error> {
+        Self::anchor_nodes(graph, package, source).map(|nodes| nodes.into_iter().map(|(anchor, _)| anchor).collect())
+    }
+
     pub fn selected(
         graph: &crate::graph::GraphRead<'_>, package: wosy_protocol::Identity,
         source: &wosy_syntax::SourceIdentity,
     ) -> Result<Vec<DiscoveredFragment>, Error> {
+        Self::anchor_nodes(graph, package, source)?.into_iter().map(|(anchor, _syntax)| {
+            #[cfg(feature = "compiler-kernel")]
+            let body = wosy_compiler::derive_scalar_comptime_body(&_syntax)
+                .ok_or(Error::Invalid("canonical compile-time body no longer derives"))?;
+            Ok(DiscoveredFragment {
+                authored: anchor.authored, node: anchor.node,
+                #[cfg(feature = "compiler-kernel")] body,
+            })
+        }).collect()
+    }
+
+    fn anchor_nodes(
+        graph: &crate::graph::GraphRead<'_>, package: wosy_protocol::Identity,
+        source: &wosy_syntax::SourceIdentity,
+    ) -> Result<Vec<(FragmentAnchor, wosy_syntax::CstNode)>, Error> {
         let known = graph.selected_file(package, &source.path)?
             .ok_or(Error::Invalid("compile-time region source is not selected"))?;
         let current = known.executable_provenance(source.project.clone(), source.package.clone());
@@ -56,20 +90,14 @@ impl AuthoredFragment {
         }
         let canonical = known.canonical_cst(current, false)?;
         canonical.root.descendants().filter_map(|node| wosy_syntax::comptime_fragment_syntax(&node)
-            .map(|block| (node, block))).map(|(_syntax, block)| {
+            .map(|block| (node, block))).map(|(syntax, block)| {
             let selector = canonical.unique_executable_selector(block.span, wosy_syntax::SyntaxKind::ComptimeExpr)
                 .ok_or(Error::Invalid("compile-time region is not uniquely anchored"))?;
             let fragment = Self { package, identifier: block.identifier.text().to_owned(),
                 source: canonical.source.clone(), selector, span: block.span };
             let node = Node::new(NodeKind::ComptimeSource, serde_json::to_vec(&fragment)?,
                 vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: known.executable_file() }])?;
-            #[cfg(feature = "compiler-kernel")]
-            let body = wosy_compiler::derive_scalar_comptime_body(&_syntax)
-                .ok_or(Error::Invalid("canonical compile-time body no longer derives"))?;
-            Ok(DiscoveredFragment {
-                authored: fragment, node,
-                #[cfg(feature = "compiler-kernel")] body,
-            })
+            Ok((FragmentAnchor { authored: fragment, node }, syntax))
         }).collect()
     }
 }

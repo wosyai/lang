@@ -179,6 +179,22 @@ pub struct PreparedScalarProject {
     calls: reference::ProjectCallSiteResults,
 }
 
+/// The type checker and static call resolver have closed this input, but
+/// its comptime results have not been evaluated and embedded. Expose its
+/// observations without giving the runtime backend a PreparedScalarProject.
+pub struct ScalarComptimePreparation {
+    prepared: PreparedScalarProject,
+    types: Vec<ComptimeTypeObservation>,
+}
+
+impl ScalarComptimePreparation {
+    pub fn types(&self) -> &[ComptimeTypeObservation] { &self.types }
+
+    pub fn semantic_queries(&self) -> SemanticQuerySession<'_> {
+        self.prepared.semantic_queries()
+    }
+}
+
 /// Rejected preparation with read-only `project` and `diagnostics` inspection.
 pub struct ScalarProjectPreparationRejection {
     inspection: ScalarProjectValidation,
@@ -188,6 +204,7 @@ pub struct ScalarProjectPreparationRejection {
 
 enum ProjectPreparationRejectionKind {
     ExtractionOrTyping,
+    ComptimePlanning(reference::ProjectCallSiteResults),
     StaticLookup(reference::ProjectCallSiteResults),
 }
 
@@ -223,6 +240,18 @@ impl ScalarProjectPreparationRejection {
         &self.comptime_types
     }
 
+    /// A real planning input has passed ordinary typing and static call
+    /// resolution; diagnostic-only rejections cannot become planning inputs.
+    pub fn into_comptime_preparation(self) -> Option<ScalarComptimePreparation> {
+        let ProjectPreparationRejectionKind::ComptimePlanning(calls) = self.kind else { return None; };
+        Some(ScalarComptimePreparation {
+            prepared: PreparedScalarProject {
+                project: self.inspection.project, calls, semantic_modules: std::sync::OnceLock::new(),
+            },
+            types: self.comptime_types,
+        })
+    }
+
     /// Take ownership of the rejected project and preparation diagnostics.
     pub fn into_inspection(self) -> ScalarProjectValidation {
         self.inspection
@@ -233,7 +262,7 @@ impl ScalarProjectPreparationRejection {
     /// after collecting diagnostics.
     pub fn into_ordered_diagnostics(self) -> Vec<Diagnostic> {
         match self.kind {
-            ProjectPreparationRejectionKind::ExtractionOrTyping => self.inspection.diagnostics,
+            ProjectPreparationRejectionKind::ExtractionOrTyping | ProjectPreparationRejectionKind::ComptimePlanning(_) => self.inspection.diagnostics,
             ProjectPreparationRejectionKind::StaticLookup(calls) => {
                 reference::analyze_project_references(&self.inspection.project.modules, &calls)
                     .errors()
@@ -246,7 +275,7 @@ impl ScalarProjectPreparationRejection {
 
     pub(super) fn finish(self) -> ScalarProjectValidation {
         match self.kind {
-            ProjectPreparationRejectionKind::ExtractionOrTyping => self.inspection,
+            ProjectPreparationRejectionKind::ExtractionOrTyping | ProjectPreparationRejectionKind::ComptimePlanning(_) => self.inspection,
             ProjectPreparationRejectionKind::StaticLookup(calls) => {
                 finish_project_validation(self.inspection.project, &calls)
             }
@@ -265,40 +294,40 @@ impl PreparedScalarProject {
     }
 
     pub(crate) fn new(project: ScalarProject) -> Result<Self, ScalarProjectPreparationRejection> {
-        let (validation, occurrence_typing) = typecheck_scalar_project_with_occurrences(project);
-        if !validation.diagnostics.is_empty() {
-            let only_comptime = validation.diagnostics.iter().all(|diagnostic| diagnostic.code == "B0190");
-            let mut rejection = ScalarProjectPreparationRejection::extraction_or_typing(validation);
-            if only_comptime {
-                let mut observed: Vec<_> = occurrence_typing.into_iter()
-                    .flat_map(PreparationOccurrenceTyping::into_comptime_types).collect();
-                observed.sort_by(|left, right| {
-                    (&left.source.project, &left.source.package, &left.source.path, &left.source.revision,
-                        left.site.span.start, left.site.span.end)
-                        .cmp(&(&right.source.project, &right.source.package, &right.source.path, &right.source.revision,
-                            right.site.span.start, right.site.span.end))
-                });
-                rejection.comptime_types = observed;
+        let (validation, mut occurrence_typing) = typecheck_scalar_project_with_occurrences(project);
+        let pending_comptime = !validation.diagnostics.is_empty();
+        let mut comptime_types = Vec::new();
+        if pending_comptime {
+            if validation.diagnostics.iter().any(|diagnostic| diagnostic.code != "B0190") {
+                return Err(ScalarProjectPreparationRejection::extraction_or_typing(validation));
             }
-            return Err(rejection);
+            comptime_types.extend(occurrence_typing.iter_mut()
+                .flat_map(PreparationOccurrenceTyping::take_comptime_types));
+            if comptime_types.is_empty() {
+                return Err(ScalarProjectPreparationRejection::extraction_or_typing(validation));
+            }
+            comptime_types.sort_by(|left, right| {
+                (&left.source.project, &left.source.package, &left.source.path, &left.source.revision,
+                    left.site.span.start, left.site.span.end)
+                    .cmp(&(&right.source.project, &right.source.package, &right.source.path, &right.source.revision,
+                        right.site.span.start, right.site.span.end))
+            });
         }
         let project = validation.project;
-        let calls = reference::resolve_project_call_sites_with_occurrences(
-            &project.modules,
-            occurrence_typing,
-        );
-        let diagnostics = calls
-            .lookup_errors()
-            .map(ReferenceAnalysisError::diagnostic)
-            .collect::<Vec<_>>();
+        let calls = reference::resolve_project_call_sites_with_occurrences(&project.modules, occurrence_typing);
+        let diagnostics = calls.lookup_errors().map(ReferenceAnalysisError::diagnostic).collect::<Vec<_>>();
         if !diagnostics.is_empty() {
             return Err(ScalarProjectPreparationRejection {
-                inspection: ScalarProjectValidation {
-                    project,
-                    diagnostics,
-                },
+                inspection: ScalarProjectValidation { project, diagnostics },
                 kind: ProjectPreparationRejectionKind::StaticLookup(calls),
                 comptime_types: Vec::new(),
+            });
+        }
+        if pending_comptime {
+            return Err(ScalarProjectPreparationRejection {
+                inspection: ScalarProjectValidation { project, diagnostics: validation.diagnostics },
+                kind: ProjectPreparationRejectionKind::ComptimePlanning(calls),
+                comptime_types,
             });
         }
         Ok(Self { project, calls, semantic_modules: std::sync::OnceLock::new() })
