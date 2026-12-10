@@ -599,30 +599,56 @@ pub(super) fn local_release_route(
     {
         return Err(PendingRoute::Escape);
     }
-    if observed.resources.iter().any(|(event, trace)| match event.intent {
-        ResourceIntent::ReleaseChecked { .. } | ResourceIntent::Invalidate { .. }
-        | ResourceIntent::Rebind { .. } => {
-            // A complete whole-binding witness for a different owner does
-            // not affect this local route. Unknown roots or subplaces can
-            // still change this allocation and must not be ignored.
-            !trace.as_ref().is_some_and(|trace| !trace.incomplete && trace.external.is_empty()
-                && !trace.roots.is_empty()
-                && trace.roots.iter().all(|loan| trace.exact_binding_roots.get(loan)
-                    .is_some_and(|binding| !reached_holders.contains(binding))))
-        }
-        ResourceIntent::ReleaseAll { .. } | ResourceIntent::ReleaseRaw { .. } => true,
-        ResourceIntent::AllocateRaw { .. } => false,
-    }) {
-        // These operations need their own proof of the selected owner,
-        // its current backing version, and all relevant dependent loans.
-        return Err(PendingRoute::UnresolvedRelease);
-    }
-
     let mut start_actions = BTreeMap::<_, Vec<_>>::new();
     for (transfer, (take, put, from, to)) in forwarded.into_iter().enumerate() {
         let staged = Holder(facts.bindings.len() + transfer);
         start_actions.entry(take).or_default().push(Effect::ProjectMove { from: Holder(from), to: staged });
         start_actions.entry(put).or_default().push(Effect::ProjectMove { from: staged, to: Holder(to) });
+    }
+    for (operation, (event, trace)) in observed.resources.iter().enumerate() {
+        let reference = match event.intent {
+            ResourceIntent::ReleaseChecked { reference } | ResourceIntent::Invalidate { reference }
+            | ResourceIntent::Rebind { reference, .. } => reference,
+            ResourceIntent::ReleaseAll { .. } | ResourceIntent::ReleaseRaw { .. } =>
+                return Err(PendingRoute::UnresolvedRelease),
+            ResourceIntent::AllocateRaw { .. } => continue,
+        };
+        let trace = trace.as_ref().filter(|trace| !trace.incomplete && trace.external.is_empty()
+            && !trace.roots.is_empty()
+            && trace.roots.iter().all(|loan| trace.exact_binding_roots.contains_key(loan)))
+            .ok_or(PendingRoute::UnresolvedRelease)?;
+        if trace.exact_binding_roots.values().all(|binding| !reached_holders.contains(binding)) {
+            continue;
+        }
+        // Only an inline, exact checked address can authorize this
+        // local model. A possibly null/aliased variable, subplace, or
+        // returned loan requires an explicit separate authority proof.
+        let at = facts.points.get(&SemanticFlowPoint::Execute(reference))
+            .copied().ok_or(PendingRoute::UnresolvedRelease)?;
+        let mut roots = trace.exact_binding_roots.iter();
+        let (&loan, &binding) = roots.next().ok_or(PendingRoute::UnresolvedRelease)?;
+        if roots.next().is_some() || trace.operand != [loan]
+            || facts.sites.get(loan.0).is_none_or(|site| site.creation != at)
+        {
+            return Err(PendingRoute::UnresolvedRelease);
+        }
+        let mut continuations = observed.resource_continuations.iter().filter(|row| row.operation == operation);
+        let Some(first) = continuations.next() else { return Err(PendingRoute::UnresolvedRelease); };
+        if std::iter::once(first).chain(continuations).any(|row|
+            row.unknown_selector || !row.candidates_for_changed_owner.is_empty()
+                || !row.unknown_live_origins.is_empty()
+                || row.live_after.iter().copied().any(refers_to_route))
+        {
+            return Err(PendingRoute::DependentLoan);
+        }
+        let owner = Holder(binding);
+        let effect = match event.intent {
+            ResourceIntent::ReleaseChecked { .. } => Effect::ExplicitRelease(owner),
+            ResourceIntent::Invalidate { .. } => Effect::Invalidate(owner),
+            ResourceIntent::Rebind { .. } => Effect::Rebind { owner, at: event.point },
+            _ => unreachable!("checked resource effects selected above"),
+        };
+        start_actions.entry(event.point).or_default().push(effect);
     }
     let mut endpoints = BTreeMap::<Point, Vec<Holder>>::new();
     for &index in &reached_holders {
