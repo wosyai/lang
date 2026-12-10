@@ -1148,16 +1148,48 @@ impl PreparedLegacyLexicalOrigins<'_> {
 /// only when this same artifact lowering will install its exact backing
 /// transport. Source location is a local adapter for the legacy CFG key.
 fn prepared_lexical_origin_keys(
-    prepared: &crate::PreparedScalarProject,
+    prepared: &PreparedScalarProject,
     rows: &[PreparedTransportProducer<'_>],
+    selected: &BTreeMap<Context, super::SemanticReads>,
 ) -> Result<HashSet<(wosy_syntax::SourceIdentity, wosy_syntax::ByteSpan, usize)>, String> {
-    use crate::{SemanticExecutionAddress::Closure, SemanticLexicalRoot::Callable, SemanticLookup::Found};
+    use crate::{SemanticExecutionAddress as Scope, SemanticLexicalRoot::Callable, SemanticLookup::Found};
     let mut keys = HashSet::new();
+    // The temporary layout adapter speaks in authored lexical origins,
+    // while Ownership authorizes only exact contexts. A template-wide
+    // origin is valid only when *every* selected specialization of this
+    // lexical body proves the same slot/field/publication for that lane.
+    // Definitions and receipts still go to LLVM per exact instance.
+    let mut selected_instances = BTreeMap::<_, BTreeSet<_>>::new();
+    for context in selected.keys() {
+        if matches!(context.scope, Scope::Closure { root: Callable(_), .. }) {
+            selected_instances.entry(&context.scope).or_default().insert(context.instance.as_ref());
+        }
+    }
+    let mut by_lane = BTreeMap::<_, Vec<_>>::new();
     for row in rows {
-        // Generic capture analysis and startup use separate validation
-        // contexts. Keep this bridge on the exact non-generic callable.
-        if row.instance.is_some() || row.layout.projected_fields.is_empty() { continue; }
-        let Closure { root: Callable(template), path } = row.scope else { continue; };
+        if !matches!(row.scope, Scope::Closure { root: Callable(_), .. }) { continue; }
+        for site in &row.layout.projected_fields {
+            by_lane.entry((row.scope, site.output())).or_default().push((row.instance, site));
+        }
+    }
+    let mut by_scope = BTreeMap::<_, Vec<_>>::new();
+    for ((scope, output), claims) in by_lane {
+        let Some(expected) = selected_instances.get(scope) else {
+            return Err("lexical owner release has no selected Prepare body".into());
+        };
+        let supplied = claims.iter().map(|(instance, _)| *instance).collect::<BTreeSet<_>>();
+        if supplied.len() != claims.len() {
+            return Err("duplicate field output on one exact lexical provider".into());
+        }
+        if &supplied != expected { continue; }
+        let first = claims[0].1;
+        if !claims.iter().all(|(_, site)| site.installation == first.installation
+            && site.receiver == first.receiver && site.field_path == first.field_path
+            && site.publications == first.publications) { continue; }
+        by_scope.entry(scope).or_default().push(output);
+    }
+    for (scope, outputs) in by_scope {
+        let Scope::Closure { root: Callable(template), path } = scope else { unreachable!() };
         let Some((&first, children)) = path.split_first() else {
             return Err("lexical backing transport does not identify its authored construction".into());
         };
@@ -1166,18 +1198,18 @@ fn prepared_lexical_origin_keys(
         };
         let body = templates.into_iter().find(|candidate| &candidate.id == template)
             .ok_or("missing selected template for lexical output transport")?.body;
-        let Found(mut selected) = body.closure(first) else {
+        let Found(mut closure) = body.closure(first) else {
             return Err("missing exact prepared lexical output provider".into());
         };
         for &child in children {
-            let Found(next) = selected.closure(child) else {
+            let Found(next) = closure.closure(child) else {
                 return Err("missing prepared descendant for lexical output transport".into());
             };
-            selected = next;
+            closure = next;
         }
-        for site in &row.layout.projected_fields {
-            if !keys.insert((body.provenance().clone(), selected.provenance, site.output())) {
-                return Err("duplicate field output on one exact lexical provider".into());
+        for output in outputs {
+            if !keys.insert((body.provenance().clone(), closure.provenance, output)) {
+                return Err("ambiguous authored lexical output in the layout adapter".into());
             }
         }
     }
@@ -1197,7 +1229,7 @@ impl<'p> PreparedProjectedTransport<'p> {
             });
         }
         let rows = self.rows().map_err(|issue| issue.to_string())?;
-        let keys = prepared_lexical_origin_keys(self.prepared, &rows)?;
+        let keys = prepared_lexical_origin_keys(self.prepared, &rows, &self.body_reads)?;
         Ok((rows, PreparedLegacyLexicalOrigins { snapshot: self.prepared, keys }))
     }
 
