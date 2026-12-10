@@ -256,7 +256,8 @@ fn visit_inline_owners<'ctx, 'module>(
         return Err("detach path crossed a non-inline field container".into());
     }
     if !has_inline_owner(state, ty)? {
-        return Ok(());
+        return if detached.is_empty() { Ok(()) }
+            else { Err("the actual container has no owner at the prepared detach path".into()) };
     }
     match ty {
         ScalarType::RuntimeArray { .. } => visit(state, ptr, ty),

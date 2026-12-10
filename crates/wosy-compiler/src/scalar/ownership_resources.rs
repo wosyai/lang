@@ -1740,7 +1740,7 @@ pub(super) fn local_imported_reference_release(
     }
     let family = input.loan_family(roots);
     let tracks = |candidate: &Loan| family.contains(candidate);
-    let mut explicit_releases = BTreeMap::new();
+    let mut explicit_releases = BTreeSet::new();
     let mut releasing_calls = HashSet::new();
     for (index, (event, trace)) in observed.resources.iter().enumerate() {
         if !input.solver.is_reachable(event.point) || matches!(event.intent, ResourceIntent::AllocateRaw { .. }) {
@@ -1776,7 +1776,7 @@ pub(super) fn local_imported_reference_release(
                 == Some(ResourceIntent::ReleaseChecked { reference }));
         let (call_index, _) = authored.next().ok_or(PendingRoute::UnresolvedRelease)?;
         if authored.next().is_some() || !releasing_calls.insert(call_index)
-            || explicit_releases.insert(event.point, call_index).is_some()
+            || !explicit_releases.insert(event.point)
         {
             return Err(PendingRoute::UnresolvedRelease);
         }
@@ -1825,7 +1825,7 @@ pub(super) fn local_imported_reference_release(
             Effect::ProjectMove { from: temporary, to: owner }
         } else { Effect::Move { from: temporary, to: owner } });
     }
-    for &execution in explicit_releases.keys() {
+    for &execution in &explicit_releases {
         for &edge in input.topology.outgoing(execution) {
             overlay.entry(edge).or_default().push(Effect::ReleaseTransportedReceipt(owner));
         }
@@ -1842,7 +1842,7 @@ pub(super) fn local_imported_reference_release(
         &[facts.completion], &overlay);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(ImportedReleaseRoute { authored_releases: explicit_releases.into_keys().collect(),
+    Ok(ImportedReleaseRoute { authored_releases: explicit_releases.into_iter().collect(),
         route: LocalReleaseRoute { holders: BTreeSet::from([primary]), published: None, returned_addresses: Vec::new(),
             returned_alias_outputs: Vec::new(), returned_allocator_version: None, argument: None, obligations, terminal_states } })
 }
