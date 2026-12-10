@@ -1457,6 +1457,31 @@ unit() inspect = fn {
     }
 
     #[test]
+    fn one_frozen_index_value_replaces_the_literal_search() {
+        use super::super::ownership_analysis::{derive_with_exact_indices, BodyDerivation};
+        let (prepared, root) = prepare(r#"
+u8() inspect = fn {
+    u8[3] values = [3, 4, 5];
+    u64 index = 1;
+    values[index] = 7;
+    values[1]
+};
+"#);
+        let context = Context::validated(&root, None).unwrap();
+        let mut requests = Vec::new();
+        let analysis = derive_with_exact_indices(&prepared, [context.clone()], |_, _| IndexRelation::Unknown,
+            |actual, query| {
+                assert_eq!(actual, &context);
+                requests.push(query);
+                Some(1.into())
+            });
+        let [request] = requests.as_slice() else { panic!("expected one captured-index request"); };
+        assert_eq!(request.captured.0, SemanticFlowPoint::Leave(request.captured.1));
+        let BodyDerivation::Observed { observed, .. } = &analysis.bodies[&context] else { panic!("typed body"); };
+        assert!(observed.reachable_dynamic_writes.is_empty());
+    }
+
+    #[test]
     fn confined_scalar_address_uses_frame_backing_without_a_heap_receipt() {
         use super::super::ownership_analysis::{derive, BodyDerivation};
         use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, NamedDisposition};
