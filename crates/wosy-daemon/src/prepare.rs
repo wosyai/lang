@@ -720,7 +720,10 @@ mod tests {
             stdlib: policy_sources,
             patches: vec![], comptime_values: values, build_inputs, parameters: Default::default(),
             maximum_ir_bytes: 1_048_576,
-        }], vec![target]).await.unwrap();
+        }], vec![target], |validation| {
+            assert!(validation.prepared().project().modules.len() == 2);
+            Ok(crate::canonical_build::BuildEvidence { roots: Vec::new(), nodes: Vec::new() })
+        }).await.unwrap();
         assert_eq!(emitted.outcome, Outcome::Accepted);
         let [artifact] = emitted.artifacts.as_slice() else { panic!("one real partition expected"); };
         let first = crate::partition::read(&store, &cas, principal, 530, crate::partition::Selection {

@@ -40,6 +40,10 @@ pub trait Engines {
         prepared: &PreparedRevision, invocation: &ExpectedInvocation, value: &ComptimeValue) -> Result<(), Error>;
     fn build_inputs(&mut self, store: &GraphStore, command: &CommandPlan, prepared: &PreparedRevision, ready: &ReadyProjection)
         -> Result<BuildInputs, Error>;
+    fn build_evidence(
+        &mut self, store: &GraphStore, command: &CommandPlan, prepared: &PreparedRevision,
+        result: &wosy_compiler::ScalarBuildValidation<'_>,
+    ) -> Result<crate::canonical_build::BuildEvidence, Error>;
     fn check(&mut self, store: &GraphStore, command: &CommandPlan, prepared: &PreparedRevision,
         ready: &ReadyProjection, coverage: CheckOptions)
         -> impl std::future::Future<Output = Result<Option<Checked<Self::Witness>>, Error>>;
@@ -106,7 +110,7 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
                     compiler_rules: self.engines.lowered_compiler_rules(), build_inputs: inputs.mounted,
                     auxiliary_nodes: inputs.auxiliary, patches: inputs.patches, effective_parameters: inputs.parameters,
                     maximum_ir_bytes: self.maximum_ir_bytes, clock: &now_unix_millis,
-                }).await
+                }, |validation| self.engines.build_evidence(store, &plan, &prepared, validation)).await
             }
             Projection::Check(coverage) => {
                 let closed = self.engines.check(store, &plan, &prepared, ready, coverage).await?

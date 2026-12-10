@@ -100,6 +100,8 @@ impl CommandPlan {
         &self, store: &crate::graph::GraphStore, cas: &crate::graph::CasStore,
         prepared: &crate::prepare::PreparedRevision, ready: &crate::projection::ReadyProjection,
         authority: crate::session::DeriveAttempt, producer: [u8; 32], mut environment: BuildEnvironment<'_>,
+        observe_validation: impl FnOnce(&wosy_compiler::ScalarBuildValidation<'_>)
+            -> Result<crate::canonical_build::BuildEvidence, Error>,
     ) -> Result<crate::session::ProjectionResult, Error> {
         use crate::graph::RootKind;
         let read = store.read(ready.inputs).await?
@@ -154,7 +156,7 @@ impl CommandPlan {
         environment.auxiliary_nodes.push(environment.build_inputs);
         crate::canonical_build::complete(store, cas, prepared, crate::canonical_build::BuildAttempt {
             ready, grant: authority.retention, claim: authority.claim, producer, now_unix_millis: environment.clock,
-        }, variants, environment.auxiliary_nodes).await
+        }, variants, environment.auxiliary_nodes, observe_validation).await
     }
 
     pub fn configuration(&self) -> Result<crate::prepare::ResolvedConfiguration, Error> {

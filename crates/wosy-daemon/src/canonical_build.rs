@@ -105,6 +105,13 @@ impl PolicySources {
     }
 }
 
+/// Typed observations emitted by the canonical Ownership/Build producer.
+/// The nodes and their dependency edges survive even a rejected Build.
+pub struct BuildEvidence {
+    pub roots: Vec<NodeId>,
+    pub nodes: Vec<Node>,
+}
+
 pub struct BuildAttempt<'a> {
     pub ready: &'a ReadyProjection,
     pub grant: LeaseGrant,
@@ -120,6 +127,7 @@ pub async fn complete(
     attempt: BuildAttempt<'_>,
     variants: Vec<Variant<'_>>,
     contextual_nodes: Vec<Node>,
+    observe_validation: impl FnOnce(&wosy_compiler::ScalarBuildValidation<'_>) -> Result<BuildEvidence, Error>,
 ) -> Result<ProjectionResult, Error> {
     if attempt.ready.projection != Projection::Build {
         return Err(Error::Invalid("Build producer received a non-Build request"));
@@ -145,8 +153,7 @@ pub async fn complete(
 
     let mut artifacts = Vec::new();
     let mut leases = Vec::new();
-    let mut evidence = Vec::new();
-    let mut nodes = Vec::new();
+    let BuildEvidence { roots: mut evidence, mut nodes } = observe_validation(&validation)?;
     if outcome == Outcome::Accepted {
         if variants.is_empty() { return Err(Error::Invalid("Build resolved no artifact variants")); }
         nodes.extend(contextual_nodes);
