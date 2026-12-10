@@ -21,11 +21,21 @@ pub(super) enum DescriptorDemand {
     Embed { transport: usize },
 }
 
+/// A callable is returned by this actual invocation. Its lexical
+/// environment still belongs to the activated provider; the caller
+/// cannot use an arbitrary same-signature constructor in its place.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct ReturnedDescriptor {
+    pub(super) invocation: usize,
+    pub(super) output: usize,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct DescriptorObservation {
     pub(super) demand: DescriptorDemand,
     pub(super) point: Point,
     pub(super) constructions: Vec<usize>,
+    pub(super) invocation_outputs: Vec<ReturnedDescriptor>,
     /// An argument, load, nested output or context not yet resolved to
     /// a concrete descriptor. This is never evidence of local placement.
     pub(super) includes_unresolved: bool,
@@ -145,6 +155,23 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
         };
         table.replace(closure.at, origin, None);
         table.local.entry(closure.at).or_default().push(Issuance { origin, loan: Loan(index) });
+    }
+
+    let mut returned = Vec::new();
+    for (invocation, call) in facts.calls.iter().enumerate() {
+        let super::SemanticFlowPoint::Execute(super::SemanticNode::Expression(occurrence)) =
+            call.invocation.execution else { continue; };
+        for (output, ty) in call.invocation.call.signature.outputs.iter().enumerate() {
+            if !matches!(ty, SemanticType::Callable { .. }) {
+                continue;
+            }
+            known_values.insert((occurrence, output));
+            let origin = table.value(occurrence, output);
+            let loan = Loan(facts.closures.len() + returned.len());
+            table.replace(call.point, origin, None);
+            table.local.entry(call.point).or_default().push(Issuance { origin, loan });
+            returned.push(ReturnedDescriptor { invocation, output });
+        }
     }
 
     for row in &facts.value_sources {
@@ -276,7 +303,7 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
         return Vec::new();
     }
 
-    let unresolved = Loan(facts.closures.len());
+    let unresolved = Loan(facts.closures.len() + returned.len());
     table.unknown_storages.extend(table.unresolved);
     let graph = Graph {
         points: facts.graph.points, origins: table.origins.len(), entry: facts.graph.entry,
@@ -303,6 +330,7 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
     demands.into_iter().map(|(demand, point, origin)| {
         let candidates = analysis.candidate_loans(point, origin).collect::<Vec<_>>();
         let mut constructions = Vec::new();
+        let mut invocation_outputs = Vec::new();
         let mut includes_unresolved = false;
         for loan in candidates {
             if analysis.resolve_live(Candidate { point, origin, loan }) != OriginVerdict::ReachesPoint {
@@ -310,11 +338,13 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
             }
             if loan == unresolved {
                 includes_unresolved = true;
-            } else {
+            } else if loan.0 < facts.closures.len() {
                 constructions.push(loan.0);
+            } else {
+                invocation_outputs.push(returned[loan.0 - facts.closures.len()]);
             }
         }
-        includes_unresolved |= constructions.is_empty();
-        DescriptorObservation { demand, point, constructions, includes_unresolved }
+        includes_unresolved |= constructions.is_empty() || !invocation_outputs.is_empty();
+        DescriptorObservation { demand, point, constructions, invocation_outputs, includes_unresolved }
     }).collect()
 }

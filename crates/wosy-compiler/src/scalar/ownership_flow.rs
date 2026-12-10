@@ -1161,6 +1161,33 @@ i32(i32)(i32) inspect = fn(amount) {
     }
 
     #[test]
+    fn returned_callable_refers_to_the_actual_call_not_a_caller_local_construction() {
+        let (prepared, root) = prepare(r#"
+u8()(u8) make = fn(value) {
+    u8() capture = fn { value };
+    capture
+};
+u8() inspect = fn {
+    u8() retained = make(4);
+    retained()
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared callable output");
+        let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        let selection = observed.descriptors.iter().find(|row| matches!(row.demand,
+            super::super::ownership_closures::DescriptorDemand::Invocation { .. }
+        )).expect("prepared retained invocation");
+        let [port] = selection.invocation_outputs.as_slice() else {
+            panic!("one callable-producing invocation");
+        };
+        assert!(selection.constructions.is_empty());
+        assert_eq!(port.output, 0);
+        assert!(matches!(&facts.calls[port.invocation].invocation.call.target,
+            super::super::SemanticInvocationTarget::Instance(id) if id.template.function.name == "make"));
+    }
+
+    #[test]
     fn selected_field_uses_its_own_callable_not_its_sibling() {
         let (prepared, root) = prepare(r#"
 struct Handler {
