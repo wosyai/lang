@@ -1345,7 +1345,10 @@ mod tests {
         use crate::scalar::ownership_analysis::{derive, BodyDerivation, ResourcePort};
         use crate::scalar::ownership_emission::{LocalPlacement, LocalStoragePlan};
         let (prepared, root) = prepare("u8() inspect = fn { u8 value = 7; value };");
-        let context = Context::validated(&root, None).expect("concrete body");
+        let template = prepared.bind_emission_template(0, 0, None).expect("already chosen Prepare row");
+        let emitter_address = SemanticExecutionAddress::Callable(template);
+        assert_eq!(root, emitter_address);
+        let context = Context::validated(&emitter_address, None).expect("concrete body");
         let result = derive(&prepared, [context.clone()], |_, _| super::super::ownership_prepare::IndexRelation::Unknown);
         let Some(BodyDerivation::Observed { local, .. }) = result.bodies.get(&context) else {
             panic!("expected prepared local dataflow");

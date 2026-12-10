@@ -343,6 +343,22 @@ impl PreparedScalarProject {
         self.semantic_modules().templates(&self.project, &self.calls, id)
     }
 
+    /// Recover the nominal template of one already-selected prepared CFG
+    /// row. This adapter does not choose an overload or type arguments.
+    #[cfg(test)]
+    pub(super) fn bind_emission_template(
+        &self, module: usize, item: usize, arm: Option<usize>,
+    ) -> Option<super::SemanticTemplateId> {
+        let source = self.project.modules.get(module)?;
+        let ScalarItem::Function(declaration) = source.items.get(item)? else { return None; };
+        let row = self.calls.function_body(module, item, arm)?;
+        let id = SemanticBodyId { module: (&source.source).into(), name: declaration.name.clone() };
+        let SemanticLookup::Found(templates) = self.semantic_templates(&id).result else { return None; };
+        let mut selected = templates.into_iter().filter(|template| template.body.corresponds_to(row));
+        let template = selected.next()?.id;
+        selected.next().is_none().then_some(template)
+    }
+
     /// Observe the prepared initialization region without binding LLVM
     /// nodes or running startup validation.
     pub fn semantic_initialization(&self, module: &SemanticModuleId) -> SemanticInitializationRead<'_> {

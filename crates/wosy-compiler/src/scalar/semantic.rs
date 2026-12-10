@@ -815,6 +815,14 @@ impl<'a> SemanticBody<'a> {
     pub fn template_id(&self) -> Option<&SemanticTemplateId> { self.template.as_ref() }
     pub fn provenance(&self) -> &SourceIdentity { self.provenance }
 
+    /// Bind an already-selected emitter body to this declaration without
+    /// consulting ByteSpan, spelling, or overload source order.
+    #[cfg(test)]
+    pub(super) fn corresponds_to(&self, prepared: &reference::FunctionCallSites) -> bool {
+        std::ptr::eq(self.prepared, prepared)
+    }
+
+
     pub fn closure(&self, site: SemanticClosureSite) -> SemanticLookup<SemanticClosure<'a>> {
         lexical::callable_closure(self.prepared, self.symbols, self.project, site)
     }
