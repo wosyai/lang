@@ -29,6 +29,9 @@ pub(in crate::scalar) struct PreparedProofCaptures {
     // One source slot for each cell in the canonical callable inventory.
     // An unresolved selection never falls back to its source name.
     pub(in crate::scalar) sources: Vec<Option<SemanticStorageFact>>,
+    // Positional inputs of the type checker's requested proof scope,
+    // mapped to the same canonical ordered capture inventory.
+    pub(in crate::scalar) lexical_capture_slots: Vec<Option<usize>>,
 }
 
 /// The transient syntax and its occurrence typing travel together until the

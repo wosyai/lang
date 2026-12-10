@@ -22,6 +22,9 @@ pub enum SemanticQuery {
     Operands { root: SemanticExecutionAddress, parent: SemanticNode },
     Flow(SemanticExecutionAddress),
     Capture { root: SemanticExecutionAddress, slot: usize },
+    /// Resolve a lexical position assigned by proof typing to the
+    /// existing capture receipt, not to a name or a runtime value.
+    ProofLexicalCapture { root: SemanticExecutionAddress, position: usize },
     /// Exact proof membership, including the authoritative empty set.
     ProofAttachments { module: SemanticModuleId, member: String },
 }
@@ -31,7 +34,7 @@ impl SemanticQuery {
         match self {
             Self::Operation { root, .. } | Self::Invocation { root, .. }
             | Self::Projection { root, .. } | Self::Storage { root, .. } | Self::Operands { root, .. }
-            | Self::Flow(root) | Self::Capture { root, .. } => Some(root),
+            | Self::Flow(root) | Self::Capture { root, .. } | Self::ProofLexicalCapture { root, .. } => Some(root),
             _ => None,
         }
     }
@@ -125,7 +128,7 @@ pub struct SemanticCaptureFact {
 }
 
 /// Version of the portable query/result contract, not a cache version.
-pub const SEMANTIC_QUERY_CONTRACT: u32 = 2;
+pub const SEMANTIC_QUERY_CONTRACT: u32 = 3;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SemanticReceipt {
@@ -554,6 +557,28 @@ fn capture_fact(
     SemanticLookup::Unavailable
 }
 
+fn proof_lexical_capture(
+    prepared: &PreparedScalarProject, root: &SemanticExecutionAddress, position: usize,
+    instantiation: Option<&PreparedProofInstance>,
+) -> SemanticLookup<SemanticCaptureFact> {
+    use SemanticExecutionAddress as Address;
+    let region = match root {
+        Address::ProofTerm { module, proof, ordinal } =>
+            prepared.proof_region(module, proof, *ordinal).map(|(_, record)| record),
+        Address::InstantiatedProofTerm { ordinal, .. } => {
+            let Some(instantiation) = instantiation else { return SemanticLookup::Unavailable; };
+            instantiated_region(instantiation, *ordinal)
+        }
+        _ => return SemanticLookup::Absent,
+    };
+    region.bind(|record| {
+        let Some(slot) = record.captures.as_ref().and_then(|captures|
+            captures.lexical_capture_slots.get(position).copied().flatten())
+        else { return SemanticLookup::Absent; };
+        capture_fact(prepared, root, slot, instantiation)
+    })
+}
+
 fn compare_query(
     prepared: &PreparedScalarProject, query: &SemanticQuery,
 ) -> SemanticLookup<SemanticFact> {
@@ -634,6 +659,8 @@ fn compare_query(
             .map(|body| SemanticFact::Flow(body.flow())),
         SemanticQuery::Capture { root, slot } =>
             capture_fact(prepared, root, *slot, instantiation).map(SemanticFact::Capture),
+        SemanticQuery::ProofLexicalCapture { root, position } =>
+            proof_lexical_capture(prepared, root, *position, instantiation).map(SemanticFact::Capture),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.
         SemanticQuery::ModuleInitialization(_) | SemanticQuery::OrdinaryBody(_) =>

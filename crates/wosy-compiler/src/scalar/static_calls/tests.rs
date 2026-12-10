@@ -440,3 +440,36 @@ proof {name} for identity(input) -> (out) ensures (out == input) {{}}
     assert!(reads.changed(&prepare("identity_law")).is_empty());
     assert_eq!(reads.changed(&prepare("other_law")), vec![flow]);
 }
+
+#[test]
+fn a_nested_proof_lexical_position_refers_to_its_canonical_formal_capture() {
+    let source = parsed(r#"%%start
+u8 payload = 7;
+*u8(bool) address = fn(flag) { flag; &payload };
+proof conditional for address(flag) -> (out)
+ensures (if (flag) { exists (*u8 candidate) { *candidate == *out } } else { true }) {
+    if (flag) { core.witness(out); }
+}
+%%end"#).canonical_root;
+    let module = SemanticModuleId::from(&source.source);
+    let prepared = prepare_scalar_project(vec![(crate::derive_scalar_declarations_from_cst(&source), Vec::new())],
+        vec![source.source.clone()], ScalarPreparationInputs::default()).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let plan = &prepared.proof_plans(0)[0];
+    let conclusion = plan.plan.as_ref().unwrap().conclusion;
+    let crate::ProofTypedForm::Apply { operands, .. } = &plan.terms[conclusion].graph.form
+        else { panic!("typed conditional proof"); };
+    let crate::ProofTypedForm::Logical(crate::ProofLogicalBinding::Existential { predicate, .. }) =
+        &operands[1].transparent_goal().form else { panic!("lexical existential in selected arm"); };
+    let address = |term| crate::SemanticExecutionAddress::ProofTerm {
+        module: module.clone(), proof: "conditional".into(), ordinal: plan.region_ordinal(term),
+    };
+    let mut reads = prepared.semantic_queries();
+    let SemanticLookup::Found(crate::SemanticFact::Capture(capture)) = reads.read(
+        crate::SemanticQuery::ProofLexicalCapture { root: address(*predicate), position: 0 })
+    else { panic!("actual typed out capture"); };
+    assert_eq!(capture.owner, address(conclusion));
+    let crate::SemanticStorageFact::Local(crate::SemanticLocalSlot::Parameter { position }) = capture.storage
+        else { panic!("lexical position must resolve to the real parent proof formal"); };
+    assert_eq!(prepared.semantic_proof_inputs(&module, "conditional", plan.region_ordinal(conclusion))
+        .and_then(|parameters| parameters.get(position)), SemanticLookup::Found(&crate::PreparedProofInput::CallOutput(0)));
+}

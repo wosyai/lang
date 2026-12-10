@@ -8145,6 +8145,7 @@ fn missing_capture_cell(source_span: SourceSpan) -> ReferenceAnalysisError {
 #[derive(Clone, Debug, PartialEq)]
 struct ProofLexicalScope {
     owner: ByteSpan,
+    by_typed_position: Vec<Option<WalkBinding>>,
     names: BTreeMap<String, WalkBinding>,
     types: BTreeMap<String, ScalarType>,
 }
@@ -8594,7 +8595,13 @@ fn prepare_proof_regions(
                                 .map(|slot| semantic::SemanticStorageFact::Capture { slot })
                         }
                     }).collect();
-                    proof::PreparedProofCaptures { parent_term, closure_path, sources }
+                    let indices = calls.semantic_captures().iter().enumerate()
+                        .map(|(index, capture)| (&capture.identity, index)).collect::<HashMap<_, _>>();
+                    let lexical_capture_slots = scope.by_typed_position.iter().map(|binding| {
+                        let id = binding.as_ref()?.reference_id(&proof.source, scope.owner);
+                        indices.get(&id).copied()
+                    }).collect();
+                    proof::PreparedProofCaptures { parent_term, closure_path, sources, lexical_capture_slots }
                 });
                 lowered[index] = Some(proof::PreparedProofRegion { parameters: seed.parameters, calls, captures });
                 ready.extend(children[index].iter().copied());
@@ -9019,14 +9026,16 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 let scopes = self.proof_lexical_scopes.get_or_insert_with(Default::default);
                 scopes.entry(name.clone()).or_insert_with(|| {
                     let mut lexical = ProofLexicalScope {
-                        owner: resolver.function_span, names: BTreeMap::new(), types: BTreeMap::new(),
+                        owner: resolver.function_span, by_typed_position: Vec::with_capacity(selected.len()),
+                        names: BTreeMap::new(), types: BTreeMap::new(),
                     };
                     for (requested, ty) in selected {
-                        if matches!(resolve_plain_name(resolver, names, requested), Some(PlainNameIdentity::Lexical(_))) {
-                            if let Some(binding) = names.get(requested) {
-                                lexical.names.insert(requested.clone(), *binding);
-                                lexical.types.insert(requested.clone(), ty.clone());
-                            }
+                        let binding = matches!(resolve_plain_name(resolver, names, requested),
+                            Some(PlainNameIdentity::Lexical(_))).then(|| names.get(requested)).flatten().copied();
+                        lexical.by_typed_position.push(binding);
+                        if let Some(binding) = binding {
+                            lexical.names.insert(requested.clone(), binding);
+                            lexical.types.insert(requested.clone(), ty.clone());
                         }
                     }
                     lexical
