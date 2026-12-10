@@ -1690,3 +1690,40 @@ fn cross_bounds_decide_comparison_between_two_unconcretized_differences() {
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(value)] if row.path.fact(value) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn explicit_invalidation_keeps_only_the_binding_needed_for_fresh_rebind() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "rebind.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64) relocated = fn(count) {
+            u8[count] bytes;
+            u64 before = core.array_len(&bytes);
+            unsafe {
+                *?u8 raw = core.alloc(3, 1, core.global_region());
+                if (raw == null) { before == count } else {
+                    core.invalidate(&bytes);
+                    core.rebind(&bytes, raw, 3);
+                    bytes[0] = 42;
+                    bool observed = bytes[0] == 42 && core.array_len(&bytes) == 3;
+                    core.free(raw, core.global_region());
+                    core.invalidate(&bytes);
+                    observed && before == count
+                }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "relocated".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 2);
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(value)] if row.path.fact(value) == ConditionFact::AlwaysTrue)));
+}

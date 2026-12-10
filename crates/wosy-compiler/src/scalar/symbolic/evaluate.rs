@@ -39,6 +39,9 @@ pub enum Value {
     Array(InitializedArray),
     SparseArray(SparseArray),
     ReboundArray(Arc<ReboundArray>),
+    /// The binding still exists, but no checked references to its previous
+    /// backing can be used. Only a fresh rebind may install new storage.
+    InvalidatedArray(Arc<SemanticType>),
     Record(SymbolicRecord),
     Enumeration(SymbolicEnum),
     Text(Arc<str>),
@@ -228,6 +231,14 @@ pub struct ReboundArray {
     layout: super::super::ScalarLayout,
     allocation: CellId,
     address: super::RawByteAddress,
+}
+
+fn live_array_element(value: &Value) -> Option<&SemanticType> {
+    match value {
+        Value::SparseArray(array) => Some(&array.cells.element),
+        Value::ReboundArray(array) => Some(&array.element),
+        _ => None,
+    }
 }
 
 fn array_generation(value: &Value) -> Option<&super::ArrayInstance> {
@@ -2444,15 +2455,21 @@ impl PreparedExecution<'_> {
                                 }
                                 if operation == CoreOperationId::Rebind {
                                     let prepared = (|| {
-                                        let [Value::Place(place @ SymbolicPlace::ArrayView { .. }),
+                                        let [Value::Place(place),
                                              Value::Place(SymbolicPlace::Raw { allocation, offset }),
                                              Value::Integer(length)] = args.as_slice() else { return None; };
                                         let [SemanticType::CheckedReference { inner, .. }, _, _] = inputs.as_slice()
                                             else { return None; };
                                         let SemanticType::RuntimeArray { element } = inner.as_ref() else { return None; };
-                                        let actual_element = match observe_place(place, &state.memory)? {
-                                            Value::SparseArray(array) => &array.cells.element,
-                                            Value::ReboundArray(array) => &array.element,
+                                        let actual_element = match place {
+                                            SymbolicPlace::ArrayView { .. } =>
+                                                live_array_element(observe_place(place, &state.memory)?)?,
+                                            // Reacquiring &binding is different from using a
+                                            // stale view, even after manual invalidation.
+                                            SymbolicPlace::Cell(cell) => match state.memory.observe(cell)?.state {
+                                                CellState::Initialized(Value::InvalidatedArray(ty)) => ty.as_ref(),
+                                                _ => return None,
+                                            },
                                             _ => return None,
                                         };
                                         if actual_element != element.as_ref() { return None; }
@@ -2477,7 +2494,13 @@ impl PreparedExecution<'_> {
                                             allocation: allocation.clone(), address: address.clone(),
                                         }));
                                         let frame = next.frames.last_mut().expect("rebind frame");
-                                        if update_place(place.clone(), value, frame, &mut next.modules, &mut next.memory, &next.path, ids) {
+                                        let installed = match &place {
+                                            // The request already checked this exact invalid slot
+                                            // and the newly supplied raw extent and type.
+                                            SymbolicPlace::Cell(cell) => next.memory.write(ids, cell, value),
+                                            _ => update_place(place.clone(), value, frame, &mut next.modules, &mut next.memory, &next.path, ids),
+                                        };
+                                        if installed {
                                             let node = Node::Expression(ordinal);
                                             frame.values.insert(node, vec![Value::Unit]);
                                             work.schedule((Point::Leave(node), next), current_activation.as_ref());
@@ -2498,11 +2521,21 @@ impl PreparedExecution<'_> {
                                             &mut state.memory, &state.path, ids,
                                         ),
                                         (CoreOperationId::Free | CoreOperationId::Invalidate, [Value::Place(SymbolicPlace::Cell(cell))]) =>
-                                            state.memory.release(ids, cell),
-                                        (CoreOperationId::Free | CoreOperationId::Invalidate,
+                                            state.memory.observe(cell).is_some_and(|row|
+                                                !matches!(row.state, CellState::Initialized(Value::InvalidatedArray(_))))
+                                                && state.memory.release(ids, cell),
+                                        (CoreOperationId::Invalidate,
+                                            [Value::Place(place @ SymbolicPlace::ArrayView { source, .. })]) => {
+                                            let element = observe_place(place, &state.memory).and_then(live_array_element).cloned();
+                                            match (source.as_ref(), element) {
+                                                (SymbolicPlace::Cell(cell), Some(element)) =>
+                                                    state.memory.write(ids, cell, Value::InvalidatedArray(Arc::new(element))),
+                                                _ => false,
+                                            }
+                                        }
+                                        (CoreOperationId::Free,
                                             [Value::Place(place @ SymbolicPlace::ArrayView { source, .. })])
-                                            if observe_place(place, &state.memory).is_some_and(|value|
-                                                operation == CoreOperationId::Invalidate || matches!(value, Value::SparseArray(_))) => {
+                                            if matches!(observe_place(place, &state.memory), Some(Value::SparseArray(_))) => {
                                             matches!(source.as_ref(), SymbolicPlace::Cell(cell) if state.memory.release(ids, cell))
                                         }
                                         _ => false,
@@ -4167,6 +4200,11 @@ fn update_place(
         SymbolicPlace::Unbound(_) | SymbolicPlace::Field { .. } | SymbolicPlace::Index { .. }
         | SymbolicPlace::Payload { .. } | SymbolicPlace::Raw { .. } | SymbolicPlace::ArrayView { .. } => return false,
     };
+    if memory.observe(&cell).is_some_and(|row| matches!(
+        row.state, CellState::Initialized(Value::InvalidatedArray(_))))
+    {
+        return false;
+    }
     memory.write(ids, &cell, value)
 }
 
@@ -4253,7 +4291,7 @@ fn callable_value(value: &Value, signature: &SemanticType) -> Option<SelectedCal
 
 fn initialized_cell<'m>(cell: &CellId, memory: &'m Memory<Value>) -> Option<&'m Value> {
     match memory.observe(cell)?.state {
-        CellState::Initialized(Value::NoAllocation) => None,
+        CellState::Initialized(Value::NoAllocation | Value::InvalidatedArray(_)) => None,
         CellState::Initialized(value) => Some(value), _ => None,
     }
 }
@@ -4309,7 +4347,7 @@ fn observed_pointer_operand(value: &Value, memory: &Memory<Value>) -> bool {
     fn live(place: &SymbolicPlace, memory: &Memory<Value>) -> bool {
         match place {
             SymbolicPlace::Cell(cell) | SymbolicPlace::Raw { allocation: cell, .. } => memory.observe(cell).is_some_and(|row|
-                !matches!(row.state, CellState::Released)),
+                !matches!(row.state, CellState::Released | CellState::Initialized(Value::InvalidatedArray(_)))),
             SymbolicPlace::Field { source, .. } | SymbolicPlace::Payload { source, .. }
             | SymbolicPlace::Index { source, .. } => live(source, memory),
             SymbolicPlace::ArrayView { .. } => observe_place(place, memory).is_some(),
