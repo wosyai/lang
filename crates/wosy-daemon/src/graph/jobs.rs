@@ -383,6 +383,9 @@ impl GraphStore {
         &self, id: JobId, claim: JobClaim, result: NodeId, now_unix_millis: u64,
     ) -> Result<bool, Error> {
         self.change_job(id, |job, tx| {
+            if matches!(job.request.phase, JobPhase::Build | JobPhase::Check) {
+                return Err(Error::Invalid("complete Build or Check with atomic projection publication"));
+            }
             if job.status != JobStatus::Running(claim) || claim.expires_unix_millis <= now_unix_millis {
                 return Ok(false);
             }

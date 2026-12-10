@@ -4,7 +4,7 @@
 use crate::{
     comptime::{accept_results, ExpectedInvocation},
     graph::{Error, GraphStore, JobStatus, LeaseGrant, Retainer, RootKind, SnapshotId},
-    projection::{admit_projection, restore_projection, ReadyProjection, RestoredProjection},
+    projection::{admit_projection, restore_projection, ReadyProjection, RestoredProjection, BuildRecord, CheckRecord, Producer},
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedInputs},
 };
 use std::collections::BTreeSet;
@@ -205,13 +205,34 @@ impl<P: CompilerProducers> Session<P> {
                 {
                     return Err(Error::Invalid("producer output does not belong to this derivation"));
                 }
-                let matches_projection = match projection {
-                    Projection::Parse => result.artifacts.is_empty(),
-                    Projection::Build => selected.roots.contains_key(&RootKind::Build),
-                    Projection::Check => result.artifacts.is_empty() && selected.roots.contains_key(&RootKind::Check),
-                };
-                if !matches_projection {
-                    return Err(Error::Invalid("producer did not publish the requested projection"));
+                match projection {
+                    Projection::Parse => unreachable!("Parse is not a derived projection"),
+                    Projection::Build => {
+                        let Some(component) = authorized.component(RootKind::Build)? else {
+                            return Err(Error::Invalid("producer did not publish Build"));
+                        };
+                        let (_, record): (Producer, BuildRecord) = serde_json::from_slice(component.data())?;
+                        if record.outcome != result.outcome || record.diagnostics != result.diagnostics
+                            || record.artifacts.len() != result.artifacts.len()
+                            || record.artifacts.iter().zip(&result.artifacts).any(|(stored, reply)|
+                                stored.variant != reply.variant || stored.partition != reply.partition
+                                || stored.key != reply.key || stored.codegen != reply.codegen
+                                || reply.build_ir.is_some())
+                        {
+                            return Err(Error::Invalid("Build reply does not match retained artifact descriptors"));
+                        }
+                    }
+                    Projection::Check => {
+                        let Some(component) = authorized.component(RootKind::Check)? else {
+                            return Err(Error::Invalid("producer did not publish Check"));
+                        };
+                        let (_, record): (Producer, CheckRecord) = serde_json::from_slice(component.data())?;
+                        if !result.artifacts.is_empty() || record.outcome != result.outcome
+                            || record.diagnostics != result.diagnostics
+                        {
+                            return Err(Error::Invalid("Check reply does not match the retained answer"));
+                        }
+                    }
                 }
                 if let Some(job) = ready.job {
                     let role = if projection == Projection::Build { RootKind::Build } else { RootKind::Check };

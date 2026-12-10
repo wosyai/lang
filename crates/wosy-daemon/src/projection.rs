@@ -102,9 +102,6 @@ impl ProjectionPublication {
         Ok(Self { snapshot, nodes: additions })
     }
 
-    pub async fn commit(self, store: &GraphStore, grant: LeaseGrant) -> Result<SnapshotId, Error> {
-        store.publish_with_lease(&self.snapshot, self.nodes, Some(grant)).await
-    }
     /// Commit the job result, closure and caller lease together. A replaced
     /// worker cannot publish a new visible root, and recovery cannot find a
     /// published verdict whose job-completion transaction never happened.
