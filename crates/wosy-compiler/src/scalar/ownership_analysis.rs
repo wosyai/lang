@@ -891,6 +891,9 @@ impl OwnershipDerivation<'_> {
             .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
         let owner_handoff = local_reference_owner_handoff(producing, observed, placement, position)
             .map_err(Open::Callee)?;
+        if !owner_handoff.owns_on_all_normal_returns {
+            return Err(Open::Callee(OpenReleaseSchedule::NoBranchPartition));
+        }
         let mut input = ReleaseInputs::new(local, receives);
         let route = ownership_resources::local_imported_reference_release(&mut input, index, position, receiving)
             .map_err(|error| Open::Caller(OpenReleaseSchedule::Route(error)))?;
@@ -945,18 +948,11 @@ impl OwnershipDerivation<'_> {
             (id.template.generic_arity != 0).then_some(id)).map_err(|_| Open::OpaqueCall)?;
         let Some(BodyDerivation::Observed { local: producing, observed: source, .. }) = self.bodies.get(&callee)
             else { return Err(Open::OpaqueCall); };
-        let mut producer = ReleaseInputs::new(producing, source);
-        let route = ownership_resources::standard_reference_handoff(&mut producer, placement, output)
-            .map_err(|why| Open::Callee(OpenReleaseSchedule::Route(why)))?;
-        if route.obligations.at.get(&producing.completion) !=
-            Some(&BTreeSet::from([ownership_resources::State::Transferred]))
-        {
+        let owner_handoff = local_reference_owner_handoff(producing, source, placement, output)
+            .map_err(Open::Callee)?;
+        if !owner_handoff.owns_on_all_normal_returns {
             return Err(Open::Callee(OpenReleaseSchedule::NoBranchPartition));
         }
-        let source_ports = producing.resource_ports();
-        let owned = source_ports.bindings.get(placement.receiver)
-            .ok_or(Open::Callee(OpenReleaseSchedule::MissingAnchor))?;
-        let owner_handoff = anchor_owner_handoff(producing, source_ports, owned, route).map_err(Open::Callee)?;
         let mut receives = ReleaseInputs::new(local, observed);
         let route = ownership_resources::local_discarded_reference_release(&mut receives, index, output, use_site.commit)
             .map_err(|why| Open::Caller(OpenReleaseSchedule::Route(why)))?;
@@ -1036,6 +1032,9 @@ pub(super) struct AnchoredHandoff {
 }
 
 pub(super) struct PlannedOwnerHandoff {
+    /// A receipt must not materialize ownership on a normal return
+    /// where the producing body never transferred the backing.
+    pub(super) owns_on_all_normal_returns: bool,
     pub(super) local_releases: Vec<AnchoredRelease>,
     pub(super) returned_owner: Vec<AnchoredHandoff>,
 }
@@ -1098,8 +1097,10 @@ fn anchor_owner_handoff(
         Ok(AnchoredHandoff { edge: edge_anchor(local, row.edge)?, order: row.action,
             predecessor_partition, allocation: allocation.clone(), output: output.ok_or(OpenReleaseSchedule::MissingAnchor)? })
     }).collect::<Result<Vec<_>, _>>()?;
+    let owns_on_all_normal_returns = rows.at.get(&local.completion) ==
+        Some(&BTreeSet::from([ownership_resources::State::Transferred]));
     let local_releases = anchor_release_schedule(local, ports, allocation, route)?;
-    Ok(PlannedOwnerHandoff { local_releases, returned_owner })
+    Ok(PlannedOwnerHandoff { owns_on_all_normal_returns, local_releases, returned_owner })
 }
 
 fn edge_anchor(local: &LocalOriginFacts, index: usize) -> Result<SemanticFlowEdge, OpenReleaseSchedule> {
