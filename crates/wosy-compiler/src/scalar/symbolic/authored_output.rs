@@ -83,6 +83,14 @@ impl PreparedExecution<'_> {
         use AuthoredOutputError as Error;
         let (_, first) = values.first().ok_or(Error::Empty)?;
         match &first.value {
+            Value::Text(_) if first.ty == SemanticType::Primitive(SemanticPrimitive::Unit) => {
+                // Intrinsic source fields are diagnostic UTF-8, not values
+                // of a normal program type. Unit is only their carrier in
+                // the prepared Check containers, not their published type.
+                if values.iter().any(|(_, operand)| operand.ty != first.ty
+                    || !matches!(operand.value, Value::Text(_))) { return Err(Error::InvalidShape); }
+                Ok(json!({ "type": { "kind": "utf8" }, "value": singleton_text(values, "source text")? }))
+            }
             Value::AnalysisRecord(fields) => {
                 let mut output = Map::new();
                 for (name, _) in fields.iter() {

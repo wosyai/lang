@@ -2872,6 +2872,10 @@ fn type_analysis_value(
                 diagnostics.push(typing.diagnostic("B0004", "core.source takes no arguments", span));
             } else {
                 inference.record_core_call_signature(expr, Vec::new(), &ScalarType::Unit, span);
+                // Source has no ordinary runtime output, but its selected
+                // observation is a child of the typed authored container.
+                // Retain the check-only packing type at the actual occurrence.
+                inference.record_expression_type(expr, &ScalarType::Unit, true);
             }
         }
         (C::Text, ScalarExpression::Utf8 { .. }) => {
