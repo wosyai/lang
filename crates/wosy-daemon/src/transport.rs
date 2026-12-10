@@ -121,7 +121,7 @@ pub(crate) async fn serve_registered<P: crate::session::CompilerProducers + Send
                     session.read_witness(&cas, scope.now_unix_millis, crate::witness::Selection {
                         root, witness, offset, bytes: transfer_bytes,
                     }).await,
-                request @ (Request::Renew { .. } | Request::Pin { .. } | Request::Unpin { .. } | Request::ListPins) =>
+                request @ (Request::Renew { .. } | Request::Pin { .. } | Request::Unpin { .. } | Request::ListPins | Request::SetAutomaticPin { .. }) =>
                     session.retain(request, &cas, scope.now_unix_millis, scope.result.expires_unix_millis).await,
                 request => session.compile(scope, request).await,
             };

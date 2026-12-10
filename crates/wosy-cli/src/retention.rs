@@ -3,7 +3,7 @@
 use crate::daemon_client::DaemonClient;
 use std::io;
 use wosy_project::incremental_state::{ClientState, RetainedRoot};
-use wosy_protocol::{Identity, Request, Response};
+use wosy_protocol::{AutomaticPin, Identity, Request, Response};
 
 pub async fn pin(
     daemon: &mut DaemonClient, client: &ClientState, worktree: &str, name: &str,
@@ -45,4 +45,46 @@ pub async fn renew_base(
         Response::Failed { message } => Err(io::Error::other(message)),
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid response renewing the active base")),
     }
+}
+
+
+/// Change an automatic retention slot only if the daemon still retains the
+/// same previous root. Select this after verifying the current source/event;
+/// do not overwrite a newer operation by retrying on compare failure.
+pub async fn set_automatic(
+    daemon: &mut DaemonClient, client: &mut ClientState, slot: AutomaticPin,
+    previous: Option<Identity>, root: Option<Identity>,
+) -> io::Result<bool> {
+    match daemon.request(Request::SetAutomaticPin { slot, previous, root }).await? {
+        Response::Retained => {
+            refresh_automatic(daemon, client).await?;
+            Ok(true)
+        }
+        Response::PinChanged { .. } => {
+            refresh_automatic(daemon, client).await?;
+            Ok(false)
+        }
+        Response::MissingBase => Err(io::Error::new(io::ErrorKind::NotFound,
+            "automatic pin could not retain the selected root")),
+        Response::Failed { message } => Err(io::Error::other(message)),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid automatic pin response")),
+    }
+}
+
+pub async fn refresh_automatic(daemon: &mut DaemonClient, client: &mut ClientState) -> io::Result<()> {
+    let pins = match daemon.request(Request::ListPins).await? {
+        Response::Pins(pins) => pins,
+        Response::Failed { message } => return Err(io::Error::other(message)),
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon pin listing")),
+    };
+    let mut branches = Vec::new();
+    let mut dirty = Vec::new();
+    for (name, root) in pins {
+        if let Some(branch) = name.strip_prefix("automatic/branch/") {
+            branches.push((branch.to_owned(), root.0));
+        } else if let Some(worktree) = name.strip_prefix("automatic/dirty/") {
+            dirty.push((worktree.to_owned(), root.0));
+        }
+    }
+    client.reconcile_automatic_pins(&branches, &dirty).map_err(io::Error::other)
 }

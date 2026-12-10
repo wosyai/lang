@@ -8,7 +8,7 @@ use wosy_syntax::SyntaxKind;
 
 pub mod source;
 
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Wire identities are opaque. A daemon resolves them only in the supplied
 /// snapshot/workspace context, not as permission for global graph traversal.
@@ -109,6 +109,13 @@ pub enum Projection {
     Check(CheckOptions),
 }
 
+/// Client-managed durable retention slots, separate from user-named pins.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AutomaticPin {
+    LatestBuild { branch: String },
+    DirtyWorktree { worktree: String },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Request {
     /// An opaque, host-registered workspace capability, never a path.
@@ -128,6 +135,7 @@ pub enum Request {
     Pin { root: Identity, name: String },
     Unpin { name: String },
     ListPins,
+    SetAutomaticPin { slot: AutomaticPin, previous: Option<Identity>, root: Option<Identity> },
     /// The client has recognized the canonical CST. This does not ask
     /// for type checks, comptime or a compiler projection.
     PublishSyntax {
@@ -187,6 +195,7 @@ pub enum Response {
     MissingPreparation,
     Busy,
     Retained,
+    PinChanged { current: Option<Identity> },
     Pins(Vec<(String, Identity)>),
     Failed { message: String },
     PreparationRejected { source_snapshot: Identity, lease: RootLease, diagnostics: Vec<Diagnostic> },

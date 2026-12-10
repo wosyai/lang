@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS incremental_branch_root_v1 (
     branch TEXT PRIMARY KEY,
     root BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS incremental_dirty_root_v1 (
+    worktree TEXT PRIMARY KEY,
+    root BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS incremental_file_base_v3 (
     workspace TEXT NOT NULL,
     package BLOB NOT NULL,
@@ -164,6 +168,7 @@ pub struct ArtifactSelection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RetainedRoot {
     Branch { branch: String, root: Identity },
+    Dirty { worktree: String, root: Identity },
     Explicit { name: String, root: Identity },
 }
 
@@ -501,6 +506,24 @@ impl ClientState {
         )?;
         Ok(())
     }
+    /// Replace the daemon-acknowledged automatic pins after reconnect. A
+    /// process may have died after daemon commit but before its local mirror.
+    pub fn reconcile_automatic_pins(
+        &mut self, branches: &[(String, Identity)], dirty: &[(String, Identity)],
+    ) -> Result<(), Error> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM incremental_branch_root_v1", [])?;
+        tx.execute("DELETE FROM incremental_dirty_root_v1", [])?;
+        for (branch, root) in branches {
+            tx.execute("INSERT INTO incremental_branch_root_v1 (branch,root) VALUES (?1,?2)", params![branch, root])?;
+        }
+        for (worktree, root) in dirty {
+            tx.execute("INSERT INTO incremental_dirty_root_v1 (worktree,root) VALUES (?1,?2)", params![worktree, root])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Ack from the daemon established the durable graph pin first.
     pub fn record_explicit_pin(&self, name: &str, root: Identity) -> Result<(), Error> {
         self.db.execute(
@@ -519,15 +542,16 @@ impl ClientState {
         let mut stm = self.db.prepare(
             "SELECT branch,root,0 FROM incremental_branch_root_v1
              UNION ALL
-             SELECT name,root,1 FROM incremental_explicit_pin_v1 ORDER BY 3,1",
+             SELECT worktree,root,1 FROM incremental_dirty_root_v1
+             UNION ALL SELECT name,root,2 FROM incremental_explicit_pin_v1 ORDER BY 3,1",
         )?;
         let rows = stm.query_map([], |row| {
             let name = row.get(0)?;
             let root = row.get(1)?;
-            Ok(if row.get::<_, i64>(2)? == 0 {
-                RetainedRoot::Branch { branch: name, root }
-            } else {
-                RetainedRoot::Explicit { name, root }
+            Ok(match row.get::<_, i64>(2)? {
+                0 => RetainedRoot::Branch { branch: name, root },
+                1 => RetainedRoot::Dirty { worktree: name, root },
+                _ => RetainedRoot::Explicit { name, root },
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

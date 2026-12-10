@@ -19,6 +19,13 @@ pub struct Materialized {
     pub rebuilt: bool,
 }
 
+pub struct BranchRetention<'a> {
+    pub branch: &'a str,
+    /// Read when this Build starts; a concurrent newer pin is not ours
+    /// to replace, even when the older builder eventually succeeds.
+    pub previous: Option<Identity>,
+}
+
 pub struct BuildOutput<'a> {
     pub project: &'a Path,
     pub worktree: &'a str,
@@ -27,6 +34,7 @@ pub struct BuildOutput<'a> {
     pub executable_name: &'a OsStr,
     pub transfer_chunk: u32,
     pub maximum_ir_bytes: u64,
+    pub retention: Option<BranchRetention<'a>>,
 }
 
 pub async fn materialize(
@@ -57,6 +65,7 @@ pub async fn materialize(
         if let Selection::RetainLocal { binary, .. } = artifact_selection::select(artifact, Some(old), &executable)? {
             artifact_selection::remember(&mut state, selected.worktree, &completed.revision,
                 completed.result.snapshot, artifact, binary)?;
+            retain_branch(daemon, &mut state, &selected, completed).await?;
             return Ok(Materialized { executable, digest: binary, rebuilt: false });
         }
     }
@@ -90,7 +99,25 @@ pub async fn materialize(
     File::open(&store)?.sync_all()?;
     artifact_selection::remember(&mut state, selected.worktree, &completed.revision,
         completed.result.snapshot, artifact, digest)?;
+    retain_branch(daemon, &mut state, &selected, completed).await?;
     Ok(Materialized { executable, digest, rebuilt: true })
+}
+
+/// Call only after the verified binary has been selected on this source
+/// event. A daemon-emitted IR partition alone is not a compiled branch.
+async fn retain_branch(
+    daemon: &mut DaemonClient, state: &mut ClientState, selected: &BuildOutput<'_>, completed: &Completed,
+) -> io::Result<()> {
+    let Some(retention) = &selected.retention else { return Ok(()); };
+    let current = state.current(selected.worktree).map_err(io::Error::other)?;
+    if current.is_some_and(|revision| revision.event_id() == completed.revision.event_id()
+            && revision.daemon_root == Some(completed.result.snapshot.0))
+    {
+        crate::retention::set_automatic(daemon, state,
+            wosy_protocol::AutomaticPin::LatestBuild { branch: retention.branch.to_owned() },
+            retention.previous, Some(completed.result.snapshot)).await?;
+    }
+    Ok(())
 }
 
 fn validate_name(name: &OsStr) -> io::Result<()> {

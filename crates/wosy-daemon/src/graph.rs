@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 use surrealkv::{Durability, LSMIterator, Mode, Transaction, Tree, TreeBuilder};
 
-mod retention;
+pub(crate) mod retention;
 pub(crate) mod jobs;
 mod sources;
 pub use sources::{KnownFile, SourceDeltaPlan};

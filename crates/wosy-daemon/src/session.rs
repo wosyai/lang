@@ -103,12 +103,26 @@ impl<P: CompilerProducers> Session<P> {
                 Ok(if found { Response::Retained } else { Response::MissingBase })
             }
             Request::Pin { root, name } => {
+                if !crate::graph::retention::explicit_pin_name(&name) {
+                    return Err(Error::Invalid("invalid explicit pin name"));
+                }
                 let found = self.store.pin_selected(self.principal, &name, root, cas, now).await?;
                 Ok(if found { Response::Retained } else { Response::MissingBase })
             }
             Request::Unpin { name } => {
+                if !crate::graph::retention::explicit_pin_name(&name) {
+                    return Err(Error::Invalid("invalid explicit pin name"));
+                }
                 self.store.unpin(self.principal, &name).await?;
                 Ok(Response::Retained)
+            }
+            Request::SetAutomaticPin { slot, previous, root } => {
+                use crate::graph::retention::PinUpdate;
+                Ok(match self.store.set_automatic_pin(self.principal, &slot, previous, root, cas, now).await? {
+                    PinUpdate::Retained => Response::Retained,
+                    PinUpdate::Missing => Response::MissingBase,
+                    PinUpdate::Changed(current) => Response::PinChanged { current: current.map(SnapshotId::wire) },
+                })
             }
             Request::ListPins => Ok(Response::Pins(self.store.pins(self.principal)?.into_iter()
                 .map(|(name, root)| (name, root.wire())).collect())),

@@ -12,6 +12,12 @@ use std::{future::Future, io, num::NonZeroUsize, path::Path, time::Duration};
 use wosy_project::incremental_state::ClientState;
 use wosy_protocol::{ComptimeFragment, ComptimeResult, Identity, Projection};
 
+pub struct DirtyRetention {
+    pub dirty: bool,
+    /// The pin selected before observing this worktree.
+    pub previous: Option<Identity>,
+}
+
 pub struct ProjectCommand<'a> {
     pub project: &'a Path,
     pub socket: &'a Path,
@@ -21,6 +27,7 @@ pub struct ProjectCommand<'a> {
     pub max_payload_bytes: usize,
     pub attempts: NonZeroUsize,
     pub retry_interval: Duration,
+    pub dirty_retention: Option<DirtyRetention>,
 }
 
 pub struct Completed {
@@ -145,9 +152,17 @@ where
                 continue;
             }
         };
+        let published_tooling_view = cst.publish_view(&mut state, command.worktree, event)?;
+        if let Some(retention) = &command.dirty_retention {
+            if published_tooling_view {
+                crate::retention::set_automatic(&mut daemon, &mut state,
+                    wosy_protocol::AutomaticPin::DirtyWorktree { worktree: command.worktree.to_owned() },
+                    retention.previous, retention.dirty.then_some(result.snapshot)).await?;
+            }
+        }
         return Ok(Completed {
             result, preparation_rejected, revision, parsed_files, reused_files,
-            published_tooling_view: cst.publish_view(&mut state, command.worktree, event)?,
+            published_tooling_view,
         });
     }
     Err(last_retry.into())

@@ -6,6 +6,13 @@ use surrealkv::{Durability, LSMIterator, Mode, Transaction};
 pub(super) const LEASE: u8 = 8;
 pub(super) const PIN: u8 = 9;
 const AUTHORITY: u8 = 12;
+
+pub(crate) enum PinUpdate { Retained, Missing, Changed(Option<SnapshotId>) }
+
+pub(crate) fn explicit_pin_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with("automatic/") && !name.starts_with("artifact/")
+        && !name.chars().any(char::is_control)
+}
 // Most recent deadline first within the exact root's prefix. Pins have
 // permanent retention, separate from permission checks for any principal.
 const ROOT_RETAINER: u8 = 17;
@@ -457,53 +464,95 @@ impl GraphStore {
     pub async fn confirm_pin(
         &self, principal: Retainer, name: &str, root: SnapshotId, cas: &CasStore,
     ) -> Result<(), Error> {
-        self.confirm_pin_inner(principal, name, root, cas, None).await.map(|_| ())
+        self.confirm_pin_inner(principal, name, Some(root), cas, None, None).await.map(|_| ())
     }
 
     pub(crate) async fn pin_selected(
         &self, principal: Retainer, name: &str, root: wosy_protocol::Identity, cas: &CasStore, now: u64,
     ) -> Result<bool, Error> {
-        self.confirm_pin_inner(principal, name, SnapshotId(super::NodeId(root.0)), cas, Some(now)).await
+        Ok(matches!(self.confirm_pin_inner(principal, name, Some(SnapshotId(super::NodeId(root.0))),
+            cas, Some(now), None).await?, PinUpdate::Retained))
+    }
+
+    pub(crate) async fn set_automatic_pin(
+        &self, principal: Retainer, slot: &wosy_protocol::AutomaticPin,
+        previous: Option<wosy_protocol::Identity>, root: Option<wosy_protocol::Identity>,
+        cas: &CasStore, now: u64,
+    ) -> Result<PinUpdate, Error> {
+        let (prefix, component) = match slot {
+            wosy_protocol::AutomaticPin::LatestBuild { branch } => ("branch", branch),
+            wosy_protocol::AutomaticPin::DirtyWorktree { worktree } => ("dirty", worktree),
+        };
+        if component.is_empty() || component.len() > 1024 || component.chars().any(char::is_control) {
+            return Err(Error::Invalid("invalid automatic pin selector"));
+        }
+        let name = format!("automatic/{prefix}/{component}");
+        let snapshot = |id: wosy_protocol::Identity| SnapshotId(super::NodeId(id.0));
+        self.confirm_pin_inner(principal, &name, root.map(snapshot), cas, Some(now),
+            Some((previous.map(snapshot), prefix == "branch"))).await
     }
 
     async fn confirm_pin_inner(
-        &self, principal: Retainer, name: &str, root: SnapshotId, cas: &CasStore, authority_at: Option<u64>,
-    ) -> Result<bool, Error> {
+        &self, principal: Retainer, name: &str, root: Option<SnapshotId>, cas: &CasStore,
+        authority_at: Option<u64>, compare: Option<(Option<SnapshotId>, bool)>,
+    ) -> Result<PinUpdate, Error> {
         cas.check_owner(self)?;
         if name.is_empty() { return Err(Error::Invalid("pin name is empty")); }
         let _publication = self.publication.read().await;
         let key = retained_key(PIN, principal, name.as_bytes());
         loop {
             let mut tx = self.tree.begin()?.with_durability(Durability::Immediate);
-            if let Some(now) = authority_at {
-                if !has_authority(&tx, root, principal, now)? { return Ok(false); }
+            let previous: Option<SnapshotId> = tx.get_for_update(&key)?
+                .as_deref().map(serde_json::from_slice).transpose()?;
+            if compare.is_some_and(|(expected, _)| expected != previous) {
+                return Ok(PinUpdate::Changed(previous));
             }
-            if read_root(&tx, root)?.is_none() { return Err(Error::Missing(root.0)); }
-            let mut pending = vec![root.0];
-            let mut visited = BTreeSet::new();
-            let mut blobs = BTreeSet::new();
-            while let Some(id) = pending.pop() {
-                if visited.insert(id) {
-                    let node = load(&tx, id)?;
-                    blobs.extend(node.blobs);
-                    pending.extend(node.edges.into_iter().map(|edge| edge.to));
+            if let Some(root) = root {
+                if let Some(now) = authority_at {
+                    if !has_authority(&tx, root, principal, now)? { return Ok(PinUpdate::Missing); }
                 }
-            }
-            for &blob in &blobs { cas.verify(blob, true)?; }
-            if !blobs.is_empty() { cas.sync_directory()?; }
-            self.tree.flush_wal(true)?;
-            if let Some(bytes) = tx.get_for_update(&key)? {
-                let previous: SnapshotId = serde_json::from_slice(&bytes)?;
-                if previous != root {
-                    tx.delete(authority_key(principal, previous, PIN, name.as_bytes()))?;
-                    tx.delete(root_retainer(previous, u64::MAX, &key))?;
+                let selected = read_root(&tx, root)?.ok_or(Error::Missing(root.0))?;
+                if compare.is_some_and(|(_, require_build)| require_build) {
+                    let selected: super::Snapshot = serde_json::from_slice(selected.data())?;
+                    let build = selected.roots.get(&super::RootKind::Build)
+                        .ok_or(Error::Invalid("latest compiled branch pin needs a Build result"))?;
+                    let node = load(&tx, *build)?;
+                    if node.kind() != super::NodeKind::Build {
+                        return Err(Error::Invalid("compiled branch pin does not select a Build node"));
+                    }
+                    let (producer, result): (crate::projection::Producer, crate::projection::BuildRecord) =
+                        serde_json::from_slice(node.data())?;
+                    if !matches!(producer, crate::projection::Producer::Build { .. })
+                        || result.outcome != wosy_protocol::Outcome::Accepted || result.artifacts.is_empty()
+                    {
+                        return Err(Error::Invalid("latest compiled branch pin needs a successful Build"));
+                    }
                 }
+                let mut pending = vec![root.0];
+                let mut visited = BTreeSet::new();
+                let mut blobs = BTreeSet::new();
+                while let Some(id) = pending.pop() {
+                    if visited.insert(id) {
+                        let node = load(&tx, id)?;
+                        blobs.extend(node.blobs);
+                        pending.extend(node.edges.into_iter().map(|edge| edge.to));
+                    }
+                }
+                for &blob in &blobs { cas.verify(blob, true)?; }
+                if !blobs.is_empty() { cas.sync_directory()?; }
+                self.tree.flush_wal(true)?;
+                tx.set(root_retainer(root, u64::MAX, &key), Vec::new())?;
+                tx.set(key.clone(), serde_json::to_vec(&root)?)?;
+                tx.set(authority_key(principal, root, PIN, name.as_bytes()), Vec::new())?;
+            } else {
+                tx.delete(key.clone())?;
             }
-            tx.set(root_retainer(root, u64::MAX, &key), Vec::new())?;
-            tx.set(key.clone(), serde_json::to_vec(&root)?)?;
-            tx.set(authority_key(principal, root, PIN, name.as_bytes()), Vec::new())?;
+            if let Some(previous) = previous.filter(|previous| Some(*previous) != root) {
+                tx.delete(authority_key(principal, previous, PIN, name.as_bytes()))?;
+                tx.delete(root_retainer(previous, u64::MAX, &key))?;
+            }
             match tx.commit().await {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok(PinUpdate::Retained),
                 Err(surrealkv::Error::TransactionWriteConflict | surrealkv::Error::TransactionRetry) => continue,
                 Err(err) => return Err(err.into()),
             }
