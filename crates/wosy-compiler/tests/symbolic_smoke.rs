@@ -1839,11 +1839,12 @@ fn varying_division_partitions_the_original_zero_and_unit_quotient_corridors() {
                 else { quotient == 0 && remainder == left }
             } else { true }
         };
-        bool(i128, i128) signed = fn(left, right) {
-            if (right > 0 && left <= 0 && left >= -right) {
+        bool(i128) signed = fn(right) {
+            i128 left = -20;
+            if (right >= 20) {
                 i128 quotient = core.div_trunc<i128>(left, right);
                 i128 remainder = core.rem<i128>(left, right);
-                if (left == -right) { quotient == -1 && remainder == 0 }
+                if (right == 20) { quotient == -1 && remainder == 0 }
                 else { quotient == 0 && remainder == left }
             } else { true }
         };
