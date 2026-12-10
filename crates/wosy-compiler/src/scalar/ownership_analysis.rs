@@ -152,6 +152,7 @@ pub(super) struct PreparedConflictSubject {
     pub(super) at: SemanticFlowPoint,
     pub(super) active: OriginPort,
     pub(super) operation: ConflictOperation,
+    pub(super) overlap: super::ownership_prepare::PlaceRelation,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -173,14 +174,14 @@ pub(super) fn conflict_subject(
         ProofRequest::BorrowConflict { at, candidate } => {
             let row = observed.borrow_candidates.get(candidate)?;
             if local.point_anchors.get(row.location.0) != Some(&at) { return None; }
-            Some(PreparedConflictSubject { at, active: ports.get(&row.existing)?.clone(),
+            Some(PreparedConflictSubject { at, overlap: row.overlap, active: ports.get(&row.existing)?.clone(),
                 operation: ConflictOperation::Borrow { issuing: ports.get(&row.issuer)?.clone() } })
         }
         ProofRequest::AccessConflict { at, candidate } => {
             let row = observed.access_candidates.get(candidate)?;
             let operation = local.places.get(row.observation)?;
             if operation.point != at { return None; }
-            Some(PreparedConflictSubject { at, active: ports.get(&row.active)?.clone(),
+            Some(PreparedConflictSubject { at, overlap: row.overlap, active: ports.get(&row.active)?.clone(),
                 operation: ConflictOperation::Access { intent: operation.intent, place: operation.place.clone() } })
         }
         _ => None,
@@ -1483,6 +1484,45 @@ pub(super) enum EdgeEvidence {
     Unresolved,
 }
 
+/// Valid only for this one exact ordered corridor in the selected
+/// activation. Observed does not prove aliasing; impossible never
+/// certifies that all alternative histories of a loan are impossible.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CorridorEvidence {
+    Observed,
+    Impossible,
+    Unknown,
+}
+
+pub(super) struct ConflictedCorridor {
+    pub(super) witness: PreparedConflictWitness,
+    pub(super) evidence: CorridorEvidence,
+    pub(super) reads: Option<SemanticReads>,
+}
+
+impl OwnershipDerivation<'_> {
+    pub(super) fn observe_conflict_corridors(
+        &self, context: &Context, request: ProofRequest, runtime: &mut impl RuntimeFacts,
+    ) -> Option<(PreparedConflictSubject, Vec<ConflictedCorridor>)> {
+        let BodyDerivation::Observed { local, observed, .. } = self.bodies.get(context)?
+            else { return None; };
+        let subject = conflict_subject(local, observed, request)?;
+        let mut solver = OwnershipWitnesses::new(local, observed);
+        let witnesses = solver.conflict(request).into_iter().map(|witness| {
+            let contiguous = witness.trace.first().map_or(witness.start == subject.at, |edge|
+                edge.from == witness.start)
+                && witness.trace.last().is_none_or(|edge| edge.to == subject.at)
+                && witness.trace.windows(2).all(|edges| edges[0].to == edges[1].from);
+            let (evidence, reads) = if contiguous {
+                let evidence = runtime.corridor(context, witness.start, &witness.trace);
+                (evidence, runtime.take_prepared_reads())
+            } else { (CorridorEvidence::Unknown, None) };
+            ConflictedCorridor { witness, evidence, reads }
+        }).collect();
+        Some((subject, witnesses))
+    }
+}
+
 /// Independent Build-local observations over the same typed program.
 /// No method accepts, runs, or consumes a wosy check verdict.
 pub(super) trait RuntimeFacts {
@@ -1491,6 +1531,12 @@ pub(super) trait RuntimeFacts {
 
     fn edge(&mut self, _context: &Context, _edge: SemanticFlowEdge) -> EdgeEvidence {
         EdgeEvidence::Unresolved
+    }
+
+    fn corridor(
+        &mut self, _context: &Context, _start: SemanticFlowPoint, _edges: &[SemanticFlowEdge],
+    ) -> CorridorEvidence {
+        CorridorEvidence::Unknown
     }
 
     /// Consume only the reads produced by the immediately previous
