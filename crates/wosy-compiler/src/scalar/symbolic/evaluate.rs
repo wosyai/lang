@@ -2565,7 +2565,7 @@ impl PreparedExecution<'_> {
                     }
                     let slot = SymbolicPlace::Unbound(storage);
                     let frame = state.frames.last_mut().expect("materialization failure frame");
-                    if !update_place(slot, Value::NoAllocation, frame, &mut state.modules, &mut state.memory, &state.path, ids) {
+                    if !update_place(self, slot, Value::NoAllocation, frame, &mut state.modules, &mut state.memory, &state.path, ids) {
                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                         break 'step;
                     };
@@ -3036,7 +3036,7 @@ impl PreparedExecution<'_> {
                                             // The request already checked this exact invalid slot
                                             // and the newly supplied raw extent and type.
                                             SymbolicPlace::Cell(cell) => next.memory.write(ids, cell, value),
-                                            _ => update_place(place.clone(), value, frame, &mut next.modules, &mut next.memory, &next.path, ids),
+                                            _ => update_place(self, place.clone(), value, frame, &mut next.modules, &mut next.memory, &next.path, ids),
                                         };
                                         if installed {
                                             let node = Node::Expression(ordinal);
@@ -3054,7 +3054,7 @@ impl PreparedExecution<'_> {
                                     | CoreOperationId::Invalidate)
                                 {
                                     let written = match (operation, args.as_slice()) {
-                                        (CoreOperationId::Store, [Value::Place(place), value]) => update_place(
+                                        (CoreOperationId::Store, [Value::Place(place), value]) => update_place(self,
                                             place.clone(), value.clone(), frame, &mut state.modules,
                                             &mut state.memory, &state.path, ids,
                                         ),
@@ -4102,7 +4102,7 @@ impl PreparedExecution<'_> {
                         !frozen.compound || frozen.completed_lanes != frozen.installs.len()
                     { return false; }
                     for (place, value) in frozen.installs {
-                        if !update_place(place, value, state, modules, memory, path, ids) { return false; }
+                        if !update_place(self, place, value, state, modules, memory, path, ids) { return false; }
                     }
                     return true;
                 }
@@ -4125,7 +4125,7 @@ impl PreparedExecution<'_> {
                         ).collect::<Option<Vec<_>>>();
                         let Some(installs) = installs else { return false; };
                         for (place, value) in installs {
-                            if !update_place(place, value, state, modules, memory, path, ids) { return false; }
+                            if !update_place(self, place, value, state, modules, memory, path, ids) { return false; }
                         }
                         return true;
                     }
@@ -4248,7 +4248,7 @@ impl PreparedExecution<'_> {
                             (frozen.compound && frozen.completed_lanes != frozen.installs.len())
                         { return false; }
                         for (place, value) in frozen.installs {
-                            if !update_place(place, value, state, modules, memory, path, ids) { return false; }
+                            if !update_place(self, place, value, state, modules, memory, path, ids) { return false; }
                         }
                         state.values.insert(node, frozen.previous);
                         return true;
@@ -4686,8 +4686,8 @@ impl PreparedExecution<'_> {
                     freeze_array_place(place, memory)
                 } else if contains_array_view(place) {
                     rebound_raw_address(place, memory, path)?
-                } else if let Some(Value::BackedStorage(object)) = observe_place(place, memory) {
-                    object.raw()
+                } else if let Some((object, _, _, offset)) = backed_field_destination(self, place, memory) {
+                    SymbolicPlace::Raw { allocation: object.allocation.clone(), offset }
                 } else { place.clone() };
                 Some(vec![Value::Place(place)])
             }
@@ -4918,24 +4918,49 @@ fn mechanical_core(
     partition.arithmetic_violation.is_empty().then_some(partition.values)
 }
 
+fn backed_field_destination(
+    evaluator: &mut PreparedExecution<'_>, place: &SymbolicPlace, memory: &Memory<Value>,
+) -> Option<(Arc<BackedStorage>, SemanticType, super::super::ScalarLayout, super::RawByteAddress)> {
+    let mut fields = Vec::new();
+    let mut current = place;
+    while let SymbolicPlace::Field { source, owner, name } = current {
+        fields.push((owner, name));
+        current = source;
+    }
+    let SymbolicPlace::Cell(cell) = current else { return None; };
+    let Some(Value::BackedStorage(object)) = initialized_cell(cell, memory) else { return None; };
+    let (mut ty, mut layout, mut address) =
+        (object.ty.clone(), object.layout.clone(), object.address.clone());
+    let Some(Value::RawAllocation(raw)) = initialized_cell(&object.allocation, memory) else { return None; };
+    let target = raw.target_layout();
+    for (owner, name) in fields.into_iter().rev() {
+        let SemanticType::Struct { module, name: struct_name } = &ty else { return None; };
+        if &owner.module != module || &owner.name != struct_name { return None; }
+        let geometry = super::raw::prepared_record_geometry(evaluator, target, owner)?;
+        let (field, offset, field_layout) = geometry.into_iter().find(|(field, _, _)| &field.name == name)?;
+        ty = field.ty;
+        layout = field_layout;
+        address = address.translated(offset);
+    }
+    Some((Arc::clone(object), ty, layout, address))
+}
+
 fn update_place(
-    place: SymbolicPlace, value: Value, frame: &mut Frame, modules: &mut ModuleCells,
+    evaluator: &mut PreparedExecution<'_>, place: SymbolicPlace, value: Value,
+    frame: &mut Frame, modules: &mut ModuleCells,
     memory: &mut Memory<Value>, path: &PathCondition, ids: &mut EvaluationIds,
 ) -> bool {
-    if let SymbolicPlace::Cell(cell) = &place {
-        if let Some(Value::BackedStorage(object)) = initialized_cell(cell, memory) {
-            let allocation = object.allocation.clone();
-            let Some(Value::RawAllocation(data)) = initialized_cell(&allocation, memory) else { return false; };
-            let Some((mut rows, outside)) = data.written(path, &object.address, &object.ty, &object.layout, &value)
-                else { return false; };
-            if !outside.is_empty() || rows.len() != 1 { return false; }
-            let (_, updated) = rows.pop().expect("one exact backing row");
-            return memory.write(ids, &allocation, Value::RawAllocation(updated));
-        }
+    if let Some((object, ty, layout, offset)) = backed_field_destination(evaluator, &place, memory) {
+        let Some(Value::RawAllocation(data)) = initialized_cell(&object.allocation, memory) else { return false; };
+        let Some((mut rows, outside)) = data.written(path, &offset, &ty, &layout, &value)
+            else { return false; };
+        if !outside.is_empty() || rows.len() != 1 { return false; }
+        let (_, updated) = rows.pop().expect("one exact backing row");
+        return memory.write(ids, &object.allocation, Value::RawAllocation(updated));
     }
     if let SymbolicPlace::ArrayView { source, .. } = &place {
         if observe_place(&place, memory).is_none() { return false; }
-        return update_place(source.as_ref().clone(), value, frame, modules, memory, path, ids);
+        return update_place(evaluator, source.as_ref().clone(), value, frame, modules, memory, path, ids);
     }
     if let SymbolicPlace::Payload { source, owner, tag, position } = &place {
         let Some(Value::Enumeration(previous)) = observe_place(source, memory) else { return false; };
@@ -4943,12 +4968,12 @@ fn update_place(
         let mut modified = previous.clone();
         let Some(slot) = Arc::make_mut(&mut modified.payload).get_mut(*position) else { return false; };
         *slot = value;
-        return update_place(source.as_ref().clone(), Value::Enumeration(modified), frame, modules, memory, path, ids);
+        return update_place(evaluator, source.as_ref().clone(), Value::Enumeration(modified), frame, modules, memory, path, ids);
     }
     if let SymbolicPlace::Field { source, owner, name } = &place {
         let Some(Value::Record(before)) = observe_place(source, memory) else { return false; };
         let Some(updated) = before.replace(owner, name, value, path) else { return false; };
-        return update_place(source.as_ref().clone(), Value::Record(updated), frame, modules, memory, path, ids);
+        return update_place(evaluator, source.as_ref().clone(), Value::Record(updated), frame, modules, memory, path, ids);
     }
     if let SymbolicPlace::Index { source, index } = &place {
         let Some(before) = observe_place(source, memory) else { return false; };
@@ -4980,7 +5005,7 @@ fn update_place(
             }
             _ => return false,
         };
-        return update_place(source.as_ref().clone(), updated, frame, modules, memory, path, ids);
+        return update_place(evaluator, source.as_ref().clone(), updated, frame, modules, memory, path, ids);
     }
     let cell = match place {
         SymbolicPlace::Cell(cell) => cell,

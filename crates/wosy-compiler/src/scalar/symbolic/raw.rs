@@ -58,6 +58,8 @@ impl Drop for RawHistory {
 }
 
 impl RawAllocation {
+    pub(super) fn target_layout(&self) -> ScalarTargetLayout { self.target }
+
     pub(super) fn allocate(extent: RawByteAddress, alignment: u64, target: ScalarTargetLayout) -> Self {
         Self { extent, alignment, target, history: RawHistory::default() }
     }
@@ -575,7 +577,7 @@ fn project_stored_array_element(
     Some(projected)
 }
 
-fn prepared_record_geometry(
+pub(super) fn prepared_record_geometry(
     evaluator: &mut PreparedExecution<'_>, selected_target: ScalarTargetLayout, owner: &SemanticNominalId,
 ) -> Option<Vec<(super::super::SemanticField, u64, ScalarLayout)>> {
     let SemanticLookup::Found(SemanticDefinition::Struct { fields, bit_backing: None, .. }) =

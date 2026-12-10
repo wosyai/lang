@@ -2589,7 +2589,8 @@ fn a_custom_record_keeps_its_actual_backing_across_checked_and_raw_observations(
             if (&item == null) { backing == null } else { unsafe {
                 core.store<u8>(backing, 23);
                 bool first = item.flag == 23 && item.count == 9;
-                item = {.flag = 25; .count = 42;};
+                item = {.flag = 24; .count = 42;};
+                item.flag = 25;
                 bool second = core.load<u8>(backing) == 25 && item.count == 42;
                 core.free(&item);
                 first && second
