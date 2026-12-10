@@ -43,7 +43,7 @@ pub enum Value {
     ReboundArray(Arc<ReboundArray>),
     /// The binding still exists, but no checked references to its previous
     /// backing can be used. Only a fresh rebind may install new storage.
-    InvalidatedArray(Arc<SemanticType>),
+    InvalidatedArray(Arc<InvalidatedArray>),
     Record(SymbolicRecord),
     Enumeration(SymbolicEnum),
     Text(Arc<str>),
@@ -238,6 +238,14 @@ pub struct ReboundArray {
     layout: super::super::ScalarLayout,
     allocation: CellId,
     address: super::RawByteAddress,
+    release: Option<SelectedCallee>,
+}
+
+/// An invalidated binding has no observable value or raw backing. The
+/// retained allocator callback is only for a new valid rebind of this slot.
+#[derive(Clone, Debug)]
+pub struct InvalidatedArray {
+    element: SemanticType,
     release: Option<SelectedCallee>,
 }
 
@@ -3013,7 +3021,10 @@ impl PreparedExecution<'_> {
                                             // Reacquiring &binding is different from using a
                                             // stale view, even after manual invalidation.
                                             SymbolicPlace::Cell(cell) => match state.memory.observe(cell)?.state {
-                                                CellState::Initialized(Value::InvalidatedArray(ty)) => ty.as_ref(),
+                                                CellState::Initialized(Value::InvalidatedArray(previous)) => {
+                                                    release = previous.release.clone();
+                                                    &previous.element
+                                                },
                                                 _ => return None,
                                             },
                                             _ => return None,
@@ -3073,10 +3084,17 @@ impl PreparedExecution<'_> {
                                                 && state.memory.release(ids, cell),
                                         (CoreOperationId::Invalidate,
                                             [Value::Place(place @ SymbolicPlace::ArrayView { source, .. })]) => {
-                                            let element = observe_place(place, &state.memory).and_then(live_array_element).cloned();
-                                            match (source.as_ref(), element) {
-                                                (SymbolicPlace::Cell(cell), Some(element)) =>
-                                                    state.memory.write(ids, cell, Value::InvalidatedArray(Arc::new(element))),
+                                            let invalidation = observe_place(place, &state.memory).and_then(|value| {
+                                                let element = live_array_element(value)?.clone();
+                                                let release = match value {
+                                                    Value::ReboundArray(array) => array.release.clone(),
+                                                    _ => None,
+                                                };
+                                                Some(InvalidatedArray { element, release })
+                                            });
+                                            match (source.as_ref(), invalidation) {
+                                                (SymbolicPlace::Cell(cell), Some(invalidation)) =>
+                                                    state.memory.write(ids, cell, Value::InvalidatedArray(Arc::new(invalidation))),
                                                 _ => false,
                                             }
                                         }

@@ -2695,7 +2695,7 @@ fn rebinding_replaces_the_address_without_discarding_the_allocator_owner() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-rebind-owner.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
         struct Allocator { *?u8(u64, u64) alloc; unit(*?u8) free; }
-        bool() trial = fn {
+        bool(bool) trial = fn(manually_invalidated) {
             u8 released_by = 0;
             Allocator heap = {
                 .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } },
@@ -2721,6 +2721,7 @@ fn rebinding_replaces_the_address_without_discarding_the_allocator_owner() {
                         released_by == 4
                     } else {
                         core.free(previous, core.global_region());
+                        if (manually_invalidated) { core.invalidate(&bytes); };
                         core.store<u8>(replacement, 11);
                         core.rebind(&bytes, replacement, 3);
                         core.free(&bytes);
@@ -2742,7 +2743,7 @@ fn rebinding_replaces_the_address_without_discarding_the_allocator_owner() {
     let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
         else { panic!("actual trial flow"); };
     assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
-    assert_eq!(run.returns.len(), 3);
+    assert_eq!(run.returns.len(), 4);
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }
