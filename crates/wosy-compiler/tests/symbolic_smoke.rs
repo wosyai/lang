@@ -1606,6 +1606,12 @@ fn signed_symbolic_displacement_keeps_word_alignment_and_the_same_value() {
 fn prepare_utf8_fixture(source: &SourceIdentity, cst: &wosy_syntax::CanonicalCstRoot)
     -> wosy_compiler::PreparedScalarProject
 {
+    prepare_utf8_fixture_for(source, cst, ScalarTargetLayout::NATIVE64)
+}
+
+fn prepare_utf8_fixture_for(
+    source: &SourceIdentity, cst: &wosy_syntax::CanonicalCstRoot, target_layout: ScalarTargetLayout,
+) -> wosy_compiler::PreparedScalarProject {
     let std_source = SourceIdentity::new("project".into(), "std".into(), "bootstrap.w".into(), "r1".into());
     let std = parse_source(std_source.clone(),
         "%%start\nstruct utf8 { *?u8 data; u64 length; }\n%%end".into(), &[]);
@@ -1617,7 +1623,7 @@ fn prepare_utf8_fixture(source: &SourceIdentity, cst: &wosy_syntax::CanonicalCst
     prepare_scalar_project(
         vec![(declarations, vec![binding]),
             (derive_scalar_declarations_from_cst(std.result.canonical_cst()), vec![])],
-        vec![std_source, source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        vec![std_source, source.clone()], ScalarPreparationInputs { target_layout },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
 }
 
@@ -6231,7 +6237,11 @@ fn ordinary_artifact_inventory_cannot_skip_a_producer_in_the_unresolved_suffix()
         %%end"#);
         let parsed = parse_source(source.clone(), authored, &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
+        let prepared = prepare_utf8_fixture_for(&source, parsed.result.canonical_cst(), ScalarTargetLayout::WASM32);
+        let mut baseline = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = baseline.partition_target(&(&source).into())
+            else { panic!("actual startup"); };
+        assert!(!flow.pending.is_empty(), "the execution itself really is open");
         let selection = RuntimeArtifactSelection { root: (&source).into(), target: "app".into(),
             profile: "dev".into(), artifact: "Primary".into() };
         let SemanticLookup::Found(run) = observe_runtime_base_artifacts(&prepared, selection, &mut StaticInputs)
