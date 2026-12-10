@@ -671,6 +671,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completed_projection_is_atomic_and_reused_after_reopen() {
+        use crate::projection::{admit_projection, restore_projection, CheckRecord, ProjectionPublication, RestoredProjection};
+        use wosy_protocol::{Outcome, Projection};
+
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
+        let (mut first, mut nodes) = seed(1);
+        let prepare = leaf(NodeKind::Lowered, 17);
+        first.roots.insert(RootKind::Preparation, prepare.id().unwrap());
+        nodes.push(prepare);
+        graph.publish(&first, nodes).await.unwrap();
+        let comptime = leaf(NodeKind::Comptime, 18);
+        let comptime_id = comptime.id().unwrap();
+        let owner = Retainer::from_authenticated([2; 32]);
+        let grant = |id| LeaseGrant {
+            principal: owner, lease: LeaseId([id; 32]), expires_unix_millis: 1000,
+        };
+        let ready = admit_projection(&graph, first.clone(), grant(10), Projection::Check,
+            Some([3; 32]), comptime_id, vec![comptime]).await.unwrap();
+        let job = ready.job.unwrap();
+        let claim = JobClaim { worker_event: [4; 32], expires_unix_millis: 700 };
+        assert!(graph.claim_job(job, claim, 500).await.unwrap());
+        let publication = |version, outcome| ProjectionPublication::check(
+            first.clone(), [version; 32], comptime_id, &CheckRecord {
+                outcome, diagnostics: vec![],
+            }, [], vec![],
+        ).unwrap();
+        assert!(publication(9, Outcome::Accepted).complete(&graph, &ready, grant(11), claim, 510).await.is_err());
+        assert_eq!(graph.job_status(job).unwrap(), Some(JobStatus::Running(claim)));
+        let completed = publication(3, Outcome::Accepted)
+            .complete(&graph, &ready, grant(11), claim, 511).await.unwrap();
+        assert!(publication(3, Outcome::Rejected).complete(&graph, &ready, grant(12), claim, 511).await.is_err());
+        assert!(matches!(graph.job_status(job).unwrap(), Some(JobStatus::Complete(_))));
+        graph.close().await.unwrap();
+        drop(graph);
+        let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
+        let second = Snapshot { event: RevisionEvent::from_producer_event([2; 32]), roots: first.roots };
+        let ready = admit_projection(&graph, second.clone(), grant(13), Projection::Check,
+            Some([3; 32]), comptime_id, vec![]).await.unwrap();
+        assert_eq!(ready.job, Some(job));
+        let Some(RestoredProjection::Check(root, retained)) =
+            restore_projection(&graph, &ready, grant(14), 540).await.unwrap() else {
+                panic!("real persisted projection was not selected")
+            };
+        assert_eq!(retained.outcome, Outcome::Accepted);
+        assert_ne!(root, completed);
+        assert_eq!(graph.snapshot(root).unwrap().unwrap().event, second.event);
+        graph.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn collection_respects_durable_pin_and_a_later_expired_lease() {
         let dir = Temp::new();
         let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
