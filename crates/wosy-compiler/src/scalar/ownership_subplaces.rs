@@ -3,6 +3,7 @@
 
 use super::ownership_flow::{LoweringError, OriginKey, TransferTarget, TransferUse};
 use super::ownership_origins::Point;
+use super::ownership_specialization::Context;
 use super::ownership_prepare::{self, PlaceRoot, PlaceStep, PreparedAccesses, PreparedPlace, ValueSource};
 use super::{SemanticConstant, SemanticExecutionAddress, SemanticFact, SemanticFlowPoint, SemanticLookup,
     SemanticNode, SemanticNominalId, SemanticOperandRole, SemanticOperation, SemanticProjection,
@@ -102,10 +103,21 @@ fn observe(rule: Rule, rules: &mut Rules) {
     rules.entry(rule.target.root.clone()).or_default().push(rule);
 }
 
+/// An actual invocation is the producer for this demanded output leaf.
+/// This is a dependency, not a proof that the call returns a local loan.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ProjectedOutput {
+    pub(super) invocation: usize,
+    pub(super) output: usize,
+    pub(super) suffix: Vec<Segment>,
+    pub(super) origin: OriginKey,
+}
+
 pub(super) struct SubplacePlan {
     pub(super) reads: BTreeMap<usize, OriginKey>,
     pub(super) transfers: Vec<(Timing, OriginKey, OriginKey)>,
     pub(super) missing: Vec<OriginKey>,
+    pub(super) call_outputs: Vec<ProjectedOutput>,
 }
 
 pub(super) fn plan(
@@ -113,15 +125,18 @@ pub(super) fn plan(
     root: &SemanticExecutionAddress,
     accesses: &PreparedAccesses,
     transports: &[TransferUse],
+    context: &Context,
     points: &[SemanticFlowPoint],
     coordinates: &HashMap<SemanticFlowPoint, Point>,
 ) -> Result<SubplacePlan, LoweringError> {
-    let mut plan = SubplacePlan { reads: BTreeMap::new(), transfers: Vec::new(), missing: Vec::new() };
+    let mut plan = SubplacePlan { reads: BTreeMap::new(), transfers: Vec::new(), missing: Vec::new(), call_outputs: Vec::new() };
     let mut demand = VecDeque::new();
     let mut rules = Rules::new();
     for value in &accesses.value_sources {
         let Some(source) = source_path(&value.source) else { continue; };
-        if !source.segments.is_empty() && matches!(value.ty, SemanticType::CheckedReference { .. }) {
+        let mut ty = value.ty.clone();
+        context.instantiate(&mut ty)?;
+        if !source.segments.is_empty() && matches!(ty, SemanticType::CheckedReference { .. }) {
             plan.reads.insert(value.occurrence, source.origin());
             demand.push_back(source.clone());
         }
@@ -129,7 +144,9 @@ pub(super) fn plan(
     }
     for group in &accesses.expression_assignments {
         for place in &group.destinations {
-            if !place.steps.is_empty() && matches!(place.ty, SemanticType::CheckedReference { .. }) {
+            let mut ty = place.ty.clone();
+            context.instantiate(&mut ty)?;
+            if !place.steps.is_empty() && matches!(ty, SemanticType::CheckedReference { .. }) {
                 demand.extend(place_path(place));
             }
         }
@@ -217,6 +234,12 @@ pub(super) fn plan(
         }
     }
 
+    let calls = accesses.calls.iter().enumerate().filter_map(|(index, call)| {
+        let SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)) = call.execution else {
+            return None;
+        };
+        Some((occurrence, (index, call.call.signature.outputs.len())))
+    }).collect::<HashMap<_, _>>();
     let mut seen = HashSet::new();
     while let Some(target) = demand.pop_front() {
         if target.segments.is_empty() || !seen.insert(target.clone()) {
@@ -232,6 +255,20 @@ pub(super) fn plan(
             demand.push_back(source);
         }
         if !defined {
+            if let PathRoot::Value { occurrence, output } = &target.root {
+                if let Some(&(invocation, arity)) = calls.get(occurrence) {
+                    if *output >= arity {
+                        return Err(LoweringError::InvalidPoint);
+                    }
+                    plan.call_outputs.push(ProjectedOutput {
+                        invocation,
+                        output: *output,
+                        suffix: target.segments.clone(),
+                        origin: target.origin(),
+                    });
+                    continue;
+                }
+            }
             plan.missing.push(target.origin());
         }
     }

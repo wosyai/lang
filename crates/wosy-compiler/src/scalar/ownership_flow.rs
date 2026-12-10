@@ -73,6 +73,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) incoming_loans: Vec<IncomingLoan>,
     pub(super) call_loans: Vec<CallLoan>,
     pub(super) calls: Vec<DeferredInvocation>,
+    pub(super) projected_call_outputs: Vec<super::ownership_subplaces::ProjectedOutput>,
     pub(super) checked_returns: Vec<(usize, Point, Origin)>,
     pub(super) resource_observations: Vec<ResourceObservation>,
     pub(super) region_releases: Vec<ownership_prepare::AllocatorSelection>,
@@ -411,7 +412,7 @@ pub(super) fn lower_origins_in_context(
     }
 
     let transports = transfer_uses(session, root, &access, &points)?;
-    let subplaces = super::ownership_subplaces::plan(session, root, &access, &transports, &ordered_points, &points)?;
+    let subplaces = super::ownership_subplaces::plan(session, root, &access, &transports, &context, &ordered_points, &points)?;
     for (timing, destination, source) in subplaces.transfers {
         use super::ownership_subplaces::Timing;
         let value = lower.origin(source);
@@ -428,6 +429,10 @@ pub(super) fn lower_origins_in_context(
         }
     }
     lower.unresolved.extend(subplaces.missing);
+    // Preserve the explicit obligations until the aggregate summary solver
+    // can substitute them for the exact target. They are not local loans.
+    lower.unresolved.extend(subplaces.call_outputs.iter().map(|port| port.origin.clone()));
+    let projected_call_outputs = subplaces.call_outputs;
     let mut incoming_loans = BTreeMap::new();
     for point in ordered_points {
         let Flow::Execute(SemanticNode::Expression(ordinal)) = point else { continue; };
@@ -630,7 +635,7 @@ pub(super) fn lower_origins_in_context(
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     Ok(LocalOriginFacts {
         root: root.clone(), context, graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
-        checked_returns, resource_observations,
+        projected_call_outputs, checked_returns, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
         completion, bindings, qualified_fields, value_sources: access.value_sources, transfers: transports, closures,
     })
@@ -1199,6 +1204,33 @@ u8() inspect = fn {
         let mut solver = Origins::new(&facts.graph);
         assert_eq!(solver.resolve_live(Candidate { point, origin, loan: left.loan }), OriginVerdict::ReachesPoint);
         assert_ne!(solver.resolve_live(Candidate { point, origin, loan: right.loan }), OriginVerdict::ReachesPoint);
+    }
+
+    #[test]
+    fn aggregate_output_demands_only_the_consumed_reference_field() {
+        let (facts, _, _) = borrow_probe(r#"
+struct Pair {
+    *u8 left;
+    *u8 right;
+}
+Pair(Pair) carry = fn(input) { input };
+u8() inspect = fn {
+    u8 a = 4;
+    u8 b = 5;
+    Pair before = {.left = &a, .right = &b};
+    Pair after = carry(before);
+    *u8 selected = after.left;
+    *selected
+};
+"#);
+        let [port] = facts.projected_call_outputs.as_slice() else {
+            panic!("expected one demand from the selected call");
+        };
+        assert!(matches!(port.suffix.as_slice(),
+            [super::super::ownership_subplaces::Segment::Field { name, .. }] if name == "left"));
+        assert_eq!(port.output, 0);
+        assert!(matches!(&facts.calls[port.invocation].invocation.call.target,
+            super::super::SemanticInvocationTarget::Instance(id) if id.template.function.name == "carry"));
     }
 
     #[test]
