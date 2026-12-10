@@ -584,9 +584,9 @@ impl OwnershipDerivation<'_> {
     ) -> Result<Vec<(Context, SemanticFlowEdge)>, OpenReleaseSchedule> {
         use super::ownership_call_effects::{self, CountedBody, ForwardedCall};
         use ownership_resources::{ActualRegionAllocator, ActualRegionArguments, EffectCount, Topology};
-        type Port = (Context, usize);
+        type Port = (Context, Option<usize>);
         let open = || OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease);
-        let root = (from.clone(), position);
+        let root = (from.clone(), Some(position));
         let mut pending = BTreeSet::from([root.clone()]);
         let mut bodies = BTreeMap::<Port, CountedBody<Port>>::new();
         let mut authored = Vec::new();
@@ -594,16 +594,23 @@ impl OwnershipDerivation<'_> {
             if bodies.contains_key(&port) { continue; }
             let Some(BodyDerivation::Observed { local, observed, regions, .. }) = self.bodies.get(&port.0)
                 else { return Err(open()); };
-            let summary = self.authored_borrowed_region_effects(&port.0, port.1)?;
-            if !summary.unresolved_releases.is_empty() { return Err(open()); }
             let topology = Topology::prepared(&local.graph);
             let mut effects = BTreeMap::<usize, u8>::new();
-            for row in &observed.resource_continuations {
-                if regions.borrowed_discharges.get(&row.operation) != Some(&port.1) { continue; }
-                effects.entry(row.edge).and_modify(|mask| *mask = EffectCount::Multiple.bit())
-                    .or_insert_with(|| EffectCount::Once.bit());
+            if let Some(position) = port.1 {
+                let summary = self.authored_borrowed_region_effects(&port.0, position)?;
+                if !summary.unresolved_releases.is_empty() { return Err(open()); }
+                for row in &observed.resource_continuations {
+                    if regions.borrowed_discharges.get(&row.operation) != Some(&position) { continue; }
+                    effects.entry(row.edge).and_modify(|mask| *mask = EffectCount::Multiple.bit())
+                        .or_insert_with(|| EffectCount::Once.bit());
+                }
+                authored.extend(summary.operations.into_iter().map(|edge| (port.0.clone(), edge)));
+            } else if !regions.by_discharge.is_empty() || !regions.unknown_releases.is_empty() {
+                // No argument was matched. That alone does not prove
+                // no release through another authority, such as a
+                // global or a descriptor stored earlier.
+                return Err(open());
             }
-            authored.extend(summary.operations.into_iter().map(|edge| (port.0.clone(), edge)));
             let mut forwarded = Vec::new();
             let resolver = ActualRegionArguments::new(local, observed);
             for &index in &observed.reachable_calls {
@@ -616,8 +623,9 @@ impl OwnershipDerivation<'_> {
                 let context = Context::validated(&SemanticExecutionAddress::Callable(target.template.clone()),
                     (target.template.generic_arity != 0).then_some(target)).map_err(|_| open())?;
                 let mut actuals = call.invocation.arguments.iter().filter(|(_, operand)|
-                    resolver.resolve(*operand, call.invocation.execution) == ActualRegionAllocator::BorrowedFormal(port.1));
-                let &(formal, _) = actuals.next().ok_or_else(open)?;
+                    port.1.is_some_and(|position|
+                        resolver.resolve(*operand, call.invocation.execution) == ActualRegionAllocator::BorrowedFormal(position)));
+                let formal = actuals.next().map(|&(formal, _)| formal);
                 if actuals.next().is_some() { return Err(open()); }
                 let target = (context, formal);
                 let (explicit_terminal_edges, normal_edges) = topology.outgoing(call.point).iter().copied()
