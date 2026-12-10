@@ -457,12 +457,20 @@ pub(super) fn transfer(
     Some(match (operation, arguments) {
         (Core::Alloc, [size, align, Value::GlobalRegion]) if size.is_integer() => {
             let SemanticLookup::Found(target) = evaluator.target_layout(root) else { return Some(open()); };
-            let Some(extent) = RawByteAddress::zero().index(path, size, 1) else { return Some(open()); };
-            let Some(requests) = allocation_requests(path, &extent, align) else { return Some(open()); };
             let mut result = RawTransfer::default();
-            // Capacity failure is a possible actual result even for a
-            // valid request. Invalid requests have only this result.
+            // Invalid requests return null; valid requests can still fail
+            // for capacity. The exact null continuation does not depend on
+            // proving geometry for the distinct success alternative.
             result.values.push((path.clone(), Value::Null, memory.clone()));
+            let Some((extent, requests)) = RawByteAddress::zero().index(path, size, 1)
+                .and_then(|extent| {
+                    let requests = allocation_requests(path, &extent, align)?;
+                    Some((extent, requests))
+                })
+            else {
+                result.open.push(path.clone());
+                return Some(result);
+            };
             for (path, alignment) in requests {
                 let mut next = memory.clone();
                 let allocation = next.reserve(ids);

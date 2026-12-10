@@ -7228,6 +7228,40 @@ fn raw_byte_extent_and_tail_keep_their_common_truncated_multiple() {
 }
 
 #[test]
+fn an_unresolved_allocation_success_keeps_the_real_null_outcome() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "open-alloc-null.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8(u64,u64) observe = fn(numerator,width) {
+            if (width >= 2 && numerator >= width && numerator <= 1000000000000000) {
+                u64 quotient = core.div_trunc<u64>(numerator,width);
+                u64 count = core.mul_wrapping<u64>(quotient,width);
+                u64 bytes = core.mul_wrapping<u64>(count,8);
+                unsafe {
+                    *?u8 raw = core.alloc(bytes,8,core.global_region());
+                    if (raw == null) { 7 } else { core.free(raw,core.global_region()); 19 }
+                }
+            } else { 0 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed open allocation"); };
+    let mut execution = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual explicit allocation"); };
+    assert!(!run.pending.is_empty(), "no fabricated success geometry");
+    assert!(run.returns.iter().any(|row| matches!(&row.outputs[..],
+        [Value::Integer(value)] if value == &Term::constant(7))));
+    assert!(!run.returns.iter().any(|row| matches!(&row.outputs[..],
+        [Value::Integer(value)] if value == &Term::constant(19))));
+}
+
+#[test]
 fn a_raw_byte_address_preserves_the_actual_reciprocal_index() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "reciprocal-backing.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
