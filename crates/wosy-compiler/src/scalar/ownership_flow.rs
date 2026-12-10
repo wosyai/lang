@@ -1426,6 +1426,33 @@ mod tests {
     }
 
     #[test]
+    fn merged_fallible_scope_uses_the_existing_materialization_receipt() {
+        use super::super::ownership_analysis::{derive, edge_anchor, BodyDerivation, ReleaseGuard};
+        use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan};
+        let (prepared, root) = prepare(r#"
+struct Packet { u8 value; }
+unit() inspect = fn {
+    Packet packet =? { .value = 7; };
+    &packet;
+};
+"#);
+        let context = Context::validated(&root, None).expect("prepared root");
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let BodyDerivation::Observed { local, .. } = &analysis.bodies[&context] else { panic!("typed body"); };
+        let receiver = &local.resource_ports().bindings[0];
+        let birth = edge_anchor(local, local.bindings[0].success_edge.expect("prepared success edge")).unwrap();
+        let plan = analysis.local_emission_plan(&context, &[LocalStoragePlan {
+            receiver: receiver.clone(), placement: LocalPlacement::Owned(birth),
+        }]).expect("lexical cleanup remains conditional on real materialization");
+        let bound = plan.bind(&prepared, &context).expect("same snapshot");
+        let mut releases = (0..local.graph.edges.len()).flat_map(|index|
+            bound.releases_on(edge_anchor(local, index).unwrap()));
+        let cleanup = releases.next().expect("one implicit cleanup");
+        assert!(releases.next().is_none());
+        assert_eq!(cleanup.guard, ReleaseGuard::MaterializedAt(birth));
+    }
+
+    #[test]
     fn confined_scalar_address_uses_frame_backing_without_a_heap_receipt() {
         use super::super::ownership_analysis::{derive, BodyDerivation};
         use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, NamedDisposition};

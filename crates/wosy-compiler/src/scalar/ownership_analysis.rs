@@ -927,9 +927,18 @@ impl OwnershipDerivation<'_> {
 pub(super) struct AnchoredRelease {
     pub(super) edge: SemanticFlowEdge,
     pub(super) order: usize,
-    pub(super) predecessor_partition: Option<Vec<SemanticFlowEdge>>,
+    pub(super) guard: ReleaseGuard,
     pub(super) allocation: ResourcePort,
     pub(super) holder: ResourcePort,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ReleaseGuard {
+    ProvenLive,
+    Predecessors(Vec<SemanticFlowEdge>),
+    /// Exact receipt produced by the binding's existing materialization.
+    /// Failure never installs an owner; no pointer inspection is permitted.
+    MaterializedAt(SemanticFlowEdge),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -989,12 +998,21 @@ pub(super) fn local_release_schedules(
     }
     let ports = local.resource_ports();
     let mut inputs = ReleaseInputs::new(local, observed);
+    let reachable = local.topology().reachable_points();
+    let no_owner_mutations = !observed.resources.iter().any(|(operation, _)| {
+        reachable[operation.point.0] && !matches!(operation.intent, ResourceIntent::AllocateRaw { .. })
+    });
     selected.into_iter().map(|placement| {
         let plan = ownership_resources::local_release_route_with(&mut inputs, placement)
             .map_err(OpenReleaseSchedule::Route)
             .and_then(|route| {
                 let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-                anchor_release_schedule(local, ports, allocation, route)
+                let binding = &local.bindings[placement.receiver];
+                let birth = (no_owner_mutations && binding.success_edge == Some(placement.materialization)
+                    && route.holders.len() == 1 && route.holders.contains(&placement.receiver)
+                    && route.obligations.release.len() == 1)
+                    .then_some(placement.materialization);
+                anchor_release_schedule_with_birth(local, ports, allocation, route, birth)
             });
         (placement, plan)
     }).collect()
@@ -1398,6 +1416,16 @@ fn anchor_release_schedule(
     allocation: &ResourcePort,
     route: LocalReleaseRoute,
 ) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
+    anchor_release_schedule_with_birth(local, ports, allocation, route, None)
+}
+
+fn anchor_release_schedule_with_birth(
+    local: &LocalOriginFacts,
+    ports: &ResourcePorts,
+    allocation: &ResourcePort,
+    route: LocalReleaseRoute,
+    birth: Option<usize>,
+) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
     let rows = &route.obligations;
     require_no_violations(local, rows)?;
     if route.terminal_states.iter().any(|state|
@@ -1407,11 +1435,16 @@ fn anchor_release_schedule(
     }
     rows.release.iter().map(|row| {
         let holder = ports.holder(row.holder.0).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-        let predecessor_partition = if rows.conditional_release.contains(row) {
+        let guard = if !rows.conditional_release.contains(row) {
+            ReleaseGuard::ProvenLive
+        } else if let Some(birth) = birth.filter(|_| *holder == *allocation) {
+            ReleaseGuard::MaterializedAt(edge_anchor(local, birth)?)
+        } else {
             let required = rows.release_predecessors.get(row).ok_or(OpenReleaseSchedule::NoBranchPartition)?;
-            Some(required.iter().map(|&edge| edge_anchor(local, edge)).collect::<Result<Vec<_>, _>>()?)
-        } else { None };
-        Ok(AnchoredRelease { edge: edge_anchor(local, row.edge)?, order: row.action, predecessor_partition,
+            ReleaseGuard::Predecessors(required.iter().map(|&edge| edge_anchor(local, edge))
+                .collect::<Result<Vec<_>, _>>()?)
+        };
+        Ok(AnchoredRelease { edge: edge_anchor(local, row.edge)?, order: row.action, guard,
             allocation: allocation.clone(), holder: holder.clone() })
     }).collect()
 }

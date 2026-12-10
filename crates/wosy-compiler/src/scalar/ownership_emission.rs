@@ -6,7 +6,7 @@ use super::ownership_analysis::{self, AnchoredFieldRelease, AnchoredRegionProof,
 use super::ownership_closures::CellPlacement;
 use super::ownership_environment::{refine_cell_placement, EnvironmentBoundary, EnvironmentPlacementProof};
 use super::ownership_flow::LocalOriginFacts;
-use super::ownership_prepare::{AllocatorSelection, PlaceRoot, ResourceIntent};
+use super::ownership_prepare::AllocatorSelection;
 use super::ownership_resources::{AllocatorVersion, FieldPlacement, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticNode, SemanticProjection, SemanticType};
@@ -263,7 +263,7 @@ pub(super) enum NamedRetirementGuard {
     ProvenLive,
     /// The allocator success bit already stored by this declaration,
     /// not a new null/access test or a lexical guess about the owner.
-    ExistingMaterialized,
+    ExistingMaterialized { birth: SemanticFlowEdge },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -281,7 +281,6 @@ struct NamedSlot {
 
 fn named_scope_disposition(
     local: &LocalOriginFacts, resource: &ResourcePort, releases: &[AnchoredRelease],
-    receipt_guarded: bool,
 ) -> Option<NamedDisposition> {
     let ResourcePort::Binding { installed, receiver, .. } = resource else { return None; };
     let action = match releases {
@@ -298,12 +297,11 @@ fn named_scope_disposition(
     let &target = local.points.get(&edge.to)?;
     let incoming = local.topology().only_reachable_incoming(target)?;
     if local.find_emission_edge(edge).ok() != Some(incoming) { return None; }
-    let guard = if action.predecessor_partition.is_none() {
-        NamedRetirementGuard::ProvenLive
-    } else if receipt_guarded {
-        NamedRetirementGuard::ExistingMaterialized
-    } else {
-        return None;
+    let guard = match &action.guard {
+        ownership_analysis::ReleaseGuard::ProvenLive => NamedRetirementGuard::ProvenLive,
+        ownership_analysis::ReleaseGuard::MaterializedAt(birth) =>
+            NamedRetirementGuard::ExistingMaterialized { birth: *birth },
+        ownership_analysis::ReleaseGuard::Predecessors(_) => return None,
     };
     Some(NamedDisposition::Retire(NamedRetirement {
         installed: *installed, receiver: *receiver, endpoint: edge, guard,
@@ -539,16 +537,8 @@ impl<'p> OwnershipDerivation<'p> {
         let mut selected = BTreeSet::new();
         let mut storage = Vec::with_capacity(input.len());
         let mut allocators = Vec::new();
-        let guard_is_only_birth = !observed.resources.iter().any(|(operation, _)|
-            !matches!(operation.intent, ResourceIntent::AllocateRaw { .. })
-            && local.topology().reachable_points()[operation.point.0]);
-        let mut receipt_guarded = BTreeSet::new();
         let mut selected_named = HashMap::with_capacity(input.len());
         let mut frame = None;
-        let moved = observed.moved_storage.iter().filter_map(|movement| match &movement.place.root {
-            PlaceRoot::Storage(root) => Some(root),
-            _ => None,
-        }).collect::<HashSet<_>>();
         for request in input {
             let ResourcePort::Binding { installed, receiver, .. } = &request.receiver else { return Err(open()); };
             let key = (*installed, *receiver);
@@ -569,11 +559,6 @@ impl<'p> OwnershipDerivation<'p> {
                     if let Some(allocator) = &site.allocator {
                         allocators.push((request.receiver.clone(), local.capture_allocator(allocator, edge, materialization)?));
                     }
-                    if guard_is_only_birth && site.success_edge == Some(materialization)
-                        && !moved.contains(&site.storage)
-                    {
-                        receipt_guarded.insert(receiver);
-                    }
                     selected.insert(Placement { receiver, materialization });
                 }
             }
@@ -591,7 +576,7 @@ impl<'p> OwnershipDerivation<'p> {
             let port = ports.bindings.get(placement.receiver).ok_or_else(open)?;
             let ResourcePort::Binding { installed, receiver, .. } = port else { return Err(open()); };
             let named = selected_named.get_mut(&(*installed, *receiver)).ok_or_else(open)?;
-            named.disposition = named_scope_disposition(local, port, &schedule, receipt_guarded.contains(&placement.receiver));
+            named.disposition = named_scope_disposition(local, port, &schedule);
             for row in schedule {
                 releases.entry((row.edge.from, row.edge.to)).or_default().push(row);
             }
