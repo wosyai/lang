@@ -1461,6 +1461,29 @@ unit() inspect = fn {
     }
 
     #[test]
+    fn direct_return_from_fallible_storage_publishes_only_its_actual_receipt() {
+        use super::super::ownership_analysis::{derive, edge_anchor, local_reference_owner_handoff, BodyDerivation, ReleaseGuard};
+        use super::super::ownership_resources::Placement;
+        let (prepared, root) = prepare(r#"
+struct Packet { u8 value; }
+*Packet() inspect = fn {
+    Packet packet =? { .value = 7; };
+    &packet
+};
+"#);
+        let context = Context::validated(&root, None).expect("prepared root");
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let BodyDerivation::Observed { local, observed, .. } = &analysis.bodies[&context] else { panic!("typed owner"); };
+        let materialization = local.bindings[0].success_edge.expect("prepared successful materialization");
+        let plan = local_reference_owner_handoff(local, observed, Placement { receiver: 0, materialization }, 0)
+            .expect("direct address can publish its exact optional backing");
+        assert!(!plan.owns_on_all_normal_returns);
+        assert!(plan.local_releases.is_empty());
+        let [publication] = plan.returned_owner.as_slice() else { panic!("one owner publication"); };
+        assert_eq!(publication.guard, ReleaseGuard::MaterializedAt(edge_anchor(local, materialization).unwrap()));
+    }
+
+    #[test]
     fn one_frozen_index_value_replaces_the_literal_search() {
         use super::super::ownership_analysis::{derive_with_exact_indices, BodyDerivation};
         let (prepared, root) = prepare(r#"

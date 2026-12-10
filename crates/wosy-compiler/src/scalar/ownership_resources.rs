@@ -1919,18 +1919,23 @@ fn route_owner(
         {
             return Err(PendingRoute::Escape);
         }
-        // A fallible binding can return a different result on failure.
-        // Only accept the unconditional handoff when the real successful
-        // materialization edge is necessary to reach this reference.
+        // Returning the direct address of a fallible binding can
+        // publish the original owner only on paths where it materialized.
+        // This narrow route neither replaces the backing nor transports
+        // a receipt from a different declaration.
+        let mut optional = false;
         if let Some(success) = facts.bindings.get(receiver).and_then(|site| site.success_edge) {
             let materialized = input.topology.destinations[success];
-            if input.topology.only_reachable_incoming(materialized) != Some(success)
-                || input.topology.reachable_avoiding(facts.graph.entry, *creation, &[materialized])
+            optional = input.topology.only_reachable_incoming(materialized) != Some(success)
+                || input.topology.reachable_avoiding(facts.graph.entry, *creation, &[materialized]);
+            if optional && (holder != receiver || !forwarded.is_empty()
+                || observed.resources.iter().any(|(operation, _)| input.solver.is_reachable(operation.point)
+                    && !matches!(operation.intent, ResourceIntent::AllocateRaw { .. })))
             {
                 return Err(PendingRoute::Escape);
             }
         }
-        Some((*loan, origin, holder))
+        Some((*loan, origin, holder, optional))
     } else { None };
 
     if departure.is_some() && publications.is_empty() && returned_reference.is_none() {
@@ -1958,7 +1963,7 @@ fn route_owner(
             .copied().any(refers_to_route)
         || observed.call_ports.outputs.iter().any(|(&position, loans)| loans.iter().copied().any(|loan|
             refers_to_route(loan) && !matches!((departure, returned_reference),
-                (Some(OwnerDeparture::ThroughReference(output)), Some((returned, _, _)))
+                (Some(OwnerDeparture::ThroughReference(output)), Some((returned, _, _, _)))
                     if output == position && returned == loan)))
         || observed.call_ports.arguments.iter().flat_map(|args| args.values().flatten()).copied().any(refers_to_route)
         || facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress))
@@ -1975,8 +1980,9 @@ fn route_owner(
         start_actions.entry(put).or_default().push(Effect::ProjectMove { from: staged, to: Holder(to) });
     }
     let mut handoffs = Vec::new();
-    if let Some((_, _, holder)) = returned_reference {
-        handoffs.push(Effect::TransferToCaller(Holder(holder)));
+    if let Some((_, _, holder, optional)) = returned_reference {
+        handoffs.push(if optional { Effect::PublishIfOwned(Holder(holder)) }
+            else { Effect::TransferToCaller(Holder(holder)) });
     }
     let mut call_handoffs = BTreeMap::<Point, Vec<Effect>>::new();
     let publication_base = base + start_actions.values().map(Vec::len).sum::<usize>();
@@ -2090,7 +2096,7 @@ fn route_owner(
         }
         if let Some(holders) = endpoints.get(&edge.to) {
             let loans = solver.candidates_at(edge.to).filter(|(loan, origin)| refers_to_route(*loan)
-                && !(edge.to == facts.completion && returned_reference.is_some_and(|(returned, published, _)|
+                && !(edge.to == facts.completion && returned_reference.is_some_and(|(returned, published, _, _)|
                     returned == *loan && published == *origin)))
                 .collect::<Vec<_>>();
             if loans.into_iter().any(|(loan, origin)| solver.reaches_via(index, origin, loan)) {

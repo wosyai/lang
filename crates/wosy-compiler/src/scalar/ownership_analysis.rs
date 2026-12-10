@@ -1022,7 +1022,7 @@ pub(super) fn local_release_schedules(
 pub(super) struct AnchoredHandoff {
     pub(super) edge: SemanticFlowEdge,
     pub(super) order: usize,
-    pub(super) predecessor_partition: Option<Vec<SemanticFlowEdge>>,
+    pub(super) guard: ReleaseGuard,
     pub(super) allocation: ResourcePort,
     pub(super) output: usize,
 }
@@ -1046,7 +1046,7 @@ pub(super) fn local_owner_handoff(
         .map_err(OpenReleaseSchedule::Route)?;
     let ports = local.resource_ports();
     let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-    anchor_owner_handoff(local, ports, allocation, route)
+    anchor_owner_handoff(local, ports, allocation, route, None)
 }
 
 pub(super) fn local_reference_owner_handoff(
@@ -1060,7 +1060,9 @@ pub(super) fn local_reference_owner_handoff(
         .map_err(OpenReleaseSchedule::Route)?;
     let ports = local.resource_ports();
     let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-    anchor_owner_handoff(local, ports, allocation, route)
+    let birth = local.bindings[placement.receiver].success_edge
+        .filter(|&edge| edge == placement.materialization);
+    anchor_owner_handoff(local, ports, allocation, route, birth)
 }
 
 pub(super) fn formal_owner_schedule(
@@ -1074,7 +1076,7 @@ pub(super) fn formal_owner_schedule(
         .map_err(OpenReleaseSchedule::Route)?;
     let ports = local.resource_ports();
     let allocation = ports.formals.get(position).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-    anchor_owner_handoff(local, ports, allocation, route)
+    anchor_owner_handoff(local, ports, allocation, route, None)
 }
 
 fn anchor_owner_handoff(
@@ -1082,16 +1084,22 @@ fn anchor_owner_handoff(
     ports: &ResourcePorts,
     allocation: &ResourcePort,
     route: LocalReleaseRoute,
+    materialized_at: Option<usize>,
 ) -> Result<PlannedOwnerHandoff, OpenReleaseSchedule> {
     let output = route.published;
     let rows = &route.obligations;
     let returned_owner = rows.handoffs.iter().map(|row| {
-        let predecessor_partition = if rows.conditional_handoffs.contains(row) {
+        let guard = if !rows.conditional_handoffs.contains(row) {
+            ReleaseGuard::ProvenLive
+        } else if let Some(birth) = materialized_at.filter(|_| ports.holder(row.holder.0) == Some(allocation)) {
+            ReleaseGuard::MaterializedAt(edge_anchor(local, birth)?)
+        } else {
             let partition = rows.handoff_predecessors.get(row).ok_or(OpenReleaseSchedule::NoBranchPartition)?;
-            Some(partition.iter().map(|&index| edge_anchor(local, index)).collect::<Result<Vec<_>, _>>()?)
-        } else { None };
+            ReleaseGuard::Predecessors(partition.iter().map(|&index| edge_anchor(local, index))
+                .collect::<Result<Vec<_>, _>>()?)
+        };
         Ok(AnchoredHandoff { edge: edge_anchor(local, row.edge)?, order: row.action,
-            predecessor_partition, allocation: allocation.clone(), output: output.ok_or(OpenReleaseSchedule::MissingAnchor)? })
+            guard, allocation: allocation.clone(), output: output.ok_or(OpenReleaseSchedule::MissingAnchor)? })
     }).collect::<Result<Vec<_>, _>>()?;
     let owns_on_all_normal_returns = rows.at.get(&local.completion) ==
         Some(&BTreeSet::from([ownership_resources::State::Transferred]));
