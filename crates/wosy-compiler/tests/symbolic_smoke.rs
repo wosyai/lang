@@ -1828,6 +1828,46 @@ fn a_counted_recursive_witness_selects_the_path_without_unrolling_or_fixing_payl
 }
 
 #[test]
+fn varying_division_partitions_the_original_zero_and_unit_quotient_corridors() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "varying-unit-quotients.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u128, u128) unsigned = fn(left, right) {
+            if (right != 0 && left <= right) {
+                u128 quotient = core.div_trunc<u128>(left, right);
+                u128 remainder = core.rem<u128>(left, right);
+                if (left == right) { quotient == 1 && remainder == 0 }
+                else { quotient == 0 && remainder == left }
+            } else { true }
+        };
+        bool(i128, i128) signed = fn(left, right) {
+            if (right > 0 && left <= 0 && left >= -right) {
+                i128 quotient = core.div_trunc<i128>(left, right);
+                i128 remainder = core.rem<i128>(left, right);
+                if (left == -right) { quotient == -1 && remainder == 0 }
+                else { quotient == 0 && remainder == left }
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    for name in ["unsigned", "signed"] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed {name}"); };
+        let mut execution = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("actual {name} paths"); };
+        assert!(run.pending.is_empty(), "{name}: {:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(!run.returns.is_empty());
+        assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
+}
+
+#[test]
 fn division_by_a_varying_larger_magnitude_keeps_the_original_remainder() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "division.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

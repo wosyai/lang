@@ -371,6 +371,24 @@ impl PureOp {
                     {
                         return one(if remainder { zero.clone() } else { Value::Integer(Term::constant(-1)) });
                     }
+                    if right_fixed.is_none() && compare(&lhs, &rhs, Relation::Le) == Some(super::ConditionFact::AlwaysTrue) {
+                        // The two real magnitude corridors partition the
+                        // whole path. No symbolic divisor is sampled.
+                        let equal = integer_comparison(path, &lhs, &rhs, Relation::Eq)?;
+                        let mut values: Vec<_> = path.refine(&equal, false).into_iter()
+                            .map(|row| (row, if remainder { left.clone() } else { zero.clone() })).collect();
+                        for row in path.refine(&equal, true) {
+                            if remainder { values.push((row, zero.clone())); }
+                            else {
+                                let same_sign = integer_comparison(&row, left, right, Relation::Eq)?;
+                                for (sign, quotient) in [(true, 1), (false, -1)] {
+                                    values.extend(row.refine(&same_sign, sign).into_iter()
+                                        .map(|path| (path, Value::Integer(Term::constant(quotient)))));
+                                }
+                            }
+                        }
+                        return Some(PurePartition { values, arithmetic_violation: Vec::new() });
+                    }
                 }
                 let right = right_fixed?;
                 if right == BigInt::from(1) {
