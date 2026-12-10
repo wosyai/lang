@@ -61,7 +61,7 @@ struct Packet { u8 prefix; u32 payload; }
         assert_eq!(layout.lanes, vec![(0, crate::scalar::OwnerResultSlot::Projected)]);
         let plan = super::owner_receipt::ProjectedProducerDefinition {
             prepared: &prepared, definition: (0, item), scope: &fixture.scope,
-            lanes: layout.lanes, sites: layout.projected_sites,
+            lanes: layout.lanes, sites: layout.projected_sites, discard_caller: None,
         };
         let build = analyze_scalar_build(&prepared);
         let partition = super::emit_project_llvm_inner(

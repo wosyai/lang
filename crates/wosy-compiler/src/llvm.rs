@@ -330,6 +330,8 @@ struct EmitState<'ctx, 'module> {
     return_owner_slots: BTreeMap<usize, owner_receipt::BoundOwnerResultSlot<'ctx>>,
     #[cfg(test)]
     projected_producer: Option<owner_receipt::ProjectedProducer<'ctx, 'module>>,
+    #[cfg(test)]
+    projected_discard_caller: Option<owner_receipt::ProjectedDiscardCaller<'ctx, 'module>>,
     // A constructed aggregate's extractvalue is not the original pointer
     // SSA instruction. Keep exact producer places for allocator provenance.
     selected_return_places: HashMap<(StructValue<'ctx>, usize), PointerValue<'ctx>>,
@@ -1854,7 +1856,11 @@ fn emit_project_llvm_inner<'a>(
             aggregates.body(ordinal, item, arm),
             None,
             #[cfg(test)]
-            projected_definition.filter(|selected| original && arm.is_none() && selected.definition == (ordinal, item)),
+            (
+                projected_definition.filter(|selected| original && arm.is_none() && selected.definition == (ordinal, item)),
+                projected_definition.filter(|selected| original && arm.is_none() &&
+                    selected.discard_caller.as_ref().is_some_and(|(defined, _)| *defined == (ordinal, item))),
+            ),
             &context,
             &builder,
             &functions,
@@ -1888,7 +1894,7 @@ fn emit_project_llvm_inner<'a>(
             let forwarding = plan.forward.map(|(call, key)| (call, value_entries[&key]));
             emit_project_function(
                 prepared_render, None, Some((entry, forwarding)),
-                #[cfg(test)] None,
+                #[cfg(test)] (None, None),
                 &context, &builder, &functions, &call_targets, &signatures,
                 &runtime_array_results, &dynamic_owner_outputs, function.into(),
                 substitutions_by_symbol.get(name), cfg, nodes.as_ref(),
@@ -1904,7 +1910,7 @@ fn emit_project_llvm_inner<'a>(
                     prepared_render,
                     None,
                     None,
-                    #[cfg(test)] None,
+                    #[cfg(test)] (None, None),
                     &context,
                     &builder,
                     &functions,
@@ -1957,7 +1963,7 @@ fn emit_project_llvm_inner<'a>(
         for child in &prepared.bodies {
             let name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             emit_project_function(
-                prepared_render, None, None, #[cfg(test)] None, &context, &builder, &functions, &call_targets,
+                prepared_render, None, None, #[cfg(test)] (None, None), &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(&child.input),
                 Some(&child.entries),
@@ -3631,6 +3637,8 @@ fn emit_function<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         #[cfg(test)]
         projected_producer: None,
+        #[cfg(test)]
+        projected_discard_caller: None,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
         regional_borrowed_pairs: &reference_cfg.regional_borrowed_pairs,
@@ -3859,6 +3867,8 @@ fn emit_main<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         #[cfg(test)]
         projected_producer: None,
+        #[cfg(test)]
+        projected_discard_caller: None,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],
@@ -3969,7 +3979,10 @@ fn emit_project_function<'ctx, 'module>(
     prepared_render: bool,
     aggregate_plan: Option<&'module crate::scalar::ClosedBody>,
     value_entry: Option<(FunctionValue<'ctx>, Option<(usize, FunctionValue<'ctx>)>)>,
-    #[cfg(test)] projected_definition: Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
+    #[cfg(test)] projected: (
+        Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
+        Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
+    ),
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
     functions: &'ctx BTreeMap<String, FunctionValue<'ctx>>,
@@ -3996,6 +4009,8 @@ fn emit_project_function<'ctx, 'module>(
     layouts: &'module crate::scalar::layout::ScalarLayoutIndex<'module>,
     target_layout: ScalarTargetLayout,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    let (projected_definition, projected_discard_case) = projected;
     let emitted_signature = if let (Some(_), Some(substitutions)) = (lexical_frame, generic_substitutions) {
         Cow::Owned(crate::scalar::substitute_type(function.signature, substitutions))
     } else {
@@ -4069,6 +4084,8 @@ fn emit_project_function<'ctx, 'module>(
         projected_producer: projected_definition.map(|definition| definition.bind_body(
             body_call_nodes.ok_or("projected producer has no prepared body nodes")?, function.body,
         )).transpose()?,
+        #[cfg(test)]
+        projected_discard_caller: projected_discard_case.map(owner_receipt::ProjectedProducerDefinition::bind_discard_caller).transpose()?,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
         regional_borrowed_pairs: &reference_cfg.regional_borrowed_pairs,
@@ -4336,6 +4353,8 @@ fn emit_project_main<'ctx, 'module>(
         return_owner_slots: BTreeMap::new(),
         #[cfg(test)]
         projected_producer: None,
+        #[cfg(test)]
+        projected_discard_caller: None,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],
@@ -7352,6 +7371,11 @@ fn emit_project_block_item<'ctx, 'module>(
             }
             let value = emit_project_binding_value(context, state, binding, module, modules)?;
             store_binding_outputs(context, state, binding, value)?;
+            #[cfg(test)]
+            if let Some(caller) = state.projected_discard_caller.as_mut() {
+                let nodes = state.body_call_nodes.ok_or("projected discard caller lost its prepared binding nodes")?;
+                caller.finish_binding(context, state.builder, nodes, binding)?;
+            }
             Ok(EmitValue::Unit)
         }
         ScalarBlockItem::Expression(ScalarExpression::Assignment(assignment)) =>

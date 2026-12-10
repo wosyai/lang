@@ -1146,6 +1146,12 @@ fn emit_prepared_call<'ctx, 'module>(
     let result = if let Some(entry) = specialized {
         emit_private_scalar_value_call(context, state, target, entry, values.values)?
     } else {
+        #[cfg(test)]
+        {
+            let occurrence = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression));
+            emit_call_values_inner(context, state, target, values.values, occurrence)?
+        }
+        #[cfg(not(test))]
         emit_call_values(context, state, target, values.values)?
     };
     release_argument_frame_roots(state, values.roots)?;
@@ -3025,6 +3031,16 @@ fn emit_call_values<'ctx, 'module>(
     name: &str,
     values: Vec<EmitValue<'ctx>>,
 ) -> Result<EmitValue<'ctx>, String> {
+    emit_call_values_inner(context, state, name, values, #[cfg(test)] None)
+}
+
+fn emit_call_values_inner<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    name: &str,
+    values: Vec<EmitValue<'ctx>>,
+    #[cfg(test)] occurrence: Option<usize>,
+) -> Result<EmitValue<'ctx>, String> {
     let function = *state
         .functions
         .get(name)
@@ -3049,6 +3065,25 @@ fn emit_call_values<'ctx, 'module>(
     else {
         return Err(format!("LLVM callable {name} has no callable signature"));
     };
+    #[cfg(test)]
+    if let Some(projected) = state.projected_discard_caller.as_ref().filter(|caller|
+        occurrence.map(|site| crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(site))) == Some(caller.executed))
+    {
+        if projected.symbol != name || !projected.staged.is_empty() {
+            return Err("prepared projected call does not match its producer or still has a pending receipt".into());
+        }
+        let slots = stage_owner_result_slots(context, state, projected.lanes.iter().copied(), &mut arguments)?;
+        if arguments.len() != function.count_params() as usize {
+            return Err("projected call does not match the declared result resource ABI".into());
+        }
+        let call = state.builder.build_call(function, &arguments, "call").map_err(builder_error)?;
+        state.call_owner_receipts.clear();
+        state.projected_discard_caller.as_mut().expect("same prepared caller").staged = slots;
+        let ScalarType::Callable { outputs, .. } = &state.signatures[name] else {
+            return Err("projected result lost its checked outputs".into());
+        };
+        return ordinary_call_result(call.try_as_basic_value(), outputs);
+    }
     let owner_outputs = if function.count_params() as usize > parameters.len() {
         state
             .dynamic_owner_outputs

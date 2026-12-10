@@ -546,6 +546,7 @@ pub(super) struct ProjectedProducerDefinition<'p> {
     pub(super) scope: &'p crate::SemanticExecutionAddress,
     pub(super) lanes: Vec<(usize, crate::scalar::OwnerResultSlot)>,
     pub(super) sites: Vec<crate::scalar::ProjectedOwnerSite<'p>>,
+    pub(super) discard_caller: Option<((usize, usize), crate::scalar::ProjectedDiscardEdge<'p>)>,
 }
 
 #[cfg(test)]
@@ -565,6 +566,16 @@ impl<'p> ProjectedProducerDefinition<'p> {
         {
             return Err("each projected parameter must have one backing producer".into());
         }
+        if let Some(&((module, item), ref authorization)) = self.discard_caller.as_ref() {
+            let caller = self.prepared.bind_emission_template(module, item, None)
+                .map(crate::SemanticExecutionAddress::Callable);
+            if caller.as_ref() != Some(authorization.caller()) || self.definition == (module, item)
+                || authorization.ordinary_binding(self.prepared, self.scope).is_none()
+                || self.lanes.iter().filter(|(_, shape)| matches!(shape, Shape::Whole | Shape::Projected)).count() != 1
+            {
+                return Err("discard experiment requires one exact ordinary call and one owned result".into());
+            }
+        }
         Ok(())
     }
 
@@ -581,6 +592,50 @@ impl<'p> ProjectedProducerDefinition<'p> {
             }
         }
         ProjectedProducer::new(self.prepared, self.scope, None, self.sites.iter().copied())
+    }
+}
+
+#[cfg(test)]
+pub(super) struct ProjectedDiscardCaller<'ctx, 'p> {
+    pub(super) executed: crate::SemanticFlowPoint,
+    pub(super) symbol: String,
+    pub(super) lanes: &'p [(usize, crate::scalar::OwnerResultSlot)],
+    pub(super) staged: BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
+    prepared: &'p crate::PreparedScalarProject,
+    authorization: &'p crate::scalar::ProjectedDiscardEdge<'p>,
+    release: crate::SemanticFlowEdge,
+}
+
+#[cfg(test)]
+impl<'p> ProjectedProducerDefinition<'p> {
+    pub(super) fn bind_discard_caller<'ctx>(&'p self) -> Result<ProjectedDiscardCaller<'ctx, 'p>, String> {
+        let Some((_, authorization)) = &self.discard_caller else { return Err("missing prepared discard caller".into()); };
+        let crate::SemanticExecutionAddress::Callable(template) = self.scope else {
+            return Err("direct discard needs a resolved ordinary producer".into());
+        };
+        let (executed, release) = authorization.ordinary_binding(self.prepared, self.scope)
+            .ok_or("discard caller lacks its exact release edge")?;
+        let (module, _) = self.definition;
+        let source = &self.prepared.project().modules[module].source;
+        Ok(ProjectedDiscardCaller { executed, release, prepared: self.prepared, authorization,
+            symbol: crate::llvm::project_function_name(source, &template.function.name),
+            lanes: &self.lanes, staged: BTreeMap::new() })
+    }
+}
+
+#[cfg(test)]
+impl<'ctx> ProjectedDiscardCaller<'ctx, '_> {
+    pub(super) fn finish_binding(
+        &mut self, context: &'ctx Context, builder: &Builder<'ctx>,
+        nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding,
+    ) -> Result<(), String> {
+        if nodes.semantic_binding_install(binding) != Some(self.release.from) { return Ok(()); }
+        retire_projected_call_at(context, builder, &mut self.staged, self.prepared,
+            self.authorization.caller(), None, self.executed, self.release, self.authorization)?;
+        if !self.staged.is_empty() {
+            return Err("discarded ownership transport has unmatched physical receipts".into());
+        }
+        Ok(())
     }
 }
 
