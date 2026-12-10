@@ -395,18 +395,18 @@ pub(super) fn resolve_headers(
         let mut variants = Vec::new();
         if let Some((id, family)) = family {
             let catalog = concrete_calls.get_or_init(|| specializations::collect(project, calls, symbols));
-            for (instance, signature) in catalog.family(project, symbols, &id, module, family) {
-                let ScalarType::Callable { parameters, outputs } = signature else { continue; };
+            for (instance, plan_types) in catalog.family(project, symbols, &id, module, family) {
+                let ScalarType::Callable { parameters, outputs } = plan_types.signature.as_ref() else { continue; };
                 // No invented selector for families with a different arity.
                 // The runtime cannot use another arm's plan when this one is absent.
-                if let Some(plan) = header_plan(decl, module, &external, parameters, &outputs, Some(instance.clone())) {
-                    variants.push(plan);
+                if let Some(plan) = header_plan(decl, module, &external, parameters.clone(), outputs, Some(instance.clone())) {
+                    variants.push((plan, plan_types.arguments));
                 } else {
                     selector.incompatible_instances.push(instance);
                 }
             }
         } else if let Some(plan) = header_plan(decl, module, &external, parameters.clone(), outputs, None) {
-            variants.push(plan);
+            variants.push((plan, None));
         } else {
             errors.push(diagnostic(&decl.source, decl.target.span, format!(
                 "proof {} binds {} inputs and {} outputs; callable requires {} inputs and {} outputs",
@@ -418,7 +418,9 @@ pub(super) fn resolve_headers(
     }
     if !errors.is_empty() { return Err(errors); }
     let (errors, regions) = typing::check(project, proofs, &mut resolved, environment, overloads);
-    if errors.is_empty() { Ok((selectors, resolved, regions)) } else { Err(errors) }
+    if !errors.is_empty() { return Err(errors); }
+    let resolved = resolved.into_iter().map(|family| family.into_iter().map(|(plan, _)| plan).collect()).collect();
+    Ok((selectors, resolved, regions))
 }
 
 fn proof_output_types(outputs: &super::ScalarOutputSequence) -> Vec<ScalarType> {
@@ -572,6 +574,23 @@ proof same_type for choose(first, second) -> (out) ensures (true) {}
         assert!(matches!(prepared.semantic_proof_logical_template_candidates(0, &[
             SemanticType::Primitive(SemanticPrimitive::U8), SemanticType::Primitive(SemanticPrimitive::U16)]),
             SemanticLookup::Found(rows) if rows.is_empty()));
+    }
+
+    #[test]
+    fn proof_quantifier_types_follow_the_exact_eager_generic_specialization() {
+        let source = r#"%%start
+generic T;
+T(T) identity = fn(value) { value };
+u8 output = identity<u8>(7);
+proof referred for identity(input) -> (out)
+forall (T arbitrary)
+ensures (exists (T chosen) { if (true) { arbitrary; chosen; true } else { false } }) {}
+%%end"#;
+        let prepared = prepare_text(source).unwrap();
+        let [plan] = prepared.proof_plans(0) else { panic!("expected that eager concrete specialization"); };
+        assert_eq!(plan.quantified, [ScalarType::U8]);
+        assert_eq!(plan.instance.as_ref().unwrap().type_arguments,
+            [crate::SemanticType::Primitive(crate::SemanticPrimitive::U8)]);
     }
 
     #[test]

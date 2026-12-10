@@ -2,6 +2,7 @@
 //! positional, including independent overload arm binders, and never confers
 //! proof reachability. The symbolic checker still owns actual activations.
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 use super::super::{
     ConcreteCallSelection, ResolvedCallTarget, ScalarFunction, ScalarItem, ScalarProject, ScalarType,
     SemanticBodyId, SemanticInstanceId, SemanticTemplateId, SemanticType, substitute_type,
@@ -18,19 +19,27 @@ struct Edge {
     arguments: Vec<ScalarType>,
     expanding: bool,
 }
+pub(super) type ProofTypeArguments = Arc<BTreeMap<String, ScalarType>>;
+#[derive(Clone)]
+pub(super) struct PreparedSignature {
+    pub(super) signature: Arc<ScalarType>,
+    pub(super) arguments: Option<ProofTypeArguments>,
+}
 pub(super) struct Catalog {
-    by_origin: HashMap<Origin, BTreeMap<SemanticInstanceId, ScalarType>>,
+    by_origin: HashMap<Origin, BTreeMap<SemanticInstanceId, PreparedSignature>>,
 }
 impl Catalog {
     pub(super) fn family(
         &self, project: &ScalarProject, symbols: &SemanticModuleIndex, id: &SemanticBodyId,
         module: &SourceIdentity, family: &ScalarFunction,
-    ) -> BTreeMap<SemanticInstanceId, ScalarType> {
+    ) -> BTreeMap<SemanticInstanceId, PreparedSignature> {
         let mut plans = self.by_origin.get(&(module.clone(), family.name_span)).cloned().unwrap_or_default();
         for arm in &family.overload_arms {
             if arm.generic_parameters.is_empty() {
                 if let Some(instance) = symbols.template_id(project, id, arm).and_then(|id| id.instance(vec![])) {
-                    plans.entry(instance).or_insert_with(|| arm.signature.clone());
+                    plans.entry(instance).or_insert_with(|| PreparedSignature {
+                        signature: Arc::new(arm.signature.clone()), arguments: None,
+                    });
                 }
             }
         }
@@ -151,10 +160,13 @@ pub(super) fn collect(
         let substitution = arm.generic_parameters.iter().zip(arguments)
             .map(|(parameter, arg)| (parameter.name.clone(), arg)).collect();
         let signature = substitute_type(&arm.signature, &substitution);
-        by_origin.entry((source.clone(), header.name_span)).or_default().insert(instance, signature);
         for edge in edges.get(&position).into_iter().flatten().filter(|edge| !edge.expanding) {
             queue.push_back((edge.target, edge.arguments.iter().map(|arg| substitute_type(arg, &substitution)).collect()));
         }
+        let arguments = (!substitution.is_empty()).then(|| Arc::new(substitution));
+        by_origin.entry((source.clone(), header.name_span)).or_default().insert(instance, PreparedSignature {
+            signature: Arc::new(signature), arguments,
+        });
     }
     Catalog { by_origin }
 }

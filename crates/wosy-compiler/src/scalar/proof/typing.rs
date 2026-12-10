@@ -7,6 +7,7 @@ use rowan::{GreenNodeBuilder, Language, NodeOrToken};
 use wosy_syntax::WosyLanguage;
 
 use super::*;
+use super::specializations::ProofTypeArguments;
 use super::super::{
     derive_expression, derive_type, expect_module_type, expression_type_in_module_expected,
     ScalarAssignment, ScalarBinding, ScalarBindingOutput, ScalarBindingOutputOrigin, ScalarBlock, ScalarBlockItem, ScalarOutput, ScalarOutputSequence, ScalarOutputValue, ScalarReferenceMutability, ScalarOverloadSelection,
@@ -573,6 +574,7 @@ struct Checker<'p> {
     overloads: ScalarTypingView<'p>,
     proof_signatures: &'p ProofNamespace,
     generic_parameters: &'p [ScalarGenericParameter],
+    type_arguments: Option<&'p BTreeMap<String, ScalarType>>,
     regions: Vec<Option<ProofRegionSeed>>,
     owners: ScalarAssignmentOwners,
     diagnostics: Vec<Diagnostic>,
@@ -583,22 +585,22 @@ struct Checker<'p> {
 pub(super) fn check(
     project: &ScalarProject,
     proofs: &[ProofDeclaration],
-    bindings: &mut [Vec<TypedProofForBinding>],
+    bindings: &mut [Vec<(TypedProofForBinding, Option<ProofTypeArguments>)>],
     declarations: &ScalarDeclarationEnvironment,
     overloads: &ScalarOverloadEnvironment,
 ) -> (Vec<Diagnostic>, ProofRegionSeeds) {
     if proofs.is_empty() { return (Vec::new(), Vec::new()); }
     let modules = modules(project);
     let proof_signatures = namespace(project, proofs, |ordinal, signature| {
-        signature.extend(bindings[ordinal].iter().map(|plan| plan.inputs.clone()));
+        signature.extend(bindings[ordinal].iter().map(|(plan, _)| plan.inputs.clone()));
     });
     let mut diagnostics = Vec::new();
     let mut regions = Vec::new();
     for (proof, family) in proofs.iter().zip(bindings) {
         let mut family_regions = Vec::new();
-        for binding in family {
+        for (binding, arguments) in family {
             let (mut errors, seeds) = check_one(project, &modules, proof, binding,
-                declarations, overloads, &proof_signatures, &[]);
+                declarations, overloads, &proof_signatures, &[], arguments.as_deref());
             diagnostics.append(&mut errors);
             family_regions.push(seeds);
         }
@@ -611,11 +613,12 @@ pub(super) fn check_instance(
     prepared: &super::super::PreparedScalarProject, ordinal: usize, binding: &mut TypedProofForBinding,
     declarations: &ScalarDeclarationEnvironment, overloads: &ScalarOverloadEnvironment,
     proof_signatures: &ProofNamespace, generic_parameters: &[ScalarGenericParameter],
+    type_arguments: Option<&BTreeMap<String, ScalarType>>,
 ) -> (Vec<Diagnostic>, Vec<Option<ProofRegionSeed>>) {
     let project = prepared.project();
     let proofs = prepared.proof_declarations();
     check_one(project, &modules(project), &proofs[ordinal], binding,
-        declarations, overloads, proof_signatures, generic_parameters)
+        declarations, overloads, proof_signatures, generic_parameters, type_arguments)
 }
 
 pub(super) fn prepared_namespace(prepared: &super::super::PreparedScalarProject) -> ProofNamespace {
@@ -670,7 +673,7 @@ fn check_one(
     project: &ScalarProject, modules: &[ScalarModuleTyping<'_>], proof: &ProofDeclaration,
     binding: &mut TypedProofForBinding, declarations: &ScalarDeclarationEnvironment,
     overloads: &ScalarOverloadEnvironment, proof_signatures: &ProofNamespace,
-    generic_parameters: &[ScalarGenericParameter],
+    generic_parameters: &[ScalarGenericParameter], type_arguments: Option<&BTreeMap<String, ScalarType>>,
 ) -> (Vec<Diagnostic>, Vec<Option<ProofRegionSeed>>) {
     let (module, owner) = project.modules.iter().enumerate().find(|(_, module)| module.source == proof.source)
         .expect("proof declaration was registered against the prepared module");
@@ -681,6 +684,7 @@ fn check_one(
         overloads: overloads.typing(module),
         proof_signatures,
         generic_parameters,
+        type_arguments,
         regions: Vec::new(),
         owners: ScalarAssignmentOwners::new(&[]),
         diagnostics: Vec::new(),
@@ -764,7 +768,11 @@ impl Checker<'_> {
     }
 
     fn binding_type(&mut self, node: &CstNode, base: u32) -> ScalarType {
-        let ty = resolve_scoped_type_in_project(&derive_type(node), self.declarations, self.module, self.generic_parameters);
+        let ty = derive_type(node);
+        let ty = if let Some(arguments) = self.type_arguments {
+            super::super::substitute_type(&ty, arguments)
+        } else { ty };
+        let ty = resolve_scoped_type_in_project(&ty, self.declarations, self.module, self.generic_parameters);
         let start = self.diagnostics.len();
         let module = &self.modules[self.module];
         validate_module_generic_type(module, &ty, byte_span(node), self.generic_parameters, &mut self.diagnostics);
