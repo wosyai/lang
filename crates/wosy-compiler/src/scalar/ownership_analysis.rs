@@ -13,7 +13,7 @@ use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, Resour
 use super::ownership_resources::{self, AllocatorVersion, LocalReleaseRoute, PendingRoute, Placement, RegionDemand, ReleaseInputs, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
-use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticReads, SemanticStorageFact};
+use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticNode, SemanticOperandRole, SemanticProjection, SemanticReads, SemanticStorageFact};
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -24,7 +24,7 @@ pub(super) enum BodyDerivation {
         observed: BodyObservations,
         scalar_placements: Vec<ScalarPlacement>,
         regions: BTreeMap<AllocatorVersion, RegionDemand>,
-        publication_transfers: Vec<PublicationTransfer>,
+        ownership_transfers: Vec<OwnerTransfer>,
         proof_requests: Vec<ProofRequest>,
     },
     Open {
@@ -182,28 +182,38 @@ fn proof_requests(
     rows
 }
 
-/// An actual move to a function's result. Logical transfer is distinct
-/// from release/escape authority and does not imply a physical backing.
+/// Authored consumption channels. These are typed logical transfers,
+/// not authority to release a physical backing in the caller/callee.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct PublicationTransfer {
-    pub(super) taken_at: SemanticFlowPoint,
-    pub(super) published_at: SemanticFlowPoint,
-    pub(super) from: ResourcePort,
-    pub(super) projection: Option<super::ownership_subplaces::Path>,
-    pub(super) output: usize,
+pub(super) enum TransferPort {
+    Binding(ResourcePort),
+    Replacement { previous_at: SemanticFlowPoint, destination: super::ownership_prepare::PreparedPlace },
+    Aggregate { occurrence: usize, member: SemanticOperandRole },
+    Argument { selected: SemanticFlowPoint, callee: SemanticInvocationTarget, position: usize },
+    Discarded { occurrence: usize },
+    Yield { block: usize, position: usize },
+    Return { position: usize },
 }
 
-fn publication_transfers(
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct OwnerTransfer {
+    pub(super) taken_at: SemanticFlowPoint,
+    pub(super) committed_at: SemanticFlowPoint,
+    pub(super) from: ResourcePort,
+    pub(super) projection: Option<super::ownership_subplaces::Path>,
+    pub(super) to: TransferPort,
+}
+
+fn ownership_transfers(
     body: &LocalOriginFacts,
     observed: &BodyObservations,
-) -> Vec<PublicationTransfer> {
-    // First-unique storage identity. Do not translate an ambiguous slot
-    // or a value from a previous activation into an owned resource.
-    let mut storage = std::collections::HashMap::new();
+) -> Vec<OwnerTransfer> {
+    let mut storage = HashMap::new();
     for (index, binding) in body.bindings.iter().enumerate() {
         storage.entry(&binding.storage).and_modify(|old| *old = None).or_insert(Some(index));
     }
     let ports = body.resource_ports();
+    let call_at = body.calls.iter().map(|call| (call.point, call)).collect::<HashMap<_, _>>();
     let mut result = Vec::new();
     for transfer in &observed.moved_storage {
         let PlaceRoot::Storage(source) = &transfer.place.root else { continue; };
@@ -216,14 +226,30 @@ fn publication_transfers(
         };
         for &destination in &transfer.destinations {
             let destination = &body.transfers[destination];
-            if destination.commit != body.completion {
-                continue;
-            }
-            let TransferTarget::Published { output, .. } = destination.target else { continue; };
-            result.push(PublicationTransfer {
-                taken_at: body.point_anchors[transfer.at.0],
-                published_at: body.point_anchors[destination.commit.0],
-                from: ports.bindings[source].clone(), projection: projection.clone(), output,
+            let to = match &destination.target {
+                TransferTarget::Binding(slot) => {
+                    let Some(index) = storage.get(slot).copied().flatten() else { continue; };
+                    TransferPort::Binding(ports.bindings[index].clone())
+                }
+                TransferTarget::Assignment { previous, destination } => TransferPort::Replacement {
+                    previous_at: body.point_anchors[previous.0], destination: destination.clone(),
+                },
+                TransferTarget::Aggregate { occurrence, member } =>
+                    TransferPort::Aggregate { occurrence: *occurrence, member: *member },
+                TransferTarget::Argument { selection, position } => {
+                    let Some(call) = call_at.get(&destination.commit) else { continue; };
+                    TransferPort::Argument { selected: body.point_anchors[selection.0],
+                        callee: call.invocation.call.target.clone(), position: *position }
+                }
+                TransferTarget::DiscardedOutput { occurrence } => TransferPort::Discarded { occurrence: *occurrence },
+                TransferTarget::Published { output, .. } if destination.commit == body.completion =>
+                    TransferPort::Return { position: *output },
+                TransferTarget::Published { block, output } =>
+                    TransferPort::Yield { block: *block, position: *output },
+            };
+            result.push(OwnerTransfer {
+                taken_at: body.point_anchors[transfer.at.0], committed_at: body.point_anchors[destination.commit.0],
+                from: ports.bindings[source].clone(), projection: projection.clone(), to,
             });
         }
     }
@@ -646,9 +672,9 @@ pub(super) fn derive_with_runtime_facts(
                 let scalar_placements = ownership_resources::scalar_placements(&local, &observed);
                 let matching_regions = ownership_resources::matching_region_owners(&local, &observed);
                 let regions = ownership_resources::region_demands(&local, &matching_regions);
-                let publication_transfers = publication_transfers(&local, &observed);
+                let ownership_transfers = ownership_transfers(&local, &observed);
                 let proof_requests = proof_requests(&local, &observed, &regions);
-                BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, publication_transfers, proof_requests }
+                BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, ownership_transfers, proof_requests }
             }
             Err(missing) => BodyDerivation::Open { reads, missing },
         };
