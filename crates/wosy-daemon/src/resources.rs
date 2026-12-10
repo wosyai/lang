@@ -37,6 +37,13 @@ pub struct Parked {
     bytes: usize,
 }
 
+/// Decide which independently measured reservation survives the call.
+pub enum RetainedBudget {
+    Release,
+    PreviousPreparation,
+    NewPreparation,
+}
+
 impl Drop for Parked {
     fn drop(&mut self) {
         if self.bytes == 0 { return; }
@@ -46,8 +53,10 @@ impl Drop for Parked {
 }
 
 impl Reservation {
-    fn park(mut self) -> Parked {
-        Parked { admitted: self.admitted.clone(), bytes: std::mem::take(&mut self.bytes) }
+    fn park(&mut self, bytes: usize) -> Parked {
+        debug_assert!(bytes <= self.bytes);
+        self.bytes -= bytes;
+        Parked { admitted: self.admitted.clone(), bytes }
     }
 }
 
@@ -90,6 +99,11 @@ impl StoragePool {
         working_bytes <= self.limits.working_bytes.get()
     }
 
+    pub fn can_fit_with_preparation(&self, bytes: usize, prior: Option<&Parked>) -> bool {
+        let previous = prior.map_or(0, |token| token.bytes);
+        previous.checked_add(bytes).is_some_and(|total| self.can_fit(total))
+    }
+
     pub fn admitted(&self) -> Result<Admitted, Error> {
         self.admitted.lock().map(|row| *row)
             .map_err(|_| Error::Invalid("storage admission lock poisoned"))
@@ -103,9 +117,9 @@ impl StoragePool {
     where
         T: Send + 'static,
         F: FnOnce() -> Job + Send + 'static,
-        Job: Future<Output = (T, bool)> + 'static,
+        Job: Future<Output = (T, RetainedBudget)> + 'static,
     {
-        let reservation = {
+        let (mut reservation, previous) = {
             let mut state = self.admitted.lock()
                 .map_err(|_| Error::Invalid("storage admission lock poisoned"))?;
             let parked = match prior.as_ref() {
@@ -113,7 +127,8 @@ impl StoragePool {
                 Some(_) => return Err(Error::Invalid("pending budget belongs to another storage pool")),
                 None => 0,
             };
-            let working = estimated_working_bytes.max(parked);
+            let working = estimated_working_bytes.checked_add(parked)
+                .ok_or(Error::Invalid("storage worker and parked preparation byte count overflow"))?;
             let total = state.working_bytes.checked_sub(parked)
                 .and_then(|bytes| bytes.checked_add(working))
                 .ok_or(Error::Invalid("storage admission byte count overflow"))?;
@@ -124,12 +139,16 @@ impl StoragePool {
             if let Some(mut token) = prior.take() { token.bytes = 0; }
             state.jobs += 1;
             state.working_bytes = total;
-            Reservation { admitted: self.admitted.clone(), bytes: working }
+            (Reservation { admitted: self.admitted.clone(), bytes: working }, parked)
         };
         let host = self.host.clone();
         Ok(Some(self.workers.spawn(move || {
-            let (output, still_prepared) = host.block_on(work());
-            let parked = still_prepared.then(|| reservation.park());
+            let (output, retained) = host.block_on(work());
+            let parked = match retained {
+                RetainedBudget::Release => None,
+                RetainedBudget::PreviousPreparation => Some(reservation.park(previous)),
+                RetainedBudget::NewPreparation => Some(reservation.park(estimated_working_bytes)),
+            };
             (output, parked)
         })))
     }

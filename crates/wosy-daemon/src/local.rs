@@ -59,7 +59,7 @@ impl LocalCache {
                     graph: collected, blobs_reclaimed, compacted, elapsed: started.elapsed(),
                 })
             }.await;
-            (completed, false)
+            (completed, crate::resources::RetainedBudget::Release)
         })? else { return Ok(None); };
         let (result, _) = task.await;
         result.map(Some)
@@ -82,7 +82,7 @@ impl LocalCache {
                 let changed = graph.recover_jobs(now_unix_millis).await?;
                 Ok::<_, Error>((Arc::new(graph), Arc::new(cas), changed))
             }.await;
-            (ready, false)
+            (ready, crate::resources::RetainedBudget::Release)
         })? else { return Err(Error::Invalid("daemon startup exceeds configured storage budget")); };
         let (result, _) = task.await;
         let (graph, cas, restored_job_changes) = result?;

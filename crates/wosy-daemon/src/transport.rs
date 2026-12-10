@@ -55,6 +55,7 @@ pub async fn serve_session<P: crate::session::CompilerProducers + Send + 'static
     mut record_error: impl FnMut(&crate::graph::Error),
 ) -> io::Result<()> {
     use std::sync::Arc;
+    use crate::resources::RetainedBudget;
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut parked = None;
     serve_connection(stream, max_payload_bytes, max_idle, async |request, frame_bytes| {
@@ -79,8 +80,13 @@ pub async fn serve_session<P: crate::session::CompilerProducers + Send + 'static
         let compilation = matches!(request, Request::Prepare { .. } | Request::Derive { .. });
         let mut retention_budget = None;
         let previous = if compilation { &mut parked } else { &mut retention_budget };
+        if !storage.can_fit_with_preparation(estimated, previous.as_ref()) {
+            return Ok(Response::Failed { message:
+                "command and its prepared compiler inputs exceed configured daemon working memory".into() });
+        }
         let submitted = storage.submit(estimated, previous, false, move || async move {
             let mut session = session.lock().await;
+            let was_prepared = session.has_preparation();
             let outcome = match request {
                 Request::ReadPartition { root, artifact, partition, offset, maximum_bytes: _ } =>
                     session.read_partition(&cas, scope.now_unix_millis, crate::partition::Selection {
@@ -90,7 +96,14 @@ pub async fn serve_session<P: crate::session::CompilerProducers + Send + 'static
                     session.retain(request, &cas, scope.now_unix_millis, scope.result.expires_unix_millis).await,
                 request => session.compile(scope, request).await,
             };
-            (outcome, compilation && session.has_preparation())
+            let retained = if !compilation || !session.has_preparation() {
+                RetainedBudget::Release
+            } else if was_prepared {
+                RetainedBudget::PreviousPreparation
+            } else {
+                RetainedBudget::NewPreparation
+            };
+            (outcome, retained)
         }).map_err(io::Error::other)?;
         let Some(completed) = submitted else { return Ok(Response::Busy); };
         let (result, previous_preparation) = completed.await;
