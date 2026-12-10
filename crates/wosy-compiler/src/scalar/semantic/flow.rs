@@ -98,12 +98,25 @@ pub(super) fn graph(
     }
     let fallible_generators = generator_materializations(structure)
         .map(|(generator, _, _)| generator).collect::<HashSet<_>>();
+    // A fixed allocation receives its extent from the checked receiver
+    // type, not a runtime length. Keep its source occurrence in Prepare
+    // for location/type consumers, but never model it as an Execute
+    // without an operation (and never drop a runtime-array length).
+    let fixed_extents = structure.blocks.iter().flat_map(|region| &region.items).flat_map(|item| {
+        let control::BlockItemKind::Binding(binding) = &item.kind else { return Vec::new(); };
+        let control::BindingInitialization::Allocation { lengths } = &binding.initialization else { return Vec::new(); };
+        lengths.iter().filter_map(|length| binding.receivers().get(length.position)
+            .filter(|slot| slot.position == length.position)
+            .filter(|slot| matches!(slot.ty, ScalarType::Array { .. }))
+            .map(|_| length.expression)).collect()
+    }).collect::<HashSet<_>>();
     let mut edges = Vec::new();
     let mut push = |from, to, guard| edges.push(SemanticFlowEdge { from, to, guard });
     for (ordinal, row) in occurrences.iter().enumerate() {
         // The magnitude in a signed literal is a source occurrence only.
         // Prepare deliberately gives it no independently executable type.
-        if structure.folded_expressions.contains_key(&reference::OccurrenceOrdinal(ordinal)) { continue; }
+        let expression = reference::OccurrenceOrdinal(ordinal);
+        if structure.folded_expressions.contains_key(&expression) || fixed_extents.contains(&expression) { continue; }
         let node = match row.role {
             reference::OccurrenceRole::Expression => Node::Expression(ordinal),
             reference::OccurrenceRole::Place => Node::Place(ordinal),
@@ -241,6 +254,9 @@ pub(super) fn graph(
                 Role::QueryAllocationPlaceholder { .. } => continue,
                 _ => unreachable!("prepared block child role"),
             };
+            if matches!(row.child, Node::Expression(ordinal)
+                if fixed_extents.contains(&reference::OccurrenceOrdinal(ordinal)))
+            { continue; }
             children.entry(item).or_default().push((row.role, row.child));
         }
 
