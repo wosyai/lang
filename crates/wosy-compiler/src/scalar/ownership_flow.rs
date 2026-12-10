@@ -565,9 +565,20 @@ pub(super) fn lower_local_origins(
 
     let transports = transfer_uses(session, root, &access, &points)?;
     let subplaces = super::ownership_subplaces::plan(session, root, &access, &transports, &ordered_points, &points)?;
-    for (point, destination, source) in subplaces.transfers {
+    for (timing, destination, source) in subplaces.transfers {
+        use super::ownership_subplaces::Timing;
         let value = lower.origin(source);
-        lower.assignment(point, destination, vec![value])?;
+        match timing {
+            Timing::Point(point) => lower.assignment(point, destination, vec![value])?,
+            Timing::Edge(index) => {
+                let destination = lower.origin(destination);
+                let rows = lower.edge_copies.entry(index).or_default();
+                if rows.iter().any(|row| row.destination == destination) {
+                    return Err(LoweringError::UnsupportedReferenceTransport);
+                }
+                rows.push(Assignment { destination, sources: vec![value] });
+            }
+        }
     }
     lower.unresolved.extend(subplaces.missing);
     let mut incoming_loans = BTreeMap::new();
@@ -657,14 +668,16 @@ pub(super) fn lower_local_origins(
             if !matches!(place.ty, SemanticType::CheckedReference { .. }) {
                 continue;
             }
-            let PlaceRoot::Storage(storage) = &place.root else {
+            let Some(path) = super::ownership_subplaces::place_path(place) else {
                 return Err(LoweringError::UnsupportedReferenceTransport);
             };
             if !place.steps.is_empty() {
-                return Err(LoweringError::UnsupportedReferenceTransport);
+                // The writes of actually demanded subpaths were built above,
+                // including complete snapshots across aggregate replacements.
+                continue;
             }
             let value = lower.value(occurrence, output);
-            lower.assignment(group.install, OriginKey::Slot(storage.clone()), vec![value])?;
+            lower.assignment(group.install, path.origin(), vec![value])?;
         }
     }
 
@@ -675,19 +688,21 @@ pub(super) fn lower_local_origins(
             if !matches!(place.ty, SemanticType::CheckedReference { .. }) {
                 continue;
             }
-            let PlaceRoot::Storage(storage) = &place.root else {
+            let Some(path) = super::ownership_subplaces::place_path(place) else {
                 return Err(LoweringError::UnsupportedReferenceTransport);
             };
-            if !place.steps.is_empty() || group.compound.is_some() {
+            if group.compound.is_some() {
                 return Err(LoweringError::UnsupportedReferenceTransport);
             }
-            let slot = OriginKey::Slot(storage.clone());
+            let slot = path.origin();
             let previous = lower.origin(slot.clone());
             lower.uses.insert((group.previous, previous));
             lower.assignment(group.previous, OriginKey::Value { occurrence: group.occurrence, output },
                 vec![previous])?;
-            let replacement = lower.value(producer, projection);
-            lower.assignment(group.install, slot, vec![replacement])?;
+            if place.steps.is_empty() {
+                let replacement = lower.value(producer, projection);
+                lower.assignment(group.install, slot, vec![replacement])?;
+            }
         }
     }
 
@@ -1414,6 +1429,37 @@ u8() inspect = fn {
         let mut solver = Origins::new(&facts.graph);
         assert_eq!(solver.resolve_live(Candidate { point, origin, loan: left.loan }), OriginVerdict::ReachesPoint);
         assert_ne!(solver.resolve_live(Candidate { point, origin, loan: right.loan }), OriginVerdict::ReachesPoint);
+    }
+
+    #[test]
+    fn an_aggregate_join_transfers_only_the_selected_reference_fields() {
+        let (facts, point, origin) = borrow_probe(r#"
+struct Pair {
+    *u8 left;
+    *u8 right;
+}
+u8(bool) inspect = fn(choose) {
+    u8 a = 4;
+    u8 b = 5;
+    u8 c = 6;
+    u8 d = 7;
+    Pair one = {.left = &a, .right = &b};
+    Pair two = {.left = &c, .right = &d};
+    Pair selected = if (choose) { one } else { two };
+    *u8 saved = selected.left;
+    *saved
+};
+"#);
+        let [a, b, c, d] = facts.sites.as_slice() else { panic!("expected four loan origins"); };
+        let mut solver = Origins::new(&facts.graph);
+        for expected in [a, c] {
+            assert_eq!(solver.resolve_live(Candidate { point, origin, loan: expected.loan }),
+                OriginVerdict::ReachesPoint);
+        }
+        for excluded in [b, d] {
+            assert_ne!(solver.resolve_live(Candidate { point, origin, loan: excluded.loan }),
+                OriginVerdict::ReachesPoint);
+        }
     }
 
     #[test]

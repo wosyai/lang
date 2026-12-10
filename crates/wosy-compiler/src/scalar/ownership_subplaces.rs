@@ -37,7 +37,7 @@ impl Path {
         Self { root: PathRoot::Storage(storage.clone()), segments: Vec::new() }
     }
 
-    fn origin(&self) -> OriginKey {
+    pub(super) fn origin(&self) -> OriginKey {
         if self.segments.is_empty() {
             match &self.root {
                 PathRoot::Storage(storage) => OriginKey::Slot(storage.clone()),
@@ -84,8 +84,14 @@ fn source_path(source: &ValueSource) -> Option<Path> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Timing {
+    Point(SemanticFlowPoint),
+    Edge(usize),
+}
+
 struct Rule {
-    at: SemanticFlowPoint,
+    at: Timing,
     target: Path,
     source: Path,
 }
@@ -98,7 +104,7 @@ fn observe(rule: Rule, rules: &mut Rules) {
 
 pub(super) struct SubplacePlan {
     pub(super) reads: BTreeMap<usize, OriginKey>,
-    pub(super) transfers: Vec<(SemanticFlowPoint, OriginKey, OriginKey)>,
+    pub(super) transfers: Vec<(Timing, OriginKey, OriginKey)>,
     pub(super) missing: Vec<OriginKey>,
 }
 
@@ -119,7 +125,14 @@ pub(super) fn plan(
             plan.reads.insert(value.occurrence, source.origin());
             demand.push_back(source.clone());
         }
-        observe(Rule { at: value.point, target: Path::value(value.occurrence, 0), source }, &mut rules);
+        observe(Rule { at: Timing::Point(value.point), target: Path::value(value.occurrence, 0), source }, &mut rules);
+    }
+    for group in &accesses.expression_assignments {
+        for place in &group.destinations {
+            if !place.steps.is_empty() && matches!(place.ty, SemanticType::CheckedReference { .. }) {
+                demand.extend(place_path(place));
+            }
+        }
     }
     if demand.is_empty() {
         return Ok(plan);
@@ -153,7 +166,7 @@ pub(super) fn plan(
             _ => None,
         };
         if let Some(target) = target {
-            observe(Rule { at, target, source }, &mut rules);
+            observe(Rule { at: Timing::Point(at), target, source }, &mut rules);
         }
     }
     for group in &accesses.expression_assignments {
@@ -162,7 +175,44 @@ pub(super) fn plan(
         }
         for (output, destination) in group.destinations.iter().enumerate() {
             if let Some(source) = place_path(destination) {
-                observe(Rule { at: group.previous, target: Path::value(group.occurrence, output), source }, &mut rules);
+                observe(Rule { at: Timing::Point(group.previous), target: Path::value(group.occurrence, output), source }, &mut rules);
+            }
+        }
+    }
+
+    let mut joins = HashMap::<_, Vec<_>>::new();
+    for (edge, step) in accesses.flow.edges.iter().enumerate() {
+        joins.entry((step.from, step.to)).or_default().push(edge);
+    }
+    for &point in points {
+        let SemanticFlowPoint::Execute(node @ SemanticNode::Expression(occurrence)) = point else { continue; };
+        let (tag, _, _) = ownership_prepare::operation(session, root, occurrence)?;
+        if !matches!(tag, SemanticOperation::SelectValue | SemanticOperation::Match | SemanticOperation::Block) {
+            continue;
+        }
+        let SemanticFact::Operands(operands) = ownership_prepare::read(session,
+            SemanticQuery::Operands { root: root.clone(), parent: node },
+        )? else { return Err(LoweringError::InvalidPoint); };
+        for operand in operands {
+            if !matches!(operand.role, SemanticOperandRole::ThenBranch | SemanticOperandRole::ElseBranch
+                | SemanticOperandRole::BlockBody | SemanticOperandRole::MatchArm(_))
+            {
+                continue;
+            }
+            let child @ SemanticNode::Block(block) = operand.child else { return Err(LoweringError::InvalidPoint); };
+            let Some(edges) = joins.get(&(SemanticFlowPoint::Leave(child), point)) else { continue; };
+            let SemanticFact::PublishedOutputs(outputs) = ownership_prepare::read(session,
+                SemanticQuery::PublishedOutputs { root: root.clone(), block },
+            )? else { return Err(LoweringError::InvalidPoint); };
+            for output in outputs {
+                let SemanticNode::Expression(producer) = output.producer else {
+                    return Err(LoweringError::InvalidPoint);
+                };
+                for &edge in edges {
+                    observe(Rule { at: Timing::Edge(edge), target: Path::value(occurrence, output.position),
+                        source: Path::value(producer, output.projection),
+                    }, &mut rules);
+                }
             }
         }
     }
