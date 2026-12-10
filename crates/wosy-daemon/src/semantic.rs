@@ -268,19 +268,26 @@ pub fn encode_derivation<T: PersistedCompilerValue>(
     if dependencies.iter().any(|edge| edge.kind == EdgeKind::Uses) {
         return Err(Error::Invalid("explicit dependencies cannot use the receipt relation"));
     }
-    let mut nodes = Vec::new();
-    for (slot, observation) in observations.iter().enumerate() {
-        let slot = u32::try_from(slot).map_err(|_| Error::Invalid("dependency index exceeds format"))?;
-        let (receipt, fact) = observation.graph_nodes()?;
-        dependencies.push(Edge { kind: EdgeKind::Uses, slot, to: receipt.id()? });
-        nodes.push(receipt);
-        nodes.extend(fact);
-    }
+    let nodes = encode_observations(observations, &mut dependencies)?;
     let data = serde_json::to_vec(&Derivation {
         schema: T::SCHEMA.to_owned(), producer, subject: subject.clone(),
         occurrence_context: prepared.occurrence_context, value,
     })?;
     Ok((Node::new(T::KIND, data, dependencies)?, nodes))
+}
+
+fn encode_observations(observations: &[Observation], dependencies: &mut Vec<Edge>) -> Result<Vec<Node>, Error> {
+    let mut nodes = Vec::with_capacity(observations.len());
+    let mut facts = std::collections::BTreeMap::new();
+    for (slot, observation) in observations.iter().enumerate() {
+        let slot = u32::try_from(slot).map_err(|_| Error::Invalid("dependency index exceeds format"))?;
+        let (receipt, fact) = observation.graph_nodes()?;
+        dependencies.push(Edge { kind: EdgeKind::Uses, slot, to: receipt.id()? });
+        nodes.push(receipt);
+        if let Some(fact) = fact { facts.entry(fact.id()?).or_insert(fact); }
+    }
+    nodes.extend(facts.into_values());
+    Ok(nodes)
 }
 
 #[cfg(test)]
@@ -320,6 +327,12 @@ mod tests {
         assert_eq!(fact_a.as_ref().unwrap().id().unwrap(), fact_b.as_ref().unwrap().id().unwrap());
         let round_trip = Observation::from_graph(&a, fact_a.as_ref()).unwrap();
         assert_eq!(round_trip, observations[0]);
+        let mut edges = Vec::new();
+        let nodes = encode_observations(&observations, &mut edges).unwrap();
+        assert_eq!(nodes.len(), 3, "two receipts plus only one fact in the prepared write batch");
+        assert_eq!(nodes.iter().filter(|node| node.kind() == NodeKind::PreparedFact).count(), 1);
+        assert_eq!(edges.len(), 2);
+        assert_ne!(edges[0].to, edges[1].to);
     }
 
     #[test]
