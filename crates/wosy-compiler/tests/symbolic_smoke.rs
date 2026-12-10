@@ -6,7 +6,7 @@ use wosy_compiler::{
 };
 use wosy_compiler::symbolic::{
     AuthoredFileContent, CheckRoots, ClosedContracts, CompileParameterInput, CompileParameterSelection, CompileParameterSite,
-    CompileParameterValue, Condition, ConditionFact, ConcreteCompileLiteral, Difference, EvaluationIds, IntegerType, PathCondition, PureOp, Relation, Variable, PreparedExecution, PreparedSourceSite, RegionDemand, RegionInputOutcome,
+    CompileParameterValue, Condition, ConditionFact, ConcreteCompileLiteral, Difference, EvaluationIds, IntegerType, PathCondition, PureOp, Relation, Variable, PlaceObservations, PreparedExecution, PreparedSourceSite, RegionDemand, RegionInputOutcome,
     RegionInput, RegionInputs, RootCoverage, SelectedCompileParameter, StaticSourceMetadata, Term, TraceStep, Value,
 };
 use wosy_syntax::{ByteSpan, SourceIdentity, SourceSpan};
@@ -3928,6 +3928,19 @@ fn uncertain_pointer_aliasing_does_not_erase_the_concrete_null_paths() {
     let value = &run.root_call.as_ref().unwrap().activation.arguments[0];
     let nullity = unresolved.path.observed_equality_condition(value, &Value::Null).unwrap();
     assert_eq!(unresolved.path.fact(&nullity), ConditionFact::AlwaysFalse);
+
+    let mut ids = EvaluationIds::default();
+    let boundary = ids.input_boundary();
+    let raw_type = SemanticType::RawPointer(Box::new(SemanticType::Primitive(SemanticPrimitive::U8)));
+    let ambient = PathCondition::default();
+    let [(path, input)]: [(PathCondition, Value); 1] = evaluator.typed_value_partitions(&raw_type, &ambient, &mut ids)
+        .unwrap().try_into().ok().expect("one typed raw binder");
+    let is_null = path.observed_equality_condition(&input, &Value::Null).unwrap();
+    let [restricted]: [PathCondition; 1] = path.refine(&is_null, false).try_into().ok().unwrap();
+    let (projected, _) = PlaceObservations::default().project_quantified_input_out(&restricted, &input, &boundary)
+        .expect("forget the authorized raw binder");
+    assert!(projected.covers(&ambient) && ambient.covers(&projected));
+    assert!(PlaceObservations::default().project_quantified_input_out(&restricted, &input, &ids.input_boundary()).is_none());
 }
 
 #[test]

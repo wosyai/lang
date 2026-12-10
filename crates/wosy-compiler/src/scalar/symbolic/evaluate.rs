@@ -6700,7 +6700,8 @@ impl PlaceObservations {
                 Value::OpaqueCallable(callable) if boundary.includes(&callable.origin) => (),
                 Value::OpaqueCheckedReference(reference) if boundary.includes(reference.origin()) =>
                     projected = projected.project_input_out(value)?,
-                Value::Bool(Condition::Generated(symbol)) if boundary.includes(symbol) =>
+                Value::Bool(Condition::Generated(symbol)) | Value::OpaqueRawPointer(symbol)
+                    if boundary.includes(symbol) =>
                     projected = projected.project_input_out(value)?,
                 Value::Integer(term) | Value::OrderedScalar { rank: term, .. }
                     | Value::ReflectedFloat { original_rank: term, .. }
