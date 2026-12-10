@@ -2121,18 +2121,27 @@ fn route_owner(
         }
     }
     for (endpoint, holders) in endpoints {
-        let loans = solver.candidates_at(endpoint).filter(|(loan, origin)| refers_to_route(*loan)
-            && !(endpoint == facts.completion && returned_reference.as_ref().is_some_and(|returned|
-                returned.loan == *loan && returned.origin == *origin)))
-            .collect::<Vec<_>>();
         for &(edge, _) in incoming.at(endpoint) {
-            if loans.iter().any(|&(loan, origin)| solver.reaches_via(edge, origin, loan)) {
-                return Err(PendingRoute::DependentLoan);
-            }
             actions.entry(edge).or_default().extend(holders.iter().copied().map(Effect::EndScope));
         }
     }
     let obligations = validate_anchored(input.topology, initial, policy, &[facts.completion], &actions);
+    // The end of a lexical slot is not evidence that it still owns
+    // this backing. Check later loans only on edges proven to retire it;
+    // move/access rules retain their separate proof obligations.
+    let mut examined_endpoints = BTreeMap::new();
+    for action in &obligations.release {
+        let endpoint = facts.graph.edges[action.edge].to;
+        let loans = examined_endpoints.entry(endpoint).or_insert_with(|| {
+            solver.candidates_at(endpoint).filter(|(loan, origin)| refers_to_route(*loan)
+                && !(endpoint == facts.completion && returned_reference.as_ref().is_some_and(|returned|
+                    returned.loan == *loan && returned.origin == *origin)))
+                .collect::<Vec<_>>()
+        });
+        if loans.iter().any(|&(loan, origin)| solver.reaches_via(action.edge, origin, loan)) {
+            return Err(PendingRoute::DependentLoan);
+        }
+    }
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
     let fulfilled = !obligations.handoffs.is_empty();
