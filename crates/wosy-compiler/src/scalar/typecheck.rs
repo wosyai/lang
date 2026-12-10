@@ -422,7 +422,7 @@ pub(super) fn expression_span(expression: &ScalarExpression) -> ByteSpan {
         | ScalarExpression::If { span, .. }
         | ScalarExpression::UnitIf { span, .. } => *span,
         ScalarExpression::Member { span, .. } => *span,
-        ScalarExpression::Block(block) => block.span,
+        ScalarExpression::Block(block) => block.compile_time.as_ref().map_or(block.span, |site| site.span),
     }
 }
 
