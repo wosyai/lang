@@ -28,6 +28,15 @@ pub trait ProofDomainEngine {
     fn restrict(
         &mut self, state: Self::State, condition: usize, phase: ProofReadPhase,
     ) -> Result<Vec<Self::State>, Self::Failure>;
+
+    /// A region may settle applicability on some exact successor rows
+    /// before the remainder is known. The second component must be kept
+    /// as deferred evidence, not converted to an impossible domain.
+    fn restrict_partition(
+        &mut self, state: Self::State, condition: usize, phase: ProofReadPhase,
+    ) -> Result<(Vec<Self::State>, Option<Self::Failure>), Self::Failure> {
+        self.restrict(state, condition, phase).map(|states| (states, None))
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -77,8 +86,13 @@ fn restrict_plan_with<E: ProofDomainEngine>(
         return Err(ProofDomainFailure::NotPrepared);
     }
     let mut states = if let Some(condition) = plan.applicability {
-        match engine.restrict(returned, condition, ProofReadPhase::CallEntry) {
-            Ok(states) => states,
+        match engine.restrict_partition(returned, condition, ProofReadPhase::CallEntry) {
+            Ok((states, deferred)) => {
+                if let Some(failure) = deferred {
+                    on_error(ProofDomainFailure::Engine { term: Some(condition), failure })?;
+                }
+                states
+            }
             Err(failure) => { on_error(ProofDomainFailure::Engine { term: Some(condition), failure })?; Vec::new() }
         }
     } else { vec![returned] };
@@ -91,8 +105,13 @@ fn restrict_plan_with<E: ProofDomainEngine>(
             };
             for symbolic in bound {
                 if let Some(condition) = *condition {
-                    match engine.restrict(symbolic, condition, ProofReadPhase::CallReturn) {
-                        Ok(admitted) => partition.extend(admitted),
+                    match engine.restrict_partition(symbolic, condition, ProofReadPhase::CallReturn) {
+                        Ok((admitted, deferred)) => {
+                            if let Some(failure) = deferred {
+                                on_error(ProofDomainFailure::Engine { term: Some(condition), failure })?;
+                            }
+                            partition.extend(admitted);
+                        }
                         Err(failure) => on_error(ProofDomainFailure::Engine { term: Some(condition), failure })?,
                     }
                 } else {
@@ -116,7 +135,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Probe { events: Vec<Event>, reject_entry: bool, broken_term: Option<usize>, split_binding: bool }
+    struct Probe { events: Vec<Event>, reject_entry: bool, broken_term: Option<usize>, split_binding: bool, partial_term: Option<usize> }
 
     impl ProofDomainEngine for Probe {
         type State = ();
@@ -133,6 +152,13 @@ mod tests {
             if self.reject_entry && phase == ProofReadPhase::CallEntry { Ok(vec![]) }
             else { Ok(vec![()]) }
         }
+
+        fn restrict_partition(
+            &mut self, state: (), condition: usize, phase: ProofReadPhase,
+        ) -> Result<(Vec<()>, Option<()>), ()> {
+            self.restrict(state, condition, phase).map(|rows|
+                (rows, (self.partial_term == Some(condition)).then_some(())))
+        }
     }
 
     #[test]
@@ -148,6 +174,29 @@ mod tests {
             Event::Domain(6, ProofReadPhase::CallReturn),
             Event::Domain(6, ProofReadPhase::CallReturn),
         ]);
+    }
+
+    #[test]
+    fn a_partially_observed_guard_can_supply_rows_but_cannot_close_its_domain() {
+        let plan = PreparedProofPlan {
+            applicability: Some(5), universal_domains: vec![Some(6)], conclusion: 7,
+            decreases: Vec::new(), steps: Vec::new(),
+        };
+        let mut probe = Probe { partial_term: Some(5), ..Probe::default() };
+        let mut deferred = Vec::new();
+        let observed = restrict_plan_with(&mut probe, &plan, &[ScalarType::Bool], (), |failure| {
+            deferred.push(failure);
+            Ok(())
+        });
+        assert_eq!(observed, Ok(vec![()]));
+        assert_eq!(deferred, [ProofDomainFailure::Engine { term: Some(5), failure: () }]);
+        assert_eq!(probe.events, [
+            Event::Domain(5, ProofReadPhase::CallEntry), Event::Binding(0, ScalarType::Bool),
+            Event::Domain(6, ProofReadPhase::CallReturn),
+        ]);
+        let mut full = Probe { partial_term: Some(5), ..Probe::default() };
+        assert_eq!(restrict_plan(&mut full, &plan, &[ScalarType::Bool], ()),
+            Err(ProofDomainFailure::Engine { term: Some(5), failure: () }));
     }
 
     #[test]
