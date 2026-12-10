@@ -1932,6 +1932,11 @@ fn route_owner(
         }
     }
 
+    let address_guards = facts.bindings.get(receiver).filter(|site| site.success_edge.is_some()).map(|binding| {
+        facts.allocation_address_guards.iter().filter_map(|(&edge, (slot, live))|
+            (slot == &binding.storage).then_some((edge, *live))).collect::<HashMap<_, _>>()
+    });
+    let mut birth_paths = None;
     let mut prove_reference_output = |position| -> Result<PublishedReference, PendingRoute> {
         let mut producers = facts.checked_returns.iter().filter(|&&(index, _, _)| index == position);
         let &(_, at, origin) = producers.next().ok_or(PendingRoute::Escape)?;
@@ -1986,10 +1991,13 @@ fn route_owner(
                     {
                         return Err(PendingRoute::Escape);
                     }
-                    let address_guards = facts.allocation_address_guards.iter().filter_map(|(&edge, (slot, live))|
-                        (slot == &binding.storage).then_some((edge, *live))).collect();
-                    let partition = super::ownership_origins::BirthPartition { success, failure, address_guards: &address_guards };
-                    input.solver.matches_birth_partition(at, origin, &loans, &facts.authored_null_values, &partition)
+                    let address_guards = address_guards.as_ref().ok_or(PendingRoute::Escape)?;
+                    let partition = birth_paths.get_or_insert_with(|| {
+                        input.solver.observe_birth_paths(super::ownership_origins::BirthPartition {
+                            success, failure, address_guards,
+                        })
+                    }).as_ref().map_err(|&why| PendingRoute::UnresolvedFalliblePublication { output: position, why })?;
+                    input.solver.matches_birth_partition(at, origin, &loans, &facts.authored_null_values, partition)
                         .map_err(|why| PendingRoute::UnresolvedFalliblePublication { output: position, why })?;
                 }
             }

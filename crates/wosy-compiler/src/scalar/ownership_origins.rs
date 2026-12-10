@@ -131,6 +131,7 @@ pub(super) enum BirthState { Before, Absent, Live }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BirthMismatch {
+    WrongPreparedGraph,
     ReenteredMaterialization,
     PredicateBeforeMaterialization,
     MissingPublicationPhase,
@@ -159,6 +160,12 @@ impl BirthPartition<'_> {
         }
         Ok(Some(before))
     }
+}
+
+pub(super) struct ObservedBirthPaths<'a, 'guards> {
+    graph: &'a Graph,
+    partition: BirthPartition<'guards>,
+    lanes: Vec<[bool; 3]>,
 }
 
 pub(super) struct Origins<'a> {
@@ -213,13 +220,11 @@ impl<'a> Origins<'a> {
         true
     }
 
-    /// Require the output to contain only the selected loans on a live
-    /// path and an explicitly authored null on an absent path. A join
-    /// cannot justify either half by combining independent witnesses.
-    pub(super) fn matches_birth_partition(
-        &self, point: Point, origin: Origin, allowed: &HashSet<Loan>,
-        explicit_null: &HashSet<(Point, Origin)>, partition: &BirthPartition<'_>,
-    ) -> Result<(), BirthMismatch> {
+    /// Classify materialization once for every publication of this
+    /// allocation; distinct output lanes do not rediscover the CFG.
+    pub(super) fn observe_birth_paths<'guards>(
+        &self, partition: BirthPartition<'guards>,
+    ) -> Result<ObservedBirthPaths<'a, 'guards>, BirthMismatch> {
         use BirthState::*;
         let mut lanes = vec![[false; 3]; self.graph.points];
         lanes[self.graph.entry.0][Before as usize] = true;
@@ -235,6 +240,18 @@ impl<'a> Origins<'a> {
             }
         }
 
+        Ok(ObservedBirthPaths { graph: self.graph, partition, lanes })
+    }
+
+    /// Demand only the selected loans on a live path and an
+    /// explicitly authored null on an absent path, in the same frame.
+    pub(super) fn matches_birth_partition(
+        &self, point: Point, origin: Origin, allowed: &HashSet<Loan>,
+        explicit_null: &HashSet<(Point, Origin)>, paths: &ObservedBirthPaths<'_, '_>,
+    ) -> Result<(), BirthMismatch> {
+        use BirthState::*;
+        if !std::ptr::eq(self.graph, paths.graph) { return Err(BirthMismatch::WrongPreparedGraph); }
+        let ObservedBirthPaths { partition, lanes, .. } = paths;
         let [before, absent, live] = lanes[point.0];
         if before || !absent || !live { return Err(BirthMismatch::MissingPublicationPhase); }
         if allowed.is_empty() { return Err(BirthMismatch::NoLocalGrant); }
@@ -723,13 +740,13 @@ mod tests {
             impossible: std::sync::Arc::default(), uses: vec![(Point(4), result)] };
         let solver = Origins::new(&graph);
         let guards = HashMap::from([(2, true), (3, false)]);
-        let partition = BirthPartition { success: 0, failure: 1, address_guards: &guards };
+        let partition = solver.observe_birth_paths(BirthPartition { success: 0, failure: 1, address_guards: &guards }).unwrap();
         let null = HashSet::from([(Point(3), result)]);
         assert_eq!(solver.matches_birth_partition(Point(4), result, &allowed, &null, &partition), Ok(()));
         assert_eq!(solver.matches_birth_partition(Point(4), result, &allowed, &HashSet::new(), &partition),
             Err(BirthMismatch::NotAuthoredNull));
         let unknown = HashMap::new();
-        let unguarded = BirthPartition { address_guards: &unknown, ..partition };
+        let unguarded = solver.observe_birth_paths(BirthPartition { address_guards: &unknown, success: 0, failure: 1 }).unwrap();
         assert!(solver.matches_birth_partition(Point(4), result, &allowed, &null, &unguarded).is_err());
     }
 
