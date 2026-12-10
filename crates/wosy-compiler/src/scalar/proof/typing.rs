@@ -1012,11 +1012,19 @@ impl Checker<'_> {
         let exact = |left: &ScalarType, right: &ScalarType|
             super::super::scalar_type_equal_with_array_widening(left, right, false);
         let expected: Vec<_> = (0..abi.arity).map(|position| {
-            // A realized ABI is contextual only when it describes every
-            // member of a closed family, not merely every one used so far.
-            if !abi.generic.is_empty() { return None; }
-            let first = abi.prepared.first()?.get(position)?;
-            abi.prepared.iter().all(|signature| signature.get(position).is_some_and(|ty| exact(ty, first)))
+            // A generic family can still have an invariant positional
+            // type, such as the U8 measure in fn<T>(T, U8, Bool). Consult
+            // every declaration, not whichever specialization happened
+            // to run. The ordinary ABI matcher identifies type binders.
+            let mut candidates = abi.prepared.iter().map(|inputs| inputs.get(position))
+                .chain(abi.generic.iter().map(|(binders, inputs)| {
+                    let input = inputs.get(position)?;
+                    let mut used = BTreeMap::new();
+                    (super::super::infer_overload_substitutions(input, input, binders, &mut used)
+                        && used.is_empty()).then_some(input)
+                }));
+            let first = candidates.next()??;
+            candidates.all(|candidate| candidate.is_some_and(|ty| exact(ty, first)))
                 .then(|| first.clone())
         }).collect();
         let mut arguments = Vec::with_capacity(abi.arity);

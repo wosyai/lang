@@ -703,6 +703,25 @@ ensures (if (true) { u16 saved = out; exists (u16 i where i == saved) { i == sav
     }
 
     #[test]
+    fn a_generic_proof_citation_uses_a_type_invariant_parameter_as_literal_context() {
+        const SOURCE: &str = r#"%%start
+generic T;
+u8(T, u8, bool) count = fn(value, level, flag) { value; level; flag; 7 };
+proof measure for count(input, level, flag) -> (out)
+ensures (out == 7) decreases (level) {
+    if (level > 0) { core.use(measure(input, 0, flag)); }
+}
+u8 result = count<u16>(12, 1, true);
+%%end"#;
+        let prepared = prepare_text(SOURCE).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let [binding] = prepared.proof_plans(0) else { panic!("expected the ordinary U16 proof instance"); };
+        let [citation] = binding.uses.as_slice() else { panic!("expected the authored recursive citation"); };
+        assert_eq!(binding.terms[citation.arguments[1]].ty, ScalarType::U8);
+        let out_of_range = SOURCE.replace("measure(input, 0, flag)", "measure(input, 256, flag)");
+        assert!(prepare_text(&out_of_range).is_err(), "a contextual U8 literal must fit the exact ABI");
+    }
+
+    #[test]
     fn a_logical_citation_can_infer_a_concrete_generic_instance_without_an_ordinary_call() {
         use crate::{SemanticLookup, SemanticPrimitive, SemanticType};
         let prepared = prepare_text(r#"%%start
