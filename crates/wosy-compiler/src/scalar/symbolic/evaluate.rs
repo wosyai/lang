@@ -585,6 +585,11 @@ impl DependentLayout {
         }
     }
 
+    pub(super) fn wrapping_difference(&self, other: &Self) -> Option<u64> {
+        self.shares_observation(other)
+            .then(|| self.wrapping_offset.wrapping_sub(other.wrapping_offset))
+    }
+
     /// The ABI query returns U64; an unshifted actual alignment is nonzero. These
     /// are universal decision bounds, never a chosen or published layout.
     pub(super) fn comparison_bounds(&self) -> super::IntegerBounds {

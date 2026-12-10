@@ -3114,6 +3114,7 @@ fn parametric_caller_and_callee_observe_the_same_layout_without_guessing_its_siz
             core.align_of<T>() > 0 && core.align_of<T[5]>() == core.align_of<T>()
                 && core.size_of<T[1]>() == same && core.size_of<T>() == same
                 && advanced != observed && cancelled == observed
+                && core.sub_wrapping<u64>(advanced, observed) == 3
                 && advanced == core.add_wrapping<u64>(2, core.add_wrapping<u64>(observed, 1))
                 && core.sub_wrapping<u64>(observed, same) == 0
         };

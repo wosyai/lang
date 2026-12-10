@@ -152,14 +152,18 @@ impl PureOp {
             (AddChecked(ty) | SubChecked(ty) | AddWrapping(ty) | SubWrapping(ty), [left, right]) => {
                 let subtract = matches!(self, SubChecked(_) | SubWrapping(_));
                 let wraps = matches!(self, AddWrapping(_) | SubWrapping(_));
-                // These identities hold in every layout of the exact
-                // formal and retain the descriptor when its size is unknown.
-                if subtract && matches!((left, right),
-                    (Value::DependentLayout(a), Value::DependentLayout(b)) if a == b)
-                {
-                    return one(Value::Integer(Term::constant(0)));
-                }
                 let is_layout_u64 = || ty.low() == &BigInt::ZERO && ty.high() == &BigInt::from(u64::MAX);
+                // Layout atoms cancel only when they observe the same
+                // formal type and target in this live execution scope.
+                if subtract && is_layout_u64() {
+                    if let (Value::DependentLayout(left), Value::DependentLayout(right)) = (left, right) {
+                        let delta = if wraps { left.wrapping_difference(right) }
+                            else { (left == right).then_some(0) };
+                        if let Some(delta) = delta {
+                            return one(Value::Integer(Term::constant(delta)));
+                        }
+                    }
+                }
                 if matches!(left, Value::DependentLayout(_)) && is_layout_u64()
                     && exact_integer_value(path, right) == Some(BigInt::ZERO)
                 {
