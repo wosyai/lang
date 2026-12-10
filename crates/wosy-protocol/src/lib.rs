@@ -72,6 +72,9 @@ pub struct CstDelta {
 pub struct WorkspaceRevision {
     /// Revision event is not the hash of file bytes; A→B→A are three events.
     pub event: Identity,
+    /// Immediate local observation, including syntax rejected before a daemon
+    /// request. It may differ from the last usable daemon base revision.
+    pub previous_observation: Option<Identity>,
     pub executable_inputs: Identity,
     pub git: Option<GitSource>,
     pub project_config: Identity,

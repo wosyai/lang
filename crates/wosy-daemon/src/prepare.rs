@@ -411,6 +411,12 @@ mod tests {
         assert_eq!((same_inputs.files_rederived, same_inputs.files_reused), (0, 2));
         assert!(!same_inputs.typed_is_resident());
         assert_eq!(same_inputs.occurrence_context, warm.occurrence_context);
+        let PreparationResponse::Prepared(after_gap) = prepare_revision(&store, scope(5), PreparationRequest {
+            base: Some(same_inputs.snapshot.wire()), revision: revision(5), deltas: vec![],
+        }, plan(&[("a.w", &a), ("b.w", &edited)], package)).await.unwrap() else { panic!("retained CST was not accepted after an observation without a CST"); };
+        assert_eq!((after_gap.files_rederived, after_gap.files_reused), (0, 2));
+        assert!(!after_gap.typed_is_resident());
+        assert_ne!(after_gap.occurrence_context, same_inputs.occurrence_context);
         store.close().await.unwrap();
     }
 }

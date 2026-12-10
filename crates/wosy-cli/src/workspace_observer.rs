@@ -220,5 +220,19 @@ mod tests {
         assert_eq!((second.parsed, second.reused), (0, 1));
         assert_eq!(second.request.local.event_id(), first.request.local.event_id());
         assert_eq!(second.request.source.deltas, first.request.source.deltas);
+        let mut invalid = file();
+        invalid.text = "%%start\n: : :\n%%end".into();
+        assert!(matches!(observe_base_sources(
+            &mut state, &cst, "fixture", inputs(), Projection::Build, [invalid],
+        ), Err(ObservationError::Parse { .. })));
+        let invalid_event = state.current("fixture").unwrap().unwrap().event_id();
+        assert_ne!(invalid_event, first.request.local.event_id());
+
+        let restored = observe_base_sources(
+            &mut state, &cst, "fixture", inputs(), Projection::Build, [file()],
+        ).unwrap();
+        assert_ne!(restored.request.wire.event, first.request.wire.event);
+        assert_eq!(restored.request.wire.previous_observation, Some(Identity(invalid_event)));
+        assert_eq!(restored.request.local.roots.executable, first.request.local.roots.executable);
     }
 }

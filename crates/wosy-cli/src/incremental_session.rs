@@ -63,6 +63,7 @@ where
 {
     let RequestedRevision { wire, local, source, projection } = request;
     if wire.event != Identity(local.event_id())
+        || wire.previous_observation != local.previous_observation().map(Identity)
         || source.base != local.delta_base.map(Identity)
         || wire.executable_inputs != Identity(local.roots.input)
     {
