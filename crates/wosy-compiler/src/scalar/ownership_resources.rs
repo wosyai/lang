@@ -851,6 +851,14 @@ pub(super) struct FieldPlacement {
     pub(super) materialization: usize,
 }
 
+/// Selected publication of the actual local instance, with a declared
+/// result slot through which the caller can discharge the region.
+pub(super) struct RegionPublication {
+    pub(super) taken: Point,
+    pub(super) owner_output: usize,
+    pub(super) returned_checked: BTreeMap<usize, BTreeSet<super::ownership_origins::Loan>>,
+}
+
 pub(super) struct LocalRegionPlacements<'a> {
     pub(super) acquisitions: &'a [usize],
     pub(super) members: &'a [Placement],
@@ -869,6 +877,7 @@ pub(super) fn local_region_lifetime(
     instance: AllocatorVersion,
     inventory: &RegionInventory,
     placements: LocalRegionPlacements<'_>,
+    publication: Option<&RegionPublication>,
 ) -> Result<LocalRegionRoute, PendingRoute> {
     let LocalRegionPlacements { acquisitions, members, fields, value_only } = placements;
     let region = inventory.demands.get(&instance).ok_or(PendingRoute::UnknownHolder)?;
@@ -888,6 +897,11 @@ pub(super) fn local_region_lifetime(
     }
     let topology = Topology::prepared(&facts.graph);
     let reachable = topology.reachable_points();
+    if publication.is_some_and(|publish| topology.reachable_avoiding(
+        facts.graph.entry, facts.completion, &[publish.taken]))
+    {
+        return Err(PendingRoute::Escape);
+    }
     if !inventory.unknown_members.is_empty() {
         return Err(PendingRoute::UnresolvedRelease);
     }
@@ -958,7 +972,9 @@ pub(super) fn local_region_lifetime(
         || observed.call_ports.projected_arguments.iter().flat_map(|(_, ports)| ports).copied().any(member_loan)
         || observed.captured_call_values.iter().flat_map(|row| &row.possible_loans).copied().any(member_loan)
         || observed.captured_publications.iter().flat_map(|row| &row.possible_loans).copied().any(member_loan)
-        || observed.returns.values().flatten().copied().any(member_loan)
+        || observed.returns.iter().any(|(output, loans)| loans.iter().copied().any(|loan|
+            member_loan(loan) && !publication.is_some_and(|publish|
+                publish.returned_checked.get(output).is_some_and(|allowed| allowed.contains(&loan)))))
         || observed.call_ports.projected_outputs.iter().flat_map(|(_, ports)| ports).copied().any(member_loan)
         || observed.environment_cells.iter().any(|cell| cell.cell.owner == facts.root
             && concrete.contains_key(&cell.cell.storage))
@@ -1024,12 +1040,15 @@ pub(super) fn local_region_lifetime(
         overlay.entry(edge).or_default().push(RegionTransition::Discharge(holder));
     }
     for (edge, row) in facts.graph.edges.iter().enumerate() {
+        if publication.is_some() && row.to == facts.completion {
+            overlay.entry(edge).or_default().push(RegionTransition::Publish(holder));
+        }
         if row.to == scope_end {
             overlay.entry(edge).or_default().push(RegionTransition::EndOwner(holder));
         }
     }
     let endpoints = std::iter::once(facts.completion).chain(facts.terminal).collect::<Vec<_>>();
-    let obligations = region_obligations(&topology, false, State::Unmaterialized, &endpoints, &overlay);
+    let obligations = region_obligations(&topology, publication.is_some(), State::Unmaterialized, &endpoints, &overlay);
     Ok(LocalRegionRoute { obligations, discharges })
 }
 

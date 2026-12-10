@@ -899,6 +899,42 @@ pub(super) struct AnchoredRegionProof {
     pub(super) acquired: Vec<SemanticFlowEdge>,
     pub(super) members: Vec<(ResourcePort, SemanticFlowEdge)>,
     pub(super) authored_discharges: Vec<SemanticFlowEdge>,
+    pub(super) published_owner: Option<(usize, Vec<SemanticFlowEdge>)>,
+}
+
+/// Choose only an actual whole allocator returned by this body. A
+/// hidden owner token, copied descriptor, or selected indirect escape
+/// uses another proof; this function cannot invent an owner result.
+pub(super) fn select_local_region_publication(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+    moved: &[OwnerTransfer],
+    inventory: &RegionInventory,
+    version: AllocatorVersion,
+) -> Result<ownership_resources::RegionPublication, OpenReleaseSchedule> {
+    let region = inventory.demands.get(&version)
+        .filter(|region| region.without_individual_release)
+        .ok_or(OpenReleaseSchedule::Route(PendingRoute::Escape))?;
+    let owner = local.resource_ports().bindings.get(version.binding).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    let mut publications = moved.iter().filter_map(|row| match row.to {
+        TransferPort::Return { position } if row.from == *owner && row.projection.is_none() =>
+            Some((row.taken_at, position)),
+        _ => None,
+    });
+    let (taken, owner_output) = publications.next().ok_or(OpenReleaseSchedule::Route(PendingRoute::Escape))?;
+    if publications.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
+    let taken = *local.points.get(&taken).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    let storage = region.members.iter().filter_map(|subject| match subject {
+        RegionSubject::Binding(index) => local.bindings.get(*index).map(|row| &row.storage),
+        _ => None,
+    }).collect::<std::collections::HashSet<_>>();
+    let returned_checked = observed.returns.iter().map(|(&output, loans)| {
+        let retained = loans.iter().copied().filter(|loan| local.sites.get(loan.0)
+            .is_some_and(|site| matches!(&site.place.root, PlaceRoot::Storage(place) if storage.contains(place))))
+            .collect::<BTreeSet<_>>();
+        (output, retained)
+    }).filter(|(_, loans)| !loans.is_empty()).collect();
+    Ok(ownership_resources::RegionPublication { taken, owner_output, returned_checked })
 }
 
 pub(super) fn local_region_proof(
@@ -910,11 +946,12 @@ pub(super) fn local_region_proof(
     members: &[Placement],
     fields: &[ownership_resources::FieldPlacement],
     scalar_placements: &[ScalarPlacement],
+    published: Option<&ownership_resources::RegionPublication>,
 ) -> Result<AnchoredRegionProof, OpenReleaseSchedule> {
     let route = ownership_resources::local_region_lifetime(
         local, observed, instance, inventory, ownership_resources::LocalRegionPlacements {
             acquisitions, members, fields, value_only: scalar_placements,
-        }).map_err(OpenReleaseSchedule::Route)?;
+        }, published).map_err(OpenReleaseSchedule::Route)?;
     require_no_violations(local, &route.obligations)?;
     let ports = local.resource_ports();
     let owner = ports.bindings.get(instance.binding).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
@@ -928,7 +965,15 @@ pub(super) fn local_region_proof(
         members.push((member.clone(), edge_anchor(local, field.materialization)?));
     }
     let authored_discharges = route.discharges.into_iter().map(|edge| edge_anchor(local, edge)).collect::<Result<_, _>>()?;
-    Ok(AnchoredRegionProof { owner, acquired, members, authored_discharges })
+    let published_owner = if let Some(publication) = published {
+        if route.obligations.handoffs.is_empty() || !route.obligations.conditional_handoffs.is_empty() {
+            return Err(OpenReleaseSchedule::NoBranchPartition);
+        }
+        let edges = route.obligations.handoffs.iter().map(|row| edge_anchor(local, row.edge))
+            .collect::<Result<Vec<_>, _>>()?;
+        Some((publication.owner_output, edges))
+    } else { None };
+    Ok(AnchoredRegionProof { owner, acquired, members, authored_discharges, published_owner })
 }
 
 fn require_no_violations(
