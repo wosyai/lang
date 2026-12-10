@@ -56,10 +56,32 @@ pub struct CasStore {
 pub struct UploadedBlob<'a> {
     cas: &'a CasStore,
     id: BlobId,
+    total_bytes: u64,
 }
 
 impl UploadedBlob<'_> {
     pub fn id(&self) -> BlobId { self.id }
+    pub fn total_bytes(&self) -> u64 { self.total_bytes }
+}
+
+struct DigestWriter<'a> {
+    output: &'a mut File,
+    hash: blake3::Hasher,
+    total: u64,
+    maximum: u64,
+}
+impl Write for DigestWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        if self.total.checked_add(count).is_none_or(|next| next > self.maximum) {
+            return Err(io::Error::other("generated object exceeds the selected CAS byte budget"));
+        }
+        let written = self.output.write(bytes)?;
+        self.hash.update(&bytes[..written]);
+        self.total += written as u64;
+        Ok(written)
+    }
+    fn flush(&mut self) -> io::Result<()> { self.output.flush() }
 }
 
 impl Drop for UploadedBlob<'_> {
@@ -111,21 +133,26 @@ impl CasStore {
     /// Stage privately in the destination directory, then install atomically
     /// without replacing an equal, already published blob.
     pub fn import(&self, mut source: impl Read) -> Result<UploadedBlob<'_>, Error> {
+        self.import_generated(u64::MAX, |destination| io::copy(&mut source, destination).map(|_| ()))
+    }
+
+    /// Write canonical compiler output directly into staging, without
+    /// building a second complete in-memory representation for hashing.
+    pub fn import_generated(
+        &self, maximum_bytes: u64, generate: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<UploadedBlob<'_>, Error> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let seq = SERIAL.fetch_add(1, Ordering::Relaxed);
         let temp = self.directory.join(format!(".incoming-{}-{seq}", std::process::id()));
         let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
         let result = (|| -> io::Result<UploadedBlob<'_>> {
-            let mut hash = blake3::Hasher::new();
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                let count = source.read(&mut buf)?;
-                if count == 0 { break; }
-                hash.update(&buf[..count]);
-                file.write_all(&buf[..count])?;
-            }
-            file.flush()?;
-            let id = BlobId(*hash.finalize().as_bytes());
+            let mut output = DigestWriter {
+                output: &mut file, hash: blake3::Hasher::new(), total: 0, maximum: maximum_bytes,
+            };
+            generate(&mut output)?;
+            output.flush()?;
+            let id = BlobId(*output.hash.finalize().as_bytes());
+            let total_bytes = output.total;
             let mut uploads = self.uploads.lock().map_err(|_| io::Error::other("CAS retention lock poisoned"))?;
             match fs::hard_link(&temp, self.path(id)) {
                 Ok(()) => {}
@@ -133,7 +160,7 @@ impl CasStore {
                 Err(err) => return Err(err),
             }
             *uploads.entry(id).or_default() += 1;
-            Ok(UploadedBlob { cas: self, id })
+            Ok(UploadedBlob { cas: self, id, total_bytes })
         })();
         drop(file);
         let removed = fs::remove_file(&temp);
