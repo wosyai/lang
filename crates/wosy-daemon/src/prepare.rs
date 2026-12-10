@@ -2,9 +2,9 @@
 //! lowered, validated CST structures, not AST or semantic facts.
 use crate::graph::{Edge, EdgeKind, Error, KnownFile, Node, NodeKind};
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::{borrow::Cow, collections::BTreeMap, sync::OnceLock};
 use wosy_compiler::{
-    derive_scalar_declarations_reusing_items, prepare_scalar_project, PreparedScalarProject,
+    derive_scalar_declarations_reusing_items, prepare_scalar_project, relocate_scalar_item, PreparedScalarProject,
     ScalarNamespaceBinding, ScalarPreparationInputs, ScalarProjectPreparationRejection,
     ScalarSourceDeclarations,
 };
@@ -15,6 +15,8 @@ struct FileAst {
     producer: [u8; 32],
     source: SourceIdentity,
     fragments: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    item_offsets: BTreeMap<u32, u32>,
 }
 
 /// The actual compiler AST plus separate typed nodes not already retained.
@@ -35,6 +37,8 @@ impl LoweredFile {
 #[derive(Serialize, Deserialize)]
 struct StoredFragment<'a> {
     item: Option<[u8; 32]>,
+    #[serde(default)]
+    relative: bool,
     value: wosy_compiler::ScalarSourceFragment<'a>,
 }
 
@@ -42,9 +46,21 @@ fn reassemble(header: FileAst, fragments: &[Node]) -> Result<ScalarSourceDeclara
     if fragments.len() != header.fragments as usize {
         return Err(Error::Invalid("retained AST has an incomplete fragment set"));
     }
-    let fragments = fragments.iter().map(|node| {
-        serde_json::from_slice::<StoredFragment<'static>>(node.data()).map(|stored| stored.value)
-    }).collect::<Result<Vec<_>, _>>()?;
+    if header.item_offsets.keys().any(|&slot| slot >= header.fragments) {
+        return Err(Error::Invalid("AST item lies outside the selected file placement table"));
+    }
+    let fragments = fragments.iter().enumerate().map(|(slot, node)| {
+        let stored: StoredFragment<'static> = serde_json::from_slice(node.data())?;
+        let offset = header.item_offsets.get(&(slot as u32)).copied();
+        match (stored.relative, offset, stored.value) {
+            (false, None, value) => Ok(value),
+            (true, Some(offset), wosy_compiler::ScalarSourceFragment::Item(value)) =>
+                relocate_scalar_item(value.into_owned(), 0, offset)
+                    .map(|value| wosy_compiler::ScalarSourceFragment::Item(Cow::Owned(value)))
+                    .ok_or(Error::Invalid("relative AST item cannot be placed in its selected source")),
+            _ => Err(Error::Invalid("AST item coordinate mode does not match its selected placement")),
+        }
+    }).collect::<Result<Vec<_>, Error>>()?;
     Ok(ScalarSourceDeclarations::from_fragments(header.source, fragments))
 }
 
@@ -66,16 +82,13 @@ fn retained_file(
 }
 
 fn item_stamp(source: &SourceIdentity, producer: [u8; 32], syntax: &wosy_syntax::CstNode) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new_derive_key("Wosy untyped AST item syntax and positions v1");
+    let mut hash = blake3::Hasher::new_derive_key("Wosy untyped AST item syntax v2");
     hash.update(&producer);
     let sized = |hash: &mut blake3::Hasher, text: &str| {
         hash.update(&(text.len() as u64).to_be_bytes());
         hash.update(text.as_bytes());
     };
     for part in [&source.project, &source.package, &source.path] { sized(&mut hash, part); }
-    let span = wosy_syntax::byte_span(syntax);
-    hash.update(&span.start.to_be_bytes());
-    hash.update(&span.end.to_be_bytes());
     wosy_syntax::visit_structure(syntax, |event| match event {
         wosy_syntax::Structure::Enter(kind) => {
             hash.update(&[0]);
@@ -99,43 +112,64 @@ pub fn derive_file(
     let mut index_failure = None;
     let ast = derive_scalar_declarations_reusing_items(&executable, |syntax, derive| {
         let stamp = item_stamp(&source, producer, syntax);
+        let offset = wosy_syntax::byte_span(syntax).start;
         let reusable = (|| -> Result<_, Error> {
             let Some((id, node)) = selected.ast_item(&stamp)? else { return Ok(None); };
             let stored: StoredFragment<'static> = serde_json::from_slice(node.data())?;
             let wosy_compiler::ScalarSourceFragment::Item(value) = stored.value else {
                 return Err(Error::Invalid("AST item index points to a different fragment kind"));
             };
-            if node.id()? != id { return Err(Error::Invalid("AST index returned mismatched node identity")); }
-            Ok(Some((node, value.into_owned())))
+            if node.id()? != id || !stored.relative {
+                return Err(Error::Invalid("AST index returned mismatched item or coordinate format"));
+            }
+            let value = relocate_scalar_item(value.into_owned(), 0, offset)
+                .ok_or(Error::Invalid("cached AST item cannot occupy its current syntax position"))?;
+            Ok(Some((node, value)))
         })();
         match reusable {
-            Ok(Some((node, value))) => { items.push((stamp, Some(node))); value }
-            Ok(None) => { items.push((stamp, None)); derive(syntax) }
-            Err(error) => { index_failure.get_or_insert(error); items.push((stamp, None)); derive(syntax) }
+            Ok(Some((node, value))) => { items.push((stamp, offset, Some(node))); value }
+            Ok(None) => { items.push((stamp, offset, None)); derive(syntax) }
+            Err(error) => { index_failure.get_or_insert(error); items.push((stamp, offset, None)); derive(syntax) }
         }
     });
     if let Some(error) = index_failure { return Err(error); }
-    let changed_items_reused = items.iter().filter(|(_, candidate)| candidate.is_some()).count();
+    let changed_items_reused = items.iter().filter(|(_, _, candidate)| candidate.is_some()).count();
     let changed_items_derived = items.len() - changed_items_reused;
     let mut items = items.into_iter();
     let mut additions = Vec::new();
     let mut edges = vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: file.executable_file() }];
+    let mut item_offsets = BTreeMap::new();
     for (slot, value) in ast.fragments().enumerate() {
-        let (stamp, previous) = if matches!(value, wosy_compiler::ScalarSourceFragment::Item(_)) {
-            let (stamp, previous) = items.next().ok_or(Error::Invalid("missing syntax anchor for AST item"))?;
-            (Some(stamp), previous)
-        } else { (None, None) };
-        let node = if let Some(node) = previous { node } else {
-            Node::new(NodeKind::AstFragment, serde_json::to_vec(&StoredFragment { item: stamp, value })?, Vec::new())?
+        let slot = u32::try_from(slot).map_err(|_| Error::Invalid("compiler AST fragment index overflow"))?;
+        let node = if let wosy_compiler::ScalarSourceFragment::Item(item) = &value {
+            let (stamp, offset, previous) = items.next().ok_or(Error::Invalid("missing syntax anchor for AST item"))?;
+            if let Some(node) = previous {
+                item_offsets.insert(slot, offset);
+                node
+            } else if let Some(relative) = relocate_scalar_item(item.as_ref().clone(), offset, 0) {
+                item_offsets.insert(slot, offset);
+                Node::new(NodeKind::AstFragment, serde_json::to_vec(&StoredFragment {
+                    item: Some(stamp), relative: true, value: wosy_compiler::ScalarSourceFragment::Item(Cow::Owned(relative)),
+                })?, Vec::new())?
+            } else {
+                // Only cache origin-independent AST. An unrelocatable
+                // diagnostic/synthetic item keeps its exact original position.
+                Node::new(NodeKind::AstFragment, serde_json::to_vec(&StoredFragment {
+                    item: None, relative: false, value,
+                })?, Vec::new())?
+            }
+        } else {
+            Node::new(NodeKind::AstFragment, serde_json::to_vec(&StoredFragment {
+                item: None, relative: false, value,
+            })?, Vec::new())?
         };
         let id = node.id()?;
         additions.push(node);
-        edges.push(Edge { kind: EdgeKind::Contains,
-            slot: u32::try_from(slot).map_err(|_| Error::Invalid("compiler AST fragment index overflow"))?, to: id });
+        edges.push(Edge { kind: EdgeKind::Contains, slot, to: id });
     }
     if items.next().is_some() { return Err(Error::Invalid("unused syntax anchor for AST item")); }
     let fragments = u32::try_from(edges.len() - 1).map_err(|_| Error::Invalid("compiler AST fragment index overflow"))?;
-    let graph = Node::new(NodeKind::Ast, serde_json::to_vec(&FileAst { producer, source, fragments })?, edges)?;
+    let graph = Node::new(NodeKind::Ast, serde_json::to_vec(&FileAst { producer, source, fragments, item_offsets })?, edges)?;
     Ok(LoweredFile { value: graph, ast, additions, changed_items_derived, changed_items_reused, reused: false })
 }
 
