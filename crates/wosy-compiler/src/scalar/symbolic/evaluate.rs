@@ -2827,8 +2827,16 @@ impl PreparedExecution<'_> {
                 let selected_access = self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some();
                 let checked_at = match point {
                     Point::Leave(Node::Place(occurrence)) | Point::Execute(Node::Place(occurrence)) => Some(occurrence),
-                    Point::Leave(Node::Expression(occurrence)) if selected_access
-                        && self.is_checked_value_field_index(root, occurrence) => Some(occurrence),
+                    Point::Leave(Node::Expression(occurrence)) if selected_access =>
+                        match self.is_checked_value_field_index(root, occurrence) {
+                            Some(true) => Some(occurrence),
+                            Some(false) => None,
+                            None => {
+                                result.pending.push(PendingExecution { root: root.clone(),
+                                    trace: state.trace, point, path: state.path });
+                                break 'step;
+                            }
+                        },
                     _ => None,
                 };
                 if let Some(occurrence) = checked_at {
@@ -4860,9 +4868,11 @@ impl PreparedExecution<'_> {
                         }
                     }
                     Point::Leave(Node::Expression(occurrence)) | Point::Execute(Node::Place(occurrence))
-                        if (self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some())
-                            && (matches!(point, Point::Execute(_)) || self.is_checked_value_field_index(&root, occurrence)) =>
+                        if self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some() =>
                     {
+                        if matches!(point, Point::Leave(_)) && !self.is_checked_value_field_index(&root, occurrence)? {
+                            continue;
+                        }
                         match self.checked_access_site(&root, occurrence, arguments) {
                             SemanticLookup::Found(access) => {
                                 let SemanticLookup::Found(policy) = self.effective_checked_access_policy() else { return None; };
@@ -5307,7 +5317,7 @@ impl PreparedExecution<'_> {
                     | CoreOperationId::FloatFloor | CoreOperationId::FloatCeil | CoreOperationId::FloatRoundNearest)));
         match point {
             Point::Leave(Node::Expression(occurrence)) if (self.requires_checked_access_policy
-                || self.prepared.checked_access_policy().is_some()) && self.is_checked_value_field_index(root, occurrence) => false,
+                || self.prepared.checked_access_policy().is_some()) && self.is_checked_value_field_index(root, occurrence) != Some(false) => false,
             Point::Leave(Node::Place(occurrence)) if self.requires_checked_access_policy
                 || self.prepared.checked_access_policy().is_some() =>
             {

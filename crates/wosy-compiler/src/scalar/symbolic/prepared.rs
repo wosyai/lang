@@ -119,15 +119,15 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
-    pub(super) fn is_checked_value_field_index(&mut self, root: &SemanticExecutionAddress, ordinal: usize) -> bool {
+    pub(super) fn is_checked_value_field_index(&mut self, root: &SemanticExecutionAddress, ordinal: usize) -> Option<bool> {
         if let Some(indices) = self.checked_value_field_indices.get(root) {
-            return indices.binary_search(&ordinal).is_ok();
+            return Some(indices.binary_search(&ordinal).is_ok());
         }
         let SemanticLookup::Found(SemanticFact::CheckedValueFieldIndices(indices)) =
-            self.reads.read(SemanticQuery::CheckedValueFieldIndices(root.clone())) else { return false; };
+            self.reads.read(SemanticQuery::CheckedValueFieldIndices(root.clone())) else { return None; };
         let selected = indices.binary_search(&ordinal).is_ok();
         self.checked_value_field_indices.insert(root.clone(), indices.into());
-        selected
+        Some(selected)
     }
 
     pub(super) fn checked_access_site(&mut self, root: &SemanticExecutionAddress, occurrence: usize,
