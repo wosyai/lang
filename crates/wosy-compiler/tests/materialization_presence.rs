@@ -36,3 +36,25 @@ unit(u64) inspect_array = fn(count) {
         assert!(!llvm.contains("generated_live_extent"));
     }
 }
+
+#[test]
+fn emitted_regions_use_the_same_receiving_paths_for_local_and_startup_bindings() {
+    let fixtures = [
+        include_str!("../../../tests/fixtures/build/generic_call_reservations/region-borrowed-startup.w"),
+        include_str!("../../../tests/fixtures/build/generic_call_reservations/free-all-region-field-return.w"),
+    ];
+    for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        for code in fixtures {
+            let source = SourceIdentity::new("fixture".into(), "app".into(), "app.w".into(), "r1".into());
+            let parsed = parse_source(source.clone(), code.into(), &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let prepared = prepare_scalar_project(
+                vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+                vec![source], ScalarPreparationInputs { target_layout: layout },
+            ).unwrap_or_else(|err| panic!("{:?}", err.diagnostics));
+            let build = analyze_scalar_build(&prepared);
+            assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
+            emit_scalar_build_project_llvm_text(&build).expect("compile the ordinary allocator handoff");
+        }
+    }
+}
