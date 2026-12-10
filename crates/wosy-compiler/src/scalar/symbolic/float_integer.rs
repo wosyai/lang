@@ -1,0 +1,118 @@
+//! Truncation to a typed integer over a finite float rank or an exact
+//! rounded integer image. The resulting value keeps its original input axis.
+
+use super::{Condition, FiniteOrder, IntegerBounds, IntegerType, PathCondition, Relation, Term, Value};
+use super::scalar_order::{compare_monotone_cuts, first_monotone_cut, monotone_comparison, reverse_relation};
+use num_bigint::BigInt;
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+enum Source {
+    Ranked { order: FiniteOrder, rank: Arc<Value> },
+    Rounded(super::RoundedIntegerFloat),
+}
+
+#[derive(Clone, Debug)]
+pub struct FloatIntegerProjection { source: Source }
+
+impl FloatIntegerProjection {
+    pub(super) fn new(path: &PathCondition, value: &Value, target: &IntegerType) -> Option<Self> {
+        let source = match value {
+            Value::RoundedIntegerFloat(image) => Source::Rounded(image.clone()),
+            _ => {
+                let (order, rank) = FiniteOrder::rank_expression(value)?;
+                if order == FiniteOrder::Char { return None; }
+                Source::Ranked { order, rank: Arc::new(rank) }
+            }
+        };
+        let image = Self { source };
+        let bounds = image.bounds(path)?;
+        (&bounds.low? >= target.low() && &bounds.high? <= target.high()).then_some(image)
+    }
+
+    pub(super) fn ranked(&self) -> Option<(FiniteOrder, &Value)> {
+        match &self.source { Source::Ranked { order, rank } => Some((*order, rank)), _ => None }
+    }
+
+    pub(super) fn rounded(&self) -> Option<&super::RoundedIntegerFloat> {
+        match &self.source { Source::Rounded(image) => Some(image), _ => None }
+    }
+
+    fn coordinate(&self) -> &Value {
+        match &self.source { Source::Ranked { rank, .. } => rank, Source::Rounded(image) => image.integer() }
+    }
+
+    fn same_map(&self, other: &Self) -> bool {
+        match (&self.source, &other.source) {
+            (Source::Ranked { order: a, .. }, Source::Ranked { order: b, .. }) => a == b,
+            (Source::Rounded(a), Source::Rounded(b)) => a.same_rounding(b),
+            _ => false,
+        }
+    }
+
+    fn at(&self, input: &BigInt) -> Option<BigInt> {
+        let value = match &self.source {
+            Source::Ranked { order, .. } => order.value_at(u64::try_from(input).ok()?)?,
+            Source::Rounded(image) => image.at_lattice(input)?,
+        };
+        integer(&value)
+    }
+
+    pub(super) fn bounds(&self, path: &PathCondition) -> Option<IntegerBounds> {
+        let bounds = super::pure::integer_bounds(path, self.coordinate())?;
+        Some(IntegerBounds { low: Some(self.at(&bounds.low?)?), high: Some(self.at(&bounds.high?)?) })
+    }
+
+    pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value,
+                          relation: Relation) -> Option<Condition> {
+        if let (Value::FloatIntegerProjection(a), Value::FloatIntegerProjection(b)) = (left, right) {
+            if a.same_map(b) {
+                if super::pure::integer_comparison(path, a.coordinate(), b.coordinate(), Relation::Eq)
+                    .is_some_and(|equal| path.fact(&equal) == super::ConditionFact::AlwaysTrue)
+                {
+                    return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+                }
+                if let Some(verdict) = monotone_comparison(path, a.coordinate(), b.coordinate(), relation) {
+                    return Some(Condition::Constant(verdict));
+                }
+            }
+        }
+        let (image, other, relation) = match (left, right) {
+            (Value::FloatIntegerProjection(_), Value::FloatIntegerProjection(_)) => {
+                if let Some(exact) = super::pure::exact_integer_value(path, right) {
+                    return Self::compare(path, left, &Value::Integer(Term::constant(exact)), relation);
+                }
+                return Self::compare(path, &Value::Integer(Term::constant(super::pure::exact_integer_value(path, left)?)),
+                    right, relation);
+            }
+            (Value::FloatIntegerProjection(image), other) => (image, other, relation),
+            (other, Value::FloatIntegerProjection(image)) => (image, other, reverse_relation(relation)),
+            _ => return None,
+        };
+        if let Some(target) = super::pure::exact_integer_value(path, other) {
+            return compare_monotone_cuts(relation, |strict, relation| {
+                let cut = first_monotone_cut(path, image.coordinate(), |value| {
+                    let result = image.at(value)?;
+                    Some(if strict { result > target } else { result >= target })
+                })?;
+                super::pure::integer_comparison(path, image.coordinate(), &Value::Integer(Term::constant(cut)), relation)
+            });
+        }
+        if let Some(exact) = super::pure::exact_integer_value(path, &Value::FloatIntegerProjection(image.clone())) {
+            return super::pure::integer_comparison(path, &Value::Integer(Term::constant(exact)), other, relation);
+        }
+        let a = image.bounds(path)?;
+        let b = super::pure::integer_bounds(path, other)?;
+        IntegerBounds { low: a.low.zip(b.high).map(|(x, y)| x - y),
+            high: a.high.zip(b.low).map(|(x, y)| x - y) }.decide_zero(relation).map(Condition::Constant)
+    }
+}
+
+pub(super) fn integer(value: &Value) -> Option<BigInt> {
+    let value = match *value {
+        Value::Float32(bits) => f64::from(f32::from_bits(bits)),
+        Value::Float64(bits) => f64::from_bits(bits),
+        _ => return None,
+    };
+    value.is_finite().then(|| super::machine_scalar::trunc_integer(value))
+}

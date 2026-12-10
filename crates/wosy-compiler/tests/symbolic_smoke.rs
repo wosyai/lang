@@ -3592,3 +3592,56 @@ fn float_rounding_projects_integral_values_without_losing_negative_zero() {
         && matches!(&strides[..], [negative, positive] if negative.low == -&two && negative.high == -&one
             && positive.low == one && positive.high == two && negative.step == one && positive.step == one)));
 }
+
+#[test]
+fn float_to_integer_truncation_refines_the_original_value_and_keeps_sparse_output() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "ieee-to-integer.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(f64) signed = fn(input) {
+            if (input >= -100.0 && input <= 100.0) {
+                i64 integer = core.float_to_sint_trunc<i64>(input);
+                (integer >= 2) == (input >= 2.0) && (integer < -2) == (input <= -3.0)
+            } else { true }
+        };
+        bool(u32) after_rounding = fn(input) {
+            f32 rounded = core.uint_to_float<f32>(input);
+            u64 integer = core.float_to_uint_trunc<u64>(rounded);
+            (integer == 16777216) == (input >= 16777216 && input <= 16777217)
+        };
+        u64(f64) sparse = fn(input) {
+            if (input >= 9223372036854775808.0 && input <= 9223372036854779904.0) {
+                core.float_to_uint_trunc<u64>(input)
+            } else { 9223372036854775808 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed float root {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut eval = PreparedExecution::new(&prepared);
+    for name in ["signed", "after_rounding"] {
+        let SemanticLookup::Found(verified) = eval.partition_symbolic_callable(&root(name))
+            else { panic!("actual typed root"); };
+        assert!(verified.pending.is_empty(), "{name}: {:?}", verified.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(!verified.returns.is_empty());
+        assert!(verified.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
+    let SemanticLookup::Found(projected) = eval.partition_symbolic_callable(&root("sparse"))
+        else { panic!("project actual integers"); };
+    assert!(projected.pending.is_empty());
+    let values = projected.returns.iter().map(|row| (row.path.clone(), row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = eval.select_state(&SemanticType::Primitive(SemanticPrimitive::U64), &values).unwrap();
+    let lo = num_bigint::BigInt::from(1_u64 << 63);
+    let hi = &lo + 4096_u64;
+    assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::IntegerProgressions {
+        strides, ..
+    } if matches!(&strides[..], [sparse] if sparse.low == lo && sparse.high == hi && sparse.step == 2048.into())));
+}

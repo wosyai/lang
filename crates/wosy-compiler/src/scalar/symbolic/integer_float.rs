@@ -85,6 +85,8 @@ impl RoundedIntegerFloat {
         image.finite_on(path).then_some(image)
     }
 
+    pub(super) fn same_rounding(&self, other: &Self) -> bool { self.rounding == other.rounding }
+
     pub(super) fn order(&self) -> FiniteOrder { self.order }
     pub(super) fn integer(&self) -> &Value { &self.integer }
 

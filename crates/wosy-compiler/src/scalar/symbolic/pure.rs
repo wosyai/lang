@@ -369,6 +369,9 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
 pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
     -> Option<Condition>
 {
+    if matches!(left, Value::FloatIntegerProjection(_)) || matches!(right, Value::FloatIntegerProjection(_)) {
+        return super::FloatIntegerProjection::compare(path, left, right, relation);
+    }
     if matches!(left, Value::DependentLayout(_)) || matches!(right, Value::DependentLayout(_)) {
         if matches!((left, right), (Value::DependentLayout(a), Value::DependentLayout(b)) if a == b) {
             return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
@@ -504,6 +507,7 @@ pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<supe
         Value::Integer(term) => Some(path.integers().bounds(term)),
         Value::IntegerDifference(term) => Some(path.integers().difference_bounds(term)),
         Value::ScaledInteger(value) => Some(value.bounds(path)),
+        Value::FloatIntegerProjection(value) => value.bounds(path),
         _ => None,
     }
 }

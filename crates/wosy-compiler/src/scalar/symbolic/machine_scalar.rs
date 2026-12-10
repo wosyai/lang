@@ -282,6 +282,12 @@ pub(super) fn transfer(
             _ => None,
         };
     }
+    if matches!(operation, FloatToSintTrunc | FloatToUintTrunc) {
+        let target = IntegerType::from_primitive(*primitive)?;
+        if let Some(image) = super::FloatIntegerProjection::new(path, value, &target) {
+            return Some(Value::FloatIntegerProjection(image));
+        }
+    }
     if let Value::RoundedIntegerFloat(image) = value {
         return match operation {
             FloatTrunc | FloatExtend => Some(Value::RoundedIntegerFloat(image.into_format(float_order(*primitive)?, path)?)),

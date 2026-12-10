@@ -44,6 +44,7 @@ pub enum Value {
     IntegerFloat(super::IntegerFloat),
     RoundedIntegerFloat(super::RoundedIntegerFloat),
     FloatProjection(super::FloatProjection),
+    FloatIntegerProjection(super::FloatIntegerProjection),
     OrderedScalar { order: FiniteOrder, rank: Term },
     ReflectedFloat { order: FiniteOrder, original_rank: Term },
     Array(InitializedArray),
@@ -658,7 +659,7 @@ impl Value {
     /// Recognition of an integer observation without exposing its internal
     /// term representation to a Proof or Build consumer.
     pub fn is_integer(&self) -> bool {
-        matches!(self, Self::Integer(_) | Self::IntegerDifference(_) | Self::ScaledInteger(_) | Self::DependentLayout(_))
+        matches!(self, Self::Integer(_) | Self::IntegerDifference(_) | Self::ScaledInteger(_) | Self::DependentLayout(_) | Self::FloatIntegerProjection(_))
     }
 
     pub fn input_bool(input: BooleanInput) -> Self { Self::Bool(Condition::Input(input)) }

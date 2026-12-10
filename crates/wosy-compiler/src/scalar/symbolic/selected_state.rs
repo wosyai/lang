@@ -97,6 +97,12 @@ impl PreparedExecution<'_> {
                 let mut intervals = Vec::with_capacity(values.len());
                 let mut strides = BTreeSet::new();
                 for (path, value) in values {
+                    if let Value::FloatIntegerProjection(image) = value {
+                        let (dense, bands) = project_float_integer(path, image)?;
+                        intervals.extend(dense);
+                        strides.extend(bands);
+                        continue;
+                    }
                     let bounds = super::pure::integer_bounds(path, value)?;
                     let low = bounds.low?;
                     let high = bounds.high?;
@@ -334,7 +340,7 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
             } else {
                 // Widening F32 to F64 does not fill in its extra ranks.
                 // Preserve the original exponent-band strides instead.
-                for interval in ranked { strides.extend(widened_integer_bands(&interval)?); }
+                for interval in ranked { strides.extend(integral_float_bands(image.lattice(), &interval)?); }
             }
         } else if let Value::FloatProjection(image) = value {
             if image.order() != order { return None; }
@@ -433,28 +439,70 @@ fn project_dense_rounded_image(
     Some((ranked, integral))
 }
 
-/// Each F32 exponent band has a fixed dyadic step. These ranks are
-/// already beyond the integer-exact central band (including its tie).
-fn widened_integer_bands(interval: &IntegerInterval) -> Option<Vec<IntegerProgression>> {
-    let mut start = u32::try_from(&interval.low).ok()?;
-    let high = u32::try_from(&interval.high).ok()?;
-    let decode = |rank: u32| match FiniteOrder::F32.value_at(u64::from(rank))? {
-        Value::Float32(bits) => Some(bits), _ => None,
+/// Each exponent band has a fixed dyadic step for its integral ranks.
+fn integral_float_bands(order: FiniteOrder, interval: &IntegerInterval) -> Option<Vec<IntegerProgression>> {
+    let mut start = u64::try_from(&interval.low).ok()?;
+    let high = u64::try_from(&interval.high).ok()?;
+    let (mask, sign, mantissa, bits, offset) = match order {
+        FiniteOrder::F32 => (0xffff_ffff, 0x8000_0000, 0x007f_ffff, 23_u8, 150_u64),
+        FiniteOrder::F64 => (u64::MAX, 0x8000_0000_0000_0000, 0x000f_ffff_ffff_ffff, 52_u8, 1075_u64),
+        FiniteOrder::Char => return None,
+    };
+    let decode = |rank| match order.value_at(rank)? {
+        Value::Float32(bits) => Some(u64::from(bits)),
+        Value::Float64(bits) => Some(bits),
+        _ => None,
     };
     let mut bands = Vec::new();
     while start <= high {
         let first = decode(start)?;
-        let same_exponent_end = if first & 0x8000_0000 == 0 { (first | 0x007f_ffff) ^ 0x8000_0000 }
-            else { !(first & 0xff80_0000) };
+        let same_exponent_end = if first & sign == 0 { (first | mantissa) ^ sign }
+            else { (!(first & !mantissa)) & mask };
         let end = high.min(same_exponent_end);
-        let last = decode(end)?;
-        let integer = |bits| super::machine_scalar::trunc_integer(f64::from(f32::from_bits(bits)));
-        let exponent = ((first >> 23) & 0xff).checked_sub(150)?;
-        bands.push(IntegerProgression { low: integer(first), high: integer(last), step: BigInt::from(1) << exponent });
+        let exponent = ((first & !sign) >> bits).checked_sub(offset)?;
+        let integer = |rank| super::float_integer::integer(&order.value_at(rank)?);
+        bands.push(IntegerProgression { low: integer(start)?, high: integer(end)?,
+            step: BigInt::from(1_u8) << exponent });
         if end == high { break; }
         start = end + 1;
     }
     Some(bands)
+}
+
+fn project_float_integer(path: &PathCondition, image: &super::FloatIntegerProjection)
+    -> Option<(Vec<IntegerInterval>, Vec<IntegerProgression>)>
+{
+    if let Some(rounded) = image.rounded() {
+        let order = rounded.lattice();
+        let (ranks, integral) = project_dense_rounded_image(rounded, path)?;
+        let mut bands = Vec::new();
+        for interval in ranks { bands.extend(integral_float_bands(order, &interval)?); }
+        let dense = integral.into_iter().map(|p| IntegerInterval { low: p.low, high: p.high }).collect();
+        return Some((dense, bands));
+    }
+    let (order, rank) = image.ranked()?;
+    let bounds = super::pure::integer_bounds(path, rank)?;
+    let low = bounds.low?;
+    let high = bounds.high?;
+    let precision = match order { FiniteOrder::F32 => 24_u8, FiniteOrder::F64 => 53_u8,
+        FiniteOrder::Char => return None };
+    let limit = BigInt::from(1_u8) << precision;
+    let rank_for = |integer: &BigInt| FiniteOrder::observe(&super::integer_float::float_from_integer(order, integer)?)
+        .and_then(|(_, rank)| rank.exact_constant().cloned());
+    let middle_low = rank_for(&(-&limit))?;
+    let middle_high = rank_for(&limit)?;
+    let mut bands = Vec::new();
+    for (from, to) in [(low.clone(), high.clone().min(&middle_low - 1_u8)),
+        (low.clone().max(&middle_high + 1_u8), high.clone())]
+    {
+        if from <= to { bands.extend(integral_float_bands(order, &IntegerInterval { low: from, high: to })?); }
+    }
+    let from = low.max(middle_low);
+    let to = high.min(middle_high);
+    let integer = |rank: BigInt| super::float_integer::integer(&order.value_at(u64::try_from(rank).ok()?)?);
+    let dense = if from <= to { vec![IntegerInterval { low: integer(from)?, high: integer(to)? }] }
+        else { vec![] };
+    Some((dense, bands))
 }
 
 fn exact_float_cells<T: Ord>(
