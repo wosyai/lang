@@ -526,6 +526,44 @@ fn fixed_authored_index_routes_do_not_bypass_the_real_policy_for_an_in_range_ind
 }
 
 #[test]
+fn no_contract_failure_is_invented_after_an_unclassified_field_acquisition() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-field-order.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        struct Packet { u8[] body; }
+        u8() late = fn {
+            core.require(false, {.stdout = ""; .stderr = "initializer cannot be assumed to execute"; .code = 11; .files = [];});
+            7
+        };
+        bool() probe = fn {
+            Allocator heap = {.alloc = fn(size, alignment) { size; alignment; null }; .free_all = fn {};};
+            Packet packet = {$heap .body = [late()];};
+            packet.body[0] == 7
+        };
+        probe();
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("selected main flow"); };
+    let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+    assert!(run.contract_failures.is_empty());
+    assert!(!run.calls.iter().any(|call| call.activation.target.nominal().is_some_and(|target|
+        target.template.function.name == "late")));
+    assert!(run.pending.iter().any(|pending| {
+        let wosy_compiler::SemanticFlowPoint::Enter(SemanticNode::Expression(value)) = pending.point
+            else { return false; };
+        matches!(prepared.semantic_queries().read(SemanticQuery::QualifiedArrayField {
+            root: pending.root.clone(), value, type_arguments: Vec::new(),
+        }), SemanticLookup::Found(SemanticFact::QualifiedArrayField(_)))
+    }));
+}
+
+#[test]
 fn qualified_array_fields_use_their_exact_allocator_operand_and_nominal_field() {
     use wosy_compiler::SemanticFlowPoint;
     let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-field-inputs.w".into(), "r1".into());
