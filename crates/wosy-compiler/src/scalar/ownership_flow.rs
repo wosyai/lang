@@ -1070,9 +1070,56 @@ fn moved_accesses(
     result
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CapturedCallValue {
+    pub(super) invocation: usize,
+    pub(super) construction: usize,
+    pub(super) slot: usize,
+    pub(super) point: Point,
+    pub(super) source: SemanticCaptureFact,
+    /// The selected outer activation needs real substitution when it
+    /// belongs to another execution or is not known from this body.
+    pub(super) origin: Option<Origin>,
+    pub(super) possible_loans: Vec<Loan>,
+}
+
+fn captured_call_values(
+    facts: &LocalOriginFacts,
+    descriptors: &[super::ownership_closures::DescriptorObservation],
+    solver: &mut Origins<'_>,
+) -> Vec<CapturedCallValue> {
+    use super::ownership_closures::DescriptorDemand;
+    let mut captures = Vec::new();
+    for descriptor in descriptors {
+        let DescriptorDemand::Invocation { index } = descriptor.demand else { continue; };
+        let point = facts.calls[index].point;
+        for &construction in &descriptor.constructions {
+            for (slot, cell) in facts.closures[construction].construction.cells.iter().enumerate() {
+                if !matches!(cell.ty, SemanticType::CheckedReference { .. }) {
+                    continue;
+                }
+                let origin = (cell.owner == facts.root).then(||
+                    facts.keys.get(&OriginKey::Slot(cell.storage.clone())).copied()).flatten();
+                captures.push(CapturedCallValue {
+                    invocation: index, construction, slot, point, source: cell.clone(),
+                    origin, possible_loans: Vec::new(),
+                });
+            }
+        }
+    }
+    solver.demand(captures.iter().filter_map(|value| value.origin.map(|origin| (value.point, origin))));
+    for value in &mut captures {
+        if let Some(origin) = value.origin {
+            value.possible_loans = reaching_loans(solver, value.point, origin);
+        }
+    }
+    captures
+}
+
 pub(super) struct BodyObservations {
     pub(super) call_ports: CallPorts,
     pub(super) descriptors: Vec<super::ownership_closures::DescriptorObservation>,
+    pub(super) captured_call_values: Vec<CapturedCallValue>,
     pub(super) moved_storage: Vec<MoveCandidate>,
     pub(super) unresolved_transfers: Vec<usize>,
     pub(super) moved_uses: Vec<PossibleMovedUse>,
@@ -1092,6 +1139,8 @@ pub(super) fn observe_body(
     mut compare_indexes: impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
 ) -> BodyObservations {
     let mut solver = Origins::new(&facts.graph);
+    let descriptors = super::ownership_closures::observe_descriptors(facts);
+    let captured_call_values = captured_call_values(facts, &descriptors, &mut solver);
     let mut borrow_candidates = Vec::new();
     for issued in &facts.sites {
         let probe = Probe { point: issued.creation, place: &issued.place,
@@ -1121,9 +1170,8 @@ pub(super) fn observe_body(
     let call_ports = coarse_call_ports(facts, &solver);
     let (moved_storage, unresolved_transfers) = move_candidates(facts);
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
-    let descriptors = super::ownership_closures::observe_descriptors(facts);
     BodyObservations { call_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
-        moved_storage, unresolved_transfers, moved_uses, stats: solver.stats() }
+        captured_call_values, moved_storage, unresolved_transfers, moved_uses, stats: solver.stats() }
 }
 
 #[cfg(test)]
@@ -1191,6 +1239,29 @@ i32(i32)(i32) inspect = fn(amount) {
             matches!(row.demand, super::super::ownership_closures::DescriptorDemand::Publication { .. })
                 && row.constructions == [0]
                 && !row.includes_unresolved));
+    }
+
+    #[test]
+    fn a_selected_closure_observes_the_current_captured_reference_cell() {
+        let (prepared, root) = prepare(r#"
+u8() inspect = fn {
+    u8 first = 4;
+    u8 second = 5;
+    *u8 alias = &first;
+    *u8() read = fn { alias };
+    alias = &second;
+    *u8 current = read();
+    *current
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared capture transport");
+        let [_, updated] = facts.sites.as_slice() else { panic!("expected both initial and updated references"); };
+        let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        let [captured] = observed.captured_call_values.as_slice() else { panic!("expected one captured reference cell"); };
+        assert_eq!(captured.possible_loans, vec![updated.loan]);
+        assert!(captured.origin.is_some());
+        assert_eq!(captured.point, facts.calls[captured.invocation].point);
     }
 
     #[test]

@@ -149,16 +149,27 @@ impl<'a> Origins<'a> {
         // Ordinary backwards liveness carries one origin at a time; it has
         // no point-specific subset relation and never visits an unreachable
         // predecessor. Record only pairs demanded by an actual use.
-        let mut live = vec![BTreeSet::new(); graph.points];
-        let mut demand = graph.uses.clone();
+        let mut pass = Self {
+            graph, incoming, reachable, global, live: vec![BTreeSet::new(); graph.points],
+            stats: PrecisionStats::default(),
+        };
+        pass.demand(graph.uses.iter().copied());
+        pass
+    }
+
+    /// Add observations learned from selected call contexts without
+    /// rebuilding the function-wide transfer relation or dropping prior
+    /// demands. A closure's current cells are observed when it is called.
+    pub(super) fn demand(&mut self, uses: impl IntoIterator<Item = (Point, Origin)>) {
+        let mut demand = uses.into_iter().collect::<Vec<_>>();
         while let Some((point, origin)) = demand.pop() {
-            assert!(origin.0 < graph.origins);
-            if !reachable[point.0] || !live[point.0].insert(origin) {
+            assert!(origin.0 < self.graph.origins);
+            if !self.reachable[point.0] || !self.live[point.0].insert(origin) {
                 continue;
             }
-            for &index in &incoming[point.0] {
-                let edge = &graph.edges[index];
-                if !reachable[edge.from.0] {
+            for &index in &self.incoming[point.0] {
+                let edge = &self.graph.edges[index];
+                if !self.reachable[edge.from.0] {
                     continue;
                 }
                 match edge.assignments.iter().find(|row| row.destination == origin) {
@@ -167,7 +178,6 @@ impl<'a> Origins<'a> {
                 }
             }
         }
-        Self { graph, incoming, reachable, global, live, stats: PrecisionStats::default() }
     }
 
     /// Check an origin only if its value may still participate in an authored
