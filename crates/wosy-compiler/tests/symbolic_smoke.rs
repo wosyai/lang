@@ -4464,3 +4464,51 @@ fn finite_normal_dyadic_expansion_retains_exact_bits_and_original_cut() {
         if band.low == (8.0_f64.to_bits() ^ (1_u64 << 63)).into()
         && band.high == (32.0_f64.to_bits() ^ (1_u64 << 63)).into())));
 }
+
+#[test]
+fn finite_subnormal_expansion_retains_only_its_exact_ieee_rank_stride() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "subnormal-expansion.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f32(f32) expand = fn(input) {
+            u32 four = 4;
+            u32 seven = 7;
+            u32 eight = 8;
+            if (input >= core.bitcast<f32>(four) && input <= core.bitcast<f32>(seven)) {
+                input * 2.0
+            } else { core.bitcast<f32>(eight) }
+        };
+        bool(f32) gaps = fn(input) {
+            u32 nine = 9;
+            u32 eleven = 11;
+            u32 thirteen = 13;
+            f32 result = expand(input);
+            result != core.bitcast<f32>(nine) && result != core.bitcast<f32>(eleven)
+                && result != core.bitcast<f32>(thirteen)
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&root("gaps"))
+        else { panic!("same prepared source coordinates"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&root("expand"))
+        else { panic!("typed subnormal expansion"); };
+    let rows = run.returns.iter().map(|row| (row.path.clone(), row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F32), &rows).unwrap();
+    assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::FloatRankImage {
+        order: wosy_compiler::symbolic::FiniteOrder::F32, representation_strides, ..
+    } if matches!(&representation_strides[..], [band]
+        if band.low == 0x8000_0008_u64.into() && band.high == 0x8000_000e_u64.into() && band.step == 2.into())));
+}

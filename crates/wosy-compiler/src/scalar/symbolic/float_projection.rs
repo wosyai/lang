@@ -19,7 +19,7 @@ enum FloatMapping {
     Direct(CoreOperationId),
     NarrowThenWiden,
     PowerOfTwoScaleDown { factor: u64 },
-    PowerOfTwoScaleUp { factor: u64, divide: bool },
+    PowerOfTwoScaleUp { factor: u64, divide: bool, normal_band: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,11 +81,10 @@ impl FloatProjection {
         Some(image)
     }
 
-    /// On a finite normal band a positive dyadic expansion changes
-    /// only exponents, not significands. The output ranks are exactly
-    /// contiguous there. Never claim this over a subnormal band or when
-    /// the authored arithmetic can produce a non-finite endpoint.
-    pub(super) fn scale_up_normal(path: &PathCondition, input: &Value, factor: &Value,
+    /// Positive dyadic expansion. Normal inputs shift exponents;
+    /// subnormal inputs require separately preserved output rank strides.
+    /// Endpoint checks reject any admitted non-finite result.
+    pub(super) fn scale_up(path: &PathCondition, input: &Value, factor: &Value,
                                  operation: BinaryOperator) -> Option<Self> {
         let (source, source_rank) = FiniteOrder::rank_expression(input)?;
         let (factor_bits, factor_value, lower_positive, upper_negative) = match (source, factor) {
@@ -106,11 +105,10 @@ impl FloatProjection {
         let (_, normal_above) = FiniteOrder::observe(&lower_positive)?;
         let (_, normal_below) = FiniteOrder::observe(&upper_negative)?;
         let known = super::pure::integer_bounds(path, &source_rank)?;
-        if &known.low? < normal_above.exact_constant()? && &known.high? > normal_below.exact_constant()? {
-            return None;
-        }
+        let normal_band = &known.low? >= normal_above.exact_constant()? ||
+            &known.high? <= normal_below.exact_constant()?;
         let image = Self { source_rank: Arc::new(source_rank), source, result: source,
-            mapping: FloatMapping::PowerOfTwoScaleUp { factor: factor_bits, divide } };
+            mapping: FloatMapping::PowerOfTwoScaleUp { factor: factor_bits, divide, normal_band } };
         image.rank_bounds(path)?;
         Some(image)
     }
@@ -181,7 +179,12 @@ impl FloatProjection {
     }
 
     pub(super) fn same_mapping(&self, other: &Self) -> bool {
-        (self.source, self.result, self.mapping) == (other.source, other.result, other.mapping)
+        if self.source != other.source || self.result != other.result { return false; }
+        match (self.mapping, other.mapping) {
+            (FloatMapping::PowerOfTwoScaleUp { factor: a, divide: x, .. },
+                FloatMapping::PowerOfTwoScaleUp { factor: b, divide: y, .. }) => a == b && x == y,
+            (left, right) => left == right,
+        }
     }
 
     pub(super) fn observe_rank(&self, rank: &BigInt) -> Option<Value> {
@@ -226,7 +229,68 @@ impl FloatProjection {
 
     pub(super) fn has_contiguous_result_ranks(&self) -> bool {
         matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatTrunc)
-            | FloatMapping::PowerOfTwoScaleDown { .. } | FloatMapping::PowerOfTwoScaleUp { .. })
+            | FloatMapping::PowerOfTwoScaleDown { .. } | FloatMapping::PowerOfTwoScaleUp { normal_band: true, .. })
+    }
+
+    pub(super) fn needs_rank_strides(&self) -> bool {
+        matches!(self.mapping, FloatMapping::PowerOfTwoScaleUp { normal_band: false, .. })
+    }
+
+    /// Each subnormal input is a positive or negative integer mantissa
+    /// times the smallest representable subnormal. Where that integer
+    /// has a fixed leading bit, the output uses a fixed exponent (or is
+    /// still subnormal), so its bits advance by one exact rank stride.
+    /// We visit exponent bands, never the admissible individual values.
+    pub(super) fn dyadic_rank_strides(&self, path: &PathCondition) -> Option<Vec<(u64, u64, u64)>> {
+        if !self.needs_rank_strides() { return None; }
+        let known = super::pure::integer_bounds(path, &self.source_rank)?;
+        let low = known.low?;
+        let high = known.high?;
+        let (mantissa_bits, sign_mask) = match self.source {
+            FiniteOrder::F32 => (23, 1_u64 << 31),
+            FiniteOrder::F64 => (52, 1_u64 << 63),
+            FiniteOrder::Char => return None,
+        };
+        let rank = |bits| {
+            let value = match self.source {
+                FiniteOrder::F32 => Value::Float32(u32::try_from(bits).ok()?),
+                FiniteOrder::F64 => Value::Float64(bits),
+                FiniteOrder::Char => return None,
+            };
+            FiniteOrder::observe(&value)?.1.exact_constant().cloned()
+        };
+        let mut result = Vec::new();
+        let mut project = |first: BigInt, last: BigInt| -> Option<()> {
+            let first = first.max(low.clone());
+            let last = last.min(high.clone());
+            if first > last { return Some(()); }
+            let from = self.at(&first)?;
+            let to = self.at(&last)?;
+            let step = if first == last { 1 } else {
+                let step = self.at(&(&first + 1_u8))?.checked_sub(from)?;
+                let cells = u64::try_from(&last - &first).ok()?;
+                if step == 0 || u128::from(to.checked_sub(from)?) != u128::from(step) * u128::from(cells) {
+                    return None;
+                }
+                step
+            };
+            result.push((from, to, step));
+            Some(())
+        };
+        let threshold = 1_u64 << mantissa_bits;
+        let (min, max) = self.source.domain();
+        project(min.into(), rank(sign_mask | threshold)?)?;
+        project(rank(threshold)?, max.into())?;
+        for sign in [0, sign_mask] {
+            let zero = rank(sign)?;
+            project(zero.clone(), zero)?;
+            for bit in 0..mantissa_bits {
+                let a = rank(sign | (1_u64 << bit))?;
+                let b = rank(sign | ((1_u64 << (bit + 1)) - 1))?;
+                if a <= b { project(a, b)?; } else { project(b, a)?; }
+            }
+        }
+        Some(result)
     }
 
     pub(super) fn below_output_rank(&self, path: &PathCondition, rank: u64) -> Option<Condition> {

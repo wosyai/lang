@@ -263,6 +263,18 @@ fn encode_value(value: &SelectedValue) -> Option<Json> {
                     "kind": "float_embedding", "source": "f32",
                     "values": ranked_interval_json(FiniteOrder::F32, interval)?,
                 })))))?,
+        SelectedValue::FloatRankImage { order, intervals, representation_strides, integer_strides, f32_intervals } =>
+            alternatives(intervals.iter().map(|interval| ranked_interval_json(*order, interval))
+                .chain(integer_strides.iter().map(progression_json))
+                .chain(f32_intervals.iter().map(|interval| Some(json!({
+                    "kind": "float_embedding", "source": "f32",
+                    "values": ranked_interval_json(FiniteOrder::F32, interval)?,
+                }))))
+                .chain(representation_strides.iter().map(|stride| Some(json!({
+                    "kind": "float_rank_stride",
+                    "minimum_rank": integer_json(&stride.low)?, "maximum_rank": integer_json(&stride.high)?,
+                    "stride": integer_json(&stride.step)?,
+                })))))?,
         SelectedValue::Enumeration(variants) => alternatives(variants.iter().map(|variant| {
             let payload = variant.payload.iter().map(encode).collect::<Option<Vec<_>>>()?;
             Some(json!({ "variant": variant.name, "payload": payload }))
