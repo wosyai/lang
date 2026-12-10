@@ -217,39 +217,45 @@ impl GraphStore {
     pub async fn recover_jobs(
         &self, retained_roots: &BTreeSet<SnapshotId>,
     ) -> Result<usize, Error> {
-        let ids = {
-            let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
-            let mut iter = tx.range(vec![JOB], vec![JOB + 1])?;
-            let mut ids = Vec::new();
-            iter.seek_first()?;
-            while iter.valid() {
-                let key = iter.key().user_key();
-                ids.push(JobId(key.get(1..).and_then(|value| value.try_into().ok())
-                    .ok_or(Error::Invalid("invalid recovered job key"))?));
-                iter.next()?;
-            }
-            ids
-        };
         let mut changed = 0;
-        for id in ids {
-            if self.change_job(id, |job, tx| {
-                let old = job.consumers.clone();
-                let old_status = job.status;
-                let mut consumers = Vec::new();
-                for &root in &job.consumers {
-                    if retained_roots.contains(&root) && read_root(tx, root)?.is_some() {
-                        consumers.push(root);
-                    }
+        let end = vec![JOB + 1];
+        let mut cursor = vec![JOB];
+        while cursor < end {
+            let ids = {
+                let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+                let mut iter = tx.range(cursor, end.clone())?;
+                let mut ids = Vec::new();
+                iter.seek_first()?;
+                while iter.valid() && ids.len() < 256 {
+                    let key = iter.key().user_key();
+                    ids.push(JobId(key.get(1..).and_then(|value| value.try_into().ok())
+                        .ok_or(Error::Invalid("invalid recovered job key"))?));
+                    iter.next()?;
                 }
-                job.consumers = consumers;
-                job.status = match job.status {
-                    JobStatus::Complete(result) if tx.get(key(NODE, result))?.is_some() =>
-                        JobStatus::Complete(result),
-                    _ if job.consumers.is_empty() => JobStatus::Cancelled,
-                    _ => JobStatus::Queued,
-                };
-                Ok(old_status != job.status || old != job.consumers)
-            }).await? { changed += 1; }
+                ids
+            };
+            let Some(&last) = ids.last() else { break; };
+            cursor = super::prefix_end(&job_key(last));
+            for id in ids {
+                if self.change_job(id, |job, tx| {
+                    let old = job.consumers.clone();
+                    let old_status = job.status;
+                    let mut consumers = Vec::new();
+                    for &root in &job.consumers {
+                        if retained_roots.contains(&root) && read_root(tx, root)?.is_some() {
+                            consumers.push(root);
+                        }
+                    }
+                    job.consumers = consumers;
+                    job.status = match job.status {
+                        JobStatus::Complete(result) if tx.get(key(NODE, result))?.is_some() =>
+                            JobStatus::Complete(result),
+                        _ if job.consumers.is_empty() => JobStatus::Cancelled,
+                        _ => JobStatus::Queued,
+                    };
+                    Ok(old_status != job.status || old != job.consumers)
+                }).await? { changed += 1; }
+            }
         }
         Ok(changed)
     }

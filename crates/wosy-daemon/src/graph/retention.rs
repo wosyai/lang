@@ -268,6 +268,29 @@ impl GraphRead<'_> {
 }
 
 impl GraphStore {
+    pub(crate) fn retained_roots(&self, now: u64) -> Result<BTreeSet<SnapshotId>, Error> {
+        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+        let mut roots = BTreeSet::new();
+        for namespace in [PIN, LEASE] {
+            let mut scan = tx.range(vec![namespace], vec![namespace + 1])?;
+            scan.seek_first()?;
+            while scan.valid() {
+                let bytes = scan.value()?;
+                let root = if namespace == PIN {
+                    Some(serde_json::from_slice::<SnapshotId>(&bytes)?)
+                } else {
+                    let lease: Lease = serde_json::from_slice(&bytes)?;
+                    (lease.expires_unix_millis > now).then_some(lease.root)
+                };
+                if let Some(root) = root {
+                    if read_root(&tx, root)?.is_some() { roots.insert(root); }
+                }
+                scan.next()?;
+            }
+        }
+        Ok(roots)
+    }
+
     /// Authorization of the workspace root and expiration policy belong to the daemon.
     pub async fn renew_lease(
         &self, principal: Retainer, lease: LeaseId, root: SnapshotId, expires_unix_millis: u64,

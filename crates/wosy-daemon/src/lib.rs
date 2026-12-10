@@ -24,3 +24,5 @@ pub mod projection;
 
 #[cfg(feature = "compiler-kernel")]
 pub mod session;
+
+pub mod local;
