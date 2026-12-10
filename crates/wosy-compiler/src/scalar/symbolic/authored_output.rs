@@ -239,6 +239,7 @@ fn type_json(ty: &SemanticType) -> Option<Json> {
             json!({ "kind": "array", "length": length, "element": type_json(element)? }),
         SemanticType::RuntimeArray { element } =>
             json!({ "kind": "runtime_array", "element": type_json(element)? }),
+        SemanticType::TypeParameter(index) => json!({ "kind": "type_parameter", "index": index }),
         _ => return None,
     })
 }

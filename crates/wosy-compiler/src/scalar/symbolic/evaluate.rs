@@ -3383,7 +3383,9 @@ impl PreparedExecution<'_> {
                     let kind = frame.contracts.get(&occurrence).map(|(kind, _)| *kind);
                     let value = one(&frame.values, Node::Expression(output)).cloned();
                     let output_type = match self.operation(root, output) {
-                        SemanticLookup::Found(operation) => Some(operation.ty), _ => None,
+                        SemanticLookup::Found(operation) => operation.ty.substitute_arguments(
+                            frame.instance.as_ref().map_or(&[], ActivationTarget::type_arguments)),
+                        _ => None,
                     };
                     let observations = PlaceObservations::capture_for_report(&state, self.prepared);
                     match (kind, value, output_type) {
@@ -5719,8 +5721,9 @@ impl PreparedExecution<'_> {
                         };
                         let Node::Expression(ordinal) = child.child else { return None; };
                         let SemanticLookup::Found(operation) = self.operation(root, ordinal) else { return None; };
-                        values.push((position, AnalysisOperand { ty: operation.ty,
-                            value: one(&state.values, child.child)?.clone() }));
+                        let ty = operation.ty.substitute_arguments(
+                            state.instance.as_ref().map_or(&[], ActivationTarget::type_arguments))?;
+                        values.push((position, AnalysisOperand { ty, value: one(&state.values, child.child)?.clone() }));
                     }
                     values.sort_unstable_by_key(|(position, _)| *position);
                     return match container {

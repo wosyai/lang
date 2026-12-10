@@ -216,6 +216,44 @@ fn authored_state_exports_a_typed_null_without_a_runtime_address() {
 }
 
 #[test]
+fn authored_generic_state_uses_the_actual_substitution_or_its_parametric_type() {
+    for (suffix, abstract_root) in [("fail<u8>(23);", false), ("", true)] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "generic-report.w".into(), "r1".into());
+        let text = format!(r#"%%start
+            generic T;
+            unit(T) fail = fn(payload) {{
+                core.require(false, {{.stdout = ""; .stderr = ""; .code = 1;
+                    .files = [{{.path = "selected.json"; .state = {{.selected = payload;}};}}];}});
+            }};
+            {suffix}
+        %%end"#);
+        let parsed = parse_source(source.clone(), text.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(
+            &(&source).into(), RootCoverage::Package, &mut Host,
+        ) else { panic!("typed target"); };
+        let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
+            else { panic!("real authored generic report {suffix}"); };
+        let AuthoredFileContent::State(state) = &output.files[0].content else { panic!("typed authored state"); };
+        let selected = &state["value"]["selected"];
+        if abstract_root {
+            assert_eq!(selected["type"]["kind"], "type_parameter");
+            assert_eq!(selected["type"]["index"].as_u64(), Some(0));
+            assert_eq!(selected["value"]["kind"], "symbolic_value");
+            assert_eq!(selected["value"].as_object().unwrap().len(), 1);
+        } else {
+            assert_eq!(selected["type"]["kind"], "u8");
+            assert_eq!(selected["value"].as_u64(), Some(23));
+        }
+    }
+}
+
+#[test]
 fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
     struct FactoryGate;
     impl RegionInputs for FactoryGate {

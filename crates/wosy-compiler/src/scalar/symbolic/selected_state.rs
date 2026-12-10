@@ -162,6 +162,11 @@ impl PreparedExecution<'_> {
     {
         if values.is_empty() { return None; }
         let known = match ty {
+            SemanticType::TypeParameter(slot) => {
+                if values.iter().any(|(_, value, _)| !matches!(value, Value::Parametric { parameter, .. }
+                    if parameter == slot)) { return None; }
+                SelectedValue::SymbolicValue
+            }
             SemanticType::Primitive(SemanticPrimitive::Unit) => {
                 if values.iter().any(|(_, value, _)| !matches!(value, Value::Unit)) { return None; }
                 SelectedValue::Unit
