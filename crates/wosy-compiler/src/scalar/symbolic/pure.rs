@@ -247,7 +247,17 @@ impl PureOp {
                     if compare(left, &minimum, Relation::Ne)? != super::ConditionFact::AlwaysTrue {
                         return None;
                     }
-                    return one(if remainder { zero } else { difference_value(path, &as_difference(left)?.negate()) });
+                    return one(if remainder { zero } else { match left {
+                        Value::ScaledInteger(value) => scaled_value(path, &value.negated()),
+                        _ => difference_value(path, &as_difference(left)?.negate()),
+                    } });
+                }
+                if let Value::ScaledInteger(value) = left {
+                    if &value.scale % &right == BigInt::ZERO && &value.bias % &right == BigInt::ZERO {
+                        let quotient = ScaledInteger { term: value.term.clone(),
+                            scale: &value.scale / &right, bias: &value.bias / &right };
+                        return one(if remainder { zero } else { scaled_value(path, &quotient) });
+                    }
                 }
                 let limits = integer_bounds(path, left)?;
                 let first = limits.low? / &right;
@@ -256,8 +266,11 @@ impl PureOp {
                 if remainder {
                     // Every arriving value has that same quotient, so the
                     // residual is an exact translation of the original value.
-                    let residual = as_difference(left)?.translate(-(first * right));
-                    one(difference_value(path, &residual))
+                    let delta = -(first * right);
+                    one(match left {
+                        Value::ScaledInteger(value) => scaled_value(path, &value.translated(delta)),
+                        _ => difference_value(path, &as_difference(left)?.translate(delta)),
+                    })
                 } else {
                     one(Value::Integer(Term::constant(first)))
                 }
@@ -272,7 +285,10 @@ impl PureOp {
                 if let Some(exact) = exact_integer_value(path, input) {
                     return one(Value::Integer(wrap_constant(ty, exact)));
                 }
-                wrap_difference(ty, path, as_difference(input)?)
+                match input {
+                    Value::ScaledInteger(value) => wrap_scaled(ty, path, value.clone()),
+                    _ => wrap_difference(ty, path, as_difference(input)?),
+                }
             }
             _ => None,
         }

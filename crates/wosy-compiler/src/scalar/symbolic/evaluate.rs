@@ -1020,6 +1020,7 @@ pub struct ExecutionPartition {
     represented_generators: BTreeSet<SemanticTemplateId>,
     pub call_returns: Vec<ReturningState<Value>>,
     pub call_completions: Vec<CallCompletion>,
+    completions_by_observation: Vec<Option<std::num::NonZeroUsize>>,
     pub contract_failures: Vec<ContractFailure>,
     pub parameter_diagnostics: Vec<crate::Diagnostic>,
     pub(super) declared_artifacts: BTreeMap<(Root, usize), Option<Arc<str>>>,
@@ -1049,6 +1050,25 @@ impl ExecutionPartition {
             self.observed_children.entry(parent.clone()).or_default().push(self.calls.len());
         }
         self.calls.push(call);
+        self.completions_by_observation.push(None);
+    }
+
+    fn register_completion(&mut self, completed: CallCompletion) -> usize {
+        let index = self.call_completions.len();
+        let observation = completed.observation;
+        debug_assert!(self.calls.get(observation).is_some_and(|call| call.activation.id() == &completed.activation));
+        debug_assert!(self.completions_by_observation[observation].is_none());
+        self.completions_by_observation[observation] = std::num::NonZeroUsize::new(index + 1);
+        self.call_completions.push(completed);
+        index
+    }
+
+    /// Classify one actual invocation, keyed by both its observed entry and
+    /// activation. An open classification does not make a return reusable.
+    pub fn completed_call(&self, observation: usize, activation: &ActivationId) -> Option<&CallCompletion> {
+        if self.calls.get(observation)?.activation.id() != activation { return None; }
+        let index = self.completions_by_observation.get(observation)?.as_ref()?.get() - 1;
+        self.call_completions.get(index).filter(|row| row.observation == observation && &row.activation == activation)
     }
 
     /// Named code actually reached, including a mechanically certified
@@ -1707,7 +1727,7 @@ impl PreparedExecution<'_> {
         }));
         let mut result = ExecutionPartition {
             root_call,
-            returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
+            returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), completions_by_observation: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
             declared_artifacts: BTreeMap::new(),
             narrow_discards: Vec::new(), deferred_cycles: Vec::new(), conditional_returns: Vec::new(),
             observation_effects: Vec::new(),
@@ -2735,8 +2755,7 @@ impl PreparedExecution<'_> {
                                         parent_activation: cycle.caller_activation,
                                         observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
                                     });
-                                    let slot = result.call_completions.len();
-                                    result.call_completions.push(CallCompletion { activation: id, observation,
+                                    let slot = result.register_completion(CallCompletion { activation: id, observation,
                                         returning: 0, return_rows: vec![], terminating: 1, open: false });
                                     if purpose == EvalPurpose::Check {
                                         resolver.call_completed(self, &result, &result.call_completions[slot], ids);
@@ -2779,8 +2798,7 @@ impl PreparedExecution<'_> {
                                         activation: id, observation, returning: 1, return_rows: vec![row],
                                         terminating: 0, open: false,
                                     };
-                                    let completion_slot = result.call_completions.len();
-                                    result.call_completions.push(completion);
+                                    let completion_slot = result.register_completion(completion);
                                     // A certified exact group has no proof refinements; expose
                                     // its actual call event without accepting a second summary.
                                     resolver.call_completed(self, &result, &result.call_completions[completion_slot], ids);
@@ -3049,10 +3067,9 @@ impl PreparedExecution<'_> {
             debug_assert!(immediate.is_none() || ended.is_none());
             let mut settled = immediate.or(ended);
             while let Some(group) = settled {
-                let placement = result.call_completions.len();
                 let open = group.completion.open;
                 let terminating = group.completion.terminating;
-                result.call_completions.push(group.completion);
+                let placement = result.register_completion(group.completion);
                 let completion = &result.call_completions[placement];
                 let boundary = ids.input_boundary();
                 let refinements = if matches!(purpose, EvalPurpose::Check | EvalPurpose::ProofConditioned) {

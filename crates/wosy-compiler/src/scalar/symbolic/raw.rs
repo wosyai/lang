@@ -90,6 +90,17 @@ impl RawAllocation {
         let (mut values, open) = self.read_projected(path, offset, ty, layout, |written, value, delta|
             project_stored_record(evaluator, self.target, written, value, delta, ty, layout.size))?;
         if open.is_empty() { return Some((values, open)); }
+        if let SemanticType::Array { element, length } = ty {
+            let mut unresolved = Vec::new();
+            for path in open {
+                if let Some(array) = self.read_array_with_overlays(&path, offset, ty, layout, element, *length) {
+                    values.push((path, Value::Array(array)));
+                } else {
+                    unresolved.push(path);
+                }
+            }
+            return Some((values, unresolved));
+        }
         let SemanticType::Struct { module, name } = ty else { return Some((values, open)); };
         let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Struct };
         let Some(fields) = prepared_record_geometry(evaluator, self.target, &owner) else { return Some((values, open)); };
@@ -130,6 +141,47 @@ impl RawAllocation {
                 (path, Value::Record(SymbolicRecord::ordinary(owner.clone(), fields)))));
         }
         Some((values, unresolved))
+    }
+
+    /// A recent scalar store changes an authored array lane, not the rest
+    /// of the original snapshot. Reconstruct only the observed writes in
+    /// order; never scan every element to recover a large aggregate.
+    fn read_array_with_overlays(
+        &self, path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
+        element: &SemanticType, length: u64,
+    ) -> Option<super::InitializedArray> {
+        use super::ConditionFact::AlwaysTrue;
+        // Canonical fixed-array layout is the element's ABI size multiplied
+        // by its declared extent, with no header or extra trailing padding.
+        let stride = layout.size.checked_div(length)?;
+        if stride == 0 || stride.checked_mul(length)? != layout.size
+            || path.fact(&self.span(path, offset, layout)?) != AlwaysTrue
+        { return None; }
+        let mut overlays = Vec::new();
+        let mut node = self.history.0.as_deref();
+        while let Some(write) = node {
+            node = write.prior.as_deref();
+            if write.width == 0 { continue; }
+            let disjoint = [
+                offset.translated(layout.size).compare(&write.offset, path, Relation::Le),
+                write.offset.translated(write.width).compare(offset, path, Relation::Le),
+            ].into_iter().flatten().any(|test| path.fact(&test) == AlwaysTrue);
+            if disjoint { continue; }
+            if &write.ty == ty && write.width == layout.size
+                && offset.compare(&write.offset, path, Relation::Eq)
+                    .is_some_and(|test| path.fact(&test) == AlwaysTrue)
+            {
+                let Value::Array(base) = &write.value else { return None; };
+                if u64::try_from(base.authored_length()).ok()? != length { return None; }
+                return Some(overlays.into_iter().rev().fold(base.clone(), |array, (index, value)| array.written(index, value)));
+            }
+            if &write.ty != element || write.width != stride { return None; }
+            let index = write.offset.relative_element(offset, path, stride)?;
+            let range = super::array::within_length(&index, Term::constant(length));
+            if path.fact(&range) != AlwaysTrue { return None; }
+            overlays.push((index, write.value.clone()));
+        }
+        None
     }
 
     fn read_projected(

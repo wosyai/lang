@@ -1878,6 +1878,10 @@ fn raw_load_of_one_element_projects_the_latest_typed_array_store() {
                 core.store<T>(view, values);
             }
         };
+        generic T;
+        T(*?u8) load_array = fn(raw) {
+            unsafe { core.load<T>(core.pointer_cast<*?T>(raw)) }
+        };
         bool() observed = fn {
             unsafe {
                 *?u8 raw = core.alloc(3, 1, core.global_region());
@@ -1888,8 +1892,10 @@ fn raw_load_of_one_element_projects_the_latest_typed_array_store() {
                     core.store<u8>(raw, 31);
                     u8 latest = core.load<u8>(raw);
                     u8 untouched = core.load<u8>(core.offset<u8>(raw, 2));
+                    u8[3] restored = load_array<u8[3]>(raw);
                     core.free(raw, core.global_region());
                     before == 23 && latest == 31 && untouched == 29
+                        && restored[0] == 31 && restored[1] == 23 && restored[2] == 29
                 }
             }
         };
@@ -1921,7 +1927,11 @@ fn a_symbolic_raw_index_reads_the_selected_lane_of_a_typed_array_store() {
                 core.store<T>(view, values);
             }
         };
-        bool(i64) observed = fn(i) {
+        generic T;
+        T(*?u8) load_array = fn(raw) {
+            unsafe { core.load<T>(core.pointer_cast<*?T>(raw)) }
+        };
+        bool(i64, bool) observed = fn(i, replace) {
             if (i >= 0 && i < 2) {
                 unsafe {
                     *?u8 raw = core.alloc(8, 4, core.global_region());
@@ -1929,9 +1939,18 @@ fn a_symbolic_raw_index_reads_the_selected_lane_of_a_typed_array_store() {
                         u32[2] values = [17, 23];
                         store_array<u32[2]>(raw, values);
                         *?u32 scalar = core.pointer_cast<*?u32>(raw);
-                        u32 value = core.load<u32>(core.offset<u32>(scalar, i));
-                        core.free(raw, core.global_region());
-                        (i == 0 && value == 17) || (i == 1 && value == 23)
+                        *?u32 lane = core.offset<u32>(scalar, i);
+                        if (replace) {
+                            core.store<u32>(lane, 41);
+                            u32[2] restored = load_array<u32[2]>(raw);
+                            core.free(raw, core.global_region());
+                            if (i == 0) { restored[0] == 41 && restored[1] == 23 }
+                            else { restored[0] == 17 && restored[1] == 41 }
+                        } else {
+                            u32 value = core.load<u32>(lane);
+                            core.free(raw, core.global_region());
+                            (i == 0 && value == 17) || (i == 1 && value == 23)
+                        }
                     }
                 }
             } else { true }
@@ -1961,7 +1980,9 @@ fn strided_integer_values_preserve_source_constraints_without_enumerating() {
                 i64 doubled = core.mul_wrapping<i64>(2, input);
                 i64 flipped = core.mul_wrapping<i64>(-3, input);
                 i64 shifted = core.add_wrapping<i64>(doubled, 1);
-                doubled != 1 && shifted != 8 && (doubled >= 0 || flipped >= 0)
+                i64 original = core.div_trunc<i64>(doubled, 2);
+                i64 residual = core.rem<i64>(doubled, 2);
+                original == input && residual == 0 && doubled != 1 && shifted != 8 && (doubled >= 0 || flipped >= 0)
                     && (doubled != 4 || input == 2) && (shifted > doubled)
             } else { true }
         };
@@ -2031,4 +2052,38 @@ fn authored_numeric_output_preserves_the_observed_stride() {
     assert_eq!(doubled["maximum"], 254);
     assert_eq!(doubled["stride"], 2);
     assert!(state.get("trace").is_none());
+}
+
+#[test]
+fn completion_lookup_does_not_match_a_different_activation_with_equal_arguments() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "completion-index.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8(u8) identity = fn(input) { input };
+        u8() observed = fn {
+            u8 earlier = identity(7);
+            u8 later = identity(7);
+            core.add_wrapping<u8>(earlier, later)
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty());
+    let [earlier, later] = run.calls.as_slice() else { panic!("two actual calls"); };
+    assert_ne!(earlier.activation.id(), later.activation.id());
+    assert!(run.completed_call(0, later.activation.id()).is_none());
+    assert!(run.completed_call(1, earlier.activation.id()).is_none());
+    for (site, call) in [(0, earlier), (1, later)] {
+        let completion = run.completed_call(site, call.activation.id()).expect("exact real completion");
+        assert!(!completion.open);
+        let [row] = completion.return_rows.as_slice() else { panic!("one returning lane for this activation"); };
+        assert_eq!(&run.call_returns[*row].activation, call.activation.id());
+    }
 }
