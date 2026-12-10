@@ -235,7 +235,7 @@ impl RunReady {
 pub fn select_current_run(
     target: crate::project_sources::LocalTarget, executable_name: &OsStr,
 ) -> Result<RunReady, crate::workspace_observer::ObservationError> {
-    use crate::workspace_observer::{observe_canonical_sources, ObservationError};
+    use crate::workspace_observer::observe_canonical_sources;
     use wosy_protocol::{artifact_variant, Projection};
     let selected = target.selected;
     let worktree = selected.worktree_key()?;

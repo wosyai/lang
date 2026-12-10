@@ -22,6 +22,7 @@ fn projected_checked_return(independent_scalar_if: bool) -> ScalarFunction {
         inner: Box::new(ScalarType::U8),
     };
     let block = |start, end, values: Vec<ScalarExpression>| ScalarBlock {
+        compile_time: None,
         items: values
             .iter()
             .cloned()

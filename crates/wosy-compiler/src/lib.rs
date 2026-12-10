@@ -16,7 +16,7 @@ pub use llvm::{
     LlvmValueType, ResolvedStdlibPolicies, StdlibPolicySource,
 };
 pub use scalar::{
-    analyze_scalar_build, derive_scalar_declarations_from_cst, derive_scalar_declarations_reusing_items,
+    analyze_scalar_build, derive_scalar_declarations_from_cst, derive_scalar_declarations_reusing_items, derive_scalar_comptime_body, ScalarComptimeSite,
     derive_scalar_diagnostics_from_cst,
     derive_scalar_program, derive_scalar_program_from_cst,
     derive_scalar_program_from_cst_with_layout, derive_scalar_program_with_layout,

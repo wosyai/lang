@@ -2185,6 +2185,14 @@ pub enum ScalarExternModule {
     },
 }
 
+/// Compile-time source boundary on the ordinary lexical block AST.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScalarComptimeSite {
+    pub identifier: String,
+    pub identifier_span: ByteSpan,
+    pub span: ByteSpan,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ScalarBlock {
     pub items: Vec<ScalarBlockItem>,
@@ -2192,6 +2200,8 @@ pub struct ScalarBlock {
     pub final_output_values: Vec<ScalarOutputValue>,
     pub span: ByteSpan,
     pub unsafe_context: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_time: Option<Box<ScalarComptimeSite>>,
 }
 
 struct ScalarTailConditional<'a> {
@@ -2906,6 +2916,18 @@ pub fn derive_scalar_diagnostics_from_cst(canonical: &CanonicalCstRoot) -> Vec<s
     collect_scalar_diagnostics(canonical, |_| {}).0
 }
 
+fn unprepared_comptime_diagnostic(source: &SourceIdentity, span: ByteSpan) -> Diagnostic {
+    let message = "compile-time block has no prepared specialization";
+    Diagnostic {
+        code: "B0190".to_owned(), severity: DiagnosticSeverity::Error, message: message.to_owned(),
+        labels: vec![DiagnosticLabel {
+            kind: DiagnosticLabelKind::Primary, span: SourceSpan::new(source.clone(), span),
+            message: message.to_owned(),
+        }],
+        notes: Vec::new(),
+    }
+}
+
 fn collect_scalar_diagnostics(
     canonical: &CanonicalCstRoot,
     mut record_declaration: impl FnMut(CstNode),
@@ -2966,22 +2988,6 @@ fn collect_scalar_diagnostics(
             }
             NodeOrToken::Node(node) if node.kind() == SyntaxKind::FixedArrayLength => {
                 lengths.extend(fixed_array_length_diagnostic(&canonical.source, &node));
-            }
-            NodeOrToken::Node(node) if node.kind() == SyntaxKind::ComptimeExpr => {
-                // A syntax fragment is not a value. Until a canonical typed
-                // specialization was supplied, do not lower it as runtime code.
-                let message = "compile-time block has no prepared specialization";
-                projections.push(Diagnostic {
-                    code: "B0190".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    message: message.to_owned(),
-                    labels: vec![DiagnosticLabel {
-                        kind: DiagnosticLabelKind::Primary,
-                        span: SourceSpan::new(canonical.source.clone(), wosy_syntax::byte_span(&node)),
-                        message: message.to_owned(),
-                    }],
-                    notes: Vec::new(),
-                });
             }
             NodeOrToken::Node(node) if node.kind() == SyntaxKind::InvalidTemporaryPlace => {
                 let message = "a field of a temporary is not an assignable or borrowable place";
@@ -4309,6 +4315,7 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
         parameters: Vec::new(),
         parameter_spans: Vec::new(),
         body: ScalarBlock {
+            compile_time: None,
             items: Vec::new(),
             terminated_items: Vec::new(),
             final_output_values: Vec::new(),
@@ -4801,6 +4808,7 @@ fn derive_block_with_context(node: &CstNode, unsafe_context: bool) -> ScalarBloc
     );
     terminated_items.extend(final_output_values.iter().map(|_| false));
     ScalarBlock {
+        compile_time: None,
         items,
         terminated_items,
         final_output_values,
@@ -4968,6 +4976,19 @@ fn derive_enum_constructor(actual: &CstNode) -> ScalarExpression {
     }
 }
 
+/// Derive an authored comptime body with the same lexical rules as every
+/// other block. Its phase metadata is not an evaluation or type receipt.
+pub fn derive_scalar_comptime_body(syntax: &CstNode) -> Option<ScalarBlock> {
+    let syntax = wosy_syntax::comptime_fragment_syntax(syntax)?;
+    let mut body = derive_block(&syntax.body);
+    body.compile_time = Some(Box::new(ScalarComptimeSite {
+        identifier: syntax.identifier.text().to_owned(),
+        identifier_span: token_span(&syntax.identifier),
+        span: syntax.span,
+    }));
+    Some(body)
+}
+
 fn derive_expression(node: &CstNode) -> ScalarExpression {
     let wrapped;
     let actual = if node.kind() == SyntaxKind::Expression {
@@ -4978,6 +4999,9 @@ fn derive_expression(node: &CstNode) -> ScalarExpression {
     };
     match actual.kind() {
         SyntaxKind::CallableLiteral => ScalarExpression::CallableLiteral(Box::new(derive_callable_literal(actual))),
+        SyntaxKind::ComptimeExpr => ScalarExpression::Block(
+            derive_scalar_comptime_body(actual).expect("canonical comptime expression"),
+        ),
         SyntaxKind::MatchExpr => derive_match(actual),
         SyntaxKind::EnumConstructor => derive_enum_constructor(actual),
         SyntaxKind::IfExpr => {
@@ -5629,7 +5653,7 @@ fn span_of(expression: &ScalarExpression) -> ByteSpan {
         | ScalarExpression::ArrayLiteral { span, .. }
         | ScalarExpression::GeneratedArray { span, .. }
         | ScalarExpression::IndexedCall { span, .. } => *span,
-        ScalarExpression::Block(block) => block.span,
+        ScalarExpression::Block(block) => block.compile_time.as_ref().map_or(block.span, |site| site.span),
     }
 }
 

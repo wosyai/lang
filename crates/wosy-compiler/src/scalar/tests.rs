@@ -11522,6 +11522,15 @@ fn array_value_widening_does_not_change_callable_abi() {
 
 #[test]
 fn unresolved_compile_time_fragment_is_never_a_runtime_scalar_expression() {
-    let validation = validate_text("%%start\ni32 value = comptime fixture { 42 };\n%%end");
+    let text = "%%start\ni32 value = comptime fixture { 42 };\n%%end";
+    let parsed = parse_source(source(), text.to_owned(), &[]);
+    assert!(parsed.diagnostics.is_empty());
+    let cst = parsed.result.canonical_cst();
+    let syntax = cst.root.descendants().find(|node| node.kind() == SyntaxKind::ComptimeExpr).unwrap();
+    let body = derive_scalar_comptime_body(&syntax).unwrap();
+    assert_eq!(body.compile_time.as_ref().unwrap().identifier, "fixture");
+    assert!(matches!(body.final_expressions().next(),
+        Some((ScalarExpression::Integer { value, .. }, _)) if value == &BigInt::from(42)));
+    let validation = validate_text(text);
     assert!(validation.diagnostics.iter().any(|diagnostic| diagnostic.code == "B0190"));
 }

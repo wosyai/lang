@@ -787,6 +787,10 @@ pub(super) fn block_type_in_module(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let Some(site) = &block.compile_time {
+        diagnostics.push(unprepared_comptime_diagnostic(module.source, site.span));
+        return ScalarType::Error;
+    }
     let mut scope = BlockLexicalScope::new(scope, visible_names, folded_names);
     let unsafe_context = unsafe_context || block.unsafe_context;
     let mut result = ScalarType::Unit;
@@ -819,6 +823,10 @@ pub(super) fn block_type_in_module_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let Some(site) = &block.compile_time {
+        diagnostics.push(unprepared_comptime_diagnostic(module.source, site.span));
+        return ScalarType::Error;
+    }
     let mut scope = BlockLexicalScope::new(scope, visible_names, folded_names);
     let unsafe_context = unsafe_context || block.unsafe_context;
     let mut result = ScalarType::Unit;
@@ -9152,6 +9160,10 @@ pub(super) fn block_type(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let Some(site) = &block.compile_time {
+        diagnostics.push(unprepared_comptime_diagnostic(program.source, site.span));
+        return ScalarType::Error;
+    }
     let mut scope = BlockLexicalScope::new(scope, visible_names, folded_names);
     let unsafe_context = unsafe_context || block.unsafe_context;
     let mut result = ScalarType::Unit;
@@ -9183,6 +9195,10 @@ fn block_type_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let Some(site) = &block.compile_time {
+        diagnostics.push(unprepared_comptime_diagnostic(program.source, site.span));
+        return ScalarType::Error;
+    }
     let mut scope = BlockLexicalScope::new(scope, visible_names, folded_names);
     let unsafe_context = unsafe_context || block.unsafe_context;
     let mut result = ScalarType::Unit;

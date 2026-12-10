@@ -18,12 +18,27 @@ pub struct AuthoredFragment {
 pub struct DiscoveredFragment {
     authored: AuthoredFragment,
     node: Node,
+    #[cfg(feature = "compiler-kernel")]
+    body: wosy_compiler::ScalarBlock,
 }
 
 impl DiscoveredFragment {
     pub fn authored(&self) -> &AuthoredFragment { &self.authored }
     pub fn node(&self) -> &Node { &self.node }
-    pub fn into_node(self) -> Node { self.node }
+    #[cfg(feature = "compiler-kernel")]
+    pub fn body(&self) -> &wosy_compiler::ScalarBlock { &self.body }
+
+    pub fn into_nodes(self) -> Result<Vec<Node>, Error> {
+        #[cfg(feature = "compiler-kernel")]
+        {
+            let lexical_ast = Node::new(NodeKind::AstFragment,
+                serde_json::to_vec(&("comptime-lexical-ast-v1", &self.body))?,
+                vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: self.node.id()? }])?;
+            Ok(vec![self.node, lexical_ast])
+        }
+        #[cfg(not(feature = "compiler-kernel"))]
+        { Ok(vec![self.node]) }
+    }
 }
 
 impl AuthoredFragment {
@@ -40,14 +55,21 @@ impl AuthoredFragment {
             return Err(Error::Invalid("compile-time fragment belongs to a different executable revision"));
         }
         let canonical = known.canonical_cst(current, false)?;
-        canonical.root.descendants().filter_map(|node| wosy_syntax::comptime_fragment_syntax(&node)).map(|block| {
+        canonical.root.descendants().filter_map(|node| wosy_syntax::comptime_fragment_syntax(&node)
+            .map(|block| (node, block))).map(|(_syntax, block)| {
             let selector = canonical.unique_executable_selector(block.span, wosy_syntax::SyntaxKind::ComptimeExpr)
                 .ok_or(Error::Invalid("compile-time region is not uniquely anchored"))?;
             let fragment = Self { package, identifier: block.identifier.text().to_owned(),
                 source: canonical.source.clone(), selector, span: block.span };
             let node = Node::new(NodeKind::ComptimeSource, serde_json::to_vec(&fragment)?,
                 vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: known.executable_file() }])?;
-            Ok(DiscoveredFragment { authored: fragment, node })
+            #[cfg(feature = "compiler-kernel")]
+            let body = wosy_compiler::derive_scalar_comptime_body(&_syntax)
+                .ok_or(Error::Invalid("canonical compile-time body no longer derives"))?;
+            Ok(DiscoveredFragment {
+                authored: fragment, node,
+                #[cfg(feature = "compiler-kernel")] body,
+            })
         }).collect()
     }
 }

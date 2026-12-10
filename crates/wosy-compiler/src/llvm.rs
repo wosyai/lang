@@ -4726,6 +4726,9 @@ fn emit_block_at<'ctx, 'module>(
     block: &ScalarBlock,
     emission: BlockEmission<'_, 'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
+    if block.compile_time.is_some() {
+        return Err("unspecialized comptime region cannot be emitted to the runtime".to_owned());
+    }
     if let Some(lifetimes) = &mut state.capture_lifetimes {
         lifetimes.enter_scope();
     }
@@ -4828,6 +4831,9 @@ fn emit_project_block_at<'ctx, 'module>(
     modules: &[&ScalarModule],
     emission: BlockEmission<'_, 'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
+    if block.compile_time.is_some() {
+        return Err("unspecialized comptime region cannot be emitted to the runtime".to_owned());
+    }
     if let Some(lifetimes) = &mut state.capture_lifetimes {
         lifetimes.enter_scope();
     }

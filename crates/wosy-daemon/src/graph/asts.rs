@@ -1,7 +1,7 @@
 //! AST lookup is a typed storage index, not visibility of arbitrary content.
 //! Every candidate is selected from a file header already reachable through a
 //! source capability. A newly connected project can share its locked files.
-use super::{load, Edge, EdgeKind, Error, GraphRead, Node, NodeId, NodeKind};
+use super::{load, EdgeKind, Error, GraphRead, Node, NodeId, NodeKind};
 use serde::Deserialize;
 use surrealkv::Transaction;
 use wosy_protocol::Identity;
