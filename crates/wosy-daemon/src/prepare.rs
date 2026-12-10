@@ -307,7 +307,7 @@ pub async fn prepare_revision(
     }
 }
 
-pub(crate) pub(crate) fn compiler_diagnostic(diagnostic: wosy_compiler::Diagnostic) -> wosy_protocol::Diagnostic {
+pub(crate) fn compiler_diagnostic(diagnostic: wosy_compiler::Diagnostic) -> wosy_protocol::Diagnostic {
     use wosy_compiler::{DiagnosticLabelKind, DiagnosticSeverity};
     use wosy_protocol::{Diagnostic, DiagnosticLabel, Severity};
     let severity = match diagnostic.severity {
