@@ -851,7 +851,7 @@ fn runtime_edge_evidence_executes_the_selected_fixed_guard_and_keeps_unknown_eff
 #[test]
 fn a_nested_checked_write_and_address_share_the_same_observed_parent_lane() {
     use wosy_compiler::StdlibPolicySource;
-    for sparse in [false, true] {
+    for variant in ["dense", "written", "observed"] {
         let source = SourceIdentity::new("project".into(), "fixture".into(), "nested-live-index-address.w".into(), "r1".into());
         let text = r#"%%start
             bool() probe = fn {
@@ -862,10 +862,14 @@ fn a_nested_checked_write_and_address_share_the_same_observed_parent_lane() {
             };
             probe();
         %%end"#;
-        let text = if sparse {
-            text.replace("u8[2][2] grid = [[1, 2], [3, 4]];",
-                "u8[2][2] grid; grid[0] = [1, 2]; grid[1] = [3, 4];")
-        } else { text.to_owned() };
+        let text = match variant {
+            "written" => text.replace("u8[2][2] grid = [[1, 2], [3, 4]];",
+                "u8[2][2] grid; grid[0] = [1, 2]; grid[1] = [3, 4];"),
+            "observed" => text.replace("u8[2][2] grid = [[1, 2], [3, 4]];",
+                "u8[2][2] grid; u8[2] sampled = grid[0]; u8 prior = sampled[0];")
+                .replace("grid[1][1] == 4", "grid[0][0] == prior"),
+            _ => text.to_owned(),
+        };
         let parsed = parse_source(source.clone(), text, &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
@@ -881,7 +885,7 @@ fn a_nested_checked_write_and_address_share_the_same_observed_parent_lane() {
         let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
             else { panic!("selected main flow"); };
         let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
-        assert!(run.pending.is_empty() && run.contract_failures.is_empty(), "{:?}",
+        assert!(run.pending.is_empty() && run.contract_failures.is_empty(), "{variant}: {:?}",
             run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
         let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
             target.template.function.name == "probe")).expect("actual call");
