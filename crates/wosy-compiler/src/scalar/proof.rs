@@ -18,6 +18,8 @@ pub struct PreparedProofSelector {
     /// position. Different arities never fall back to another arm's plan.
     pub incompatible_instances: Vec<super::SemanticInstanceId>,
 }
+mod attachments;
+pub use attachments::{ProofQuantifierAttachment, ProofSyntaxAtom, SemanticProofAttachment};
 mod verify;
 mod domain;
 mod rewrite;

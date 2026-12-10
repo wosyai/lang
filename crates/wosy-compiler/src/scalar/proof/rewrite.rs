@@ -172,7 +172,7 @@ fn existential_shape<'a>(form: &'a ProofTypedForm, terms: &'a [PreparedProofTerm
     }
 }
 
-fn same_shape(left: &ProofTypedNode, right: &ProofTypedNode, terms: &[PreparedProofTermType]) -> bool {
+pub(super) fn same_shape(left: &ProofTypedNode, right: &ProofTypedNode, terms: &[PreparedProofTermType]) -> bool {
     same_shape_in_scope(left, right, terms, &[])
 }
 

@@ -57,13 +57,29 @@ pub(in crate::scalar) struct ProofInstantiations {
     overloads: ScalarOverloadEnvironment,
     entries: Mutex<HashMap<Key, Materialization>>,
     namespace: OnceLock<typing::ProofNamespace>,
+    attachments: OnceLock<BTreeMap<SemanticModuleId, BTreeMap<String, Arc<[usize]>>>>,
 }
 
 impl ProofInstantiations {
     pub(in crate::scalar) fn new(
         declarations: ScalarDeclarationEnvironment, overloads: ScalarOverloadEnvironment,
     ) -> Self {
-        Self { declarations, overloads, entries: Mutex::new(HashMap::new()), namespace: OnceLock::new() }
+        Self { declarations, overloads, entries: Mutex::new(HashMap::new()), namespace: OnceLock::new(), attachments: OnceLock::new() }
+    }
+
+    pub(in crate::scalar) fn attachments(
+        &self, prepared: &PreparedScalarProject, module: &SemanticModuleId, name: &str,
+    ) -> Option<Arc<[usize]>> {
+        self.attachments.get_or_init(|| {
+            let mut modules = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
+            for index in 0..prepared.proof_declarations().len() {
+                let Some(selector) = prepared.proof_binding_selector(index) else { continue; };
+                modules.entry(SemanticModuleId::from(&selector.module)).or_default()
+                    .entry(selector.member.clone()).or_default().push(index);
+            }
+            modules.into_iter().map(|(module, members)| (module, members.into_iter()
+                .map(|(member, declarations)| (member, Arc::from(declarations))).collect())).collect()
+        }).get(module)?.get(name).cloned()
     }
 
     pub(in crate::scalar) fn get(&self, ordinal: usize, instance: &SemanticInstanceId) -> Option<Arc<PreparedProofInstance>> {

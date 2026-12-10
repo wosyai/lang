@@ -137,6 +137,40 @@ pub struct ProofTypedNode {
 }
 
 impl ProofTypedNode {
+    /// Identify existential binders among possible result expressions.
+    /// The executed branch must still provide a receipt for its binder;
+    /// mere syntactic presence never validates a witness.
+    pub(in crate::scalar) fn witness_binders(&self) -> Option<Vec<(ByteSpan, &ScalarType)>> {
+        fn collect<'a>(node: &'a ProofTypedNode, binders: &mut Vec<(ByteSpan, &'a ScalarType)>) -> bool {
+            match &node.form {
+                ProofTypedForm::Logical(ProofLogicalBinding::Existential { binder, ty, .. }) => {
+                    binders.push((*binder, ty));
+                    true
+                }
+                ProofTypedForm::ExpressionBlock { terminated, expressions, .. }
+                    if terminated.last() == Some(&false) =>
+                        expressions.last().is_some_and(|tail| collect(tail, binders)),
+                ProofTypedForm::Apply { operation: SemanticOperation::SelectValue, operands } => {
+                    let [condition, left, right] = operands.as_slice() else { return false; };
+                    match condition.form {
+                        ProofTypedForm::Constant(SemanticConstant::Boolean(true)) => collect(left, binders),
+                        ProofTypedForm::Constant(SemanticConstant::Boolean(false)) => collect(right, binders),
+                        _ => {
+                            let left = collect(left, binders);
+                            collect(right, binders) || left
+                        },
+                    }
+                }
+                ProofTypedForm::MatchShape { arms, .. } =>
+                    arms.iter().fold(false, |found, arm| collect(arm, binders) || found),
+                ProofTypedForm::MatchArmShape { body, .. } => collect(body, binders),
+                _ => false,
+            }
+        }
+        let mut binders = Vec::new();
+        collect(self, &mut binders).then_some(binders)
+    }
+
     /// An unadorned block with one final expression changes neither the
     /// proof goal nor its lexical inputs. Do not skip an instruction,
     /// unsafe boundary, or a non-literal branch while exposing the goal.
@@ -662,12 +696,8 @@ fn check_one(
     }).collect();
     check.expression(&proof.conclusion, &exit, &entry, Some(&ScalarType::Bool));
     let conclusion = check.last_term();
-    let witness_type = check.terms.get(conclusion).and_then(|term|
-        match &term.graph.transparent_goal().form {
-            ProofTypedForm::Logical(ProofLogicalBinding::Existential { ty, .. }) => Some(ty.clone()),
-            _ => None,
-        });
-    let steps = check.steps(&proof.steps, &exit, &entry, witness_type.as_ref());
+    let witness_goal = check.terms.get(conclusion).map(|term| term.graph.clone());
+    let steps = check.steps(&proof.steps, &exit, &entry, witness_goal.as_ref());
     binding.plan = Some(PreparedProofPlan {
         applicability, universal_domains, conclusion, decreases, steps,
     });
@@ -985,7 +1015,7 @@ impl Checker<'_> {
     }
 
     fn steps(
-        &mut self, body: &[ProofSyntaxStep], scope: &Scope, entry: &Scope, witness_type: Option<&ScalarType>,
+        &mut self, body: &[ProofSyntaxStep], scope: &Scope, entry: &Scope, witness_goal: Option<&ProofTypedNode>,
     ) -> Vec<PreparedProofStep> {
         let mut normalized = Vec::new();
         for step in body {
@@ -995,6 +1025,12 @@ impl Checker<'_> {
                     PreparedProofRule::Show(self.last_term())
                 }
                 ProofSyntaxOperation::Witness(value) => {
+                    let candidates = witness_goal.and_then(ProofTypedNode::witness_binders);
+                    let witness_type = candidates.as_ref().and_then(|candidates| {
+                        let (_, first) = candidates.first()?;
+                        candidates.iter().all(|(_, ty)| super::super::scalar_type_equal_with_array_widening(first, ty, false))
+                            .then_some(*first)
+                    });
                     self.expression(value, scope, entry, witness_type);
                     PreparedProofRule::Witness(self.last_term())
                 }
@@ -1016,10 +1052,20 @@ impl Checker<'_> {
                 }
                 ProofSyntaxOperation::If { condition, then_steps, else_steps } => {
                     self.expression(condition, scope, entry, Some(&ScalarType::Bool));
+                    let condition = self.last_term();
+                    let matching_goal = witness_goal.and_then(|goal| {
+                        let ProofTypedForm::Apply { operation: SemanticOperation::SelectValue, operands } =
+                            &goal.transparent_goal().form else { return None; };
+                        let [selector, yes, no] = operands.as_slice() else { return None; };
+                        super::rewrite::same_shape(selector, &self.terms.get(condition)?.graph, &self.terms)
+                            .then_some((yes, no))
+                    });
+                    let (then_goal, else_goal) = matching_goal.map_or((witness_goal, witness_goal),
+                        |(yes, no)| (Some(yes), Some(no)));
                     PreparedProofRule::If {
-                        condition: self.last_term(),
-                        then_steps: self.steps(then_steps, scope, entry, witness_type),
-                        else_steps: self.steps(else_steps, scope, entry, witness_type),
+                        condition,
+                        then_steps: self.steps(then_steps, scope, entry, then_goal),
+                        else_steps: self.steps(else_steps, scope, entry, else_goal),
                     }
                 }
                 ProofSyntaxOperation::Match { scrutinee, arms } => {
@@ -1064,7 +1110,7 @@ impl Checker<'_> {
                             tag: variant.tag,
                             access,
                             parameters: arm.parameters.clone(),
-                            steps: self.steps(&arm.steps, &local, entry, witness_type),
+                            steps: self.steps(&arm.steps, &local, entry, witness_goal),
                         });
                     }
                     if seen.len() != variants.len() {

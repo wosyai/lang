@@ -22,6 +22,8 @@ pub enum SemanticQuery {
     Operands { root: SemanticExecutionAddress, parent: SemanticNode },
     Flow(SemanticExecutionAddress),
     Capture { root: SemanticExecutionAddress, slot: usize },
+    /// Exact proof membership, including the authoritative empty set.
+    ProofAttachments { module: SemanticModuleId, member: String },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -82,6 +84,7 @@ pub enum SemanticFact {
     Operands(Vec<SemanticOperand>),
     Flow(SemanticFlow),
     Capture(SemanticCaptureFact),
+    ProofAttachments(Vec<super::super::proof::SemanticProofAttachment>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -111,7 +114,7 @@ pub struct SemanticCaptureFact {
 }
 
 /// Version of the portable query/result contract, not a cache version.
-pub const SEMANTIC_QUERY_CONTRACT: u32 = 1;
+pub const SEMANTIC_QUERY_CONTRACT: u32 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SemanticReceipt {
@@ -542,6 +545,15 @@ fn compare_query(
     match query {
         SemanticQuery::ModuleMember { module, name } =>
             prepared.semantic_module_member(module, name).result.map(SemanticFact::MemberType),
+        SemanticQuery::ProofAttachments { module, member } =>
+            prepared.semantic_modules().module(prepared.project(), module).bind(|_| {
+                let ordinals = prepared.proof_attachments(module, member).unwrap_or_default();
+                let attached = ordinals.iter().map(|ordinal| Some(super::super::proof::SemanticProofAttachment::from_prepared(
+                    prepared.proof_declarations().get(*ordinal)?,
+                    prepared.proof_binding_selector(*ordinal)?,
+                ))).collect::<Option<Vec<_>>>();
+                attached.map_or(SemanticLookup::Unavailable, |attached| SemanticLookup::Found(SemanticFact::ProofAttachments(attached)))
+            }),
         SemanticQuery::CallableTemplates(id) =>
             prepared.semantic_templates(id).result.map(|templates| {
                 let mut identities = templates.into_iter().map(|template| template.id).collect::<Vec<_>>();

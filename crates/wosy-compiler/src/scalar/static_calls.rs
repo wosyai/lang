@@ -328,6 +328,12 @@ impl PreparedScalarProject {
         })
     }
 
+    pub(in crate::scalar) fn proof_attachments(
+        &self, module: &SemanticModuleId, member: &str,
+    ) -> Option<std::sync::Arc<[usize]>> {
+        self.proof_instances.as_ref()?.attachments(self, module, member)
+    }
+
     /// Materialize a selected concrete instance against this Prepare's
     /// canonical identities. This is typing, not evidence of reachability.
     pub fn materialize_proof_instance(
