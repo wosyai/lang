@@ -46,6 +46,20 @@ pub(super) fn with_release<'ctx>(
         })
 }
 
+/// Move one complete descriptor only after its precise installed owner has
+/// been selected. Extent and captured callback survive; the old inline
+/// descriptor is cleared before the enclosing object can be destroyed.
+#[cfg(test)]
+pub(super) fn take_installed_descriptor<'ctx>(
+    context: &'ctx Context, builder: &Builder<'ctx>, source: PointerValue<'ctx>,
+) -> Result<StructValue<'ctx>, String> {
+    let ty = descriptor_type(context);
+    let receipt = builder.build_load(ty, source, "exported_field_descriptor")
+        .map_err(builder_error)?.into_struct_value();
+    builder.build_store(source, ty.const_zero()).map_err(builder_error)?;
+    Ok(receipt)
+}
+
 pub(super) fn release_backing<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,

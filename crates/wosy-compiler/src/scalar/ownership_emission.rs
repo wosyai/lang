@@ -964,7 +964,51 @@ pub(super) struct QualifiedElementEmissionPlan<'p> {
     pub(super) reads: super::SemanticReads,
 }
 
+/// Narrow backend binding for a descriptor installed directly in a
+/// prepared local. A grouped/nested descriptor requires its own
+/// field-path binding rather than a guessed field offset.
+pub(crate) struct ProjectedFieldElementSite<'p> {
+    prepared: &'p PreparedScalarProject,
+    scope: &'p super::SemanticExecutionAddress,
+    instance: Option<&'p super::SemanticInstanceId>,
+    installation: SemanticFlowPoint,
+    receiver: usize,
+    projection: &'p SemanticProjection,
+    publication_edges: &'p [SemanticFlowEdge],
+}
+
+impl ProjectedFieldElementSite<'_> {
+    pub(crate) fn installed_projection(
+        &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
+        instance: Option<&super::SemanticInstanceId>, installation: SemanticFlowPoint, receiver: usize,
+    ) -> Option<&SemanticProjection> {
+        (std::ptr::eq(self.prepared, prepared) && self.scope == scope && self.instance == instance
+            && self.installation == installation && self.receiver == receiver).then_some(self.projection)
+    }
+
+    pub(crate) fn publishes_on(&self, edge: SemanticFlowEdge) -> bool {
+        self.publication_edges.contains(&edge)
+    }
+}
+
 impl QualifiedElementEmissionPlan<'_> {
+    pub(super) fn projected_site(&self) -> Option<ProjectedFieldElementSite<'_>> {
+        use super::{SemanticLocalSlot, SemanticStorageFact};
+        use super::ownership_subplaces::Segment;
+        let SemanticStorageFact::Local(SemanticLocalSlot::Item { block, item, slot }) =
+            self.publication.descriptor.storage_root()? else { return None; };
+        let [Segment::Field { owner, name }] = self.publication.descriptor.suffix() else { return None; };
+        let ResourcePort::Field { field: projection @ SemanticProjection::Field {
+            owner: prepared_owner, name: prepared_name, bits: None, raw_receiver: false,
+        }, .. } = &self.publication.field else { return None; };
+        if owner != prepared_owner || name != prepared_name { return None; }
+        Some(ProjectedFieldElementSite {
+            prepared: self.prepared, scope: &self.context.scope, instance: self.context.instance.as_ref(),
+            installation: SemanticFlowPoint::Install { block: *block, item: *item }, receiver: *slot,
+            projection, publication_edges: &self.publication.edges,
+        })
+    }
+
     pub(super) fn bind(
         &self, prepared: &PreparedScalarProject, context: &Context,
     ) -> Option<(&AllocatorReceipt, &ownership_analysis::AnchoredFieldPublication)> {

@@ -607,6 +607,57 @@ pub(super) fn projected_backing_retirement<'ctx, 'module>(
     emit
 }
 
+/// Installed descriptor in the genuine field slot. Never capture a
+/// construction temporary, a name lookup made after reassignment,
+/// or an address reconstructed from the returned element.
+#[cfg(test)]
+pub(super) struct InstalledFieldElement<'ctx, 'p> {
+    descriptor: PointerValue<'ctx>,
+    element: ScalarType,
+    authorization: &'p crate::scalar::ProjectedFieldElementSite<'p>,
+}
+
+#[cfg(test)]
+impl<'ctx, 'p> InstalledFieldElement<'ctx, 'p> {
+    pub(super) fn capture(
+        context: &'ctx Context, state: &EmitState<'ctx, '_>, nodes: &CallableBodyCallNodes<'_>,
+        binding: &crate::ScalarBinding, receiver: usize, container: PointerValue<'ctx>,
+        prepared: &crate::PreparedScalarProject, scope: &crate::SemanticExecutionAddress,
+        instance: Option<&crate::SemanticInstanceId>, authorization: &'p crate::scalar::ProjectedFieldElementSite<'p>,
+    ) -> Result<Self, String> {
+        let installation = nodes.semantic_binding_install(binding).ok_or("field owner has no prepared installation")?;
+        let projection = authorization.installed_projection(prepared, scope, instance, installation, receiver)
+            .ok_or("field descriptor does not belong to this prepared receiver")?;
+        let crate::SemanticProjection::Field { owner, name, bits: None, raw_receiver: false } = projection
+            else { return Err("field receipt must name an ordinary inline descriptor".into()); };
+        let Some(ScalarType::Struct(id)) = binding.receivers.get(receiver).map(|row| &row.ty)
+            else { return Err("field receipt requires a genuinely installed nominal receiver".into()); };
+        let record = memory::structure(state.structs, id.clone())?;
+        if record.name != owner.name || crate::SemanticModuleId::from(&id.source) != owner.module {
+            return Err("field receipt selected a different nominal owner".into());
+        }
+        let mut matching = record.fields.iter().filter(|field| field.name == *name);
+        let selected = matching.next().ok_or("missing exact field descriptor")?;
+        if matching.next().is_some() || selected.packed_bits.is_some() {
+            return Err("field descriptor must be an exact independent slot".into());
+        }
+        let ScalarType::RuntimeArray { element, .. } = &selected.ty
+            else { return Err("selected field has no runtime-array descriptor".into()); };
+        let descriptor = memory::resolved_field_pointer(context, state, container, &selected.id)?;
+        Ok(Self { descriptor, element: (**element).clone(), authorization })
+    }
+
+    pub(super) fn take_on(
+        self, context: &'ctx Context, builder: &Builder<'ctx>, edge: crate::SemanticFlowEdge,
+    ) -> Result<(StructValue<'ctx>, ScalarType), String> {
+        if !self.authorization.publishes_on(edge) {
+            return Err("prepared field descriptor must move on its publication edge".into());
+        }
+        let receipt = runtime_array::take_installed_descriptor(context, builder, self.descriptor)?;
+        Ok((receipt, self.element))
+    }
+}
+
 #[cfg(test)]
 pub(super) struct BoundProjectedMaterialization<'ctx> {
     output: usize,
