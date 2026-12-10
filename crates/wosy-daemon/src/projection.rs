@@ -149,17 +149,27 @@ pub async fn admit_projection(
     Ok(ReadyProjection { inputs, job, projection })
 }
 
-/// Reuse an actual persisted Check projection. The recorded job must consume
-/// this ready snapshot, the producer and exact Prepare/Comptime links must
-/// match, and the reattached root receives the caller's own new lease.
-pub async fn restore_check_projection(
+/// Reattach completed work only to the same immutable compiler inputs and
+/// producer. The new snapshot retains its own source event and annotations;
+/// returning reusable compiler work does not rewind the source observation.
+pub enum RestoredProjection {
+    Build(SnapshotId, BuildRecord),
+    Check(SnapshotId, CheckRecord),
+}
+
+pub async fn restore_projection(
     store: &GraphStore,
     ready: &ReadyProjection,
     grant: LeaseGrant,
     now: u64,
-) -> Result<Option<(SnapshotId, CheckRecord)>, Error> {
+) -> Result<Option<RestoredProjection>, Error> {
     use crate::graph::JobPhase;
-    if ready.projection != wosy_protocol::Projection::Check { return Ok(None); }
+    use wosy_protocol::Projection;
+    let (phase, role, kind) = match ready.projection {
+        Projection::Parse => return Ok(None),
+        Projection::Build => (JobPhase::Build, RootKind::Build, NodeKind::Build),
+        Projection::Check => (JobPhase::Check, RootKind::Check, NodeKind::Check),
+    };
     let Some(job) = ready.job else { return Ok(None); };
     let Some((_, read)) = store.read_authorized(ready.inputs.wire(), grant.principal, now).await?
         else { return Ok(None); };
@@ -167,24 +177,37 @@ pub async fn restore_check_projection(
     let mut selected = read.selected_snapshot()?;
     drop(read);
     let prepare = selected.roots.get(&RootKind::Preparation).copied()
-        .ok_or(Error::Invalid("cached Check lacks selected Prepare"))?;
+        .ok_or(Error::Invalid("completed projection lacks selected Prepare"))?;
     let comptime = selected.roots.get(&RootKind::Comptime).copied()
-        .ok_or(Error::Invalid("cached Check lacks selected Comptime"))?;
+        .ok_or(Error::Invalid("completed projection lacks selected Comptime"))?;
     let inputs = [
         Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: prepare },
         Edge { kind: EdgeKind::DerivedFrom, slot: 1, to: comptime },
     ];
-    if saved.kind() != NodeKind::Check || request.phase != JobPhase::Check
-        || request.inputs != [prepare, comptime]
+    if saved.kind() != kind || request.phase != phase || request.inputs != [prepare, comptime]
         || !saved.edges().iter().filter(|edge| edge.kind == EdgeKind::DerivedFrom).eq(inputs.iter())
     {
-        return Err(Error::Invalid("completed Check job does not apply to these compiler inputs"));
+        return Err(Error::Invalid("completed projection job does not apply to these compiler inputs"));
     }
-    let (producer, result): (Producer, CheckRecord) = serde_json::from_slice(saved.data())?;
-    if producer != (Producer::Check { version: request.producer }) {
-        return Err(Error::Invalid("completed Check record came from a different producer"));
+    let expected_version = request.producer;
+    selected.roots.insert(role, saved.id()?);
+    match ready.projection {
+        Projection::Build => {
+            let (producer, result): (Producer, BuildRecord) = serde_json::from_slice(saved.data())?;
+            if producer != (Producer::Build { version: expected_version }) {
+                return Err(Error::Invalid("completed Build record came from a different producer"));
+            }
+            let root = store.publish_with_lease(&selected, [], Some(grant)).await?;
+            Ok(Some(RestoredProjection::Build(root, result)))
+        }
+        Projection::Check => {
+            let (producer, result): (Producer, CheckRecord) = serde_json::from_slice(saved.data())?;
+            if producer != (Producer::Check { version: expected_version }) {
+                return Err(Error::Invalid("completed Check record came from a different producer"));
+            }
+            let root = store.publish_with_lease(&selected, [], Some(grant)).await?;
+            Ok(Some(RestoredProjection::Check(root, result)))
+        }
+        Projection::Parse => unreachable!("Parse has no persisted derivation"),
     }
-    selected.roots.insert(RootKind::Check, saved.id()?);
-    let root = store.publish_with_lease(&selected, [], Some(grant)).await?;
-    Ok(Some((root, result)))
 }
