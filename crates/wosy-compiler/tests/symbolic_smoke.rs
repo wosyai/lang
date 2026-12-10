@@ -1899,6 +1899,8 @@ fn an_interior_rebound_view_keeps_its_constant_factory_and_rebased_override() {
     let parsed = parse_source(source.clone(), r#"%%start
         struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
         u8(u64) factory = fn(_index) { 7 };
+        generic T;
+        T(*?u8) load_array = fn(raw) { unsafe { core.load<T>(core.pointer_cast<*?T>(raw)) } };
         unit(u64) report = fn(count) {
             *?u8 backing = null;
             Allocator heap = {
@@ -1912,9 +1914,12 @@ fn an_interior_rebound_view_keeps_its_constant_factory_and_rebased_override() {
             u64 extent = if (count < 2) { core.add_wrapping<u64>(count, 100000000) } else { 0 };
             $heap u8[] generated =? [factory; extent];
             if (&generated != null && extent != 0) { unsafe {
-                core.rebind(&view, core.offset<u8>(backing, 2000), 3);
+                *?u8 start = core.offset<u8>(backing, 2000);
+                core.rebind(&view, start, 3);
                 view[1] = 19;
-                core.require(false, {.stdout = ""; .stderr = "selected interior generator"; .code = 1;
+                u8[3] loaded = load_array<u8[3]>(start);
+                core.require(loaded[0] != 7 || loaded[1] != 19 || loaded[2] != 7,
+                    {.stdout = ""; .stderr = "selected interior generator"; .code = 1;
                     .files = [{.path = "selected.json"; .state = {.selected = view;};}];});
                 core.invalidate(&view);
                 core.invalidate(&generated);
