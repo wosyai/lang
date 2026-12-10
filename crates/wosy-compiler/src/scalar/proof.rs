@@ -759,9 +759,9 @@ core.rewrite(out == input, _ == input);
         let prepared = prepare_text(r#"%%start
 u8(u8) echo = fn(v) { v };
 proof local_rewrite for echo(input) -> (out)
-ensures ({ u8 local = input; local = core.add_wrapping(local, 1); local == core.add_wrapping(out, 1) })
+ensures ({ u8 local = input; local = core.add_wrapping<u8>(local, 1); local == core.add_wrapping<u8>(out, 1) })
 {
-    core.rewrite(input == out, { u8 local = _; local = core.add_wrapping(local, 1); local == core.add_wrapping(out, 1) });
+    core.rewrite(input == out, { u8 local = _; local = core.add_wrapping<u8>(local, 1); local == core.add_wrapping<u8>(out, 1) });
 }
 %%end"#).unwrap();
         let binding = &prepared.typed_proof_bindings()[0];
