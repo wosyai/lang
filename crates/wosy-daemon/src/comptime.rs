@@ -1,5 +1,7 @@
 //! The daemon selects fragments, never executes them. The client runs the
 //! builder/runner and contributes immutable, context-bound result nodes.
+mod rank;
+
 use crate::graph::{Edge, EdgeKind, Error, Node, NodeId, NodeKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -290,7 +292,9 @@ fn result_root(results: impl IntoIterator<Item = (Invocation, ComptimeKey, Node)
         }
     }
     let mut edges = Vec::new();
-    let mut nodes: Vec<_> = values.into_values().map(|(_, value)| value).collect();
+    let mut nodes = Vec::new();
+    edges.extend(rank::build(&values, &mut nodes)?);
+    nodes.extend(values.into_values().map(|(_, value)| value));
     for (slot, (invocation, (key, id))) in bindings.into_iter().enumerate() {
         let binding = Node::new(NodeKind::ComptimeInvocation,
             serde_json::to_vec(&(invocation, key))?,
@@ -313,6 +317,15 @@ pub struct AcceptedComptime {
 }
 
 impl AcceptedComptime {
+    /// Select one exact value from an authenticated prior result root
+    /// without loading unrelated invocations or payloads. Roots predating
+    /// the value index are ordinary point-lookup misses.
+    pub async fn rank(
+        graph: &crate::graph::GraphRead<'_>, expected: &ComptimeInputs,
+    ) -> Result<Option<ComptimeValue>, Error> {
+        rank::read(graph, expected).await
+    }
+
     pub async fn read(graph: &crate::graph::GraphRead<'_>) -> Result<Self, Error> {
         let root = graph.component_async(crate::graph::RootKind::Comptime).await?
             .ok_or(Error::Invalid("projection has no accepted comptime values"))?;
@@ -321,7 +334,7 @@ impl AcceptedComptime {
         }
         let mut values = BTreeMap::<ComptimeKey, (NodeId, ComptimeInputs, ComptimeValue)>::new();
         let mut bindings = BTreeMap::new();
-        if root.edges().iter().any(|edge| edge.kind != EdgeKind::Contains) {
+        if root.edges().iter().any(|edge| !matches!((edge.kind, edge.slot), (EdgeKind::Contains, _) | (EdgeKind::About, 0))) {
             return Err(Error::Invalid("compile-time result root contains the wrong relation"));
         }
         for binding in graph.selected_children_async(&root, EdgeKind::Contains).await? {

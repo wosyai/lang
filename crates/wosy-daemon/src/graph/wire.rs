@@ -19,6 +19,7 @@ const KINDS: &[NodeKind] = &[
     NodeKind::ComptimeSource, NodeKind::ComptimeDraft, NodeKind::ComptimeTyping,
     NodeKind::ComptimeLexicalAst, NodeKind::ComptimeWatchPolicy, NodeKind::ComptimeWatchedFile,
     NodeKind::ComptimeResultSchema, NodeKind::FileLineageIndex, NodeKind::FileIncarnation,
+    NodeKind::ComptimeLookup,
 ];
 
 fn u32_bytes(n: usize) -> Result<[u8; 4], Error> {

@@ -122,6 +122,7 @@ pub enum NodeKind {
     ComptimeResultSchema,
     FileLineageIndex,
     FileIncarnation,
+    ComptimeLookup,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -757,9 +758,21 @@ mod tests {
         };
         let value = ComptimeValue { evaluated_key: input.key().unwrap(), value: vec![42] };
         let invocations = [Identity([7; 32]), Identity([8; 32])];
-        let (root, evaluations) = accept_results(Identity([1; 32]), invocations.iter().map(|&fragment|
-            ExpectedInvocation { fragment, inputs: input.clone(), retained: Some(value.clone()) }).collect(),
+        let mut expected: Vec<_> = invocations.iter().map(|&fragment|
+            ExpectedInvocation { fragment, inputs: input.clone(), retained: Some(value.clone()) }).collect();
+        // More than one leaf and an independent keyed specialization for
+        // each extra invocation. The ranking query does not load the rest.
+        for id in 10..30 {
+            let specialized = ComptimeInputs { specialize: [id; 32], ..input.clone() };
+            expected.push(ExpectedInvocation {
+                fragment: Identity([id; 32]),
+                retained: Some(ComptimeValue { evaluated_key: specialized.key().unwrap(), value: vec![id] }),
+                inputs: specialized,
+            });
+        }
+        let (root, evaluations) = accept_results(Identity([1; 32]), expected,
             vec![], |_, _| Ok(())).unwrap();
+        assert!(evaluations.iter().filter(|node| node.kind() == NodeKind::ComptimeLookup).count() > 1);
         snapshot.roots.insert(RootKind::Comptime, root.id().unwrap());
         nodes.extend(evaluations);
         nodes.extend([dependency, root]);
@@ -774,7 +787,15 @@ mod tests {
         assert_eq!(accepted.get(invocations[1], specialization, &input), Some(&value));
         assert!(accepted.get(Identity([6; 32]), specialization, &input).is_none());
         assert_eq!(accepted.reusable_value(&input).unwrap(), Some(&value));
+        assert_eq!(AcceptedComptime::rank(&read, &input).await.unwrap(), Some(value.clone()));
+        for id in 10..30 {
+            let specialized = ComptimeInputs { specialize: [id; 32], ..input.clone() };
+            let result = AcceptedComptime::rank(&read, &specialized).await.unwrap().unwrap();
+            assert_eq!(result.evaluated_key, specialized.key().unwrap());
+            assert_eq!(result.value, [id]);
+        }
         let changed = ComptimeInputs { identifier: "another_table".into(), ..input };
+        assert!(AcceptedComptime::rank(&read, &changed).await.unwrap().is_none());
         assert!(accepted.get(invocations[0], specialization, &changed).is_none());
         assert!(accepted.reusable_value(&changed).unwrap().is_none());
         drop(read);
