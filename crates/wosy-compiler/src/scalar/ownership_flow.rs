@@ -100,7 +100,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) qualified_fields: Vec<QualifiedFieldSite>,
     pub(super) qualified_field_routes: Vec<super::ownership_subplaces::QualifiedFieldRoute>,
     pub(super) value_sources: Vec<ValueTransport>,
-    pub(super) scalar_results: Vec<usize>,
+    pub(super) local_value_results: Vec<usize>,
     pub(super) value_joins: Vec<super::ownership_subplaces::ValueJoin>,
     pub(super) dynamic_references: Vec<super::ownership_subplaces::DynamicDemand>,
     pub(super) dynamic_writes: Vec<super::ownership_subplaces::DynamicWrite>,
@@ -822,7 +822,7 @@ pub(super) fn lower_origins_with_demand(
         root: root.clone(), context, resource_anchors: std::sync::OnceLock::new(), origin_anchors: std::sync::OnceLock::new(), graph, keys: lower.keys, authored_null_values, points, point_anchors: ordered_points, edge_guards, allocation_address_guards, topology: std::sync::OnceLock::new(), sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
-        completion, terminal: points_at_terminal, bindings, qualified_fields, qualified_field_routes, value_sources: access.value_sources, scalar_results: access.scalar_results, value_joins, dynamic_references, dynamic_writes, descriptor_subplaces, transfers: transports, old_value_backing_moves, old_value_discards, closures,
+        completion, terminal: points_at_terminal, bindings, qualified_fields, qualified_field_routes, value_sources: access.value_sources, local_value_results: access.local_value_results, value_joins, dynamic_references, dynamic_writes, descriptor_subplaces, transfers: transports, old_value_backing_moves, old_value_discards, closures,
     })
 }
 
@@ -2282,8 +2282,12 @@ u8() inspect = fn {
 "#);
         let context = Context::validated(&root, None).unwrap();
         let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
-        let BodyDerivation::Observed { local, .. } = &analysis.bodies[&context] else { panic!("typed body"); };
+        let BodyDerivation::Observed { local, observed, .. } = &analysis.bodies[&context] else { panic!("typed body"); };
         let receiver = &local.resource_ports().bindings[0];
+        assert!(matches!(&local.bindings[0].ty, SemanticType::Array { .. }));
+        assert!(observed.unresolved_transfers.iter().all(|&index|
+            local.transfers[index].commit != local.bindings[0].install),
+            "fixed scalar construction must not invent a transferred backing");
         let selected = LocalStoragePlan { receiver: receiver.clone(), placement: LocalPlacement::FrameSlot };
         let plan = analysis.local_emission_plan(&context, &[selected.clone()]).expect("the indexed borrow stays in this frame");
         assert_eq!(plan.bind(&prepared, &context).unwrap().named_retirement(receiver), Ok(NamedDisposition::FrameSlot));

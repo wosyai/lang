@@ -643,13 +643,21 @@ fn closure_constructions_where(
     }).collect()
 }
 
+/// Layout-only shape: no checked references, descriptors, or runtime extent.
+pub(super) fn fixed_scalar_array(ty: &SemanticType) -> bool {
+    let SemanticType::Array { element: mut_element, .. } = ty else { return false; };
+    let mut element = mut_element.as_ref();
+    while let SemanticType::Array { element: next, .. } = element { element = next; }
+    matches!(element, SemanticType::Primitive(_))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PreparedAccesses {
     pub(super) flow: SemanticFlow,
     pub(super) places: Vec<AccessOccurrence>,
     pub(super) calls: Vec<CallOccurrence>,
     pub(super) value_sources: Vec<ValueTransport>,
-    pub(super) scalar_results: Vec<usize>,
+    pub(super) local_value_results: Vec<usize>,
     pub(super) resource_intents: Vec<(SemanticFlowPoint, ResourceIntent)>,
     pub(super) region_releases: Vec<(SemanticFlowPoint, AllocatorSelection)>,
     pub(super) block_assignments: Vec<AssignmentOccurrence>,
@@ -871,7 +879,7 @@ pub(super) fn place_accesses(
     let mut places = Vec::new();
     let mut calls = Vec::new();
     let mut value_sources = Vec::new();
-    let mut scalar_results = Vec::new();
+    let mut local_value_results = Vec::new();
     let mut qualifiers = Vec::new();
     let mut constructed_structs = std::collections::BTreeSet::new();
     let mut expression_assignments = Vec::new();
@@ -886,12 +894,16 @@ pub(super) fn place_accesses(
         let node = SemanticNode::Expression(ordinal);
         if let Some(transport) = inspect_value_transport(session, root, ordinal, tag, &ty)? {
             value_sources.push(transport);
-        } else if matches!(ty, SemanticType::Primitive(_))
-            && !matches!(tag, SemanticOperation::InvokeName | SemanticOperation::InvokePlace)
+        } else if (matches!(ty, SemanticType::Primitive(_))
+            && !matches!(tag, SemanticOperation::InvokeName | SemanticOperation::InvokePlace))
+            || (tag == SemanticOperation::ConstructArray
+                && fixed_scalar_array(&ty))
         {
-            // Non-place scalar results have no storage to transport.
-            // Calls already carry ordered result types in their receipt.
-            scalar_results.push(ordinal);
+            // Non-place scalar results and finite constructions of only
+            // scalar elements carry no existing allocation receipt. The
+            // receiver's materialization stays separate. Do not generalize
+            // this to a loaded, runtime-length, or generated array.
+            local_value_results.push(ordinal);
         }
         if tag == SemanticOperation::ConstructStruct {
             constructed_structs.insert(ordinal);
@@ -1000,7 +1012,7 @@ pub(super) fn place_accesses(
         // two values of this same nominal type need not share a region.
         region_releases.push((point, selection));
     }
-    Ok(PreparedAccesses { scalar_results,
+    Ok(PreparedAccesses { local_value_results,
         flow, places, calls, value_sources, resource_intents, region_releases, block_assignments, bindings,
         fallible_materializations: materializations, qualifiers, constructed_structs, expression_assignments, aggregate_inputs, closures,
     })

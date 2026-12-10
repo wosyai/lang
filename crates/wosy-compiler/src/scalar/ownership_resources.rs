@@ -688,18 +688,12 @@ pub(super) enum ScalarPlacement {
 /// when the prepared body cannot observe its backing. An unused borrow
 /// expression does not materialize storage; its initializer still runs.
 /// Runtime-length and owning-member aggregates need separate disposition.
-fn fixed_scalar_array(ty: &SemanticType) -> bool {
-    let SemanticType::Array { element: mut_element, .. } = ty else { return false; };
-    let mut element = mut_element.as_ref();
-    while let SemanticType::Array { element: next, .. } = element { element = next; }
-    matches!(element, SemanticType::Primitive(_))
-}
 pub(super) fn scalar_placements(
     facts: &LocalOriginFacts,
     solver: &mut Origins<'_>,
 ) -> Vec<ScalarPlacement> {
     let mut placements = facts.bindings.iter().map(|binding| {
-        if (matches!(binding.ty, super::SemanticType::Primitive(_)) || fixed_scalar_array(&binding.ty))
+        if (matches!(binding.ty, super::SemanticType::Primitive(_)) || super::ownership_prepare::fixed_scalar_array(&binding.ty))
             && matches!(binding.storage, SemanticStorageFact::Local(_))
             && binding.initializes_value && binding.lexical_exit.is_some()
         {
@@ -726,7 +720,7 @@ pub(super) fn scalar_placements(
     // Keep that separate from scalar operations on a statically sized
     // local slot. Unresolved aggregate storage is never evidence of no use.
     let mut unknown_array_read = false;
-    for row in facts.value_sources.iter().filter(|row| fixed_scalar_array(&row.ty)
+    for row in facts.value_sources.iter().filter(|row| super::ownership_prepare::fixed_scalar_array(&row.ty)
         && solver.is_reachable(facts.points[&row.point]))
     {
         match &row.source {
@@ -738,7 +732,7 @@ pub(super) fn scalar_placements(
         }
     }
     if unknown_array_read {
-        for (index, _) in facts.bindings.iter().enumerate().filter(|(_, row)| fixed_scalar_array(&row.ty)) {
+        for (index, _) in facts.bindings.iter().enumerate().filter(|(_, row)| super::ownership_prepare::fixed_scalar_array(&row.ty)) {
             placements[index] = ScalarPlacement::NeedsStorageProof;
         }
     }
@@ -1758,7 +1752,7 @@ pub(super) fn local_imported_reference_release(
                     .is_some_and(|site| !slots.contains(&site.storage) && site.allocator.is_none()
                         && matches!(site.storage, SemanticStorageFact::Local(_))
                         && site.initializes_value && (matches!(site.ty, SemanticType::Primitive(_))
-                            || fixed_scalar_array(&site.ty)
+                            || super::ownership_prepare::fixed_scalar_array(&site.ty)
                             || matches!(&site.ty, SemanticType::RuntimeArray { element }
                                 if matches!(element.as_ref(), SemanticType::Primitive(_))))));
         if direct_standard { continue; }

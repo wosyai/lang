@@ -3,7 +3,7 @@
 use super::*;
 
 pub(in crate::scalar) fn supports_type(ty: &SemanticType) -> bool {
-    matches!(ty, SemanticType::Primitive(_)) || fixed_scalar_array(ty)
+    matches!(ty, SemanticType::Primitive(_)) || super::super::ownership_prepare::fixed_scalar_array(ty)
 }
 
 pub(in crate::scalar) struct FrameStorageInputs<'a> {

@@ -248,15 +248,15 @@ pub(super) fn move_candidates(
     let mut unresolved = Vec::new();
     for (index, transfer) in facts.transfers.iter().enumerate() {
         let Some(value) = rows.get(&transfer.producer).filter(|_| transfer.projection == 0) else {
-            // An exact ordinary scalar lane cannot carry a backing or
-            // a closure descriptor. This does not extend to pointers
+            // An exact plain value lane cannot carry a backing or a
+            // closure descriptor. This does not extend to pointers
             // (even copyable references), which may carry a separate
             // allocation obligation along the return boundary.
-            let prepared_scalar = transfer.projection == 0
-                && facts.scalar_results.binary_search(&transfer.producer).is_ok();
+            let prepared_value = transfer.projection == 0
+                && facts.local_value_results.binary_search(&transfer.producer).is_ok();
             let call_scalar = matches!(typed_outputs.get(&transfer.producer).and_then(|rows| rows.get(transfer.projection)),
                 Some(super::SemanticType::Primitive(_)));
-            if !prepared_scalar && !call_scalar {
+            if !prepared_value && !call_scalar {
                 unresolved.push(index);
             }
             continue;
