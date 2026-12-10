@@ -1844,14 +1844,20 @@ fn a_selected_sparse_value_keeps_its_variable_length_instead_of_choosing_one() {
 fn an_observed_typed_backing_and_its_final_overlay_form_the_selected_array() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "whole-rebound-report.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        unit(*?u8, T) store_array = fn(raw, values) {
+            unsafe {
+                *?T target = core.pointer_cast<*?T>(raw);
+                core.store<T>(target, values);
+            }
+        };
         unit(u64) report = fn(count) {
             u8[count] bytes;
             unsafe {
                 *?u8 raw = core.alloc(4, 1, core.global_region());
                 if (raw != null) {
                     u8[4] stored = [4, 5, 6, 7];
-                    *?u8[4] target = core.pointer_cast<*?u8[4]>(raw);
-                    core.store<u8[4]>(target, stored);
+                    store_array<u8[4]>(raw, stored);
                     core.rebind(&bytes, raw, 4);
                     bytes[2] = 19;
                     core.require(false, {.stdout = ""; .stderr = "selected entire typed view"; .code = 1;
@@ -1903,8 +1909,9 @@ fn an_interior_rebound_view_keeps_its_constant_factory_and_rebased_override() {
                 .free_all = fn { unsafe { core.free(backing, core.global_region()); }; },
             };
             u8[count] view;
-            $heap u8[] generated =? [factory; 100000000];
-            if (&generated != null) { unsafe {
+            u64 extent = if (count < 2) { core.add_wrapping<u64>(count, 100000000) } else { 0 };
+            $heap u8[] generated =? [factory; extent];
+            if (&generated != null && extent != 0) { unsafe {
                 core.rebind(&view, core.offset<u8>(backing, 2000), 3);
                 view[1] = 19;
                 core.require(false, {.stdout = ""; .stderr = "selected interior generator"; .code = 1;
