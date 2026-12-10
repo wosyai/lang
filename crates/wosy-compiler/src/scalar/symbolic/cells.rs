@@ -17,6 +17,8 @@ pub struct ArrayCells {
 pub(super) enum ArrayInitial {
     #[default]
     Arbitrary,
+    /// Already-constructed array admitted at a typed input boundary.
+    CompleteInput,
     Constant(Arc<Value>),
     Index,
 }
@@ -24,7 +26,8 @@ pub(super) enum ArrayInitial {
 impl ArrayInitial {
     fn same_origin(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Arbitrary, Self::Arbitrary) | (Self::Index, Self::Index) => true,
+            (Self::Arbitrary, Self::Arbitrary) | (Self::CompleteInput, Self::CompleteInput)
+            | (Self::Index, Self::Index) => true,
             (Self::Constant(left), Self::Constant(right)) => Arc::ptr_eq(left, right),
             _ => false,
         }
@@ -70,6 +73,8 @@ impl ArrayCells {
         Self { instance, element, history: WriteHistory::default(), initial }
     }
 
+    pub(super) fn has_complete_input(&self) -> bool { matches!(self.initial, ArrayInitial::CompleteInput) }
+
     pub(super) fn same_snapshot(&self, other: &Self) -> bool {
         self.instance == other.instance && self.element == other.element
             && self.initial.same_origin(&other.initial) && self.history.same_snapshot(&other.history)
@@ -93,7 +98,7 @@ impl ArrayCells {
         let (results, remaining) = self.history.read(path, index);
         let mut contents: Vec<_> = results.into_iter().map(|(path, value)| (path, CellContent::Known(value))).collect();
         contents.extend(remaining.into_iter().map(|path| (path, match &self.initial {
-            ArrayInitial::Arbitrary => CellContent::Unwritten {
+            ArrayInitial::Arbitrary | ArrayInitial::CompleteInput => CellContent::Unwritten {
                 instance: self.instance.clone(), element: self.element.clone(), index: index.clone(),
             },
             ArrayInitial::Constant(value) => CellContent::Known(value.as_ref().clone()),

@@ -54,6 +54,9 @@ pub enum Value {
     Text(Arc<str>),
     Callable(SemanticInstanceId),
     Closure(Arc<SymbolicClosure>),
+    /// An arbitrary, supplied callable with an exact ABI but no observed
+    /// body. It can be transported, never called as a guessed procedure.
+    OpaqueCallable(OpaqueCallable),
     AnalysisRecord(Arc<BTreeMap<String, AnalysisOperand>>),
     AnalysisList(Arc<[AnalysisOperand]>),
     Place(SymbolicPlace),
@@ -465,6 +468,7 @@ impl PathCondition {
                     && self.fact(&Condition::Compare(super::Difference::new(left.extent.clone(), right.extent.clone()),
                         Relation::Eq)) == ConditionFact::AlwaysTrue => (),
                 (Callable(left), Callable(right)) if left == right => (),
+                (OpaqueCallable(left), OpaqueCallable(right)) if left == right => (),
                 (Closure(left), Closure(right)) if left.target == right.target => (),
                 (Place(left), Place(right)) if left.same_observed_address(right, self) => (),
                 (AnalysisRecord(left), AnalysisRecord(right)) if Arc::ptr_eq(left, right) => (),
@@ -555,6 +559,28 @@ impl SymbolicPlace {
         }
         Some(conditions.into_iter().reduce(|a, b| Condition::And(Box::new(a), Box::new(b)))
             .unwrap_or(Condition::Constant(true)))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpaqueCallable {
+    signature: Arc<SemanticType>,
+    origin: GeneratedSymbol,
+}
+
+impl OpaqueCallable {
+    pub fn signature(&self) -> &SemanticType { &self.signature }
+}
+
+#[derive(Clone, Copy)]
+enum ValueDomain { Supplied, Unwritten }
+
+impl ValueDomain {
+    fn sparse_array(self, instance: ArrayInstance, element: SemanticType, extent: Term) -> SparseArray {
+        match self {
+            Self::Supplied => SparseArray::complete_input(instance, element, extent),
+            Self::Unwritten => SparseArray::unwritten(instance, element, extent),
+        }
     }
 }
 
@@ -1516,11 +1542,17 @@ impl PreparedExecution<'_> {
     fn complete_inputs(
         &mut self, types: &[SemanticType], path: PathCondition, ids: &mut EvaluationIds,
     ) -> Option<Vec<(PathCondition, Vec<Value>)>> {
+        self.value_inputs(types, path, ids, ValueDomain::Supplied)
+    }
+
+    fn value_inputs(
+        &mut self, types: &[SemanticType], path: PathCondition, ids: &mut EvaluationIds, domain: ValueDomain,
+    ) -> Option<Vec<(PathCondition, Vec<Value>)>> {
         let mut inputs = vec![(path, Vec::new())];
         for ty in types {
             let mut alternatives = Vec::new();
             for (path, values) in inputs {
-                for (path, value) in self.complete_value(ty, &path, ids)? {
+                for (path, value) in self.value_in_domain(ty, &path, ids, domain)? {
                     let mut next = values.clone();
                     next.push(value);
                     alternatives.push((path, next));
@@ -1534,17 +1566,17 @@ impl PreparedExecution<'_> {
     pub fn typed_value_partitions(
         &mut self, ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds,
     ) -> Option<Vec<(PathCondition, Value)>> {
-        self.complete_value(ty, path, ids)
+        self.value_in_domain(ty, path, ids, ValueDomain::Supplied)
     }
 
-    fn complete_value(&mut self, ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds)
+    fn value_in_domain(&mut self, ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds, domain: ValueDomain)
         -> Option<Vec<(PathCondition, Value)>>
     {
         match ty {
             SemanticType::Array { element, length } => {
                 // Even an enormous fixed array is one identity and a lazy
                 // initial-cell domain, not a host vector of the extent.
-                let array = SparseArray::unwritten(ids.array_instance(), *element.clone(), Term::constant(*length));
+                let array = domain.sparse_array(ids.array_instance(), *element.clone(), Term::constant(*length));
                 Some(vec![(path.clone(), Value::SparseArray(array))])
             }
             SemanticType::RuntimeArray { element } => {
@@ -1552,7 +1584,7 @@ impl PreparedExecution<'_> {
                 // identity, not an array of possible U64-sized allocations.
                 let length_type = SemanticType::Primitive(SemanticPrimitive::U64);
                 let (path, Value::Integer(extent)) = fresh_typed(&length_type, path, ids)? else { return None; };
-                let array = SparseArray::unwritten(ids.array_instance(), *element.clone(), extent);
+                let array = domain.sparse_array(ids.array_instance(), *element.clone(), extent);
                 Some(vec![(path, Value::SparseArray(array))])
             }
             SemanticType::Struct { module, name } => {
@@ -1562,7 +1594,7 @@ impl PreparedExecution<'_> {
                 let packed = packed_domains(&fields, bit_backing.is_some())?;
                 let types = fields.iter().map(|field| field.ty.clone()).collect::<Vec<_>>();
                 let mut alternatives = Vec::new();
-                for (mut path, values) in self.complete_inputs(&types, path.clone(), ids)? {
+                for (mut path, values) in self.value_inputs(&types, path.clone(), ids, domain)? {
                     let selected = fields.iter().map(|field| field.name.clone()).zip(values).collect::<BTreeMap<_, _>>();
                     if let Some(domains) = &packed {
                         for (field, domain) in domains.iter() {
@@ -1584,7 +1616,7 @@ impl PreparedExecution<'_> {
                     self.nominal_definition(&owner) else { return None; };
                 let mut alternatives = Vec::new();
                 for variant in variants {
-                    for (path, payload) in self.complete_inputs(&variant.payload, path.clone(), ids)? {
+                    for (path, payload) in self.value_inputs(&variant.payload, path.clone(), ids, domain)? {
                         alternatives.push((path, Value::Enumeration(SymbolicEnum {
                             owner: owner.clone(), tag: variant.tag, payload: payload.into(),
                         })));
@@ -1592,6 +1624,10 @@ impl PreparedExecution<'_> {
                 }
                 Some(alternatives)
             }
+            SemanticType::Callable { .. } if matches!(domain, ValueDomain::Supplied) =>
+                Some(vec![(path.clone(), Value::OpaqueCallable(OpaqueCallable {
+                    signature: Arc::new(ty.clone()), origin: ids.next(),
+                }))]),
             _ => Some(vec![fresh_typed(ty, path, ids)?]),
         }
     }
@@ -5600,6 +5636,7 @@ impl PlaceObservations {
                 // Remove only the local binder, not a preexisting observation;
                 // this says nothing about whether the type is inhabited.
                 Value::Parametric { origin, .. } if boundary.includes(origin) => (),
+                Value::OpaqueCallable(callable) if boundary.includes(&callable.origin) => (),
                 Value::Bool(Condition::Generated(symbol)) if boundary.includes(symbol) =>
                     projected = projected.project_input_out(value)?,
                 Value::Integer(term) | Value::OrderedScalar { rank: term, .. }
@@ -5774,9 +5811,11 @@ fn read_place(
                                 CellContent::Unwritten { instance, element, index } => {
                                     let load = initial.get(&instance).cloned().unwrap_or_else(
                                         || InitialCells::empty(instance.clone(), element));
+                                    let domain = if array.cells.has_complete_input() { ValueDomain::Supplied }
+                                        else { ValueDomain::Unwritten };
                                     let observe = |ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds|
                                         match evaluator.as_deref_mut() {
-                                            Some(prepared) => prepared.complete_value(ty, path, ids),
+                                            Some(prepared) => prepared.value_in_domain(ty, path, ids, domain),
                                             None => Some(vec![fresh_typed(ty, path, ids)?]),
                                         };
                                     for chosen in load.observe_with(ids, &path, &index, observe)? {

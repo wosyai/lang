@@ -3153,3 +3153,59 @@ fn quantifier_projection_only_drops_the_local_opaque_type_origin() {
         .expect("opaque token adds no numeric/boolean path coordinates");
     assert!(path.covers(&projected) && projected.covers(&path));
 }
+
+#[test]
+fn a_callable_input_can_be_transported_without_supposing_its_body() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "opaque-callable.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8()(u8()) transport = fn(code) { code };
+        u8(u8()) invoke = fn(code) { code() };
+        u8()(u8()[1]) select_code = fn(codes) { codes[0] };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let extract = |name| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name,
+        }).result else { panic!("canonical function declaration"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(transport) = evaluator.partition_symbolic_callable(&extract("transport".into()))
+        else { panic!("supplied callable domain"); };
+    let root = transport.root_call.as_ref().unwrap();
+    let [incoming @ Value::OpaqueCallable(callable)] = &root.activation.arguments[..]
+        else { panic!("ABI without a guessed target"); };
+    assert_eq!(callable.signature(), &SemanticType::Callable {
+        parameters: vec![], outputs: vec![SemanticType::Primitive(SemanticPrimitive::U8)],
+    });
+    assert!(transport.pending.is_empty() && transport.call_completions.is_empty());
+    let [returned] = &transport.returns[..] else { panic!("return the same callable"); };
+    assert!(matches!(&returned.outputs[..], [observed] if returned.path.same_observed_value(incoming, observed)));
+
+    let SemanticLookup::Found(invoke) = evaluator.partition_symbolic_callable(&extract("invoke".into()))
+        else { panic!("actual call occurrence is prepared"); };
+    assert!(!invoke.pending.is_empty());
+    assert!(invoke.returns.is_empty() && invoke.call_completions.is_empty() && invoke.contract_failures.is_empty());
+
+    let SemanticLookup::Found(from_array) = evaluator.partition_symbolic_callable(&extract("select_code".into()))
+        else { panic!("supplied array has a complete input domain"); };
+    assert!(from_array.pending.is_empty(), "{:?}", from_array.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(matches!(&from_array.returns[..], [row] if matches!(&row.outputs[..],
+        [Value::OpaqueCallable(observed)] if observed.signature() == callable.signature())));
+
+    let mut ids = EvaluationIds::default();
+    let path = PathCondition::default();
+    assert!(ids.typed_input(callable.signature(), &path).is_none(),
+        "an arbitrary uninitialized leaf must not supply a callable");
+    let boundary = ids.input_boundary();
+    let supplied = evaluator.typed_value_partitions(callable.signature(), &path, &mut ids)
+        .expect("a complete arbitrary supplied callable");
+    let [(_, value)] = &supplied[..] else { panic!("one opaque input domain"); };
+    assert!(!path.same_observed_value(value, incoming), "different origins are not known equal");
+    assert!(wosy_compiler::symbolic::PlaceObservations::default()
+        .project_quantified_input_out(&path, value, &boundary).is_some());
+}

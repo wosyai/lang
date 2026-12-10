@@ -2,7 +2,7 @@
 //! storage is separate from this immutable authored input.
 
 use super::{ArrayCells, ArrayInstance, Condition, Difference, PathCondition, Relation, Term, Value};
-use super::cells::WriteHistory;
+use super::cells::{ArrayInitial, WriteHistory};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -19,6 +19,10 @@ pub struct SparseArray {
 impl SparseArray {
     pub fn unwritten(instance: ArrayInstance, element: super::super::SemanticType, extent: Term) -> Self {
         Self { extent, cells: ArrayCells::unwritten(instance, element) }
+    }
+
+    pub(super) fn complete_input(instance: ArrayInstance, element: super::super::SemanticType, extent: Term) -> Self {
+        Self { extent, cells: ArrayCells::with_initial(instance, element, ArrayInitial::CompleteInput) }
     }
 }
 
