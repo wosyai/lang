@@ -1105,6 +1105,11 @@ fn emit_prepared_call<'ctx, 'module>(
             if !crate::scalar::scalar_type_equal(&actual, &expected) {
                 return Err("indirect callable storage differs from the exact checked signature".into());
             }
+            #[cfg(test)]
+            if let Some(lanes) = state.projected_caller.as_ref().and_then(|caller|
+                caller.descriptor_lanes(state.body_call_nodes?, expression)) {
+                return callable_value::invoke_projected_descriptor(context, state, address, &expected, lanes, arguments, project);
+            }
             return callable_value::invoke(context, state, address, &expected, span, arguments, project);
         }
     }
@@ -3071,7 +3076,7 @@ fn emit_call_values_inner<'ctx, 'module>(
     if let Some(projected) = state.projected_caller.as_ref().filter(|caller|
         occurrence == Some(caller.executed))
     {
-        if projected.symbol != name || !projected.staged.is_empty() {
+        if !projected.matches_named(name) || !projected.staged.is_empty() {
             return Err("prepared projected call does not match its producer or still has a pending receipt".into());
         }
         let slots = stage_owner_result_slots(context, state, projected.lanes.iter().copied(), &mut arguments)?;
@@ -3134,7 +3139,7 @@ pub(super) fn stage_checked_return_sidecars<'ctx>(
         owner_outputs.iter().map(|&output| (output, crate::scalar::OwnerResultSlot::Whole)), arguments)
 }
 
-fn stage_owner_result_slots<'ctx>(
+pub(super) fn stage_owner_result_slots<'ctx>(
     context: &'ctx Context, state: &EmitState<'ctx, '_>,
     outputs: impl IntoIterator<Item = (usize, crate::scalar::OwnerResultSlot)>,
     arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>,

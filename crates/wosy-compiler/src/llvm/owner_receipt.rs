@@ -797,9 +797,12 @@ fn bind_projected_producer_body<'ctx, 'p>(
 }
 
 #[cfg(test)]
+enum ProjectedCallEndpoint { Named(String), Descriptor }
+
+#[cfg(test)]
 pub(super) struct ProjectedCaller<'ctx, 'p> {
     pub(super) executed: crate::SemanticFlowPoint,
-    pub(super) symbol: String,
+    endpoint: ProjectedCallEndpoint,
     pub(super) lanes: &'p [(usize, crate::scalar::OwnerResultSlot)],
     pub(super) staged: BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
     prepared: &'p crate::PreparedScalarProject,
@@ -834,13 +837,39 @@ impl<'p> ProjectedCallerCase<'p> {
         let (module, _) = definition.definition;
         let source = &definition.prepared.project().modules[module].source;
         Ok(ProjectedCaller { executed, install, prepared: definition.prepared, producer: definition.scope, authorization,
-            symbol: crate::llvm::project_function_name(source, &template.function.name),
+            endpoint: ProjectedCallEndpoint::Named(crate::llvm::project_function_name(source, &template.function.name)),
             lanes: &definition.lanes, staged: BTreeMap::new(), parked: None })
     }
 }
 
 #[cfg(test)]
-impl<'ctx> ProjectedCaller<'ctx, '_> {
+impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
+    pub(super) fn bind_descriptor_call(
+        prepared: &'p crate::PreparedScalarProject, producer: &'p crate::SemanticExecutionAddress,
+        lanes: &'p [(usize, crate::scalar::OwnerResultSlot)], authorization: &'p ProjectedCallUse<'p>,
+    ) -> Result<Self, String> {
+        if !matches!(producer, crate::SemanticExecutionAddress::Closure { .. }) {
+            return Err("projected descriptor path needs its resolved lexical provider".into());
+        }
+        let (executed, install) = authorization.ordinary_event(prepared, producer)
+            .ok_or("projected descriptor call lacks an exact matching use")?;
+        Ok(Self { executed, install, prepared, producer, authorization, endpoint: ProjectedCallEndpoint::Descriptor,
+            lanes, staged: BTreeMap::new(), parked: None })
+    }
+
+    pub(super) fn matches_named(&self, name: &str) -> bool {
+        matches!(&self.endpoint, ProjectedCallEndpoint::Named(symbol) if symbol == name)
+    }
+
+    pub(super) fn descriptor_lanes(
+        &self, nodes: &CallableBodyCallNodes<'_>, expression: &ScalarExpression,
+    ) -> Option<&'p [(usize, crate::scalar::OwnerResultSlot)]> {
+        (matches!(&self.endpoint, ProjectedCallEndpoint::Descriptor)
+            && nodes.expression_ordinal(expression)
+                .map(|ordinal| crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(ordinal))) == Some(self.executed))
+            .then_some(self.lanes)
+    }
+
     pub(super) fn verify_consumed(&self) -> Result<(), String> {
         if self.staged.is_empty() && self.parked.is_none() {
             Ok(())

@@ -370,6 +370,44 @@ fn invoke_with_arguments<'ctx, 'module>(
 }
 
 
+#[cfg(test)]
+pub(super) fn invoke_projected_descriptor<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    location: PointerValue<'ctx>,
+    signature: &ScalarType,
+    lanes: &[(usize, crate::scalar::OwnerResultSlot)],
+    arguments: &[ScalarExpression],
+    project: Option<ProjectCallScope<'_>>,
+) -> Result<EmitValue<'ctx>, String> {
+    let ScalarType::Callable { parameters, outputs } = signature
+        else { return Err("projected descriptor lost its checked signature".into()); };
+    if parameters.len() != arguments.len() {
+        return Err("projected descriptor arity differs from its checked signature".into());
+    }
+    let (_, inline) = ordinary_entry_type(context, state, signature)?;
+    if inline.is_some() {
+        return Err("projected descriptor result cannot use a fixed inline scalar ABI".into());
+    }
+    let bare = authored_function_type_with_owner_slots(context, signature, state.target_layout,
+        state.layouts, None, lanes.iter().map(|row| row.1))?;
+    let result = call_selected_descriptor(context, state, location, bare, parameters,
+        |state, parameters| expression::emit_contextual_arguments(context, state, arguments, parameters, project),
+        |state, values| {
+            if !state.projected_caller.as_ref().is_some_and(|caller| caller.lanes == lanes && caller.staged.is_empty()) {
+                return Err("projected descriptor lost its call or has an unmatched owner".into());
+            }
+            expression::stage_owner_result_slots(context, state, lanes.iter().copied(), values)
+        },
+        |state, slots| {
+            state.call_owner_receipts.clear();
+            state.projected_caller.as_mut().ok_or("projected descriptor lost its exact invocation")?.staged = slots;
+            Ok(())
+        },
+    )?;
+    expression::ordinary_call_result(result, outputs)
+}
+
 // Capture the descriptor before evaluating arguments. Both authored values
 // and hidden transport belong to that selected occurrence, not to a later
 // read from the slot. The caller validates the provider's ABI before entry.
