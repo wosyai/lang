@@ -46,6 +46,10 @@ impl InitializedArray {
     pub(super) fn authored_length(&self) -> usize { self.elements.len() }
     pub fn length(&self) -> Term { Term::constant(self.elements.len()) }
 
+    pub(super) fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.elements, &other.elements) && self.writes.same_snapshot(&other.writes)
+    }
+
     pub(crate) fn written(&self, index: Term, value: Value) -> Self {
         Self { elements: Arc::clone(&self.elements), writes: self.writes.written(index, value) }
     }

@@ -47,6 +47,11 @@ impl ArrayCells {
         Self { instance, element, history: WriteHistory::default() }
     }
 
+    pub(super) fn same_snapshot(&self, other: &Self) -> bool {
+        self.instance == other.instance && self.element == other.element
+            && self.history.same_snapshot(&other.history)
+    }
+
     /// The caller establishes the range on the same prepared extent before
     /// recording a write. ArrayCells does not define an unchecked policy.
     pub fn written(&self, index: Term, value: Value) -> Self {
@@ -71,6 +76,14 @@ impl ArrayCells {
 }
 
 impl WriteHistory {
+    pub(super) fn same_snapshot(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn written(&self, index: Term, value: Value) -> Self {
         Self(Some(Arc::new(Write { index, value, before: self.0.clone() })))
     }

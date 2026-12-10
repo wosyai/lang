@@ -141,6 +141,82 @@ pub struct SymbolicRecord {
     fields: Arc<BTreeMap<String, Value>>,
 }
 
+impl PathCondition {
+    /// Condition selecting identical observed scalar values. A strong
+    /// aggregate identity may return true; unknown aggregate alternatives
+    /// remain unresolved rather than collapsing a larger state space.
+    pub fn observed_equality_condition(&self, left: &Value, right: &Value) -> Option<Condition> {
+        use Value::*;
+        match (left, right) {
+            (Bool(_), Bool(_)) | (Integer(_) | IntegerDifference(_), Integer(_) | IntegerDifference(_)) => {
+                let op = if matches!(left, Bool(_)) { PureOp::CompareBooleans(Relation::Eq) }
+                    else { PureOp::CompareIntegers(Relation::Eq) };
+                let partition = op.transfer(self, &[left.clone(), right.clone()])?;
+                match partition.values.as_slice() { [(_, Bool(test))] => Some(test.clone()), _ => None }
+            }
+            (Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. },
+             Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. }) => {
+                let (left_order, left) = FiniteOrder::observe(left)?;
+                let (right_order, right) = FiniteOrder::observe(right)?;
+                (left_order == right_order).then(|| Condition::Compare(super::Difference::new(left, right), Relation::Eq))
+            }
+            _ => self.same_observed_value(left, right).then_some(Condition::Constant(true)),
+        }
+    }
+
+    /// Strong bit/value identity in one known path cell. This is deliberately
+    /// not language equality (+0 and -0 are distinct), and cannot pair calls,
+    /// certify pointer freshness, or match memory versions.
+    pub fn same_observed_value(&self, left: &Value, right: &Value) -> bool {
+        let mut operands = vec![(left, right)];
+        let entails = |op: PureOp, l: &Value, r: &Value| op.transfer(self, &[l.clone(), r.clone()])
+            .is_some_and(|rows| matches!(&rows.values[..], [(path, Value::Bool(term))]
+                if path.fact(term) == ConditionFact::AlwaysTrue));
+        while let Some((left, right)) = operands.pop() {
+            use Value::*;
+            match (left, right) {
+                (Unit, Unit) | (Null, Null) | (GlobalRegion, GlobalRegion) => (),
+                (Text(left), Text(right)) if left == right => (),
+                (Bool(_), Bool(_)) if entails(PureOp::CompareBooleans(Relation::Eq), left, right) => (),
+                (Integer(_) | IntegerDifference(_), Integer(_) | IntegerDifference(_))
+                    if entails(PureOp::CompareIntegers(Relation::Eq), left, right) => (),
+                (Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. },
+                 Char(_) | Float32(_) | Float64(_) | OrderedScalar { .. }) => {
+                    let (Some((l_order, l)), Some((r_order, r))) =
+                        (FiniteOrder::observe(left), FiniteOrder::observe(right)) else { return false; };
+                    if l_order != r_order || self.fact(&Condition::Compare(super::Difference::new(l, r), Relation::Eq))
+                        != ConditionFact::AlwaysTrue { return false; }
+                }
+                (Enumeration(left), Enumeration(right)) if left.owner == right.owner && left.tag == right.tag
+                    && left.payload.len() == right.payload.len() => {
+                    if !Arc::ptr_eq(&left.payload, &right.payload) {
+                        operands.extend(left.payload.iter().zip(right.payload.iter()));
+                    }
+                }
+                (Record(left), Record(right)) if left.owner == right.owner && left.fields.len() == right.fields.len() => {
+                    if !Arc::ptr_eq(&left.fields, &right.fields) {
+                        for ((l_key, l), (r_key, r)) in left.fields.iter().zip(right.fields.iter()) {
+                            if l_key != r_key { return false; }
+                            operands.push((l, r));
+                        }
+                    }
+                }
+                (Array(left), Array(right)) if left.same_snapshot(right) => (),
+                (SparseArray(left), SparseArray(right)) if left.cells.same_snapshot(&right.cells)
+                    && self.fact(&Condition::Compare(super::Difference::new(left.extent.clone(), right.extent.clone()),
+                        Relation::Eq)) == ConditionFact::AlwaysTrue => (),
+                (Callable(left), Callable(right)) if left == right => (),
+                (Closure(left), Closure(right)) if left.target == right.target => (),
+                (Place(left), Place(right)) if left.same_address(right) => (),
+                (AnalysisRecord(left), AnalysisRecord(right)) if Arc::ptr_eq(left, right) => (),
+                (AnalysisList(left), AnalysisList(right)) if Arc::ptr_eq(left, right) => (),
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
 impl SymbolicRecord {
     pub fn field(&self, owner: &SemanticNominalId, name: &str) -> Option<&Value> {
         if &self.owner != owner { return None; }
@@ -316,6 +392,7 @@ pub(super) enum EvalPurpose {
     Check,
     SummaryProbe,
     RuntimeObservation,
+    SnapshotObservation,
     ProofConditioned,
 }
 
@@ -393,6 +470,7 @@ struct Arrival {
     initial_arrays: InitialArrays,
     initialized: BTreeSet<SemanticModuleId>,
     evidence: Arc<BTreeSet<RefinementEvidence>>,
+    snapshot_verified: Option<Memory<Value>>,
     trace: PathTrace,
 }
 
@@ -458,6 +536,17 @@ impl RootCall {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObservationEffectKind { EntryStorage, Explicit(CoreOperationId) }
+
+pub struct ObservationEffect {
+    pub root: Root,
+    pub point: Point,
+    pub trace: PathTrace,
+    pub path: PathCondition,
+    pub kind: ObservationEffectKind,
+}
+
 pub struct ExecutionPartition {
     pub root_call: Option<RootCall>,
     pub returns: Vec<ClosedReturn>,
@@ -470,6 +559,7 @@ pub struct ExecutionPartition {
     pub narrow_discards: Vec<NarrowDiscard>,
     pub deferred_cycles: Vec<DeferredCycle>,
     pub conditional_returns: Vec<ConditionedReturn>,
+    pub observation_effects: Vec<ObservationEffect>,
     proof_conditioned: bool,
     /// Terminal runtime effects have no hypothetical continuation. They
     /// remain distinct from a proof failure or unresolved recursion.
@@ -678,6 +768,24 @@ impl PreparedExecution<'_> {
         inputs: Arc<[RegionInput]>, demand: &RegionDemand<'_>, refined: Option<&PlaceObservations>,
         ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<ExecutionPartition> {
+        self.partition_lexical_region(EvalPurpose::Check, execution, root, requested, inputs,
+            demand, refined, ids, resolver)
+    }
+
+    pub fn partition_lexical_snapshot_observation(
+        &mut self, execution: &ExecutionPartition, root: &Root, requested: PathCondition,
+        inputs: Arc<[RegionInput]>, demand: &RegionDemand<'_>, refined: Option<&PlaceObservations>,
+        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
+        self.partition_lexical_region(EvalPurpose::SnapshotObservation, execution, root, requested, inputs,
+            demand, refined, ids, resolver)
+    }
+
+    fn partition_lexical_region(
+        &mut self, purpose: EvalPurpose, execution: &ExecutionPartition, root: &Root, requested: PathCondition,
+        inputs: Arc<[RegionInput]>, demand: &RegionDemand<'_>, refined: Option<&PlaceObservations>,
+        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
         if !execution.matches_prepared(self.prepared) { return SemanticLookup::Unavailable; }
         let Some(path) = demand.path.intersection(&requested) else { return SemanticLookup::Absent; };
         let mut captures = Vec::new();
@@ -699,8 +807,21 @@ impl PreparedExecution<'_> {
             },
             None => demand.observations.clone(),
         };
-        self.evaluate_core(EvalPurpose::Check, root, path, inputs, ids, demand.memory.clone(),
+        self.evaluate_core(purpose, root, path, inputs, ids, demand.memory.clone(),
             observations, resolver, None, captures.into(), None)
+    }
+
+    /// Read a value determined by a particular entry snapshot, e.g. core.old.
+    /// The same typed transfers are used, but no actual write, release,
+    /// external invocation or runtime event can contribute a result.
+    pub fn partition_snapshot_observation(
+        &mut self, execution: &ExecutionPartition, root: &Root, path: PathCondition,
+        inputs: Arc<[RegionInput]>, memory: &Memory<Value>, observations: &PlaceObservations,
+        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
+        if !execution.matches_prepared(self.prepared) { return SemanticLookup::Unavailable; }
+        self.evaluate_with_purpose(EvalPurpose::SnapshotObservation, root, path, inputs, ids,
+            memory.clone(), observations.clone(), resolver)
     }
 
     /// Analyze a derivation under returning-only induction hypotheses.
@@ -826,13 +947,17 @@ impl PreparedExecution<'_> {
         let mut graphs = HashMap::from([(root.clone(), Arc::clone(&graph))]);
         let mut initialized = observations.initialized;
         if let Root::ModuleInitialization(module) = root { initialized.insert(module.clone()); }
+        let immutable_entry = (purpose == EvalPurpose::SnapshotObservation).then(|| memory.clone());
         let mut work = CallScheduler::new((graph.entry(), Arrival {
-            path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays, initialized, evidence: observations.evidence, trace: PathTrace::default(),
+            path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays,
+            initialized, evidence: observations.evidence, snapshot_verified: immutable_entry.clone(),
+            trace: PathTrace::default(),
         }));
         let mut result = ExecutionPartition {
             root_call,
             returns: Vec::new(), calls: Vec::new(), call_returns: Vec::new(), call_completions: Vec::new(), contract_failures: Vec::new(),
             narrow_discards: Vec::new(), deferred_cycles: Vec::new(), conditional_returns: Vec::new(),
+            observation_effects: Vec::new(),
             proof_conditioned: purpose == EvalPurpose::ProofConditioned,
             terminal_paths: Vec::new(), pending: Vec::new(),
             prepared: self.prepared.live_snapshot_token().clone(),
@@ -863,6 +988,27 @@ impl PreparedExecution<'_> {
             let before = (result.pending.len(), result.terminal_paths.len());
             'step: {
                 let frame = state.frames.last_mut().expect("live execution frame");
+                if let (Some(entry), Some(verified)) = (&immutable_entry, &mut state.snapshot_verified) {
+                    // Cells used for private lexical bindings may be created
+                    // and updated. Existing entry cells may be observed but
+                    // never changed by this proof observation, even if a
+                    // later instruction would write the same value back.
+                    let changed = state.memory.changes_since(verified).map(|mut delta|
+                        delta.any(|change| entry.observe(&change.cell).is_some()));
+                    if changed == Some(true) {
+                        result.observation_effects.push(ObservationEffect {
+                            root: frame.graph.root().clone(), point, trace: state.trace.clone(), path: state.path.clone(),
+                            kind: ObservationEffectKind::EntryStorage,
+                        });
+                    }
+                    if changed != Some(false) {
+                        result.pending.push(PendingExecution {
+                            root: frame.graph.root().clone(), point, trace: state.trace, path: state.path,
+                        });
+                        break 'step;
+                    }
+                    *verified = state.memory.clone();
+                }
                 if let Some((request, result)) = index_probe.as_mut() {
                     if frame.returns_to.is_none() {
                         observe_runtime_indices(frame, &state.path, point, *request, result);
@@ -1082,6 +1228,19 @@ impl PreparedExecution<'_> {
                         let (callee, selector, output_types) = match selected {
                             Selected::Concrete { callee, selector, outputs } => (callee, selector, outputs),
                             Selected::Core(operation, ty) => {
+                                if purpose == EvalPurpose::SnapshotObservation && matches!(operation,
+                                    CoreOperationId::Store | CoreOperationId::Free | CoreOperationId::FreeAll
+                                    | CoreOperationId::Alloc | CoreOperationId::Rebind | CoreOperationId::Invalidate
+                                    | CoreOperationId::SystemPanic | CoreOperationId::DeclareArtifact)
+                                {
+                                    result.observation_effects.push(ObservationEffect {
+                                        root: root.clone(), point, trace: state.trace.clone(), path: state.path.clone(),
+                                        kind: ObservationEffectKind::Explicit(operation),
+                                    });
+                                    result.pending.push(PendingExecution { root: root.clone(), point,
+                                        trace: state.trace, path: state.path });
+                                    break 'step;
+                                }
                                 if operation == CoreOperationId::SystemPanic && args.is_empty() {
                                     result.terminal_paths.push((state.path, state.trace));
                                     break 'step;
@@ -2543,6 +2702,57 @@ mod tests {
         let SemanticLookup::Found(result) = evaluator.partition_callable(&root, PathCondition::default(), arguments)
             else { panic!("missing flow"); };
         result
+    }
+
+    #[test]
+    fn observed_scalar_identity_retains_float_bits_and_array_history() {
+        let path = PathCondition::default();
+        assert!(!path.same_observed_value(&Value::Float64(0), &Value::Float64((-0.0f64).to_bits())));
+        let original = InitializedArray::from_values(vec![Value::Integer(Term::constant(10))]);
+        assert!(path.same_observed_value(&Value::Array(original.clone()), &Value::Array(original.clone())));
+        assert!(!path.same_observed_value(&Value::Array(original.clone()),
+            &Value::Array(original.written(Term::constant(0), Value::Integer(Term::constant(10))))));
+    }
+
+    #[test]
+    fn observation_reads_entry_without_creating_another_runtime_memory_effect() {
+        let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            u8(*?u8) reader = fn(p) { unsafe { core.load<u8>(p) } };
+            u8(*?u8) writer = fn(p) { unsafe { core.store<u8>(p, 11); 11 } };
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let root_for = |name: &str| -> Root {
+            let id = SemanticBodyId { module: (&source).into(), name: name.into() };
+            let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+            body.template_id().unwrap().clone().into()
+        };
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(parent) = evaluator.partition_target(&(&source).into()) else { panic!("prepared root"); };
+        let mut ids = EvaluationIds::default();
+        let mut memory = Memory::default();
+        let cell = memory.reserve(&mut ids);
+        assert!(memory.write(&mut ids, &cell, Value::Integer(Term::constant(7))));
+        let arguments = ready_inputs(&[Value::Place(SymbolicPlace::Cell(cell))]);
+        let run = |evaluator: &mut PreparedExecution<'_>, ids: &mut EvaluationIds, name: &str| {
+            let SemanticLookup::Found(result) = evaluator.partition_snapshot_observation(
+                &parent, &root_for(name), PathCondition::default(), Arc::clone(&arguments),
+                &memory, &PlaceObservations::default(), ids, &mut NoDemands,
+            ) else { panic!("typed observation"); };
+            result
+        };
+        let read = run(&mut evaluator, &mut ids, "reader");
+        let [returned] = read.returns.as_slice() else { panic!("read original snapshot"); };
+        assert!(matches!(&returned.outputs[..], [Value::Integer(result)] if result == &Term::constant(7)));
+        assert!(returned.memory.same_snapshot(&memory));
+        let write = run(&mut evaluator, &mut ids, "writer");
+        assert!(write.returns.is_empty() && !write.pending.is_empty());
+        assert!(matches!(&write.observation_effects[..], [effect]
+            if effect.kind == ObservationEffectKind::Explicit(CoreOperationId::Store)));
     }
 
     #[test]
