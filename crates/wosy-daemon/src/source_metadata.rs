@@ -36,6 +36,10 @@ pub struct AuthoredSource {
     pub source_line: String,
     /// The witness producer can root its actual use of source text here.
     pub annotations: NodeId,
+    /// The exact file-level relation; peers need not treat unrelated
+    /// annotation files as observations in derived proof facts.
+    pub annotation_file: NodeId,
+    pub executable_file: NodeId,
 }
 
 pub struct SelectedLocation<'a> {
@@ -51,6 +55,8 @@ struct SourceFile {
     original: CanonicalCstRoot,
     text: String,
     raw: blake3::Hash,
+    annotation_file: NodeId,
+    executable_file: NodeId,
 }
 
 pub struct MetadataSession<'read, 'graph> {
@@ -76,6 +82,15 @@ impl<'read, 'graph> MetadataSession<'read, 'graph> {
         let annotations = *read.selected_snapshot()?.roots.get(&RootKind::Annotations)
             .ok_or(Error::Invalid("source witness missing original annotation plane"))?;
         Ok(Self { read, authority, addresses, annotations, files: BTreeMap::new() })
+    }
+
+    pub fn resolve_prepared(
+        &mut self, source: &SourceIdentity, kind: SyntaxKind, span: ByteSpan,
+    ) -> Result<AuthoredSource, Error> {
+        let owner = (source.project.clone(), source.package.clone());
+        let package = *self.addresses.get(&owner)
+            .ok_or(Error::Invalid("compiler occurrence has no resolved source package"))?;
+        self.resolve_unique(package, source, kind, span)
     }
 
     /// Resolve a span from a current compiler occurrence when its canonical
@@ -111,7 +126,8 @@ impl<'read, 'graph> MetadataSession<'read, 'graph> {
         for child in selector { ast_selector.push('.'); ast_selector.push_str(&child.to_string()); }
         Ok(AuthoredSource { source: file.original.source.clone(), span, ast_selector,
             language_version: version, file_hash: Identity(*file.raw.as_bytes()),
-            source_line: line.to_owned(), annotations })
+            source_line: line.to_owned(), annotations, annotation_file: file.annotation_file,
+            executable_file: file.executable_file })
     }
     fn load(&mut self, package: Identity, source: &SourceIdentity) -> Result<&SourceFile, Error> {
         use std::collections::btree_map::Entry;
@@ -129,7 +145,8 @@ impl<'read, 'graph> MetadataSession<'read, 'graph> {
                 let original = file.canonical_cst(identity, true)?;
                 let text = original.root.text().to_string();
                 let raw = blake3::hash(text.as_bytes());
-                open.insert(SourceFile { executable, original, text, raw })
+                open.insert(SourceFile { executable, original, text, raw,
+                    annotation_file: file.annotation_file(), executable_file: file.executable_file() })
             }
         };
         if &file.executable.source != source {
@@ -178,7 +195,7 @@ mod tests {
         let authority = LanguageAuthority::new(schema, "fixture-language".into()).unwrap();
         let allowed = BTreeMap::from([(("test".into(), "main".into()), package)]);
         let mut metadata = MetadataSession::bind(&selected, &authority, &allowed).unwrap();
-        let source = metadata.resolve_unique(package, &executable, SyntaxKind::Identifier, ByteSpan::new(start, start + 5)).unwrap();
+        let source = metadata.resolve_prepared(&executable, SyntaxKind::Identifier, ByteSpan::new(start, start + 5)).unwrap();
         assert_eq!(source.span, ByteSpan::new(original, original + 5));
         assert_eq!(source.source, executable);
         assert_eq!(source.file_hash, Identity(*blake3::hash(text.as_bytes()).as_bytes()));

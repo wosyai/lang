@@ -26,6 +26,7 @@ pub struct KnownFile {
     source: FileHeader,
     source_node: NodeId,
     annotations: FileHeader,
+    annotation_file: NodeId,
     members: BTreeMap<Identity, (NodeId, StructuralElement)>,
 }
 
@@ -72,6 +73,7 @@ impl GraphRead<'_> {
             (Some(source), Some(annotations)) => {
                 let source_file_id = source.id()?;
                 let (source, source_node) = typed_header(source, NodeKind::File)?;
+                let annotation_file = annotations.id()?;
                 let (annotations, annotation_node) = typed_header(annotations, NodeKind::AnnotationTree)?;
                 if source.package != annotations.package || source.path != annotations.path {
                     return Err(Error::Invalid("source and annotations belong to different files"));
@@ -80,7 +82,7 @@ impl GraphRead<'_> {
                     let members = self.selected_members(
                         (source.element, source_node), (annotations.element, annotation_node), references,
                     )?;
-                    return Ok(Some(KnownFile { source, source_node: source_file_id, annotations, members }));
+                    return Ok(Some(KnownFile { source, source_node: source_file_id, annotations, annotation_file, members }));
                 }
                 let mut members = BTreeMap::new();
                 let mut visited = BTreeSet::new();
@@ -108,7 +110,7 @@ impl GraphRead<'_> {
                         return Err(Error::Invalid("inconsistent stored CST mapping"));
                     }
                 }
-                Ok(Some(KnownFile { source, source_node: source_file_id, annotations, members }))
+                Ok(Some(KnownFile { source, source_node: source_file_id, annotations, annotation_file, members }))
             }
             _ => Err(Error::Invalid("only one prior source plane exists")),
         }
@@ -164,6 +166,7 @@ impl GraphRead<'_> {
 
 impl KnownFile {
     pub fn executable_file(&self) -> NodeId { self.source_node }
+    pub fn annotation_file(&self) -> NodeId { self.annotation_file }
 
     /// Select executable provenance, not annotation bytes or a revision
     /// event. True source positions are available from the separate tool CST.
