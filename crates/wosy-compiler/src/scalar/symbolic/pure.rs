@@ -548,11 +548,13 @@ fn shifts(path: &PathCondition, operator: BinaryOperator, ty: &IntegerType,
                         let (min, max) = (bounds.low? >> count, bounds.high? >> count);
                         if min == max { min } else {
                             let divisor = BigInt::from(1_u8) << count;
-                            let floor = match left {
-                                Value::IntegerQuotient(quotient) => quotient.floor_again(divisor),
-                                value => super::IntegerQuotient::floor(as_difference(value)?, divisor),
-                            }?;
-                            rows.values.push((path, Value::IntegerQuotient(floor)));
+                            if let Value::IntegerQuotient(quotient) = left {
+                                rows.values.extend(quotient.floor_again(&path, divisor)?.into_iter()
+                                    .map(|(path, floor)| (path, Value::IntegerQuotient(floor))));
+                            } else {
+                                let floor = super::IntegerQuotient::floor(as_difference(left)?, divisor)?;
+                                rows.values.push((path, Value::IntegerQuotient(floor)));
+                            }
                             continue;
                         }
                     }

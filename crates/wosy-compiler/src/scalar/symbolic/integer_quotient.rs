@@ -30,11 +30,32 @@ impl IntegerQuotient {
         Some(Self { numerator, divisor, offset: BigInt::ZERO, rounding: QuotientRounding::Floor })
     }
 
-    pub(super) fn floor_again(&self, divisor: BigInt) -> Option<Self> {
-        if self.offset != BigInt::ZERO || self.rounding != QuotientRounding::Floor || divisor <= BigInt::ZERO {
-            return None;
+    pub(super) fn floor_again(&self, path: &PathCondition, divisor: BigInt)
+        -> Option<Vec<(PathCondition, Self)>>
+    {
+        if divisor <= BigInt::ZERO { return None; }
+        // floor((floor(n/d) + c)/p) = floor((n + c*d)/(d*p)).
+        // If the inner value was a ceil, its original numerator is
+        // translated by d-1. For truncation, the sign of the *original*
+        // numerator decides which identity applies.
+        let denominator = &self.divisor * divisor;
+        let offset = &self.offset * &self.divisor;
+        let shifted = |adjustment: BigInt| Self::floor(
+            self.numerator.translate(&offset + adjustment), denominator.clone());
+        let plain = || shifted(BigInt::ZERO);
+        let ceiling = || shifted(&self.divisor - 1_u8);
+        match self.rounding {
+            QuotientRounding::Floor => Some(vec![(path.clone(), plain()?)]),
+            QuotientRounding::Ceil => Some(vec![(path.clone(), ceiling()?)]),
+            QuotientRounding::Trunc => {
+                let condition = Condition::Compare(self.numerator.clone(), Relation::Ge);
+                let plain = plain()?;
+                let ceiling = ceiling()?;
+                Some(path.refine(&condition, true).into_iter().map(|path| (path, plain.clone()))
+                    .chain(path.refine(&condition, false).into_iter().map(|path| (path, ceiling.clone())))
+                    .collect())
+            }
         }
-        Self::floor(self.numerator.clone(), &self.divisor * divisor)
     }
 
     pub(super) fn translated(&self, offset: BigInt) -> Self {
@@ -113,6 +134,30 @@ impl IntegerQuotient {
                     let difference = &a.offset - &b.offset;
                     return IntegerBounds { low: Some(difference.clone()), high: Some(difference) }
                         .decide_zero(relation).map(Condition::Constant);
+                }
+                if a.offset == b.offset {
+                    // For floor/ceil all quotient fibres have width d.
+                    // Truncation has the wider zero fibre [-d+1, d-1];
+                    // outside a sign crossing, the ordinary width suffices.
+                    let left = path.integers().difference_bounds(&a.numerator);
+                    let right = path.integers().difference_bounds(&b.numerator);
+                    let same_half = left.low.as_ref().zip(right.low.as_ref())
+                        .is_some_and(|(x, y)| x >= &BigInt::ZERO && y >= &BigInt::ZERO)
+                        || left.high.as_ref().zip(right.high.as_ref())
+                            .is_some_and(|(x, y)| x <= &BigInt::ZERO && y <= &BigInt::ZERO);
+                    let gap = if a.rounding == QuotientRounding::Trunc && !same_half {
+                        &a.divisor * 2_u8 - 1_u8
+                    } else { a.divisor.clone() };
+                    let separated = |left: &Self, right: &Self| super::pure::integer_comparison(path,
+                        &Value::IntegerDifference(left.numerator.translate(-&gap)),
+                        &Value::IntegerDifference(right.numerator.clone()), Ge)
+                        .is_some_and(|test| path.fact(&test) == ConditionFact::AlwaysTrue);
+                    let ordered = if separated(a, b) { Some(Gt) }
+                        else if separated(b, a) { Some(Lt) } else { None };
+                    if let Some(order) = ordered {
+                        return Some(Condition::Constant(relation == order || relation == Ne
+                            || matches!((relation, order), (Le, Lt) | (Ge, Gt))));
+                    }
                 }
                 let weak = match relation {
                     Lt | Ge => Some(Ge),

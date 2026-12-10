@@ -4866,3 +4866,56 @@ fn divided_index_and_shifted_extent_share_the_same_exact_sparse_coordinate() {
     assert!(execution.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn quotient_order_uses_correlated_width_without_skipping_the_signed_zero_fibre() {
+    use wosy_compiler::symbolic::{IntegerType, PureOp};
+    let ty = IntegerType::from_primitive(SemanticPrimitive::I64).unwrap();
+    let (all, x) = ty.constrain_input(&PathCondition::default(), Variable(120)).unwrap();
+    let divisor = Value::Integer(Term::constant(8));
+    let divide = |path: &PathCondition, term| {
+        let result = PureOp::DivTrunc(ty.clone()).transfer(path, &[Value::Integer(term), divisor.clone()]).unwrap();
+        result.values.into_iter().next().unwrap().1
+    };
+    let domain = all.constrain_integer(&x, 0, i64::MAX - 8).unwrap();
+    let compare = |path: &PathCondition, left, right| {
+        PureOp::CompareIntegers(Relation::Gt).transfer(path, &[left, right])
+            .is_some_and(|rows| matches!(&rows.values[..], [(_, Value::Bool(test))] if path.fact(test) == ConditionFact::AlwaysTrue))
+    };
+    assert!(compare(&domain, divide(&domain, x.translate(8)), divide(&domain, x.clone())));
+    let cross = all.constrain_integer(&x, -40, 40).unwrap();
+    assert!(compare(&cross, divide(&cross, x.translate(15)), divide(&cross, x.clone())));
+    let right = divide(&cross, x.clone());
+    let left = divide(&cross, x.translate(8));
+    assert!(!compare(&cross, left, right), "the narrowing must not erase x=-4: both quotients are zero");
+    let zero = all.constrain_integer(&x, -4, -4).unwrap();
+    assert!(!compare(&zero, divide(&zero, x.translate(8)), divide(&zero, x)));
+}
+
+#[test]
+fn shifting_divided_signed_values_preserves_toward_zero_before_the_arithmetic_shift() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "signed-quotient-shift.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64) observe = fn(input) {
+            i64 quotient = core.div_trunc<i64>(input, 3);
+            i64 shifted = quotient >> 1;
+            ((shifted < 0) == (input <= -3)) &&
+                ((shifted == -1) == (input >= -8 && input <= -3)) &&
+                ((shifted >= 1) == (input >= 6))
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed signed quotient shift"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared signed shift"); };
+    assert!(run.pending.is_empty() && !run.returns.is_empty());
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
