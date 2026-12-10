@@ -241,6 +241,28 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         }
     }
 
+    /// Consume a discarded projected output using the publication's
+    /// ownership bit. Only the live path reads the backing companion;
+    /// the checked address is neither inspected nor kept for retirement.
+    pub(super) fn retire_unused_projected(
+        self, context: &'ctx Context, builder: &Builder<'ctx>,
+    ) -> Result<(), String> {
+        let Self::Projected { owner, backing } = self else {
+            return Err("projected retirement requires the selected backing slot".into());
+        };
+        let receipt = OwnerReceipt::read(context, builder, owner)?;
+        let function = builder.get_insert_block().and_then(|block| block.get_parent())
+            .ok_or("discarded projected result outside a function")?;
+        let retire = context.append_basic_block(function, "projected_discard.live");
+        let done = context.append_basic_block(function, "projected_discard.done");
+        builder.build_conditional_branch(receipt.owned, retire, done).map_err(builder_error)?;
+        builder.position_at_end(retire);
+        backing.retire_live(context, builder, receipt.release)?;
+        builder.build_unconditional_branch(done).map_err(builder_error)?;
+        builder.position_at_end(done);
+        Ok(())
+    }
+
     /// Bind the same shape on the producing body. An absent or mismatched
     /// hidden parameter is not a permission to use the public address.
     pub(super) fn receive(
@@ -404,6 +426,27 @@ mod projected_backing_tests {
         assert_eq!(backing.pointer(), callable.get_nth_param(2).unwrap().into_pointer_value());
         assert_eq!(position, 3);
         assert!(BoundOwnerResultSlot::receive(callable, &mut position, Shape::Whole).is_err());
+    }
+
+    #[test]
+    fn discarded_output_loads_original_backing_only_after_the_owner_bit() {
+        let context = Context::create();
+        let module = context.create_module("ownership_discard");
+        let builder = context.create_builder();
+        let pointer = context.ptr_type(AddressSpace::default());
+        let function = module.add_function("discard", context.void_type().fn_type(&[pointer.into(); 2], false), None);
+        let mut cursor = 0;
+        let slot = BoundOwnerResultSlot::receive(function, &mut cursor, crate::scalar::OwnerResultSlot::Projected)
+            .unwrap().expect("projected output slot");
+        builder.position_at_end(context.append_basic_block(function, "entry"));
+        slot.retire_unused_projected(&context, &builder).unwrap();
+        builder.build_return(None).unwrap();
+        module.verify().unwrap();
+        let ir = module.print_to_string().to_string();
+        let guard = ir.find("br i1 %returned_is_owned").unwrap();
+        let load = ir.find("%returned_original_allocation = load").unwrap();
+        assert!(guard < load);
+        assert!(!ir.contains("icmp"));
     }
 
     #[test]
