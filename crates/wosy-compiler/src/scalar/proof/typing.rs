@@ -101,8 +101,9 @@ pub struct PreparedProofTermType {
     pub graph: ProofTypedNode,
 }
 
-/// Rewrite equality operands are published by one ordinary region, so the
-/// chosen replacement can be used without evaluating the expression again.
+/// A rewrite term keeps the actual authored equality operation. Check
+/// observes its operands at that operation, alongside its original Bool
+/// result, so a replacement cannot rerun either operand.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PreparedProofTermEvaluation {
     Value,
@@ -667,62 +668,17 @@ impl Checker<'_> {
         let evaluation = if rewrite_equality { PreparedProofTermEvaluation::RewriteEqualityOperands }
             else { PreparedProofTermEvaluation::Value };
         let region = if can_prepare {
-            if rewrite_equality {
-                match (expression, operand.as_ref()) {
-                    (ScalarExpression::Binary { operator: BinaryOperator::Equal, left, right, .. }, Some(operand_ty)) => {
-                        self.equality_operands(left.as_ref().clone(), right.as_ref().clone(), operand_ty, &scope, span, raw_span)
-                    }
-                    _ => None,
-                }
-            } else {
-                // Keep the expression in its original Vec allocation:
-                // occurrence typing is keyed to these AST occurrences.
-                body.final_output_values.push(ScalarOutputValue { position: 0, ty: ty.clone(), span: raw_span, value: expression.clone() });
-                Some(region_seed(&scope, span, body, checked, assignments))
-            }
+            // Keep the authored operation and its original AST allocation.
+            // Rewrite can request observations at its exact checked occurrence;
+            // do not lower its operands as two independent outputs.
+            body.final_output_values.push(ScalarOutputValue { position: 0, ty: ty.clone(), span: raw_span, value: expression.clone() });
+            Some(region_seed(&scope, span, body, checked, assignments))
         } else { None };
         self.regions.push(region);
         self.terms.push(PreparedProofTermType {
             span, ty: ty.clone(), evaluation, graph,
         });
         (ty, operand)
-    }
-
-    fn equality_operands(
-        &mut self, left: ScalarExpression, right: ScalarExpression, ty: &ScalarType,
-        scope: &Scope, span: ByteSpan, raw_span: ByteSpan,
-    ) -> Option<ProofRegionSeed> {
-        let mut body = ScalarBlock {
-            items: vec![ScalarBlockItem::Expression(left), ScalarBlockItem::Expression(right)],
-            terminated_items: vec![false, false], final_output_values: Vec::new(),
-            span: raw_span, unsafe_context: false,
-        };
-        let module = &self.modules[self.module];
-        let names: BTreeSet<_> = scope.types.keys().cloned().collect();
-        let folded: BTreeMap<_, _> = names.iter().map(|key| {
-            (key.to_ascii_lowercase(), (key.clone(), ByteSpan::new(0, 0)))
-        }).collect();
-        let mut local = Vec::new();
-        let mut inference = ScalarInferenceBuilder::for_validation(&self.owners);
-        scope.request_lexical_scopes(&mut inference);
-        for (position, item) in body.items.iter().enumerate() {
-            let ScalarBlockItem::Expression(expression) = item else { unreachable!() };
-            let result = expression_type_in_module_expected(
-                expression, Some(ty), &scope.types, &names, &folded, module,
-                self.modules, &mut local, false, &self.overloads, &mut inference,
-            );
-            expect_module_type(module, ty, &result, span_of(expression), &mut local);
-            body.final_output_values.push(ScalarOutputValue {
-                position, ty: result, span: span_of(expression), value: expression.clone(),
-            });
-        }
-        if !local.is_empty() {
-            shift_diagnostics(&mut local, module.source, span.start);
-            self.diagnostics.extend(local);
-            return None;
-        }
-        let (assignments, checked) = inference.finish();
-        Some(region_seed(scope, span, body, checked, assignments))
     }
 
     fn project_for_typing(

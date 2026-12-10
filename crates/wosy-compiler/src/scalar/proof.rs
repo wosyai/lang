@@ -474,6 +474,34 @@ ensures ((if (input == 0) { out } else { out }) == input)
     }
 
     #[test]
+    fn prepared_rewrite_term_keeps_the_actual_typed_boolean_operation() {
+        use crate::{SemanticExecutionAddress, SemanticFact, SemanticFlowPoint, SemanticLookup, SemanticNode,
+            SemanticOperation, SemanticPrimitive, SemanticQuery, SemanticType};
+        let prepared = prepare_text(r#"%%start
+u8(u8) echo = fn(n) { n };
+proof preservation for echo(input) -> (out) ensures (out == input) {
+core.rewrite(out == input, _ == input);
+}
+%%end"#).unwrap();
+        let proof = &prepared.proof_declarations()[0];
+        let binding = &prepared.typed_proof_bindings()[0];
+        let [step] = binding.plan.as_ref().unwrap().steps.as_slice() else { panic!("expected rewrite"); };
+        let PreparedProofRule::Rewrite { equality, .. } = step.rule else { panic!("expected rewrite"); };
+        let root = SemanticExecutionAddress::ProofTerm { module: (&proof.source).into(), proof: proof.name.clone(), ordinal: equality };
+        let mut semantic = prepared.semantic_queries();
+        let SemanticLookup::Found(SemanticFact::Flow(flow)) = semantic.read(SemanticQuery::Flow(root.clone()))
+        else { panic!("missing equality flow"); };
+        let found = flow.edges.iter().filter_map(|edge| match edge.to {
+            SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) => Some(ordinal), _ => None,
+        }).any(|ordinal| matches!(semantic.read(SemanticQuery::Operation { root: root.clone(), ordinal }),
+            SemanticLookup::Found(SemanticFact::Operation {
+                operation: SemanticOperation::Binary(crate::scalar::BinaryOperator::Equal),
+                ty: SemanticType::Primitive(SemanticPrimitive::Bool), ..
+            })));
+        assert!(found, "the original comparison was split into independent outputs");
+    }
+
+    #[test]
     fn rewrite_in_a_lexical_initializer_preserves_the_following_assignment_target() {
         let prepared = prepare_text(r#"%%start
 u8(u8) echo = fn(v) { v };
