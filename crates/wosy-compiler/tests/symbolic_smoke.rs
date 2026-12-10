@@ -6128,7 +6128,7 @@ fn raw_byte_offsets_keep_the_actual_periodic_typed_array_lane() {
             unsafe {
                 *?u8 raw = core.alloc(8, 4, core.global_region());
                 if (raw == null) { true } else {
-                    u32[2] values = [17, 23];
+                    u32[2] values = [17, 17];
                     store_array<u32[2]>(raw, values);
                     *?u32 scalar = core.pointer_cast<*?u32>(raw);
                     *?u32 write_lane = core.offset<u32>(scalar, input & 1);
@@ -6138,8 +6138,11 @@ fn raw_byte_offsets_keep_the_actual_periodic_typed_array_lane() {
                     i64 shift = core.add_wrapping<i64>(input, 2);
                     *?u32 same_lane = core.offset<u32>(scalar, shift & 1);
                     u32 equivalent_value = core.load<u32>(same_lane);
+                    i64 opposite = core.add_wrapping<i64>(input, 1);
+                    *?u32 other_lane = core.offset<u32>(scalar, opposite & 1);
+                    u32 other_value = core.load<u32>(other_lane);
                     core.free(raw, core.global_region());
-                    observed_value == 41 && equivalent_value == 41
+                    observed_value == 41 && equivalent_value == 41 && other_value == 17
                 }
             }
         };
