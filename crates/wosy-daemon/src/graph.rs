@@ -755,7 +755,7 @@ mod tests {
             package: [31; 32], dependency_binding: None, identifier: "compiled_table".into(),
             fragment_ir: id, result_schema: id, specialize: [9; 32], consumed_values: id,
             target_and_profile: id, runner_and_toolchain: id, compile_parameters: id,
-            build_permissions: id, comptime_builder: id, watch_rules: id, matching_files: BTreeMap::new(),
+            build_permissions: id, comptime_builder: id, watch_rules: id, matching_files: BTreeMap::new(), watch_fingerprints: None,
         };
         let value = ComptimeValue { evaluated_key: input.key().unwrap(), value: vec![42] };
         let invocations = [Identity([7; 32]), Identity([8; 32])];

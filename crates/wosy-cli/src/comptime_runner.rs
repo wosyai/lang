@@ -91,6 +91,19 @@ fn admitted_declaration<'a>(
     Ok((commands, watches))
 }
 
+/// Read only the files selected by the current consuming manifest. The
+/// value does not contain daemon graph ids or grant the runner access.
+pub fn observe_watches(
+    selection: &wosy_project::compilation_selection::Selection,
+    declaration: &wosy_protocol::ComptimeDeclaration,
+) -> io::Result<wosy_protocol::comptime_key::WatchIdentities> {
+    let (_, watches) = admitted_declaration(selection, declaration)?;
+    let rules = watches.rules();
+    let observed = watches.observe()?;
+    wosy_protocol::comptime_key::WatchIdentities::observed(declaration, Identity(selection.local_package),
+        &rules.owner, &rules.consumer, &observed.owner, &observed.consumer)
+}
+
 /// Stock invocation uses only commands and watched paths admitted by the
 /// consuming selection. The compiler adapter supplies the graph identities
 /// for the typed evaluator IR and these freshly observed client inputs.

@@ -142,15 +142,20 @@ pub struct WatchEvidence {
     pub rules: NodeId,
     pub files: BTreeMap<String, NodeId>,
     pub nodes: Vec<Node>,
+    pub fingerprints: wosy_protocol::comptime_key::WatchIdentities,
 }
 
 #[cfg(feature = "compiler-kernel")]
 pub fn watch_evidence(
-    anchor: &FragmentAnchor, consumer: wosy_protocol::Identity,
+    anchor: &FragmentAnchor, consumer: wosy_protocol::Identity, binding: Option<&str>,
     rules: &wosy_project::comptime_watch::WatchRules,
     observed: &wosy_project::comptime_watch::WatchObservation,
 ) -> Result<WatchEvidence, Error> {
     let authored = anchor.authored();
+    let declaration = wosy_protocol::ComptimeDeclaration { package: authored.package,
+        identifier: authored.identifier.clone(), dependency_binding: binding.map(str::to_owned) };
+    let fingerprints = wosy_protocol::comptime_key::WatchIdentities::observed(&declaration,
+        consumer, &rules.owner, &rules.consumer, &observed.owner, &observed.consumer)?;
     let policy = Node::new(NodeKind::ComptimeWatchPolicy,
         serde_json::to_vec(&("comptime-watch-policy-v1", authored.package, consumer, &authored.identifier, rules))?,
         vec![])?;
@@ -171,7 +176,7 @@ pub fn watch_evidence(
             nodes.push(node);
         }
     }
-    Ok(WatchEvidence { rules, files, nodes })
+    Ok(WatchEvidence { rules, files, nodes, fingerprints })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -194,6 +199,8 @@ pub struct ComptimeInputs {
     /// change of matching semantics cannot reuse a coincidentally equal set.
     pub watch_rules: NodeId,
     pub matching_files: BTreeMap<String, NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_fingerprints: Option<wosy_protocol::comptime_key::WatchIdentities>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -226,12 +233,20 @@ impl ComptimeInputs {
             compile_parameters: self.compile_parameters.wire(),
             build_permissions: self.build_permissions.wire(),
             comptime_builder: self.comptime_builder.wire(),
-            watch_rules: self.watch_rules.wire(),
-            matching_files: self.matching_files.iter().map(|(path, id)| (path.clone(), id.wire())).collect(),
+            watch_rules: self.watch_fingerprints.as_ref().map_or(self.watch_rules.wire(), |value| value.rules),
+            matching_files: self.watch_fingerprints.as_ref().map_or_else(
+                || self.matching_files.iter().map(|(path, id)| (path.clone(), id.wire())).collect(),
+                |value| value.files.clone(),
+            ),
         }
     }
 
     pub fn key(&self) -> Result<ComptimeKey, Error> {
+        if self.watch_fingerprints.as_ref().is_some_and(|value|
+            !value.files.keys().eq(self.matching_files.keys()))
+        {
+            return Err(Error::Invalid("comptime watch evidence does not match its graph relation set"));
+        }
         self.wire_inputs().identity().map(|identity| ComptimeKey(identity.0)).map_err(Error::Io)
     }
 
@@ -565,7 +580,7 @@ mod tests {
             build_permissions: id,
             comptime_builder: id,
             watch_rules: id,
-            matching_files: BTreeMap::new(),
+            matching_files: BTreeMap::new(), watch_fingerprints: None,
         }
     }
 
@@ -603,13 +618,24 @@ mod tests {
             owner: [("table.bin".into(), [3; 32])].into(),
             consumer: [("table.bin".into(), [3; 32])].into(),
         };
-        let first = watch_evidence(&fragment, Identity([2; 32]), &rules, &observed).unwrap();
+        let first = watch_evidence(&fragment, Identity([2; 32]), Some("dep"), &rules, &observed).unwrap();
         assert_ne!(first.files["owner/table.bin"], first.files["consumer/table.bin"]);
         observed.owner.insert("table.bin".into(), [5; 32]);
-        let second = watch_evidence(&fragment, Identity([2; 32]), &rules, &observed).unwrap();
+        let second = watch_evidence(&fragment, Identity([2; 32]), Some("dep"), &rules, &observed).unwrap();
         assert_eq!(first.rules, second.rules);
         assert_eq!(first.files["consumer/table.bin"], second.files["consumer/table.bin"]);
         assert_ne!(first.files["owner/table.bin"], second.files["owner/table.bin"]);
+        assert_ne!(first.rules.wire(), first.fingerprints.rules);
+        let mut input = inputs();
+        input.watch_rules = second.rules;
+        input.matching_files = second.files;
+        input.watch_fingerprints = Some(second.fingerprints.clone());
+        let wire = input.wire_inputs();
+        assert_eq!(wire.watch_rules, second.fingerprints.rules);
+        assert_eq!(wire.matching_files, second.fingerprints.files);
+        assert!(input.key().is_ok());
+        input.matching_files.clear();
+        assert!(input.key().is_err());
     }
 
     #[test]
