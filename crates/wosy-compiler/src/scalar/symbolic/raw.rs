@@ -463,7 +463,7 @@ pub(super) fn transfer(
             // proving geometry for the distinct success alternative.
             result.values.push((path.clone(), Value::Null, memory.clone()));
             let extent = RawByteAddress::zero().index(path, size, 1);
-            let AllocationRequests { valid, open } = classify_allocation_requests(path, extent.as_ref(), align);
+            let AllocationRequests { valid, open } = classify_allocation_requests(path, extent.as_ref(), Some(size), align);
             result.open = open;
             for (path, alignment) in valid {
                 // Only rows with authenticated allocator geometry are here.
@@ -690,7 +690,7 @@ struct AllocationRequests {
 pub(super) fn allocation_requests(path: &PathCondition, extent: &RawByteAddress, align: &Value)
     -> Option<Vec<(PathCondition, u64)>>
 {
-    let result = classify_allocation_requests(path, Some(extent), align);
+    let result = classify_allocation_requests(path, Some(extent), None, align);
     result.open.is_empty().then_some(result.valid)
 }
 
@@ -702,7 +702,7 @@ fn allocation_size(path: &PathCondition, extent: &RawByteAddress) -> Option<Cond
 }
 
 fn classify_allocation_requests(
-    path: &PathCondition, extent: Option<&RawByteAddress>, align: &Value,
+    path: &PathCondition, extent: Option<&RawByteAddress>, size: Option<&Value>, align: &Value,
 ) -> AllocationRequests {
     let checked_extent = extent.and_then(|extent| allocation_size(path, extent));
     let states = match &checked_extent {
@@ -732,6 +732,15 @@ fn classify_allocation_requests(
                 if checked_extent.is_some() { result.valid.push((arrived, value)); }
                 else if let Some(size) = extent.and_then(|extent| allocation_size(&arrived, extent)) {
                     result.valid.extend(arrived.refine(&size, true).into_iter().map(|row| (row, value)));
+                } else if let (Some(_), Some(Value::DivisorMultiple(multiple))) = (extent, size) {
+                    if let Some((within, outside)) = multiple.unsigned_extent_cuts(
+                        &arrived, &STANDARD_ALLOCATION_BYTE_LIMIT.into(),
+                    ) {
+                        result.valid.extend(arrived.refine(&within, true).into_iter().map(|row| (row, value)));
+                        for row in arrived.refine(&within, false) {
+                            result.open.extend(row.refine(&outside, false));
+                        }
+                    } else { result.open.push(arrived); }
                 } else { result.open.push(arrived); }
             }
         }

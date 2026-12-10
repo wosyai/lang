@@ -7259,8 +7259,15 @@ fn an_unresolved_allocation_success_keeps_the_real_null_outcome() {
     assert!(!run.pending.is_empty(), "no fabricated success geometry");
     assert!(run.returns.iter().any(|row| matches!(&row.outputs[..],
         [Value::Integer(value)] if value == &Term::constant(7))));
-    assert!(!run.returns.iter().any(|row| matches!(&row.outputs[..],
-        [Value::Integer(value)] if value == &Term::constant(19))));
+    let [Value::Integer(dividend), _] = &run.root_call.as_ref().unwrap().activation.arguments[..]
+        else { panic!("the original prepared input"); };
+    assert!(run.returns.iter().any(|row| matches!(&row.outputs[..],
+        [Value::Integer(value)] if value == &Term::constant(19))
+        && row.path.integers().bounds(dividend).high.is_some_and(|high| high <= 536_870_911_u64.into())),
+        "a proved legal slice has a real successful backing and clean free");
+    assert!(run.pending.iter().all(|row|
+        row.path.integers().bounds(dividend).low.is_some_and(|low| low > 536_870_911_u64.into())));
+
 
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
         module: (&source).into(), name: "invalid".into(),

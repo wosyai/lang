@@ -583,6 +583,25 @@ impl DivisorMultiple {
         self.product.quotient.uses_preexisting_inputs(boundary)
     }
 
+    /// Sufficient, not equivalent, cuts for an unsigned byte extent
+    /// scale*(n-rem)+bias. They classify part of a straddling target bound
+    /// without treating the remainder or the divisor as independent input.
+    pub(super) fn unsigned_extent_cuts(&self, path: &PathCondition, ceiling: &BigInt)
+        -> Option<(Condition, Condition)>
+    {
+        if self.product.numerator_negative || self.scale <= BigInt::ZERO || self.bias < BigInt::ZERO {
+            return None;
+        }
+        let max_divisor = self.product.quotient.denominator.bounds(path).high?;
+        let magnitude_ceiling = super::scaled_integer::floor_quotient(ceiling - &self.bias, &self.scale);
+        let numerator = self.product.numerator_value();
+        let relative = |limit, relation| super::pure::integer_comparison(path, &numerator,
+            &Value::Integer(super::Term::constant(limit)), relation);
+        let certainly_within = relative(magnitude_ceiling.clone(), Relation::Le)?;
+        let certainly_outside = relative(magnitude_ceiling + max_divisor - 1_u8, Relation::Gt)?;
+        Some((certainly_within, certainly_outside))
+    }
+
     pub(super) fn against(&self, path: &PathCondition, other: &Value, relation: Relation)
         -> Option<Condition>
     {
