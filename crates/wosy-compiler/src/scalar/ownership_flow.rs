@@ -1283,6 +1283,39 @@ i32(i32)(i32) inspect = fn(amount) {
     }
 
     #[test]
+    fn runtime_evidence_can_remove_only_the_proven_impossible_predecessor() {
+        use super::super::ownership_analysis::{EdgeEvidence, RuntimeFacts};
+        struct KnownAlways;
+        impl RuntimeFacts for KnownAlways {
+            fn compare_indexes(&mut self, _: &Context, _: IndexComparison<SemanticFlowPoint>) -> IndexRelation {
+                IndexRelation::Unknown
+            }
+            fn compare_literal(&mut self, _: &Context, _: super::super::ownership_index::LiteralIndexComparison<'_>) -> IndexRelation {
+                IndexRelation::Unknown
+            }
+            fn edge(&mut self, _: &Context, edge: super::super::SemanticFlowEdge) -> EdgeEvidence {
+                // The benign callee always returns true. Exercise the
+                // interface with that explicit evidence, not a Check PASS.
+                if matches!(edge.guard, SemanticFlowGuard::Boolean { value: false, .. }) {
+                    EdgeEvidence::Impossible
+                } else { EdgeEvidence::Unresolved }
+            }
+        }
+        let (prepared, root) = prepare(r#"
+bool() always = fn { true };
+*u8(*u8, *u8) inspect = fn(first, second) {
+    if (always()) { first } else { second }
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let result = super::super::ownership_analysis::derive_from_roots_with_runtime_facts(
+            &prepared, [caller.clone()], KnownAlways,
+        ).expect("exact typed roots");
+        use super::super::ownership_summaries::SummarySource;
+        assert_eq!(result.analysis.returns[&(caller, 0)], BTreeSet::from([SummarySource::Formal(0)]));
+    }
+
+    #[test]
     fn structural_ownership_roots_expand_exact_instantiated_callees() {
         let (prepared, root) = prepare(r#"
 generic T;

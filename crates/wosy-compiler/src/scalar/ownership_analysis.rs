@@ -300,9 +300,18 @@ pub(super) fn derive_from_roots(
     compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
     compare_literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
 ) -> Result<OwnershipFromRoots, SelectionError> {
+    derive_from_roots_with_runtime_facts(prepared, roots, IndexFacts { indexes: compare_indexes, literal: compare_literal })
+}
+
+pub(super) fn derive_from_roots_with_runtime_facts(
+    prepared: &PreparedScalarProject,
+    roots: impl IntoIterator<Item = Context>,
+    runtime: impl RuntimeFacts,
+) -> Result<OwnershipFromRoots, SelectionError> {
     let selection = ownership_contexts::selected_contexts(prepared, roots)?;
-    let analysis = derive_with_index_literals(prepared, selection.selected, compare_indexes, compare_literal);
-    Ok(OwnershipFromRoots { selection_reads: selection.reads, opaque_calls: selection.opaque_calls, startup: selection.startup, analysis })
+    let analysis = derive_with_runtime_facts(prepared, selection.selected, runtime);
+    Ok(OwnershipFromRoots { selection_reads: selection.reads,
+        opaque_calls: selection.opaque_calls, startup: selection.startup, analysis })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
