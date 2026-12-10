@@ -43,6 +43,16 @@ impl ProjectionPublication {
         snapshot: Snapshot, version: [u8; 32], comptime: NodeId, result: &BuildRecord,
         evidence: impl IntoIterator<Item = NodeId>, nodes: Vec<Node>,
     ) -> Result<Self, Error> {
+        use std::collections::BTreeSet;
+        let evidence: Vec<_> = evidence.into_iter().collect();
+        let partitions: BTreeSet<_> = evidence.iter().map(|id| id.wire()).collect();
+        let mut variants = BTreeSet::new();
+        if (result.outcome == wosy_protocol::Outcome::Rejected && !result.artifacts.is_empty())
+            || result.artifacts.iter().any(|artifact|
+                !partitions.contains(&artifact.partition) || !variants.insert(artifact.variant))
+        {
+            return Err(Error::Invalid("Build artifact variants are not closed by the selected projection"));
+        }
         Self::new(snapshot, Producer::Build { version }, comptime, result, evidence, nodes)
     }
 

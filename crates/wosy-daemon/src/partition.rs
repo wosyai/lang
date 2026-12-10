@@ -40,9 +40,8 @@ pub(crate) async fn read(
         else { return Ok(Response::MissingBase); };
     let Some(build) = read.component(RootKind::Build)? else { return Ok(Response::MissingBase); };
     let (producer, build): (Producer, BuildRecord) = serde_json::from_slice(build.data())?;
-    if !matches!(producer, Producer::Build { .. })
-        || !build.artifacts.iter().any(|entry| entry.key == selected.artifact && entry.partition == selected.partition)
-    {
+    let Producer::Build { version } = producer else { return Err(Error::Invalid("artifact root is not a Build")); };
+    if !build.artifacts.iter().any(|entry| entry.key == selected.artifact && entry.partition == selected.partition) {
         return Err(Error::Invalid("artifact partition is not selected by this Build"));
     }
     let node = read.selected_child(RootKind::Build, selected.partition)?
@@ -51,7 +50,7 @@ pub(crate) async fn read(
         return Err(Error::Invalid("invalid partition selection"));
     }
     let partition: Partition = serde_json::from_slice(node.data())?;
-    if node.blobs() != [partition.blob] {
+    if node.blobs() != [partition.blob] || partition.producer != version {
         return Err(Error::Invalid("partition CAS address does not belong to its graph node"));
     }
     // Keep the graph read barrier live until the requested bytes are read.

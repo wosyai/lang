@@ -679,6 +679,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cas_reclamation_respects_uploads_and_graph_ownership() {
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0.join("graph"), 1_048_576, 1_048_576).await.unwrap();
+        let other = GraphStore::open(&dir.0.join("other"), 1_048_576, 1_048_576).await.unwrap();
+        let cas = CasStore::open(&dir.0.join("cas"), &graph).unwrap();
+        let staged = cas.import(&b"owned staged bytes"[..]).unwrap();
+        assert!(CasStore::open(&dir.0.join("cas"), &other).is_err());
+        assert!(other.collect_cas(&cas, 1).await.is_err());
+        assert_eq!(graph.collect_cas(&cas, 1).await.unwrap(), Some(0));
+        let id = staged.id();
+        drop(staged);
+        assert_eq!(graph.collect_cas(&cas, 1).await.unwrap(), Some(1));
+        assert!(cas.verify_blob(id).is_err());
+        graph.close().await.unwrap();
+        other.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn collection_can_advance_with_a_budget_below_the_size_of_live_graph() {
         let dir = Temp::new();
         let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
