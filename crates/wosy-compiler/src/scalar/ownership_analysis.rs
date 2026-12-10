@@ -553,6 +553,57 @@ impl OwnershipDerivation {
     }
 }
 
+/// A statically selected helper that discharges the caller's precise
+/// allocator exactly once on every completed path. Applying its effect
+/// still needs the caller's backing and outstanding-loan evidence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct BorrowedDischargeBoundary {
+    pub(super) callee: Context,
+    pub(super) invoked: SemanticFlowPoint,
+    pub(super) actual: ResourcePort,
+    pub(super) authored: Vec<SemanticFlowEdge>,
+}
+
+impl OwnershipDerivation {
+    pub(super) fn bind_authored_borrowed_discharge(
+        &self,
+        caller: &Context,
+        selected: SemanticFlowPoint,
+        position: usize,
+    ) -> Result<BorrowedDischargeBoundary, OpenReleaseSchedule> {
+        use ownership_resources::{ActualRegionAllocator, ActualRegionArguments, EffectCount};
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(caller)
+            else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let mut invocations = observed.reachable_calls.iter().filter_map(|&index| {
+            let call = &local.calls[index].invocation;
+            (call.selection == selected).then_some(call)
+        });
+        let call = invocations.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        if invocations.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
+        let SemanticInvocationTarget::Instance(id) = &call.call.target else {
+            return Err(OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease));
+        };
+        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
+            (id.template.generic_arity != 0).then_some(id)).map_err(|_| OpenReleaseSchedule::MissingAnchor)?;
+        let effects = self.authored_borrowed_region_effects(&callee, position)?;
+        if !effects.unresolved_releases.is_empty() || !effects.invocations_to_compose.is_empty()
+            || effects.completion != BTreeSet::from([EffectCount::Once]) || !effects.termination.is_empty()
+        {
+            return Err(OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease));
+        }
+        let &(_, value) = call.arguments.iter().find(|(argument, _)| *argument == position)
+            .ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let resolver = ActualRegionArguments::new(local, observed);
+        let ports = local.resource_ports();
+        let actual = match resolver.resolve(value) {
+            ActualRegionAllocator::Local(version) => ports.bindings.get(version.binding),
+            ActualRegionAllocator::BorrowedFormal(position) => ports.formals.get(position),
+            ActualRegionAllocator::Unresolved => None,
+        }.ok_or(OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease))?.clone();
+        Ok(BorrowedDischargeBoundary { callee, invoked: call.execution, actual, authored: effects.operations })
+    }
+}
+
 /// An actual, reached invocation boundary as represented by Prepare.
 /// A grant designates the reference value that traveled to the selected
 /// callable; it does not itself clear interference or prove validity of
