@@ -630,19 +630,36 @@ fn checked_provenance(
     trace
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Possible checked operand origins accompanying an existing loan on
+/// the same control-flow path. Absence of a witness in this list does
+/// not establish null, validity or completeness of caller provenance.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CheckedCooccurrence {
+    pub(super) operand: Origin,
+    pub(super) accompanying: Vec<Loan>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PotentialBorrowConflict {
     pub(super) issuer: Loan,
     pub(super) existing: Loan,
     pub(super) location: Point,
     pub(super) overlap: PlaceRelation,
+    pub(super) checked: Option<CheckedCooccurrence>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PotentialAccessConflict {
     pub(super) observation: usize,
     pub(super) active: Loan,
     pub(super) overlap: PlaceRelation,
+    pub(super) checked: Option<CheckedCooccurrence>,
+}
+
+struct ObservedConflict {
+    loan: Loan,
+    overlap: PlaceRelation,
+    checked: Option<CheckedCooccurrence>,
 }
 
 struct Probe<'a> {
@@ -657,7 +674,7 @@ fn refine_conflicts(
     solver: &mut Origins<'_>,
     probe: Probe<'_>,
     compare_indexes: &mut impl FnMut(Point, SemanticNode, SemanticNode) -> IndexRelation,
-) -> Vec<(Loan, PlaceRelation)> {
+) -> Vec<ObservedConflict> {
     let mut candidates = BTreeMap::<Loan, Vec<Origin>>::new();
     for (loan, origin) in solver.candidates_at(probe.point) {
         if Some(loan) != probe.excludes && facts.sites.get(loan.0).is_none_or(|active|
@@ -666,14 +683,40 @@ fn refine_conflicts(
             candidates.entry(loan).or_default().push(origin);
         }
     }
-    candidates.into_iter().filter_map(|(loan, origins)| {
+    let checked = match &probe.place.root {
+        PlaceRoot::CheckedReference { value: SemanticNode::Expression(occurrence), .. } =>
+            facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 }).copied(),
+        _ => None,
+    };
+    let operand_candidates = checked.map(|operand| solver.candidate_loans(probe.point, operand).collect::<Vec<_>>());
+    candidates.into_iter().filter_map(|(loan, mut origins)| {
         let overlap = facts.sites.get(loan.0).map_or(PlaceRelation::Unknown, |site|
             ownership_prepare::relate_direct_places(probe.place, &site.place,
                 |left, right| compare_indexes(probe.point, left, right)));
-        (overlap != PlaceRelation::Disjoint && origins.into_iter().any(|origin|
-            solver.resolve(Candidate { point: probe.point, origin, loan }) == OriginVerdict::ReachesPoint)
-        ).then_some((loan, overlap))
+        if overlap == PlaceRelation::Disjoint {
+            return None;
+        }
+        if let Some(operand) = checked {
+            // One candidate can be carried by several aliases. Keep each
+            // witness through joint refinement, avoiding independent
+            // branch-union inference when checking authority later.
+            origins.retain(|&source|
+                solver.resolve(Candidate { point: probe.point, origin: source, loan }) == OriginVerdict::ReachesPoint
+            );
+            if origins.is_empty() {
+                return None;
+            }
+            let accompanying = operand_candidates.as_deref().unwrap_or_default().iter().copied().filter(|&candidate|
+                origins.iter().any(|&source| solver.reaches_together(probe.point, (source, loan), (operand, candidate)))
+            ).collect();
+            return Some(ObservedConflict { loan, overlap,
+                checked: Some(CheckedCooccurrence { operand, accompanying }) });
+        }
+        origins.into_iter().any(|origin|
+            solver.resolve(Candidate { point: probe.point, origin, loan }) == OriginVerdict::ReachesPoint
+        ).then_some(ObservedConflict { loan, overlap, checked: None })
     }).collect()
+
 }
 
 /// First-stage call entries and exits. The context-sensitive consumer
@@ -716,8 +759,9 @@ pub(super) fn observe_body(
         let probe = Probe { point: issued.creation, place: &issued.place,
             excludes: Some(issued.loan), needs_exclusive: issued.mode == ScalarReferenceMutability::Mutable };
         let candidates = refine_conflicts(facts, &mut solver, probe, &mut compare_indexes);
-        borrow_candidates.extend(candidates.into_iter().map(|(existing, overlap)| PotentialBorrowConflict {
-            issuer: issued.loan, existing, location: issued.creation, overlap,
+        borrow_candidates.extend(candidates.into_iter().map(|row| PotentialBorrowConflict {
+            issuer: issued.loan, existing: row.loan, location: issued.creation, overlap: row.overlap,
+            checked: row.checked,
         }));
     }
     let mut access_candidates = Vec::new();
@@ -730,8 +774,8 @@ pub(super) fn observe_body(
         };
         let probe = Probe { point: facts.points[&row.point], place: &row.place, excludes: None, needs_exclusive };
         let candidates = refine_conflicts(facts, &mut solver, probe, &mut compare_indexes);
-        access_candidates.extend(candidates.into_iter().map(|(active, overlap)| PotentialAccessConflict {
-            observation, active, overlap,
+        access_candidates.extend(candidates.into_iter().map(|row| PotentialAccessConflict {
+            observation, active: row.loan, overlap: row.overlap, checked: row.checked,
         }));
     }
     let returns = returned_loan_candidates(facts, &mut solver);
