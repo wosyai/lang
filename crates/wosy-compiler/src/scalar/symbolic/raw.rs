@@ -244,15 +244,24 @@ impl RawAllocation {
     pub(super) fn read(
         &self, path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
     ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
-        self.read_projected(path, offset, ty, layout, |_, _, _| None)
+        self.read_projected(path, offset, ty, layout, |_, _| None)
     }
 
     pub(super) fn read_in_context(
         &self, evaluator: &mut PreparedExecution<'_>,
         path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
     ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
-        let (mut values, open) = self.read_projected(path, offset, ty, layout, |written, delta, state|
-            project_stored_aggregate(evaluator, self.target, written, delta, ty, layout.size, state))?;
+        let (mut values, open) = self.read_projected(path, offset, ty, layout, |written, state| {
+            if let Some(lanes) = project_stored_array_field(evaluator, self.target, written, offset, ty, layout, state) {
+                return Some(lanes);
+            }
+            let bounds = offset.difference_bounds(written.offset, state);
+            let displacement = bounds.low.filter(|first| Some(first) == bounds.high.as_ref())
+                .and_then(|first| u64::try_from(first).ok())?;
+            if displacement.checked_add(layout.size)? > written.width { return None; }
+            project_stored_aggregate(evaluator, self.target, written, displacement, ty, layout.size, state)
+                .map(|value| vec![(state.clone(), value)])
+        })?;
         if open.is_empty() { return Some((values, open)); }
         if let SemanticType::Array { element, length } = ty {
             let mut unresolved = Vec::new();
@@ -327,7 +336,7 @@ impl RawAllocation {
 
     fn read_projected(
         &self, path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout,
-        mut project: impl FnMut(&TypedRawWrite<'_>, u64, &PathCondition) -> Option<Value>,
+        mut project: impl FnMut(&TypedRawWrite<'_>, &PathCondition) -> Option<Vec<(PathCondition, Value)>>,
     ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
         let inside = self.span(path, offset, layout)?;
         let mut remaining = path.refine(&inside, true);
@@ -374,16 +383,8 @@ impl RawAllocation {
                     continue;
                 }
                 if matches!(write.value, Value::Record(_) | Value::Array(_)) && write.width >= layout.size && write.ty != ty {
-                    // Record fields need one exact displacement; their
-                    // varying layout cannot be divided by a guessed stride.
-                    let bounds = offset.difference_bounds(write.offset, &state);
-                    let displacement = bounds.low.filter(|first| Some(first) == bounds.high.as_ref())
-                        .and_then(|first| u64::try_from(first).ok());
-                    if let Some(value) = displacement.filter(|delta|
-                        delta.checked_add(layout.size).is_some_and(|end| end <= write.width))
-                        .and_then(|delta| project(&write, delta, &state))
-                    {
-                        exact.push((state, value));
+                    if let Some(rows) = project(&write, &state) {
+                        exact.extend(rows);
                         continue;
                     }
                 }
@@ -762,6 +763,53 @@ pub(super) fn prepared_record_geometry(
         if field.bits.is_some() { return None; }
         Some((field, offset?, layout?))
     }).collect()
+}
+
+/// Use the actual layout of each parent record and the same array
+/// coordinate transfer as an ordinary read. A symbolic byte address can
+/// project a lane when the *whole* path identifies one typed field and
+/// the array's existing value covers every selected coordinate.
+fn project_stored_array_field(
+    evaluator: &mut PreparedExecution<'_>, target: ScalarTargetLayout, write: &TypedRawWrite<'_>,
+    address: &RawByteAddress, wanted: &SemanticType, layout: &ScalarLayout, path: &PathCondition,
+) -> Option<Vec<(PathCondition, Value)>> {
+    let (mut ty, mut value, mut base, mut width) =
+        (write.ty.clone(), write.value, write.offset.clone(), write.width);
+    loop {
+        match (ty, value) {
+            (SemanticType::Struct { module, name }, Value::Record(record)) => {
+                let owner = SemanticNominalId { module, name, kind: SemanticNominalKind::Struct };
+                let mut selected = None;
+                for (field, offset, field_layout) in prepared_record_geometry(evaluator, target, &owner)? {
+                    let Some(end) = offset.checked_add(field_layout.size) else { continue; };
+                    if field_layout.size < layout.size || end > width { continue; }
+                    let start = base.translated(offset);
+                    let inside = Condition::And(
+                        Box::new(address.compare(&start, path, Relation::Ge)?),
+                        Box::new(address.translated(layout.size).compare(&base.translated(end), path, Relation::Le)?),
+                    );
+                    if path.fact(&inside) != super::ConditionFact::AlwaysTrue { continue; }
+                    if selected.replace((field, start, field_layout.size)).is_some() { return None; }
+                }
+                let (field, start, size) = selected?;
+                value = record.field(&owner, &field.name)?;
+                ty = field.ty;
+                base = start;
+                width = size;
+            }
+            (SemanticType::Array { element, length }, Value::Array(array)) if element.as_ref() == wanted => {
+                if layout.size == 0 || width != layout.size.checked_mul(length)?
+                    || u64::try_from(array.authored_length()).ok()? != length { return None; }
+                let index = address.relative_element(&base, path, layout.size)?;
+                let results = array.project_index(path, &index);
+                if !results.outside.is_empty() || !results.unresolved.is_empty()
+                    || !path.uncovered_by(results.values.iter().map(|(covered, _)| covered)).is_empty()
+                { return None; }
+                return Some(results.values);
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Project an exact typed lane inside a previously stored aggregate.

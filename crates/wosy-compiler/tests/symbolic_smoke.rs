@@ -5333,6 +5333,56 @@ fn a_checked_address_of_a_fixed_field_uses_the_actual_record_backing() {
 }
 
 #[test]
+fn a_symbolic_checked_field_coordinate_uses_the_same_typed_backing_lane() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-symbolic-fixed-field-address.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Boxed { u8 flag; u8[2] bytes; }
+        struct Allocator { *?u8(u64, u64) alloc; unit(*?u8) free; }
+        bool(u64) trial = fn(index) {
+            *?u8 backing = null;
+            Allocator heap = {
+                .alloc = fn(size, align) { unsafe {
+                    backing = core.alloc(size, align, core.global_region());
+                    backing
+                } },
+                .free = fn(pointer) { unsafe { core.free(pointer, core.global_region()); }; },
+            };
+            $heap Boxed item =? {.flag = 4; .bytes = [19, 19];};
+            if (&item == null) { backing == null } else {
+                bool correct = if (index < 2) {
+                    *u8 lane = &item.bytes[index];
+                    lane != null && *lane == 19
+                } else { true };
+                core.free(&item);
+                correct
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "trial".into(),
+    }).result else { panic!("typed allocator fixture"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual trial flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| {
+        let selected = match row.point {
+            wosy_compiler::SemanticFlowPoint::Execute(wosy_compiler::SemanticNode::Expression(ordinal)) =>
+                Some((eval.operation(&row.root, ordinal), eval.location(&row.root, ordinal))),
+            _ => None,
+        };
+        (&row.root, row.point, selected)
+    }).collect::<Vec<_>>());
+    assert!(run.returns.len() >= 3);
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn a_custom_fixed_array_reads_and_writes_the_frozen_backing_lane() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-fixed-array.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
