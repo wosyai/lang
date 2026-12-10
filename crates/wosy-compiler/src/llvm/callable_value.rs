@@ -250,9 +250,10 @@ pub(super) fn projected_descriptor_entry<'ctx>(
     if concrete.get_type() != bare {
         return Err("projected named entry has a mismatched prepared result ABI".into());
     }
-    if let Some(existing) = module.get_function(adapter_name) {
-        if existing.get_type() == descriptor_type { return Ok(existing); }
-        return Err("projected descriptor entry changed its prepared result ABI".into());
+    // Reservation is per exact prepared provider, not just LLVM type. An
+    // identically typed adapter might close over a different producer.
+    if module.get_function(adapter_name).is_some() {
+        return Err("projected descriptor entry was reserved more than once".into());
     }
     let adapter = module.add_function(adapter_name, descriptor_type, Some(Linkage::Private));
     let mut slots = BTreeMap::new();

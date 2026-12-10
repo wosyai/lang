@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use inkwell::context::Context;
+use inkwell::values::AnyValue;
 
 use super::emit_scalar_llvm;
 use super::emit_scalar_project_llvm;
@@ -286,6 +287,33 @@ u8() inspect = fn {
         assert!(ir.contains("selected_free_code") && ir.contains("returned_allocation_base"), "{target:?}: {ir}");
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
     }
+}
+
+#[test]
+fn prepared_projected_descriptor_forwards_one_group_and_preserves_the_lexical_entry() {
+    use crate::scalar::OwnerResultSlot::{Projected, SharedAlias};
+
+    let context = Context::create();
+    let module = context.create_module("projected_descriptor");
+    let pointer = context.ptr_type(inkwell::AddressSpace::default());
+    let i64 = context.i64_type();
+    let bare = i64.fn_type(&[i64.into(), pointer.into(), pointer.into()], false);
+    let code = module.add_function("produce", bare, None);
+    let lexical_type = i64.fn_type(&[i64.into(), pointer.into(), pointer.into(), pointer.into()], false);
+    let lexical = module.add_function("lexical", lexical_type, None);
+    let lanes = [(0, Projected), (1, SharedAlias { owner_output: 0 })];
+
+    let reserve = super::callable_value::projected_descriptor_entry;
+    let descriptor = reserve(&context, &module, "adapt", code, bare, 1, &lanes, false).unwrap();
+    assert_eq!(descriptor.get_type(), lexical_type);
+    assert_eq!(reserve(&context, &module, "not_needed", lexical, bare, 1, &lanes, true).unwrap(), lexical);
+    assert!(module.get_function("not_needed").is_none());
+    assert!(reserve(&context, &module, "adapt", code, bare, 1, &lanes, false).is_err());
+
+    module.verify().unwrap();
+    let ir = descriptor.print_to_string().to_string();
+    assert!(ir.contains("call i64 @produce(i64 %0, ptr %1, ptr %2)"), "{ir}");
+    assert!(!ir.contains("load") && !ir.contains("store"), "{ir}");
 }
 
 #[test]
