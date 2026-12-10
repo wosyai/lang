@@ -3,7 +3,7 @@
 use super::super::semantic::AnalysisContainer;
 use super::cells::ArrayInitial;
 use super::parameter::{compile_parameter_value, CompileParameterSelection, CompileParameterSite, CompileParameterValue, SelectedCompileParameter};
-use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, Difference, ArrayIndex, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, OperandObservationId, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, GeneratedSymbol, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
+use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, ArrayIndex, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, OperandObservationId, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, GeneratedSymbol, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root, SemanticExternLink,
     CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
@@ -266,7 +266,7 @@ pub enum SymbolicPlace {
 #[derive(Clone, Debug)]
 pub struct ReboundArray {
     generation: super::ArrayInstance,
-    extent: Term,
+    extent: ArrayIndex,
     element: SemanticType,
     layout: super::super::ScalarLayout,
     allocation: CellId,
@@ -1078,7 +1078,7 @@ struct GenerationInputs {
     factory: SelectedCallee,
     selector: SemanticInvocationTarget,
     element: SemanticType,
-    extent: Term,
+    extent: ArrayIndex,
 }
 
 #[derive(Clone)]
@@ -2406,7 +2406,7 @@ impl PreparedExecution<'_> {
                                 Value::Place(SymbolicPlace::Raw { allocation, offset }) => {
                                     let valid = match initialized_cell(&allocation, &state.memory) {
                                         Some(Value::RawAllocation(data)) =>
-                                            data.backing_range(&state.path, &offset, &input.extent, &layout)
+                                            data.backing_range_for_value(&state.path, &offset, &input.extent.value(), &layout)
                                                 .is_some_and(|test| state.path.fact(&test) == ConditionFact::AlwaysTrue),
                                         _ => false,
                                     };
@@ -2433,8 +2433,8 @@ impl PreparedExecution<'_> {
                         } else {
                             let maximum = u64::MAX.checked_div(layout.size).unwrap_or(u64::MAX);
                             let valid = super::Condition::And(
-                                Box::new(super::raw::compare(input.extent.clone(), Term::constant(0), Relation::Ge)),
-                                Box::new(super::raw::compare(input.extent.clone(), Term::constant(maximum), Relation::Le)),
+                                Box::new(input.extent.against_constant(&num_bigint::BigInt::ZERO, Relation::Ge)),
+                                Box::new(input.extent.against_constant(&maximum.into(), Relation::Le)),
                             );
                             let valid_paths = state.path.refine(&valid, true);
                             let callee = if valid_paths.is_empty() { None } else { (|| {
@@ -2455,10 +2455,7 @@ impl PreparedExecution<'_> {
                                 frame.values.insert(Node::Expression(occurrence), vec![Value::NoAllocation]);
                                 work.schedule((failure.to, next), current_activation.as_ref());
                             }
-                            let bytes = Value::ScaledInteger(super::ScaledInteger {
-                                term: Difference::new(input.extent, Term::constant(0)),
-                                scale: layout.size.into(), bias: 0.into(),
-                            });
+                            let bytes = input.extent.byte_extent(layout.size);
                             let align = Value::Integer(Term::constant(layout.alignment));
                             for path in valid_paths {
                                 if let Some((callee, graph)) = &callee {
@@ -2497,7 +2494,7 @@ impl PreparedExecution<'_> {
                             result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                             break 'step;
                         };
-                        let count = state.path.integers().bounds(&input.extent);
+                        let count = input.extent.bounds(&state.path);
                         let exact = count.low.as_ref().filter(|low| Some(*low) == count.high.as_ref())
                             .and_then(|value| u64::try_from(value).ok());
                         if exact != Some(0) {
@@ -2512,8 +2509,8 @@ impl PreparedExecution<'_> {
                             let done = graph.successors(point).iter().find(|edge|
                                 edge.guard == (Guard::Iteration { generator, more: false }));
                             if let (Some((factory, initial)), Some(done)) = (certificate, done) {
-                                let is_empty = Condition::Compare(Difference::new(input.extent.clone(), Term::constant(0)), Relation::Eq);
-                                let array = SparseArray { extent: input.extent.clone().into(), cells: super::ArrayCells::with_initial(
+                                let is_empty = input.extent.against_constant(&num_bigint::BigInt::ZERO, Relation::Eq);
+                                let array = SparseArray { extent: input.extent.clone(), cells: super::ArrayCells::with_initial(
                                     ids.array_instance(), input.element.clone(), initial,
                                 ) };
                                 for empty in [true, false] {
@@ -2545,7 +2542,7 @@ impl PreparedExecution<'_> {
                                 result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                                 break 'step;
                             };
-                            let is_empty = Condition::Compare(Difference::new(input.extent, Term::constant(0)), Relation::Eq);
+                            let is_empty = input.extent.against_constant(&num_bigint::BigInt::ZERO, Relation::Eq);
                             for path in state.path.refine(&is_empty, true) {
                                 let mut next = state.clone();
                                 next.path = path;
@@ -2683,7 +2680,7 @@ impl PreparedExecution<'_> {
                                     if state.path.fact(&contained) != ConditionFact::AlwaysTrue { return None; }
                                     Some(RawArrayInitialization {
                                         view: ReboundArray {
-                                            generation: ids.array_instance(), extent, element: (**element).clone(),
+                                            generation: ids.array_instance(), extent: extent.into(), element: (**element).clone(),
                                             layout: element_layout, allocation, address: offset, release,
                                         },
                                         payload: RawArrayPayload::Literal { ty: payload, layout },
@@ -3226,7 +3223,7 @@ impl PreparedExecution<'_> {
                                         let [Value::Place(place),
                                              Value::Place(SymbolicPlace::Raw { allocation, offset }),
                                              length] = args.as_slice() else { return None; };
-                                        let length = super::pure::coordinate_term(&state.path, length)?;
+                                        let length = ArrayIndex::observed(&state.path, length)?;
                                         let [SemanticType::CheckedReference { inner, .. }, _, _] = inputs.as_slice()
                                             else { return None; };
                                         let SemanticType::RuntimeArray { element } = inner.as_ref() else { return None; };
@@ -3256,7 +3253,7 @@ impl PreparedExecution<'_> {
                                         let Value::RawAllocation(data) = initialized_cell(allocation, &state.memory)?
                                             else { return None; };
                                         let SemanticLookup::Found(layout) = self.type_layout(root, element) else { return None; };
-                                        let range = data.backing_range(&state.path, offset, &length, &layout)?;
+                                        let range = data.backing_range_for_value(&state.path, offset, &length.value(), &layout)?;
                                         Some((range, place.clone(), allocation.clone(), offset.clone(), length,
                                             element.as_ref().clone(), layout, release))
                                     })();
@@ -4240,7 +4237,7 @@ impl PreparedExecution<'_> {
             _ => return None,
         };
         let extent_value = one(&frame.values, source(Role::GeneratedArrayExtent)?)?;
-        let extent = super::pure::coordinate_term(path, extent_value)?;
+        let extent = ArrayIndex::observed(path, extent_value)?;
         let selector = match self.storage(root, factory_ordinal) {
             SemanticLookup::Found(SemanticStorageFact::Module(symbol)) => SemanticInvocationTarget::Symbol(symbol),
             SemanticLookup::Found(SemanticStorageFact::Local(slot)) => SemanticInvocationTarget::Local(slot),
@@ -4623,7 +4620,8 @@ impl PreparedExecution<'_> {
                             }
                             RawArrayPayload::Generated => {
                                 let Value::SparseArray(array) = initialized else { return false; };
-                                if array.extent.as_term() != Some(&view.extent) || array.cells.element != view.element { return false; }
+                                if array.cells.element != view.element || !array.extent.condition(path, &view.extent, Relation::Eq)
+                                    .is_some_and(|same| path.fact(&same) == ConditionFact::AlwaysTrue) { return false; }
                                 let Some(stored) = data.written_generated(path, &view.address, &view.layout, array)
                                     else { return false; };
                                 stored
@@ -5327,7 +5325,7 @@ fn mechanical_core(
         let extent = match observe_place(place, memory)? {
             Value::Array(array) => Value::Integer(array.length()),
             Value::SparseArray(array) => array.extent.value(),
-            Value::ReboundArray(array) => Value::Integer(array.extent.clone()),
+            Value::ReboundArray(array) => array.extent.value(),
             _ => return None,
         };
         return Some(vec![(path.clone(), extent)]);
@@ -5445,7 +5443,7 @@ fn update_place(
                 })
             }
             Value::ReboundArray(array) => {
-                let Some(inside) = index.within(path, &array.extent) else { return false; };
+                let Some(inside) = index.within_extent(path, &array.extent) else { return false; };
                 if path.fact(&inside) != ConditionFact::AlwaysTrue { return false; }
                 let Some(Value::RawAllocation(data)) = initialized_cell(&array.allocation, memory) else { return false; };
                 let Some(offset) = array.address.index(path, &index.value(), array.layout.size)
@@ -5612,7 +5610,7 @@ fn rebound_storage<'a>(
 fn rebound_raw_address(place: &SymbolicPlace, memory: &Memory<Value>, path: &PathCondition) -> Option<SymbolicPlace> {
     let (array, index) = rebound_storage(place, memory)?;
     let offset = if let Some(index) = index {
-        if path.fact(&index.within(path, &array.extent)?) != ConditionFact::AlwaysTrue {
+        if path.fact(&index.within_extent(path, &array.extent)?) != ConditionFact::AlwaysTrue {
             return None;
         }
         array.address.index(path, &index.value(), array.layout.size)?
@@ -5934,7 +5932,7 @@ fn read_place(
                     projected.outside.extend(element.unresolved);
                 }
                 Value::ReboundArray(array) => {
-                    let Some(inside) = index.within(&path, &array.extent) else { projected.outside.push(path); continue; };
+                    let Some(inside) = index.within_extent(&path, &array.extent) else { projected.outside.push(path); continue; };
                     projected.outside.extend(path.refine(&inside, false));
                     for path in path.refine(&inside, true) {
                         let read = match initialized_cell(&array.allocation, memory) {

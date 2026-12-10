@@ -79,7 +79,7 @@ impl RawAllocation {
         self.backing_range_for_value(path, offset, &Value::Integer(length.clone()), layout)
     }
 
-    fn backing_range_for_value(
+    pub(super) fn backing_range_for_value(
         &self, path: &PathCondition, offset: &RawByteAddress, length: &Value, layout: &ScalarLayout,
     ) -> Option<Condition> {
         if self.alignment < layout.alignment || !offset.aligned(path, layout.alignment) { return None; }
@@ -656,15 +656,15 @@ pub(super) const STANDARD_ALLOCATION_BYTE_LIMIT: u64 = u32::MAX as u64;
 const STANDARD_ALLOCATION_MAX_ALIGNMENT: u64 = 0x8000_0000;
 
 pub(super) fn allocation_array_success(
-    path: &PathCondition, extent: &Term, element: &ScalarLayout,
+    path: &PathCondition, extent: &super::ArrayIndex, element: &ScalarLayout,
 ) -> Vec<PathCondition> {
     if !element.alignment.is_power_of_two() || element.alignment > STANDARD_ALLOCATION_MAX_ALIGNMENT {
         return Vec::new();
     }
     let bound = STANDARD_ALLOCATION_BYTE_LIMIT.checked_div(element.size).unwrap_or(u64::MAX);
     path.refine(&Condition::And(
-        Box::new(compare(extent.clone(), Term::constant(0), Relation::Ge)),
-        Box::new(compare(extent.clone(), Term::constant(bound), Relation::Le)),
+        Box::new(extent.against_constant(&num_bigint::BigInt::ZERO, Relation::Ge)),
+        Box::new(extent.against_constant(&bound.into(), Relation::Le)),
     ), true)
 }
 

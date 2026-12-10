@@ -160,7 +160,7 @@ fn uses_unexpanded_summary(witness: &ContractFailure) -> bool {
     witness.trace.repetitions().any(|step| step.is_none())
 }
 
-fn repeated_corridors(trace: &super::PathTrace) -> Option<Vec<(&super::Term, u8)>> {
+fn repeated_corridors(trace: &super::PathTrace) -> Option<Vec<(super::trace::TraceCount<'_>, u8)>> {
     let mut terms = trace.repetitions().collect::<Option<Vec<_>>>()?;
     terms.reverse();
     Some(terms)
@@ -172,9 +172,9 @@ fn structural_counts(row: &ContractFailure) -> Option<Vec<num_bigint::BigInt>> {
     let mut path = row.path.clone();
     let mut counts = Vec::new();
     for (extent, minimum) in repeated_corridors(&row.trace)? {
-        let count = path.integers().bounds(extent).low?;
+        let count = extent.bounds(&path).low?;
         if count < minimum.into() { return None; }
-        path = path.constrain_integer(extent, count.clone(), count.clone())?;
+        path = extent.constrain(&path, &count)?;
         counts.push(count);
     }
     Some(counts)
@@ -267,7 +267,7 @@ impl PreparedExecution<'_> {
             if counts.len() != extents.len() { return None; }
             for ((extent, minimum), count) in extents.into_iter().zip(&counts) {
                 if count < &minimum.into() { return None; }
-                path = path.constrain_integer(extent, count.clone(), count.clone())?;
+                path = extent.constrain(&path, count)?;
             }
             Some(ContractFailure { root: other.root.clone(), occurrence: other.occurrence, kind: other.kind,
                 path, trace: other.trace.clone(), output: other.output.clone() })

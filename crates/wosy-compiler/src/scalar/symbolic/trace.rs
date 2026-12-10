@@ -1,7 +1,8 @@
 //! Structural provenance for refinement. Concrete/symbolic values and
 //! activation IDs do not enter this key, and it is not a replay file.
 
-use super::Term;
+use super::{ArrayIndex, Condition, Difference, PathCondition, Relation, Term};
+use num_bigint::BigInt;
 use super::super::{SemanticAssignmentSite, SemanticExecutionAddress, SemanticFlowEdge, SemanticInstanceId, SemanticModuleId, SemanticSymbolId, SemanticTemplateId, SemanticType};
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ pub enum TraceStep {
     /// Compact receipt for the same deterministic call/return corridor
     /// repeated at each index. Extent is not a concrete structural choice
     /// until the report selects and constrains one exact call count.
-    ExactGenerator { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId, extent: Term },
+    ExactGenerator { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId, extent: ArrayIndex },
     ExactInduction { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId, repeat_count: Option<Term> },
     ConditionalReturn { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
     Contract { root: SemanticExecutionAddress, occurrence: usize, kind: super::Contract },
@@ -44,6 +45,32 @@ impl TraceStep {
                 left == right && a == b && first == second,
             _ => self == other,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TraceCount<'a> {
+    Generated(&'a ArrayIndex),
+    Inductive(&'a Term),
+}
+
+impl TraceCount<'_> {
+    pub(super) fn bounds(self, path: &PathCondition) -> super::IntegerBounds {
+        match self {
+            Self::Generated(extent) => extent.bounds(path),
+            Self::Inductive(extent) => path.integers().bounds(extent),
+        }
+    }
+
+    pub(super) fn constrain(self, path: &PathCondition, count: &BigInt) -> Option<PathCondition> {
+        let equals = match self {
+            Self::Generated(extent) => extent.against_constant(count, Relation::Eq),
+            Self::Inductive(extent) => Condition::Compare(
+                Difference::new(extent.clone(), Term::constant(count.clone())), Relation::Eq),
+        };
+        let mut refined = path.refine(&equals, true);
+        if refined.len() != 1 { return None; }
+        refined.pop()
     }
 }
 
@@ -80,10 +107,10 @@ impl PathTrace {
 
     /// Exact repeated corridors in newest-first order. None is a
     /// summary whose concrete execution shape has not been established.
-    pub(super) fn repetitions(&self) -> impl Iterator<Item = Option<(&Term, u8)>> {
+    pub(super) fn repetitions(&self) -> impl Iterator<Item = Option<(TraceCount<'_>, u8)>> {
         self.newest_first().filter_map(|step| match step {
-            TraceStep::ExactGenerator { extent, .. } => Some(Some((extent, 1))),
-            TraceStep::ExactInduction { repeat_count, .. } => Some(repeat_count.as_ref().map(|count| (count, 0))),
+            TraceStep::ExactGenerator { extent, .. } => Some(Some((TraceCount::Generated(extent), 1))),
+            TraceStep::ExactInduction { repeat_count, .. } => Some(repeat_count.as_ref().map(|count| (TraceCount::Inductive(count), 0))),
             _ => None,
         })
     }
@@ -95,7 +122,7 @@ impl PathTrace {
     {
         self.repetitions().map(|item| {
             let (term, minimum) = item?;
-            let bounds = path.integers().bounds(term);
+            let bounds = term.bounds(path);
             let number = bounds.low?;
             (number >= minimum.into() && bounds.high.as_ref() == Some(&number)).then_some(number)
         }).collect()
@@ -163,10 +190,10 @@ mod tests {
             signature: SemanticType::Callable { outputs: Vec::new(), parameters: Vec::new() },
         };
         let target = template.instance(vec![]).unwrap();
-        let make = |extent| {
+        let make = |extent: Term| {
             let mut trace = PathTrace::default();
             trace.push(TraceStep::ExactGenerator { caller: SemanticExecutionAddress::ModuleInitialization(module.clone()),
-                occurrence: 7, target: target.clone(), extent });
+                occurrence: 7, target: target.clone(), extent: extent.into() });
             trace
         };
         let first = Term::variable(Variable(101));

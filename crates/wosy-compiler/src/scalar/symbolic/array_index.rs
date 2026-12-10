@@ -37,6 +37,18 @@ impl ArrayIndex {
         }
     }
 
+    /// Mathematical byte extent, used only after the target-size guard.
+    pub(super) fn byte_extent(&self, bytes_per_element: u64) -> Value {
+        let (term, scale, bias) = match self {
+            Self::Direct(term) => (Difference::new(term.clone(), Term::constant(0)),
+                BigInt::from(bytes_per_element), BigInt::ZERO),
+            Self::Relative(difference) => (difference.clone(), BigInt::from(bytes_per_element), BigInt::ZERO),
+            Self::Strided(strided) => (strided.term.clone(), &strided.scale * bytes_per_element,
+                &strided.bias * bytes_per_element),
+        };
+        Value::ScaledInteger(ScaledInteger { term, scale, bias })
+    }
+
     pub fn bounds(&self, path: &PathCondition) -> IntegerBounds {
         match self {
             Self::Direct(term) => path.integers().bounds(term),

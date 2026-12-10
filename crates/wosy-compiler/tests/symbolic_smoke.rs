@@ -199,6 +199,14 @@ fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
             u64[] generated = [factory; count];
             if (count > 1) { generated[1] } else { 3 }
         };
+        bool(u64) scaled = fn(input) {
+            if (input < 1000) {
+                u64 at = core.mul_wrapping<u64>(input, 2);
+                u64 count = core.add_wrapping<u64>(at, 1);
+                u64[] generated = [factory; count];
+                core.array_len(&generated) == count && generated[at] == at
+            } else { true }
+        };
         unit(u64) report = fn(count) {
             u64[] generated = [factory; count];
             core.require(count == 0, {.stdout = ""; .stderr = ""; .code = 1;
@@ -229,6 +237,16 @@ fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
     else { panic!("exact extent still symbolic storage"); };
     assert!(large.pending.is_empty() && large.calls.is_empty());
     assert!(matches!(large.returns[0].outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(1)));
+
+    let scaled_id = SemanticBodyId { module: (&source).into(), name: "scaled".into() };
+    let SemanticLookup::Found(scaled) = prepared.semantic_ordinary_body(&scaled_id).result else { panic!("typed scaled generator"); };
+    let (path, arg) = ty.constrain_input(&PathCondition::default(), Variable(0)).unwrap();
+    let SemanticLookup::Found(scaled) = execution.partition_callable_with_inputs(&scaled.template_id().unwrap().clone().into(), path,
+        Arc::from([RegionInput::Ready(Value::Integer(arg))]), &mut FactoryGate)
+    else { panic!("ready affine generator"); };
+    assert!(scaled.pending.is_empty() && scaled.calls.is_empty() && scaled.contract_failures.is_empty());
+    assert!(!scaled.returns.is_empty() && scaled.returns.iter().all(|row|
+        matches!(row.outputs.as_slice(), [Value::Bool(prop)] if row.path.fact(prop) == ConditionFact::AlwaysTrue)));
 
     let body = SemanticBodyId { module: (&source).into(), name: "report".into() };
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&body).result else { panic!("typed reporter"); };
