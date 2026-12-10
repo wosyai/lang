@@ -10072,11 +10072,15 @@ impl StructuralWalker<'_, '_> {
                         position: receiver,
                     },
                 )?;
-                Ok(BindingAllocationLengthSlot {
-                    position: receiver,
-                    expression,
-                    ty: ScalarType::U64,
-                })
+                let slot = BindingAllocationLengthSlot { position: receiver, expression, ty: ScalarType::U64 };
+                // Binding validation checks every allocation length as U64.
+                // Some structural-only literal walks omit expression typing;
+                // publish the already checked slot type for the true runtime
+                // occurrence, rather than dropping its Execute point.
+                if matches!(&self.mode, WalkMode::CallableAllocationLength(_) | WalkMode::ModuleInitialization { .. }) {
+                    self.structure.checked_types.expressions.entry(expression).or_insert_with(|| slot.ty.clone());
+                }
+                Ok(slot)
             })
             .collect::<Result<Vec<_>, _>>();
         if let Some(callable) = callable {
