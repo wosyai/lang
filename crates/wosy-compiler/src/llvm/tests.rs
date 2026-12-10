@@ -225,6 +225,24 @@ struct Packet { u32 data; u32 detail; }
 }
 
 #[test]
+fn prepared_projected_stock_uniform_tail_call_reuses_the_existing_result_tuple() {
+    let text = r#"%%start
+(u8, u8)() pair = fn { 3, 7 };
+(u8, u8)() relay = fn { pair() };
+u8 first, u8 second = relay();
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let build = analyze_scalar_build(&prepared);
+        assert!(build.diagnostics().is_empty(), "{target:?}: {:?}", build.diagnostics());
+        for ir in [emit_scalar_build_single_module_llvm(&build), emit_scalar_build_project_llvm(&build)] {
+            assert!(ir.is_ok(), "{target:?}: {ir:?}");
+        }
+    }
+}
+
+#[test]
 fn callable_array_factory_contract_through_checked_llvm_lowering() {
     let cases = [
         ("returned independent runtime arrays of captured callables", include_str!("../../../../tests/fixtures/build/array_factory_order/returned-callable-arrays.w")),

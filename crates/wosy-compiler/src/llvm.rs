@@ -3760,7 +3760,7 @@ fn emit_function<'ctx, 'module>(
                 emit_typed_expression(context, &mut state, expression, &outputs.outputs[0].ty)?
             } else {
                 let value = emit_expression(context, &mut state, expression)?;
-                if outputs
+                if !matches!(value, EmitValue::Aggregate { .. }) && outputs
                     .outputs
                     .iter()
                     .all(|output| output.ty == outputs.outputs[0].ty)
@@ -4261,7 +4261,7 @@ fn emit_project_function<'ctx, 'module>(
                     source_module,
                     modules,
                 )?;
-                if outputs
+                if !matches!(value, EmitValue::Aggregate { .. }) && outputs
                     .outputs
                     .iter()
                     .all(|output| output.ty == outputs.outputs[0].ty)
