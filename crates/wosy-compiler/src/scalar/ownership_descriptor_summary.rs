@@ -96,14 +96,6 @@ pub(super) fn reached_providers(bodies: &Bodies<'_>) -> BTreeMap<DescriptorPort,
     for (body, (facts, observed)) in bodies {
         let invoke_at = facts.calls.iter().enumerate().map(|(index, call)| (call.point, index))
             .collect::<BTreeMap<_, _>>();
-        for (index, call) in facts.calls.iter().enumerate() {
-            let SemanticInvocationTarget::Instance(id) = &call.invocation.call.target else { continue; };
-            let scope = SemanticExecutionAddress::Callable(id.template.clone());
-            if let Ok(context) = Context::validated(&scope, (id.template.generic_arity != 0).then_some(id)) {
-                let port = DescriptorPort::Invocation { caller: body.clone(), index };
-                graph.record(port, Provider::Declaration(context));
-            }
-        }
         for observation in &observed.descriptors {
             let destination = match observation.demand {
                 DescriptorDemand::Invocation { index } => DescriptorPort::Invocation { caller: body.clone(), index },
@@ -129,6 +121,19 @@ pub(super) fn reached_providers(bodies: &Bodies<'_>) -> BTreeMap<DescriptorPort,
                 let key = DescriptorPort::Invocation { caller: body.clone(), index: produced_at.invocation };
                 graph.listeners.entry(key).or_default().insert((destination.clone(), produced_at.output));
             }
+        }
+    }
+    // Direct callees are already present in Prepare. Add only those
+    // whose outputs actually participate in a callable demand instead
+    // of cloning a second table of every direct call.
+    let waiting = graph.listeners.keys().cloned().collect::<Vec<_>>();
+    for port in waiting {
+        let DescriptorPort::Invocation { caller, index } = &port else { continue; };
+        let Some((facts, _)) = bodies.get(caller) else { continue; };
+        let SemanticInvocationTarget::Instance(id) = &facts.calls[*index].invocation.call.target else { continue; };
+        let scope = SemanticExecutionAddress::Callable(id.template.clone());
+        if let Ok(context) = Context::validated(&scope, (id.template.generic_arity != 0).then_some(id)) {
+            graph.record(port, Provider::Declaration(context));
         }
     }
     // Each typed provider/port pair advances once. Recursive descriptor

@@ -1315,6 +1315,33 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn returned_callable_formal_is_substituted_at_each_prepared_call() {
+        let (prepared, root) = prepare(r#"
+u8()(u8()) bounce = fn(input) { input };
+u8() inspect = fn {
+    u8 first = 4;
+    u8 second = 5;
+    u8() left = fn { first };
+    u8() right = fn { second };
+    u8() returned = bounce(left);
+    u8() discarded = bounce(right);
+    returned()
+};
+"#);
+        let mut session = prepared.semantic_queries();
+        let local = lower_local_origins(&mut session, &root).expect("local callable origin");
+        let super::super::SemanticInvocationTarget::Instance(id) = &local.calls[0].invocation.call.target
+            else { panic!("direct higher-order call"); };
+        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()), None).unwrap();
+        let caller = local.context.clone();
+        let result = super::super::ownership_analysis::derive(&prepared, [caller.clone(), callee],
+            |_, _| IndexRelation::Unknown);
+        use super::super::ownership_descriptor_summary::{DescriptorPort, Provider};
+        let reaches = &result.reached_descriptors[&DescriptorPort::Invocation { caller: caller.clone(), index: 2 }];
+        assert_eq!(reaches, &BTreeSet::from([Provider::Lexical { body: caller, construction: 0 }]));
+    }
+
+    #[test]
     fn selected_field_uses_its_own_callable_not_its_sibling() {
         let (prepared, root) = prepare(r#"
 struct Handler {
