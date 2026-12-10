@@ -1135,9 +1135,16 @@ impl<'p> PreparedProjectedTransport<'p> {
     }
 
     pub(crate) fn read_sets(&self) -> impl Iterator<Item = &super::SemanticReads> {
+        // A certified batch carries its same immutable snapshot on each
+        // answered edge. Preserve the edge evidence in observations, but
+        // read the receipt once if callers request the consumed inputs.
+        // This pointer is local deduplication, not a persistent identity.
+        let mut seen = HashSet::new();
+        let runtime_reads = self.observations.values().flatten().filter_map(|row| row.reads.as_deref())
+            .filter(move |reads| seen.insert(std::ptr::from_ref(*reads)));
         std::iter::once(&self.inventory_reads).chain(std::iter::once(&self.selection_reads))
             .chain(self.body_reads.values())
-            .chain(self.observations.values().flatten().filter_map(|row| row.reads.as_deref()))
+            .chain(runtime_reads)
             .chain(self.inventory.producers.values().filter_map(|producer| producer.as_ref().ok())
                 .flat_map(|producer| producer.fields.values().map(|(plan, _)| &plan.reads)))
     }
