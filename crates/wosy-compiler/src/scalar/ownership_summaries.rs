@@ -133,6 +133,8 @@ pub(super) fn summarize_calls(
                 IncomingSource::Parameter { position, .. } => SummarySource::Formal(position),
                 IncomingSource::Capture(_) | IncomingSource::Module { .. } =>
                     SummarySource::Context(port.loan),
+                IncomingSource::ProjectedParameter(_) =>
+                    SummarySource::PendingInvocation(port.loan),
             };
             state.add(start + port.loan.0, source);
         }
@@ -156,6 +158,11 @@ pub(super) fn summarize_calls(
         for loan in &facts.call_loans {
             let call = &facts.calls[loan.invocation];
             let destination = start + loan.loan.0;
+            if loan.projection.is_some() {
+                // A scalar result summary cannot justify a selected field.
+                state.add(destination, SummarySource::PendingInvocation(loan.loan));
+                continue;
+            }
             let mut unresolved = false;
             let targets = match &call.invocation.call.target {
                 SemanticInvocationTarget::Instance(instance) => {

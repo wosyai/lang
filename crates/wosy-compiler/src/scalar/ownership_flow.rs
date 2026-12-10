@@ -32,6 +32,7 @@ pub(super) struct BorrowSite {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum IncomingSource {
     Parameter { position: usize, ty: SemanticType },
+    ProjectedParameter(super::ownership_subplaces::ProjectedInput),
     Capture(SemanticCaptureFact),
     Module { storage: SemanticStorageFact, ty: SemanticType },
 }
@@ -51,6 +52,7 @@ pub(super) struct CallLoan {
     pub(super) loan: Loan,
     pub(super) output: usize,
     pub(super) invocation: usize,
+    pub(super) projection: Option<Vec<super::ownership_subplaces::Segment>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -408,7 +410,7 @@ pub(super) fn lower_origins_in_context(
             let origin = lower.origin(key.clone());
             lower.assignment(call.execution, key, vec![])?;
             lower.effects.entry(call.execution).or_default().issues.push(Issuance { origin, loan });
-            call_loans.push(CallLoan { loan, output, invocation });
+            call_loans.push(CallLoan { loan, output, invocation, projection: None });
         }
     }
 
@@ -430,13 +432,24 @@ pub(super) fn lower_origins_in_context(
         }
     }
     lower.unresolved.extend(subplaces.missing);
-    // Preserve the explicit obligations until the aggregate summary solver
-    // can substitute them for the exact target. They are not local loans.
-    lower.unresolved.extend(subplaces.call_outputs.iter().map(|port| port.origin.clone()));
     let projected_call_outputs = subplaces.call_outputs;
-    lower.unresolved.extend(subplaces.formal_inputs.iter().map(|port| port.origin.clone()));
+    for port in &projected_call_outputs {
+        let at = calls[port.invocation].invocation.execution;
+        let origin = lower.origin(port.origin.clone());
+        lower.assignment(at, port.origin.clone(), Vec::new())?;
+        let loan = Loan(sites.len() + call_loans.len());
+        lower.effects.entry(at).or_default().issues.push(Issuance { origin, loan });
+        call_loans.push(CallLoan { loan, output: port.output, invocation: port.invocation,
+            projection: Some(port.suffix.clone()) });
+    }
     let projected_formal_inputs = subplaces.formal_inputs;
     let mut incoming_loans = BTreeMap::new();
+    for port in &projected_formal_inputs {
+        let origin = lower.origin(port.origin.clone());
+        let loan = Loan(sites.len() + call_loans.len() + incoming_loans.len());
+        incoming_loans.insert(origin, IncomingLoan { loan, origin,
+            source: IncomingSource::ProjectedParameter(port.clone()) });
+    }
     for point in ordered_points {
         let Flow::Execute(SemanticNode::Expression(ordinal)) = point else { continue; };
         let (tag, mut ty, _) = ownership_prepare::operation(session, root, ordinal)?;
