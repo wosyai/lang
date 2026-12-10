@@ -64,14 +64,14 @@ impl<W> CallScheduler<W> {
     /// graph to run. The caller is parked until the same observer barrier.
     pub(super) fn classified_boundary(
         &mut self, activation: ActivationId, parent: Option<&ActivationId>,
-        observation: usize, parked: Vec<(usize, W)>, terminating: usize,
+        observation: usize, parked: Vec<(usize, W)>, terminating: usize, open: bool,
     ) -> Settled<W> {
         self.retain(parent);
         Settled {
             completion: CallCompletion {
                 activation, observation, returning: parked.len(),
                 return_rows: parked.iter().map(|(row, _)| *row).collect(),
-                terminating, open: false,
+                terminating, open,
             },
             parent: parent.cloned(),
             parked,

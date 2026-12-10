@@ -1078,6 +1078,11 @@ impl PreparedExecution<'_> {
             let current_activation = active_activation(&state).cloned();
             let before = (result.pending.len(), result.terminal_paths.len());
             let mut immediate = None;
+            // A terminating branch of an erased argument is not a
+            // terminating runtime path. This applies transitively to
+            // helpers evaluated for its condition or authored output.
+            let in_analysis_argument = matches!(point, Point::Execute(Node::Expression(_)))
+                && state.frames.iter().any(|frame| !frame.contracts.is_empty());
             'step: {
                 let frame = state.frames.last_mut().expect("live execution frame");
                 if let (Some(entry), Some(verified)) = (&immutable_entry, &mut state.snapshot_verified) {
@@ -1442,8 +1447,14 @@ impl PreparedExecution<'_> {
                                 }
                                 // An ABI declaration does not promise that
                                 // its implementation returns.
-                                result.terminal_paths.push((state.path, state.trace));
-                                immediate = Some(work.classified_boundary(id, current_activation.as_ref(), observation, parked, 1));
+                                if in_analysis_argument {
+                                    result.pending.push(PendingExecution { root: root.clone(), point,
+                                        path: state.path, trace: state.trace });
+                                } else {
+                                    result.terminal_paths.push((state.path, state.trace));
+                                }
+                                immediate = Some(work.classified_boundary(id, current_activation.as_ref(), observation,
+                                    parked, usize::from(!in_analysis_argument), in_analysis_argument));
                                 break 'step;
                             }
                             Selected::Core { operation, ty, inputs, type_arguments } => {
@@ -1461,7 +1472,12 @@ impl PreparedExecution<'_> {
                                     break 'step;
                                 }
                                 if operation == CoreOperationId::SystemPanic && args.is_empty() {
-                                    result.terminal_paths.push((state.path, state.trace));
+                                    if in_analysis_argument {
+                                        result.pending.push(PendingExecution { root: root.clone(), point,
+                                            path: state.path, trace: state.trace });
+                                    } else {
+                                        result.terminal_paths.push((state.path, state.trace));
+                                    }
                                     break 'step;
                                 }
                                 if let Some(transfer) = super::raw::transfer(self, root, operation, &ty,
@@ -1583,7 +1599,8 @@ impl PreparedExecution<'_> {
                                 observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
                             };
                             if let Some(callee) = selected_target.nominal().filter(|callee|
-                                same_arguments && matches!(purpose, EvalPurpose::Check | EvalPurpose::RuntimeObservation)
+                                same_arguments && !in_analysis_argument
+                                    && matches!(purpose, EvalPurpose::Check | EvalPurpose::RuntimeObservation)
                                     && matches!(&cycle.selector, SemanticInvocationTarget::Instance(original) if original == *callee))
                             {
                                 let proven = repeated_cycle_groups.entry(callee.template.clone()).or_insert_with(||
@@ -3569,6 +3586,23 @@ mod tests {
         let Value::AnalysisRecord(output) = &failure.output.value else { panic!("only requested output"); };
         assert!(matches!(&output["stderr"].value, Value::Text(text) if text.as_ref() == "did not hold"));
         assert_eq!(failure.path.fact(&Condition::Input(BooleanInput(42))), ConditionFact::AlwaysFalse);
+    }
+
+    #[test]
+    fn a_hypothetical_panic_cannot_count_as_a_runtime_terminal() {
+        let result = execute("checked",
+            r#"bool(bool) gate = fn(input) {
+                if (input) { core.system_panic(); };
+                true
+            };
+            bool(bool) checked = fn(input) {
+                core.require(gate(input), { .stdout = ""; .stderr = ""; .code = 1; .files = []; });
+                input
+            };"#, &[Value::input_bool(BooleanInput(70))]);
+        assert!(result.terminal_paths.is_empty());
+        assert_eq!(result.pending.len(), 1);
+        assert_eq!(result.returns.len(), 1);
+        assert_eq!(result.returns[0].path.fact(&Condition::Input(BooleanInput(70))), ConditionFact::AlwaysFalse);
     }
 
     #[test]
