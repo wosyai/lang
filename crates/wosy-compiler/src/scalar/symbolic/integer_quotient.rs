@@ -9,6 +9,7 @@ use super::{Condition, ConditionFact, Difference, IntegerBounds, PathCondition, 
 pub struct IntegerQuotient {
     numerator: Difference,
     divisor: BigInt,
+    step: BigInt,
     offset: BigInt,
     rounding: QuotientRounding,
 }
@@ -20,20 +21,26 @@ impl IntegerQuotient {
     pub(super) fn new(numerator: Difference, divisor: BigInt) -> Option<Self> {
         let (numerator, divisor) = if divisor < BigInt::ZERO { (numerator.negate(), -divisor) }
             else { (numerator, divisor) };
-        (divisor > BigInt::from(1_u8)).then_some(Self { numerator, divisor, offset: BigInt::ZERO, rounding: QuotientRounding::Trunc })
+        (divisor > BigInt::from(1_u8)).then_some(Self { numerator, divisor, step: BigInt::from(1), offset: BigInt::ZERO, rounding: QuotientRounding::Trunc })
     }
 
     /// Arithmetic right shift corresponds to mathematical floor, not
     /// signed truncation. On unsigned inputs the same formula is exact.
     pub(super) fn floor(numerator: Difference, divisor: BigInt) -> Option<Self> {
         if divisor <= BigInt::from(1_u8) { return None; }
-        Some(Self { numerator, divisor, offset: BigInt::ZERO, rounding: QuotientRounding::Floor })
+        Some(Self { numerator, divisor, step: BigInt::from(1), offset: BigInt::ZERO, rounding: QuotientRounding::Floor })
     }
 
     pub(super) fn floor_again(&self, path: &PathCondition, divisor: BigInt)
         -> Option<Vec<(PathCondition, Self)>>
     {
         if divisor <= BigInt::ZERO { return None; }
+        if &self.step % &divisor == BigInt::ZERO && &self.offset % &divisor == BigInt::ZERO {
+            return Some(vec![(path.clone(), Self {
+                step: &self.step / &divisor, offset: &self.offset / divisor, ..self.clone()
+            })]);
+        }
+        if self.step != BigInt::from(1) { return None; }
         // floor((floor(n/d) + c)/p) = floor((n + c*d)/(d*p)).
         // If the inner value was a ceil, its original numerator is
         // translated by d-1. For truncation, the sign of the *original*
@@ -71,8 +78,28 @@ impl IntegerQuotient {
         Self { numerator: self.numerator.negate(), offset: -&self.offset, rounding, ..self.clone() }
     }
 
+    pub(super) fn scaled(&self, factor: &BigInt) -> Option<Self> {
+        if factor == &BigInt::ZERO { return None; }
+        let mut value = if factor < &BigInt::ZERO { self.negated() } else { self.clone() };
+        let magnitude = BigInt::from(factor.magnitude().clone());
+        value.step *= &magnitude;
+        value.offset *= &magnitude;
+        Some(value)
+    }
+
+    pub(super) fn step(&self) -> &BigInt { &self.step }
+
     pub(super) fn divided(&self, divisor: BigInt) -> Option<Self> {
-        if self.offset != BigInt::ZERO || self.rounding != QuotientRounding::Trunc { return None; }
+        if divisor == BigInt::ZERO { return None; }
+        if &self.step % &divisor == BigInt::ZERO && &self.offset % &divisor == BigInt::ZERO {
+            let mut value = if divisor < BigInt::ZERO { self.negated() } else { self.clone() };
+            let magnitude = BigInt::from(divisor.magnitude().clone());
+            value.step /= &magnitude;
+            value.offset /= magnitude;
+            return Some(value);
+        }
+        if self.step != BigInt::from(1) || self.offset != BigInt::ZERO
+            || self.rounding != QuotientRounding::Trunc { return None; }
         Self::new(self.numerator.clone(), &self.divisor * divisor)
     }
 
@@ -90,13 +117,15 @@ impl IntegerQuotient {
                 QuotientRounding::Ceil if value > BigInt::ZERO && &value % &self.divisor != BigInt::ZERO => 1_i8,
                 _ => 0,
             };
-            truncated + correction + &self.offset
+            (truncated + correction) * &self.step + &self.offset
         };
         IntegerBounds { low: bounds.low.map(round), high: bounds.high.map(round) }
     }
 
     fn at_least(&self, quotient: &BigInt) -> Condition {
-        let quotient = quotient - &self.offset;
+        let translated = quotient - &self.offset;
+        let quotient = &translated / &self.step
+            + u8::from(&translated % &self.step > BigInt::ZERO);
         let mut cut = &self.divisor * &quotient;
         if self.rounding == QuotientRounding::Ceil ||
             (self.rounding == QuotientRounding::Trunc && quotient <= BigInt::ZERO)
@@ -125,7 +154,7 @@ impl IntegerQuotient {
         use Relation::*;
         if let (Value::IntegerQuotient(a), Value::IntegerQuotient(b)) = (left, right) {
             if a == b { return Some(Condition::Constant(matches!(relation, Eq | Le | Ge))); }
-            if a.divisor == b.divisor && a.rounding == b.rounding {
+            if a.divisor == b.divisor && a.rounding == b.rounding && a.step == b.step {
                 let fact = |check| super::pure::integer_comparison(path,
                     &Value::IntegerDifference(a.numerator.clone()),
                     &Value::IntegerDifference(b.numerator.clone()), check)

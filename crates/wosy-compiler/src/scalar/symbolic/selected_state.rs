@@ -142,12 +142,14 @@ impl PreparedExecution<'_> {
                     let bounds = super::pure::integer_bounds(path, value)?;
                     let low = bounds.low?;
                     let high = bounds.high?;
-                    if let Value::ScaledInteger(scaled) = value {
-                        let step = if scaled.scale < BigInt::ZERO { -&scaled.scale } else { scaled.scale.clone() };
-                        if low != high && step > BigInt::from(1) {
-                            strides.insert(IntegerProgression { low, high, step });
-                            continue;
-                        }
+                    let step = match value {
+                        Value::ScaledInteger(scaled) => Some(BigInt::from(scaled.scale.magnitude().clone())),
+                        Value::IntegerQuotient(quotient) => Some(quotient.step().clone()),
+                        _ => None,
+                    };
+                    if let Some(step) = step.filter(|step| low != high && step > &BigInt::from(1)) {
+                        strides.insert(IntegerProgression { low, high, step });
+                        continue;
                     }
                     intervals.push(IntegerInterval { low, high });
                 }

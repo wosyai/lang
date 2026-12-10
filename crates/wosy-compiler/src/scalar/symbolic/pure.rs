@@ -252,9 +252,11 @@ impl PureOp {
                 if let Some(exact) = exact_integer_value(path, other) {
                     return one(Value::Integer(wrap_constant(ty, factor * exact)));
                 }
+                if let Value::IntegerQuotient(quotient) = other {
+                    return wrap_quotient(ty, path, quotient.scaled(&factor)?);
+                }
                 if factor == BigInt::from(-1) {
                     if let Some(term) = as_difference(other) { return wrap_difference(ty, path, term.negate()); }
-                    if let Value::IntegerQuotient(quotient) = other { return wrap_quotient(ty, path, quotient.negated()); }
                 }
                 let (term, scale, bias) = match other {
                     Value::ScaledInteger(value) => (value.term.clone(), &value.scale * &factor, &value.bias * &factor),

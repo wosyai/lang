@@ -4919,3 +4919,38 @@ fn shifting_divided_signed_values_preserves_toward_zero_before_the_arithmetic_sh
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn scaled_divided_observations_keep_residues_in_witness_and_multibyte_arrays() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "scaled-quotient.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u64(u64) observe = fn(input) {
+            if (input < 40) {
+                u64 quotient = core.div_trunc<u64>(input, 2);
+                u64 stride = quotient << 2;
+                u64 shifted = stride >> 1;
+                u64 extent = core.add_wrapping<u64>(quotient, 1);
+                u32[extent] values;
+                values[quotient] = 101;
+                if (values[quotient] == 101 && shifted != 3 && stride != 2) { stride } else { 1 }
+            } else { 0 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed derived allocation extent"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared scaled quotient flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let rows = run.returns.into_iter().map(|row| (row.path, row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::U64), &rows).unwrap();
+    assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::IntegerProgressions { intervals, strides }
+        if matches!(&intervals[..], [zero] if zero.low == 0.into() && zero.high == 0.into())
+        && matches!(&strides[..], [band] if band.low == 0.into() && band.high == 76.into() && band.step == 4.into())));
+}

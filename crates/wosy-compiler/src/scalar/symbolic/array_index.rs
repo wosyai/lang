@@ -49,8 +49,8 @@ impl ArrayIndex {
             Self::Strided(strided) => (strided.term.clone(), &strided.scale * bytes_per_element,
                 &strided.bias * bytes_per_element),
             Self::Quotient(_) if bytes_per_element == 0 => return Some(Value::Integer(Term::constant(0))),
-            Self::Quotient(_) if bytes_per_element == 1 => return Some(self.value()),
-            Self::Quotient(_) => return None,
+            Self::Quotient(value) => return value.scaled(&BigInt::from(bytes_per_element))
+                .map(Value::IntegerQuotient),
         };
         Some(Value::ScaledInteger(ScaledInteger { term, scale, bias }))
     }
