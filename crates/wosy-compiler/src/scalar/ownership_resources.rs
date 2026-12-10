@@ -438,7 +438,7 @@ fn validate_with<'a>(
 /// A separate placement consumer supplies the actual physical operation;
 /// this route does not make every destination allocate. Fallible storage
 /// must be acquired only on its prepared success edge.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Placement {
     pub(super) receiver: usize,
     pub(super) materialization: usize,

@@ -9,7 +9,7 @@ use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginF
 use super::ownership_index::{IndexResolutions, LiteralIndexComparison};
 use super::ownership_origins::Loan;
 use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, ResourceIntent};
-use super::ownership_resources::{self, AllocatorVersion, PendingRoute, Placement, RegionDemand, ScalarPlacement};
+use super::ownership_resources::{self, AllocatorVersion, LocalReleaseRoute, PendingRoute, Placement, RegionDemand, ReleaseInputs, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticReads, SemanticStorageFact};
@@ -186,8 +186,35 @@ pub(super) fn local_release_schedule(
     observed: &BodyObservations,
     placement: Placement,
 ) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
-    let route = ownership_resources::local_release_route(local, observed, placement)
-        .map_err(OpenReleaseSchedule::Route)?;
+    local_release_schedules(local, observed, [placement])
+        .remove(&placement).expect("requested placement always has a result")
+}
+
+pub(super) fn local_release_schedules(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+    placements: impl IntoIterator<Item = Placement>,
+) -> BTreeMap<Placement, Result<Vec<AnchoredRelease>, OpenReleaseSchedule>> {
+    let selected = placements.into_iter().collect::<BTreeSet<_>>();
+    if selected.is_empty() {
+        return BTreeMap::new();
+    }
+    let ports = local.resource_ports();
+    let mut inputs = ReleaseInputs::new(local, observed);
+    selected.into_iter().map(|placement| {
+        let plan = ownership_resources::local_release_route_with(&mut inputs, placement)
+            .map_err(OpenReleaseSchedule::Route)
+            .and_then(|route| anchor_release_schedule(local, &ports, placement, route));
+        (placement, plan)
+    }).collect()
+}
+
+fn anchor_release_schedule(
+    local: &LocalOriginFacts,
+    ports: &ResourcePorts,
+    placement: Placement,
+    route: LocalReleaseRoute,
+) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
     let rows = &route.obligations;
     if !rows.edge_issues.is_empty() || !rows.exit_issues.is_empty() {
         return Err(OpenReleaseSchedule::InvalidObligations);
@@ -197,7 +224,6 @@ pub(super) fn local_release_schedule(
     {
         return Err(OpenReleaseSchedule::LiveTerminalOwner);
     }
-    let ports = local.resource_ports();
     let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
     let anchor = |index: usize| {
         let edge = local.graph.edges.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)?;
