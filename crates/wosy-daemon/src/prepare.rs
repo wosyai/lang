@@ -481,7 +481,7 @@ pub async fn read_comptime_draft(
         if member.slot as usize != slot {
             return Err(Error::Invalid("comptime draft typing members are not contiguous"));
         }
-        let fact = selected.selected_child_async(&root, member.to.wire()).await?
+        let fact = selected.selected_relation_async(&root, EdgeKind::Contains, member.slot).await?
             .filter(|node| node.kind() == NodeKind::ComptimeTyping)
             .ok_or(Error::Invalid("comptime draft member is not a type observation"))?;
         let [Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: source_ast }] = fact.edges() else {
