@@ -8,6 +8,8 @@ use super::ownership_closures::{CellPlacement, DescriptorDemand, EnvironmentCell
 use super::ownership_flow::{BodyObservations, LocalOriginFacts, TransferTarget};
 use super::ownership_origins::Loan;
 use super::ownership_subplaces::{place_path, Path};
+use super::ownership_prepare::PlaceRoot;
+use std::collections::BTreeSet;
 use super::{SemanticCaptureFact, SemanticFlowPoint, SemanticLocalSlot, SemanticStorageFact, SemanticType};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,18 +97,60 @@ pub(super) fn ownership_environments(
         let index = by_storage.get(storage).copied().flatten()?;
         ports.bindings.get(index).cloned()
     };
-    let dependency = |loan: Loan| {
-        let Some(origin) = origins.get(&loan) else { return CaptureDependency::Unresolved; };
-        match origin {
-            OriginPort::Borrow { .. } => {
-                let Some(site) = local.sites.get(loan.0) else { return CaptureDependency::Unresolved; };
-                let Some(place) = place_path(&site.place) else { return CaptureDependency::Unresolved; };
-                let allocation = place.storage_root().and_then(backing);
-                CaptureDependency::LocalBacking { source: origin.clone(), allocation, place }
+    let dependencies = |reached: &[Loan]| {
+        let mut result = Vec::new();
+        let mut active = BTreeSet::new();
+        let mut completed = BTreeSet::new();
+        let mut pending = reached.iter().rev().map(|&loan| (loan, false)).collect::<Vec<_>>();
+        while let Some((loan, finished)) = pending.pop() {
+            if finished {
+                active.remove(&loan);
+                completed.insert(loan);
+                continue;
             }
-            OriginPort::DynamicSubplace { .. } => CaptureDependency::Unresolved,
-            _ => CaptureDependency::ExternalOrigin(origin.clone()),
+            if completed.contains(&loan) { continue; }
+            if !active.insert(loan) {
+                if !result.contains(&CaptureDependency::Unresolved) {
+                    result.push(CaptureDependency::Unresolved);
+                }
+                continue;
+            }
+            pending.push((loan, true));
+            let item = match origins.get(&loan) {
+                Some(origin @ OriginPort::Borrow { .. }) => {
+                    let Some(site) = local.sites.get(loan.0) else {
+                        result.push(CaptureDependency::Unresolved);
+                        continue;
+                    };
+                    if matches!(site.place.root, PlaceRoot::CheckedReference { .. }) {
+                        if let Some(grants) = observed.reborrow_grants.get(&loan).filter(|rows| !rows.is_empty()) {
+                            // The captured descriptor owns a copy of the
+                            // checked value, not the pointer-returning
+                            // expression's storage. Keep all actual
+                            // parents and retain cyclic/open ancestry.
+                            pending.extend(grants.iter().rev().map(|&grant| (grant, false)));
+                            continue;
+                        }
+                        result.push(CaptureDependency::Unresolved);
+                        continue;
+                    }
+                    match place_path(&site.place) {
+                        Some(place) => CaptureDependency::LocalBacking {
+                            source: origin.clone(), allocation: place.storage_root().and_then(backing), place,
+                        },
+                        None => CaptureDependency::Unresolved,
+                    }
+                }
+                Some(OriginPort::DynamicSubplace { .. }) | None => CaptureDependency::Unresolved,
+                Some(origin) => CaptureDependency::ExternalOrigin(origin.clone()),
+            };
+            if !result.contains(&item) { result.push(item); }
         }
+        if result.is_empty() {
+            // Absence of a reached loan is not a non-null or escape proof.
+            result.push(CaptureDependency::Unresolved);
+        }
+        result
     };
     observed.environment_cells.iter().map(|cell| {
         let logical_owner = if cell.cell.owner == local.root {
@@ -122,12 +166,7 @@ pub(super) fn ownership_environments(
         if matches!(cell.cell.ty, SemanticType::CheckedReference { .. }) {
             for row in observed.captured_publications.iter().filter(|row| row.source == cell.cell) {
                 let Some(site) = local.closures.get(row.descriptor) else { continue; };
-                let mut dependencies = row.possible_loans.iter().copied().map(dependency).collect::<Vec<_>>();
-                if dependencies.is_empty() {
-                    // Absence of a reached loan is not a non-null or
-                    // an escape proof; the producer needs more evidence.
-                    dependencies.push(CaptureDependency::Unresolved);
-                }
+                let dependencies = dependencies(&row.possible_loans);
                 reference_dependencies.push(CapturedBackingAtPublication {
                     descriptor_at: local.point_anchors[site.at.0],
                     published_at: local.point_anchors[row.point.0],
