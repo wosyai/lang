@@ -416,6 +416,55 @@ pub(super) fn same_lexical_allocator_version(
     Some(AllocatorVersion { binding, installed_at: site.install })
 }
 
+/// A selected region release and a candidate binding/share use the
+/// same lexical allocator version. This does not classify whether the
+/// object materialized or whether any dependent loan is still live.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct MatchingRegionOwner {
+    pub(super) operation: usize,
+    pub(super) allocation_binding: usize,
+    pub(super) instance: AllocatorVersion,
+}
+
+pub(super) fn matching_region_owners(
+    facts: &LocalOriginFacts,
+    observed: &BodyObservations,
+) -> Vec<MatchingRegionOwner> {
+    fn storage(selection: &AllocatorSelection) -> Option<&SemanticStorageFact> {
+        match &selection.storage {
+            Some(PlaceRoot::Storage(storage)) => Some(storage),
+            _ => None,
+        }
+    }
+    if facts.region_releases.is_empty() {
+        return Vec::new();
+    }
+    let topology = Topology::prepared(&facts.graph);
+    let mut qualified = HashMap::<_, Vec<_>>::new();
+    for (index, binding) in facts.bindings.iter().enumerate() {
+        if let Some(allocator) = &binding.allocator {
+            if let Some(storage) = storage(allocator) {
+                qualified.entry(storage).or_default().push((index, allocator));
+            }
+        }
+    }
+    let mut matches = Vec::new();
+    for (operation, event) in facts.resource_observations.iter().enumerate() {
+        let Some(selector) = event.region_selection.and_then(|index| facts.region_releases.get(index)) else {
+            continue;
+        };
+        let Some(candidates) = storage(selector).and_then(|storage| qualified.get(storage)) else {
+            continue;
+        };
+        for &(allocation_binding, birth) in candidates {
+            if let Some(instance) = same_lexical_allocator_version(facts, observed, &topology, birth, selector) {
+                matches.push(MatchingRegionOwner { operation, allocation_binding, instance });
+            }
+        }
+    }
+    matches
+}
+
 /// A candidate backend projection for a fully local route, still separate
 /// from global ownership validation and from the necessity of allocation.
 pub(super) struct LocalReleaseRoute {
@@ -643,5 +692,20 @@ mod tests {
             Ok((State::Borrowed, None)));
         assert_eq!(step(ReleasePolicy::Individual, State::Owned(Holder(1)), Effect::ExplicitRelease(Holder(1))),
             Ok((State::Discharged, None)));
+    }
+}
+
+#[cfg(test)]
+mod lexical_version_tests {
+    use super::*;
+
+    #[test]
+    fn alternate_predecessor_crossing_version_boundary_is_not_a_same_activation_proof() {
+        let links = [(Point(0), Point(1)), (Point(1), Point(2)), (Point(2), Point(4)),
+            (Point(2), Point(3)), (Point(3), Point(1)), (Point(1), Point(4))];
+        let topology = Topology::from_edges(5, Point(0), links.into_iter());
+        assert!(topology.reachable_avoiding(Point(2), Point(4), &[Point(1), Point(3)]));
+        assert!(topology.reaches_after_cut(Point(2), Point(4), &[Point(1), Point(3)]));
+        assert!(!topology.reaches_after_cut(Point(2), Point(4), &[Point(0)]));
     }
 }

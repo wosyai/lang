@@ -5,6 +5,7 @@
 use super::ownership_closures::{observe_descriptors, DescriptorDemand};
 use super::ownership_flow::{self, BodyObservations, LocalOriginFacts, LoweringError, ProjectedArgumentDemand, ProjectedReturnDemand};
 use super::ownership_prepare::IndexRelation;
+use super::ownership_resources::{self, MatchingRegionOwner, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, SummarySource};
 use super::{PreparedScalarProject, SemanticFlowPoint, SemanticNode, SemanticReads};
@@ -15,6 +16,8 @@ pub(super) enum BodyDerivation {
         reads: SemanticReads,
         local: LocalOriginFacts,
         observed: BodyObservations,
+        scalar_placements: Vec<ScalarPlacement>,
+        matching_regions: Vec<MatchingRegionOwner>,
     },
     Open {
         reads: SemanticReads,
@@ -95,7 +98,10 @@ pub(super) fn derive(
                 let observed = ownership_flow::observe_body(&local, |point, left, right|
                     points.get(&point).map_or(IndexRelation::Unknown, |&anchor|
                         compare_indexes(&context, anchor, left, right)));
-                BodyDerivation::Observed { reads, local, observed }
+                let scalar_placements = (0..local.bindings.len()).map(|receiver|
+                    ownership_resources::scalar_placement(&local, &observed, receiver)).collect();
+                let matching_regions = ownership_resources::matching_region_owners(&local, &observed);
+                BodyDerivation::Observed { reads, local, observed, scalar_placements, matching_regions }
             }
             Err(missing) => BodyDerivation::Open { reads, missing },
         };
