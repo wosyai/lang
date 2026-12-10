@@ -1188,6 +1188,14 @@ impl<'p> PreparedProjectedTransport<'p> {
     pub(crate) fn artifact_rows(&self)
         -> Result<(Vec<PreparedTransportProducer<'_>>, PreparedLegacyLexicalOrigins<'p>), String>
     {
+        if let Some(finding) = self.structural_diagnostics().first() {
+            let located = finding.labels.iter().find(|label| label.kind == crate::DiagnosticLabelKind::Primary);
+            return Err(match located {
+                Some(label) => format!("{}: {} ({}:{}–{})", finding.code, finding.message,
+                    label.span.source.path, label.span.range.start, label.span.range.end),
+                None => format!("{}: {}", finding.code, finding.message),
+            });
+        }
         let rows = self.rows().map_err(|issue| issue.to_string())?;
         let keys = prepared_lexical_origin_keys(self.prepared, &rows)?;
         Ok((rows, PreparedLegacyLexicalOrigins { snapshot: self.prepared, keys }))
