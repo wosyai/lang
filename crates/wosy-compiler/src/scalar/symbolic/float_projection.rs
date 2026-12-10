@@ -86,8 +86,10 @@ impl FloatProjection {
                       result: FiniteOrder) -> Option<Self> {
         use CoreOperationId::*;
         let (source, source_rank, input_order, prior) = match input {
-            Value::FloatProjection(prior) if matches!(operation, FloatFloor | FloatCeil | FloatRoundNearest) =>
-                (prior.source, Arc::clone(&prior.source_rank), prior.result, Some(Arc::new(prior.clone()))),
+            Value::FloatProjection(prior) if matches!(operation, FloatFloor | FloatCeil | FloatRoundNearest) => {
+                if prior.result == result && prior.rounds_to_integral() { return Some(prior.clone()); }
+                (prior.source, Arc::clone(&prior.source_rank), prior.result, Some(Arc::new(prior.clone())))
+            }
             other => {
                 let (source, source_rank) = FiniteOrder::rank_expression(other)?;
                 (source, Arc::new(source_rank), source, None)
@@ -101,9 +103,6 @@ impl FloatProjection {
             _ => false,
         };
         if !valid { return None; }
-        if let Some(prior) = prior.as_ref().filter(|prior| prior.rounds_to_integral()) {
-            return Some((**prior).clone());
-        }
         let image = Self { source_rank, source, result, lifted_f32: false, mapping: FloatMapping::Direct(operation), prior };
         image.rank_bounds(path)?;
         Some(image)
@@ -219,7 +218,7 @@ impl FloatProjection {
     }
 
     pub(super) fn order(&self) -> FiniteOrder { self.result }
-    pub(super) fn rounds_to_integral(&self) -> bool {
+    fn rounds_to_integral(&self) -> bool {
         matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatFloor | CoreOperationId::FloatCeil
             | CoreOperationId::FloatRoundNearest))
     }

@@ -345,18 +345,8 @@ impl PureOp {
                 if let Value::IntegerQuotient(value) = left {
                     let modulus = BigInt::from(right.magnitude().clone());
                     if remainder && value.step() % &modulus == BigInt::ZERO {
-                        let positive = ((value.offset() % &modulus) + &modulus) % &modulus;
-                        if positive == BigInt::ZERO { return one(zero); }
-                        // A signed remainder retains the sign of its
-                        // dividend; the residue is otherwise fixed.
                         let negative = value.against_constant(&BigInt::ZERO, Relation::Lt);
-                        let mut values = Vec::new();
-                        for sign in [false, true] {
-                            let value = if sign { &positive - &modulus } else { positive.clone() };
-                            values.extend(path.refine(&negative, sign).into_iter().map(|path|
-                                (path, Value::Integer(Term::constant(value.clone())))));
-                        }
-                        return Some(PurePartition { values, arithmetic_violation: Vec::new() });
+                        return Some(fixed_residue_remainder(path, value.offset(), &modulus, &negative));
                     }
                 }
                 if !remainder {
@@ -606,6 +596,7 @@ fn known_magnitude(path: &PathCondition, value: &Value) -> Option<Value> {
     if bounds.high? > BigInt::ZERO { return None; }
     Some(match value {
         Value::ScaledInteger(value) => scaled_value(path, &value.negated()),
+        Value::IntegerQuotient(value) => Value::IntegerQuotient(value.negated()),
         _ => difference_value(path, &as_difference(value)?.negate()),
     })
 }
@@ -786,21 +777,39 @@ fn combine_scaled(path: &PathCondition, left: &Value, right: &Value, subtract: b
 /// Divide an affine value without enumerating the input. If the varying
 /// coefficient is a multiple of the divisor, only the fixed remainder and
 /// the sign of the actual numerator determine truncation.
+/// A fixed residue keeps the sign of its dividend, independently of
+/// the sign of its divisor and the carrier that established the residue.
+fn fixed_residue_remainder(
+    path: &PathCondition, offset: &BigInt, modulus: &BigInt, negative: &Condition,
+) -> PurePartition {
+    let residue = ((offset % modulus) + modulus) % modulus;
+    let values = if residue == BigInt::ZERO {
+        vec![(path.clone(), Value::Integer(Term::constant(0)))]
+    } else {
+        [false, true].into_iter().flat_map(|sign| {
+            let value = if sign { &residue - modulus } else { residue.clone() };
+            path.refine(negative, sign).into_iter().map(move |path|
+                (path, Value::Integer(Term::constant(value.clone()))))
+        }).collect()
+    };
+    PurePartition { values, arithmetic_violation: Vec::new() }
+}
+
 fn divide_affine(
     path: &PathCondition, value: &ScaledInteger, divisor: &BigInt, remainder: bool,
 ) -> Option<PurePartition> {
     let negative_divisor = divisor < &BigInt::ZERO;
     let magnitude = if negative_divisor { -divisor } else { divisor.clone() };
     if &value.scale % &magnitude != BigInt::ZERO { return None; }
+    if remainder {
+        let negative = value.compare_to(&BigInt::ZERO, Relation::Lt);
+        return Some(fixed_residue_remainder(path, &value.bias, &magnitude, &negative));
+    }
     let residue = ((&value.bias % &magnitude) + &magnitude) % &magnitude;
     let floor = ScaledInteger {
         term: value.term.clone(), scale: &value.scale / &magnitude, bias: (&value.bias - &residue) / &magnitude,
     };
     let result = |row: &PathCondition, correction: bool| {
-        if remainder {
-            let result = if correction { &residue - &magnitude } else { residue.clone() };
-            return Value::Integer(Term::constant(result));
-        }
         let truncated = if correction { floor.translated(1.into()) } else { floor.clone() };
         let truncated = if negative_divisor { truncated.negated() } else { truncated };
         scaled_value(row, &truncated)
