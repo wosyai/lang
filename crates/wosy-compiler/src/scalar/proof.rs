@@ -437,6 +437,41 @@ ensures ((if (input == 0) { out } else { out }) == input)
     }
 
     #[test]
+    fn rewrite_retains_match_branch_binding_when_the_other_arm_contains_the_hole() {
+        let prepared = prepare_text(r#"%%start
+enum Mark { chosen(u8); other(u8); }
+u8(u8) echo = fn(v) { v };
+proof choose for echo(input) -> (out)
+ensures ((match (Mark::chosen(out)) {
+    chosen(payload) { payload }
+    other(unused) { out }
+}) == input)
+{
+    core.rewrite(out == input, (match (Mark::chosen(out)) {
+        chosen(payload) { payload }
+        other(unused) { _ }
+    }) == input);
+}
+%%end"#).unwrap();
+        let binding = &prepared.typed_proof_bindings()[0];
+        let plan = binding.plan.as_ref().unwrap();
+        let [step] = plan.steps.as_slice() else { panic!("expected rewrite step"); };
+        let PreparedProofRule::Rewrite { equality, context } = step.rule else { panic!("not a rewrite"); };
+        let (after, side) = select_prepared_rewrite(
+            &binding.terms[plan.conclusion].graph,
+            &binding.terms[equality].graph,
+            &binding.terms[context].graph,
+            &binding.terms,
+        ).unwrap();
+        assert_eq!(side, RewriteOperand::Right);
+        let ProofTypedForm::Apply { operands, .. } = after.form else { panic!("missing comparison"); };
+        let ProofTypedForm::MatchShape { arms, .. } = &operands[0].form else { panic!("missing match"); };
+        let ProofTypedForm::MatchArmShape { binder, body, .. } = &arms[0].form else { panic!("missing first arm"); };
+        let ProofTypedForm::ExpressionBlock { expressions, .. } = &body.form else { panic!("missing arm expressions"); };
+        assert!(matches!(expressions[0].form, ProofTypedForm::LexicalRead { binder: actual, position: 0 } if actual == *binder));
+    }
+
+    #[test]
     fn declaration_rejects_wrong_positional_arity_without_a_check_verdict() {
         let text = "%%start\nu8(u8) echo = fn(value) { value };\nproof same for echo() -> () ensures (true) {}\n%%end";
         let result = prepare_text(text);

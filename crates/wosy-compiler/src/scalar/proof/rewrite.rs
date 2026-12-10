@@ -73,6 +73,14 @@ fn fill(
             }
             return Ok(replacement.clone());
         }
+        F::MatchShape { scrutinee, arms } => F::MatchShape {
+            scrutinee: Box::new(fill(scrutinee, replacement, terms, seen)?),
+            arms: arms.iter().map(|arm| fill(arm, replacement, terms, seen)).collect::<Result<_, _>>()?,
+        },
+        F::MatchArmShape { binder, variant, tag, names, body } => F::MatchArmShape {
+            binder: *binder, variant: variant.clone(), tag: *tag, names: names.clone(),
+            body: Box::new(fill(body, replacement, terms, seen)?),
+        },
         F::ExpressionBlock { terminated, expressions } => F::ExpressionBlock {
             terminated: terminated.clone(),
             expressions: expressions.iter().map(|node| fill(node, replacement, terms, seen)).collect::<Result<_, _>>()?,
@@ -123,7 +131,7 @@ fn fill(
             }
         }
         F::Structured(_) => return Err(ProofRewriteFailure::UnpreparedContext),
-        F::Logical(_) | F::Constant(_) | F::Read(_) | F::ReadMember { .. } | F::Bound(_) => context.form.clone(),
+        F::Logical(_) | F::Constant(_) | F::Read(_) | F::LexicalRead { .. } | F::ReadMember { .. } | F::Bound(_) => context.form.clone(),
     };
     Ok(ProofTypedNode { span: context.span, ty: context.ty.clone(), form })
 }
@@ -152,6 +160,11 @@ fn same_shape(left: &ProofTypedNode, right: &ProofTypedNode, terms: &[PreparedPr
     same_shape_in_scope(left, right, terms, &[])
 }
 
+fn same_binder(left: &ByteSpan, right: &ByteSpan, scopes: &[(ByteSpan, ByteSpan)]) -> bool {
+    scopes.iter().rev().find(|(before, after)| before == left || after == right)
+        .map_or(left == right, |(before, after)| before == left && after == right)
+}
+
 fn same_shape_in_scope(
     left: &ProofTypedNode, right: &ProofTypedNode, terms: &[PreparedProofTermType],
     binders: &[(ByteSpan, ByteSpan)],
@@ -177,8 +190,9 @@ fn same_shape_in_scope(
         (F::Constant(a), F::Constant(b)) => a == b,
         (F::Read(a), F::Read(b)) => a == b,
         (F::Bound(PreparedProofInput::Existential(a)), F::Bound(PreparedProofInput::Existential(b))) =>
-            binders.iter().rev().find(|(before, after)| before == a || after == b)
-                .map_or(a == b, |(before, after)| before == a && after == b),
+            same_binder(a, b, binders),
+        (F::LexicalRead { binder: a, position: i }, F::LexicalRead { binder: b, position: j }) =>
+            i == j && same_binder(a, b, binders),
         (F::Bound(a), F::Bound(b)) => a == b,
         (F::Logical(ProofLogicalBinding::Entry { expression: a }),
             F::Logical(ProofLogicalBinding::Entry { expression: b })) => {
@@ -188,6 +202,15 @@ fn same_shape_in_scope(
         (F::Logical(a), F::Logical(b)) => a == b,
         (F::ReadMember { receiver: r, name: a, enum_tag: at }, F::ReadMember { receiver: s, name: b, enum_tag: bt }) =>
             r == s && a == b && at == bt,
+        (F::MatchShape { scrutinee: a, arms: lhs }, F::MatchShape { scrutinee: b, arms: rhs }) =>
+            same_shape_in_scope(a, b, terms, binders) && equal_operands(lhs, rhs),
+        (F::MatchArmShape { binder: a, variant: av, tag: at, names: lhs, body: x },
+            F::MatchArmShape { binder: b, variant: bv, tag: bt, names: rhs, body: y }) => {
+            if av != bv || at != bt || lhs != rhs { return false; }
+            let mut scoped = binders.to_vec();
+            scoped.push((*a, *b));
+            same_shape_in_scope(x, y, terms, &scoped)
+        }
         (F::ExpressionBlock { terminated: a, expressions: lhs }, F::ExpressionBlock { terminated: b, expressions: rhs }) =>
             a == b && equal_operands(lhs, rhs),
         (F::StructFields { names: a, operands: lhs }, F::StructFields { names: b, operands: rhs }) =>

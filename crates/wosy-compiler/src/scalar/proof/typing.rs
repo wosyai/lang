@@ -21,9 +21,13 @@ use super::super::resolution::{resolve_expression_types_project, resolve_type_in
 struct Scope {
     types: BTreeMap<String, ScalarType>,
     parameters: BTreeMap<String, PreparedProofInput>,
+    /// Match-expression pattern slots used only for rewrite occurrence
+    /// comparison, not parameters of the prepared execution region.
+    lexical_reads: BTreeMap<String, (ByteSpan, usize)>,
 }
 impl Scope {
     fn insert(&mut self, name: String, ty: ScalarType, parameter: PreparedProofInput) {
+        self.lexical_reads.remove(&name);
         self.parameters.insert(name.clone(), parameter);
         self.types.insert(name, ty);
     }
@@ -132,6 +136,7 @@ pub struct ProofInvocationShape {
 pub enum ProofTypedForm {
     Constant(SemanticConstant),
     Read(String),
+    LexicalRead { binder: ByteSpan, position: usize },
     Bound(PreparedProofInput),
     Logical(ProofLogicalBinding),
     /// A structurally filled existential goal. The original executable
@@ -147,6 +152,8 @@ pub enum ProofTypedForm {
     Apply { operation: SemanticOperation, operands: Vec<ProofTypedNode> },
     ReadMember { receiver: String, name: String, enum_tag: Option<u32> },
     ExpressionBlock { terminated: Vec<bool>, expressions: Vec<ProofTypedNode> },
+    MatchShape { scrutinee: Box<ProofTypedNode>, arms: Vec<ProofTypedNode> },
+    MatchArmShape { binder: ByteSpan, variant: String, tag: Option<u32>, names: Vec<String>, body: Box<ProofTypedNode> },
     StructFields { names: Vec<(String, bool)>, operands: Vec<ProofTypedNode> },
     Invoke { callee: ProofInvocationShape, operands: Vec<ProofTypedNode> },
     IndexedInvoke { place: Box<ProofTypedNode>, operands: Vec<ProofTypedNode> },
@@ -161,6 +168,9 @@ pub enum ProofTypedForm {
 }
 
 fn scoped_read(scope: &Scope, name: &str) -> ProofTypedForm {
+    if let Some(&(binder, position)) = scope.lexical_reads.get(name) {
+        return ProofTypedForm::LexicalRead { binder, position };
+    }
     scope.parameters.get(name).map(|binding| ProofTypedForm::Bound(binding.clone()))
         .unwrap_or_else(|| ProofTypedForm::Read(name.into()))
 }
@@ -221,6 +231,22 @@ fn form_for(
             }
             ScalarExpression::IndexedRead { place, .. } | ScalarExpression::Dereference { place, .. } => projected_place(place, occurrence, scope, special, base)
                 .map(|node| node.form).unwrap_or_else(|| ProofTypedForm::Structured(SemanticOperation::expression(expression))),
+            ScalarExpression::Match { scrutinee, arms, .. } => ProofTypedForm::MatchShape {
+                scrutinee: Box::new(form_for(scrutinee, occurrence, scope, special, base)),
+                arms: arms.iter().map(|arm| {
+                    let binder = shifted(arm.variant_span, base);
+                    let mut local = scope.clone();
+                    for (position, (name, _)) in arm.bindings.iter().enumerate() {
+                        local.parameters.remove(name);
+                        local.lexical_reads.insert(name.clone(), (binder, position));
+                    }
+                    ProofTypedNode { span: binder, ty: None, form: ProofTypedForm::MatchArmShape {
+                        binder, variant: arm.variant.clone(), tag: arm.tag,
+                        names: arm.bindings.iter().map(|(name, _)| name.clone()).collect(),
+                        body: Box::new(block_form(&arm.body, occurrence, &local, special, base)),
+                    } }
+                }).collect(),
+            },
             ScalarExpression::Member { receiver, name, enum_tag, .. } => ProofTypedForm::ReadMember {
                 receiver: receiver.clone(), name: name.clone(), enum_tag: *enum_tag,
             },
@@ -456,7 +482,7 @@ fn module_scope(module: &ScalarModule) -> Scope {
             _ => {}
         }
     }
-    Scope { types: scope, parameters: BTreeMap::new() }
+    Scope { types: scope, ..Scope::default() }
 }
 
 fn shifted(span: ByteSpan, base: u32) -> ByteSpan {
