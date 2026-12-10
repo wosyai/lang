@@ -629,6 +629,47 @@ fn selected_access_uses_an_ordinary_delegated_gate_not_a_hypothetical_require() 
 }
 
 #[test]
+fn a_qualified_existing_runtime_value_does_not_invent_a_second_acquisition() {
+    use wosy_compiler::symbolic::ObservedCallSite;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-existing-array.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        struct Packet { u64[] body; }
+        bool() probe = fn {
+            Allocator heap = {
+                .alloc = fn(size, alignment) {
+                    size; alignment;
+                    core.require(false, {.stdout = ""; .stderr = "unexpected second allocation"; .code = 11; .files = [];});
+                    null
+                };
+                .free_all = fn {};
+            };
+            u64(u64) factory = fn(index) { index };
+            u64[] existing = [factory; 3];
+            Packet packet = {$heap .body = existing;};
+            packet.body[2] == 2
+        };
+        probe();
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("selected main flow"); };
+    let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+    assert!(run.pending.is_empty() && run.contract_failures.is_empty(), "{:?}",
+        run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.calls.iter().all(|call| !matches!(call.site, ObservedCallSite::FieldAllocation { .. })));
+    let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+        target.template.function.name == "probe")).expect("actual call");
+    assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
+        && matches!(&row.outputs[..], [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn a_qualified_widening_copies_the_live_named_source_after_the_allocator_returns() {
     use wosy_compiler::symbolic::ObservedCallSite;
     for changed in [false, true] {
