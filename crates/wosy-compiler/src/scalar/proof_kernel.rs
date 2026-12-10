@@ -62,7 +62,7 @@ pub trait ProofEngine {
     /// Automatic application, like explicit use, remains subject to the
     /// authority's declaration cycle and contextual invalidation checks.
     fn record_observed_dependencies(
-        &self, _state: &Self::State, _credentials: &mut BTreeSet<Self::SummaryDependency>,
+        &self, _state: &Self::State, _dependencies: &mut BTreeSet<Self::SummaryDependency>,
     ) {}
 
     /// Answer only after refining this query. Failure may retain a symbolic
@@ -502,6 +502,15 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         false
     }
 
+    /// Before passing a fact into a still-running ancestor, check both its
+    /// exact certificate and whether that ancestor would create a cycle by
+    /// depending on it. A scheduler must retain the original state whenever
+    /// the certificate may not refine it.
+    pub fn allows_ordinary_dependency(&self, consumer: &P, proof: &ProofContext<P, C>) -> bool {
+        matches!(self.status(proof), Ok(ProofVerificationStatus::Verified))
+            && !self.has_declaration_path(&proof.declaration, consumer)
+    }
+
     /// Supersedes any previous certificate for this context. Even when a
     /// derivation previously succeeded, a failed or vacuous new result must
     /// retire dependents of the prior proof, not silently keep old facts.
@@ -722,6 +731,10 @@ mod authority_tests {
         authority.verify(b.clone(), |_| Ok::<_, ()>(Some(VerifiedDerivation {
             dependencies: BTreeSet::from([older_a]),
         }))).unwrap();
+        assert!(!authority.allows_ordinary_dependency(&"a", &b));
+        assert!(!authority.allows_ordinary_dependency(&"b", &b));
+        assert!(authority.allows_ordinary_dependency(&"unrelated", &b));
+        assert!(!authority.allows_ordinary_dependency(&"unrelated", &key("b", 4)));
         assert_eq!(
             authority.verify(newer_a, |current| {
                 assert_eq!(current.verified(&b), Err(ProofAuthorityError::DependencyCycle));
