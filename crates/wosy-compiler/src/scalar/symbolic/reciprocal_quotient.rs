@@ -1,7 +1,8 @@
 //! Exact truncating quotients over signed affine observations. When the
 //! numerator is fixed the inverse simplifies to thresholds on the divisor.
 use super::{Condition, ConditionFact, InputBoundary, IntegerBounds, IntegerType, PathCondition, Relation, ScaledInteger, Value};
-use num_bigint::{BigInt, BigUint};
+use num_bigint::BigInt;
+use super::integer::floor_square_root;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ReciprocalQuotient {
@@ -194,11 +195,11 @@ impl ReciprocalQuotient {
         // d <= floor(n/d) iff d² <= n, and
         // d >= floor(n/d) iff d(d+1) > n, for positive integer d.
         let le = || {
-            let bound = square_root(&numerator);
+            let bound = floor_square_root(&numerator);
             self.denominator.compare_to(&bound, Relation::Le)
         };
         let ge = || {
-            let limit = (square_root(&(&numerator * 4_u8 + 1_u8)) - 1_u8) / 2_u8;
+            let limit = (floor_square_root(&(&numerator * 4_u8 + 1_u8)) - 1_u8) / 2_u8;
             self.denominator.compare_to(&limit, Relation::Gt)
         };
         Some(match relation {
@@ -641,18 +642,5 @@ impl DivisorMultiple {
             Relation::Gt => (floor + 1_u8, Relation::Ge),
         };
         product.multiple_against(path, &Value::Integer(super::Term::constant(point)), relation)
-    }
-}
-
-// Integer Newton iteration from a power-of-two upper bound. Work is
-// determined by the actual numerator width, not its number of values.
-fn square_root(value: &BigInt) -> BigInt {
-    let value = value.magnitude();
-    if value == &BigUint::ZERO { return BigInt::ZERO; }
-    let mut bound = BigUint::from(1_u8) << value.bits().div_ceil(2);
-    loop {
-        let next = (&bound + value / &bound) >> 1_u8;
-        if next >= bound { return BigInt::from(bound); }
-        bound = next;
     }
 }

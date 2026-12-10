@@ -49,6 +49,45 @@ impl IntegerProduct {
         None
     }
 
+    /// Invert one exact square, including its already established wrap
+    /// band. The two signed roots/cuts are predicates on the retained
+    /// factor, not independent assumptions about the resulting value.
+    pub(super) fn square_against_constant(&self, point: &BigInt, relation: Relation) -> Option<Condition> {
+        if !self.square { return None; }
+        let factor = match &self.factors[0] {
+            Value::ScaledInteger(value) => value.clone(),
+            value => super::ScaledInteger {
+                term: super::pure::as_difference(value)?, scale: 1_u8.into(), bias: BigInt::ZERO,
+            },
+        };
+        let upper = |limit: BigInt| {
+            if limit < BigInt::ZERO { return Condition::Constant(false); }
+            let root = super::integer::floor_square_root(&limit);
+            Condition::And(Box::new(factor.compare_to(&-&root, Relation::Ge)),
+                Box::new(factor.compare_to(&root, Relation::Le)))
+        };
+        let limit = point + &self.shift;
+        let not = |condition| Condition::Not(Box::new(condition));
+        Some(match relation {
+            Relation::Lt => upper(limit - 1_u8),
+            Relation::Le => upper(limit),
+            Relation::Gt => not(upper(limit)),
+            Relation::Ge => not(upper(limit - 1_u8)),
+            Relation::Eq | Relation::Ne => {
+                let equal = if limit < BigInt::ZERO { Condition::Constant(false) }
+                    else {
+                        let root = super::integer::floor_square_root(&limit);
+                        if &root * &root != limit { Condition::Constant(false) }
+                        else {
+                            Condition::Or(Box::new(factor.compare_to(&-&root, Relation::Eq)),
+                                Box::new(factor.compare_to(&root, Relation::Eq)))
+                        }
+                    };
+                if relation == Relation::Eq { equal } else { not(equal) }
+            }
+        })
+    }
+
     pub(super) fn zero_condition(&self, path: &PathCondition) -> Option<Condition> {
         // Zero distributes only through *unshifted* products. A
         // wrapped nested factor stays a real observed numeric value;

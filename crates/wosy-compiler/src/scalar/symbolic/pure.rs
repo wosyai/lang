@@ -791,15 +791,16 @@ pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Val
         if matches!((left, right), (Value::IntegerProduct(a), Value::IntegerProduct(b)) if a.same_product(path, b)) {
             return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
         }
-        if matches!(relation, Relation::Eq | Relation::Ne) {
-            for (product, point) in [(left, right), (right, left)] {
-                if let Value::IntegerProduct(product) = product {
-                    if !matches!(point, Value::IntegerProduct(_))
-                        && exact_integer_value(path, point).is_some_and(|point| point == BigInt::ZERO)
-                    {
-                        if let Some(zero) = product.zero_condition(path) {
-                            return Some(if relation == Relation::Eq { zero } else { Condition::Not(Box::new(zero)) });
-                        }
+        for (product, point, relation) in [(left, right, relation),
+            (right, left, super::scalar_order::reverse_relation(relation))]
+        {
+            if let Value::IntegerProduct(product) = product {
+                if matches!(point, Value::IntegerProduct(_)) { continue; }
+                let Some(point) = exact_integer_value(path, point) else { continue; };
+                if let Some(test) = product.square_against_constant(&point, relation) { return Some(test); }
+                if point == BigInt::ZERO && matches!(relation, Relation::Eq | Relation::Ne) {
+                    if let Some(zero) = product.zero_condition(path) {
+                        return Some(if relation == Relation::Eq { zero } else { Condition::Not(Box::new(zero)) });
                     }
                 }
             }

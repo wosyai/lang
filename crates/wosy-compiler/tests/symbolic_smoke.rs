@@ -2018,6 +2018,43 @@ fn a_counted_recursive_witness_selects_the_path_without_unrolling_or_fixing_payl
 }
 
 #[test]
+fn square_relations_invert_real_signed_roots_and_a_retained_machine_band() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "integer-square-cuts.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64) signed_square = fn(factor) {
+            if (factor >= core.sub_wrapping<i64>(0,1000000000) && factor <= 1000000000) {
+                i64 square = core.mul_wrapping<i64>(factor,factor);
+                bool by_product = square <= 1000000000000;
+                bool by_factor = factor >= core.sub_wrapping<i64>(0,1000000) && factor <= 1000000;
+                (by_product == by_factor) && square != 1000000000001
+            } else { true }
+        };
+        bool(u8) wrapped_square = fn(small) {
+            if (small >= 16 && small <= 18) {
+                u8 wrapped = core.mul_wrapping<u8>(small,small);
+                (wrapped <= 33) == (small <= 17) && wrapped != 1
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    for name in ["signed_square", "wrapped_square"] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed square {name}"); };
+        let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("actual square factors"); };
+        assert!(run.pending.is_empty() && run.returns.len() >= 2, "{name}");
+        assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)), "{name}");
+    }
+}
+
+#[test]
 fn bounded_signed_products_keep_the_original_factors_and_can_be_transported() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "signed-factors.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

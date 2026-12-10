@@ -2,7 +2,7 @@
 //! operations must prove they do not wrap before creating affine terms.
 
 use super::GeneratedSymbol;
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 use std::sync::Arc;
 
 /// Root/activation-local SSA identity. The engine allocates one name per
@@ -419,6 +419,20 @@ impl IntegerSpace {
             if !changed { return true; }
         }
         self.edges.size == 0
+    }
+}
+
+// Integer Newton iteration from a power-of-two upper bound. Work is
+// determined by the actual numerator width, not its number of values.
+pub(super) fn floor_square_root(value: &BigInt) -> BigInt {
+    debug_assert!(value >= &BigInt::ZERO);
+    let value = value.magnitude();
+    if value == &BigUint::ZERO { return BigInt::ZERO; }
+    let mut bound = BigUint::from(1_u8) << value.bits().div_ceil(2);
+    loop {
+        let next = (&bound + value / &bound) >> 1_u8;
+        if next >= bound { return BigInt::from(bound); }
+        bound = next;
     }
 }
 
