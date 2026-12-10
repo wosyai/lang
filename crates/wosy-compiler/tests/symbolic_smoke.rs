@@ -1841,6 +1841,45 @@ fn a_selected_sparse_value_keeps_its_variable_length_instead_of_choosing_one() {
 }
 
 #[test]
+fn authored_sparse_observations_report_final_values_at_nonsingleton_coordinates() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "symbolic-sparse-report.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        unit(u64) report = fn(index) {
+            if (index <= 3) {
+                u8[1099511627776] slots;
+                slots[index] = 7;
+                slots[0] = 19;
+                core.require(false, {.stdout = ""; .stderr = "selected final cells"; .code = 1;
+                    .files = [{.path = "selected.json"; .state = {.selected = slots;};}];});
+            };
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = evaluator.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("the real package root"); };
+    let Some(ClosedContracts::FirstViolation(output)) = evaluator.finish_closed_contracts(&roots).unwrap()
+        else { panic!("a symbolic coordinate does not erase an authored violation"); };
+    let [file] = output.files.as_slice() else { panic!("one explicitly selected file"); };
+    let AuthoredFileContent::State(state) = &file.content else { panic!("typed selected array"); };
+    let selected = &state["value"]["selected"]["value"];
+    assert_eq!(selected["kind"], "partially_observed_sparse_array");
+    assert_eq!(selected["length"]["value"], 1_099_511_627_776_u64);
+    assert_eq!(selected["elements"]["kind"], "unwritten");
+    assert!(selected.get("overrides").is_none());
+    let cells = selected["observations"].as_array().unwrap();
+    assert_eq!(cells.len(), 2, "{selected:#}");
+    assert!(cells.iter().any(|cell| cell["coordinate"]["value"] == 0 && cell["value"]["value"] == 19));
+    assert!(cells.iter().any(|cell| cell["coordinate"]["value"]["minimum"] == 1
+        && cell["coordinate"]["value"]["maximum"] == 3 && cell["value"]["value"] == 7));
+    assert!(cells.iter().all(|cell| cell["may_be_outside_view"] == false));
+}
+
+#[test]
 fn an_authored_sparse_array_uses_only_the_frozen_report_memo_and_final_writes() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "sparse-report-memo.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

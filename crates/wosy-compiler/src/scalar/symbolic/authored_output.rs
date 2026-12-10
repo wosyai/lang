@@ -336,6 +336,21 @@ fn encode_value(value: &SelectedValue) -> Option<Json> {
             encode_sparse_array(integer_json(&array.length)?, &array.basis, &array.overrides)))?,
         SelectedValue::VariableSparseArray(arrays) => alternatives(arrays.iter().map(|array|
             encode_sparse_array(encode(&array.length)?, &array.basis, &array.overrides)))?,
+        SelectedValue::PartiallyObservedSparseArray(arrays) => alternatives(arrays.iter().map(|array| {
+            // The baseline describes coordinates outside the observed
+            // alternatives; a symbolic coordinate is not a concrete key.
+            let Json::Object(mut object) = encode_sparse_array(encode(&array.length)?, &array.basis, &[])?
+                else { return None; };
+            object.insert("kind".into(), json!("partially_observed_sparse_array"));
+            object.remove("overrides");
+            let observations = array.cells.iter().map(|cell| Some(json!({
+                "coordinate": encode(&cell.coordinate)?, "value": encode(&cell.value)?,
+                "may_be_outside_view": cell.may_be_outside_view,
+            }))).collect::<Option<Vec<_>>>()?;
+            object.insert("observations".into(), json!(observations));
+            Some(Json::Object(object))
+        }))?,
+        SelectedValue::SymbolicValue => json!({ "kind": "symbolic_value" }),
         SelectedValue::Pointer { null, address } => {
             let mut possibilities = Vec::new();
             if *null { possibilities.push(Some(Json::Null)); }

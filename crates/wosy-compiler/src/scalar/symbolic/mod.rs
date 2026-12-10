@@ -92,7 +92,7 @@ mod trace;
 pub use trace::{PathTrace, TraceStep};
 
 mod selected_state;
-pub use selected_state::{ConcreteCompileLiteral, ConcreteCompileValue, GeneratedArrayBasis, IntegerInterval, IntegerProgression, SelectedGeneratedArray, SelectedState, SelectedValue, SelectedVariableSparseArray, SelectedVariant};
+pub use selected_state::{ConcreteCompileLiteral, ConcreteCompileValue, GeneratedArrayBasis, IntegerInterval, IntegerProgression, SelectedGeneratedArray, SelectedSparseCell, SelectedSparseObservations, SelectedState, SelectedValue, SelectedVariableSparseArray, SelectedVariant};
 
 mod artifact_inventory;
 pub use artifact_inventory::{

@@ -77,6 +77,10 @@ pub enum SelectedValue {
     GeneratedArray(Vec<SelectedGeneratedArray>),
     /// Exact selected lanes of a sparse shape whose extent is still symbolic.
     VariableSparseArray(Vec<SelectedVariableSparseArray>),
+    /// Final sparse cells observed at selected coordinates whose identity or
+    /// availability is not a singleton. These are not a sequence of writes.
+    PartiallyObservedSparseArray(Vec<SelectedSparseObservations>),
+    SymbolicValue,
     /// An address is not a runtime integer or a diagnostic payload. Retain
     /// the established null alternatives without publishing cell identities.
     Pointer { null: bool, address: bool },
@@ -94,6 +98,20 @@ pub struct SelectedVariableSparseArray {
     pub length: Box<SelectedState>,
     pub basis: GeneratedArrayBasis,
     pub overrides: Vec<(BigInt, SelectedState)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedSparseObservations {
+    pub length: Box<SelectedState>,
+    pub basis: GeneratedArrayBasis,
+    pub cells: Vec<SelectedSparseCell>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedSparseCell {
+    pub coordinate: SelectedState,
+    pub value: SelectedState,
+    pub may_be_outside_view: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -346,6 +364,7 @@ impl PreparedExecution<'_> {
         use super::cells::ArrayInitial;
         let mut alternatives = Vec::new();
         let mut variable = Vec::new();
+        let mut partial = Vec::new();
         let mut empty = false;
         for (path, value, observations) in values {
             let Value::SparseArray(array) = value else { return None; };
@@ -386,21 +405,40 @@ impl PreparedExecution<'_> {
                     ConditionFact::BothPossible => None,
                 }
             };
+            let initial = if matches!(basis, GeneratedArrayBasis::Unwritten) {
+                observations.iter().flat_map(|current| current.report_initial_reads(&array.cells.instance))
+                    .collect::<Vec<_>>()
+            } else { Vec::new() };
+            if initial.iter().any(|read| read.element != element) { return None; }
+            let mut unsettled = false;
             for (index, value) in array.cells.writes() {
-                let index = index.singleton(path)?;
-                if in_view(&index)? { final_cells.entry(index).or_insert(value); }
+                match index.singleton(path).and_then(|index| Some((in_view(&index)?, index))) {
+                    Some((true, index)) => { final_cells.entry(index).or_insert(value); },
+                    Some((false, _)) => (),
+                    None => { unsettled = true; break; },
+                }
             }
-            if matches!(basis, GeneratedArrayBasis::Unwritten) {
+            if !unsettled && matches!(basis, GeneratedArrayBasis::Unwritten) {
                 let mut observed = BTreeMap::<BigInt, &Value>::new();
-                for read in observations.as_ref()?.report_initial_reads(&array.cells.instance) {
-                    if read.element != element { return None; }
-                    let index = read.index.singleton(path)?;
-                    if !in_view(&index)? || final_cells.contains_key(&index) { continue; }
+                for read in &initial {
+                    let Some((present, index)) = read.index.singleton(path).and_then(|index| Some((in_view(&index)?, index)))
+                        else { unsettled = true; break; };
+                    if !present || final_cells.contains_key(&index) { continue; }
                     if let Some(before) = observed.insert(index, read.value) {
-                        if !path.same_observed_value(before, read.value) { return None; }
+                        if !path.same_observed_value(before, read.value) { unsettled = true; break; }
                     }
                 }
                 final_cells.extend(observed);
+            }
+            if unsettled {
+                let length = Box::new(self.select_observed_state(
+                    &SemanticType::Primitive(SemanticPrimitive::U64),
+                    &[(path.clone(), array.extent.value(), *observations)],
+                )?);
+                let cells = self.project_sparse_cells(array, element, path, *observations, &initial)?;
+                let selected = SelectedSparseObservations { length, basis, cells };
+                if !partial.contains(&selected) { partial.push(selected); }
+                continue;
             }
             let overrides = final_cells.into_iter().map(|(index, value)| Some((index,
                 self.select_observed_state(element, &[(path.clone(), value.clone(), *observations)])?
@@ -421,12 +459,64 @@ impl PreparedExecution<'_> {
         if empty { kinds.push(SelectedValue::Array(Vec::new())); }
         if !alternatives.is_empty() { kinds.push(SelectedValue::GeneratedArray(alternatives)); }
         if !variable.is_empty() { kinds.push(SelectedValue::VariableSparseArray(variable)); }
+        if !partial.is_empty() { kinds.push(SelectedValue::PartiallyObservedSparseArray(partial)); }
         let value = match kinds.len() {
             0 => return None,
             1 => kinds.pop()?,
             _ => SelectedValue::ArrayChoices(kinds),
         };
         Some(SelectedState { ty: ty.clone(), value })
+    }
+
+    fn project_sparse_cells(
+        &mut self, array: &super::SparseArray, element: &SemanticType, path: &PathCondition,
+        observations: Option<&PlaceObservations>, initial: &[super::InitialRead<'_>],
+    ) -> Option<Vec<SelectedSparseCell>> {
+        use super::{CellContent, Relation};
+        let mut coordinates: BTreeSet<_> = array.cells.writes().map(|(index, _)| index).collect();
+        coordinates.extend(initial.iter().map(|read| read.index));
+        let mut final_values = Vec::new();
+        for index in coordinates {
+            let (arrivals, possibly_absent, can_read) = match index.within_extent(path, &array.extent) {
+                Some(in_view) => (path.refine(&in_view, true), path.fact(&in_view) != ConditionFact::AlwaysTrue, true),
+                None => (vec![path.clone()], true, false),
+            };
+            for arrival in arrivals {
+                // Read from the final immutable snapshot. A candidate
+                // supplied by an old write can now contain a later value.
+                // Only the already observed memo is available; no new
+                // symbolic memory choice is made to render an output.
+                let contents = if can_read { array.cells.read_index(&arrival, index) }
+                    else { vec![(arrival, CellContent::Unresolved)] };
+                for (row, content) in contents {
+                    let value = match content {
+                        CellContent::Known(value) => Some(value),
+                        CellContent::Unwritten { .. } => {
+                            let mut available = initial.iter().filter(|read|
+                                index.condition(&row, read.index, Relation::Eq).is_some_and(|same|
+                                    row.fact(&same) == ConditionFact::AlwaysTrue)).map(|read| read.value);
+                            let observed = available.next();
+                            observed.filter(|value| available.all(|alternate|
+                                row.same_observed_value(value, alternate))).cloned()
+                        }
+                        CellContent::Unresolved => None,
+                    };
+                    let coordinate_type = SemanticType::Primitive(SemanticPrimitive::U64);
+                    let coordinate = if can_read {
+                        self.select_observed_state(&coordinate_type, &[(row.clone(), index.value(), observations)])?
+                    } else {
+                        SelectedState { ty: coordinate_type, value: SelectedValue::SymbolicValue }
+                    };
+                    let value = match value {
+                        Some(value) => self.select_observed_state(element, &[(row, value, observations)])?,
+                        None => SelectedState { ty: element.clone(), value: SelectedValue::SymbolicValue },
+                    };
+                    let selected = SelectedSparseCell { coordinate, value, may_be_outside_view: possibly_absent };
+                    if !final_values.contains(&selected) { final_values.push(selected); }
+                }
+            }
+        }
+        Some(final_values)
     }
 
 }
@@ -512,7 +602,8 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
         // A non-singleton IEEE image is diagnostic state, not a concrete
         // compile-argument value. Singleton paths were already projected to bits.
         SelectedValue::FloatProgressions { .. } | SelectedValue::WidenedF32 { .. } | SelectedValue::Pointer { .. }
-        | SelectedValue::FloatRankImage { .. } | SelectedValue::VariableSparseArray(_) => return None,
+        | SelectedValue::FloatRankImage { .. } | SelectedValue::VariableSparseArray(_)
+        | SelectedValue::PartiallyObservedSparseArray(_) | SelectedValue::SymbolicValue => return None,
     };
     Some(ConcreteCompileValue { ty, value })
 }
