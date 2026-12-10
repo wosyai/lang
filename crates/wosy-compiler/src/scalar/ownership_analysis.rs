@@ -19,6 +19,7 @@ use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticLocalSlot, SemanticNode, SemanticOperandRole, SemanticProjection, SemanticReads, SemanticStorageFact, SemanticType};
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 pub(super) enum BodyDerivation {
     Observed {
@@ -1523,6 +1524,15 @@ impl OwnershipDerivation<'_> {
     }
 }
 
+/// The batch has a real typed request per edge and may share one
+/// Prepare receipt set when the provider establishes all answers in
+/// one observation, instead of reexecuting the body once per edge.
+pub(super) struct RuntimeEdgeObservation {
+    pub(super) query: SemanticFlowEdge,
+    pub(super) relation: EdgeEvidence,
+    pub(super) reads: Option<Arc<SemanticReads>>,
+}
+
 /// Independent Build-local observations over the same typed program.
 /// No method accepts, runs, or consumes a wosy check verdict.
 pub(super) trait RuntimeFacts {
@@ -1531,6 +1541,15 @@ pub(super) trait RuntimeFacts {
 
     fn edge(&mut self, _context: &Context, _edge: SemanticFlowEdge) -> EdgeEvidence {
         EdgeEvidence::Unresolved
+    }
+
+    fn observe_edges(&mut self, context: &Context, rows: &[SemanticFlowEdge])
+        -> Vec<RuntimeEdgeObservation>
+    {
+        rows.iter().map(|&query| {
+            let relation = self.edge(context, query);
+            RuntimeEdgeObservation { query, relation, reads: self.take_prepared_reads().map(Arc::new) }
+        }).collect()
     }
 
     fn corridor(
@@ -1559,7 +1578,7 @@ pub(super) enum RuntimeEvidence {
 #[derive(Debug)]
 pub(super) struct RuntimeObservation {
     pub(super) result: RuntimeEvidence,
-    pub(super) reads: Option<SemanticReads>,
+    pub(super) reads: Option<Arc<SemanticReads>>,
 }
 
 #[derive(Default)]
@@ -1581,7 +1600,7 @@ impl<R: RuntimeFacts> RuntimeFacts for ObservedRuntime<R> {
         let relation = self.runtime.compare_indexes(context, query);
         reads.pair.insert(query, relation);
         reads.rows.push(RuntimeObservation { result: RuntimeEvidence::Indexes { query, relation },
-            reads: self.runtime.take_prepared_reads() });
+            reads: self.runtime.take_prepared_reads().map(Arc::new) });
         relation
     }
 
@@ -1593,17 +1612,23 @@ impl<R: RuntimeFacts> RuntimeFacts for ObservedRuntime<R> {
         let (at, captured, value) = key.clone();
         reads.literal.insert(key, relation);
         reads.rows.push(RuntimeObservation { result: RuntimeEvidence::Literal { at, captured, value, relation },
-            reads: self.runtime.take_prepared_reads() });
+            reads: self.runtime.take_prepared_reads().map(Arc::new) });
         relation
     }
 
-    fn edge(&mut self, context: &Context, query: SemanticFlowEdge) -> EdgeEvidence {
-        let relation = self.runtime.edge(context, query);
-        let reads = self.runtime.take_prepared_reads();
-        self.bodies.entry(context.clone()).or_default().rows.push(RuntimeObservation {
-            result: RuntimeEvidence::Edge { query, relation }, reads,
-        });
-        relation
+    fn observe_edges(&mut self, context: &Context, queries: &[SemanticFlowEdge])
+        -> Vec<RuntimeEdgeObservation>
+    {
+        let answers = self.runtime.observe_edges(context, queries);
+        if answers.len() != queries.len() || answers.iter().zip(queries).any(|(answer, query)| answer.query != *query) {
+            return Vec::new();
+        }
+        let rows = &mut self.bodies.entry(context.clone()).or_default().rows;
+        rows.extend(answers.iter().map(|answer| RuntimeObservation {
+            result: RuntimeEvidence::Edge { query: answer.query, relation: answer.relation },
+            reads: answer.reads.clone(),
+        }));
+        answers
     }
 }
 
@@ -1694,7 +1719,7 @@ pub(super) fn derive_with_runtime_facts(
             let excluded = impossible.entry(context.clone()).or_insert_with(|| {
                 let calls = local.calls.iter().map(|call| call.invocation.execution)
                     .collect::<std::collections::HashSet<_>>();
-                local.graph.edges.iter().enumerate().filter_map(|(index, row)| {
+                let candidates = local.graph.edges.iter().enumerate().filter_map(|(index, row)| {
                     if local.graph.impossible.contains(&index) { return None; }
                     let edge = SemanticFlowEdge { from: local.point_anchors[row.from.0],
                         to: local.point_anchors[row.to.0], guard: local.edge_guards[index] };
@@ -1707,8 +1732,13 @@ pub(super) fn derive_with_runtime_facts(
                         // invocation is eligible for a nonreturn fact.
                         // Absence of proof keeps the authored edge.
                     }
-                    (runtime.edge(&context, edge) == EdgeEvidence::Impossible).then_some(index)
-                }).collect()
+                    Some((index, edge))
+                }).collect::<Vec<_>>();
+                let requested = candidates.iter().map(|(_, edge)| *edge).collect::<Vec<_>>();
+                candidates.into_iter().zip(runtime.observe_edges(&context, &requested))
+                    .filter_map(|((index, edge), answer)|
+                        (answer.query == edge && answer.relation == EdgeEvidence::Impossible).then_some(index))
+                    .collect()
             });
             if !excluded.is_empty() {
                 std::sync::Arc::make_mut(&mut local.graph.impossible).extend(excluded.iter().copied());
