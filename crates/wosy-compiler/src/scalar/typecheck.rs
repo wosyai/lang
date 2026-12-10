@@ -4281,6 +4281,7 @@ pub(super) fn expression_type_in_module(
         inference,
     );
     inference.record_expression_type(expression, &ty, false);
+    inference.record_proof_lexical_scope(expression, &ty, scope);
     ty
 }
 
@@ -5614,6 +5615,7 @@ pub(super) fn expression_type_in_module_expected(
         inference,
     );
     inference.record_expression_type(expression, &ty, expected.is_some());
+    inference.record_proof_lexical_scope(expression, &ty, scope);
     ty
 }
 

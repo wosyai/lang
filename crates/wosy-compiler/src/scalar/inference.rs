@@ -89,6 +89,7 @@ pub(super) struct PreparationOccurrenceTyping {
     folded_expressions: HashMap<*const ScalarExpression, FoldedOccurrence>,
     places: HashMap<*const ScalarPlace, ScalarType>,
     resolved_namespace_places: HashMap<*const ScalarPlace, SourceIdentity>,
+    proof_lexical_scopes: HashMap<String, BTreeMap<String, ScalarType>>,
 }
 
 struct CheckedExpressionType {
@@ -104,6 +105,15 @@ pub(super) enum CheckedMember {
 }
 
 impl PreparationOccurrenceTyping {
+    /// A receipt is present only if the requested marker was checked in
+    /// an ordinary lexical scope. A present empty receipt is still valid.
+    pub(super) fn proof_lexical_scope(
+        &self,
+        marker: &str,
+    ) -> Option<&BTreeMap<String, ScalarType>> {
+        self.proof_lexical_scopes.get(marker)
+    }
+
     pub(super) fn take_literal_field(
         &mut self,
         value: &ScalarExpression,
@@ -215,6 +225,7 @@ pub(super) struct ScalarInferenceBuilder<'a> {
     in_module_initialization: bool,
     lexical_callable: Option<ByteSpan>,
     suppress_checked_occurrences: bool,
+    proof_lexical_requests: HashMap<String, BTreeSet<String>>,
     call_receivers: Option<(*const ScalarExpression, Vec<Option<ScalarType>>, OverloadReceivers)>,
 }
 
@@ -228,6 +239,7 @@ impl<'a> ScalarInferenceBuilder<'a> {
             in_module_initialization: false,
             lexical_callable: None,
             suppress_checked_occurrences: true,
+            proof_lexical_requests: HashMap::new(),
             call_receivers: None,
         }
     }
@@ -303,6 +315,35 @@ impl<'a> ScalarInferenceBuilder<'a> {
         let is_raw = matches!(check_pointer(self), ScalarType::RawPointer(_));
         self.suppress_checked_occurrences = previous;
         is_raw
+    }
+
+    /// Register the unique, non-source marker of a deferred logical term.
+    /// Its nested term needs types only for this set of free spellings.
+    pub(super) fn request_proof_lexical_scope(
+        &mut self,
+        marker: &str,
+        wanted: impl IntoIterator<Item = String>,
+    ) {
+        assert!(marker.starts_with('\0'), "lexical receipts are proof-private");
+        self.proof_lexical_requests.entry(marker.to_owned()).or_default().extend(wanted);
+    }
+
+    pub(super) fn record_proof_lexical_scope(
+        &mut self,
+        expression: &ScalarExpression,
+        ty: &ScalarType,
+        scope: &BTreeMap<String, ScalarType>,
+    ) {
+        if self.proof_lexical_requests.is_empty() || self.suppress_checked_occurrences {
+            return;
+        }
+        let ScalarExpression::Name { name, .. } = expression else { return; };
+        let Some(wanted) = self.proof_lexical_requests.get(name) else { return; };
+        if *ty != ScalarType::Bool { return; }
+        let selected = wanted.iter().filter_map(|name| {
+            scope.get(name).map(|ty| (name.clone(), ty.clone()))
+        }).collect();
+        self.occurrences.proof_lexical_scopes.insert(name.clone(), selected);
     }
 
     pub(super) fn record_expression_type(
@@ -564,6 +605,39 @@ mod tests {
 
     const VALID: &str = "%%start\n(i32, bool)(i32, bool) pair = fn(left, right) { left, right };\ni32(i32, bool) consume = fn(left, right) { first, second = pair(left, right); second; first };\n%%end";
     const INVALID: &str = "%%start\ni32(i32) good = fn(value) { next = value; next };\ni32(bool) bad = fn(value) { value };\n%%end";
+
+    #[test]
+    fn proof_scope_receipt_uses_the_requested_names_in_the_checked_scope() {
+        let owners = ScalarAssignmentOwners::new(&[]);
+        let mut inference = ScalarInferenceBuilder::for_validation(&owners);
+        let name = |id: &str| ScalarExpression::Name {
+            name: id.into(),
+            span: ByteSpan::new(0, 1),
+        };
+        let marker = "\0deferred";
+        inference.request_proof_lexical_scope(marker, ["shadowed".into(), "missing".into()]);
+        inference.request_proof_lexical_scope("\0missing", ["shadowed".into()]);
+        inference.request_proof_lexical_scope("\0empty", ["missing".into()]);
+        let outer = BTreeMap::from([("shadowed".into(), ScalarType::U8)]);
+        let inner = BTreeMap::from([
+            ("shadowed".into(), ScalarType::U64),
+            ("unrequested".into(), ScalarType::Bool),
+        ]);
+        inference.record_proof_lexical_scope(&name(marker), &ScalarType::Bool, &inner);
+        inference.without_checked_occurrences(|probe| {
+            probe.record_proof_lexical_scope(&name(marker), &ScalarType::Bool, &outer);
+            Vec::new()
+        });
+        inference.record_proof_lexical_scope(&name("\0empty"), &ScalarType::Bool, &inner);
+        inference.record_proof_lexical_scope(&name("ordinary"), &ScalarType::Bool, &outer);
+        let (_, checked) = inference.finish();
+        assert_eq!(checked.proof_lexical_scope(marker), Some(&BTreeMap::from([
+            ("shadowed".into(), ScalarType::U64),
+        ])));
+        assert_eq!(checked.proof_lexical_scope("\0missing"), None);
+        assert_eq!(checked.proof_lexical_scope("\0empty"), Some(&BTreeMap::new()));
+        assert_eq!(checked.proof_lexical_scope("ordinary"), None);
+    }
 
     fn source(path: &str) -> SourceIdentity {
         SourceIdentity::new("project".into(), "package".into(), path.into(), "r1".into())

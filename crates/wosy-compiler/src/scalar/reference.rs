@@ -8143,6 +8143,14 @@ fn missing_capture_cell(source_span: SourceSpan) -> ReferenceAnalysisError {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+struct ProofLexicalScope {
+    owner: ByteSpan,
+    names: BTreeMap<String, WalkBinding>,
+    types: BTreeMap<String, ScalarType>,
+}
+type ProofLexicalScopes = HashMap<String, ProofLexicalScope>;
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct FunctionCallSites {
     pub(super) boundary: CallableBoundary,
     pub(super) sites: Vec<ResolvedCallSite>,
@@ -8163,6 +8171,7 @@ pub(super) struct FunctionCallSites {
     fallible_module_storage: HashMap<SourceSpan, ByteSpan>,
     owned_fallible_nominals: HashSet<SourceSpan>,
     plain_names: PlainNameFacts,
+    proof_lexical_scopes: Option<Box<ProofLexicalScopes>>,
     named_place_roots: NamedPlaceRootFacts,
     direct_destinations: DirectDestinationFacts,
     members: MemberFacts,
@@ -8174,6 +8183,39 @@ pub(super) struct FunctionCallSites {
 }
 
 impl FunctionCallSites {
+    fn proof_lexical_scope(&self, marker: &str) -> Option<(&ProofLexicalScope, &Self, Vec<SemanticClosureSite>)> {
+        if let Some(scope) = self.proof_lexical_scopes.as_ref().and_then(|rows| rows.get(marker)) {
+            return Some((scope, self, Vec::new()));
+        }
+        for (span, closure) in &self.closure_bodies {
+            if let Some((scope, owner, inner)) = closure.proof_lexical_scope(marker) {
+                let sites = self.structure.blocks.iter().enumerate().flat_map(|(block, region)|
+                    region.items.iter().filter_map(move |item| match item.kind {
+                        BlockItemKind::ClosureConstruction { span: location } if location == *span =>
+                            Some(SemanticClosureSite::LocalFunction { block, item: item.position }),
+                        _ => None,
+                    })).chain(self.occurrences.iter().enumerate().filter_map(move |(occurrence, row)|
+                        (row.span == *span && row.operation == SemanticOperation::ConstructCallable)
+                            .then_some(SemanticClosureSite::Literal { occurrence })));
+                let mut sites = sites;
+                let first = sites.next()?;
+                if sites.next().is_some() { return None; }
+                let mut path = Vec::with_capacity(inner.len() + 1);
+                path.push(first);
+                path.extend(inner);
+                return Some((scope, owner, path));
+            }
+        }
+        None
+    }
+
+    fn clear_proof_lexical_scopes(&mut self) {
+        self.proof_lexical_scopes = None;
+        for closure in self.closure_bodies.values_mut() {
+            closure.clear_proof_lexical_scopes();
+        }
+    }
+
     /// The Prepare traversal registers ordinary calls in monotonically
     /// increasing occurrence order; allocation-length calls have their own
     /// exact table. Both consumers consult the same target.
@@ -8410,23 +8452,90 @@ pub(super) fn resolve_project_with_proof_regions(
     let declarations = CallDeclarationIndex::new(&views);
     let calls = resolve_project_from_index(modules, OccurrenceTypingInputs::Typed(occurrence_typing.into_iter()), &declarations);
     let mut errors = Vec::new();
-    let regions = proofs.iter().zip(regions).map(|(proof, seeds)| {
-        seeds.into_iter().map(|seed| {
-            let mut seed = seed?;
-            match walk_callable_source(
-                &proof.source, seed.span, &seed.signature, &seed.names, &seed.name_spans, &seed.body,
-                &[], &declarations, seed.assignments.as_map(), true, &mut seed.occurrence,
-                &BTreeMap::new(), &BTreeMap::new(), Vec::new(),
-            ) {
-                Ok(calls) => Some(proof::PreparedProofRegion { parameters: seed.parameters, calls }),
-                Err(error) => {
-                    errors.push(proof::diagnostic(&proof.source, seed.span, error.diagnostic().message));
-                    None
+    let regions = proofs.iter().zip(regions).map(|(proof, seeds)|
+        prepare_proof_regions(proof, seeds, &declarations, &mut errors)
+    ).collect();
+    (calls, if errors.is_empty() { Ok(regions) } else { Err(errors) })
+}
+
+fn prepare_proof_regions(
+    proof: &ProofDeclaration, mut seeds: Vec<Option<proof::ProofRegionSeed>>,
+    declarations: &CallDeclarationIndex<'_>, errors: &mut Vec<Diagnostic>,
+) -> Vec<Option<proof::PreparedProofRegion>> {
+    use proof::PreparedProofInput;
+    let mut parent_markers = HashMap::new();
+    for (parent, seed) in seeds.iter().enumerate().filter_map(|(index, seed)| seed.as_ref().map(|seed| (index, seed))) {
+        for (marker, parameter) in seed.names.iter().zip(&seed.parameters) {
+            if let PreparedProofInput::Logical(proof::ProofLogicalBinding::Existential { binder, .. }) = parameter {
+                if seed.occurrence.proof_lexical_scope(marker).is_some() {
+                    assert!(parent_markers.insert(*binder, (parent, marker.clone())).is_none());
                 }
             }
-        }).collect()
-    }).collect();
-    (calls, if errors.is_empty() { Ok(regions) } else { Err(errors) })
+        }
+    }
+    let mut ready = std::collections::VecDeque::new();
+    let mut children = vec![Vec::new(); seeds.len()];
+    for (index, seed) in seeds.iter().enumerate() {
+        let Some(seed) = seed else { continue; };
+        if let Some(binder) = seed.enclosing_proof {
+            let Some((parent, _)) = parent_markers.get(&binder) else {
+                errors.push(proof::diagnostic(&proof.source, seed.span, "proof capture has no typed lexical parent".into()));
+                continue;
+            };
+            children[*parent].push(index);
+        } else {
+            ready.push_back(index);
+        }
+    }
+
+    let mut lowered: Vec<Option<proof::PreparedProofRegion>> =
+        std::iter::repeat_with(|| None).take(seeds.len()).collect();
+    let empty_names = BTreeMap::new();
+    let empty_types = BTreeMap::new();
+    while let Some(index) = ready.pop_front() {
+        let mut seed = seeds[index].take().expect("one lowering for a prepared proof term");
+        let parent = seed.enclosing_proof.and_then(|binder| parent_markers.get(&binder)).map(|(owner, marker)| {
+            let parent = lowered[*owner].as_ref()?;
+            let (scope, parent_calls, path) = parent.calls.proof_lexical_scope(marker)?;
+            Some((*owner, scope, path, parent_calls))
+        });
+        let parent = match parent {
+            Some(Some(parent)) => Some(parent),
+            Some(None) => {
+                errors.push(proof::diagnostic(&proof.source, seed.span, "proof capture has no resolved lexical parent".into()));
+                continue;
+            }
+            None => None,
+        };
+        let (names, types) = parent.as_ref().map_or((&empty_names, &empty_types), |(_, scope, _, _)| (&scope.names, &scope.types));
+        match walk_callable_source(
+            &proof.source, seed.span, &seed.signature, &seed.names, &seed.name_spans, &seed.body,
+            &[], declarations, seed.assignments.as_map(), true, &mut seed.occurrence, names, types, Vec::new(),
+        ) {
+            Ok(calls) => {
+                let captures = parent.map(|(parent_term, scope, closure_path, parent_calls)| {
+                    let sources = calls.semantic_captures().iter().map(|cell| {
+                        let binding = &cell.identity;
+                        if binding.function_span == scope.owner {
+                            parent_calls.structure.binding_slots.get(&(binding.declaration_span, binding.block_span))
+                                .copied().flatten().map(semantic::SemanticStorageFact::Local)
+                        } else {
+                            parent_calls.semantic_captures().iter().position(|outer| outer.identity == *binding)
+                                .map(|slot| semantic::SemanticStorageFact::Capture { slot })
+                        }
+                    }).collect();
+                    proof::PreparedProofCaptures { parent_term, closure_path, sources }
+                });
+                lowered[index] = Some(proof::PreparedProofRegion { parameters: seed.parameters, calls, captures });
+                ready.extend(children[index].iter().copied());
+            }
+            Err(error) => errors.push(proof::diagnostic(&proof.source, seed.span, error.diagnostic().message)),
+        }
+    }
+    for region in lowered.iter_mut().flatten() {
+        region.calls.clear_proof_lexical_scopes();
+    }
+    lowered
 }
 
 fn resolve_project_from_index(
@@ -8510,7 +8619,7 @@ enum WalkMode<'a> {
     StructuralOnly,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct WalkBinding {
     // Stamped at declaration, not lookup: a nested invocation can resolve
     // the caller's lexical binding without changing its identity.
@@ -8570,6 +8679,7 @@ struct StructuralWalker<'a, 'typing> {
     occurrence_typing: &'typing mut PreparationOccurrenceTyping,
     checked_call_signatures: HashMap<OccurrenceOrdinal, CheckedCallSignature>,
     plain_names: PlainNameFacts,
+    proof_lexical_scopes: Option<Box<ProofLexicalScopes>>,
     named_place_roots: NamedPlaceRootFacts,
     direct_destinations: DirectDestinationFacts,
     members: MemberFacts,
@@ -8619,6 +8729,7 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             occurrence_typing,
             checked_call_signatures: HashMap::new(),
             plain_names,
+            proof_lexical_scopes: None,
             named_place_roots,
             members,
             allocation_length_call_targets: HashMap::new(),
@@ -8834,29 +8945,24 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
                 WalkMode::CallableAllocationLength(resolver) => *resolver,
                 _ => unreachable!("plain name facts are owned by a prepared callable"),
             };
-            let identity = if name == "null" {
-                Some(PlainNameIdentity::Null)
-            } else {
-                let module = || resolver.declarations.value_token(resolver.source, name);
-                match names.get(name) {
-                    Some(binding) if !binding.introduced_by_assignment => {
-                        Some(PlainNameIdentity::Lexical(
-                            binding.reference_id(resolver.source, resolver.function_span),
-                        ))
+            if let Some(selected) = self.occurrence_typing.proof_lexical_scope(name) {
+                let scopes = self.proof_lexical_scopes.get_or_insert_with(Default::default);
+                scopes.entry(name.clone()).or_insert_with(|| {
+                    let mut lexical = ProofLexicalScope {
+                        owner: resolver.function_span, names: BTreeMap::new(), types: BTreeMap::new(),
+                    };
+                    for (requested, ty) in selected {
+                        if matches!(resolve_plain_name(resolver, names, requested), Some(PlainNameIdentity::Lexical(_))) {
+                            if let Some(binding) = names.get(requested) {
+                                lexical.names.insert(requested.clone(), *binding);
+                                lexical.types.insert(requested.clone(), ty.clone());
+                            }
+                        }
                     }
-                    binding => match module() {
-                        Some(span) => Some(PlainNameIdentity::ModuleValue(SourceSpan::new(
-                            resolver.source.clone(),
-                            span,
-                        ))),
-                        None => binding.map(|binding| {
-                            PlainNameIdentity::Lexical(
-                                binding.reference_id(resolver.source, resolver.function_span),
-                            )
-                        }),
-                    },
-                }
-            };
+                    lexical
+                });
+            }
+            let identity = resolve_plain_name(resolver, names, name);
             if let Some(identity) = identity {
                 if let PlainNameIdentity::ModuleValue(target) = &identity {
                     if typed_callable {
@@ -9221,6 +9327,21 @@ impl CallableWalk<'_> {
             site: site_index,
         });
         Ok(())
+    }
+}
+
+fn resolve_plain_name(
+    resolver: CallableTargetResolver<'_>, names: &BTreeMap<String, WalkBinding>, name: &str,
+) -> Option<PlainNameIdentity> {
+    if name == "null" { return Some(PlainNameIdentity::Null); }
+    let lexical = |binding: &WalkBinding|
+        PlainNameIdentity::Lexical(binding.reference_id(resolver.source, resolver.function_span));
+    let module = || resolver.declarations.value_token(resolver.source, name);
+    match names.get(name) {
+        Some(binding) if !binding.introduced_by_assignment => Some(lexical(binding)),
+        binding => module().map(|span|
+            PlainNameIdentity::ModuleValue(SourceSpan::new(resolver.source.clone(), span)))
+            .or_else(|| binding.map(lexical)),
     }
 }
 
@@ -10704,6 +10825,13 @@ fn walk_callable_source(
         &resolver.direct_destinations, &resolver.members, &callable.sites,
     );
     if let Some(inventory) = &mut captures {
+        if let Some(scopes) = &resolver.proof_lexical_scopes {
+            for scope in scopes.values() {
+                for binding in scope.names.values() {
+                    inventory.external_use(&identity, &binding.reference_id(source, span), CaptureUse::Forward);
+                }
+            }
+        }
         for child in resolver.closure_bodies.values() {
             if let Some(child) = &child.captures {
                 inventory.forward_child(&identity, child);
@@ -10762,6 +10890,7 @@ fn walk_callable_source(
             })
         }).collect(),
         plain_names: resolver.plain_names,
+        proof_lexical_scopes: resolver.proof_lexical_scopes,
         named_place_roots: resolver.named_place_roots,
         direct_destinations: resolver.direct_destinations,
         members: resolver.members,

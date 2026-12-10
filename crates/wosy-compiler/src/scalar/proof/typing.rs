@@ -24,6 +24,8 @@ struct Scope {
     /// Match-expression pattern slots used only for rewrite occurrence
     /// comparison, not parameters of the prepared execution region.
     lexical_reads: BTreeMap<String, (ByteSpan, usize)>,
+    enclosing_proof: Option<ByteSpan>,
+    lexical_requests: BTreeMap<String, BTreeSet<String>>,
 }
 impl Scope {
     fn insert(&mut self, name: String, ty: ScalarType, parameter: PreparedProofInput) {
@@ -31,6 +33,12 @@ impl Scope {
         self.parameters.insert(name.clone(), parameter);
         self.types.insert(name, ty);
     }
+    fn request_lexical_scopes(&self, inference: &mut ScalarInferenceBuilder<'_>) {
+        for (marker, wanted) in &self.lexical_requests {
+            inference.request_proof_lexical_scope(marker, wanted.iter().cloned());
+        }
+    }
+
     fn extend(&mut self, names: &[String], types: &[ScalarType], positions: impl Fn(usize) -> PreparedProofInput) {
         for (index, (name, ty)) in names.iter().zip(types).enumerate() { self.insert(name.clone(), ty.clone(), positions(index)); }
     }
@@ -355,9 +363,15 @@ fn region_seed(
         ByteSpan::new(key, key)
     }).collect();
     ProofRegionSeed {
+        enclosing_proof: scope.enclosing_proof,
         parameters: scope.parameters.values().cloned().collect(), names,
         name_spans, signature, span, body, occurrence, assignments,
     }
+}
+
+struct DeferredExists {
+    marker: String,
+    node: CstNode,
 }
 
 struct Checker<'p> {
@@ -536,7 +550,8 @@ impl Checker<'_> {
         let mut scope = scope.clone();
         let mut green = GreenNodeBuilder::new();
         let mut special = HashMap::new();
-        self.project_for_typing(cursor, base, &mut scope, entry, &mut green, &mut special);
+        let mut deferred_exists = Vec::new();
+        self.project_for_typing(cursor, base, &mut scope, entry, &mut green, &mut special, &mut deferred_exists, false);
         let projected = CstNode::new_root(green.finish());
         let mut expression = derive_expression(&projected);
         resolve_expression_types_project(&mut expression, self.declarations, self.module, &[]);
@@ -550,6 +565,7 @@ impl Checker<'_> {
         let module = &self.modules[self.module];
         let mut local_diagnostics = Vec::new();
         let mut inferred = ScalarInferenceBuilder::for_validation(&self.owners);
+        scope.request_lexical_scopes(&mut inferred);
         let names: BTreeSet<_> = scope.types.keys().cloned().collect();
         let folded: BTreeMap<_, _> = scope.types.keys()
             .map(|key| (key.to_ascii_lowercase(), (key.clone(), ByteSpan::new(0, 0))))
@@ -565,6 +581,15 @@ impl Checker<'_> {
         shift_diagnostics(&mut local_diagnostics, module.source, base + byte_span(cursor).start);
         self.diagnostics.extend(local_diagnostics);
         let (assignments, checked) = inferred.finish();
+        if can_prepare {
+            for deferred in deferred_exists {
+                let live = checked.proof_lexical_scope(&deferred.marker)
+                    .expect("an ordinary typed proof demand has a lexical receipt");
+                let logical = self.finish_exists(&deferred.node, base, &scope, entry, Some(live));
+                scope.insert(deferred.marker.clone(), ScalarType::Bool, PreparedProofInput::Logical(logical.clone()));
+                special.insert(deferred.marker, logical);
+            }
+        }
         let mut graph = form_for(expression, &checked, &scope, &special, base + byte_span(cursor).start);
         graph.ty = Some(ty.clone());
         let operand = match &graph.form {
@@ -614,6 +639,7 @@ impl Checker<'_> {
         }).collect();
         let mut local = Vec::new();
         let mut inference = ScalarInferenceBuilder::for_validation(&self.owners);
+        scope.request_lexical_scopes(&mut inference);
         for (position, item) in body.items.iter().enumerate() {
             let ScalarBlockItem::Expression(expression) = item else { unreachable!() };
             let result = expression_type_in_module_expected(
@@ -637,49 +663,88 @@ impl Checker<'_> {
     fn project_for_typing(
         &mut self, node: &CstNode, base: u32, scope: &mut Scope, entry: &Scope,
         builder: &mut GreenNodeBuilder<'_>, special: &mut HashMap<String, ProofLogicalBinding>,
+        deferred_exists: &mut Vec<DeferredExists>, has_inner_lexical_scope: bool,
     ) {
-        if let Some((ty, logical)) = self.special_type(node, base, scope, entry) {
-            // These are internal type-only names impossible in authored Wosy.
-            // Keeping length preserves offsets of ordinary neighboring terms.
+        // These private type-only names are impossible in authored Wosy.
+        // Keeping length preserves offsets of ordinary neighboring terms.
+        let marker = |scope: &Scope| {
             let bytes: u32 = node.text_range().len().into();
-            let name = format!("\0{:0width$}", special.len(), width = (bytes as usize).saturating_sub(1));
+            (special.len() + deferred_exists.len()..).map(|id|
+                format!("\0{id:0width$}", width = (bytes as usize).saturating_sub(1))
+            ).find(|name| !scope.types.contains_key(name)).expect("fresh proof marker")
+        };
+        if node.kind() == SyntaxKind::ProofExists && (has_inner_lexical_scope || scope.enclosing_proof.is_some()) {
+            let name = marker(scope);
+            let binder = names(node).next().expect("existential binding");
+            let wanted = node.descendants_with_tokens().filter_map(NodeOrToken::into_token)
+                .filter(|token| token.kind() == SyntaxKind::Identifier && token.text() != binder)
+                .map(|token| token.text().to_owned()).collect::<BTreeSet<_>>();
+            scope.lexical_requests.insert(name.clone(), wanted);
+            scope.types.insert(name.clone(), ScalarType::Bool);
+            deferred_exists.push(DeferredExists { marker: name.clone(), node: node.clone() });
+            builder.token(WosyLanguage::kind_to_raw(SyntaxKind::Identifier), &name);
+            return;
+        }
+        let logical = if node.kind() == SyntaxKind::ProofExists {
+            Some((ScalarType::Bool, self.finish_exists(node, base, scope, entry, None)))
+        } else { self.special_type(node, base, entry) };
+        if let Some((ty, logical)) = logical {
+            let name = marker(scope);
             special.insert(name.clone(), logical.clone());
             scope.insert(name.clone(), ty, PreparedProofInput::Logical(logical));
             builder.token(WosyLanguage::kind_to_raw(SyntaxKind::Identifier), &name);
             return;
         }
+        let has_inner_lexical_scope = has_inner_lexical_scope
+            || matches!(node.kind(), SyntaxKind::Block | SyntaxKind::MatchArm | SyntaxKind::CallableLiteral);
         builder.start_node(WosyLanguage::kind_to_raw(node.kind()));
         for element in node.children_with_tokens() {
             match element {
-                NodeOrToken::Node(child) => self.project_for_typing(&child, base, scope, entry, builder, special),
+                NodeOrToken::Node(child) => self.project_for_typing(
+                    &child, base, scope, entry, builder, special, deferred_exists, has_inner_lexical_scope,
+                ),
                 NodeOrToken::Token(token) => builder.token(WosyLanguage::kind_to_raw(token.kind()), token.text()),
             }
         }
         builder.finish_node();
     }
 
-    fn special_type(
+    fn finish_exists(
         &mut self, node: &CstNode, base: u32, scope: &Scope, entry: &Scope,
-    ) -> Option<(ScalarType, ProofLogicalBinding)> {
-        if node.kind() == SyntaxKind::ProofExists {
-            let name = names(node).next().expect("existential binding");
-            let ty = self.binding_type(&child(node, SyntaxKind::TypeSpec), base);
-            let mut local = scope.clone();
-            let mut local_entry = entry.clone();
-            let binder = shifted(byte_span(node), base);
-            let selected = PreparedProofInput::Existential(binder);
-            local.insert(name.clone(), ty.clone(), selected.clone());
-            local_entry.insert(name.clone(), ty.clone(), selected);
-            let mut expressions: Vec<_> = node.children().filter(|child| child.kind() == SyntaxKind::Expression)
-                .map(|expression| {
-                    self.expression_cursor(&expression, base, &local, &local_entry, Some(&ScalarType::Bool));
-                    self.terms.len() - 1
-                }).collect();
-            let predicate = expressions.pop().expect("existential predicate");
-            return Some((ScalarType::Bool, ProofLogicalBinding::Existential {
-                name, binder, ty, domain: expressions.pop(), predicate,
-            }));
+        live: Option<&BTreeMap<String, ScalarType>>,
+    ) -> ProofLogicalBinding {
+        let name = names(node).next().expect("existential binding");
+        let ty = self.binding_type(&child(node, SyntaxKind::TypeSpec), base);
+        let mut local = scope.clone();
+        let mut local_entry = entry.clone();
+        let binder = shifted(byte_span(node), base);
+        if let Some(live) = live {
+            local.enclosing_proof = Some(binder);
+            // Only the ordinary prepared capture inventory may assign
+            // a lexical slot. The original proof formals do not shadow
+            // an ordinary local of the same authored name.
+            for (position, (name, typed)) in live.iter().enumerate() {
+                local.types.insert(name.clone(), typed.clone());
+                local.parameters.remove(name);
+                local.lexical_reads.insert(name.clone(), (binder, position));
+            }
         }
+        let selected = PreparedProofInput::Existential(binder);
+        local.insert(name.clone(), ty.clone(), selected.clone());
+        // Actual lexical state must never become part of core.old.
+        local_entry.insert(name.clone(), ty.clone(), selected);
+        let mut expressions: Vec<_> = node.children().filter(|child| child.kind() == SyntaxKind::Expression)
+            .map(|expression| {
+                self.expression_cursor(&expression, base, &local, &local_entry, Some(&ScalarType::Bool));
+                self.terms.len() - 1
+            }).collect();
+        let predicate = expressions.pop().expect("existential predicate");
+        ProofLogicalBinding::Existential { name, binder, ty, domain: expressions.pop(), predicate }
+    }
+
+    fn special_type(
+        &mut self, node: &CstNode, base: u32, entry: &Scope,
+    ) -> Option<(ScalarType, ProofLogicalBinding)> {
         if node.kind() == SyntaxKind::Call {
             let callee = child(node, SyntaxKind::QualifiedCall);
             if names(&callee).eq(["core", "old"]) {

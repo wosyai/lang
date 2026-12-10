@@ -18,11 +18,23 @@ pub enum PreparedProofInput {
 pub(in crate::scalar) struct PreparedProofRegion {
     pub(in crate::scalar) parameters: Vec<PreparedProofInput>,
     pub(in crate::scalar) calls: reference::FunctionCallSites,
+    pub(in crate::scalar) captures: Option<PreparedProofCaptures>,
+}
+
+pub(in crate::scalar) struct PreparedProofCaptures {
+    pub(in crate::scalar) parent_term: usize,
+    pub(in crate::scalar) closure_path: Vec<SemanticClosureSite>,
+    // One source slot for each cell in the canonical callable inventory.
+    // An unresolved selection never falls back to its source name.
+    pub(in crate::scalar) sources: Vec<Option<SemanticStorageFact>>,
 }
 
 /// The transient syntax and its occurrence typing travel together until the
 /// single project resolution pass. The expression Vec retains its allocation.
 pub(in crate::scalar) struct ProofRegionSeed {
+    /// Prepared lexical parent of an existential clause. This ties
+    /// captures to one proof demand occurrence, never to a runtime name.
+    pub(in crate::scalar) enclosing_proof: Option<ByteSpan>,
     pub(in crate::scalar) parameters: Vec<PreparedProofInput>,
     pub(in crate::scalar) names: Vec<String>,
     pub(in crate::scalar) name_spans: Vec<ByteSpan>,

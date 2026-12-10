@@ -1,7 +1,7 @@
 // Proofs are analysis-only; a declaration is never an executable item or an initializer.
 mod typing;
 mod region;
-pub(super) use region::{PreparedProofRegion, PreparedProofRegions, ProofRegionSeed, ProofRegionSeeds};
+pub(super) use region::{PreparedProofCaptures, PreparedProofRegion, PreparedProofRegions, ProofRegionSeed, ProofRegionSeeds};
 pub use region::PreparedProofInput;
 mod verify;
 mod domain;
@@ -501,6 +501,32 @@ proof uses_it for echo(input) -> (output) ensures (true) {
         assert_eq!(typed[1].uses.len(), 1);
         assert_eq!(typed[1].uses[0].proof_name, "impossible");
         assert_eq!(prepared.project().modules[0].items.len(), 1);
+    }
+
+    #[test]
+    fn existential_reads_the_actual_ordinary_lexical_slot_in_its_parent_term() {
+        use crate::{SemanticExecutionAddress, SemanticFact, SemanticLocalSlot, SemanticLookup, SemanticPrimitive, SemanticQuery, SemanticStorageFact, SemanticType};
+        let prepared = prepare_text(r#"%%start
+u8(u8) echo = fn(value) { value };
+proof captured for echo(input) -> (out)
+ensures ({ u8 saved = out; exists (u8 i where i == saved) { i == saved } }) {}
+%%end"#).unwrap();
+        let binding = &prepared.typed_proof_bindings()[0];
+        let authored = &prepared.proof_declarations()[0];
+        let root = |ordinal| SemanticExecutionAddress::ProofTerm {
+            module: (&authored.source).into(), proof: authored.name.clone(), ordinal,
+        };
+        let mut semantics = prepared.semantic_queries();
+        let expected = root(binding.plan.as_ref().unwrap().conclusion);
+        let captures = (0..binding.terms.len()).filter_map(|ordinal|
+            match semantics.read(SemanticQuery::Capture { root: root(ordinal), slot: 0 }) {
+                SemanticLookup::Found(SemanticFact::Capture(capture)) => Some(capture.clone()),
+                _ => None,
+            }).collect::<Vec<_>>();
+        assert_eq!(captures.len(), 2);
+        assert!(captures.iter().all(|receipt| receipt.owner == expected
+            && receipt.ty == SemanticType::Primitive(SemanticPrimitive::U8)
+            && matches!(receipt.storage, SemanticStorageFact::Local(SemanticLocalSlot::Item { .. }))));
     }
 
     #[test]

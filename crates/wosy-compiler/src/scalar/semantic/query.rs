@@ -377,6 +377,25 @@ impl<'a> Execution<'a> {
 fn capture_fact(
     prepared: &PreparedScalarProject, root: &SemanticExecutionAddress, slot: usize,
 ) -> SemanticLookup<SemanticCaptureFact> {
+    if let SemanticExecutionAddress::ProofTerm { module, proof, ordinal } = root {
+        return prepared.proof_region(module, proof, *ordinal).bind(|(_, region)| {
+            let Some(parent) = region.captures.as_ref() else { return SemanticLookup::Absent; };
+            let Some(capture) = region.calls.semantic_captures().get(slot) else { return SemanticLookup::Absent; };
+            let Some(Some(storage)) = parent.sources.get(slot) else { return SemanticLookup::Unavailable; };
+            let Some(ty) = prepared.semantic_modules().resolved_type(prepared.project(), &capture.ty)
+                else { return SemanticLookup::Unavailable; };
+            let parent_term = parent.parent_term;
+            let owner = if parent.closure_path.is_empty() {
+                SemanticExecutionAddress::ProofTerm { module: module.clone(), proof: proof.clone(), ordinal: parent_term }
+            } else {
+                SemanticExecutionAddress::Closure {
+                    root: SemanticLexicalRoot::ProofTerm { module: module.clone(), proof: proof.clone(), ordinal: parent_term },
+                    path: parent.closure_path.clone(),
+                }
+            };
+            SemanticLookup::Found(SemanticCaptureFact { owner, storage: storage.clone(), ty })
+        });
+    }
     let SemanticExecutionAddress::Closure { root: outer, path } = root else {
         return SemanticLookup::Absent;
     };
