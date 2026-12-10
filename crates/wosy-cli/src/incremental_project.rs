@@ -24,6 +24,7 @@ pub struct ProjectCommand<'a> {
 pub struct Completed {
     pub result: Published,
     pub preparation_rejected: bool,
+    pub revision: wosy_project::incremental_state::Revision,
     /// Total across retry attempts; re-observation should not mean reparsing.
     pub parsed_files: usize,
     pub reused_files: usize,
@@ -56,6 +57,7 @@ where
             &mut state, &cst, command.worktree, inputs, command.projection, files,
         )?;
         let event = observation.request.wire.event;
+        let revision = observation.request.local.clone();
         parsed_files = parsed_files.saturating_add(observation.parsed);
         reused_files = reused_files.saturating_add(observation.reused);
         let mut daemon = match DaemonClient::connect(command.socket, command.max_payload_bytes).await {
@@ -98,7 +100,7 @@ where
             }
         };
         return Ok(Completed {
-            result, preparation_rejected, parsed_files, reused_files,
+            result, preparation_rejected, revision, parsed_files, reused_files,
             published_tooling_view: cst.publish_view(&mut state, command.worktree, event)?,
         });
     }

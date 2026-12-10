@@ -1,0 +1,128 @@
+//! Install the external builder's binary under its own verified digest.
+//! A late build cannot replace a newer selection, and builder intermediates
+//! are private to that invocation rather than committed artifact contents.
+use crate::{
+    artifact_selection::{self, LocalArtifact, Selection},
+    daemon_client::{copy_partition, DaemonClient},
+    incremental_project::Completed,
+};
+use std::{
+    ffi::OsStr, fs::{self, File, OpenOptions}, io::{self, Read}, path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use wosy_project::incremental_state::ClientState;
+use wosy_protocol::{Identity, Outcome};
+
+pub struct Materialized {
+    pub executable: PathBuf,
+    pub digest: Identity,
+    pub rebuilt: bool,
+}
+
+pub struct BuildOutput<'a> {
+    pub project: &'a Path,
+    pub worktree: &'a str,
+    pub variant: Identity,
+    /// The canonical executable name from the selected build profile.
+    pub executable_name: &'a OsStr,
+    pub transfer_chunk: u32,
+    pub maximum_ir_bytes: u64,
+}
+
+pub async fn materialize(
+    daemon: &mut DaemonClient,
+    selected: BuildOutput<'_>,
+    completed: &Completed,
+    build: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<Materialized> {
+    let mut components = Path::new(selected.executable_name).components();
+    if !matches!(components.next(), Some(Component::Normal(part)) if part == selected.executable_name)
+        || components.next().is_some()
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected one executable filename"));
+    }
+    if completed.preparation_rejected || completed.result.outcome != Outcome::Accepted {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot materialize a rejected Build"));
+    }
+    let mut variants = completed.result.artifacts.iter().filter(|a| a.variant == selected.variant);
+    let artifact = variants.next().ok_or_else(|| io::Error::new(
+        io::ErrorKind::NotFound, "Build did not select this artifact variant"))?;
+    if variants.next().is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Build selected the artifact variant twice"));
+    }
+    let mut state = ClientState::open(selected.project).map_err(io::Error::other)?;
+    let existing = state.artifact_selection(selected.worktree, selected.variant.0)
+        .map_err(io::Error::other)?.map(LocalArtifact::from);
+    let store = selected.project.join(".wosy/artifacts/content");
+    let executable_for = |digest: Identity| {
+        store.join(blake3::Hash::from_bytes(digest.0).to_hex().as_str()).join(selected.executable_name)
+    };
+    if let Some(old) = &existing {
+        let executable = executable_for(old.binary);
+        if let Selection::RetainLocal { binary, .. } = artifact_selection::select(artifact, Some(old), &executable)? {
+            artifact_selection::remember(&mut state, selected.worktree, &completed.revision,
+                completed.result.snapshot, artifact, binary)?;
+            return Ok(Materialized { executable, digest: binary, rebuilt: false });
+        }
+    }
+    fs::create_dir_all(&store)?;
+    let staging = Staging::create(&store)?;
+    let ir_path = staging.0.join("partition.ll");
+    let ir = OpenOptions::new().write(true).create_new(true).open(&ir_path)?;
+    // Use the rooted streaming path for every size. Validate the complete
+    // digest before exposing the path to the external builder.
+    copy_partition(daemon, completed.result.snapshot, artifact.key, artifact.partition,
+        selected.transfer_chunk, selected.maximum_ir_bytes, ir).await?;
+    let output = staging.0.join("output");
+    fs::create_dir(&output)?;
+    build(&ir_path, &output)?;
+    let binary = output.join(selected.executable_name);
+    let digest = digest_file(&binary)?;
+    File::open(&binary)?.sync_all()?;
+    let executable = executable_for(digest);
+    let destination = executable.parent().ok_or_else(|| io::Error::other("artifact path has no destination"))?;
+    fs::create_dir_all(destination)?;
+    match fs::hard_link(&binary, &executable) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if digest_file(&executable)? != digest {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "existing artifact disagrees with its address"));
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    File::open(destination)?.sync_all()?;
+    File::open(&store)?.sync_all()?;
+    artifact_selection::remember(&mut state, selected.worktree, &completed.revision,
+        completed.result.snapshot, artifact, digest)?;
+    Ok(Materialized { executable, digest, rebuilt: true })
+}
+
+fn digest_file(path: &Path) -> io::Result<Identity> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "builder output is not a regular file"));
+    }
+    let mut file = File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 { break; }
+        hash.update(&chunk[..n]);
+    }
+    Ok(Identity(*hash.finalize().as_bytes()))
+}
+
+struct Staging(PathBuf);
+impl Staging {
+    fn create(root: &Path) -> io::Result<Self> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!(".build-{}-{serial}", std::process::id()));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+impl Drop for Staging {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}

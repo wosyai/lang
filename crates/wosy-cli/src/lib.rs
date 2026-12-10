@@ -22,3 +22,6 @@ pub mod comptime_runner;
 
 #[cfg(unix)]
 pub mod incremental_project;
+
+#[cfg(unix)]
+pub mod artifact_materialization;
