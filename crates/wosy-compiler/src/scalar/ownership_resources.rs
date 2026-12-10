@@ -355,6 +355,16 @@ pub(super) enum EffectCount {
 }
 
 impl EffectCount {
+    const ALL: [Self; 3] = [Self::None, Self::Once, Self::Multiple];
+
+    fn bit(self) -> u8 {
+        match self {
+            Self::None => 1,
+            Self::Once => 2,
+            Self::Multiple => 4,
+        }
+    }
+
     pub(super) fn then(self, next: Self) -> Self {
         match (self, next) {
             (Self::None, count) | (count, Self::None) => count,
@@ -373,8 +383,8 @@ impl Topology {
         effects: &BTreeMap<usize, BTreeSet<EffectCount>>,
         exits: &[Point],
     ) -> BTreeMap<Point, BTreeSet<EffectCount>> {
-        let mut reached = vec![BTreeSet::new(); self.offsets.len() - 1];
-        reached[self.entry.0].insert(EffectCount::None);
+        let mut reached = vec![0u8; self.offsets.len() - 1];
+        reached[self.entry.0] = EffectCount::None.bit();
         let mut queue = VecDeque::from([(self.entry, EffectCount::None)]);
         while let Some((point, previous)) = queue.pop_front() {
             for &edge in self.outgoing(point) {
@@ -384,13 +394,19 @@ impl Topology {
                     .chain(selected.is_none().then_some(EffectCount::None))
                 {
                     let count = previous.then(effect);
-                    if reached[receiver.0].insert(count) {
+                    let previous = &mut reached[receiver.0];
+                    let bit = count.bit();
+                    if *previous & bit == 0 {
+                        *previous |= bit;
                         queue.push_back((receiver, count));
                     }
                 }
             }
         }
-        exits.iter().map(|&point| (point, reached[point.0].clone())).collect()
+        exits.iter().map(|&point| {
+            let states = EffectCount::ALL.into_iter().filter(|state| reached[point.0] & state.bit() != 0).collect();
+            (point, states)
+        }).collect()
     }
 }
 
