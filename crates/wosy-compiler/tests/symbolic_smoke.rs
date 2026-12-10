@@ -1898,7 +1898,7 @@ fn an_interior_rebound_view_keeps_its_constant_factory_and_rebased_override() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "constant-interior-report.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
         struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
-        u8(u64) factory = fn(_index) { 7 };
+        u8(u64) factory = fn(_) { 7 };
         generic T;
         T(*?u8) load_array = fn(raw) { unsafe { core.load<T>(core.pointer_cast<*?T>(raw)) } };
         unit(u64) report = fn(count) {
