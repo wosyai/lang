@@ -205,6 +205,34 @@ impl CommandPlan {
         Ok(ConfiguredParameter { value, dependency })
     }
 
+    /// Convert one exact client observation to graph facts. The client
+    /// does not choose the binding, rules, or namespace of those facts.
+    /// Project-specific files and evaluator mounts remain client-owned.
+    pub fn admit_comptime_watches(
+        &self, anchor: &crate::comptime::FragmentAnchor,
+        reported: &wosy_protocol::ComptimeDeclaration,
+        observed: &wosy_project::comptime_watch::WatchObservation,
+    ) -> Result<crate::comptime::WatchEvidence, Error> {
+        let current = anchor.authored();
+        let binding = (current.package.0 != self.selection.local_package)
+            .then_some(current.source.package.as_str());
+        if (reported.package, reported.identifier.as_str(), reported.dependency_binding.as_deref())
+            != (current.package, current.identifier.as_str(), binding)
+            || !self.selection.comptime_package_matches(current.package.0, binding)
+        {
+            return Err(Error::Invalid("reported comptime watches belong to another admitted declaration"));
+        }
+        let selected = self.selection.comptime_watches(binding, &current.identifier).map_err(|message| {
+            match self.selection.comptime_manifest_is_current() {
+                Ok(false) => Error::ObservationChanged,
+                Ok(true) => std::io::Error::other(message).into(),
+                Err(error) => std::io::Error::other(error).into(),
+            }
+        })?;
+        crate::comptime::watch_evidence(anchor, Identity(self.selection.local_package),
+            binding, selected.rules(), observed)
+    }
+
     /// Reconcile the real semantic type observations with the package-local
     /// comptime declarations in the exact same selected CST. Span equality
     /// binds the current read only; it never authenticates later revisions.
