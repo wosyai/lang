@@ -1,14 +1,16 @@
 //! Root selection for Check. This is not an alternate typechecker or a
 //! Build validation. Incomplete working partitions are not checker verdicts.
 
+use super::evaluate::{TargetCompletion, TargetFinalPolicy};
 use super::{AuthoredCheckOutput, AuthoredOutputError, ContractFailure, EvaluationIds,
     ClosedReturn, ExecutionPartition, PreparedExecution, RegionInputs};
 use super::super::{
     SemanticBodyId, SemanticClosureSite, SemanticExecutionAddress, SemanticFlowPoint, SemanticInvocationTarget,
     SemanticNode, SemanticOperation, SemanticStorageFact, SemanticSymbolKind,
-    SemanticLookup, SemanticModuleId, SemanticSymbolId, SemanticTemplateId, SemanticType,
+    SemanticInstanceId, SemanticLookup, SemanticModuleId, SemanticSymbolId, SemanticTemplateId, SemanticType,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootCoverage {
@@ -39,8 +41,28 @@ pub struct RootContext {
     pub execution: SemanticLookup<ExecutionPartition>,
 }
 
+/// Artifact execution and its effective selected std policy. Kept
+/// crate-local: the product adapter authenticates source/profile and
+/// obtains these concrete callables from that same Prepare.
+#[derive(Clone, Copy)]
+pub(crate) enum TargetMainSelection<'a> {
+    BaseProcedure { final_policy: Option<TargetFinalPolicy<'a>> },
+    Lowered { entry: &'a SemanticInstanceId, final_policy: Option<TargetFinalPolicy<'a>> },
+}
+
+pub struct TargetMainFlow {
+    pub artifact: Arc<str>,
+    pub entry: Vec<RootContext>,
+    pub completion: Vec<RootContext>,
+    pub final_policy_present: bool,
+}
+
 pub struct CheckRoots {
+    /// The actual source-ordered initialization partition. Public
+    /// authored-contract inspection can run it without a target policy.
     pub main: SemanticLookup<ExecutionPartition>,
+    /// Real target continuation stages, when selected for product Check.
+    pub target_main: Option<TargetMainFlow>,
     pub additional: Vec<AdditionalRoot>,
     pub additional_bindings: Vec<AdditionalBindingRoot>,
     /// Named callables in the loaded package whose template inventory is
@@ -85,6 +107,32 @@ pub struct CheckRun {
 }
 
 impl CheckRoots {
+    fn target_contexts(&self) -> impl Iterator<Item = &RootContext> {
+        self.target_main.iter().flat_map(|flow| flow.entry.iter().chain(&flow.completion))
+    }
+
+    fn main_partitions(&self) -> impl Iterator<Item = &ExecutionPartition> {
+        let startup = match &self.main { SemanticLookup::Found(run) => Some(run), _ => None };
+        startup.into_iter().chain(self.target_contexts().filter_map(|context| match &context.execution {
+            SemanticLookup::Found(run) => Some(run), _ => None,
+        }))
+    }
+
+    fn main_group_contains(&self, execution: &ExecutionPartition) -> bool {
+        self.main_partitions().any(|candidate| std::ptr::eq(candidate, execution))
+    }
+
+    fn search_siblings<'a>(&'a self, execution: &'a ExecutionPartition)
+        -> impl Iterator<Item = &'a ExecutionPartition> + 'a
+    {
+        let in_main = self.main_group_contains(execution);
+        self.main_partitions().filter(move |root| in_main || execution.same_structural_root(root))
+            .chain(self.root_contexts().filter_map(move |context| match &context.execution {
+                SemanticLookup::Found(run) if execution.same_structural_root(run) => Some(run),
+                _ => None,
+            }))
+    }
+
     fn root_contexts(&self) -> impl Iterator<Item = &RootContext> {
         self.additional.iter().flat_map(|work| &work.contexts)
             .chain(self.additional_bindings.iter().flat_map(|work| &work.contexts))
@@ -94,22 +142,23 @@ impl CheckRoots {
         self.missing_templates.is_empty()
             && !self.violations().any(|row| uses_unexpanded_summary(row))
             && matches!(&self.main, SemanticLookup::Found(main) if main.pending.is_empty() && !main.is_proof_conditioned())
-            && self.root_contexts().all(|context|
+            && self.target_contexts().chain(self.root_contexts()).all(|context|
                 matches!(&context.execution, SemanticLookup::Found(run) if run.pending.is_empty() && !run.is_proof_conditioned()))
+            && self.target_main.iter().all(|flow| flow.final_policy_present
+                && flow.completion.iter().all(|context|
+                    matches!(&context.execution, SemanticLookup::Found(run) if run.target_policy_is_closed())))
     }
 
     fn belongs_to(&self, prepared: &super::super::PreparedScalarProject) -> bool {
         matches!(&self.main, SemanticLookup::Found(main) if main.matches_prepared(prepared))
-            && self.root_contexts().all(|context|
+            && self.target_contexts().chain(self.root_contexts()).all(|context|
                 matches!(&context.execution, SemanticLookup::Found(run) if run.matches_prepared(prepared)))
     }
 
     fn partitions(&self) -> impl Iterator<Item = &ExecutionPartition> {
-        let main = match &self.main { SemanticLookup::Found(run) => Some(run), _ => None };
-        let additional = self.root_contexts().filter_map(|context| match &context.execution {
+        self.main_partitions().chain(self.root_contexts().filter_map(|context| match &context.execution {
             SemanticLookup::Found(run) => Some(run), _ => None,
-        });
-        main.into_iter().chain(additional)
+        }))
     }
 
     fn violations(&self) -> impl Iterator<Item = &ContractFailure> {
@@ -149,7 +198,7 @@ impl CheckRoots {
             .find_map(|execution| execution.contract_failures.iter().find(|witness|
             !uses_unexpanded_summary(witness)
                 && structural_counts(witness).is_some()
-                && !self.partitions().filter(|other| execution.same_structural_root(other)).any(|sibling|
+                && !self.search_siblings(execution).any(|sibling|
                     sibling.pending.iter().any(|open| open.trace.could_extend_to(&witness.trace))))
             .map(|witness| (execution, witness)))
     }
@@ -186,8 +235,21 @@ impl PreparedExecution<'_> {
     pub(crate) fn run_check(
         &mut self, root: &SemanticModuleId, coverage: RootCoverage, resolver: &mut dyn RegionInputs,
     ) -> Result<SemanticLookup<CheckRun>, AuthoredOutputError> {
-        self.use_check_policy_scope();
-        let roots = match self.check_roots(root, coverage, resolver) {
+        self.run_check_with_target(root, coverage, None, resolver)
+    }
+
+    pub(crate) fn run_selected_check(
+        &mut self, root: &SemanticModuleId, coverage: RootCoverage, artifact: &str, selection: TargetMainSelection<'_>,
+        resolver: &mut dyn RegionInputs,
+    ) -> Result<SemanticLookup<CheckRun>, AuthoredOutputError> {
+        self.run_check_with_target(root, coverage, Some((artifact, selection)), resolver)
+    }
+
+    fn run_check_with_target(
+        &mut self, root: &SemanticModuleId, coverage: RootCoverage, selection: Option<(&str, TargetMainSelection<'_>)>,
+        resolver: &mut dyn RegionInputs,
+    ) -> Result<SemanticLookup<CheckRun>, AuthoredOutputError> {
+        let roots = match self.check_roots_with_target(root, coverage, selection, resolver) {
             SemanticLookup::Found(roots) => roots,
             SemanticLookup::Absent => return Ok(SemanticLookup::Absent),
             SemanticLookup::Unavailable => return Ok(SemanticLookup::Unavailable),
@@ -254,7 +316,7 @@ impl PreparedExecution<'_> {
         -> Result<AuthoredCheckOutput, AuthoredOutputError>
     {
         let counts = structural_counts(first).ok_or(AuthoredOutputError::StateNotRefined)?;
-        let same = roots.partitions().filter(|other| execution.same_structural_root(other))
+        let same = roots.search_siblings(execution)
             .flat_map(|other| &other.contract_failures).filter(|other|
             other.root == first.root && other.occurrence == first.occurrence && other.kind == first.kind
             && other.trace.same_structure(&first.trace));
@@ -291,10 +353,52 @@ impl PreparedExecution<'_> {
     pub fn check_roots(
         &mut self, root: &SemanticModuleId, coverage: RootCoverage, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<CheckRoots> {
+        self.check_roots_with_target(root, coverage, None, resolver)
+    }
+
+    fn check_roots_with_target(
+        &mut self, root: &SemanticModuleId, coverage: RootCoverage, selection: Option<(&str, TargetMainSelection<'_>)>,
+        resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<CheckRoots> {
         self.use_check_policy_scope();
         let mut ids = EvaluationIds::default();
+        if let Some((artifact, _)) = selection { resolver.set_target_artifact_scope(Some(artifact)); }
         let main = self.partition_target_with_ids(root, &mut ids, resolver);
-        let mut result = CheckRoots { main, additional: Vec::new(), additional_bindings: Vec::new(), missing_templates: Vec::new() };
+        let target_main = selection.map(|(artifact, selection)| {
+            let final_policy_present = match selection {
+                TargetMainSelection::BaseProcedure { final_policy }
+                | TargetMainSelection::Lowered { final_policy, .. } => final_policy.is_some(),
+            };
+            let mut flow = TargetMainFlow { artifact: Arc::from(artifact), entry: Vec::new(),
+                completion: Vec::new(), final_policy_present };
+            let SemanticLookup::Found(startup) = &main else { return flow; };
+            match selection {
+                TargetMainSelection::BaseProcedure { final_policy } => {
+                    let Some(policy) = final_policy else { return flow; };
+                    let phase = TargetCompletion::Base { module: root, policy };
+                    for row in 0..startup.returns.len() {
+                        let execution = self.partition_target_completion(startup, row, phase, &mut ids, resolver);
+                        flow.completion.push(RootContext { startup_outcome: Some(row), execution });
+                    }
+                }
+                TargetMainSelection::Lowered { entry, final_policy } => {
+                    for row in 0..startup.returns.len() {
+                        let execution = self.partition_lowered_target_entry(startup, row, root, entry, &mut ids, resolver);
+                        if let (SemanticLookup::Found(parent), Some(policy)) = (&execution, final_policy) {
+                            let phase = TargetCompletion::Lowered { entry, policy };
+                            for output in 0..parent.returns.len() {
+                                let execution = self.partition_target_completion(parent, output, phase, &mut ids, resolver);
+                                flow.completion.push(RootContext { startup_outcome: Some(row), execution });
+                            }
+                        }
+                        flow.entry.push(RootContext { startup_outcome: Some(row), execution });
+                    }
+                }
+            }
+            flow
+        });
+        if selection.is_some() { resolver.set_target_artifact_scope(None); }
+        let mut result = CheckRoots { main, target_main, additional: Vec::new(), additional_bindings: Vec::new(), missing_templates: Vec::new() };
         if coverage == RootCoverage::MainFlowOnly { return SemanticLookup::Found(result); }
 
         // A call hidden behind unfinished main-flow work can make a
@@ -311,9 +415,17 @@ impl PreparedExecution<'_> {
         };
         let bindings: BTreeMap<_, _> = bindings.into_iter().collect();
         let main = match &result.main { SemanticLookup::Found(main) => Some(main), _ => None };
-        let mut used = main.into_iter().flat_map(ExecutionPartition::used_templates)
+        if result.target_contexts().any(|context| !matches!(&context.execution,
+            SemanticLookup::Found(run) if run.pending.is_empty())) {
+            return SemanticLookup::Found(result);
+        }
+        let mut used = result.main_partitions().flat_map(ExecutionPartition::used_templates)
+            .chain(result.target_contexts().filter_map(|context| match &context.execution {
+                SemanticLookup::Found(run) => Some(&run.root_call.as_ref()?.activation.target.nominal()?.template),
+                _ => None,
+            }))
             .cloned().collect::<BTreeSet<_>>();
-        let mut used_bindings = main.into_iter().flat_map(ExecutionPartition::used_callable_bindings)
+        let mut used_bindings = result.main_partitions().flat_map(ExecutionPartition::used_callable_bindings)
             .cloned().collect::<BTreeSet<_>>();
         let startup = main.map_or(&[][..], |run| run.returns.as_slice());
         let mut candidates = bindings.keys().filter(|symbol| !used_bindings.contains(*symbol)).cloned()
@@ -520,5 +632,105 @@ mod tests {
             ("recursive", BTreeSet::from(["outer", "helper"])),
         ]);
         assert_eq!(component_source_order(&graph), ["outer", "recursive", "helper"]);
+    }
+}
+
+#[cfg(test)]
+mod selected_target_tests {
+    use super::*;
+    use crate::{derive_scalar_declarations_from_cst, parse_source, prepare_scalar_project,
+        ScalarPreparationInputs, ScalarTargetLayout};
+    use super::super::{evaluate::NoDemands, TraceStep};
+    use wosy_syntax::SourceIdentity;
+
+    #[test]
+    fn target_policies_receive_only_the_return_of_their_selected_prepared_producer() {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "target.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            u8 status_seed = 19;
+            unit(unit) base_policy = fn(_) {
+                core.require(status_seed == 20, {.stdout = ""; .stderr = "base completion"; .code = 1; .files = [];});
+            };
+            unit(unit) dead_policy = fn(_) {
+                if (status_seed == 20) {
+                    core.require(true, {.stdout = ""; .stderr = "must be reached"; .code = 1; .files = [];});
+                };
+            };
+            unit(unit) live_policy = fn(_) {
+                core.require(status_seed == 19, {.stdout = ""; .stderr = "must be reached"; .code = 1; .files = [];});
+            };
+            bool() lowered_main = fn { status_seed == 20 };
+            unit(bool) lowered_policy = fn(outcome) {
+                core.require(outcome, {.stdout = ""; .stderr = "lowered completion"; .code = 1; .files = [];});
+            };
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let module = SemanticModuleId::from(&source);
+        let select = |name: &str| {
+            let id = SemanticBodyId { module: module.clone(), name: name.into() };
+            let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed {name}"); };
+            body.template_id().unwrap().instance(vec![]).unwrap()
+        };
+        let base_policy = select("base_policy");
+        let lowered_entry = select("lowered_main");
+        let lowered_policy = select("lowered_policy");
+        let mut observation = PreparedExecution::new(&prepared);
+        let mut selected_policy = |instance: &SemanticInstanceId| {
+            let root = SemanticExecutionAddress::Callable(instance.template.clone());
+            let SemanticLookup::Found(graph) = observation.flow(&root) else { panic!("policy graph"); };
+            graph.edges.iter().find_map(|edge| match edge.from {
+                SemanticFlowPoint::AnalysisGate { occurrence, .. } => Some(occurrence), _ => None,
+            }).expect("final typed require occurrence")
+        };
+        let base_require = selected_policy(&base_policy);
+        let lowered_require = selected_policy(&lowered_policy);
+        let cases = [
+            (TargetMainSelection::BaseProcedure { final_policy: Some(TargetFinalPolicy {
+                instance: &base_policy, require_ordinal: base_require,
+            }) }, false, "base completion"),
+            (TargetMainSelection::Lowered { entry: &lowered_entry, final_policy: Some(TargetFinalPolicy {
+                instance: &lowered_policy, require_ordinal: lowered_require,
+            }) }, true, "lowered completion"),
+        ];
+        for (selection, lowered, message) in cases {
+            let mut interpreter = PreparedExecution::new(&prepared);
+            let SemanticLookup::Found(result) = interpreter.run_selected_check(
+                &module, RootCoverage::MainFlowOnly, "Fixture", selection, &mut NoDemands,
+            ).expect("authored Check output") else { panic!("selected target"); };
+            let flow = result.roots.target_main.expect("authenticated target flow");
+            assert_eq!(!flow.entry.is_empty(), lowered);
+            assert_eq!(&*flow.artifact, "Fixture");
+            let [final_path] = flow.completion.as_slice() else { panic!("one real completion"); };
+            let SemanticLookup::Found(final_execution) = &final_path.execution else { panic!("policy ABI"); };
+            let [violation] = final_execution.contract_failures.as_slice() else { panic!("policy obligation"); };
+            assert!(violation.trace.newest_first().any(|step| matches!(step, TraceStep::TargetCompletion { .. })));
+            assert_eq!(violation.trace.newest_first().any(|step| matches!(step, TraceStep::TargetEntry { .. })), lowered);
+            let Some(CheckVerdict::Failure(CheckFailure::Authored(output))) = result.verdict
+                else { panic!("selected stage publishes its authored failure"); };
+            assert_eq!(output.stderr, message);
+        }
+
+        let dead = select("dead_policy");
+        let live = select("live_policy");
+        let dead_ordinal = selected_policy(&dead);
+        let live_ordinal = selected_policy(&live);
+        for (final_policy, closed) in [
+            (None, false),
+            (Some(TargetFinalPolicy { instance: &dead, require_ordinal: dead_ordinal }), false),
+            (Some(TargetFinalPolicy { instance: &live, require_ordinal: live_ordinal }), true),
+        ] {
+            let mut interpreter = PreparedExecution::new(&prepared);
+            let SemanticLookup::Found(result) = interpreter.run_selected_check(
+                &module, RootCoverage::MainFlowOnly, "Fixture",
+                TargetMainSelection::BaseProcedure { final_policy }, &mut NoDemands,
+            ).expect("compiled target output") else { panic!("target"); };
+            assert_eq!(result.roots.is_closed(), closed);
+            if closed { assert_eq!(result.verdict, Some(CheckVerdict::Success)); }
+            else { assert!(result.verdict.is_none()); }
+        }
     }
 }

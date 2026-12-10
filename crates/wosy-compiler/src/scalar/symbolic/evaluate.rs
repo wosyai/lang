@@ -875,6 +875,11 @@ pub trait RegionInputs {
 
     /// The actual selected artifact's logical name. A project-only Check
     /// without a named variant must not fabricate a current artifact.
+    /// Reception of the host-selected logical name for the actual main
+    /// corridor, cleared before any arbitrary package root. This does not
+    /// assign an artifact to unrelated observations or resolve a source.
+    fn set_target_artifact_scope(&mut self, _: Option<&str>) {}
+
     fn current_artifact(&mut self, _: PreparedSourceSite<'_>) -> Option<Arc<str>> { None }
 
     fn wants_operand_observation(&self, _: &Root, _: usize) -> bool { false }
@@ -1188,6 +1193,20 @@ struct ImplicitCall {
     resume_at: Option<Point>,
 }
 
+/// Selectors are installed only through the authentic prepared target
+/// plan. This edge does not resolve anything by a surface identifier.
+#[derive(Clone, Copy)]
+pub(crate) struct TargetFinalPolicy<'a> {
+    pub instance: &'a SemanticInstanceId,
+    pub require_ordinal: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TargetCompletion<'a> {
+    Base { module: &'a SemanticModuleId, policy: TargetFinalPolicy<'a> },
+    Lowered { entry: &'a SemanticInstanceId, policy: TargetFinalPolicy<'a> },
+}
+
 pub struct ClosedReturn {
     pub path: PathCondition,
     pub trace: PathTrace,
@@ -1296,7 +1315,8 @@ pub struct ExecutionPartition {
     pub deferred_cycles: Vec<DeferredCycle>,
     pub conditional_returns: Vec<ConditionedReturn>,
     pub observation_effects: Vec<ObservationEffect>,
-    proof_conditioned: bool,
+    purpose: EvalPurpose,
+    selected_target_requirement: Option<usize>,
     /// Terminal runtime effects have no hypothetical continuation. They
     /// remain distinct from a proof failure or unresolved recursion.
     pub terminal_paths: Vec<(PathCondition, PathTrace)>,
@@ -1429,7 +1449,20 @@ impl ExecutionPartition {
         Arc::ptr_eq(&self.prepared, prepared.live_snapshot_token())
     }
 
-    pub fn is_proof_conditioned(&self) -> bool { self.proof_conditioned }
+    pub fn is_proof_conditioned(&self) -> bool { self.purpose == EvalPurpose::ProofConditioned }
+
+    pub(super) fn target_policy_is_closed(&self) -> bool {
+        let Some(require) = self.selected_target_requirement else { return false; };
+        if !self.pending.is_empty() || !self.terminal_paths.is_empty() || !self.narrow_discards.is_empty() {
+            return false;
+        }
+        self.returns.iter().all(|row| row.trace.newest_first()
+            .take_while(|step| !matches!(step, TraceStep::TargetCompletion { .. }))
+            .any(|step| matches!(step, TraceStep::TargetRequirementSatisfied { root, occurrence }
+                if root == &self.entry_root && *occurrence == require)))
+            && (!self.returns.is_empty() || self.contract_failures.iter().any(|failure|
+                failure.root == self.entry_root && failure.occurrence == require && failure.kind == Contract::Require))
+    }
 
     pub fn root_return(&self, index: usize) -> Option<ReturningState<Value>> {
         let root = self.root_call.as_ref()?;
@@ -1473,6 +1506,82 @@ impl PreparedExecution<'_> {
     ) -> SemanticLookup<ExecutionPartition> {
         self.evaluate(&Root::ModuleInitialization(module.clone()), PathCondition::default(),
             Arc::from([]), ids, Memory::default(), PlaceObservations::default(), resolver)
+    }
+
+    /// Enter a real lowered ordinary body after the selected artifact's
+    /// startup. Runtime transitions that never returned produce no row.
+    pub(super) fn partition_lowered_target_entry(
+        &mut self, startup: &ExecutionPartition, row: usize, module: &SemanticModuleId,
+        target: &SemanticInstanceId, ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
+        if startup.purpose != EvalPurpose::Check || !startup.matches_prepared(self.prepared)
+            || startup.entry_root != Root::ModuleInitialization(module.clone())
+        {
+            return SemanticLookup::Unavailable;
+        }
+        let Some(returned) = startup.returns.get(row).filter(|row| row.outputs.is_empty()) else {
+            return SemanticLookup::Unavailable;
+        };
+        let root = Root::Callable(target.template.clone());
+        if !concrete_root_parameters(&root, Some(target)).is_some_and(|outputs| outputs.is_empty()) {
+            return SemanticLookup::Unavailable;
+        }
+        let mut trace = returned.trace.clone();
+        trace.push(TraceStep::TargetEntry { startup: module.clone(), target: target.clone() });
+        self.evaluate_core_from_trace(EvalPurpose::Check, &root, returned.path.clone(), Arc::from([]),
+            ids, returned.memory.clone(), returned.observations.clone(), resolver,
+            Some(target), None, Arc::from([]), None, trace, None)
+    }
+
+    /// Continue only from an actual returning row of the selected target
+    /// in the same live Check run. Startup and completion policy remain
+    /// separate execution roots, joined by their own typed trace edge.
+    pub(super) fn partition_target_completion(
+        &mut self, producer: &ExecutionPartition, row: usize, stage: TargetCompletion<'_>,
+        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
+        if producer.purpose != EvalPurpose::Check || !producer.matches_prepared(self.prepared) {
+            return SemanticLookup::Unavailable;
+        }
+        let Some(returned) = producer.returns.get(row) else { return SemanticLookup::Unavailable; };
+        let (policy, arguments) = match stage {
+            TargetCompletion::Base { module, policy }
+                if producer.entry_root == Root::ModuleInitialization(module.clone()) && returned.outputs.is_empty() =>
+                (policy, vec![Value::Unit]),
+            TargetCompletion::Lowered { entry, policy }
+                if producer.entry_root == Root::Callable(entry.template.clone())
+                    && producer.root_call.as_ref().and_then(|root| root.activation.target.nominal()) == Some(entry) =>
+                (policy, returned.outputs.clone()),
+            _ => return SemanticLookup::Unavailable,
+        };
+        let target = policy.instance;
+        let root = Root::Callable(target.template.clone());
+        if !matches!(self.invocation(&root, policy.require_ordinal),
+            SemanticLookup::Found(invocation) if invocation.target == SemanticInvocationTarget::Core(CoreOperationId::Require))
+        {
+            return SemanticLookup::Unavailable;
+        }
+        let Some(parameters) = concrete_root_parameters(&root, Some(target)) else {
+            return SemanticLookup::Unavailable;
+        };
+        let returned_types = match stage {
+            TargetCompletion::Base { .. } => vec![SemanticType::Primitive(SemanticPrimitive::Unit)],
+            TargetCompletion::Lowered { entry, .. } => match entry.template.signature.substitute_arguments(&entry.type_arguments) {
+                Some(SemanticType::Callable { outputs, .. }) => outputs,
+                _ => return SemanticLookup::Unavailable,
+            },
+        };
+        let completes = matches!(target.template.signature.substitute_arguments(&target.type_arguments),
+            Some(SemanticType::Callable { outputs, .. })
+                if outputs.as_slice() == [SemanticType::Primitive(SemanticPrimitive::Unit)]);
+        if !completes || parameters != returned_types || arguments.len() != parameters.len() {
+            return SemanticLookup::Unavailable;
+        }
+        let mut trace = returned.trace.clone();
+        trace.push(TraceStep::TargetCompletion { producer: producer.entry_root.clone(), policy: target.clone() });
+        self.evaluate_core_from_trace(EvalPurpose::Check, &root, returned.path.clone(),
+            ready_inputs(&arguments), ids, returned.memory.clone(), returned.observations.clone(), resolver,
+            Some(target), None, Arc::from([]), None, trace, Some(policy.require_ordinal))
     }
 
     /// Start an unused ordinary callable with typed arbitrary inputs. Types
@@ -2032,7 +2141,22 @@ impl PreparedExecution<'_> {
         explicit_instance: Option<&SemanticInstanceId>,
         binding_entry: Option<(ActivationTarget, SemanticSymbolId)>,
         root_captures: Arc<[CapturedCell]>,
+        runtime_probe: Option<RuntimeProbe<'_>>,
+    ) -> SemanticLookup<ExecutionPartition> {
+        self.evaluate_core_from_trace(purpose, root, path, arguments, ids, memory, observations,
+            resolver, explicit_instance, binding_entry, root_captures, runtime_probe, PathTrace::default(), None)
+    }
+
+    fn evaluate_core_from_trace(
+        &mut self, purpose: EvalPurpose, root: &Root, path: PathCondition,
+        arguments: Arc<[RegionInput]>, ids: &mut EvaluationIds, memory: Memory<Value>,
+        observations: PlaceObservations, resolver: &mut dyn RegionInputs,
+        explicit_instance: Option<&SemanticInstanceId>,
+        binding_entry: Option<(ActivationTarget, SemanticSymbolId)>,
+        root_captures: Arc<[CapturedCell]>,
         mut runtime_probe: Option<RuntimeProbe<'_>>,
+        trace: PathTrace,
+        selected_target_requirement: Option<usize>,
     ) -> SemanticLookup<ExecutionPartition> {
         if purpose == EvalPurpose::RuntimeObservation && self.is_check_policy_scope() {
             return SemanticLookup::Unavailable;
@@ -2083,7 +2207,7 @@ impl PreparedExecution<'_> {
             path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays,
             initialized, evidence: observations.evidence, operand_receipts: observations.operand_receipts,
             layout_scope: observations.layout_scope, snapshot_verified: immutable_entry.clone(),
-            trace: PathTrace::default(),
+            trace,
         }));
         let mut result = ExecutionPartition {
             entry_root: root.clone(),
@@ -2092,7 +2216,7 @@ impl PreparedExecution<'_> {
             declared_artifacts: BTreeMap::new(),
             narrow_discards: Vec::new(), deferred_cycles: Vec::new(), conditional_returns: Vec::new(),
             observation_effects: Vec::new(),
-            proof_conditioned: purpose == EvalPurpose::ProofConditioned,
+            purpose, selected_target_requirement,
             terminal_paths: Vec::new(), pending: Vec::new(),
             prepared: self.prepared.live_snapshot_token().clone(),
         };
@@ -2811,9 +2935,15 @@ impl PreparedExecution<'_> {
                     if kind == Contract::Narrow && !survivors.is_empty() {
                         narrowed_through.insert(scope.clone());
                     }
+                    let reached_target_requirement = kind == Contract::Require
+                        && selected_target_requirement == Some(occurrence)
+                        && state.frames.len() == 1 && root == &result.entry_root;
                     for path in survivors {
                         let mut next = state.clone();
                         next.path = path;
+                        if reached_target_requirement {
+                            next.trace.push(TraceStep::TargetRequirementSatisfied { root: root.clone(), occurrence });
+                        }
                         next.memory = entry.memory.clone();
                         next.modules = entry.modules.clone();
                         next.initialized = entry.initialized.clone();

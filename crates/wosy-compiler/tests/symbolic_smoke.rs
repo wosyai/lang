@@ -267,7 +267,7 @@ fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
     let (path, extent) = ty.constrain_input(&PathCondition::default(), Variable(0)).unwrap();
     let main = execution.partition_callable_with_inputs(&root, path,
         Arc::from([RegionInput::Ready(Value::Integer(extent))]), &mut FactoryGate);
-    let roots = CheckRoots { main, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
+    let roots = CheckRoots { main, target_main: None, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
     let Some(ClosedContracts::FirstViolation(witness)) = execution.finish_closed_contracts(&roots).unwrap()
         else { panic!("one selected structural call count"); };
     let AuthoredFileContent::State(state) = &witness.files[0].content else { panic!("typed witness"); };
@@ -279,7 +279,7 @@ fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
     let huge = 1_000_000_000_000_000_u64;
     let main = execution.partition_callable_with_inputs(&array_reporter.template_id().unwrap().clone().into(),
         PathCondition::default(), Arc::from([RegionInput::Ready(Value::Integer(Term::constant(huge)))]), &mut FactoryGate);
-    let roots = CheckRoots { main, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
+    let roots = CheckRoots { main, target_main: None, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
     let Some(ClosedContracts::FirstViolation(witness)) = execution.finish_closed_contracts(&roots).unwrap()
         else { panic!("the author explicitly selected the generated array"); };
     let AuthoredFileContent::State(state) = &witness.files[0].content else { panic!("typed array value"); };
@@ -296,7 +296,7 @@ fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
         else { panic!("typed empty reporter"); };
     let main = execution.partition_callable_with_inputs(&empty.template_id().unwrap().clone().into(),
         PathCondition::default(), Arc::from([RegionInput::Ready(Value::Integer(Term::constant(0)))]), &mut FactoryGate);
-    let roots = CheckRoots { main, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
+    let roots = CheckRoots { main, target_main: None, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
     let Some(ClosedContracts::FirstViolation(witness)) = execution.finish_closed_contracts(&roots).unwrap()
         else { panic!("actual empty selected array"); };
     let AuthoredFileContent::State(state) = &witness.files[0].content else { panic!("typed empty array"); };
@@ -1712,7 +1712,7 @@ fn a_counted_recursive_witness_selects_the_path_without_unrolling_or_fixing_payl
     assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
     assert!(run.contract_failures.iter().any(|row| row.trace.steps().into_iter()
         .any(|step| matches!(step, TraceStep::ExactInduction { repeat_count: Some(_), .. }))));
-    let roots = CheckRoots { main, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
+    let roots = CheckRoots { main, target_main: None, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
     let Some(ClosedContracts::FirstViolation(witness)) = engine.finish_closed_contracts(&roots).unwrap()
         else { panic!("a mechanically certified structural path"); };
     let AuthoredFileContent::State(state) = &witness.files[0].content else { panic!("typed witness"); };

@@ -91,7 +91,9 @@ mod selected_state;
 pub use selected_state::{ConcreteCompileLiteral, ConcreteCompileValue, GeneratedArrayBasis, IntegerInterval, IntegerProgression, SelectedGeneratedArray, SelectedState, SelectedValue, SelectedVariant};
 
 mod check_roots;
-pub use check_roots::{AdditionalBindingRoot, AdditionalRoot, CheckFailure, CheckRoots, CheckRun, CheckVerdict, ClosedContracts, RootContext, RootCoverage};
+pub(crate) use check_roots::TargetMainSelection;
+pub(crate) use evaluate::TargetFinalPolicy;
+pub use check_roots::{AdditionalBindingRoot, AdditionalRoot, CheckFailure, CheckRoots, CheckRun, CheckVerdict, ClosedContracts, RootContext, RootCoverage, TargetMainFlow};
 
 mod authored_output;
 pub use authored_output::{AuthoredCheckOutput, AuthoredFile, AuthoredFileContent, AuthoredOutputError};
