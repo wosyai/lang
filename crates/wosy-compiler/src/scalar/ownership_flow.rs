@@ -748,24 +748,32 @@ pub(super) fn lower_origins_with_demand(
     let edge_guards = access.flow.edges.iter().map(|edge| edge.guard).collect();
     let mut impossible = BTreeSet::new();
     let mut allocation_address_guards = HashMap::new();
-    let address_storage: HashMap<_, _> = access.places.iter().filter_map(|row| {
-        let Flow::Execute(SemanticNode::Expression(ordinal)) = row.point else { return None; };
-        let PlaceRoot::Storage(ref storage) = row.place.root else { return None; };
-        (matches!(row.intent, AccessIntent::Borrow(_)) && row.place.steps.is_empty())
-            .then_some((ordinal, storage))
-    }).collect();
+    let fallible: HashSet<_> = bindings.iter().filter(|binding| binding.success_edge.is_some())
+        .map(|binding| &binding.storage).collect();
+    let address_storage: HashMap<_, _> = if fallible.is_empty() {
+        HashMap::new()
+    } else {
+        access.places.iter().filter_map(|row| {
+            let Flow::Execute(SemanticNode::Expression(ordinal)) = row.point else { return None; };
+            let PlaceRoot::Storage(ref storage) = row.place.root else { return None; };
+            (matches!(row.intent, AccessIntent::Borrow(_)) && row.place.steps.is_empty() && fallible.contains(storage))
+                .then_some((ordinal, storage))
+        }).collect()
+    };
     let mut classified_conditions = HashMap::new();
     for (edge, row) in access.flow.edges.iter().enumerate() {
         let SemanticFlowGuard::Boolean { condition, value } = row.guard else { continue; };
         let (_, _, known) = ownership_prepare::operation(session, root, condition)?;
-        let comparison = match classified_conditions.entry(condition) {
-            std::collections::hash_map::Entry::Occupied(row) => *row.get(),
-            std::collections::hash_map::Entry::Vacant(row) => *row.insert(
-                ownership_prepare::whole_address_null_condition(session, root, condition)?),
-        };
-        if let Some((address, equals_null)) = comparison {
-            if let Some(&storage) = address_storage.get(&address) {
-                allocation_address_guards.insert(edge, (storage.clone(), value != equals_null));
+        if !address_storage.is_empty() {
+            let comparison = match classified_conditions.entry(condition) {
+                std::collections::hash_map::Entry::Occupied(row) => *row.get(),
+                std::collections::hash_map::Entry::Vacant(row) => *row.insert(
+                    ownership_prepare::whole_address_null_condition(session, root, condition)?),
+            };
+            if let Some((address, equals_null)) = comparison {
+                if let Some(&storage) = address_storage.get(&address) {
+                    allocation_address_guards.insert(edge, (storage.clone(), value != equals_null));
+                }
             }
         }
         if let Some(SemanticConstant::Boolean(known)) = known {
