@@ -428,14 +428,14 @@ impl PreparedExecution<'_> {
                         if !path.same_observed_value(before, read.value) { unsettled = true; break; }
                     }
                 }
-                final_cells.extend(observed);
+                if !unsettled { final_cells.extend(observed); }
             }
             if unsettled {
                 let length = Box::new(self.select_observed_state(
                     &SemanticType::Primitive(SemanticPrimitive::U64),
                     &[(path.clone(), array.extent.value(), *observations)],
                 )?);
-                let cells = self.project_sparse_cells(array, element, path, *observations, &initial)?;
+                let cells = self.project_sparse_cells(array, element, path, *observations, &initial, final_cells)?;
                 let selected = SelectedSparseObservations { length, basis, cells };
                 if !partial.contains(&selected) { partial.push(selected); }
                 continue;
@@ -471,12 +471,23 @@ impl PreparedExecution<'_> {
     fn project_sparse_cells(
         &mut self, array: &super::SparseArray, element: &SemanticType, path: &PathCondition,
         observations: Option<&PlaceObservations>, initial: &[super::InitialRead<'_>],
+        stable_writes: BTreeMap<BigInt, &Value>,
     ) -> Option<Vec<SelectedSparseCell>> {
         use super::{CellContent, Relation};
         let mut coordinates: BTreeSet<_> = array.cells.writes().map(|(index, _)| index).collect();
         coordinates.extend(initial.iter().map(|read| read.index));
-        let mut final_values = Vec::new();
+        // A definitely visible latest singleton before any uncertain write
+        // is already a final cell. Do not reread its whole sparse history.
+        let coordinate_type = SemanticType::Primitive(SemanticPrimitive::U64);
+        let mut final_values = Vec::with_capacity(stable_writes.len());
+        for (index, value) in &stable_writes {
+            let coordinate = self.select_observed_state(&coordinate_type,
+                &[(path.clone(), Value::Integer(Term::constant(index.clone())), observations)])?;
+            let value = self.select_observed_state(element, &[(path.clone(), (*value).clone(), observations)])?;
+            final_values.push(SelectedSparseCell { coordinate, value, may_be_outside_view: false });
+        }
         for index in coordinates {
+            if index.singleton(path).is_some_and(|index| stable_writes.contains_key(&index)) { continue; }
             let (arrivals, possibly_absent, can_read) = match index.within_extent(path, &array.extent) {
                 Some(in_view) => (path.refine(&in_view, true), path.fact(&in_view) != ConditionFact::AlwaysTrue, true),
                 None => (vec![path.clone()], true, false),
@@ -501,11 +512,10 @@ impl PreparedExecution<'_> {
                         }
                         CellContent::Unresolved => None,
                     };
-                    let coordinate_type = SemanticType::Primitive(SemanticPrimitive::U64);
                     let coordinate = if can_read {
                         self.select_observed_state(&coordinate_type, &[(row.clone(), index.value(), observations)])?
                     } else {
-                        SelectedState { ty: coordinate_type, value: SelectedValue::SymbolicValue }
+                        SelectedState { ty: coordinate_type.clone(), value: SelectedValue::SymbolicValue }
                     };
                     let value = match value {
                         Some(value) => self.select_observed_state(element, &[(row, value, observations)])?,
