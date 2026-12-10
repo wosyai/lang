@@ -86,6 +86,10 @@ impl Constant {
 enum ReturnFormula {
     Constant(Constant),
     Argument(usize),
+    /// An exact numeric embedding translated by a constant. The full
+    /// source ABI fits the destination ABI; this is never a guess
+    /// about wrapped integer behavior on a counterexample path.
+    Offset { argument: usize, offset: num_bigint::BigInt },
 }
 
 impl ReturnFormula {
@@ -93,6 +97,13 @@ impl ReturnFormula {
         match self {
             Self::Constant(constant) => Some(constant.value()),
             Self::Argument(position) => inputs.get(*position).cloned(),
+            Self::Offset { argument, offset } => Some(match inputs.get(*argument)? {
+                Value::Integer(value) => Value::Integer(value.translate(offset.clone())),
+                Value::IntegerDifference(value) => Value::IntegerDifference(value.translate(offset.clone())),
+                Value::ScaledInteger(value) => Value::ScaledInteger(value.translated(offset.clone())),
+                Value::IntegerQuotient(value) => Value::IntegerQuotient(value.translated(offset.clone())),
+                _ => return None,
+            }),
         }
     }
 }
@@ -126,10 +137,10 @@ pub(super) fn prove_exact_cycle(
     let first = base.returns.first()?;
     let base_inputs = &root_entry.activation.arguments;
     if first.outputs.len() != outputs.len() { return None; }
-    let candidates = outputs.iter().enumerate().map(|(slot, output_type)| {
+    let candidates = outputs.iter().enumerate().map(|(output_index, output_type)| {
         let mut alternatives = Vec::new();
-        if let Some(value) = Constant::observed(&first.outputs[slot], &first.path) {
-            if base.returns.iter().all(|row| row.outputs.get(slot)
+        if let Some(value) = Constant::observed(&first.outputs[output_index], &first.path) {
+            if base.returns.iter().all(|row| row.outputs.get(output_index)
                 .and_then(|candidate| Constant::observed(candidate, &row.path)).as_ref() == Some(&value))
             {
                 alternatives.push(ReturnFormula::Constant(value));
@@ -139,9 +150,33 @@ pub(super) fn prove_exact_cycle(
         // base path. Neither the constant nor that input is privileged
         // before the full step proves it, including every requirement.
         alternatives.extend(parameters.iter().enumerate().filter(|(position, ty)| *ty == output_type
-            && base.returns.iter().all(|row| row.outputs.get(slot).is_some_and(|value|
+            && base.returns.iter().all(|row| row.outputs.get(output_index).is_some_and(|value|
                 row.path.same_observed_value(value, &base_inputs[*position]))))
             .map(|(position, _)| ReturnFormula::Argument(position)));
+        if let SemanticType::Primitive(primitive) = output_type {
+            if let Some(destination) = IntegerType::from_primitive(*primitive) {
+                for (slot, source) in parameters.iter().enumerate() {
+                    let SemanticType::Primitive(source) = source else { continue; };
+                    let Some(source) = IntegerType::from_primitive(*source) else { continue; };
+                    let offset_for = |row: &super::ClosedReturn| {
+                        let output = row.outputs.get(output_index)?;
+                        let separation = super::pure::integer_separation(&row.path, output, &base_inputs[slot])?;
+                        let offset = separation.low?;
+                        (separation.high? == offset).then_some(offset)
+                    };
+                    let Some(offset) = offset_for(first) else { continue; };
+                    if &offset == &num_bigint::BigInt::ZERO && source.low() == destination.low()
+                        && source.high() == destination.high()
+                    { continue; } // The identical ABI argument was already tried.
+                    if source.low() + &offset < *destination.low() || source.high() + &offset > *destination.high() {
+                        continue;
+                    }
+                    if base.returns.iter().all(|row| offset_for(row).as_ref() == Some(&offset)) {
+                        alternatives.push(ReturnFormula::Offset { argument: slot, offset });
+                    }
+                }
+            }
+        }
         (!alternatives.is_empty()).then_some(alternatives)
     }).collect::<Option<Vec<_>>>()?;
 

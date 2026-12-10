@@ -5603,3 +5603,44 @@ fn multi_band_machine_wrapping_preserves_its_phase_and_original_coordinate() {
     } if strides.is_empty() && matches!(&symbolic_bounds[..], [partial]
         if partial.low == 0.into() && partial.high == (u64::MAX - 1).into())));
 }
+
+#[test]
+fn exact_recursive_translation_uses_the_wider_destination_abi() {
+    struct AllowPureCount;
+    impl RegionInputs for AllowPureCount {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_cycle_summary(&self, templates: &[wosy_compiler::SemanticTemplateId]) -> bool {
+            templates.iter().all(|template| template.function.name == "count_plus_three")
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "wider-recursive-translation.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u128(u64) count_plus_three = fn(count) {
+            if (count == 0) { 3 }
+            else {
+                u64 smaller = core.sub_wrapping<u64>(count, 1);
+                core.add_wrapping<u128>(count_plus_three(smaller), 1)
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "count_plus_three".into(),
+    }).result else { panic!("typed wider recurrence"); };
+    let root: Root = body.template_id().unwrap().clone().into();
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let source_type = IntegerType::from_primitive(SemanticPrimitive::U64).unwrap();
+    let (path, count) = source_type.constrain_input(&PathCondition::default(), Variable(125)).unwrap();
+    let SemanticLookup::Found(run) = evaluator.partition_callable_with_inputs(&root, path,
+        Arc::from([RegionInput::Ready(Value::Integer(count.clone()))]), &mut AllowPureCount)
+        else { panic!("prepared wider recurrence"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [output]
+        if row.path.same_observed_value(output, &Value::Integer(count.translate(3))))));
+    assert!(run.returns.iter().any(|row| row.trace.steps().iter().any(|step| matches!(step, TraceStep::ExactInduction { .. }))));
+}
