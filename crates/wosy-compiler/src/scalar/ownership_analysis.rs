@@ -187,6 +187,38 @@ pub(super) fn conflict_subject(
     }
 }
 
+/// The source movement and the later access in the immutable Prepare
+/// program. This preserves diagnostics and cross-analysis correspondence
+/// without exporting the vector ordinal of a temporary candidate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedMoveSubject {
+    pub(super) moved_at: SemanticFlowPoint,
+    pub(super) moved: super::ownership_prepare::PreparedPlace,
+    pub(super) access_at: SemanticFlowPoint,
+    pub(super) access: super::ownership_prepare::PreparedPlace,
+    pub(super) overlap: super::ownership_prepare::PlaceRelation,
+}
+
+impl OwnershipDerivation<'_> {
+    pub(super) fn moved_subject(&self, context: &Context, request: ProofRequest)
+        -> Option<PreparedMoveSubject>
+    {
+        let ProofRequest::MovedUse { at, candidate } = request else { return None; };
+        let BodyDerivation::Observed { local, observed, .. } = self.bodies.get(context)?
+            else { return None; };
+        let row = observed.moved_uses.get(candidate)?;
+        if local.point_anchors.get(row.observation.0) != Some(&at) { return None; }
+        let source = observed.moved_storage.get(row.moved)?;
+        Some(PreparedMoveSubject {
+            moved_at: *local.point_anchors.get(source.at.0)?,
+            moved: source.place.clone(),
+            access_at: at,
+            access: row.access.clone(),
+            overlap: row.overlap,
+        })
+    }
+}
+
 pub(super) struct OwnershipWitnesses<'a> {
     local: &'a LocalOriginFacts,
     observed: &'a BodyObservations,
