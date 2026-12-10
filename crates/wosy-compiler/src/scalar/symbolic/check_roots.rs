@@ -239,7 +239,11 @@ impl PreparedExecution<'_> {
             matches!(root.activation.target, super::ActivationTarget::ParametricRoot { .. })
                 && !resolver.parametric_proof_obligations_closed(root)
         });
-        if !roots.is_closed() || resolver.has_open_check_obligations() || open_parametric_proof {
+        let open_parametric_call_proof = roots.partitions().flat_map(|run| &run.calls).any(|call| {
+            matches!(call.activation.target, super::ActivationTarget::ParametricCall { .. })
+                && !resolver.parametric_call_proof_obligations_closed(call)
+        });
+        if !roots.is_closed() || resolver.has_open_check_obligations() || open_parametric_proof || open_parametric_call_proof {
             return Ok((None, None));
         }
         if !roots.belongs_to(self.prepared) { return Err(AuthoredOutputError::MismatchedPreparedSnapshot); }

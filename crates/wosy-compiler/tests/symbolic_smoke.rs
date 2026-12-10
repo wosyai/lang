@@ -2951,6 +2951,8 @@ fn package_check_reads_unused_parametric_templates_without_guessing_concrete_typ
             value
         };
         generic T;
+        T(T) forward = fn(value) { identity<T>(value) };
+        generic T;
         u64(T) needs_layout = fn(_) { core.size_of<T>() };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -2978,6 +2980,15 @@ fn package_check_reads_unused_parametric_templates_without_guessing_concrete_typ
     let [row] = &identity.returns[..] else { panic!("identity returns once"); };
     assert!(matches!(&row.outputs[..], [output] if row.path.same_observed_value(formal, output)));
     assert!(identity.contract_failures.is_empty());
+    let forwarding = generic("forward");
+    assert!(forwarding.pending.is_empty(), "{:?}", forwarding.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    let parent = forwarding.root_call.as_ref().expect("forwarding root activation");
+    let [call] = &forwarding.calls[..] else { panic!("one actual child activation"); };
+    assert_eq!(call.parent_activation.as_ref(), Some(parent.activation.id()));
+    assert!(matches!(&call.activation.target, ActivationTarget::ParametricCall { template, type_arguments }
+        if template.function.name == "identity" && &type_arguments[..] == [SemanticType::TypeParameter(0)]));
+    let [row] = &forwarding.returns[..] else { panic!("forwarding returns once"); };
+    assert!(matches!(&row.outputs[..], [value] if row.path.same_observed_value(&parent.activation.arguments[0], value)));
     // This operation demands layout. No particular primitive's size is
     // attributed to the unresolved type or treated as a complete proof.
     assert!(!generic("needs_layout").pending.is_empty());

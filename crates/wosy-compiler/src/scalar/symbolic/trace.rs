@@ -2,7 +2,7 @@
 //! activation IDs do not enter this key, and it is not a replay file.
 
 use super::Term;
-use super::super::{SemanticAssignmentSite, SemanticExecutionAddress, SemanticFlowEdge, SemanticInstanceId, SemanticModuleId, SemanticSymbolId, SemanticType};
+use super::super::{SemanticAssignmentSite, SemanticExecutionAddress, SemanticFlowEdge, SemanticInstanceId, SemanticModuleId, SemanticSymbolId, SemanticTemplateId, SemanticType};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,6 +18,8 @@ pub enum TraceStep {
     Dispatch { from: SemanticModuleId, item: usize, into: SemanticModuleId },
     Branch { root: SemanticExecutionAddress, edge: SemanticFlowEdge },
     Call { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },
+    ParametricCall { caller: SemanticExecutionAddress, occurrence: usize, template: SemanticTemplateId,
+        type_arguments: Arc<[SemanticType]> },
     CompoundCall { caller: SemanticExecutionAddress, site: SemanticAssignmentSite, lane: usize, target: SemanticInstanceId },
     CompoundReturn { caller: SemanticExecutionAddress, site: SemanticAssignmentSite, lane: usize },
     AllocationCall { caller: SemanticExecutionAddress, block: usize, item: usize,

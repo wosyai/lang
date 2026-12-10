@@ -103,6 +103,7 @@ pub struct ConditionedReturn {
 #[derive(Clone, Debug)]
 enum SelectedCallee {
     Nominal(SemanticInstanceId),
+    Parametric { template: SemanticTemplateId, type_arguments: Arc<[SemanticType]> },
     Lexical(Arc<SymbolicClosure>),
 }
 
@@ -110,6 +111,9 @@ impl SelectedCallee {
     fn target(&self) -> ActivationTarget {
         match self {
             Self::Nominal(instance) => instance.clone().into(),
+            Self::Parametric { template, type_arguments } => ActivationTarget::ParametricCall {
+                template: template.clone(), type_arguments: Arc::clone(type_arguments),
+            },
             Self::Lexical(closure) => closure.target.clone(),
         }
     }
@@ -782,6 +786,10 @@ pub trait RegionInputs {
     /// The observer must establish absence or closure of its attached
     /// proof obligations for this exact root context before Check success.
     fn parametric_proof_obligations_closed(&self, _: &RootCall) -> bool { false }
+
+    /// An authored parametric child still has its own call identity, and
+    /// may attach a proof of the selected template, not a guessed instance.
+    fn parametric_call_proof_obligations_closed(&self, _: &ObservedCall) -> bool { false }
 
     /// All states of a child activation are now classified. This is before
     /// its first caller continuation is released. An open
@@ -2708,11 +2716,25 @@ impl PreparedExecution<'_> {
                         },
                         selector @ SemanticInvocationTarget::Template { .. } => {
                             let SemanticInvocationTarget::Template { target, arguments } = &selector else { unreachable!() };
-                            let Some(instance) = instantiate_types(arguments).and_then(|resolved| target.instance(resolved)) else {
+                            let Some(callee) = (|| {
+                                let resolved = instantiate_types(arguments)?;
+                                if let Some(instance) = target.instance(resolved.clone()) {
+                                    return Some(SelectedCallee::Nominal(instance));
+                                }
+                                if purpose != EvalPurpose::ParametricRoot || resolved.len() != target.generic_arity {
+                                    return None;
+                                }
+                                let SemanticType::Callable { parameters, outputs: selected_outputs } =
+                                    target.signature.substitute_arguments(&resolved)? else { return None; };
+                                if selected_outputs != outputs || parameters != instantiate_types(&invocation.signature.inputs)? {
+                                    return None;
+                                }
+                                Some(SelectedCallee::Parametric { template: target.clone(), type_arguments: resolved.into() })
+                            })() else {
                                 result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                 break 'step;
                             };
-                            Selected::Concrete { callee: SelectedCallee::Nominal(instance), selector, outputs }
+                            Selected::Concrete { callee, selector, outputs }
                         }
                         SemanticInvocationTarget::External { symbol, link } => {
                             let Some(inputs) = instantiate_types(&invocation.signature.inputs) else {
@@ -3204,6 +3226,20 @@ impl PreparedExecution<'_> {
                         };
                         let selected_target = callee.target();
                         let target = selected_target.root();
+                        // A dependent type can change shape along a recursive
+                        // edge. Meeting the same prepared family still needs
+                        // an exact parametric cycle proof, not an infinite
+                        // sequence of invented concrete specializations.
+                        if let ActivationTarget::ParametricCall { template, .. } = &selected_target {
+                            if state.frames.iter().any(|ancestor| match &ancestor.instance {
+                                Some(ActivationTarget::ParametricRoot { template: active, .. }
+                                    | ActivationTarget::ParametricCall { template: active, .. }) => active == template,
+                                _ => false,
+                            }) {
+                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                break 'step;
+                            }
+                        }
                         // A cyclic invocation is an exact challenge for an
                         // induction/return summary. It does not return, fail,
                         // or prove anything merely because it repeats a body.
@@ -3369,6 +3405,10 @@ impl PreparedExecution<'_> {
                             },
                             ActivationTarget::External { .. } => unreachable!("external target is scheduled by its ABI boundary"),
                             ActivationTarget::ParametricRoot { .. } => unreachable!("parametric roots are not invocation targets"),
+                            ActivationTarget::ParametricCall { template, type_arguments } => TraceStep::ParametricCall {
+                                caller: root.clone(), occurrence: ordinal, template: template.clone(),
+                                type_arguments: Arc::clone(type_arguments),
+                            },
                             ActivationTarget::Lexical { root: target, type_arguments, .. } => TraceStep::LexicalCall {
                                 caller: root.clone(), occurrence: ordinal, target: target.clone(),
                                 type_arguments: Arc::clone(type_arguments),
