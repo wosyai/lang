@@ -605,6 +605,27 @@ pub(super) struct BoundBorrowedRegionReturn {
     pub(super) member: BorrowedRegionReturn,
 }
 
+/// Resolve one executable provider from the same snapshot-local
+/// descriptor facts already used by call effect composition.
+fn observed_call_callee(
+    caller: &Context, local: &LocalOriginFacts, observed: &BodyObservations, invocation: usize,
+) -> Option<Context> {
+    if !observed.reachable_calls.contains(&invocation) { return None; }
+    let call = local.calls.get(invocation)?;
+    let descriptor = if matches!(call.invocation.call.target, SemanticInvocationTarget::Instance(_)) {
+        None
+    } else {
+        let mut observations = observed.descriptors.iter()
+            .filter(|row| row.demand == (DescriptorDemand::Invocation { index: invocation }));
+        let row = observations.next();
+        if observations.next().is_some() { return None; }
+        row
+    };
+    let (mut selected, open) = ownership_summaries::invocation_targets(local, caller, invocation, descriptor);
+    if open || selected.len() != 1 { return None; }
+    selected.pop()
+}
+
 fn bind_borrowed_region_calls(
     bodies: &BTreeMap<Context, BodyDerivation>,
 ) -> BTreeMap<Context, Vec<BoundBorrowedRegionReturn>> {
@@ -616,11 +637,10 @@ fn bind_borrowed_region_calls(
         let mut bindings = None;
         for &index in &observed.reachable_calls {
             let call = &local.calls[index].invocation;
-            let SemanticInvocationTarget::Instance(id) = &call.call.target else { continue; };
-            let Ok(callee) = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
-                (id.template.generic_arity != 0).then_some(id)) else { continue; };
-            let Some(BodyDerivation::Observed { borrowed_region_returns, .. }) = bodies.get(&callee)
+            let Some(callee) = observed_call_callee(caller, local, observed, index) else { continue; };
+            let Some(BodyDerivation::Observed { local: provider, borrowed_region_returns, .. }) = bodies.get(&callee)
                 else { continue; };
+            if provider.formal_types != call.call.signature.inputs { continue; }
             if borrowed_region_returns.is_empty() { continue; }
             let resolver = arguments.get_or_insert_with(|| ActualRegionArguments::new(local, observed));
             let transfers = bindings.get_or_insert_with(|| {
@@ -826,20 +846,7 @@ impl OwnershipDerivation<'_> {
         use OpenArgumentHandoff::OpaqueCall;
         let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(caller)
             else { return Err(OpaqueCall); };
-        if !observed.reachable_calls.contains(&invocation) { return Err(OpaqueCall); }
-        let call = local.calls.get(invocation).ok_or(OpaqueCall)?;
-        let descriptor = if matches!(call.invocation.call.target, SemanticInvocationTarget::Instance(_)) {
-            None
-        } else {
-            let mut observations = observed.descriptors.iter()
-                .filter(|row| row.demand == (DescriptorDemand::Invocation { index: invocation }));
-            let row = observations.next();
-            if observations.next().is_some() { return Err(OpaqueCall); }
-            row
-        };
-        let (mut selected, open) = ownership_summaries::invocation_targets(local, caller, invocation, descriptor);
-        if open || selected.len() != 1 { return Err(OpaqueCall); }
-        selected.pop().ok_or(OpaqueCall)
+        observed_call_callee(caller, local, observed, invocation).ok_or(OpaqueCall)
     }
 
     pub(super) fn standard_returned_reference_boundary(

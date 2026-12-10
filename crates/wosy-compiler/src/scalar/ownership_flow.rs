@@ -265,7 +265,7 @@ fn retain_return_origins(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
     flow: &SemanticFlow,
-    context: &Context,
+    declared: &[SemanticType],
     lower: &mut LocalLowering,
 ) -> Result<Vec<(usize, SemanticFlowPoint, Origin)>, LoweringError> {
     let SemanticFlowPoint::Leave(SemanticNode::Block(block)) = flow.completion else {
@@ -276,22 +276,17 @@ fn retain_return_origins(
     )? else {
         return Err(LoweringError::InvalidPoint);
     };
-    // Prefer the callable's published signature. For a nested lexical root,
-    // each producer itself carries the same type fact in the live snapshot.
-    let signature = match root {
-        SemanticExecutionAddress::Callable(template) => match &template.signature {
-            SemanticType::Callable { outputs, .. } => Some(outputs),
-            _ => return Err(LoweringError::InvalidPoint),
-        },
-        _ => None,
-    };
+    // Named and lexical callables sealed the types of their result lanes
+    // during Prepare. A joined closure result or a nonzero call output
+    // does not need to be typed again from whichever producer is visible.
+    let is_callable = !matches!(root, SemanticExecutionAddress::ModuleInitialization(_));
     let mut retained = Vec::new();
     for output in outputs {
         let SemanticNode::Expression(ordinal) = output.producer else {
             return Err(LoweringError::InvalidPoint);
         };
-        let mut ty = if let Some(signature) = signature {
-            signature.get(output.position).cloned().ok_or(LoweringError::InvalidPoint)?
+        let ty = if is_callable {
+            declared.get(output.position).cloned().ok_or(LoweringError::InvalidPoint)?
         } else if output.projection == 0 {
             ownership_prepare::operation(session, root, ordinal)?.1
         } else {
@@ -302,7 +297,6 @@ fn retain_return_origins(
             };
             call.signature.outputs.get(output.projection).cloned().ok_or(LoweringError::InvalidPoint)?
         };
-        context.instantiate(&mut ty)?;
         if matches!(ty, SemanticType::CheckedReference { .. }) {
             let origin = lower.value(ordinal, output.projection);
             lower.uses.insert((flow.completion, origin));
@@ -355,7 +349,8 @@ pub(super) fn lower_origins_with_demand(
         session, SemanticQuery::ExecutionSignature(root.clone()),
     )? else { return Err(LoweringError::InvalidPoint); };
     let mut formal_types = signature.inputs;
-    for ty in &mut formal_types {
+    let mut declared_outputs = signature.outputs;
+    for ty in formal_types.iter_mut().chain(&mut declared_outputs) {
         context.instantiate(ty)?;
     }
     let mut access = ownership_prepare::place_accesses(session, root)?;
@@ -722,7 +717,7 @@ pub(super) fn lower_origins_with_demand(
         Ok(ResourceObservation { intent, point: points[&point], checked_origin,
             region_selection: region_selectors.get(&point).copied() })
     }).collect::<Result<_, _>>()?;
-    let checked_returns = retain_return_origins(session, root, &access.flow, &context, &mut lower)?
+    let checked_returns = retain_return_origins(session, root, &access.flow, &declared_outputs, &mut lower)?
         .into_iter().map(|(position, point, origin)| (position, points[&point], origin)).collect();
     let projected_returns = projected_returns.into_iter().map(|(demand, path)| {
         let origin = lower.origin(path.origin());
