@@ -72,6 +72,9 @@ pub(super) enum Effect {
     ReadOwned(Holder),
     ObserveOwnedInstance,
     ExplicitRelease(Holder),
+    /// The authored free must consume a receipt carried by a result
+    /// ABI, rather than using a stock release of its public pointer.
+    ReleaseTransportedReceipt(Holder),
     ReleaseRegion(Holder),
     /// Project the verified allocator discharge onto one member. A
     /// member may be absent or already individually freed. The
@@ -341,15 +344,18 @@ fn step(
         E::ReadOwned(_) => return Err(V::BackingReadNotOwned),
         E::ObserveOwnedInstance if state.owner().is_some() => state,
         E::ObserveOwnedInstance => return Err(V::BackingReadNotOwned),
-        E::ExplicitRelease(holder) | E::ReleaseRegion(holder) => {
+        E::ExplicitRelease(holder) | E::ReleaseTransportedReceipt(holder) | E::ReleaseRegion(holder) => {
             if state.owner() != Some(holder) {
                 return Err(V::ExplicitReleaseNotOwned);
             }
             if !matches!((effect, policy),
-                (E::ExplicitRelease(_), ReleasePolicy::Individual | ReleasePolicy::IndividualAndRegion)
+                (E::ExplicitRelease(_) | E::ReleaseTransportedReceipt(_), ReleasePolicy::Individual | ReleasePolicy::IndividualAndRegion)
                 | (E::ReleaseRegion(_), ReleasePolicy::Region { .. } | ReleasePolicy::IndividualAndRegion))
             {
                 return Err(V::WrongReleasePolicy);
+            }
+            if matches!(effect, E::ReleaseTransportedReceipt(_)) {
+                return Ok((S::Discharged, Some(holder)));
             }
             S::Discharged
         }
@@ -1803,7 +1809,7 @@ pub(super) fn local_imported_reference_release(
     }
     if let Some((_, execution)) = explicit_release {
         for &edge in input.topology.outgoing(execution) {
-            overlay.entry(edge).or_default().push(Effect::ExplicitRelease(owner));
+            overlay.entry(edge).or_default().push(Effect::ReleaseTransportedReceipt(owner));
         }
     }
     let candidates = input.solver.candidates_at(endpoint).filter(|(candidate, _)| family.contains(candidate))
