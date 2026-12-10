@@ -10,7 +10,7 @@ use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginF
 use super::ownership_index::{IndexResolutions, LiteralIndexComparison};
 use super::ownership_origins::{Candidate, Loan, Origins, WitnessBirth};
 use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, ResourceIntent};
-use super::ownership_resources::{self, AllocatorVersion, LocalReleaseRoute, PendingRoute, Placement, RegionDemand, ReleaseInputs, ScalarPlacement};
+use super::ownership_resources::{self, AllocatorVersion, LocalReleaseRoute, PendingRoute, Placement, RegionDemand, ReleaseInputs, ScalarPlacement, Violation};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticLocalSlot, SemanticNode, SemanticOperandRole, SemanticProjection, SemanticReads, SemanticStorageFact, SemanticType};
@@ -327,13 +327,19 @@ pub(super) struct AnchoredRelease {
     pub(super) holder: ResourcePort,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum OpenReleaseSchedule {
     Route(PendingRoute),
-    InvalidObligations,
+    InvalidObligations(Vec<AnchoredViolation>),
     LiveTerminalOwner,
     NoBranchPartition,
     MissingAnchor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AnchoredViolation {
+    AtEdge { edge: SemanticFlowEdge, order: usize, cause: Violation },
+    AtExit { point: SemanticFlowPoint, cause: Violation },
 }
 
 pub(super) fn local_release_schedule(
@@ -443,7 +449,14 @@ fn anchor_release_schedule(
 ) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
     let rows = &route.obligations;
     if !rows.edge_issues.is_empty() || !rows.exit_issues.is_empty() {
-        return Err(OpenReleaseSchedule::InvalidObligations);
+        let mut violations = rows.edge_issues.iter().map(|row| {
+            Ok(AnchoredViolation::AtEdge { edge: edge_anchor(local, row.edge)?,
+                order: row.action, cause: row.problem })
+        }).collect::<Result<Vec<_>, _>>()?;
+        violations.extend(rows.exit_issues.iter().map(|&(point, cause)| AnchoredViolation::AtExit {
+            point: local.point_anchors[point.0], cause,
+        }));
+        return Err(OpenReleaseSchedule::InvalidObligations(violations));
     }
     if route.terminal_states.iter().any(|state|
         matches!(state, ownership_resources::State::Owned(_) | ownership_resources::State::Rebound { .. }))
