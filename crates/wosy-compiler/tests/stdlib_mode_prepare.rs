@@ -225,5 +225,14 @@ fn regular_binary_routes_use_the_prepared_authored_policy_in_check_and_build() {
         assert!(ir.contains(&format!("__{}(", encoded("__wosy_std_integer_mode_checked_sub_i32"))), "{ir}");
         assert!(ir.contains(&format!("__{}(", encoded("__wosy_std_integer_mode_checked_sub_u16"))), "{ir}");
         assert!(!ir.contains("selected regular std"));
+        for name in ["__wosy_std_integer_mode_checked_add_u16_policy",
+                     "__wosy_std_integer_mode_checked_sub_i32_policy",
+                     "__wosy_std_integer_mode_checked_sub_u16_policy"] {
+            let suffix = format!("__{}(", encoded(name));
+            let definition = ir.lines().find(|line| line.starts_with("define") && line.contains(&suffix))
+                .unwrap_or_else(|| panic!("missing selected implementation {name}"));
+            let body = ir.split_once(definition).and_then(|(_, tail)| tail.split_once('}')).unwrap().0;
+            assert!(!body.contains("icmp") && !body.contains("br i1"), "{body}");
+        }
     }
 }
