@@ -1047,6 +1047,31 @@ impl BoundLocalEmission<'_, '_> {
     }
 }
 
+/// A checked formal can publish its existing observation alongside
+/// a separately owned local result. Its caller already owns the
+/// backing; do not make the forwarded pointer into another owner.
+fn borrowed_formal_return(
+    local: &LocalOriginFacts, observed: &super::ownership_flow::BodyObservations,
+    output: usize, solver: &super::ownership_origins::Origins<'_>,
+) -> bool {
+    use super::ownership_flow::IncomingSource;
+    let Some(loans) = observed.call_ports.outputs.get(&output) else { return false; };
+    let [loan] = loans.as_slice() else { return false; };
+    if !local.incoming_loans.iter().any(|input| input.loan == *loan &&
+        matches!(input.source, IncomingSource::Parameter { ty: SemanticType::CheckedReference { .. }, .. })) {
+        return false;
+    }
+    let mut returned = local.checked_returns.iter().filter(|row| row.0 == output);
+    let Some(&(_, at, origin)) = returned.next() else { return false; };
+    if at != local.completion || returned.next().is_some() { return false; }
+    // Effectful reference calls are handled by their separate
+    // ownership-boundary rules; a mere occurrence is not authority.
+    if !observed.reachable_calls.is_empty() || !observed.resources.is_empty() {
+        return false;
+    }
+    solver.always_carried_by(at, origin, &HashSet::from([*loan]))
+}
+
 fn direct_local_return_placement(
     local: &LocalOriginFacts, observed: &super::ownership_flow::BodyObservations,
     output: usize,
@@ -1126,9 +1151,18 @@ impl<'p> OwnershipDerivation<'p> {
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let requested = requested.into_iter().collect::<BTreeSet<_>>();
         let mut outputs = BTreeMap::new();
+        let mut formal_solver = None;
         for output in requested {
             if outputs.contains_key(&output) { continue; }
-            let placement = direct_local_return_placement(local, observed, output)?;
+            let placement = match direct_local_return_placement(local, observed, output) {
+                Ok(placement) => placement,
+                Err(OpenReleaseSchedule::MissingAnchor) => {
+                    let solver = formal_solver.get_or_insert_with(|| super::ownership_origins::Origins::new(&local.graph));
+                    if borrowed_formal_return(local, observed, output, solver) { continue; }
+                    return Err(OpenReleaseSchedule::MissingAnchor);
+                }
+                Err(other) => return Err(other),
+            };
             add_producer_family(local, observed, placement, output, &mut outputs)?;
         }
         Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs })
