@@ -20,6 +20,7 @@ pub(super) enum SummarySource {
     Context(Loan),
     FromInvocation(Loan),
     PendingInvocation(Loan),
+    UnresolvedSubplace(Loan),
 }
 
 type Port = usize;
@@ -110,7 +111,7 @@ impl SummaryWorklist {
                             self.forward(from, destination);
                         }
                     }
-                    SummarySource::PendingInvocation(_) =>
+                    SummarySource::PendingInvocation(_) | SummarySource::UnresolvedSubplace(_) =>
                         self.add(destination, SummarySource::PendingInvocation(rule.label)),
                 }
             }
@@ -175,7 +176,7 @@ pub(super) fn summarize_calls(
             state.add(start + site.loan.0, SummarySource::LocalBorrow(site.loan));
         }
         for &(_, loan) in &facts.index_ports {
-            state.add(start + loan.0, SummarySource::PendingInvocation(loan));
+            state.add(start + loan.0, SummarySource::UnresolvedSubplace(loan));
         }
         for port in &facts.incoming_loans {
             let source = match port.source {

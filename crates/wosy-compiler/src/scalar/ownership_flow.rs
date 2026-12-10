@@ -490,6 +490,7 @@ pub(super) fn lower_origins_with_demand(
             projection: Some(port.suffix.clone()) });
     }
     let mut index_ports = Vec::new();
+    let dynamic_reads = dynamic_references.iter().map(|row| row.occurrence).collect::<HashSet<_>>();
     for demand in &dynamic_references {
         let key = OriginKey::Value { occurrence: demand.occurrence, output: 0 };
         let origin = lower.origin(key.clone());
@@ -516,7 +517,7 @@ pub(super) fn lower_origins_with_demand(
             continue;
         }
         let destination = OriginKey::Value { occurrence: ordinal, output: 0 };
-        if dynamic_references.iter().any(|row| row.occurrence == ordinal) { continue; }
+        if dynamic_reads.contains(&ordinal) { continue; }
         if let Some(source) = subplaces.reads.get(&ordinal) {
             let source = lower.origin(source.clone());
             lower.uses.insert((point, source));
