@@ -12,6 +12,7 @@ pub struct FloatProjection {
     source: FiniteOrder,
     result: FiniteOrder,
     mapping: FloatMapping,
+    lifted_f32: bool,
 }
 
 pub(super) struct DyadicRankBand {
@@ -25,7 +26,6 @@ pub(super) struct DyadicRankBand {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FloatMapping {
     Direct(CoreOperationId),
-    NarrowThenWiden,
     PowerOfTwoScaleDown { factor: u64 },
     PowerOfTwoScaleUp { factor: u64, divide: bool, normal_band: bool },
 }
@@ -43,6 +43,37 @@ fn positive_power_of_two(value: f64) -> bool {
     if exponent == 0 { fraction.is_power_of_two() } else { fraction == 0 }
 }
 
+/// Canonical normal/sign bands plus one band per subnormal leading
+/// significand bit. Preserve each signed zero separately.
+pub(super) fn significand_rank_bands(order: FiniteOrder) -> Option<Vec<(u64, u64)>> {
+    let (mantissa_bits, sign_mask) = match order {
+        FiniteOrder::F32 => (23, 1_u64 << 31),
+        FiniteOrder::F64 => (52, 1_u64 << 63),
+        FiniteOrder::Char => return None,
+    };
+    let rank = |bits| {
+        let value = match order {
+            FiniteOrder::F32 => Value::Float32(u32::try_from(bits).ok()?),
+            FiniteOrder::F64 => Value::Float64(bits),
+            FiniteOrder::Char => return None,
+        };
+        u64::try_from(FiniteOrder::observe(&value)?.1.exact_constant()?).ok()
+    };
+    let threshold = 1_u64 << mantissa_bits;
+    let (min, max) = order.domain();
+    let mut bands = vec![(min, rank(sign_mask | threshold)?), (rank(threshold)?, max)];
+    for sign in [0, sign_mask] {
+        let zero = rank(sign)?;
+        bands.push((zero, zero));
+        for bit in 0..mantissa_bits {
+            let a = rank(sign | (1_u64 << bit))?;
+            let b = rank(sign | ((1_u64 << (bit + 1)) - 1))?;
+            bands.push((a.min(b), a.max(b)));
+        }
+    }
+    Some(bands)
+}
+
 impl FloatProjection {
     pub(super) fn new(path: &PathCondition, input: &Value, operation: CoreOperationId,
                       result: FiniteOrder) -> Option<Self> {
@@ -56,7 +87,7 @@ impl FloatProjection {
             _ => false,
         };
         if !valid { return None; }
-        let image = Self { source_rank: Arc::new(source_rank), source, result, mapping: FloatMapping::Direct(operation) };
+        let image = Self { source_rank: Arc::new(source_rank), source, result, lifted_f32: false, mapping: FloatMapping::Direct(operation) };
         image.rank_bounds(path)?;
         Some(image)
     }
@@ -83,7 +114,7 @@ impl FloatProjection {
             FiniteOrder::F64 => reduced.to_bits(),
             FiniteOrder::Char => return None,
         };
-        let image = Self { source_rank: Arc::new(source_rank), source, result: source,
+        let image = Self { source_rank: Arc::new(source_rank), source, result: source, lifted_f32: false,
             mapping: FloatMapping::PowerOfTwoScaleDown { factor } };
         image.rank_bounds(path)?;
         Some(image)
@@ -115,7 +146,7 @@ impl FloatProjection {
         let known = super::pure::integer_bounds(path, &source_rank)?;
         let normal_band = &known.low? >= normal_above.exact_constant()? ||
             &known.high? <= normal_below.exact_constant()?;
-        let image = Self { source_rank: Arc::new(source_rank), source, result: source,
+        let image = Self { source_rank: Arc::new(source_rank), source, result: source, lifted_f32: false,
             mapping: FloatMapping::PowerOfTwoScaleUp { factor: factor_bits, divide, normal_band } };
         image.rank_bounds(path)?;
         Some(image)
@@ -127,45 +158,38 @@ impl FloatProjection {
             | CoreOperationId::FloatRoundNearest))
     }
 
-    fn is_widening(&self) -> bool {
-        matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatExtend) | FloatMapping::NarrowThenWiden)
+    pub(super) fn is_widening(&self) -> bool {
+        self.lifted_f32 || self.mapping == FloatMapping::Direct(CoreOperationId::FloatExtend)
     }
 
-    pub(super) fn widen_narrowed_f32(&self) -> Option<Self> {
-        (self.mapping == FloatMapping::Direct(CoreOperationId::FloatTrunc)).then(|| Self {
-            source_rank: Arc::clone(&self.source_rank), source: self.source, result: FiniteOrder::F64,
-            mapping: FloatMapping::NarrowThenWiden,
+    /// Widen the already projected F32 image, not the original scalar
+    /// and not a filled-in F64 interval.
+    pub(super) fn widen_contiguous_f32(&self) -> Option<Self> {
+        (self.result == FiniteOrder::F32 && self.has_contiguous_result_ranks()).then(|| Self {
+            result: FiniteOrder::F64, lifted_f32: true, ..self.clone()
         })
     }
 
-    fn original_narrowing(&self) -> Option<Self> {
-        (self.mapping == FloatMapping::NarrowThenWiden).then(|| Self {
-            source_rank: Arc::clone(&self.source_rank), source: self.source, result: FiniteOrder::F32,
-            mapping: FloatMapping::Direct(CoreOperationId::FloatTrunc),
+    fn original_f32_image(&self) -> Option<Self> {
+        self.lifted_f32.then(|| Self {
+            result: FiniteOrder::F32, lifted_f32: false, ..self.clone()
         })
     }
 
     pub(super) fn widened_f32_bounds(&self, path: &PathCondition) -> Option<super::IntegerBounds> {
-        match self.mapping {
-            FloatMapping::Direct(CoreOperationId::FloatExtend) => super::pure::integer_bounds(path, self.coordinate()),
-            FloatMapping::NarrowThenWiden => {
-                let (low, high) = self.original_narrowing()?.rank_bounds(path)?;
-                Some(super::IntegerBounds { low: Some(low.into()), high: Some(high.into()) })
-            }
-            _ => None,
+        if self.mapping == FloatMapping::Direct(CoreOperationId::FloatExtend) {
+            return super::pure::integer_bounds(path, self.coordinate());
         }
+        let (low, high) = self.original_f32_image()?.rank_bounds(path)?;
+        Some(super::IntegerBounds { low: Some(low.into()), high: Some(high.into()) })
     }
 
-    /// Narrowing an exact F64 embedding gives back the actual F32
-    /// value. In the two-stage case that is the rounded F32 image, not
-    /// the original F64 input.
+    /// Narrowing an exact F64 embedding recovers the actual F32 value.
     pub(super) fn restored_f32(&self, path: &PathCondition) -> Option<Value> {
-        match self.mapping {
-            FloatMapping::Direct(CoreOperationId::FloatExtend) =>
-                FiniteOrder::F32.from_rank_difference(path, &super::pure::as_difference(self.coordinate())?),
-            FloatMapping::NarrowThenWiden => Some(Value::FloatProjection(self.original_narrowing()?)),
-            _ => None,
+        if self.mapping == FloatMapping::Direct(CoreOperationId::FloatExtend) {
+            return FiniteOrder::F32.from_rank_difference(path, &super::pure::as_difference(self.coordinate())?);
         }
+        Some(Value::FloatProjection(self.original_f32_image()?))
     }
 
     pub(super) fn coordinate(&self) -> &Value { &self.source_rank }
@@ -183,11 +207,11 @@ impl FloatProjection {
             FloatMapping::Direct(CoreOperationId::FloatCeil) => FloatMapping::Direct(CoreOperationId::FloatFloor),
             already_odd => already_odd,
         };
-        Some(Self { source_rank: Arc::new(coordinate), source: self.source, result: self.result, mapping })
+        Some(Self { source_rank: Arc::new(coordinate), mapping, ..self.clone() })
     }
 
     pub(super) fn same_mapping(&self, other: &Self) -> bool {
-        if self.source != other.source || self.result != other.result { return false; }
+        if self.source != other.source || self.result != other.result || self.lifted_f32 != other.lifted_f32 { return false; }
         match (self.mapping, other.mapping) {
             (FloatMapping::PowerOfTwoScaleUp { factor: a, divide: x, .. },
                 FloatMapping::PowerOfTwoScaleUp { factor: b, divide: y, .. }) => a == b && x == y,
@@ -198,8 +222,9 @@ impl FloatProjection {
     pub(super) fn observe_rank(&self, rank: &BigInt) -> Option<Value> {
         let input = self.source.value_at(u64::try_from(rank).ok()?)?;
         let point = super::machine_scalar::finite_float_operation;
-        match self.mapping {
-            FloatMapping::Direct(op) => point(op, self.result, &input),
+        let format = if self.lifted_f32 { FiniteOrder::F32 } else { self.result };
+        let output = match self.mapping {
+            FloatMapping::Direct(op) => point(op, format, &input),
             FloatMapping::PowerOfTwoScaleDown { factor }
             | FloatMapping::PowerOfTwoScaleUp { factor, .. } => {
                 let operation = if matches!(self.mapping, FloatMapping::PowerOfTwoScaleUp { divide: true, .. }) {
@@ -212,9 +237,9 @@ impl FloatProjection {
                 };
                 super::machine_scalar::finite_float_binary(&PathCondition::default(), operation, &input, &factor)
             }
-            FloatMapping::NarrowThenWiden => point(CoreOperationId::FloatExtend, FiniteOrder::F64,
-                &point(CoreOperationId::FloatTrunc, FiniteOrder::F32, &input)?),
-        }
+        }?;
+        if self.lifted_f32 { point(CoreOperationId::FloatExtend, FiniteOrder::F64, &output) }
+        else { Some(output) }
     }
 
     fn at(&self, rank: &BigInt) -> Option<u64> {
@@ -236,7 +261,7 @@ impl FloatProjection {
     }
 
     pub(super) fn has_contiguous_result_ranks(&self) -> bool {
-        matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatTrunc)
+        !self.lifted_f32 && matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatTrunc)
             | FloatMapping::PowerOfTwoScaleDown { .. } | FloatMapping::PowerOfTwoScaleUp { normal_band: true, .. })
     }
 
@@ -254,19 +279,6 @@ impl FloatProjection {
         let known = super::pure::integer_bounds(path, &self.source_rank)?;
         let low = known.low?;
         let high = known.high?;
-        let (mantissa_bits, sign_mask) = match self.source {
-            FiniteOrder::F32 => (23, 1_u64 << 31),
-            FiniteOrder::F64 => (52, 1_u64 << 63),
-            FiniteOrder::Char => return None,
-        };
-        let rank = |bits| {
-            let value = match self.source {
-                FiniteOrder::F32 => Value::Float32(u32::try_from(bits).ok()?),
-                FiniteOrder::F64 => Value::Float64(bits),
-                FiniteOrder::Char => return None,
-            };
-            FiniteOrder::observe(&value)?.1.exact_constant().cloned()
-        };
         let mut result = Vec::new();
         let mut project = |first: BigInt, last: BigInt| -> Option<()> {
             let first = first.max(low.clone());
@@ -288,18 +300,8 @@ impl FloatProjection {
             });
             Some(())
         };
-        let threshold = 1_u64 << mantissa_bits;
-        let (min, max) = self.source.domain();
-        project(min.into(), rank(sign_mask | threshold)?)?;
-        project(rank(threshold)?, max.into())?;
-        for sign in [0, sign_mask] {
-            let zero = rank(sign)?;
-            project(zero.clone(), zero)?;
-            for bit in 0..mantissa_bits {
-                let a = rank(sign | (1_u64 << bit))?;
-                let b = rank(sign | ((1_u64 << (bit + 1)) - 1))?;
-                if a <= b { project(a, b)?; } else { project(b, a)?; }
-            }
+        for (first, last) in significand_rank_bands(self.source)? {
+            project(first.into(), last.into())?;
         }
         Some(result)
     }

@@ -75,7 +75,7 @@ impl FloatIntegerProjection {
             }
             return Some(rows);
         }
-        if !image.has_contiguous_result_ranks() { return None; }
+        if !image.has_contiguous_result_ranks() && !image.is_widening() { return None; }
         let negative = image.below_output_rank(path, image.order().negative_zero_rank()? + 1)?;
         let mut rows = Vec::new();
         for sign in [false, true] {
@@ -93,7 +93,41 @@ impl FloatIntegerProjection {
     }
 
     pub(super) fn bit_interval(&self, path: &PathCondition) -> Option<IntegerBounds> {
-        matches!(self.source, Source::Bits { .. }).then(|| self.bounds(path)).flatten()
+        matches!(&self.source, Source::Bits { image, .. } if image.has_contiguous_result_ranks())
+            .then(|| self.bounds(path)).flatten()
+    }
+
+    /// Actual F32 values embedded in the F64 representation remain
+    /// sparse even when the F32 values were a complete rank interval.
+    pub(super) fn embedded_bit_strides(&self, path: &PathCondition)
+        -> Option<Vec<(BigInt, BigInt, BigInt)>>
+    {
+        let Source::Bits { image, width: 64, signed, .. } = &self.source else { return None; };
+        if !image.is_widening() { return None; }
+        let ranks = image.widened_f32_bounds(path)?;
+        let low = u64::try_from(ranks.low?).ok()?;
+        let high = u64::try_from(ranks.high?).ok()?;
+        let bits = |rank| {
+            let Value::Float32(bits) = FiniteOrder::F32.value_at(rank)? else { return None; };
+            let embedded = f64::from(f32::from_bits(bits)).to_bits();
+            Some(if *signed { BigInt::from(embedded as i64) } else { BigInt::from(embedded) })
+        };
+        let mut output = Vec::new();
+        for (part_first, part_last) in super::float_projection::significand_rank_bands(FiniteOrder::F32)? {
+            let (first, last) = (part_first.max(low), part_last.min(high));
+            if first > last { continue; }
+            let mut start = bits(first)?;
+            let mut end = bits(last)?;
+            let step = if first == last { BigInt::from(1_u8) } else {
+                let step = bits(first + 1)? - &start;
+                let distance = &end - &start;
+                if step == BigInt::ZERO || distance != &step * (last - first) { return None; }
+                if step < BigInt::ZERO { -step } else { step }
+            };
+            if start > end { std::mem::swap(&mut start, &mut end); }
+            output.push((start, end, step));
+        }
+        Some(output)
     }
 
     pub(super) fn sparse_rank_bands(&self, path: &PathCondition)

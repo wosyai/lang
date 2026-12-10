@@ -4561,3 +4561,60 @@ fn finite_zero_arithmetic_partitions_original_sign_bits_without_sampling() {
     assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn widening_a_projected_f32_round_trips_the_actual_f32_not_a_f64_interval() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "widened-projection.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f64(f32) widened = fn(input) { core.float_extend<f64>(input / 2.0) };
+        u64(f32) bits = fn(input) {
+            if (input >= 1.0 && input <= 4.0) {
+                core.bitcast<u64>(widened(input))
+            } else {
+                f64 first = 0.5;
+                core.bitcast<u64>(first)
+            }
+        };
+        bool(f32) exact = fn(input) {
+            f32 actual = input / 2.0;
+            f32 restored = core.float_trunc<f32>(widened(input));
+            core.bitcast<u32>(restored) == core.bitcast<u32>(actual)
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&root("exact"))
+        else { panic!("actual F32 result round-trip"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&root("widened"))
+        else { panic!("actual typed F64 embedding"); };
+    let rows = run.returns.iter().map(|row| (row.path.clone(), row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F64), &rows).unwrap();
+    assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::WidenedF32 {
+        f64_intervals, integer_strides, f32_intervals,
+    } if f64_intervals.is_empty() && integer_strides.is_empty() &&
+        matches!(&f32_intervals[..], [band] if band.low == (!(f32::MIN / 2.0).to_bits()).into()
+            && band.high == ((f32::MAX / 2.0).to_bits() ^ (1_u32 << 31)).into())));
+
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&root("bits"))
+        else { panic!("actual U64 bit pattern of the embedded image"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let rows = run.returns.iter().map(|row| (row.path.clone(), row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::U64), &rows).unwrap();
+    assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::IntegerProgressions { strides, .. }
+        if matches!(&strides[..], [band] if band.low == 0.5_f64.to_bits().into()
+            && band.high == 2.0_f64.to_bits().into() && band.step == (1_u64 << 29).into())));
+
+}

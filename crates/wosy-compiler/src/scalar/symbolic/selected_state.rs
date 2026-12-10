@@ -631,6 +631,15 @@ fn integral_float_bands(order: FiniteOrder, interval: &IntegerInterval) -> Optio
 fn project_float_integer(path: &PathCondition, image: &super::FloatIntegerProjection)
     -> Option<(Vec<IntegerInterval>, Vec<IntegerProgression>)>
 {
+    if let Some(images) = image.embedded_bit_strides(path) {
+        let mut intervals = Vec::new();
+        let mut progressions = Vec::new();
+        for (low, high, step) in images {
+            if low == high || step == 1.into() { intervals.push(IntegerInterval { low, high }); }
+            else { progressions.push(IntegerProgression { low, high, step }); }
+        }
+        return Some((intervals, progressions));
+    }
     if let Some(bounds) = image.bit_interval(path) {
         return Some((vec![IntegerInterval { low: bounds.low?, high: bounds.high? }], Vec::new()));
     }
