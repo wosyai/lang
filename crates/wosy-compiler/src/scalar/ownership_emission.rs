@@ -1054,6 +1054,7 @@ pub(crate) struct PreparedProjectedTransport<'p> {
     prepared: &'p PreparedScalarProject,
     inventory: ProjectedTransportInventory<'p>,
     open_bodies: Vec<(Context, super::ownership_flow::LoweringError)>,
+    structural_diagnostics: Vec<crate::Diagnostic>,
     inventory_reads: super::SemanticReads,
     selection_reads: super::SemanticReads,
     body_reads: BTreeMap<Context, super::SemanticReads>,
@@ -1139,6 +1140,42 @@ impl<'p> PreparedProjectedTransport<'p> {
         // fact changed; emitting a transport from this result is forbidden.
         let open_bodies = plan.from_roots.analysis.open_bodies()
             .map(|(context, cause, _)| (context.clone(), cause)).collect::<Vec<_>>();
+        let mut structural_diagnostics = Vec::new();
+        let mut labeled = HashSet::new();
+        for (context, finding) in plan.from_roots.analysis.structural_findings() {
+            use crate::{Diagnostic, DiagnosticLabel, DiagnosticLabelKind, DiagnosticSeverity};
+            use ownership_analysis::StructuralOwnershipProblem as Problem;
+            let (message, related) = match finding.kind {
+                Problem::OverlappingLiveLoan => (
+                    "access conflicts with a live loan", "loan originated here"),
+                Problem::UseOfMovedPlace => (
+                    "place may already have been moved on this path", "move occurred here"),
+                Problem::UnresolvedDisjointness => (
+                    "could not prove that these places are disjoint", "related place originated here"),
+            };
+            let mut labels = Vec::new();
+            if let Some(span) = finding.primary {
+                if !labeled.insert((message, span.clone(), finding.related.clone())) { continue; }
+                labels.push(DiagnosticLabel {
+                    kind: DiagnosticLabelKind::Primary, span, message: message.into(),
+                });
+            }
+            if let Some(span) = finding.related {
+                labels.push(DiagnosticLabel {
+                    kind: DiagnosticLabelKind::Secondary, span, message: related.into(),
+                });
+            }
+            // A missing source label must never turn an open obligation
+            // into a successful validation or point into a different body.
+            let notes = if labels.iter().any(|row| row.kind == DiagnosticLabelKind::Primary) {
+                Vec::new()
+            } else {
+                vec![format!("prepared ownership occurrence: {:?} at {:?}", context.scope, finding.issue)]
+            };
+            structural_diagnostics.push(Diagnostic {
+                code: "B0003".into(), severity: DiagnosticSeverity::Error, message: message.into(), labels, notes,
+            });
+        }
         let inventory = if open_bodies.is_empty() {
             plan.from_roots.analysis.projected_transport_inventory()
         } else { ProjectedTransportInventory::default() };
@@ -1195,7 +1232,7 @@ impl<'p> PreparedProjectedTransport<'p> {
             (context, reads)
         }).collect();
         Ok(Self {
-            prepared, inventory, open_bodies, inventory_reads: plan.inventory_reads,
+            prepared, inventory, open_bodies, structural_diagnostics, inventory_reads: plan.inventory_reads,
             selection_reads: plan.from_roots.selection_reads, body_reads, local_fixed_bindings, named_retirements,
             observations: plan.from_roots.analysis.runtime_evidence,
         })
@@ -1262,6 +1299,14 @@ impl<'p> PreparedProjectedTransport<'p> {
     }
 
     pub(crate) fn prepared(&self) -> &'p PreparedScalarProject { self.prepared }
+
+    /// Only the structural obligations coming from this ownership
+    /// derivation. Empty is not full validation: unavailable bodies,
+    /// storage lifetimes and emitted cleanup plans are separate.
+    pub(crate) fn structural_diagnostics(&self) -> &[crate::Diagnostic] {
+        &self.structural_diagnostics
+    }
+
 
     pub(crate) fn rows(&self) -> Result<Vec<PreparedTransportProducer<'_>>, PreparedTransportIssue<'_>> {
         use super::{SemanticExecutionAddress as Scope, SemanticLexicalRoot};
