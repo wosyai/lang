@@ -1825,12 +1825,19 @@ impl PreparedExecution<'_> {
         let mut inputs = vec![(path, Vec::new())];
         for ty in types {
             let mut alternatives = Vec::new();
-            for (path, values) in inputs {
-                for (path, value) in self.value_in_domain(ty, &path, ids, domain)? {
+            for (path, mut values) in inputs {
+                let mut branches = self.value_in_domain(ty, &path, ids, domain)?;
+                let Some(last) = branches.pop() else { continue; };
+                for (path, value) in branches {
                     let mut next = values.clone();
                     next.push(value);
                     alternatives.push((path, next));
                 }
+                // A scalar/array usually yields one branch. Move the
+                // existing tuple through it; only real forks copy prefixes.
+                let (path, value) = last;
+                values.push(value);
+                alternatives.push((path, values));
             }
             inputs = alternatives;
         }
