@@ -1945,7 +1945,8 @@ u8() inspect = fn {
         let abi = derived.analysis.owner_result_abi_for_direct_local_return(&callee, 0).unwrap();
         let boundary = derived.analysis.returned_reference_from_abi(&caller, invocation.invocation.selection, 0, &abi)
             .unwrap_or_else(|why| panic!("expected explicit release of the exact receipt: {why:?}"));
-        let released = boundary.authored_release.expect("an authored free, not the lexical expiry");
+        let [authored] = boundary.authored_edges.as_slice() else { panic!("one authored free, not the lexical expiry"); };
+        let released = boundary.receiving_releases.iter().find(|row| &row.edge == authored).unwrap();
         let (event, _) = observed.resources.iter().find(|(event, _)|
             matches!(event.intent, super::super::ownership_prepare::ResourceIntent::ReleaseChecked { .. })).unwrap();
         assert_eq!(released.edge.from, local.point_anchors[event.point.0]);

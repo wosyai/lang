@@ -924,7 +924,7 @@ pub(super) struct ReturnedReferenceBoundary {
     pub(super) receiving_backing: ResourcePort,
     pub(super) owner_handoff: Arc<PlannedOwnerHandoff>,
     pub(super) receiving_releases: Vec<AnchoredRelease>,
-    pub(super) authored_release: Option<AnchoredRelease>,
+    pub(super) authored_edges: Vec<SemanticFlowEdge>,
     pub(super) single_normal_scope_ingress: bool,
 }
 
@@ -1016,21 +1016,21 @@ impl OwnershipDerivation<'_> {
             .map_err(|error| Open::Caller(OpenReleaseSchedule::Route(error)))?;
         let owner_output = *owner_handoff.returned_alias_outputs.first().ok_or(Open::OpaqueCall)?;
         let receiving_backing = ResourcePort::ReturnedBacking { executed, output: owner_output };
-        let original_receipt = (optional || route.authored_release.is_some()).then_some((&receiving_binding,
+        let original_receipt = (optional || !route.authored_releases.is_empty()).then_some((&receiving_binding,
             ReleaseGuard::ReturnedOwner { executed, output: owner_output }));
         let receiving_releases = anchor_release_schedule_with_receipt(
             local, local.resource_ports(), &receiving_backing, route.route, original_receipt)
             .map_err(Open::Caller)?;
-        let authored_release = if let Some(point) = route.authored_release {
+        let authored_edges = route.authored_releases.into_iter().map(|point| {
             let at = local.point_anchors.get(point.0).ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
             let mut authored = receiving_releases.iter().filter(|release| &release.edge.from == at);
             let release = authored.next().ok_or(Open::Caller(OpenReleaseSchedule::NoBranchPartition))?;
             if authored.next().is_some() || release.guard != ReleaseGuard::ProvenLive {
                 return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
             }
-            Some(release.clone())
-        } else { None };
-        let mut lexical = receiving_releases.iter().filter(|row| authored_release.as_ref() != Some(*row));
+            Ok(release.edge)
+        }).collect::<Result<Vec<_>, _>>()?;
+        let mut lexical = receiving_releases.iter().filter(|row| !authored_edges.contains(&row.edge));
         let single_normal_scope_ingress = if let (Some(release), None) = (lexical.next(), lexical.next()) {
             let leave = local.points.get(&release.edge.to).copied().ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
             match local.topology().sole_incoming(leave) {
@@ -1041,7 +1041,7 @@ impl OwnershipDerivation<'_> {
         let retained_aliases = receivers.into_iter().map(|(output, receiver)|
             (output, local.resource_ports().bindings[receiver].clone())).collect();
         Ok(ReturnedReferenceBoundary { caller: caller.clone(), callee, executed,
-            reference, receiving_binding, retained_aliases, receiving_backing, owner_handoff, receiving_releases, authored_release, single_normal_scope_ingress })
+            reference, receiving_binding, retained_aliases, receiving_backing, owner_handoff, receiving_releases, authored_edges, single_normal_scope_ingress })
     }
 }
 

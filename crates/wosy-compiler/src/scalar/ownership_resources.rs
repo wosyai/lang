@@ -1704,7 +1704,7 @@ fn local_qualified_field_route(
 /// owner again or switching slots requires another matched handoff.
 pub(super) struct ImportedReleaseRoute {
     pub(super) route: LocalReleaseRoute,
-    pub(super) authored_release: Option<Point>,
+    pub(super) authored_releases: Vec<Point>,
 }
 
 pub(super) fn local_imported_reference_release(
@@ -1740,7 +1740,8 @@ pub(super) fn local_imported_reference_release(
     }
     let family = input.loan_family(roots);
     let tracks = |candidate: &Loan| family.contains(candidate);
-    let mut explicit_release = None;
+    let mut explicit_releases = BTreeMap::new();
+    let mut releasing_calls = HashSet::new();
     for (index, (event, trace)) in observed.resources.iter().enumerate() {
         if !input.solver.is_reachable(event.point) || matches!(event.intent, ResourceIntent::AllocateRaw { .. }) {
             continue;
@@ -1774,7 +1775,9 @@ pub(super) fn local_imported_reference_release(
             row.point == event.point && row.invocation.resource_intent().ok().flatten()
                 == Some(ResourceIntent::ReleaseChecked { reference }));
         let (call_index, _) = authored.next().ok_or(PendingRoute::UnresolvedRelease)?;
-        if authored.next().is_some() || explicit_release.replace((call_index, event.point)).is_some() {
+        if authored.next().is_some() || !releasing_calls.insert(call_index)
+            || explicit_releases.insert(event.point, call_index).is_some()
+        {
             return Err(PendingRoute::UnresolvedRelease);
         }
         let mut continuations = observed.continuations_at(index);
@@ -1788,7 +1791,7 @@ pub(super) fn local_imported_reference_release(
     if observed.call_ports.outputs.values().flatten().any(tracks)
         || observed.call_ports.projected_outputs(facts).flat_map(|(_, loans)| loans).any(tracks)
         || observed.call_ports.arguments.iter().enumerate()
-            .filter(|(index, _)| explicit_release.is_none_or(|(selected, _)| *index != selected))
+            .filter(|(index, _)| !releasing_calls.contains(index))
             .flat_map(|(_, ports)| ports.values().flatten()).any(tracks)
         || observed.call_ports.projected_arguments(facts).flat_map(|(_, loans)| loans).any(tracks)
         || observed.captured_call_values.iter().flat_map(|row| &row.possible_loans).any(tracks)
@@ -1822,7 +1825,7 @@ pub(super) fn local_imported_reference_release(
             Effect::ProjectMove { from: temporary, to: owner }
         } else { Effect::Move { from: temporary, to: owner } });
     }
-    if let Some((_, execution)) = explicit_release {
+    for &execution in explicit_releases.keys() {
         for &edge in input.topology.outgoing(execution) {
             overlay.entry(edge).or_default().push(Effect::ReleaseTransportedReceipt(owner));
         }
@@ -1839,7 +1842,7 @@ pub(super) fn local_imported_reference_release(
         &[facts.completion], &overlay);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(ImportedReleaseRoute { authored_release: explicit_release.map(|(_, point)| point),
+    Ok(ImportedReleaseRoute { authored_releases: explicit_releases.into_keys().collect(),
         route: LocalReleaseRoute { holders: BTreeSet::from([primary]), published: None, returned_addresses: Vec::new(),
             returned_alias_outputs: Vec::new(), returned_allocator_version: None, argument: None, obligations, terminal_states } })
 }

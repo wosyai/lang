@@ -504,13 +504,15 @@ struct Packet { u8 first; u8 second; }
 };
 u8(bool) inspect = fn(dispose) {
     *u8 value = make();
-    if (dispose) { unsafe { core.free(value); }; };
+    if (dispose) { unsafe { core.free(value); }; }__ALTERNATE__;
     1
 };
 %%end
 "#;
-    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
-        let prepared = prepare_initializer_test(text, target);
+    for alternate in ["", " else { unsafe { core.free(value); }; }"] {
+      let source = text.replace("__ALTERNATE__", alternate);
+      for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(&source, target);
         let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
             matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
         let make = definition("make");
@@ -519,8 +521,10 @@ u8(bool) inspect = fn(dispose) {
             .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
         let layout = fixture.body.resolved(&prepared).unwrap();
         let authorization = fixture.authorization();
-        assert!(authorization.explicit_binding(&prepared, &fixture.body.scope, None, None).is_some(), "{target:?}");
-        assert!(authorization.exact_binding(&prepared, &fixture.body.scope, None, None).is_some(), "{target:?}");
+        let (_, _, authored) = authorization.explicit_binding(&prepared, &fixture.body.scope, None, None)
+            .expect("exact authored retirement edges");
+        assert_eq!(authored.len(), if alternate.is_empty() { 1 } else { 2 }, "{target:?}");
+        assert_eq!(authorization.exact_binding(&prepared, &fixture.body.scope, None, None).is_some(), alternate.is_empty(), "{target:?}");
         use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
         let plan = ProjectedProducerDefinition {
             prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
@@ -531,8 +535,10 @@ u8(bool) inspect = fn(dispose) {
         let ir = render_prepared_projected_case(&prepared, &plan)
             .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 2, "{target:?}: {ir}");
-        assert!(ir.contains("projected_discard.live") && ir.contains("returned_is_owned"), "{target:?}: {ir}");
+        assert_eq!(ir.contains("projected_discard.live") && ir.contains("returned_is_owned"),
+            alternate.is_empty(), "{target:?}: {ir}");
         assert!(!ir.contains("returned_has_address") && !ir.contains("returned.explicit.release"), "{target:?}: {ir}");
+      }
     }
 }
 

@@ -848,7 +848,7 @@ pub(crate) struct ProjectedRetainedReceivers<'p> {
 impl ProjectedRetainedReceivers<'_> {
     fn lexical_only(&self) -> Option<&AnchoredRelease> {
         let read = &self.use_site.effects;
-        let mut rows = read.receiving_releases.iter().filter(|row| read.authored_release.as_ref() != Some(*row));
+        let mut rows = read.receiving_releases.iter().filter(|row| !read.authored_edges.contains(&row.edge));
         let first = rows.next()?;
         rows.next().is_none().then_some(first)
     }
@@ -913,22 +913,24 @@ impl ProjectedRetainedReceivers<'_> {
     pub(crate) fn explicit_binding(
         &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
         caller_instance: Option<&super::SemanticInstanceId>, producer_instance: Option<&super::SemanticInstanceId>,
-    ) -> Option<(SemanticFlowPoint, SemanticFlowPoint, super::SemanticFlowEdge)> {
+    ) -> Option<(SemanticFlowPoint, SemanticFlowPoint, &[super::SemanticFlowEdge])> {
         let read = &self.use_site.effects;
         if !std::ptr::eq(self.prepared, prepared) || &read.callee.scope != producer
             || self.caller.instance.as_ref() != caller_instance
             || read.callee.instance.as_ref() != producer_instance
             || self.use_site.presence != OwnerResultPresence::OnEveryNormalReturn
         { return None; }
-        let retirement = read.authored_release.as_ref()?;
-        if !read.receiving_releases.contains(retirement) || read.receiving_releases.len() > 2
-            || retirement.allocation != read.receiving_backing
-            || retirement.guard != ownership_analysis::ReleaseGuard::ProvenLive
-            || retirement.edge.guard != SemanticFlowGuard::Next
-            || !matches!((retirement.edge.from, retirement.edge.to),
-                (SemanticFlowPoint::Execute(SemanticNode::Expression(a)),
-                 SemanticFlowPoint::Leave(SemanticNode::Expression(b))) if a == b)
-            || !read.retained_aliases.iter().any(|(_, holder)| holder == &retirement.holder)
+        if read.authored_edges.is_empty() || read.receiving_releases.len() > read.authored_edges.len() + 1
+            || read.authored_edges.iter().any(|edge| {
+                !read.receiving_releases.iter().any(|retirement|
+                    &retirement.edge == edge && retirement.allocation == read.receiving_backing
+                    && retirement.guard == ownership_analysis::ReleaseGuard::ProvenLive
+                    && read.retained_aliases.iter().any(|(_, holder)| holder == &retirement.holder))
+                    || edge.guard != SemanticFlowGuard::Next
+                    || !matches!((edge.from, edge.to),
+                        (SemanticFlowPoint::Execute(SemanticNode::Expression(a)),
+                         SemanticFlowPoint::Leave(SemanticNode::Expression(b))) if a == b)
+            })
         { return None; }
         let mut install = None;
         for (_, target) in &read.retained_aliases {
@@ -936,11 +938,11 @@ impl ProjectedRetainedReceivers<'_> {
             if install.replace(*installed).is_some_and(|old| old != *installed) { return None; }
         }
         let install = install?;
-        if read.receiving_releases.len() == 2
+        if read.receiving_releases.len() != read.authored_edges.len()
             && self.exact_binding(prepared, producer, caller_instance, producer_instance) !=
                 Some((read.executed, install, self.lexical_only()?.edge.to))
         { return None; }
-        Some((read.executed, install, retirement.edge))
+        Some((read.executed, install, &read.authored_edges))
     }
 
     pub(crate) fn normal_scope_retirement(
@@ -966,7 +968,7 @@ impl ProjectedRetainedReceivers<'_> {
             ownership_analysis::ReleaseGuard::ProvenLive => Some(OwnerResultPresence::OnEveryNormalReturn),
             ownership_analysis::ReleaseGuard::ReturnedOwner { executed: actual, output }
                 if actual == executed && output == owner_lane &&
-                    (self.use_site.presence == OwnerResultPresence::SelectedByReceipt || self.use_site.effects.authored_release.is_some())
+                    (self.use_site.presence == OwnerResultPresence::SelectedByReceipt || !self.use_site.effects.authored_edges.is_empty())
                     => Some(OwnerResultPresence::SelectedByReceipt),
             _ => None,
         }

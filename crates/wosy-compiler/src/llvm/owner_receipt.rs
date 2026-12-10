@@ -1317,7 +1317,7 @@ pub(super) struct ProjectedCaller<'ctx, 'p> {
     discard_alongside_retained: Option<&'p crate::scalar::ProjectedDiscardEdge<'p>>,
     forwarded_groups: Vec<&'p crate::scalar::ProjectedRelaySite<'p>>,
     relay_bound: bool,
-    authored_release_emitted: bool,
+    authored_releases_emitted: HashSet<crate::SemanticFlowPoint>,
     install: crate::SemanticFlowPoint,
     parked: Option<InstalledProjectedCall<'ctx>>,
 }
@@ -1352,7 +1352,7 @@ impl<'p> ProjectedCallerCase<'p> {
         } else { crate::llvm::project_function_name(source, &template.function.name) };
         Ok(ProjectedCaller { executed, install, prepared: definition.prepared, producer: definition.scope,
             producer_instance: definition.instance, authorization, endpoint: ProjectedCallEndpoint::Named(symbol),
-            lanes: &definition.lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new(), relay_bound: false, authored_release_emitted: false })
+            lanes: &definition.lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new(), relay_bound: false, authored_releases_emitted: HashSet::new() })
     }
 }
 
@@ -1419,11 +1419,13 @@ impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
                 }
             }
             if let ProjectedCallUse::Retain(authorization) = caller.authorization {
-                if let Some((_, _, edge)) = authorization.explicit_binding(
+                if let Some((_, _, edges)) = authorization.explicit_binding(
                     caller.prepared, caller.producer, authorization.caller_instance(), caller.producer_instance)
                 {
-                    if routes.authored_releases.insert(edge.from, site).is_some() {
-                        return Err("multiple backing receipts require a joint authored release".into());
+                    for edge in edges {
+                        if routes.authored_releases.insert(edge.from, site).is_some() {
+                            return Err("multiple backing receipts require a joint authored release".into());
+                        }
                     }
                 }
             }
@@ -1494,7 +1496,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             .ok_or("projected descriptor call lacks an exact matching use")?;
         Ok(Self { executed, install, prepared, producer, producer_instance: None,
             authorization, endpoint: ProjectedCallEndpoint::Descriptor,
-            lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new(), relay_bound: false, authored_release_emitted: false })
+            lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new(), relay_bound: false, authored_releases_emitted: HashSet::new() })
     }
 
     fn combine_install(&mut self, other: Self) -> Result<(), String> {
@@ -1654,24 +1656,26 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         let ProjectedCallUse::Retain(authorization) = self.authorization else {
             return Err("authored release requires its installed receiver".into());
         };
-        let (executed, install, edge) = authorization.explicit_binding(
+        let (executed, install, edges) = authorization.explicit_binding(
             self.prepared, self.producer, authorization.caller_instance(), self.producer_instance)
             .ok_or("authored release lacks its original prepared edge")?;
-        if executed != self.executed || install != self.install || edge.from != execute {
+        if executed != self.executed || install != self.install || !edges.iter().any(|edge| edge.from == execute) {
             return Err("authored release differs from the exact receiving schedule".into());
         }
         use crate::scalar::OwnerResultPresence;
         let scope_uses_receipt = authorization.exact_binding(
             self.prepared, self.producer, authorization.caller_instance(), self.producer_instance).is_some();
         let owned = self.parked.as_ref().ok_or("authored release is missing the parked backing")?;
-        if self.authored_release_emitted || owned.owner_lane != authorization.owner_lane()
+        if self.authored_releases_emitted.contains(&execute) || owned.owner_lane != authorization.owner_lane()
             || owned.presence != OwnerResultPresence::OnEveryNormalReturn
         {
             return Err("authored release requires the exact live original backing".into());
         }
         owned.slot.retire_at_proven_authored_event(context, builder, scope_uses_receipt)?;
-        self.authored_release_emitted = true;
-        if !scope_uses_receipt { self.parked.take(); }
+        self.authored_releases_emitted.insert(execute);
+        if !scope_uses_receipt && self.authored_releases_emitted.len() == edges.len() {
+            self.parked.take();
+        }
         Ok(())
     }
 
@@ -1686,9 +1690,10 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
                 let (_, _, expected) = authorization.exact_binding(self.prepared, self.producer, self.authorization.caller_instance(), self.producer_instance)
                     .ok_or("missing exact cleanup edge")?;
                 if leave != expected { return Ok(()); }
-                let has_authored = authorization.explicit_binding(
-                    self.prepared, self.producer, authorization.caller_instance(), self.producer_instance).is_some();
-                if has_authored && !self.authored_release_emitted {
+                let authored_count = authorization.explicit_binding(
+                    self.prepared, self.producer, authorization.caller_instance(), self.producer_instance)
+                    .map_or(0, |(_, _, authored)| authored.len());
+                if authored_count != self.authored_releases_emitted.len() {
                     return Err("conditional cleanup lost the exact authored retirement".into());
                 }
                 let parked = self.parked.take().ok_or("chosen projected scope exit has no original backing")?;
