@@ -123,6 +123,20 @@ pub fn observe_watch_report(
     })
 }
 
+/// The challenge names authored declarations, not paths to read. Client
+/// package resolution selects the actual owner and consumer roots.
+pub fn observe_watch_challenge(
+    selection: &wosy_project::compilation_selection::Selection,
+    challenge: &wosy_protocol::comptime_key::WatchChallenge,
+) -> io::Result<wosy_protocol::comptime_key::WatchBatch> {
+    challenge.validate()?;
+    let reports = challenge.declarations.iter().map(|declaration| observe_watch_report(selection, declaration))
+        .collect::<io::Result<Vec<_>>>()?;
+    let batch = wosy_protocol::comptime_key::WatchBatch { preparation: challenge.preparation, reports };
+    challenge.admits(&batch)?;
+    Ok(batch)
+}
+
 /// The observed watch set is refreshed before accepting a warm result
 /// as well as before running a miss. This compares content and policy,
 /// not timestamps or whether the runner happened to execute.

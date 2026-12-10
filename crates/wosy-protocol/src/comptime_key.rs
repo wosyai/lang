@@ -55,6 +55,48 @@ pub struct WatchReport {
     pub consumer_files: BTreeMap<String, [u8; 32]>,
 }
 
+/// One selected draft may ask the client to observe only its reached
+/// declarations. The same declaration can feed multiple specializations.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WatchChallenge {
+    pub preparation: Identity,
+    pub declarations: Vec<ComptimeDeclaration>,
+}
+
+/// Acknowledgement of one exact challenge. The contents are client input,
+/// never a compiler verdict, graph reference, or a permission grant.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WatchBatch {
+    pub preparation: Identity,
+    pub reports: Vec<WatchReport>,
+}
+
+impl WatchChallenge {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.declarations.is_empty() || !self.declarations.is_sorted_by(|left, right| left < right)
+            || self.declarations.iter().any(|declaration| !valid_declaration(declaration))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "noncanonical comptime watch challenge"));
+        }
+        Ok(())
+    }
+
+    pub fn admits(&self, batch: &WatchBatch) -> io::Result<()> {
+        self.validate()?;
+        if self.preparation != batch.preparation
+            || self.declarations.iter().ne(batch.reports.iter().map(|report| &report.declaration))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime watch batch does not answer its exact preparation"));
+        }
+        Ok(())
+    }
+}
+
+fn valid_declaration(declaration: &ComptimeDeclaration) -> bool {
+    valid_local_name(&declaration.identifier)
+        && declaration.dependency_binding.as_deref().is_none_or(valid_local_name)
+}
+
 /// A wire identity for client-observed files, independent of how the daemon
 /// stores a watch rule or file fact in its graph.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -67,8 +109,7 @@ impl WatchIdentities {
     pub fn rule_identity(
         declaration: &ComptimeDeclaration, consumer: Identity, owner_rules: &[String], consumer_rules: &[String],
     ) -> io::Result<Identity> {
-        if !valid_local_name(&declaration.identifier) || declaration.dependency_binding.as_deref()
-            .is_some_and(|binding| !valid_local_name(binding))
+        if !valid_declaration(declaration)
             || !owner_rules.is_sorted_by(|a, b| a < b) || !consumer_rules.is_sorted_by(|a, b| a < b)
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "noncanonical comptime watch rules"));
