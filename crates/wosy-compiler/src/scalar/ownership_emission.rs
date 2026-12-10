@@ -1146,7 +1146,7 @@ impl<'p> PreparedProjectedTransport<'p> {
             let reads = match row {
                 BodyDerivation::Observed { local, observed, reads, .. } => {
                     let mut bindings = Vec::new();
-                    for (index, (site, placement)) in local.bindings.iter().zip(&observed.scalar_placements).enumerate() {
+                    for (index, site) in local.bindings.iter().enumerate() {
                         if site.position != 0 || site.allocator.is_none() || site.success_edge.is_some()
                             || !super::ownership_prepare::fixed_scalar_array(&site.ty)
                         {
@@ -1155,12 +1155,11 @@ impl<'p> PreparedProjectedTransport<'p> {
                         // A live but entirely local checked address still
                         // needs a real slot. Do not treat that as a proof
                         // that the backing itself is unobservable.
-                        let choice = match placement {
-                            ScalarPlacement::ValueOnly => PreparedLocalBacking::ValueOnly,
-                            ScalarPlacement::NeedsStorageProof if
-                                super::ownership_resources::frame::permits_qualified(&local, &observed, index) =>
-                                PreparedLocalBacking::FrameSlot,
-                            ScalarPlacement::NeedsStorageProof => continue,
+                        use super::ownership_resources::frame::{self, NonAllocatingBacking as Choice};
+                        let choice = match frame::preferred(&local, &observed, index) {
+                            Some(Choice::ValueOnly) => PreparedLocalBacking::ValueOnly,
+                            Some(Choice::FrameSlot) => PreparedLocalBacking::FrameSlot,
+                            None => continue,
                         };
                         bindings.push((local.point_anchors[site.install.0], choice));
                     }
@@ -2559,13 +2558,11 @@ impl<'p> OwnershipDerivation<'p> {
             if ports.binding_index(receiver)? != index {
                 return Err(OpenReleaseSchedule::MissingAnchor);
             }
-            let exact = if observed.scalar_placements.get(index) == Some(&ScalarPlacement::ValueOnly) {
-                Some(LocalPlacement::Value)
-            } else if super::ownership_resources::frame::supports_type(&local.bindings[index].ty) {
-                super::ownership_resources::frame::permits(local, observed, index).then_some(LocalPlacement::FrameSlot)
-            } else {
-                None
-            };
+            use super::ownership_resources::frame::{self, NonAllocatingBacking as Choice};
+            let exact = frame::preferred(local, observed, index).map(|decision| match decision {
+                Choice::ValueOnly => LocalPlacement::Value,
+                Choice::FrameSlot => LocalPlacement::FrameSlot,
+            });
             Ok(match exact {
                 Some(placement) => NonAllocatingPlacement::Prepared(LocalStoragePlan {
                     receiver: receiver.clone(), placement,
@@ -2599,10 +2596,10 @@ impl<'p> OwnershipDerivation<'p> {
             if !seen.insert(receiver) { return Err(open()); }
             let site = local.bindings.get(receiver).ok_or_else(open)?;
             match request.placement {
-                LocalPlacement::Value if observed.scalar_placements.get(receiver) == Some(&ScalarPlacement::ValueOnly) => {},
+                LocalPlacement::Value if super::ownership_resources::frame::permits_value(local, observed, receiver) => {},
                 LocalPlacement::Value => return Err(open()),
                 LocalPlacement::FrameSlot => {
-                    if !super::ownership_resources::frame::permits(local, observed, receiver) {
+                    if !super::ownership_resources::frame::permits_frame(local, observed, receiver) {
                         return Err(open());
                     }
                 }

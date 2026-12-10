@@ -2337,7 +2337,7 @@ struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
         let index = local.bindings.iter().position(|site| site.allocator.is_some()
             && ownership_prepare::fixed_scalar_array(&site.ty)).expect("the qualified values");
         assert!(observed.call_ports.outputs.get(&0).is_some_and(|loans| !loans.is_empty()));
-        assert!(!super::super::ownership_resources::frame::permits_qualified(local, observed, index));
+        assert!(!super::super::ownership_resources::frame::permits_frame(local, observed, index));
     }
 
     #[test]

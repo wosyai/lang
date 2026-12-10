@@ -104,19 +104,34 @@ impl<'a> FrameStorageInputs<'a> {
 }
 
 
-/// This belongs to one immutable body observation. Neither a later
-/// specialization nor a second Prepare can see these dense slot answers.
-pub(in crate::scalar) fn permits(facts: &LocalOriginFacts, observed: &BodyObservations, index: usize) -> bool {
-    facts.bindings.get(index).is_some_and(|site| site.allocator.is_none())
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::scalar) enum NonAllocatingBacking {
+    ValueOnly,
+    FrameSlot,
+}
+
+/// Eligible only for this immutable body observation. A fallible
+/// materialization's outcome is not decided by the storage heuristic.
+pub(in crate::scalar) fn permits_value(facts: &LocalOriginFacts, observed: &BodyObservations, index: usize) -> bool {
+    facts.bindings.get(index).is_some_and(|site| site.success_edge.is_none())
+        && observed.scalar_placements.get(index) == Some(&ScalarPlacement::ValueOnly)
+}
+
+/// A qualifier attaches callbacks to physical materialization. When the
+/// qualified fixed-array layout has an ordinary frame representation, the
+/// same confinement proof can choose that slot without allocator calls.
+pub(in crate::scalar) fn permits_frame(facts: &LocalOriginFacts, observed: &BodyObservations, index: usize) -> bool {
+    facts.bindings.get(index).is_some_and(|site|
+        site.allocator.is_none() || super::super::ownership_prepare::fixed_scalar_array(&site.ty))
         && computes_frame_slot(facts, observed, index)
 }
 
-/// A qualifier attaches callbacks to physical materialization, not to
-/// every use of the declared name. The same nonescape proof can choose a
-/// real local slot for an infallible fixed value without invoking them.
-pub(in crate::scalar) fn permits_qualified(facts: &LocalOriginFacts, observed: &BodyObservations, index: usize) -> bool {
-    facts.bindings.get(index).is_some_and(|site| site.allocator.is_some())
-        && computes_frame_slot(facts, observed, index)
+pub(in crate::scalar) fn preferred(facts: &LocalOriginFacts, observed: &BodyObservations, index: usize)
+    -> Option<NonAllocatingBacking>
+{
+    if permits_value(facts, observed, index) { Some(NonAllocatingBacking::ValueOnly) }
+    else if permits_frame(facts, observed, index) { Some(NonAllocatingBacking::FrameSlot) }
+    else { None }
 }
 
 fn computes_frame_slot(facts: &LocalOriginFacts, observed: &BodyObservations, index: usize) -> bool {
