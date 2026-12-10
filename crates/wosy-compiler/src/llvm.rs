@@ -2058,6 +2058,7 @@ fn emit_project_llvm_inner<'a>(
             return Err("projected lexical caller has no emitted body".into());
         }
     }
+    projected.finish_lexical_providers()?;
     let mut startup_promotions = closure_cells::CapturePromotionIndex::default();
     let mut startup = (0..modules.len()).map(|_| None).collect::<Vec<_>>();
     let mut startup_child_cases = (0..modules.len()).map(|_| HashMap::new()).collect::<Vec<_>>();
@@ -2450,7 +2451,6 @@ fn finish_partition<'ctx>(
             })
         })
         .collect();
-    projected.finish_lexical_providers()?;
     Ok(LlvmPartition {
         module_name,
         declarations,
