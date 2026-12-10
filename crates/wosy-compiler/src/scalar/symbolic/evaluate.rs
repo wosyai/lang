@@ -1238,6 +1238,38 @@ impl Frame {
             matches!(&capture.source, CaptureSource::Cell { deferred: Some(_), .. }));
         self.captures = captures;
     }
+
+    /// Exact lexical re-entry of a static slice. Other in-flight transfer
+    /// state is conservatively ineligible, not discarded or called equal.
+    fn repeats_default_frame(&self, earlier: &Self, path: &PathCondition) -> bool {
+        let simple = |frame: &Self| frame.demand_count == 0 && !frame.has_capture_demands
+            && frame.expression_install.is_none()
+            && frame.materialized.is_empty() && frame.allocator_returns.is_empty()
+            && frame.raw_array_initializers.is_empty() && frame.raw_object_initializers.is_empty()
+            && frame.allocator_release.is_empty() && frame.release_on_return.is_empty()
+            && frame.match_views.is_empty() && frame.generations.is_empty() && frame.selected.is_empty();
+        if !simple(self) || !simple(earlier) || !Arc::ptr_eq(&self.graph, &earlier.graph)
+            || self.instance != earlier.instance || self.locals != earlier.locals
+            || self.arguments.len() != earlier.arguments.len() || self.values.len() != earlier.values.len()
+            || self.captures.len() != earlier.captures.len()
+        { return false; }
+        let same_values = |left: &[Value], right: &[Value]| left.len() == right.len()
+            && left.iter().zip(right).all(|(left, right)| path.same_observed_value(left, right));
+        self.arguments.iter().zip(earlier.arguments.iter()).all(|(left, right)|
+            left.ready().zip(right.ready()).is_some_and(|(left, right)| path.same_observed_value(left, right)))
+            && self.values.iter().all(|(node, values)|
+                earlier.values.get(node).is_some_and(|old| same_values(values, old)))
+            && self.captures.iter().zip(earlier.captures.iter()).all(|(left, right)| {
+                if left.origin != right.origin { return false; }
+                match (&left.source, &right.source) {
+                    (CaptureSource::Cell { cell: left, deferred: None }, CaptureSource::Cell { cell: right, deferred: None }) =>
+                        left == right,
+                    (CaptureSource::ObservedFormal(left), CaptureSource::ObservedFormal(right)) =>
+                        path.same_observed_value(left, right),
+                    _ => false,
+                }
+            })
+    }
 }
 
 /// A compile-time expression is an isolated scheduler island, not a
@@ -1255,6 +1287,29 @@ struct RuntimeResolvedParameterSite {
     location: wosy_syntax::SourceSpan,
     name: String,
     expected: SemanticType,
+}
+
+type DefaultKey = (Root, usize, Vec<SemanticType>);
+
+impl RuntimeResolvedParameterSite {
+    fn key(&self) -> DefaultKey {
+        (self.root.clone(), self.occurrence, self.type_arguments.clone())
+    }
+}
+
+impl DefaultIsland {
+    fn repeats(&self, point: Point, state: &Arrival) -> bool {
+        let (earlier_point, earlier) = &self.caller;
+        if point != *earlier_point || !state.memory.same_snapshot(&earlier.memory)
+            || !Arc::ptr_eq(&state.initial_arrays, &earlier.initial_arrays)
+            || state.modules != earlier.modules || state.initialized != earlier.initialized
+            || state.evidence != earlier.evidence || state.operand_receipts != earlier.operand_receipts
+            || state.layout_scope != earlier.layout_scope
+            || !state.path.covers(&earlier.path) || !earlier.path.covers(&state.path)
+        { return false; }
+        state.frames.last().zip(earlier.frames.last()).is_some_and(|(current, earlier)|
+            current.repeats_default_frame(earlier, &state.path))
+    }
 }
 
 struct ExecutionIsland {
@@ -2465,6 +2520,7 @@ impl PreparedExecution<'_> {
             selected_target_requirement, demand_authority, immutable_entry, None, None,
             self.prepared.live_snapshot_token().clone());
         let mut suspended = Vec::<ExecutionIsland>::new();
+        let mut default_sites = BTreeMap::<DefaultKey, Vec<usize>>::new();
         let mut checked_cycle_purity = HashMap::<SemanticTemplateId, bool>::new();
         // Only a static recipe is memoized within this live execution.
         // Its semantic reads use this run's ledger; permission from the
@@ -2513,6 +2569,11 @@ impl PreparedExecution<'_> {
                     if scheduled { continue; }
                 }
                 let Some(default) = parent.take() else { break 'islands; };
+                let key = default.site.key();
+                let depth = suspended.len();
+                let depths = default_sites.get_mut(&key).expect("a live compile-time island index");
+                assert_eq!(depths.pop(), Some(depth));
+                if depths.is_empty() { default_sites.remove(&key); }
                 let mut caller = suspended.pop().expect("a default has a retained caller island");
                 let outcome = self.compile_parameter_default_result(result, &default.site.expected);
                 for diagnostic in result.parameter_diagnostics.drain(..) {
@@ -3364,6 +3425,22 @@ impl PreparedExecution<'_> {
                                 compile_parameter_value(&prepared.expected, value)
                             })();
                             if let Some((start, finish, site)) = default_request.take() {
+                                let key = site.key();
+                                let depth = suspended.len();
+                                let repeated = default_sites.get(&key).is_some_and(|depths|
+                                    depths.iter().rev().filter_map(|&index| {
+                                        if index == depth { parent.as_ref() }
+                                        else { suspended.get(index).and_then(|island| island.parent.as_ref()) }
+                                    }).any(|prior| prior.repeats(point, &state)));
+                                if repeated {
+                                    // This actual compile-time dependency returned to its own
+                                    // unchanged demand. Do not spin, hand it an invented value,
+                                    // or claim a language diagnostic without one authored.
+                                    result.pending.push(PendingExecution { root: site.root, trace: state.trace,
+                                        point, path: state.path });
+                                    break 'step;
+                                }
+                                default_sites.entry(key).or_default().push(depth + 1);
                                 let child = ExecutionIsland::parameter_default(state, point, start, finish, site,
                                     self.prepared.live_snapshot_token().clone());
                                 suspended.push(std::mem::replace(&mut island, child));

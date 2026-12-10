@@ -6995,6 +6995,59 @@ fn a_missing_compile_parameter_observes_its_default_in_the_actual_lexical_frame(
 }
 
 #[test]
+fn computed_parameter_cycles_cross_islands_only_at_an_exact_repeated_frame() {
+    use wosy_compiler::symbolic::{
+        RuntimeArtifactDiscovery, RuntimeArtifactInputs, RuntimeArtifactSelection, observe_runtime_base_artifacts,
+    };
+    #[derive(Default)]
+    struct Missing(Vec<String>);
+    impl RuntimeArtifactInputs for Missing {
+        fn compile_parameter(&mut self, site: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
+            self.0.push(site.name.to_owned());
+            Some(CompileParameterSelection::Absent)
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "parameter-corridor.w".into(), "r1".into());
+    for (authored, requests, repeats) in [
+        (r#"%%start
+            u8() alpha = fn { core.comp_param("alpha", beta()) };
+            u8() beta = fn { core.comp_param("beta", alpha()) };
+            u8 observed = alpha();
+            observed;
+        %%end"#, &["alpha", "beta", "alpha"][..], true),
+        (r#"%%start
+            u8(u8) descend = fn(depth) {
+                if (depth == 0) { 7 }
+                else { core.comp_param("depth", descend(core.sub_wrapping<u8>(depth, 1))) }
+            };
+            u8 observed = descend(2);
+            observed;
+        %%end"#, &["depth", "depth"][..], false),
+    ] {
+        let parsed = parse_source(source.clone(), authored.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let selection = RuntimeArtifactSelection { root: (&source).into(), target: "app".into(),
+            profile: "dev".into(), artifact: "Primary".into() };
+        let mut missing = Missing::default();
+        let SemanticLookup::Found(run) = observe_runtime_base_artifacts(&prepared, selection, &mut missing)
+            else { panic!("selected runtime observation"); };
+        assert_eq!(missing.0, requests);
+        if repeats {
+            assert!(matches!(run.outcome, RuntimeArtifactDiscovery::Open));
+            assert!(run.parameter_defaults().is_empty(), "a repeated demand is not a constant");
+        } else {
+            assert!(matches!(run.outcome, RuntimeArtifactDiscovery::Complete(_)));
+            let [observed] = run.parameter_defaults() else { panic!("only the ordinary outer site is published"); };
+            assert!(matches!(&observed.outcome, CompileParameterValue::Scalar(wosy_compiler::SemanticConstant::Integer(n)) if n == &7.into()));
+        }
+    }
+}
+
+#[test]
 fn an_open_artifact_declaration_does_not_erase_a_closed_parameter_default_observation() {
     use wosy_compiler::symbolic::{
         CompileParameterDefaultSite, RuntimeArtifactDiscovery, RuntimeArtifactInputs, RuntimeArtifactSelection,
