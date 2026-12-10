@@ -6,7 +6,7 @@ pub(super) mod previous;
 pub(super) mod frame;
 
 use super::ownership_flow::{reaching_loans, BodyObservations, LocalOriginFacts, OriginKey, TransferTarget};
-use super::ownership_origins::{Graph, Loan, Origins, Point};
+use super::ownership_origins::{Graph, Loan, Origin, Origins, Point};
 use super::ownership_prepare::{AccessIntent, AllocatorSelection, PlaceRoot, ResourceIntent, ValueSource};
 use super::ownership_subplaces::{place_path, FieldDestination, Path};
 use super::{ScalarReferenceMutability, SemanticExecutionAddress, SemanticFlowPoint, SemanticLocalSlot, SemanticNode, SemanticStorageFact, SemanticType};
@@ -1351,6 +1351,8 @@ pub(super) fn local_region_lifetime(
 pub(super) struct LocalReleaseRoute {
     pub(super) holders: BTreeSet<usize>,
     pub(super) published: Option<usize>,
+    /// Authored checked address, which is not necessarily the allocation base.
+    pub(super) returned_address: Option<Path>,
     pub(super) argument: Option<ArgumentDeparture>,
     pub(super) obligations: Obligations,
     /// Domain states seen on a real Prepare transfer to Terminal. Do not
@@ -1689,7 +1691,7 @@ pub(super) fn local_imported_reference_release(
         &[facts.completion], &overlay);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(LocalReleaseRoute { holders: BTreeSet::from([receiver]), published: None, argument: None,
+    Ok(LocalReleaseRoute { holders: BTreeSet::from([receiver]), published: None, returned_address: None, argument: None,
         obligations, terminal_states })
 }
 
@@ -1744,7 +1746,7 @@ pub(super) fn local_discarded_reference_release(
         &[facts.completion], &actions);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(LocalReleaseRoute { holders: BTreeSet::from([0]), published: None, argument: None,
+    Ok(LocalReleaseRoute { holders: BTreeSet::from([0]), published: None, returned_address: None, argument: None,
         obligations, terminal_states })
 }
 
@@ -1824,6 +1826,14 @@ pub(super) fn standard_argument_handoff(
     departure: ArgumentDeparture,
 ) -> Result<LocalReleaseRoute, PendingRoute> {
     route_owner(input, OwnerEntry::Binding(placement), Some(OwnerDeparture::Argument(departure)))
+}
+
+struct PublishedReference {
+    loan: Loan,
+    origin: Origin,
+    holder: usize,
+    optional: bool,
+    address: Path,
 }
 
 fn route_owner(
@@ -1918,9 +1928,10 @@ fn route_owner(
             .ok_or(PendingRoute::Escape)?;
         let loans = reaching_loans(&mut input.solver, at, origin);
         let [loan] = loans.as_slice() else { return Err(PendingRoute::Escape); };
-        let site = facts.sites.get(loan.0).filter(|site|
-            site.creation == *creation && site.place.steps.is_empty()).ok_or(PendingRoute::Escape)?;
-        let PlaceRoot::Storage(source) = &site.place.root else { return Err(PendingRoute::Escape); };
+        let site = facts.sites.get(loan.0).filter(|site| site.creation == *creation)
+            .ok_or(PendingRoute::Escape)?;
+        let address = place_path(&site.place).ok_or(PendingRoute::Escape)?;
+        let source = address.storage_root().ok_or(PendingRoute::Escape)?;
         let holder = binding(source).filter(|holder| reached_holders.contains(holder)).ok_or(PendingRoute::Escape)?;
         if input.solver.can_reissue(*creation)
             || input.topology.reachable_avoiding(facts.graph.entry, at, &[*creation])
@@ -1936,14 +1947,14 @@ fn route_owner(
             let materialized = input.topology.destinations[success];
             optional = input.topology.only_reachable_incoming(materialized) != Some(success)
                 || input.topology.reachable_avoiding(facts.graph.entry, *creation, &[materialized]);
-            if optional && (holder != receiver || !forwarded.is_empty()
+            if optional && (!address.suffix().is_empty() || holder != receiver || !forwarded.is_empty()
                 || observed.resources.iter().any(|(operation, _)| input.solver.is_reachable(operation.point)
                     && !matches!(operation.intent, ResourceIntent::AllocateRaw { .. })))
             {
                 return Err(PendingRoute::Escape);
             }
         }
-        Some((*loan, origin, holder, optional))
+        Some(PublishedReference { loan: *loan, origin, holder, optional, address })
     } else { None };
 
     if departure.is_some() && publications.is_empty() && returned_reference.is_none() {
@@ -1970,9 +1981,9 @@ fn route_owner(
         || observed.escaping_captures().flat_map(|row| &row.possible_loans)
             .copied().any(refers_to_route)
         || observed.call_ports.outputs.iter().any(|(&position, loans)| loans.iter().copied().any(|loan|
-            refers_to_route(loan) && !matches!((departure, returned_reference),
-                (Some(OwnerDeparture::ThroughReference(output)), Some((returned, _, _, _)))
-                    if output == position && returned == loan)))
+            refers_to_route(loan) && !matches!((departure, returned_reference.as_ref()),
+                (Some(OwnerDeparture::ThroughReference(output)), Some(returned))
+                    if output == position && returned.loan == loan)))
         || observed.call_ports.arguments.iter().flat_map(|args| args.values().flatten()).copied().any(refers_to_route)
         || facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress))
         || observed.environment_cells.iter().any(|cell|
@@ -1988,9 +1999,9 @@ fn route_owner(
         start_actions.entry(put).or_default().push(Effect::ProjectMove { from: staged, to: Holder(to) });
     }
     let mut handoffs = Vec::new();
-    if let Some((_, _, holder, optional)) = returned_reference {
-        handoffs.push(if optional { Effect::PublishIfOwned(Holder(holder)) }
-            else { Effect::TransferToCaller(Holder(holder)) });
+    if let Some(returned) = &returned_reference {
+        handoffs.push(if returned.optional { Effect::PublishIfOwned(Holder(returned.holder)) }
+            else { Effect::TransferToCaller(Holder(returned.holder)) });
     }
     let mut call_handoffs = BTreeMap::<Point, Vec<Effect>>::new();
     let publication_base = base + start_actions.values().map(Vec::len).sum::<usize>();
@@ -2104,8 +2115,8 @@ fn route_owner(
         }
         if let Some(holders) = endpoints.get(&edge.to) {
             let loans = solver.candidates_at(edge.to).filter(|(loan, origin)| refers_to_route(*loan)
-                && !(edge.to == facts.completion && returned_reference.is_some_and(|(returned, published, _, _)|
-                    returned == *loan && published == *origin)))
+                && !(edge.to == facts.completion && returned_reference.as_ref().is_some_and(|returned|
+                    returned.loan == *loan && returned.origin == *origin)))
                 .collect::<Vec<_>>();
             if loans.into_iter().any(|(loan, origin)| solver.reaches_via(index, origin, loan)) {
                 return Err(PendingRoute::DependentLoan);
@@ -2125,7 +2136,8 @@ fn route_owner(
         _ => None,
     };
     let argument = match departure { Some(OwnerDeparture::Argument(site)) => Some(site), _ => None };
-    Ok(LocalReleaseRoute { holders: reached_holders, published, argument, obligations, terminal_states })
+    Ok(LocalReleaseRoute { holders: reached_holders, published,
+        returned_address: returned_reference.map(|row| row.address), argument, obligations, terminal_states })
 }
 
 #[cfg(test)]

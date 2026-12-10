@@ -1552,6 +1552,33 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn returning_a_field_keeps_the_outer_backing_distinct_from_the_result_address() {
+        use super::super::ownership_analysis::{derive, local_reference_owner_handoff, BodyDerivation, ReleaseGuard};
+        use super::super::ownership_resources::Placement;
+        use super::super::ownership_subplaces::Segment;
+        let (prepared, root) = prepare(r#"
+struct Packet { u8 prefix; u32 payload; }
+*u32() inspect = fn {
+    Packet packet = { .prefix = 3; .payload = 7; };
+    &packet.payload
+};
+"#);
+        let context = Context::validated(&root, None).expect("prepared root");
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let BodyDerivation::Observed { local, observed, .. } = &analysis.bodies[&context] else { panic!("typed owner"); };
+        let installed = local.bindings[0].install;
+        let [materialization] = local.topology().outgoing(installed) else { panic!("known installation edge"); };
+        let result = local_reference_owner_handoff(local, observed,
+            Placement { receiver: 0, materialization: *materialization }, 0)
+            .expect("exact projected address and parent receipt");
+        assert!(result.requires_original_base());
+        let address = result.returned_address.as_ref().unwrap();
+        assert_eq!(address.storage_root(), Some(&local.bindings[0].storage));
+        assert!(matches!(address.suffix(), [Segment::Field { name, .. }] if name == "payload"));
+        assert_eq!(result.returned_owner[0].guard, ReleaseGuard::ProvenLive);
+    }
+
+    #[test]
     fn one_frozen_index_value_replaces_the_literal_search() {
         use super::super::ownership_analysis::{derive_with_exact_indices, BodyDerivation};
         let (prepared, root) = prepare(r#"
