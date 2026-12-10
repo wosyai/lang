@@ -1615,6 +1615,7 @@ pub(super) fn local_imported_reference_release(
     invocation: usize,
     output: usize,
     receiver: usize,
+    optional_owner: bool,
 ) -> Result<LocalReleaseRoute, PendingRoute> {
     let facts = input.facts;
     let observed = input.observed;
@@ -1665,10 +1666,14 @@ pub(super) fn local_imported_reference_release(
         if facts.graph.impossible.contains(&edge) { continue; }
         if step.from == call.point && step.to == normal {
             has_normal_return = true;
-            overlay.entry(edge).or_default().push(Effect::AcquireTransferred(temporary));
+            overlay.entry(edge).or_default().push(if optional_owner {
+                Effect::AcquireTransferredIfPresent(temporary)
+            } else { Effect::AcquireTransferred(temporary) });
         }
         if step.from == site.install {
-            overlay.entry(edge).or_default().push(Effect::Move { from: temporary, to: owner });
+            overlay.entry(edge).or_default().push(if optional_owner {
+                Effect::ProjectMove { from: temporary, to: owner }
+            } else { Effect::Move { from: temporary, to: owner } });
         }
         if step.to == endpoint {
             let candidates = input.solver.candidates_at(endpoint).filter(|(candidate, _)| *candidate == loan)
@@ -1696,6 +1701,7 @@ pub(super) fn local_discarded_reference_release(
     invocation: usize,
     output: usize,
     discard: Point,
+    optional_owner: bool,
 ) -> Result<LocalReleaseRoute, PendingRoute> {
     let facts = input.facts;
     let call = facts.calls.get(invocation).ok_or(PendingRoute::UnresolvedTransport)?;
@@ -1718,7 +1724,9 @@ pub(super) fn local_discarded_reference_release(
     for (edge, row) in facts.graph.edges.iter().enumerate() {
         if facts.graph.impossible.contains(&edge) || !input.solver.is_reachable(row.from) { continue; }
         if row.from == call.point && row.to == normal {
-            actions.entry(edge).or_default().push(Effect::AcquireTransferred(owner));
+            actions.entry(edge).or_default().push(if optional_owner {
+                Effect::AcquireTransferredIfPresent(owner)
+            } else { Effect::AcquireTransferred(owner) });
             got = true;
         }
         if row.from == discard {

@@ -847,14 +847,15 @@ impl OwnershipDerivation<'_> {
             .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
         let owner_handoff = local_reference_owner_handoff(producing, observed, placement, position)
             .map_err(Open::Callee)?;
-        if !owner_handoff.owns_on_all_normal_returns {
-            return Err(Open::Callee(OpenReleaseSchedule::NoBranchPartition));
-        }
+        let optional = owner_handoff.exact_optional_result().map_err(Open::Callee)?;
         let mut input = ReleaseInputs::new(local, receives);
-        let route = ownership_resources::local_imported_reference_release(&mut input, index, position, receiving)
+        let route = ownership_resources::local_imported_reference_release(&mut input, index, position, receiving, optional)
             .map_err(|error| Open::Caller(OpenReleaseSchedule::Route(error)))?;
         let receiving_backing = ResourcePort::ReturnedBacking { executed, output: position };
-        let receiving_releases = anchor_release_schedule(local, local.resource_ports(), &receiving_backing, route)
+        let original_receipt = optional.then_some((&receiving_binding,
+            ReleaseGuard::ReturnedOwner { executed, output: position }));
+        let receiving_releases = anchor_release_schedule_with_receipt(
+            local, local.resource_ports(), &receiving_backing, route, original_receipt)
             .map_err(Open::Caller)?;
         Ok(ReturnedReferenceBoundary { caller: caller.clone(), callee, executed,
             reference, receiving_binding, receiving_backing, owner_handoff, receiving_releases })
@@ -906,16 +907,16 @@ impl OwnershipDerivation<'_> {
             else { return Err(Open::OpaqueCall); };
         let owner_handoff = local_reference_owner_handoff(producing, source, placement, output)
             .map_err(Open::Callee)?;
-        if !owner_handoff.owns_on_all_normal_returns {
-            return Err(Open::Callee(OpenReleaseSchedule::NoBranchPartition));
-        }
+        let optional = owner_handoff.exact_optional_result().map_err(Open::Callee)?;
         let mut receives = ReleaseInputs::new(local, observed);
-        let route = ownership_resources::local_discarded_reference_release(&mut receives, index, output, use_site.commit)
+        let route = ownership_resources::local_discarded_reference_release(&mut receives, index, output, use_site.commit, optional)
             .map_err(|why| Open::Caller(OpenReleaseSchedule::Route(why)))?;
         let allocation = ResourcePort::ReturnedBacking { executed: call.execution, output };
         let ports = ResourcePorts { bindings: vec![allocation.clone()], formals: Vec::new(),
             fields: Vec::new(), explicit: Vec::new() };
-        let caller_releases = anchor_release_schedule(local, &ports, &allocation, route).map_err(Open::Caller)?;
+        let receipt = optional.then_some((&allocation, ReleaseGuard::ReturnedOwner { executed: call.execution, output }));
+        let caller_releases = anchor_release_schedule_with_receipt(local, &ports, &allocation, route, receipt)
+            .map_err(Open::Caller)?;
         Ok(DiscardedReferenceBoundary { callee, executed: call.execution, output, owner_handoff, caller_releases })
     }
 }
@@ -939,6 +940,8 @@ pub(super) enum ReleaseGuard {
     /// Exact receipt produced by the binding's existing materialization.
     /// Failure never installs an owner; no pointer inspection is permitted.
     MaterializedAt(SemanticFlowEdge),
+    /// Identity of the receipt actually returned with this call result.
+    ReturnedOwner { executed: SemanticFlowPoint, output: usize },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1012,7 +1015,9 @@ pub(super) fn local_release_schedules(
                     && route.holders.len() == 1 && route.holders.contains(&placement.receiver)
                     && route.obligations.release.len() == 1)
                     .then_some(placement.materialization);
-                anchor_release_schedule_with_birth(local, ports, allocation, route, birth)
+                let receipt = birth.map(|edge| edge_anchor(local, edge)
+                    .map(|at| (allocation, ReleaseGuard::MaterializedAt(at)))).transpose()?;
+                anchor_release_schedule_with_receipt(local, ports, allocation, route, receipt)
             });
         (placement, plan)
     }).collect()
@@ -1033,6 +1038,16 @@ pub(super) struct PlannedOwnerHandoff {
     pub(super) owns_on_all_normal_returns: bool,
     pub(super) local_releases: Vec<AnchoredRelease>,
     pub(super) returned_owner: Vec<AnchoredHandoff>,
+}
+
+impl PlannedOwnerHandoff {
+    fn exact_optional_result(&self) -> Result<bool, OpenReleaseSchedule> {
+        if self.owns_on_all_normal_returns { return Ok(false); }
+        if let [AnchoredHandoff { guard: ReleaseGuard::MaterializedAt(_), .. }] = self.returned_owner.as_slice() {
+            return Ok(true);
+        }
+        Err(OpenReleaseSchedule::NoBranchPartition)
+    }
 }
 
 pub(super) fn local_owner_handoff(
@@ -1424,15 +1439,15 @@ fn anchor_release_schedule(
     allocation: &ResourcePort,
     route: LocalReleaseRoute,
 ) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
-    anchor_release_schedule_with_birth(local, ports, allocation, route, None)
+    anchor_release_schedule_with_receipt(local, ports, allocation, route, None)
 }
 
-fn anchor_release_schedule_with_birth(
+fn anchor_release_schedule_with_receipt(
     local: &LocalOriginFacts,
     ports: &ResourcePorts,
     allocation: &ResourcePort,
     route: LocalReleaseRoute,
-    birth: Option<usize>,
+    receipt: Option<(&ResourcePort, ReleaseGuard)>,
 ) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
     let rows = &route.obligations;
     require_no_violations(local, rows)?;
@@ -1445,8 +1460,8 @@ fn anchor_release_schedule_with_birth(
         let holder = ports.holder(row.holder.0).ok_or(OpenReleaseSchedule::MissingAnchor)?;
         let guard = if !rows.conditional_release.contains(row) {
             ReleaseGuard::ProvenLive
-        } else if let Some(birth) = birth.filter(|_| *holder == *allocation) {
-            ReleaseGuard::MaterializedAt(edge_anchor(local, birth)?)
+        } else if let Some((_, guard)) = receipt.as_ref().filter(|(receiving, _)| *receiving == holder) {
+            guard.clone()
         } else {
             let required = rows.release_predecessors.get(row).ok_or(OpenReleaseSchedule::NoBranchPartition)?;
             ReleaseGuard::Predecessors(required.iter().map(|&edge| edge_anchor(local, edge))

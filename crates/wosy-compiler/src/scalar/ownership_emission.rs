@@ -301,7 +301,8 @@ fn named_scope_disposition(
         ownership_analysis::ReleaseGuard::ProvenLive => NamedRetirementGuard::ProvenLive,
         ownership_analysis::ReleaseGuard::MaterializedAt(birth) =>
             NamedRetirementGuard::ExistingMaterialized { birth: *birth },
-        ownership_analysis::ReleaseGuard::Predecessors(_) => return None,
+        ownership_analysis::ReleaseGuard::Predecessors(_)
+        | ownership_analysis::ReleaseGuard::ReturnedOwner { .. } => return None,
     };
     Some(NamedDisposition::Retire(NamedRetirement {
         installed: *installed, receiver: *receiver, endpoint: edge, guard,
