@@ -207,15 +207,27 @@ impl ComptimeInputs {
         }
     }
 
-    pub fn key(&self) -> Result<ComptimeKey, Error> {
-        if self.identifier.is_empty() || self.identifier.contains(':')
-            || self.dependency_binding.as_ref().is_some_and(|binding| binding.is_empty() || binding.contains(':'))
-        {
-            return Err(Error::Invalid("comptime evaluator lacks its package-local identifier"));
+    pub fn wire_inputs(&self) -> wosy_protocol::comptime_key::EffectiveComptimeInputs {
+        wosy_protocol::comptime_key::EffectiveComptimeInputs {
+            package: self.package,
+            dependency_binding: self.dependency_binding.clone(),
+            identifier: self.identifier.clone(),
+            fragment_ir: self.fragment_ir.wire(),
+            result_schema: self.result_schema.wire(),
+            specialize: self.specialize,
+            consumed_values: self.consumed_values.wire(),
+            target_and_profile: self.target_and_profile.wire(),
+            runner_and_toolchain: self.runner_and_toolchain.wire(),
+            compile_parameters: self.compile_parameters.wire(),
+            build_permissions: self.build_permissions.wire(),
+            comptime_builder: self.comptime_builder.wire(),
+            watch_rules: self.watch_rules.wire(),
+            matching_files: self.matching_files.iter().map(|(path, id)| (path.clone(), id.wire())).collect(),
         }
-        let mut hash = blake3::Hasher::new_derive_key("Wosy comptime evaluator inputs v4");
-        hash.update(&serde_json::to_vec(self)?);
-        Ok(ComptimeKey(*hash.finalize().as_bytes()))
+    }
+
+    pub fn key(&self) -> Result<ComptimeKey, Error> {
+        self.wire_inputs().identity().map(|identity| ComptimeKey(identity.0)).map_err(Error::Io)
     }
 
     fn edges(&self) -> Result<Vec<Edge>, Error> {
@@ -425,6 +437,17 @@ mod tests {
             watch_rules: id,
             matching_files: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn wire_key_keeps_the_existing_canonical_hash() {
+        let mut selected = inputs();
+        selected.dependency_binding = Some("dep".into());
+        selected.matching_files.insert("owner/schema".into(), selected.watch_rules);
+        let mut old = blake3::Hasher::new_derive_key("Wosy comptime evaluator inputs v4");
+        old.update(&serde_json::to_vec(&selected).unwrap());
+        assert_eq!(selected.key().unwrap().0, *old.finalize().as_bytes());
+        assert_eq!(selected.declaration(), selected.wire_inputs().declaration());
     }
 
     /// Fixture represents a canonical one-byte scalar, not an analysis

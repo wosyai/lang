@@ -6,6 +6,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use wosy_syntax::SyntaxKind;
 
+pub mod comptime_key;
 pub mod source;
 
 pub const PROTOCOL_VERSION: u16 = 10;
