@@ -552,8 +552,8 @@ fn prepared_value_only_array_does_not_call_its_selected_allocator() {
 struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
 u8() inspect = fn {
     Heap heap = {
-        .alloc = fn(size, alignment) { core.system_panic(); null };
-        .free = fn(address) { address; };
+        .alloc = fn(size, alignment) { unsafe { core.alloc(size, alignment, core.global_region()) } };
+        .free = fn(address) { unsafe { core.free(address, core.global_region()); } };
     };
     $heap u8[2] values = [2, 7];
     values[1]
@@ -573,6 +573,7 @@ if (inspect() != 7) { core.system_panic(); };
         let ir = super::emit_prepared_owner_transport(&build, &plan,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
             None).unwrap_or_else(|failure| panic!("{target:?}: {failure}")).into_text();
+        assert!(!ir.contains("allocation_instance = call"), "{target:?}: {ir}");
         run_linked_ownership_fixture("value-only-custom-fixed-array", target, &ir);
     }
 }
