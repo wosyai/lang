@@ -1784,6 +1784,23 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn exclusive_formal_authorizes_its_own_use_without_claiming_its_backing() {
+        let (prepared, root) = prepare(r#"
+u8(*!u8) inspect = fn(writer) {
+    *writer = 5;
+    *writer
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared exclusive formal");
+        let [formal] = facts.incoming_loans.as_slice() else { panic!("expected one formal grant"); };
+        assert!(facts.sites.is_empty());
+        let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        assert!(observed.access_candidates.iter().any(|row|
+            row.checked.as_ref().is_some_and(|checked| checked.direct_authority == Some(formal.loan))));
+    }
+
+    #[test]
     fn an_instantiated_parameter_has_its_concrete_reference_ownership_policy() {
         let (prepared, root) = prepare(r#"
 generic T;

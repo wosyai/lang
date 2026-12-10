@@ -73,12 +73,22 @@ fn unique_grant_parent(
     Some(*grant)
 }
 
+/// A checked formal owns its entry grant within this activation.
+/// This is not permission to certify its backing or any different
+/// incoming grant. Deferred invocation outputs, captures from another
+/// activation, and unresolved projected inputs still need substitution.
+fn formal_entry_grant(facts: &LocalOriginFacts, loan: Loan) -> bool {
+    facts.incoming_loans.binary_search_by_key(&loan, |row| row.loan).ok()
+        .is_some_and(|index| matches!(&facts.incoming_loans[index].source, IncomingSource::Parameter { .. }))
+}
+
 fn descends_from(facts: &LocalOriginFacts, solver: &mut Origins<'_>, mut child: Loan, ancestor: Loan) -> bool {
     let mut seen = BTreeSet::new();
     while seen.insert(child) {
         let Some(parent) = unique_grant_parent(facts, solver, child) else { return false; };
         if parent == ancestor {
-            return facts.sites.get(ancestor.0).is_some_and(|site| !solver.can_reissue(site.creation));
+            return formal_entry_grant(facts, ancestor)
+                || facts.sites.get(ancestor.0).is_some_and(|site| !solver.can_reissue(site.creation));
         }
         child = parent;
     }
@@ -220,12 +230,12 @@ pub(super) fn refine_conflicts(
                 PlaceRoot::CheckedReference { ty: SemanticType::CheckedReference { mutability, .. }, .. }
                     if !probe.needs_exclusive || *mutability == ScalarReferenceMutability::Mutable
             );
+            let exact_local_grant = facts.sites.get(loan.0).is_some_and(|site|
+                !solver.can_reissue(site.creation) || origins.iter().all(|&source|
+                    !solver.different_generation(probe.point, source, operand, loan)));
             let direct_authority = (grants == [loan] && grants_requested_access
-                && facts.sites.get(loan.0).is_some_and(|site|
-                    (!probe.needs_exclusive || site.mode == ScalarReferenceMutability::Mutable)
-                        && (!solver.can_reissue(site.creation) || origins.iter().all(|&source|
-                            !solver.different_generation(probe.point, source, operand, loan)))
-                )).then_some(loan);
+                && (!probe.needs_exclusive || loan_mutability(facts, loan) == Some(ScalarReferenceMutability::Mutable))
+                && (exact_local_grant || formal_entry_grant(facts, loan))).then_some(loan);
             let reborrow_authority = match grants.as_slice() {
                 [grant] if *grant != loan && grants_requested_access
                     && (!probe.needs_exclusive || loan_mutability(facts, *grant) == Some(ScalarReferenceMutability::Mutable))
