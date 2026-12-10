@@ -1052,8 +1052,9 @@ impl OwnershipDerivation<'_> {
         let receiving_backing = ResourcePort::ReturnedBacking { executed, output: owner_output };
         let original_receipt = (optional || !route.authored_releases.is_empty()).then_some((&receiving_binding,
             ReleaseGuard::ReturnedOwner { executed, output: owner_output }));
-        let receiving_releases = anchor_release_schedule_with_receipt(
-            local, local.resource_ports(), &receiving_backing, route.route, original_receipt)
+        let receiving_releases = anchor_release_schedule_with_holder(
+            local, local.resource_ports(), &receiving_backing, route.route, original_receipt,
+            replacement.map(|_| (receiving, &receiving_binding)))
             .map_err(Open::Caller)?;
         let authored_edges = route.authored_releases.into_iter().map(|point| {
             let at = local.point_anchors.get(point.0).ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
@@ -1842,6 +1843,17 @@ fn anchor_release_schedule_with_receipt(
     route: LocalReleaseRoute,
     receipt: Option<(&ResourcePort, ReleaseGuard)>,
 ) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
+    anchor_release_schedule_with_holder(local, ports, allocation, route, receipt, None)
+}
+
+fn anchor_release_schedule_with_holder(
+    local: &LocalOriginFacts,
+    ports: &ResourcePorts,
+    allocation: &ResourcePort,
+    route: LocalReleaseRoute,
+    receipt: Option<(&ResourcePort, ReleaseGuard)>,
+    replacement: Option<(usize, &ResourcePort)>,
+) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
     let rows = &route.obligations;
     require_no_violations(local, rows)?;
     if route.terminal_states.iter().any(|state|
@@ -1850,7 +1862,11 @@ fn anchor_release_schedule_with_receipt(
         return Err(OpenReleaseSchedule::LiveTerminalOwner);
     }
     rows.release.iter().map(|row| {
-        let holder = ports.holder(row.holder.0).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        // The solver tracks the physical slot; this route installs a new
+        // owner at the assignment, not at that slot's initial declaration.
+        let holder = replacement.filter(|(slot, _)| *slot == row.holder.0)
+            .map(|(_, holder)| holder).or_else(|| ports.holder(row.holder.0))
+            .ok_or(OpenReleaseSchedule::MissingAnchor)?;
         let guard = if !rows.conditional_release.contains(row) {
             ReleaseGuard::ProvenLive
         } else if let Some((_, guard)) = receipt.as_ref().filter(|(receiving, _)| *receiving == holder) {
