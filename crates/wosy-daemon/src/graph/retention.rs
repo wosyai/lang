@@ -41,6 +41,7 @@ pub(super) struct Lease {
 
 pub struct CasStore {
     directory: PathBuf,
+    owner: [u8; 32],
     uploads: Mutex<BTreeMap<BlobId, usize>>,
 }
 
@@ -66,9 +67,35 @@ impl Drop for UploadedBlob<'_> {
 }
 
 impl CasStore {
-    pub fn open(path: &Path) -> io::Result<Self> {
+    pub fn open(path: &Path, graph: &GraphStore) -> io::Result<Self> {
+        use std::io::ErrorKind;
         fs::create_dir_all(path)?;
-        Ok(Self { directory: path.to_path_buf(), uploads: Mutex::new(BTreeMap::new()) })
+        let own = path.join(".wosy-cas-owner");
+        match fs::symlink_metadata(&own) {
+            Ok(metadata) if metadata.file_type().is_file() && metadata.len() == 32 => {
+                if fs::read(&own)?.as_slice() != graph.instance {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "CAS belongs to a different graph"));
+                }
+            }
+            Ok(_) => return Err(io::Error::new(ErrorKind::InvalidData, "invalid CAS owner marker")),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if fs::read_dir(path)?.next().is_some() {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "refusing to adopt a nonempty unowned CAS"));
+                }
+                let mut file = OpenOptions::new().write(true).create_new(true).open(&own)?;
+                file.write_all(&graph.instance)?;
+                file.sync_all()?;
+                #[cfg(unix)]
+                File::open(path)?.sync_all()?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(Self { directory: path.to_path_buf(), owner: graph.instance, uploads: Mutex::new(BTreeMap::new()) })
+    }
+
+    pub(super) fn check_owner(&self, graph: &GraphStore) -> Result<(), Error> {
+        if self.owner == graph.instance { Ok(()) }
+        else { Err(Error::Invalid("CAS is not owned by the selected compiler graph")) }
     }
 
     fn path(&self, id: BlobId) -> PathBuf {
@@ -300,6 +327,7 @@ impl GraphStore {
     async fn confirm_pin_inner(
         &self, principal: Retainer, name: &str, root: SnapshotId, cas: &CasStore, authority_at: Option<u64>,
     ) -> Result<bool, Error> {
+        cas.check_owner(self)?;
         if name.is_empty() { return Err(Error::Invalid("pin name is empty")); }
         let _publication = self.publication.read().await;
         let key = retained_key(PIN, principal, name.as_bytes());

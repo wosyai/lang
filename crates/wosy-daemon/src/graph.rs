@@ -25,6 +25,8 @@ pub use jobs::{JobClaim, JobId, JobPhase, JobPriority, JobRequest, JobStatus};
 pub use retention::{BlobId, CasStore, UploadedBlob, LeaseId, LeaseGrant, Retainer};
 
 const FORMAT: u32 = 1;
+const STORE_HEADER: &[u8] = &[0];
+const STORE_SCHEMA: u32 = 1;
 const NODE: u8 = 1;
 const INTERN: u8 = 2;
 const OUT: u8 = 3;
@@ -186,8 +188,15 @@ impl Node {
     pub fn id(&self) -> Result<NodeId, Error> { Ok(encoded(self)?.0) }
 }
 
+#[derive(Serialize, Deserialize)]
+struct StoreHeader {
+    schema: u32,
+    instance: [u8; 32],
+}
+
 pub struct GraphStore {
     tree: Tree,
+    instance: [u8; 32],
     publication: tokio::sync::RwLock<()>,
 }
 
@@ -200,7 +209,11 @@ impl GraphStore {
             .with_enable_vlog(false)
             .with_versioning(false, 0)
             .build_async().await?;
-        Ok(Self { tree, publication: tokio::sync::RwLock::new(()) })
+        let header = match initialize_store(&tree, path).await {
+            Ok(header) => header,
+            Err(error) => { let _ = tree.close().await; return Err(error); }
+        };
+        Ok(Self { tree, instance: header.instance, publication: tokio::sync::RwLock::new(()) })
     }
 
     pub async fn close(&self) -> Result<(), Error> { Ok(self.tree.close().await?) }
@@ -306,6 +319,40 @@ impl GraphStore {
     pub fn parents(&self, to: NodeId) -> Result<Vec<(NodeId, u32)>, Error> {
         let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
         reverse(&tx, to)
+    }
+}
+
+async fn initialize_store(tree: &Tree, path: &Path) -> Result<StoreHeader, Error> {
+    use std::{sync::atomic::{AtomicU64, Ordering}, time::{SystemTime, UNIX_EPOCH}};
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let mut tx = tree.begin()?.with_durability(Durability::Immediate);
+        if let Some(bytes) = tx.get_for_update(STORE_HEADER)? {
+            let found: StoreHeader = serde_json::from_slice(&bytes)?;
+            if found.schema != STORE_SCHEMA {
+                return Err(Error::Invalid("incompatible compiler graph store schema"));
+            }
+            return Ok(found);
+        }
+        {
+            let mut entries = tx.range(vec![0], vec![u8::MAX])?;
+            entries.seek_first()?;
+            if entries.valid() {
+                return Err(Error::Invalid("directory contains a graph from an unrecognized store"));
+            }
+        }
+        let mut hash = blake3::Hasher::new_derive_key("Wosy persistent graph instance v1");
+        hash.update(std::fs::canonicalize(path)?.to_string_lossy().as_bytes());
+        hash.update(&SystemTime::now().duration_since(UNIX_EPOCH).map_err(std::io::Error::other)?.as_nanos().to_be_bytes());
+        hash.update(&std::process::id().to_be_bytes());
+        hash.update(&GENERATION.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+        let header = StoreHeader { schema: STORE_SCHEMA, instance: *hash.finalize().as_bytes() };
+        tx.set(STORE_HEADER.to_vec(), serde_json::to_vec(&header)?)?;
+        match tx.commit().await {
+            Ok(()) => return Ok(header),
+            Err(surrealkv::Error::TransactionWriteConflict | surrealkv::Error::TransactionRetry) => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
@@ -598,7 +645,7 @@ mod tests {
         let (second, _) = seed(2);
         let second_id = graph.publish(&second, []).await.unwrap();
         let owner = Retainer::from_authenticated([7; 32]);
-        let cas = CasStore::open(&dir.0.join("cas")).unwrap();
+        let cas = CasStore::open(&dir.0.join("cas"), &graph).unwrap();
         graph.confirm_pin(owner, "kept", first_id, &cas).await.unwrap();
         graph.renew_lease(owner, LeaseId([1; 32]), second_id, 900).await.unwrap();
         assert!(matches!(graph.collect_graph(800, 500).await.unwrap(),
@@ -634,7 +681,7 @@ mod tests {
         let (discard, _) = seed(2);
         let discard_id = graph.publish(&discard, []).await.unwrap();
         let owner = Retainer::from_authenticated([6; 32]);
-        let cas = CasStore::open(&dir.0.join("cas")).unwrap();
+        let cas = CasStore::open(&dir.0.join("cas"), &graph).unwrap();
         graph.confirm_pin(owner, "live40", keep_id, &cas).await.unwrap();
         assert!(matches!(graph.collect_graph(500, 4).await.unwrap(),
             Collection::Swept { roots_evicted: 1, nodes_reclaimed: 1 }));
