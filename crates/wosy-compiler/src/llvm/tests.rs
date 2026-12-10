@@ -97,6 +97,26 @@ fn run_linked_ownership_fixture(name: &str, target: ScalarTargetLayout, ir: &str
 }
 
 #[test]
+fn prepared_projected_emission_instance_distinguishes_same_width_types() {
+    let prepared = prepare_initializer_test(r#"%%start
+generic Z;
+Z(Z) choose = fn(value) { value };
+%%end
+"#, ScalarTargetLayout::NATIVE64);
+    let item = prepared.project().modules[0].items.iter().position(|item|
+        matches!(item, ScalarItem::Function(function) if function.name == "choose")).unwrap();
+    let mut substitutions = BTreeMap::from([("Z".into(), ScalarType::I8)]);
+    let first = prepared.bind_emission_instance(0, item, None, &substitutions).unwrap();
+    use crate::{SemanticPrimitive as P, SemanticType as S};
+    assert_eq!(first.type_arguments, [S::Primitive(P::I8)]);
+    substitutions.insert("Z".into(), ScalarType::U8);
+    assert_ne!(prepared.bind_emission_instance(0, item, None, &substitutions), Some(first));
+    substitutions.remove("Z");
+    substitutions.insert("B".into(), ScalarType::U8);
+    assert!(prepared.bind_emission_instance(0, item, None, &substitutions).is_none());
+}
+
+#[test]
 fn prepared_projected_producer_publishes_the_original_record_before_scope_cleanup() {
     let text = r#"%%start
 struct Packet { u8 prefix; u32 payload; }
