@@ -229,13 +229,13 @@ type ContractScope = (Root, usize, Option<ActivationId>);
 
 struct PendingGateReachability {
     root: Root,
-    activation: ActivationId,
+    activation: Option<ActivationId>,
     gates: HashSet<usize>,
 }
 
 impl PendingGateReachability {
     fn excludes(&self, scope: &ContractScope) -> bool {
-        self.root == scope.0 && scope.2.as_ref() == Some(&self.activation)
+        self.root == scope.0 && scope.2 == self.activation
             && !self.gates.contains(&scope.1)
     }
 }
@@ -4325,8 +4325,20 @@ impl PreparedExecution<'_> {
     /// gate only within its same live root activation. Unknown dispatch,
     /// other frames and implicit lifecycle operations are not local edges.
     fn reachable_pending_gates(&mut self, execution: &ExecutionPartition) -> Option<PendingGateReachability> {
-        let call = execution.root_call.as_ref()?;
-        let root = call.activation.target.root();
+        let (root, activation) = match execution.root_call.as_ref() {
+            Some(call) => (call.activation.target.root(), Some(call.activation.id().clone())),
+            None if matches!(execution.entry_root, Root::ModuleInitialization(_)) => {
+                let root = execution.entry_root.clone();
+                let SemanticLookup::Found(flow) = self.flow(&root) else { return None; };
+                // A startup region has no ActivationId. Do not collapse
+                // any other module entry routed by namespace dispatch.
+                if flow.edges.iter().flat_map(|edge| [edge.from, edge.to])
+                    .any(|point| matches!(point, Point::Dispatch { .. }))
+                { return None; }
+                (root, None)
+            }
+            None => return None,
+        };
         if !execution.deferred_cycles.is_empty()
             || execution.pending.iter().any(|pending| pending.root != root)
             || execution.calls.iter().enumerate().any(|(observation, child)|
@@ -4346,13 +4358,14 @@ impl PreparedExecution<'_> {
             }
             work.extend(successors.iter().map(|edge| edge.to));
         }
-        Some(PendingGateReachability { root, activation: call.activation.id().clone(), gates })
+        Some(PendingGateReachability { root, activation, gates })
     }
 
     pub(super) fn flow_point_stays_in_frame(&mut self, root: &Root, point: Point) -> bool {
         let local_core = |this: &mut Self, occurrence| matches!(this.invocation(root, occurrence),
             SemanticLookup::Found(invocation) if matches!(invocation.target,
-                SemanticInvocationTarget::Core(CoreOperationId::SizeOf | CoreOperationId::AlignOf)));
+                SemanticInvocationTarget::Core(CoreOperationId::SizeOf | CoreOperationId::AlignOf
+                    | CoreOperationId::UintToFloat | CoreOperationId::SintToFloat)));
         match point {
             Point::Enter(_) | Point::Leave(_) | Point::Item { .. } | Point::Terminal
             | Point::AnalysisGate { .. } | Point::AnalysisReport { .. } => true,

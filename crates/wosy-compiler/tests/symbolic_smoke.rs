@@ -3325,3 +3325,32 @@ fn only_pending_corridors_that_can_reach_the_same_narrow_gate_delay_its_failure(
     assert!(!alternative.pending.is_empty());
     assert!(alternative.contract_failures.is_empty());
 }
+
+#[test]
+fn a_local_startup_narrow_can_report_without_distributed_or_namespace_assumptions() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "local-narrow.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        env = extern wasm "env" { bool() choose; u64() number; };
+        bool use_gate = env.choose();
+        u64 passed = env.number();
+        if (use_gate) {
+            core.narrow(false, {.stdout = ""; .stderr = "local startup gate empty"; .code = 1; .files = [];});
+        } else {
+            core.uint_to_float<f32>(passed);
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(partition) = evaluator.partition_target(&(&source).into())
+        else { panic!("actual prepared startup"); };
+    assert!(partition.root_call.is_none());
+    assert!(!partition.pending.is_empty());
+    assert_eq!(partition.calls.len(), 2);
+    assert!(partition.call_completions.iter().all(|row| !row.open));
+    assert!(matches!(&partition.contract_failures[..], [failure]
+        if matches!(failure.root, Root::ModuleInitialization(_)) && failure.kind == wosy_compiler::symbolic::Contract::Narrow));
+}
