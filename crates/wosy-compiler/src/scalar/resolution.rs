@@ -1230,7 +1230,7 @@ pub(super) fn resolve_type_in_project(
     resolve_scoped_type_in_project(ty, declarations, current_module, &[])
 }
 
-fn resolve_scoped_type_in_project(
+pub(super) fn resolve_scoped_type_in_project(
     ty: &ScalarType,
     declarations: &ScalarDeclarationEnvironment,
     current_module: usize,

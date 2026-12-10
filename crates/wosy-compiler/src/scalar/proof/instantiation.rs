@@ -150,7 +150,7 @@ impl ProofInstantiations {
                 .ok_or(Error::IncompatibleHeader)?;
             let namespace = self.namespace.get_or_init(|| typing::prepared_namespace(prepared));
             let (diagnostics, seeds) = typing::check_instance(
-                prepared, ordinal, &mut binding, &self.declarations, &self.overloads, namespace,
+                prepared, ordinal, &mut binding, &self.declarations, &self.overloads, namespace, &[],
             );
             if !diagnostics.is_empty() { return Err(Error::Diagnostics(diagnostics)); }
             let regions = reference::resolve_instantiated_proof_regions(&project.modules, proof, seeds, &[])
@@ -199,7 +199,7 @@ impl ProofInstantiations {
                 .ok_or(Error::IncompatibleHeader)?;
             let namespace = self.namespace.get_or_init(|| typing::prepared_namespace(prepared));
             let (diagnostics, seeds) = typing::check_instance(
-                prepared, ordinal, &mut binding, &self.declarations, &self.overloads, namespace,
+                prepared, ordinal, &mut binding, &self.declarations, &self.overloads, namespace, &arm.generic_parameters,
             );
             if !diagnostics.is_empty() { return Err(Error::Diagnostics(diagnostics)); }
             let regions = reference::resolve_instantiated_proof_regions(

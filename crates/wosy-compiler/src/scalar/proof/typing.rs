@@ -10,12 +10,12 @@ use super::*;
 use super::super::{
     derive_expression, derive_type, expect_module_type, expression_type_in_module_expected,
     ScalarAssignment, ScalarBinding, ScalarBindingOutput, ScalarBindingOutputOrigin, ScalarBlock, ScalarBlockItem, ScalarOutput, ScalarOutputSequence, ScalarOutputValue, ScalarReferenceMutability, ScalarOverloadSelection,
-    is_integer_type, validate_module_type, BinaryOperator, ScalarAssignmentOwners, ScalarDeclarationEnvironment, ScalarExpression,
+    is_integer_type, validate_module_generic_type, BinaryOperator, ScalarAssignmentOwners, ScalarDeclarationEnvironment, ScalarExpression,
     ScalarGenericParameter, ScalarInferenceBuilder, ScalarItem, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, ScalarFieldReference, ScalarPlace, ScalarStructFieldId, scalar_place_target_span, span_of,
 };
 use super::super::inference::PreparationOccurrenceTyping;
 use super::super::typecheck::{match_enum_access, match_payload_type};
-use super::super::resolution::{module_nominal_types, resolve_expression_types_project, resolve_module_item_places, resolve_type_in_project};
+use super::super::resolution::{module_nominal_types, resolve_expression_types_project, resolve_module_item_places, resolve_scoped_type_in_project};
 
 #[derive(Clone, Default)]
 struct Scope {
@@ -572,6 +572,7 @@ struct Checker<'p> {
     declarations: &'p ScalarDeclarationEnvironment,
     overloads: ScalarTypingView<'p>,
     proof_signatures: &'p ProofNamespace,
+    generic_parameters: &'p [ScalarGenericParameter],
     regions: Vec<Option<ProofRegionSeed>>,
     owners: ScalarAssignmentOwners,
     diagnostics: Vec<Diagnostic>,
@@ -597,7 +598,7 @@ pub(super) fn check(
         let mut family_regions = Vec::new();
         for binding in family {
             let (mut errors, seeds) = check_one(project, &modules, proof, binding,
-                declarations, overloads, &proof_signatures);
+                declarations, overloads, &proof_signatures, &[]);
             diagnostics.append(&mut errors);
             family_regions.push(seeds);
         }
@@ -609,12 +610,12 @@ pub(super) fn check(
 pub(super) fn check_instance(
     prepared: &super::super::PreparedScalarProject, ordinal: usize, binding: &mut TypedProofForBinding,
     declarations: &ScalarDeclarationEnvironment, overloads: &ScalarOverloadEnvironment,
-    proof_signatures: &ProofNamespace,
+    proof_signatures: &ProofNamespace, generic_parameters: &[ScalarGenericParameter],
 ) -> (Vec<Diagnostic>, Vec<Option<ProofRegionSeed>>) {
     let project = prepared.project();
     let proofs = prepared.proof_declarations();
     check_one(project, &modules(project), &proofs[ordinal], binding,
-        declarations, overloads, proof_signatures)
+        declarations, overloads, proof_signatures, generic_parameters)
 }
 
 pub(super) fn prepared_namespace(prepared: &super::super::PreparedScalarProject) -> ProofNamespace {
@@ -669,6 +670,7 @@ fn check_one(
     project: &ScalarProject, modules: &[ScalarModuleTyping<'_>], proof: &ProofDeclaration,
     binding: &mut TypedProofForBinding, declarations: &ScalarDeclarationEnvironment,
     overloads: &ScalarOverloadEnvironment, proof_signatures: &ProofNamespace,
+    generic_parameters: &[ScalarGenericParameter],
 ) -> (Vec<Diagnostic>, Vec<Option<ProofRegionSeed>>) {
     let (module, owner) = project.modules.iter().enumerate().find(|(_, module)| module.source == proof.source)
         .expect("proof declaration was registered against the prepared module");
@@ -678,6 +680,7 @@ fn check_one(
         declarations,
         overloads: overloads.typing(module),
         proof_signatures,
+        generic_parameters,
         regions: Vec::new(),
         owners: ScalarAssignmentOwners::new(&[]),
         diagnostics: Vec::new(),
@@ -761,10 +764,10 @@ impl Checker<'_> {
     }
 
     fn binding_type(&mut self, node: &CstNode, base: u32) -> ScalarType {
-        let ty = resolve_type_in_project(&derive_type(node), self.declarations, self.module);
+        let ty = resolve_scoped_type_in_project(&derive_type(node), self.declarations, self.module, self.generic_parameters);
         let start = self.diagnostics.len();
         let module = &self.modules[self.module];
-        validate_module_type(module.source, &ty, byte_span(node), &mut self.diagnostics);
+        validate_module_generic_type(module, &ty, byte_span(node), self.generic_parameters, &mut self.diagnostics);
         shift_diagnostics(&mut self.diagnostics[start..], module.source, base);
         ty
     }
@@ -792,7 +795,7 @@ impl Checker<'_> {
         self.project_for_typing(cursor, base, &mut scope, entry, &mut green, &mut special, &mut deferred_exists, false);
         let projected = CstNode::new_root(green.finish());
         let mut expression = derive_expression(&projected);
-        resolve_expression_types_project(&mut expression, self.declarations, self.module, &[]);
+        resolve_expression_types_project(&mut expression, self.declarations, self.module, self.generic_parameters);
         let raw_span = byte_span(&projected);
         let module = &self.modules[self.module];
         // Preserve the same semantic tag, payload-place and field facts
