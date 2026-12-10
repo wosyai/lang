@@ -228,9 +228,35 @@ impl PathCondition {
     /// Valid only for conditions represented exactly in this domain. An
     /// operation a domain cannot interpret must not become a fresh input here.
     pub fn fact(&self, condition: &Condition) -> ConditionFact {
-        if self.refine(condition, false).is_empty() { ConditionFact::AlwaysTrue }
-        else if self.refine(condition, true).is_empty() { ConditionFact::AlwaysFalse }
-        else { ConditionFact::BothPossible }
+        use ConditionFact::{AlwaysFalse, AlwaysTrue, BothPossible};
+        let classify = |truth| match truth {
+            Some(true) => AlwaysTrue,
+            Some(false) => AlwaysFalse,
+            None => BothPossible,
+        };
+        match condition {
+            Condition::Constant(truth) => classify(Some(*truth)),
+            Condition::Input(input) => classify(self.booleans.get(&BooleanName::Input(*input)).copied()),
+            Condition::Generated(id) => classify(self.booleans.get(&BooleanName::Generated(id.clone())).copied()),
+            Condition::Compare(difference, relation) => {
+                // This is a feasible integer difference-constraints graph.
+                // Its projection to one difference is the entire interval
+                // between the two exact shortest-path bounds (including an
+                // unbounded endpoint). No successor graphs are necessary.
+                classify(self.integers.difference_bounds(difference).decide_zero(*relation))
+            }
+            Condition::Not(inner) => match self.fact(inner) {
+                AlwaysTrue => AlwaysFalse,
+                AlwaysFalse => AlwaysTrue,
+                BothPossible => BothPossible,
+            },
+            Condition::And(..) | Condition::Or(..) => {
+                // Correlated compound predicates still need partitioning.
+                if self.refine(condition, false).is_empty() { AlwaysTrue }
+                else if self.refine(condition, true).is_empty() { AlwaysFalse }
+                else { BothPossible }
+            }
+        }
     }
 }
 

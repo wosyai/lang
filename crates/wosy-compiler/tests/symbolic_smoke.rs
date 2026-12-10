@@ -11,6 +11,31 @@ use wosy_compiler::symbolic::{
 };
 use wosy_syntax::{ByteSpan, SourceIdentity, SourceSpan};
 
+#[test]
+fn leaf_facts_agree_with_partition_on_the_original_difference_domain() {
+    let x = Term::variable(Variable(0));
+    let y = Term::variable(Variable(1));
+    let z = Term::variable(Variable(2));
+    let default = PathCondition::default();
+    let limit = |a: &Term, b: &Term, relation| Condition::Compare(Difference::new(a.clone(), b.clone()), relation);
+    let one_sided = default.refine(&limit(&x, &y, Relation::Le), true).pop().unwrap();
+    let strict = one_sided.refine(&limit(&y, &z, Relation::Lt), true).pop().unwrap();
+    let exact = one_sided.refine(&limit(&y, &x, Relation::Le), true).pop().unwrap();
+    for path in [default, one_sided, strict, exact] {
+        for (a, b) in [(&x, &y), (&x, &z), (&z, &x), (&y, &y)] {
+            for displacement in [-2, -1, 0, 1, 2] {
+                for relation in [Relation::Eq, Relation::Ne, Relation::Lt, Relation::Le, Relation::Gt, Relation::Ge] {
+                    let predicate = limit(&a.translate(displacement), b, relation);
+                    let oracle = if path.refine(&predicate, false).is_empty() { ConditionFact::AlwaysTrue }
+                        else if path.refine(&predicate, true).is_empty() { ConditionFact::AlwaysFalse }
+                        else { ConditionFact::BothPossible };
+                    assert_eq!(path.fact(&predicate), oracle, "{predicate:?}");
+                }
+            }
+        }
+    }
+}
+
 struct Host;
 
 impl RegionInputs for Host {
