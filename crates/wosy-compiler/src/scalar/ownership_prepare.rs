@@ -611,6 +611,13 @@ pub(super) fn closure_constructions(
     session: &mut SemanticQuerySession<'_>,
     parent: &SemanticExecutionAddress,
 ) -> Result<Vec<ClosureConstruction>, MissingPlaceFact> {
+    closure_constructions_where(session, parent, |_| true)
+}
+
+fn closure_constructions_where(
+    session: &mut SemanticQuerySession<'_>, parent: &SemanticExecutionAddress,
+    reachable: impl Fn(SemanticFlowPoint) -> bool,
+) -> Result<Vec<ClosureConstruction>, MissingPlaceFact> {
     use SemanticExecutionAddress as Address;
     let SemanticFact::ClosureSites(sites) = read(session, SemanticQuery::ClosureSites(parent.clone()))?
     else { return Err(MissingPlaceFact::InvalidShape); };
@@ -619,12 +626,14 @@ pub(super) fn closure_constructions(
         Address::ModuleInitialization(id) => (SemanticLexicalRoot::ModuleInitialization(id.clone()), &[][..]),
         Address::Closure { root, path } => (root.clone(), path.as_slice()),
     };
-    sites.into_iter().map(|site| {
+    sites.into_iter().filter_map(|site| {
         let point = match site {
             SemanticClosureSite::LocalFunction { block, item } => SemanticFlowPoint::Item { block, item },
             SemanticClosureSite::Literal { occurrence } =>
                 SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)),
         };
+        reachable(point).then_some((site, point))
+    }).map(|(site, point)| {
         let mut path = prefix.to_vec();
         path.push(site);
         let invocation_root = Address::Closure { root: outer.clone(), path };
@@ -814,6 +823,32 @@ fn prepare_call(
     })
 }
 
+/// Project only structurally executable points before making effect
+/// queries. In particular, a comptime recipe may share the enclosing
+/// occurrence numbering without being part of runtime execution. Keep
+/// the original prepared edge identities and ordering; do not infer
+/// that an authored Boolean or match alternative is infeasible here.
+fn restrict_to_runtime_entry(
+    mut flow: SemanticFlow,
+) -> (SemanticFlow, std::collections::HashSet<SemanticFlowPoint>) {
+    use std::collections::{HashMap, HashSet};
+    let mut successors = HashMap::<_, Vec<_>>::new();
+    for edge in &flow.edges {
+        successors.entry(edge.from).or_default().push(edge.to);
+    }
+    let mut runtime = HashSet::from([flow.entry]);
+    let mut work = vec![flow.entry];
+    while let Some(point) = work.pop() {
+        if let Some(targets) = successors.get(&point) {
+            for &target in targets {
+                if runtime.insert(target) { work.push(target); }
+            }
+        }
+    }
+    flow.edges.retain(|edge| runtime.contains(&edge.from));
+    (flow, runtime)
+}
+
 /// Collect the place-based operations that evaluate at an actual CFG point.
 /// A checked address is an intent, not an issuance: the allocation state
 /// may resolve the value to null on this path. Assignment writes belong to
@@ -825,6 +860,7 @@ pub(super) fn place_accesses(
     let SemanticFact::Flow(flow) = read(session, SemanticQuery::Flow(root.clone()))? else {
         return Err(MissingPlaceFact::InvalidShape);
     };
+    let (flow, runtime_points) = restrict_to_runtime_entry(flow);
     let ordinals = flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter_map(|point| {
         match point {
             SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal))
@@ -949,7 +985,7 @@ pub(super) fn place_accesses(
         }
     }
     let materializations = fallible_materializations(session, root, &flow, &bindings)?;
-    let closures = closure_constructions(session, root)?;
+    let closures = closure_constructions_where(session, root, |point| runtime_points.contains(&point))?;
     let resource_intents: Vec<_> = calls.iter().filter_map(|call| {
         call.resource_intent().transpose().map(|intent| intent.map(|intent| (call.execution, intent)))
     }).collect::<Result<_, _>>()?;
@@ -978,6 +1014,29 @@ mod tests {
         ScalarTargetLayout, SemanticBodyId,
     };
     use wosy_syntax::SourceIdentity;
+
+    #[test]
+    fn runtime_projection_leaves_disconnected_prepared_recipe_unexecuted() {
+        use SemanticFlowPoint as P;
+        use SemanticNode as N;
+        use super::super::{SemanticFlowEdge, SemanticFlowGuard as Guard};
+        let entry = P::Enter(N::Expression(0));
+        let end = P::Leave(N::Expression(0));
+        let runtime_left = P::Execute(N::Expression(1));
+        let runtime_right = P::Execute(N::Expression(2));
+        let recipe_enter = P::Enter(N::Expression(3));
+        let recipe_effect = P::Execute(N::Expression(3));
+        let left = SemanticFlowEdge { from: entry, to: runtime_left, guard: Guard::Boolean { condition: 0, value: true } };
+        let right = SemanticFlowEdge { from: entry, to: runtime_right, guard: Guard::Boolean { condition: 0, value: false } };
+        let done = SemanticFlowEdge { from: runtime_right, to: end, guard: Guard::Next };
+        let disconnected = SemanticFlowEdge { from: recipe_enter, to: recipe_effect, guard: Guard::Next };
+        let disconnected_join = SemanticFlowEdge { from: recipe_effect, to: end, guard: Guard::Next };
+        let (runtime, points) = restrict_to_runtime_entry(SemanticFlow {
+            entry, completion: end, edges: vec![disconnected, left, disconnected_join, right, done],
+        });
+        assert_eq!(runtime.edges, [left, right, done]);
+        assert!(points.contains(&end) && !points.contains(&recipe_effect));
+    }
 
     #[test]
     fn indexed_read_is_anchored_to_its_execution_point() {
