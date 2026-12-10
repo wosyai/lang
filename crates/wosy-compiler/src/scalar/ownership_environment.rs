@@ -318,21 +318,25 @@ impl super::ownership_analysis::OwnershipDerivation<'_> {
         let BodyDerivation::Observed { environments, observed, .. } = self.bodies.get(caller)?
             else { return None; };
         let cell = environments.iter().find(|cell| &cell.cell == selected)?;
-        let mut proof = EnvironmentPlacementProof { cell: cell.cell.clone(),
-            placement: cell.placement, confined_passes: Vec::new() };
-        if cell.placement != CellPlacement::NeedsEscapeProof || cell.boundaries.is_empty() {
-            return Some(proof);
-        }
-        let candidates = cell.boundaries.iter().map(|boundary| {
-            let EnvironmentChannel::Argument { selected, position } = boundary.channel else { return None; };
-            observed.confined_passes.iter().find(|argument|
-                argument.selected == selected && argument.formal == position && argument.cells.contains(&cell.cell))
-                .cloned()
-        }).collect::<Option<Vec<_>>>();
-        if let Some(candidates) = candidates {
-            proof.placement = CellPlacement::Local;
-            proof.confined_passes = candidates;
-        }
-        Some(proof)
+        Some(refine_cell_placement(cell, observed))
     }
+}
+
+pub(super) fn refine_cell_placement(cell: &LexicalOwnerPlan, observed: &BodyObservations) -> EnvironmentPlacementProof {
+    let mut proof = EnvironmentPlacementProof { cell: cell.cell.clone(),
+        placement: cell.placement, confined_passes: Vec::new() };
+    if cell.placement != CellPlacement::NeedsEscapeProof || cell.boundaries.is_empty() {
+        return proof;
+    }
+    let candidates = cell.boundaries.iter().map(|boundary| {
+        let EnvironmentChannel::Argument { selected, position } = boundary.channel else { return None; };
+        observed.confined_passes.iter().find(|argument|
+            argument.selected == selected && argument.formal == position && argument.cells.contains(&cell.cell))
+            .cloned()
+    }).collect::<Option<Vec<_>>>();
+    if let Some(candidates) = candidates {
+        proof.placement = CellPlacement::Local;
+        proof.confined_passes = candidates;
+    }
+    proof
 }

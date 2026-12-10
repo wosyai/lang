@@ -4,7 +4,7 @@
 use super::ownership_analysis::{self, AnchoredFieldRelease, AnchoredRegionProof, AnchoredRelease, BodyDerivation, DiscardedReferenceBoundary,
     OpenArgumentHandoff, OpenReleaseSchedule, OwnershipDerivation, PlannedArgumentHandoff, ResourcePort, ReturnedReferenceBoundary};
 use super::ownership_closures::CellPlacement;
-use super::ownership_environment::{EnvironmentBoundary, EnvironmentPlacementProof};
+use super::ownership_environment::{refine_cell_placement, EnvironmentBoundary, EnvironmentPlacementProof};
 use super::ownership_flow::LocalOriginFacts;
 use super::ownership_prepare::{AllocatorSelection, PlaceRoot, ResourceIntent};
 use super::ownership_resources::{AllocatorVersion, FieldPlacement, PendingRoute, Placement, ScalarPlacement};
@@ -438,13 +438,21 @@ impl<'p> OwnershipDerivation<'p> {
         &self, context: &Context, requested: &[SemanticCaptureFact],
     ) -> Result<EnvironmentEmission<'p>, OpenReleaseSchedule> {
         use OpenReleaseSchedule::{MissingAnchor, Route};
-        let Some(BodyDerivation::Observed { environments, .. }) = self.bodies.get(context)
+        let Some(BodyDerivation::Observed { environments, observed, .. }) = self.bodies.get(context)
             else { return Err(MissingAnchor); };
-        let mut cells: Vec<BoundEnvironmentCell> = Vec::with_capacity(requested.len());
+        let mut by_cell = HashMap::with_capacity(environments.len());
+        for row in environments {
+            let key = (&row.cell.owner, &row.cell.storage);
+            if by_cell.insert(key, row).is_some() { return Err(MissingAnchor); }
+        }
+        let mut cells = Vec::with_capacity(requested.len());
+        let mut seen = HashSet::with_capacity(requested.len());
         for cell in requested {
-            if cells.iter().any(|row| row.placement.cell == *cell) { return Err(MissingAnchor); }
-            let source = environments.iter().find(|row| row.cell == *cell).ok_or(MissingAnchor)?;
-            let placement = self.refined_environment_placement(context, cell).ok_or(MissingAnchor)?;
+            let key = (&cell.owner, &cell.storage);
+            if !seen.insert(key) { return Err(MissingAnchor); }
+            let source = *by_cell.get(&key).ok_or(MissingAnchor)?;
+            if source.cell != *cell { return Err(MissingAnchor); }
+            let placement = refine_cell_placement(source, observed);
             let escape_boundaries = match placement.placement {
                 CellPlacement::NeedsEscapeProof => return Err(Route(PendingRoute::Escape)),
                 CellPlacement::Local | CellPlacement::Inherited => Vec::new(),
