@@ -541,7 +541,7 @@ fn borrowed_region_returns(
             RegionSubject::Binding(index) => {
                 let Some((site, member)) = local.bindings.get(index).zip(ports.bindings.get(index))
                     else { continue; };
-                for (&output, loans) in &observed.returns {
+                for (&output, loans) in &observed.call_ports.outputs {
                     for loan in loans {
                         let Some(issued) = local.sites.get(loan.0) else { continue; };
                         if matches!(&issued.place.root, PlaceRoot::Storage(storage) if *storage == site.storage) {
@@ -1196,7 +1196,7 @@ pub(super) fn select_local_region_publication(
     let mut returned_checked = BTreeMap::<ownership_resources::RegionOutputPath, BTreeSet<Loan>>::new();
     // One port can publish more than one grant on alternative incoming
     // paths. Keep its whole selected set, not just the first witness.
-    for (&output, loans) in &observed.returns {
+    for (&output, loans) in &observed.call_ports.outputs {
         let selected = loans.iter().copied().filter(|loan| family.contains(loan)).collect::<BTreeSet<_>>();
         if !selected.is_empty() { returned_checked.insert((output, Vec::new()), selected); }
     }

@@ -1233,7 +1233,6 @@ pub(super) struct BodyObservations {
     pub(super) reachable_dynamic_reads: Vec<SemanticFlowPoint>,
     pub(super) reachable_dynamic_writes: Vec<SemanticFlowPoint>,
     pub(super) moved_uses: Vec<PossibleMovedUse>,
-    pub(super) returns: BTreeMap<usize, Vec<Loan>>,
     pub(super) resources: Vec<(ResourceObservation, Option<ResourceProvenance>)>,
     pub(super) resource_continuations: Vec<ResourceContinuation>,
     pub(super) reachable_calls: BTreeSet<usize>,
@@ -1343,7 +1342,7 @@ pub(super) fn observe_body_with_descriptors(
         (position, reaching_grants(&mut solver, point, origin))
     ).collect();
     let grant_ports = call_ports(facts, &mut solver, grant_returns, reaching_grants);
-    let call_ports = call_ports(facts, &mut solver, returns.clone(), reaching_loans);
+    let call_ports = call_ports(facts, &mut solver, returns, reaching_loans);
     let (mut moved_storage, mut unresolved_transfers) = move_candidates(facts);
     moved_storage.retain(|row| solver.is_reachable(row.at));
     unresolved_transfers.retain(|&index| solver.is_reachable(facts.transfers[index].commit));
@@ -1353,7 +1352,7 @@ pub(super) fn observe_body_with_descriptors(
         .filter(|at| solver.is_reachable(facts.points[at])).collect();
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     let scalar_placements = super::ownership_resources::scalar_placements(facts, &mut solver);
-    BodyObservations { call_ports, grant_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
+    BodyObservations { call_ports, grant_ports, resources, borrow_candidates, access_candidates, descriptors,
         captured_call_values, captured_publications, confined_passes: HashMap::new(), environment_cells, resource_continuations, reachable_calls, reachable_qualified_fields, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, scalar_placements, stats: solver.stats() }
 }
 
@@ -2221,7 +2220,7 @@ T(T) inspect = fn(value) { value };
         assert_eq!(facts.context.instance.as_ref(), Some(&selected));
         let [input] = facts.incoming_loans.as_slice() else { panic!("expected the concrete reference port"); };
         let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
-        assert_eq!(observed.returns, BTreeMap::from([(0, vec![input.loan])]));
+        assert_eq!(observed.call_ports.outputs, BTreeMap::from([(0, vec![input.loan])]));
     }
 
     #[test]
@@ -2398,7 +2397,7 @@ i32() inspect = fn {
         assert_eq!(invocation.arguments.len(), 1);
         assert!(matches!(&invocation.invocation.call.target,
             super::super::SemanticInvocationTarget::Instance(id) if id.template.function.name == "carry"));
-        assert_eq!(observe_body(&facts, |_, _, _| IndexRelation::Unknown).returns, BTreeMap::from([(0, vec![call.loan])]));
+        assert_eq!(observe_body(&facts, |_, _, _| IndexRelation::Unknown).call_ports.outputs, BTreeMap::from([(0, vec![call.loan])]));
     }
 
     #[test]
@@ -2411,7 +2410,7 @@ i32() inspect = fn {
         let [incoming] = facts.incoming_loans.as_slice() else { panic!("one incoming port expected"); };
         assert!(facts.sites.is_empty());
         assert!(matches!(incoming.source, IncomingSource::Parameter { position: 0, .. }));
-        assert_eq!(observe_body(&facts, |_, _, _| IndexRelation::Unknown).returns, BTreeMap::from([(0, vec![incoming.loan])]));
+        assert_eq!(observe_body(&facts, |_, _, _| IndexRelation::Unknown).call_ports.outputs, BTreeMap::from([(0, vec![incoming.loan])]));
     }
 
     #[test]

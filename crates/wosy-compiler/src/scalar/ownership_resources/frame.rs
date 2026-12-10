@@ -13,7 +13,7 @@ pub(in crate::scalar) struct FrameStorageInputs<'a> {
 
 impl<'a> FrameStorageInputs<'a> {
     pub(in crate::scalar) fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations) -> Self {
-        let observable_loans = observed.returns.values().flatten()
+        let observable_loans = observed.call_ports.outputs.values().flatten()
             .chain(observed.call_ports.projected_outputs.iter().flat_map(|(_, loans)| loans))
             .chain(observed.call_ports.arguments.iter().flat_map(|positions| positions.values().flatten()))
             .chain(observed.call_ports.projected_arguments.iter().flat_map(|(_, loans)| loans))

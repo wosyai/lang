@@ -1185,7 +1185,7 @@ pub(super) fn local_region_lifetime(
         || observed.call_ports.projected_arguments.iter().flat_map(|(_, ports)| ports).copied().any(member_loan)
         || observed.captured_call_values.iter().flat_map(|row| &row.possible_loans).copied().any(member_loan)
         || observed.escaping_captures().flat_map(|row| &row.possible_loans).copied().any(member_loan)
-        || observed.returns.iter().any(|(output, loans)| loans.iter().copied().any(|loan|
+        || observed.call_ports.outputs.iter().any(|(output, loans)| loans.iter().copied().any(|loan|
             member_loan(loan) && !publication.is_some_and(|publish|
                 publish.returned_checked.get(&(*output, Vec::new())).is_some_and(|allowed| allowed.contains(&loan)))))
         || observed.call_ports.projected_outputs.iter().any(|(demand, loans)| loans.iter().copied().any(|loan|
@@ -1446,7 +1446,7 @@ pub(super) fn local_qualified_field_release(
     if facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress | AccessIntent::Write)
             && overlaps(&row.place) && input.solver.is_reachable(facts.points[&row.point])
             && !covered_exchange_write(row))
-        || observed.returns.values().flatten().copied().any(dependent)
+        || observed.call_ports.outputs.values().flatten().copied().any(dependent)
         || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).copied().any(dependent)
         || observed.call_ports.projected_arguments.iter()
             .flat_map(|(_, loans)| loans).copied().any(dependent)
@@ -1593,7 +1593,7 @@ pub(super) fn local_imported_reference_release(
     }
     let endpoint = site.lexical_exit.ok_or(PendingRoute::UnknownHolder)?;
     let tracks = |candidate: &super::ownership_origins::Loan| loan == *candidate;
-    if observed.returns.values().flatten().any(tracks)
+    if observed.call_ports.outputs.values().flatten().any(tracks)
         || observed.call_ports.projected_outputs.iter().flat_map(|(_, loans)| loans).any(tracks)
         || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).any(tracks)
         || observed.call_ports.projected_arguments.iter().flat_map(|(_, loans)| loans).any(tracks)
@@ -1915,7 +1915,7 @@ fn route_owner(
     if passes_through_aggregate
         || observed.escaping_captures().flat_map(|row| &row.possible_loans)
             .copied().any(refers_to_route)
-        || observed.returns.iter().any(|(&position, loans)| loans.iter().copied().any(|loan|
+        || observed.call_ports.outputs.iter().any(|(&position, loans)| loans.iter().copied().any(|loan|
             refers_to_route(loan) && !matches!((departure, returned_reference),
                 (Some(OwnerDeparture::ThroughReference(output)), Some((returned, _, _)))
                     if output == position && returned == loan)))
