@@ -154,6 +154,23 @@ pub(super) struct DynamicDemand {
     pub(super) indices: Vec<SemanticNode>,
 }
 
+/// An unresolved indexed write can alter earlier apparent origins
+/// of static projections. Its absence from the exact transport rows
+/// must not make a later observation look closed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DynamicWrite {
+    pub(super) at: SemanticFlowPoint,
+    pub(super) place: PreparedPlace,
+    pub(super) indices: Vec<SemanticNode>,
+}
+
+fn dynamic_indices(place: &PreparedPlace) -> Vec<SemanticNode> {
+    place.steps.iter().filter_map(|step| match step {
+        PlaceStep::Index { operand, constant: None, .. } => Some(*operand),
+        _ => None,
+    }).collect()
+}
+
 pub(super) struct SubplacePlan {
     pub(super) reads: BTreeMap<usize, OriginKey>,
     pub(super) transfers: Vec<(Timing, OriginKey, OriginKey)>,
@@ -162,6 +179,7 @@ pub(super) struct SubplacePlan {
     pub(super) formal_inputs: Vec<ProjectedInput>,
     pub(super) descriptors: DescriptorSubplaces,
     pub(super) dynamic_references: Vec<DynamicDemand>,
+    pub(super) dynamic_writes: Vec<DynamicWrite>,
 }
 
 /// A neutral prepared edge forwards one returned value into an enclosing
@@ -233,7 +251,7 @@ pub(super) fn plan(
     coordinates: &HashMap<SemanticFlowPoint, Point>,
     external_demand: impl IntoIterator<Item = Path>,
 ) -> Result<SubplacePlan, LoweringError> {
-    let mut plan = SubplacePlan { reads: BTreeMap::new(), transfers: Vec::new(), missing: Vec::new(), call_outputs: Vec::new(), formal_inputs: Vec::new(), descriptors: DescriptorSubplaces::default(), dynamic_references: Vec::new() };
+    let mut plan = SubplacePlan { reads: BTreeMap::new(), transfers: Vec::new(), missing: Vec::new(), call_outputs: Vec::new(), formal_inputs: Vec::new(), descriptors: DescriptorSubplaces::default(), dynamic_references: Vec::new(), dynamic_writes: Vec::new() };
     let mut demand = external_demand.into_iter().collect::<VecDeque<_>>();
     let mut descriptor_demand = VecDeque::new();
     let mut rules = Rules::new();
@@ -243,10 +261,7 @@ pub(super) fn plan(
         let Some(source) = source_path(&value.source) else {
             if let ValueSource::Place(place) = &value.source {
                 if matches!(ty, SemanticType::CheckedReference { .. }) {
-                    let indices = place.steps.iter().filter_map(|step| match step {
-                        PlaceStep::Index { operand, constant: None, .. } => Some(*operand),
-                        _ => None,
-                    }).collect::<Vec<_>>();
+                    let indices = dynamic_indices(place);
                     if !indices.is_empty() {
                         plan.dynamic_references.push(DynamicDemand {
                             at: value.point, occurrence: value.occurrence,
@@ -293,6 +308,11 @@ pub(super) fn plan(
             descriptor_demand.push_back(path);
         }
     }
+    plan.dynamic_writes = accesses.places.iter().filter_map(|access| {
+        if access.intent != ownership_prepare::AccessIntent::Write { return None; }
+        let indices = dynamic_indices(&access.place);
+        (!indices.is_empty()).then(|| DynamicWrite { at: access.point, place: access.place.clone(), indices })
+    }).collect();
     if demand.is_empty() && descriptor_demand.is_empty() {
         return Ok(plan);
     }
