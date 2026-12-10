@@ -2904,6 +2904,15 @@ impl PreparedExecution<'_> {
                 let [(_, result)] = partition.values.as_slice() else { return None; };
                 Some(vec![result.clone()])
             },
+            Op::Binary(operator @ (Bin::BitAnd | Bin::BitOr | Bin::BitXor | Bin::ShiftLeft | Bin::ShiftRight)) => {
+                let SemanticType::Primitive(primitive) = &op.ty else { return None; };
+                let left = one(&state.values, child(Role::BinaryLeft)?)?;
+                let right = one(&state.values, child(Role::BinaryRight)?)?;
+                let partition = PureOp::Bitwise(operator, IntegerType::from_primitive(*primitive)?)
+                    .transfer(path, &[left.clone(), right.clone()])?;
+                let [(_, value)] = partition.values.as_slice() else { return None; };
+                Some(vec![value.clone()])
+            },
             Op::Binary(op @ (Bin::And | Bin::Or)) => {
                 let left = boolean(Role::BinaryLeft)?.clone();
                 let fact = path.fact(&left);

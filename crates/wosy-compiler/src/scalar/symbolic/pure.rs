@@ -2,12 +2,14 @@
 //! Callers supply already resolved operation semantics, not surface tokens.
 
 use num_bigint::BigInt;
+use super::super::BinaryOperator;
 use super::{Condition, Difference, IntegerType, PathCondition, Relation, SymbolicPlace, Term, Value};
 
 #[derive(Clone, Debug)]
 pub enum PureOp {
     Not,
     BitwiseNot(IntegerType),
+    Bitwise(BinaryOperator, IntegerType),
     NegateFloat,
     And,
     Or,
@@ -52,6 +54,50 @@ impl PureOp {
                 // For both signed and unsigned N-bit integers, complement
                 // equals MIN + MAX - input in the mathematical domain.
                 one(difference_value(path, &input.negate().translate(ty.low() + ty.high())))
+            },
+            (Bitwise(operator, ty), [left, right]) => {
+                use BinaryOperator::{BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight};
+                let zero = BigInt::ZERO;
+                let all = ty.high() + ty.low();
+                let a = exact_integer_value(path, left);
+                let b = exact_integer_value(path, right);
+                if matches!(operator, ShiftLeft | ShiftRight) {
+                    let count = usize::try_from(b?).ok()?;
+                    let width = usize::try_from((ty.high() - ty.low() + 1_u8).bits()).ok()?.checked_sub(1)?;
+                    if count >= width { return None; } // A selected shift outside the machine domain is not a value.
+                    if count == 0 { return one(left.clone()); }
+                    let value = match operator {
+                        ShiftLeft => a? << count,
+                        ShiftRight => a? >> count,
+                        _ => unreachable!("typed shift"),
+                    };
+                    return one(Value::Integer(wrap_constant(ty, value)));
+                }
+                let same = || difference(path, left, right).is_some_and(|difference|
+                    path.fact(&Condition::Compare(difference, Relation::Eq)) == super::ConditionFact::AlwaysTrue);
+                if matches!(operator, BitAnd | BitOr | BitXor) {
+                    if (operator == &BitAnd && (a.as_ref() == Some(&zero) || b.as_ref() == Some(&zero)))
+                        || (operator == &BitXor && same()) { return one(Value::Integer(Term::constant(0))); }
+                    if operator == &BitOr && (a.as_ref() == Some(&all) || b.as_ref() == Some(&all)) {
+                        return one(Value::Integer(Term::constant(all)));
+                    }
+                    if matches!(operator, BitAnd | BitOr) && same() { return one(left.clone()); }
+                    let identity = if operator == &BitAnd { &all } else { &zero };
+                    if a.as_ref() == Some(identity) { return one(right.clone()); }
+                    if b.as_ref() == Some(identity) { return one(left.clone()); }
+                    if operator == &BitXor && (a.as_ref() == Some(&all) || b.as_ref() == Some(&all)) {
+                        let operand = if a.as_ref() == Some(&all) { right } else { left };
+                        return BitwiseNot(ty.clone()).transfer(path, std::slice::from_ref(operand));
+                    }
+                }
+                let (a, b) = (a?, b?);
+                let value = match operator {
+                    BitAnd => a & b,
+                    BitOr => a | b,
+                    BitXor => a ^ b,
+                    _ => return None,
+                };
+                one(Value::Integer(wrap_constant(ty, value)))
             },
             (NegateFloat, [Value::Float32(bits)]) => one(Value::Float32(*bits ^ (1 << 31))),
             (NegateFloat, [Value::Float64(bits)]) => one(Value::Float64(*bits ^ (1 << 63))),
