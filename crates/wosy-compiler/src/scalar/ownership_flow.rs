@@ -1899,6 +1899,23 @@ u8() inspect = fn {
         assert_eq!(planned.transferred.len(), 1);
         assert_eq!(planned.callee.local_releases.len(), 1);
         assert!(planned.callee.returned_owner.is_empty());
+        use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, OwnedArgumentPlacement};
+        let edge = &local.graph.edges[materialization];
+        let request = OwnedArgumentPlacement {
+            selected: local.calls[0].invocation.selection, formal: 0, returned_owner: None,
+            caller_allocation: LocalStoragePlan { receiver: local.resource_ports().bindings[0].clone(),
+                placement: LocalPlacement::Owned(super::super::SemanticFlowEdge {
+                    from: local.point_anchors[edge.from.0], to: local.point_anchors[edge.to.0],
+                    guard: local.edge_guards[materialization],
+                }),
+            },
+        };
+        let emitter = result.analysis.standard_argument_emission_plan(&caller, &request)
+            .expect("bound producer and receiving formal");
+        let effects = emitter.bind(&prepared, &caller).expect("same Prepare and caller");
+        assert_eq!(effects.transferred, planned.transferred);
+        assert_eq!(effects.callee.local_releases, planned.callee.local_releases);
+        assert!(emitter.bind(&prepared, &effects.boundary.callee).is_none());
     }
 
     #[test]
