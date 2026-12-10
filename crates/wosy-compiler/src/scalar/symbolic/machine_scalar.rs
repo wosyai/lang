@@ -421,6 +421,64 @@ pub(super) fn finite_float_operation(operation: CoreOperationId, result: FiniteO
 }
 
 
+/// Exact Float translation while both operands land on the same
+/// representable spacing lattice. The constant must be an exact
+/// integer multiple of the lattice step; no rounded tie is classified
+/// by inspecting two numerical sample points.
+fn finite_rank_translation(
+    path: &PathCondition, operation: BinaryOperator, left: &Value, right: &Value,
+    exact_left: &Option<Value>, exact_right: &Option<Value>,
+) -> Option<Value> {
+    let (input, constant, subtract) = match operation {
+        BinaryOperator::Add => exact_right.as_ref().map(|constant| (left, constant, false))
+            .or_else(|| exact_left.as_ref().map(|constant| (right, constant, false)))?,
+        BinaryOperator::Subtract => (left, exact_right.as_ref()?, true),
+        _ => return None,
+    };
+    let (order, rank) = FiniteOrder::rank_expression(input)?;
+    let parts = |value: &Value| match value {
+        Value::Float32(bits) => Some((u64::from(*bits), 23_u32, 8_u32, 127_i32)),
+        Value::Float64(bits) => Some((*bits, 52_u32, 11_u32, 1023_i32)),
+        _ => None,
+    };
+    let band = |value: &Value| {
+        let (bits, precision, width, bias) = parts(value)?;
+        let exponent = (bits >> precision) & ((1_u64 << width) - 1);
+        let sign = bits >> (precision + width);
+        Some((sign, exponent, exponent.max(1) as i32 - bias - precision as i32))
+    };
+    let bounds = super::pure::integer_bounds(path, &rank)?;
+    let (first, last) = (bounds.low?, bounds.high?);
+    let point = |rank: &BigInt| order.value_at(u64::try_from(rank).ok()?);
+    let spacing = band(&point(&first)?)?;
+    if band(&point(&last)?)? != spacing { return None; }
+    let (bits, precision, _width, _bias) = parts(constant)?;
+    let (sign, exponent, exponent_offset) = band(constant)?;
+    let mantissa = bits & ((1_u64 << precision) - 1);
+    let coefficient = if exponent == 0 { mantissa } else { mantissa | (1_u64 << precision) };
+    let shift = exponent_offset - spacing.2;
+    let mut units = BigInt::from(coefficient);
+    if shift >= 0 {
+        units <<= shift as usize;
+    } else {
+        let denominator = BigInt::from(1_u8) << (-shift) as usize;
+        if &units % &denominator != BigInt::ZERO { return None; }
+        units /= denominator;
+    }
+    if (sign != 0) ^ subtract { units = -units; }
+    let translated_first = &first + &units;
+    let translated_last = &last + &units;
+    if units != BigInt::ZERO && translated_last == BigInt::from(order.negative_zero_rank()?) {
+        // An exact cancellation is +0 under nearest-even, not the
+        // sign of the negative rank band being displaced.
+        return None;
+    }
+    if band(&point(&translated_first)?)? != spacing || band(&point(&translated_last)?)? != spacing {
+        return None;
+    }
+    order.from_rank_difference(path, &super::pure::as_difference(&rank)?.translate(units))
+}
+
 /// Exact path partitions for identities whose result depends on the
 /// representation of zero, not only its numeric equality.
 pub(super) fn finite_float_partition(
@@ -528,6 +586,9 @@ fn finite_float_binary_at(path: &PathCondition, operation: BinaryOperator,
         Multiply if is_bits(&exact_l, -1.0) => return FiniteOrder::reflect(path, right),
         Multiply | Divide if is_bits(&exact_r, -1.0) => return FiniteOrder::reflect(path, left),
         _ => (),
+    }
+    if let Some(translated) = finite_rank_translation(path, operation, left, right, &exact_l, &exact_r) {
+        return Some(translated);
     }
     if matches!(operation, Multiply | Divide) {
         if let Some(factor) = exact_r.as_ref() {

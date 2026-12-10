@@ -4648,3 +4648,39 @@ fn dyadic_float_relations_share_the_same_signed_source_and_rounding() {
     assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn exact_aligned_float_translation_keeps_original_positive_and_negative_ranks() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "aligned-float-translation.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(f32) check = fn(input) {
+            if (input >= 1.0 && input <= 1.25) {
+                f32 shifted = input + 0.25;
+                u32 raw = core.bitcast<u32>(input);
+                core.bitcast<u32>(shifted) == core.add_wrapping<u32>(raw, 2097152)
+                    && ((shifted < 1.375) == (input < 1.125))
+            } else {
+                if (input >= -1.5 && input <= -1.25) {
+                    f32 shifted = input + 0.25;
+                    u32 raw = core.bitcast<u32>(input);
+                    core.bitcast<u32>(shifted) == core.sub_wrapping<u32>(raw, 2097152)
+                        && ((shifted < -1.125) == (input < -1.375))
+                } else { true }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "check".into(),
+    }).result else { panic!("typed exact aligned float translation"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual typed finite F32 flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
