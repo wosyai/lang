@@ -190,6 +190,10 @@ pub(super) struct ScopedRelease {
 pub(super) struct Obligations {
     pub(super) at: BTreeMap<Point, BTreeSet<State>>,
     pub(super) release: BTreeSet<ScopedRelease>,
+    /// Edges where some reached state discharges this holder and another
+    /// reached state does not. These must not become unconditional
+    /// release instructions or ad hoc nullable-pointer tests.
+    pub(super) conditional_release: BTreeSet<ScopedRelease>,
     pub(super) edge_issues: BTreeSet<EdgeIssue>,
     pub(super) exit_issues: BTreeSet<(Point, Violation)>,
 }
@@ -269,10 +273,12 @@ fn validate_with<'a>(
     let mut facts = Obligations {
         at: BTreeMap::new(),
         release: BTreeSet::new(),
+        conditional_release: BTreeSet::new(),
         edge_issues: BTreeSet::new(),
         exit_issues: BTreeSet::new(),
     };
     facts.at.entry(topology.entry).or_default().insert(entry_state);
+    let mut without_release = BTreeSet::new();
     let mut queue = VecDeque::from([(topology.entry, entry_state)]);
     while let Some((point, state)) = queue.pop_front() {
         'edge: for &index in topology.outgoing(point) {
@@ -282,6 +288,8 @@ fn validate_with<'a>(
                     Ok((next, release)) => {
                         if let Some(holder) = release {
                             facts.release.insert(ScopedRelease { edge: index, action, holder });
+                        } else if let Effect::EndScope(holder) = effect {
+                            without_release.insert(ScopedRelease { edge: index, action, holder });
                         }
                         advanced = next;
                     }
@@ -311,6 +319,7 @@ fn validate_with<'a>(
     if !facts.edge_issues.is_empty() || !facts.exit_issues.is_empty() {
         facts.release.clear();
     }
+    facts.conditional_release = facts.release.intersection(&without_release).copied().collect();
     facts
 }
 
@@ -767,6 +776,26 @@ mod tests {
         assert_eq!(result.release, BTreeSet::from([ScopedRelease {
             edge: 2, action: 0, holder: Holder(0),
         }]));
+    }
+
+    #[test]
+    fn shared_exit_has_conditional_release_only_on_materialized_paths() {
+        let flow = ResourceFlow {
+            points: 5, entry: Point(0), entry_state: State::Unmaterialized,
+            policy: ReleasePolicy::Individual, normal_exits: vec![Point(4)],
+            edges: vec![
+                edge(0, 1, vec![Effect::Materialize(Holder(0))]),
+                edge(0, 2, vec![]),
+                edge(1, 3, vec![]),
+                edge(2, 3, vec![]),
+                edge(3, 4, vec![Effect::EndScope(Holder(0))]),
+            ],
+        };
+        let result = validate(&flow);
+        let action = ScopedRelease { edge: 4, action: 0, holder: Holder(0) };
+        assert_eq!(result.release, BTreeSet::from([action]));
+        assert_eq!(result.conditional_release, BTreeSet::from([action]));
+        assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
     }
 
     #[test]
