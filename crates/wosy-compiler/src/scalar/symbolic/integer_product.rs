@@ -11,17 +11,25 @@ pub struct IntegerProduct {
     square: bool,
     shift: Option<BigInt>,
     ty: IntegerType,
+    residue: (BigInt, BigInt),
 }
 
 impl IntegerProduct {
     pub(super) fn observed_wrapping(path: &PathCondition, ty: &IntegerType, left: &Value, right: &Value)
-        -> Option<Arc<Self>>
+        -> Option<Value>
     {
+        let period = ty.high() - ty.low() + 1_u8;
+        let residue = product_residue(left, right, &period)?;
+        if residue.1 == period {
+            return Some(Value::Integer(super::pure::wrap_constant(ty, residue.0)));
+        }
         let square = same_factor(path, left, right);
         let lhs = super::pure::integer_bounds(path, left)?;
         let bounds = if square { squared(lhs) } else { multiply(lhs, super::pure::integer_bounds(path, right)?) }?;
         let shift = super::pure::single_machine_wrap_shift(ty, &bounds);
-        Some(Arc::new(Self { factors: [left.clone(), right.clone()], square, shift, ty: ty.clone() }))
+        Some(Value::IntegerProduct(Arc::new(Self {
+            factors: [left.clone(), right.clone()], square, shift, ty: ty.clone(), residue,
+        })))
     }
 
     pub(super) fn same_product(&self, path: &PathCondition, other: &Self) -> bool {
@@ -62,6 +70,15 @@ impl IntegerProduct {
             } else {
                 Value::MachineResidue(super::MachineResidue::new(&self.ty, affine))
             });
+        }
+        None
+    }
+
+    pub(super) fn compare_congruence(&self, point: &BigInt, relation: Relation) -> Option<Condition> {
+        if !matches!(relation, Relation::Eq | Relation::Ne) { return None; }
+        let (phase, step) = &self.residue;
+        if point < self.ty.low() || point > self.ty.high() || (point - phase) % step != BigInt::ZERO {
+            return Some(Condition::Constant(relation == Relation::Ne));
         }
         None
     }
@@ -189,6 +206,30 @@ impl IntegerProduct {
         }
         observed.remove(&std::ptr::from_ref(self))
     }
+}
+
+/// Multiplication of two congruences. Retain only the guaranteed residue
+/// class: its points are not all asserted to occur. Including the machine
+/// period in the gcd makes this valid across every wrap band.
+fn product_residue(left: &Value, right: &Value, period: &BigInt) -> Option<(BigInt, BigInt)> {
+    fn operand(value: &Value) -> Option<(BigInt, BigInt)> {
+        Some(match value {
+            Value::ScaledInteger(value) => (value.bias.clone(), value.scale.clone()),
+            Value::IntegerQuotient(value) => (value.offset().clone(), value.step().clone()),
+            Value::MachineResidue(value) => (value.phase().clone(), value.wrapping_step()),
+            Value::IntegerProduct(value) => value.residue.clone(),
+            Value::Integer(term) if term.exact_constant().is_some() =>
+                (term.exact_constant()?.clone(), BigInt::ZERO),
+            value if value.is_integer() => (BigInt::ZERO, 1_u8.into()),
+            _ => return None,
+        })
+    }
+    let (a, da) = operand(left)?;
+    let (b, db) = operand(right)?;
+    let step = [&da * &b, &db * &a, da * db].into_iter().fold(period.clone(), |step, coefficient|
+        super::integer::nonnegative_gcd(step, BigInt::from(coefficient.magnitude().clone())));
+    let phase = (a * b) % &step;
+    Some((phase, step))
 }
 
 /// A nonzero residue modulo 2^w is a square only if it has an even

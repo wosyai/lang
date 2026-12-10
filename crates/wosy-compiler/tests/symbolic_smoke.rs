@@ -2050,6 +2050,12 @@ fn square_relations_invert_real_signed_roots_and_a_retained_machine_band() {
                 if (second == 9223372036854775808) { forward == 0 } else { forward != 3 }
             } else { forward == backwards }
         };
+        bool(u64,u64) wide_product_residue = fn(first,second) {
+            u64 lhs = core.add_wrapping<u64>(core.mul_wrapping<u64>(first,4),1);
+            u64 rhs = core.add_wrapping<u64>(core.mul_wrapping<u64>(second,4),3);
+            u64 product = core.mul_wrapping<u64>(lhs,rhs);
+            product != 1 && product != 2 && product != 4
+        };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -2057,7 +2063,7 @@ fn square_relations_invert_real_signed_roots_and_a_retained_machine_band() {
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
     let mut evaluator = PreparedExecution::new(&prepared);
-    for name in ["signed_square", "wrapped_square", "wide_unsigned_square", "wide_signed_square", "wide_product"] {
+    for name in ["signed_square", "wrapped_square", "wide_unsigned_square", "wide_signed_square", "wide_product", "wide_product_residue"] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("typed square {name}"); };

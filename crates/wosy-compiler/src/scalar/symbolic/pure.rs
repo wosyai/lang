@@ -384,10 +384,7 @@ impl PureOp {
                             }
                         }
                     }
-                    if let Some(constant) = invariant_product_residue(ty, left, right) {
-                        return one(Value::Integer(constant));
-                    }
-                    return one(Value::IntegerProduct(super::IntegerProduct::observed_wrapping(path, ty, left, right)?));
+                    return one(super::IntegerProduct::observed_wrapping(path, ty, left, right)?);
                 };
                 if !other.is_integer() { return None; }
                 if factor == BigInt::ZERO { return one(Value::Integer(Term::constant(0))); }
@@ -414,7 +411,7 @@ impl PureOp {
                     return reciprocal_arithmetic(ty, path, value.affine_image(&factor, &BigInt::ZERO)?, true);
                 }
                 if matches!(other, Value::IntegerProduct(_)) {
-                    return one(Value::IntegerProduct(super::IntegerProduct::observed_wrapping(path, ty, left, right)?));
+                    return one(super::IntegerProduct::observed_wrapping(path, ty, left, right)?);
                 }
                 let (term, scale, bias) = match other {
                     Value::ScaledInteger(value) => (value.term.clone(), &value.scale * &factor, &value.bias * &factor),
@@ -797,7 +794,9 @@ pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Val
             if let Value::IntegerProduct(product) = product {
                 if matches!(point, Value::IntegerProduct(_)) { continue; }
                 let Some(point) = exact_integer_value(path, point) else { continue; };
-                if let Some(test) = product.square_against_constant(path, &point, relation) { return Some(test); }
+                if let Some(test) = product.compare_congruence(&point, relation)
+                    .or_else(|| product.square_against_constant(path, &point, relation))
+                { return Some(test); }
                 if point == BigInt::ZERO && matches!(relation, Relation::Eq | Relation::Ne) {
                     if let Some(zero) = product.zero_condition(path) {
                         return Some(if relation == Relation::Eq { zero } else { Condition::Not(Box::new(zero)) });
@@ -1502,28 +1501,7 @@ fn exact(path: &PathCondition, value: &Term) -> Option<BigInt> {
     (bounds.high? == low).then_some(low)
 }
 
-// For a ≡ A (mod s) and b ≡ B (mod t), the terms introduced by
-// varying either observed operand are multiples of s*B, t*A and s*t.
-fn invariant_product_residue(ty: &IntegerType, left: &Value, right: &Value) -> Option<Term> {
-    fn congruence(value: &Value) -> Option<(BigInt, BigInt)> {
-        match value {
-            Value::ScaledInteger(value) => Some((value.bias.clone(), value.scale.clone())),
-            Value::IntegerQuotient(value) => Some((value.offset().clone(), value.step().clone())),
-            Value::MachineResidue(value) => Some((value.phase().clone(), value.wrapping_step())),
-            _ => None,
-        }
-    }
-    let (a, step_a) = congruence(left)?;
-    let (b, step_b) = congruence(right)?;
-    let period = ty.high() - ty.low() + 1_u8;
-    if [&step_a * &b, &step_b * &a, step_a * step_b]
-        .into_iter().any(|term| term % &period != BigInt::ZERO)
-    {
-        return None;
-    }
-    Some(wrap_constant(ty, a * b))
-}
-
+/// Normalize a concrete mathematical integer to the actual machine range.
 pub(super) fn wrap_constant(ty: &IntegerType, value: BigInt) -> Term {
     let width = ty.high() - ty.low() + BigInt::from(1);
     let unsigned = ((value - ty.low()) % &width + &width) % &width;
