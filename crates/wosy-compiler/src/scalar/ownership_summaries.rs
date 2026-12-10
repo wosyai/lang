@@ -225,7 +225,7 @@ pub(super) fn summarize_calls(
 mod tests {
     use super::*;
     use crate::scalar::{
-        derive_scalar_declarations_from_cst, ownership_flow::{lower_local_origins, lower_origins_in_context, observe_body},
+        derive_scalar_declarations_from_cst, ownership_flow::{lower_local_origins, lower_origins_in_context},
         ownership_prepare::IndexRelation, prepare_scalar_project,
         ScalarPreparationInputs, ScalarTargetLayout, SemanticBodyId, SemanticLookup,
     };
@@ -287,11 +287,17 @@ T(T) echo = fn(value) { value };
             let facts = lower_origins_in_context(&mut query, &root, Some(&instance)).expect("prepared specialized view");
             bodies.insert(facts.context.clone(), facts);
         }
-        let observations = bodies.iter().map(|(root, facts)|
-            (root, observe_body(facts, |_, _, _| IndexRelation::Unknown))).collect::<BTreeMap<_, _>>();
-        let prepared = bodies.iter().map(|(root, facts)|
-            (root.clone(), (facts, &observations[&root]))).collect();
-        let result = summarize_calls(&prepared);
+        let analysis = crate::scalar::ownership_analysis::derive(&prepared, bodies.into_keys(),
+            |_, _, _, _| IndexRelation::Unknown);
+        for (context, result) in &analysis.bodies {
+            use crate::scalar::ownership_analysis::BodyDerivation;
+            let BodyDerivation::Observed { reads, .. } = result else {
+                panic!("expected the exact observed context {context:?}");
+            };
+            assert!(reads.reads().any(|(query, _)| matches!(query,
+                crate::scalar::SemanticQuery::Flow(address) if address == &context.scope)));
+        }
+        let result = analysis.returns;
         assert_eq!(result.len(), 8);
         let mut direct = 0;
         for ((root, _), sources) in result {
