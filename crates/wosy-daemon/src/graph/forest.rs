@@ -58,8 +58,15 @@ impl GraphRead<'_> {
         self.source_header(&chain, package, path, project_name, package_name)
     }
 
-    fn lineage_prefix() -> [(EdgeKind, u32); 2] {
-        [(EdgeKind::Contains, RootKind::Provenance as u32), (EdgeKind::About, LINEAGE_SLOT)]
+    fn selected_lineage_index(&self) -> Result<Option<Node>, Error> {
+        let Some(provenance) = self.component(RootKind::Provenance)? else { return Ok(None); };
+        let Some(edge) = provenance.edges().iter().find(|e| e.kind == EdgeKind::About && e.slot == LINEAGE_SLOT)
+            else { return Ok(None); };
+        let node = load(&self.tx, edge.to)?;
+        if node.kind() != NodeKind::FileLineageIndex {
+            return Err(Error::Invalid("selected provenance has the wrong lineage index kind"));
+        }
+        Ok(Some(node))
     }
 
     /// Birth of the selected file occurrence, independent of unchanged bytes
@@ -71,10 +78,15 @@ impl GraphRead<'_> {
             .map(|slot| (EdgeKind::Contains, slot)).collect::<Vec<_>>();
         let Some(file) = self.follow(&file_path)? else { return Ok(None); };
         if file.kind() != NodeKind::File { return Err(Error::Invalid("lineage reference is not a selected file")); }
-        let birth_path = Self::lineage_prefix().into_iter()
-            .chain(slots.into_iter().chain([FILE]).map(|slot| (EdgeKind::Contains, slot)))
-            .collect::<Vec<_>>();
-        let Some(birth) = self.follow(&birth_path)? else { return Ok(Some(epoch)); };
+        let Some(mut birth) = self.selected_lineage_index()? else { return Ok(Some(epoch)); };
+        for slot in slots.into_iter().chain([FILE]) {
+            if birth.kind() != NodeKind::FileLineageIndex {
+                return Err(Error::Invalid("lineage subindex has the wrong kind"));
+            }
+            let Some(edge) = birth.edges().iter().find(|e| e.kind == EdgeKind::Contains && e.slot == slot)
+                else { return Ok(Some(epoch)); };
+            birth = load(&self.tx, edge.to)?;
+        }
         if birth.kind() != NodeKind::FileIncarnation {
             return Err(Error::Invalid("lineage records the wrong node kind"));
         }
@@ -120,7 +132,7 @@ impl<'a, 'g> SourceForest<'a, 'g> {
         &mut self, event: RevisionEvent, adjacent: Option<RevisionEvent>,
     ) -> Result<(), Error> {
         let sparse = match (self.base, adjacent) {
-            (Some(base), Some(_)) => base.follow(&GraphRead::lineage_prefix())?
+            (Some(base), Some(_)) => base.selected_lineage_index()?
                 .map(|node| node.id()).transpose()?,
             _ => None,
         };

@@ -525,7 +525,7 @@ fn validate_root_roles(s: &Snapshot) -> Result<(), Error> {
         if !s.roots.contains_key(&required) { return Err(Error::Invalid("incomplete snapshot")); }
     }
     if s.roots.contains_key(&RootKind::ComptimeDraft)
-        && [RootKind::Comptime, RootKind::Preparation, RootKind::Check, RootKind::Build]
+        && [RootKind::Preparation, RootKind::Check, RootKind::Build]
             .iter().any(|role| s.roots.contains_key(role))
     {
         return Err(Error::Invalid("draft types cannot authorize final preparation or projections"));
