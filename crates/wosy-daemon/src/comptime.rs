@@ -868,8 +868,10 @@ mod tests {
     }
 
     #[cfg(feature = "compiler-kernel")]
-    #[test]
-    fn emitted_ir_wire_bytes_belong_to_the_exact_schema_and_source_binding() {
+    #[tokio::test]
+    async fn emitted_ir_wire_bytes_belong_to_the_exact_schema_and_source_binding() {
+        use crate::{graph::{GraphStore, RootKind, Snapshot}, session::{SelectedComptime, SelectedEvaluator}};
+        use std::sync::Arc;
         let source = wosy_syntax::SourceIdentity::new("repo".into(), "sample".into(), "fixture.w".into(), "r1".into());
         let parsed = wosy_syntax::parse(source.clone(),
             "%%start\nu8() example = fn { 42 };\n%%end".into(), &[]);
@@ -877,12 +879,22 @@ mod tests {
         let validation = wosy_compiler::derive_scalar_program(&parsed);
         let partition = wosy_compiler::emit_scalar_llvm(&validation).unwrap();
         let schema = Node::new(NodeKind::ComptimeResultSchema, b"fixture:u8".to_vec(), vec![]).unwrap();
-        let code = EvaluatorCode::from_partition(&partition, [6; 32], &schema).unwrap();
+        let code = Arc::new(EvaluatorCode::from_partition(&partition, [6; 32], &schema).unwrap());
         let node_id = code.node().id().unwrap();
         assert_ne!(node_id, EvaluatorCode::from_partition(&partition, [7; 32], &schema).unwrap().node().id().unwrap());
         let mut input = inputs();
         input.fragment_ir = node_id;
         input.result_schema = schema.id().unwrap();
+        let dep = Node::new(NodeKind::TargetInput, b"fixture input".to_vec(), vec![]).unwrap();
+        let dep_id = dep.id().unwrap();
+        input.consumed_values = dep_id;
+        input.target_and_profile = dep_id;
+        input.runner_and_toolchain = dep_id;
+        input.compile_parameters = dep_id;
+        input.build_permissions = dep_id;
+        input.comptime_builder = dep_id;
+        input.watch_rules = dep_id;
+        input.watch_fingerprints = Some(wosy_protocol::comptime_key::WatchIdentities { rules: dep_id.wire(), files: BTreeMap::new() });
         let anchor = |birth: u8| {
             let authored = AuthoredFragment { package: Identity(input.package),
                 identifier: input.identifier.clone(), source: source.clone(),
@@ -899,6 +911,52 @@ mod tests {
         assert_eq!(first.evaluator_ir, partition.to_text().into_bytes());
         let wrong = ComptimeInputs { result_schema: input.fragment_ir, ..input.clone() };
         assert!(code.request(&anchor(1), &wrong).is_err());
+        let plan = || SelectedComptime {
+            invocations: [1, 9].into_iter().map(|birth| SelectedEvaluator {
+                authored: Arc::new(anchor(birth)), code: code.clone(), inputs: input.clone(),
+            }).collect(),
+            evidence: vec![schema.clone(), dep.clone()],
+        };
+        let (expected, cold, staged) = plan().schedule(None).await.unwrap();
+        assert_eq!(cold.len(), 2);
+        assert_eq!(staged.iter().filter(|node| node.kind() == NodeKind::ComptimeEvaluatorIr).count(), 1);
+        assert_eq!(staged.iter().filter(|node| node.kind() == NodeKind::ComptimeSource).count(), 2);
+        let prep = Identity([5; 32]);
+        let submitted: Vec<_> = cold.iter().map(|fragment| ComptimeResult {
+            preparation: prep, fragment: fragment.fragment, specialization: fragment.specialization,
+            effective_inputs: fragment.expected_inputs, value: vec![42],
+        }).collect();
+        let binding = [anchor(1), anchor(9)].into_iter().map(|anchor| {
+            let id = anchor.node().id().unwrap();
+            (id.wire().0, id)
+        }).collect();
+        let (root, mut nodes) = accept_with_source(prep, expected, submitted, &binding, one_byte).unwrap();
+        let mut roots = BTreeMap::from([(RootKind::Comptime, root.id().unwrap())]);
+        nodes.push(root);
+        nodes.extend(staged);
+        for (kind, role) in [(NodeKind::ProjectConfig, RootKind::ProjectConfig),
+            (NodeKind::SourceTree, RootKind::ExecutableSource), (NodeKind::AnnotationTree, RootKind::Annotations),
+            (NodeKind::Dependency, RootKind::Dependencies)]
+        {
+            let leaf = Node::new(kind, vec![], vec![]).unwrap();
+            roots.insert(role, leaf.id().unwrap());
+            nodes.push(leaf);
+        }
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let temp = Temp(std::env::temp_dir().join(format!("wosy-eval-rank-{}", std::process::id())));
+        let graph = GraphStore::open(&temp.0, 1_048_576, 1_048_576).await.unwrap();
+        let accepted = graph.publish(&Snapshot {
+            roots, event: crate::graph::RevisionEvent::from_producer_event([1; 32]),
+        }, nodes).await.unwrap();
+        let prior = graph.read(accepted).await.unwrap().unwrap();
+        let (expected, warm, _) = plan().schedule(Some(&prior)).await.unwrap();
+        assert!(warm.is_empty(), "an equal verified value does not transmit evaluator IR");
+        let [a, b] = expected.as_slice() else { panic!("distinct authored invocations"); };
+        assert!(Arc::ptr_eq(a.retained.as_ref().unwrap(), b.retained.as_ref().unwrap()));
+        drop(prior);
+        graph.close().await.unwrap();
+
     }
 
     #[test]

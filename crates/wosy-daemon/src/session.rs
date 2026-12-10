@@ -26,7 +26,7 @@ pub struct SelectedComptime {
 }
 
 impl SelectedComptime {
-    async fn schedule(
+    pub(crate) async fn schedule(
         self, prior: Option<&crate::graph::GraphRead<'_>>,
     ) -> Result<(Vec<ExpectedInvocation>, Vec<ComptimeFragment>, Vec<Node>), Error> {
         let mut staged = BTreeMap::new();
