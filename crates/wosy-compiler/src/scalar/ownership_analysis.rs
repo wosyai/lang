@@ -1067,7 +1067,9 @@ impl OwnershipDerivation<'_> {
         let mut lexical = receiving_releases.iter().filter(|row| !authored_edges.contains(&row.edge));
         let single_normal_scope_ingress = if let (Some(release), None) = (lexical.next(), lexical.next()) {
             let leave = local.points.get(&release.edge.to).copied().ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
-            match local.topology().sole_incoming(leave) {
+            // Ignore only predecessors excluded in this exact Build
+            // graph. A live second path still requires its own schedule.
+            match local.topology().only_reachable_incoming(leave) {
                 Some(edge) => edge_anchor(local, edge).map_err(Open::Caller)? == release.edge,
                 None => false,
             }
