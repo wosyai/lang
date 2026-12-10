@@ -526,6 +526,66 @@ fn fixed_authored_index_routes_do_not_bypass_the_real_policy_for_an_in_range_ind
 }
 
 #[test]
+fn qualified_literal_fields_evaluate_elements_only_after_actual_backing_acquisition() {
+    use wosy_compiler::symbolic::ObservedCallSite;
+    for always_null in [false, true] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-literal-field.w".into(), "r1".into());
+        let allocation = if always_null { "size; alignment; null" } else {
+            "unsafe { core.alloc(size, alignment, core.global_region()) }"
+        };
+        let read = if always_null {
+            r#"core.require(false, {.stdout = ""; .stderr = "literal element ran after null"; .code = 11; .files = [];}); marker"#
+        } else { "marker" };
+        let authored = format!(r#"%%start
+            struct Allocator {{ *?u8(u64, u64) alloc; unit() free_all; }}
+            struct Packet {{ u8[] body; }}
+            bool() probe = fn {{
+                u8 marker = 0;
+                Allocator heap = {{
+                    .alloc = fn(size, alignment) {{ marker = 7; {allocation} }};
+                    .free_all = fn {{}};
+                }};
+                u8() element = fn {{ {read} }};
+                Packet packet = {{$heap .body = [element()];}};
+                packet.body[0] == 7
+            }};
+            probe();
+        %%end"#);
+        let parsed = parse_source(source.clone(), authored.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+            else { panic!("selected main flow"); };
+        let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+        assert!(run.pending.is_empty() && run.contract_failures.is_empty(), "{always_null}: {:?}",
+            run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        let [callback] = run.calls.iter().filter(|call| matches!(call.site, ObservedCallSite::FieldAllocation { .. }))
+            .collect::<Vec<_>>()[..] else { panic!("real typed field acquisition"); };
+        let completion = run.call_completions.iter().find(|row| &row.activation == callback.activation.id())
+            .expect("complete allocator activation");
+        assert!(completion.returning >= 1 && !completion.open);
+        let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+            target.template.function.name == "probe")).expect("actual call");
+        let returned = run.call_returns.iter().find(|row| &row.activation == probe.activation.id());
+        if always_null {
+            assert!(returned.is_none());
+            assert!(run.terminal_paths.iter().any(|(_, trace)| trace.steps().iter().any(|step|
+                matches!(step, TraceStep::Branch { edge, .. }
+                    if matches!(edge.from, wosy_compiler::SemanticFlowPoint::MaterializeQualifiedArray { .. })
+                        && edge.to == wosy_compiler::SemanticFlowPoint::Terminal))));
+            assert_eq!(run.calls.len(), 2, "no initializer invocation after allocation failed");
+        } else {
+            assert!(matches!(returned, Some(row) if matches!(&row.outputs[..],
+                [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+        }
+    }
+}
+
+#[test]
 fn qualified_generated_record_fields_use_callback_backing_before_the_factory() {
     use wosy_compiler::StdlibPolicySource;
     use wosy_compiler::symbolic::ObservedCallSite;
