@@ -2047,6 +2047,21 @@ fn addition_preserves_a_proved_affine_relationship_between_distinct_inputs() {
 }
 
 #[test]
+fn scaled_and_unscaled_comparison_uses_the_same_original_coordinate() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U8).unwrap();
+    let term = Term::variable(Variable(604));
+    let path = PathCondition::default().constrain_integer(&term, 1, 100).unwrap();
+    let original = Value::Integer(term);
+    let doubled = PureOp::MulWrapping(ty).transfer(&path, &[
+        original.clone(), Value::Integer(Term::constant(2)),
+    ]).unwrap();
+    let [(path, doubled)] = doubled.values.as_slice() else { panic!("one exact band"); };
+    let truth = PureOp::CompareIntegers(Relation::Gt).transfer(path, &[doubled.clone(), original]).unwrap();
+    assert!(matches!(truth.values.as_slice(), [(path, Value::Bool(value))]
+        if path.fact(value) == ConditionFact::AlwaysTrue));
+}
+
+#[test]
 fn multiplication_normalizes_a_wide_modular_coefficient_before_refining() {
     let ty = IntegerType::from_primitive(SemanticPrimitive::U128).unwrap();
     let term = Term::variable(Variable(603));

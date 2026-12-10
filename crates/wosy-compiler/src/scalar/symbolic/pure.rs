@@ -331,10 +331,12 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
 fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
     -> Option<Condition>
 {
+    if matches!(left, Value::ScaledInteger(_)) || matches!(right, Value::ScaledInteger(_)) {
+        if let Some(delta) = combine_scaled(path, left, right, true) {
+            return Some(delta.compare_to(&BigInt::ZERO, relation));
+        }
+    }
     match (left, right) {
-        (Value::ScaledInteger(left), Value::ScaledInteger(right)) if left.term == right.term =>
-            return Some(super::scaled_integer::compare_scaled(
-                left.term.clone(), &left.scale - &right.scale, &left.bias - &right.bias, relation)),
         (Value::ScaledInteger(left), Value::ScaledInteger(right)) if left.scale == right.scale => {
             if let Some(term) = difference(path, &Value::IntegerDifference(left.term.clone()),
                 &Value::IntegerDifference(right.term.clone()))
