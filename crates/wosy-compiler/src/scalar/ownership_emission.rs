@@ -153,7 +153,9 @@ impl<'p> ProjectedBodyFixture<'p> {
         let context = Context::validated(&scope, None).map_err(|_| OpenReleaseSchedule::MissingAnchor)?;
         let analysis = ownership_analysis::derive(prepared, [context.clone()], |_, _|
             super::ownership_prepare::IndexRelation::Unknown);
-        let abi = analysis.owner_result_abi_for_direct_local_return(&context, 0)?;
+        let Some(BodyDerivation::Observed { local, .. }) = analysis.bodies.get(&context)
+            else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let abi = analysis.owner_result_abi_for_direct_local_returns(&context, local.checked_returns.iter().map(|row| row.0))?;
         Ok(Self { scope, context, abi })
     }
 
@@ -1050,17 +1052,20 @@ impl BoundLocalEmission<'_, '_> {
 /// A checked formal can publish its existing observation alongside
 /// a separately owned local result. Its caller already owns the
 /// backing; do not make the forwarded pointer into another owner.
-fn borrowed_formal_return(
-    local: &LocalOriginFacts, observed: &super::ownership_flow::BodyObservations,
-    output: usize, solver: &super::ownership_origins::Origins<'_>,
-) -> bool {
+fn published_formal_loan(
+    local: &LocalOriginFacts, observed: &super::ownership_flow::BodyObservations, output: usize,
+) -> Option<super::ownership_origins::Loan> {
     use super::ownership_flow::IncomingSource;
-    let Some(loans) = observed.call_ports.outputs.get(&output) else { return false; };
-    let [loan] = loans.as_slice() else { return false; };
-    if !local.incoming_loans.iter().any(|input| input.loan == *loan &&
-        matches!(input.source, IncomingSource::Parameter { ty: SemanticType::CheckedReference { .. }, .. })) {
-        return false;
-    }
+    let [loan] = observed.call_ports.outputs.get(&output)?.as_slice() else { return None; };
+    local.incoming_loans.iter().any(|input| input.loan == *loan &&
+        matches!(input.source, IncomingSource::Parameter { ty: SemanticType::CheckedReference { .. }, .. }))
+        .then_some(*loan)
+}
+
+fn borrowed_formal_return(
+    local: &LocalOriginFacts, observed: &super::ownership_flow::BodyObservations, output: usize,
+    loan: super::ownership_origins::Loan, solver: &super::ownership_origins::Origins<'_>,
+) -> bool {
     let mut returned = local.checked_returns.iter().filter(|row| row.0 == output);
     let Some(&(_, at, origin)) = returned.next() else { return false; };
     if at != local.completion || returned.next().is_some() { return false; }
@@ -1069,7 +1074,7 @@ fn borrowed_formal_return(
     if !observed.reachable_calls.is_empty() || !observed.resources.is_empty() {
         return false;
     }
-    solver.always_carried_by(at, origin, &HashSet::from([*loan]))
+    solver.always_carried_by(at, origin, &HashSet::from([loan]))
 }
 
 fn direct_local_return_placement(
@@ -1154,15 +1159,14 @@ impl<'p> OwnershipDerivation<'p> {
         let mut formal_solver = None;
         for output in requested {
             if outputs.contains_key(&output) { continue; }
-            let placement = match direct_local_return_placement(local, observed, output) {
-                Ok(placement) => placement,
-                Err(OpenReleaseSchedule::MissingAnchor) => {
-                    let solver = formal_solver.get_or_insert_with(|| super::ownership_origins::Origins::new(&local.graph));
-                    if borrowed_formal_return(local, observed, output, solver) { continue; }
-                    return Err(OpenReleaseSchedule::MissingAnchor);
+            if let Some(loan) = published_formal_loan(local, observed, output) {
+                let solver = formal_solver.get_or_insert_with(|| super::ownership_origins::Origins::new(&local.graph));
+                if !borrowed_formal_return(local, observed, output, loan, solver) {
+                    return Err(OpenReleaseSchedule::NoBranchPartition);
                 }
-                Err(other) => return Err(other),
-            };
+                continue;
+            }
+            let placement = direct_local_return_placement(local, observed, output)?;
             add_producer_family(local, observed, placement, output, &mut outputs)?;
         }
         Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs })
