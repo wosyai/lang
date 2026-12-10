@@ -285,6 +285,7 @@ fn signature<'a>(
         }
         Some(namespace) => {
             if let Some(binding) = owner.namespace_bindings.iter().find(|item| &item.binding == namespace) {
+                if super::is_module_private_name(&target.member) { return None; }
                 let module = project.modules.iter().find(|module| module.source == binding.target)?;
                 return Some((&module.source, None, module.members.get(&target.member)?));
             }
@@ -383,6 +384,42 @@ mod tests {
             vec![source],
             ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
         )
+    }
+
+    #[test]
+    fn imported_proofs_respect_the_same_callable_visibility_as_ordinary_calls() {
+        let library = SourceIdentity::new("project".into(), "pkg".into(), "values.w".into(), "r1".into());
+        let main = SourceIdentity::new("project".into(), "pkg".into(), "main.w".into(), "r1".into());
+        let lib = crate::parse_source(library.clone(), r#"%%start
+u8(u8) public_value = fn(n) { n };
+u8(u8) _hidden_value = fn(n) { n };
+proof hidden_local for _hidden_value(input) -> (out) ensures (out == input) {}
+%%end"#.into(), &[]);
+        assert!(lib.diagnostics.is_empty(), "{:?}", lib.diagnostics);
+        for target in ["public_value", "_hidden_value"] {
+            let source = format!(
+                "%%start\nimported = namespace package \"values.w\";\nproof visible for imported.{target}(input) -> (out) ensures (out == input) {{}}\n%%end"
+            );
+            let parsed = crate::parse_source(main.clone(), source, &[]);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let declarations = derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+            let namespace = declarations.namespaces().next().unwrap();
+            let binding = crate::ScalarNamespaceBinding {
+                binding: namespace.binding.clone(), target: library.clone(), span: namespace.span,
+            };
+            let prepared = prepare_scalar_project(vec![
+                (declarations, vec![binding]),
+                (derive_scalar_declarations_from_cst(lib.result.canonical_cst()), Vec::new()),
+            ], vec![library.clone(), main.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 });
+            if target == "public_value" {
+                let prepared = prepared.unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+                assert!(prepared.typed_proof_bindings().iter().any(|binding|
+                    binding.member == target && binding.module == library));
+            } else {
+                let Err(error) = prepared else { panic!("private callable became visible through a proof"); };
+                assert!(error.diagnostics.iter().any(|diagnostic| diagnostic.message.contains("must name a callable binding")));
+            }
+        }
     }
 
     #[test]
