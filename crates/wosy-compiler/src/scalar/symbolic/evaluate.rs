@@ -15,6 +15,7 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub enum Value {
     Bool(Condition),
+    Null,
     Integer(Term),
     Array(InitializedArray),
     SparseArray(SparseArray),
@@ -101,6 +102,18 @@ impl SymbolicRecord {
         let mut next = self.clone();
         *Arc::make_mut(&mut next.fields).get_mut(name)? = value;
         Some(next)
+    }
+}
+
+impl SymbolicPlace {
+    fn has_address(&self) -> bool {
+        match self {
+            Self::Cell(_) => true,
+            // Existence of the base address alone does not close a
+            // projection through a potentially out-of-extent index.
+            Self::Field { source, .. } => source.has_address(),
+            Self::Index { .. } | Self::Unbound(_) => false,
+        }
     }
 }
 
@@ -635,6 +648,46 @@ impl PreparedExecution<'_> {
                                     result.terminal_paths.push((state.path, state.trace));
                                     break 'step;
                                 }
+                                if operation == CoreOperationId::Load {
+                                    let loaded = match args.as_slice() {
+                                        [Value::Place(place)] => read_place(place, &state.path, &state.memory, &state.initial_arrays, ids),
+                                        _ => None,
+                                    };
+                                    match loaded {
+                                        Some(loaded) => {
+                                            let node = Node::Expression(ordinal);
+                                            for path in loaded.outside {
+                                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(), point, path });
+                                            }
+                                            for (path, value, observations) in loaded.values {
+                                                let mut next = state.clone();
+                                                next.path = path;
+                                                next.initial_arrays = observations;
+                                                next.frames.last_mut().expect("core load").values.insert(node, vec![value]);
+                                                work.schedule((Point::Leave(node), next), current_activation.as_ref());
+                                            }
+                                        }
+                                        None => result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path }),
+                                    }
+                                    break 'step;
+                                }
+                                if operation == CoreOperationId::Store {
+                                    let written = match args.as_slice() {
+                                        [Value::Place(place), value] => update_place(
+                                            place.clone(), value.clone(), frame, &mut state.modules,
+                                            &mut state.memory, &state.path, ids,
+                                        ),
+                                        _ => false,
+                                    };
+                                    if written {
+                                        let node = Node::Expression(ordinal);
+                                        frame.values.insert(node, vec![Value::Unit]);
+                                        work.schedule((Point::Leave(node), state), current_activation.as_ref());
+                                    } else {
+                                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                    }
+                                    break 'step;
+                                }
                                 let Some(outcomes) = mechanical_core(operation, &ty, &state.path, &args, &state.memory) else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
@@ -822,7 +875,7 @@ impl PreparedExecution<'_> {
                 let mut by_row = HashMap::new();
                 if !open {
                     for refinement in refinements {
-                        if !completion.return_rows.contains(&refinement.return_row)
+                        if completion.return_rows.binary_search(&refinement.return_row).is_err()
                             || by_row.insert(refinement.return_row, refinement.partitions).is_some()
                         {
                             by_row.clear();
@@ -1119,6 +1172,7 @@ impl PreparedExecution<'_> {
         if matches!(op.operation, Op::ReadName | Op::ReadMember) {
             let Node::Expression(ordinal) = node else { return None; };
             let SemanticLookup::Found(storage) = self.storage(root, ordinal) else { return None; };
+            if storage == SemanticStorageFact::Null { return Some(vec![Value::Null]); }
             let value = match &storage {
                 SemanticStorageFact::Local(local) => match state.locals.get(local) {
                     Some(cell) => initialized_cell(cell, memory)?,
@@ -1181,6 +1235,15 @@ impl PreparedExecution<'_> {
                 let op = match (left, right) {
                     (Value::Integer(_), Value::Integer(_)) => PureOp::CompareIntegers(relation),
                     (Value::Bool(_), Value::Bool(_)) => PureOp::CompareBooleans(relation),
+                    _ if matches!(relation, Relation::Eq | Relation::Ne) => {
+                        let same = match (left, right) {
+                            (Value::Null, Value::Null) => true,
+                            (Value::Null, Value::Place(place)) | (Value::Place(place), Value::Null) if place.has_address() => false,
+                            (Value::Place(SymbolicPlace::Cell(a)), Value::Place(SymbolicPlace::Cell(b))) if a == b => true,
+                            _ => return None,
+                        };
+                        return Some(vec![Value::Bool(Condition::Constant(if relation == Relation::Eq { same } else { !same }))]);
+                    }
                     _ => return None,
                 };
                 let partition = op.transfer(path, &[left.clone(), right.clone()])?;
@@ -1213,12 +1276,12 @@ impl PreparedExecution<'_> {
                     source: Box::new(base.clone()), index: index.clone(),
                 })])
             }
-            Op::IndirectPlace { explicit_raw: false } => {
+            Op::IndirectPlace { .. } => {
                 let value @ Value::Place(_) = one(&state.values, child(Role::DereferencePointer)?)?
                     else { return None; };
                 Some(vec![value.clone()])
             }
-            Op::CheckedAddress(_) => {
+            Op::CheckedAddress(_) | Op::RawAddress => {
                 let value @ Value::Place(_) = one(&state.values, child(Role::ExpressionPlace)?)?
                     else { return None; };
                 Some(vec![value.clone()])
@@ -1305,6 +1368,10 @@ fn mechanical_core(
     operation: CoreOperationId, ty: &SemanticType, path: &PathCondition, arguments: &[Value],
     memory: &Memory<Value>,
 ) -> Option<Vec<(PathCondition, Value)>> {
+    if operation == CoreOperationId::PointerCast {
+        let [address @ (Value::Place(_) | Value::Null)] = arguments else { return None; };
+        return Some(vec![(path.clone(), address.clone())]);
+    }
     if operation == CoreOperationId::ArrayLen {
         let [Value::Place(place)] = arguments else { return None; };
         let extent = match observe_place(place, memory)? {
@@ -1650,6 +1717,15 @@ mod tests {
         assert_eq!(state.trace.steps().into_iter().filter(
             |event| matches!(event, TraceStep::Dispatch { into, .. } if *into == (&child).into())
         ).count(), 1);
+    }
+
+    #[test]
+    fn a_literal_null_has_the_typed_pointer_value_not_an_unknown_boolean() {
+        let result = execute("check_null",
+            "bool() check_null = fn { *?u8 address = null; address == null };", &[]);
+        assert!(result.pending.is_empty());
+        let [state] = result.returns.as_slice() else { panic!("one pointer comparison result"); };
+        assert_eq!(state.path.fact(state.outputs[0].as_bool().unwrap()), ConditionFact::AlwaysTrue);
     }
 
     #[test]
