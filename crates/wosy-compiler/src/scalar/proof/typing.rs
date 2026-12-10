@@ -15,7 +15,7 @@ use super::super::{
 };
 use super::super::inference::PreparationOccurrenceTyping;
 use super::super::typecheck::{match_enum_access, match_payload_type};
-use super::super::resolution::{resolve_expression_types_project, resolve_type_in_project};
+use super::super::resolution::{module_nominal_types, resolve_expression_types_project, resolve_module_item_places, resolve_type_in_project};
 
 #[derive(Clone, Default)]
 struct Scope {
@@ -780,13 +780,21 @@ impl Checker<'_> {
         let mut expression = derive_expression(&projected);
         resolve_expression_types_project(&mut expression, self.declarations, self.module, &[]);
         let raw_span = byte_span(&projected);
+        let module = &self.modules[self.module];
+        // Preserve the same semantic tag, payload-place and field facts
+        // the ordinary frontend resolves before freezing occurrences.
+        let mut projected_item = ScalarItem::Executable(ScalarBlockItem::Expression(expression));
+        resolve_module_item_places(
+            &mut projected_item, module, self.modules, &module_nominal_types(module), &scope.types,
+            self.declarations, self.module, &self.overloads, &self.owners,
+        );
+        let ScalarItem::Executable(projected_item) = projected_item else { unreachable!() };
         let mut body = ScalarBlock {
-            items: vec![ScalarBlockItem::Expression(expression)],
+            items: vec![projected_item],
             terminated_items: vec![false],
             final_output_values: Vec::new(), span: raw_span, unsafe_context: false,
         };
         let ScalarBlockItem::Expression(expression) = &body.items[0] else { unreachable!() };
-        let module = &self.modules[self.module];
         let mut local_diagnostics = Vec::new();
         let mut inferred = ScalarInferenceBuilder::for_validation(&self.owners);
         scope.request_lexical_scopes(&mut inferred);
@@ -1097,6 +1105,12 @@ impl Checker<'_> {
                     let variants = self.modules.iter().find_map(|module| {
                         module.enums.iter().find(|decl| &decl.id == id).map(|decl| decl.variants.clone())
                     }).unwrap_or_default();
+                    let selected_goals = witness_goal.and_then(|goal| {
+                        let ProofTypedForm::MatchShape { scrutinee, arms } =
+                            &goal.transparent_goal().form else { return None; };
+                        super::rewrite::same_shape(scrutinee, &self.terms.get(scrutinee_index)?.graph, &self.terms)
+                            .then_some(arms.as_slice())
+                    });
                     let mut seen = BTreeSet::new();
                     let mut normalized_arms = Vec::new();
                     for arm in arms {
@@ -1122,12 +1136,15 @@ impl Checker<'_> {
                         let mut local = scope.clone();
                         let payload: Vec<_> = variant.payload.iter().map(|ty| match_payload_type(ty, access)).collect();
                         local.extend(&arm.parameters, &payload, |position| PreparedProofInput::MatchPayload { arm: arm.span, position });
+                        let arm_goal = selected_goals.and_then(|goals| goals.iter().find(|goal|
+                            matches!(&goal.form, ProofTypedForm::MatchArmShape { tag: Some(tag), .. }
+                                if *tag == variant.tag))).or(witness_goal);
                         normalized_arms.push(PreparedProofArm {
                             span: arm.span,
                             tag: variant.tag,
                             access,
                             parameters: arm.parameters.clone(),
-                            steps: self.steps(&arm.steps, &local, entry, witness_goal),
+                            steps: self.steps(&arm.steps, &local, entry, arm_goal),
                         });
                     }
                     if seen.len() != variants.len() {
