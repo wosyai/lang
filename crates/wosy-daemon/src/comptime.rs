@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ComptimeInputs {
+    /// Stable package identity; changing an unrelated file should not
+    /// replace it with a new package identity or hide the original owner.
+    pub package: [u8; 32],
+    pub identifier: String,
     pub fragment_ir: NodeId,
     pub specialize: [u8; 32],
     pub consumed_values: NodeId,
@@ -29,7 +33,10 @@ impl ComptimeKey {
 
 impl ComptimeInputs {
     pub fn key(&self) -> Result<ComptimeKey, Error> {
-        let mut hash = blake3::Hasher::new_derive_key("Wosy comptime evaluator inputs v1");
+        if self.identifier.is_empty() {
+            return Err(Error::Invalid("comptime evaluator lacks its package-local identifier"));
+        }
+        let mut hash = blake3::Hasher::new_derive_key("Wosy comptime evaluator inputs v2");
         hash.update(&serde_json::to_vec(self)?);
         Ok(ComptimeKey(*hash.finalize().as_bytes()))
     }
@@ -157,6 +164,8 @@ mod tests {
     fn inputs() -> ComptimeInputs {
         let id = Node::new(NodeKind::Lowered, vec![1], Vec::new()).unwrap().id().unwrap();
         ComptimeInputs {
+            package: [14; 32],
+            identifier: "schema_bundle".into(),
             fragment_ir: id,
             specialize: [9; 32],
             consumed_values: id,
