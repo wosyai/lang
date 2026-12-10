@@ -290,6 +290,56 @@ fn result_root(results: impl IntoIterator<Item = (Invocation, ComptimeKey, Node)
     Ok((Node::new(NodeKind::Comptime, Vec::new(), edges)?, nodes))
 }
 
+/// Immutable accepted values are loaded from the projection's authorized
+/// graph transaction, never from a caller-provided or previous pending root.
+pub struct AcceptedComptime {
+    values: BTreeMap<Invocation, (ComptimeInputs, ComptimeValue)>,
+}
+
+impl AcceptedComptime {
+    pub async fn read(graph: &crate::graph::GraphRead<'_>) -> Result<Self, Error> {
+        let root = graph.component_async(crate::graph::RootKind::Comptime).await?
+            .ok_or(Error::Invalid("projection has no accepted comptime values"))?;
+        if !root.data().is_empty() {
+            return Err(Error::Invalid("projection did not select a comptime result root"));
+        }
+        let mut values = BTreeMap::new();
+        for edge in root.edges() {
+            if edge.kind != EdgeKind::Contains {
+                return Err(Error::Invalid("compile-time result root contains the wrong relation"));
+            }
+            let Some(binding) = graph.selected_child_async(&root, edge.to.wire()).await? else {
+                return Err(Error::Missing(edge.to));
+            };
+            if binding.kind() != NodeKind::ComptimeInvocation || binding.edges().len() != 1 {
+                return Err(Error::Invalid("invalid comptime invocation binding"));
+            }
+            let (invocation, key): (Invocation, ComptimeKey) = serde_json::from_slice(binding.data())?;
+            let Some(value_node) = graph.selected_relation_async(&binding, EdgeKind::Uses, 0).await? else {
+                return Err(Error::Invalid("comptime invocation did not select an evaluator value"));
+            };
+            if value_node.kind() != NodeKind::Comptime {
+                return Err(Error::Invalid("comptime invocation selected the wrong node kind"));
+            }
+            let (inputs, output): (ComptimeInputs, ComptimeValue) = serde_json::from_slice(value_node.data())?;
+            if inputs.specialize != invocation.1 || inputs.key()? != key || output.evaluated_key != key
+                || output.verify(&inputs)?.id()? != value_node.id()?
+                || values.insert(invocation, (inputs, output)).is_some()
+            {
+                return Err(Error::Invalid("comptime invocation disagrees with its verified evaluator inputs"));
+            }
+        }
+        Ok(Self { values })
+    }
+
+    pub fn get(
+        &self, fragment: wosy_protocol::Identity, specialize: wosy_protocol::Identity, expected: &ComptimeInputs,
+    ) -> Option<&ComptimeValue> {
+        let (inputs, value) = self.values.get(&(fragment.0, specialize.0))?;
+        (inputs == expected).then_some(value)
+    }
+}
+
 /// A preparation enumerates the invocations actually requested by its
 /// compiler. A transport result cannot add an invocation of its own or
 /// omit one. The prior graph supplies already validated retained values.
