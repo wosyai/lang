@@ -3550,6 +3550,9 @@ fn float_rounding_projects_integral_values_without_losing_negative_zero() {
         f64(f64) nearest = fn(input) {
             if (input >= -2.0 && input <= 2.0) { core.float_round_nearest(input) } else { 0.0 }
         };
+        f64(f64) negative_only = fn(input) {
+            if (input >= -2.0 && input < 0.0) { core.float_round_nearest(input) } else { -0.0 }
+        };
         bool(f64) verify_gates = fn(input) {
             bool floor_ok = (core.float_floor(input) <= 0.0) == (input < 1.0);
             bool nearest_ok = (core.float_round_nearest(input) > 1.0) == (input >= 1.5);
@@ -3583,14 +3586,51 @@ fn float_rounding_projects_integral_values_without_losing_negative_zero() {
     assert!(projected.pending.is_empty());
     let values = projected.returns.iter().map(|row| (row.path.clone(), row.outputs[0].clone())).collect::<Vec<_>>();
     let selected = eval.select_state(&SemanticType::Primitive(SemanticPrimitive::F64), &values).unwrap();
-    let two = num_bigint::BigInt::from(2);
-    let one = num_bigint::BigInt::from(1);
-    assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::FloatProgressions {
-        order: wosy_compiler::symbolic::FiniteOrder::F64, intervals, strides,
-    } if matches!(&intervals[..], [zeros] if zeros.low == num_bigint::BigInt::from(0x7fff_ffff_ffff_ffff_u64)
-        && zeros.high == num_bigint::BigInt::from(0x8000_0000_0000_0000_u64))
-        && matches!(&strides[..], [negative, positive] if negative.low == -&two && negative.high == -&one
-            && positive.low == one && positive.high == two && negative.step == one && positive.step == one)));
+    use num_bigint::BigInt;
+    use wosy_compiler::symbolic::{FiniteOrder, SelectedValue};
+    let SelectedValue::FloatProgressions { order: FiniteOrder::F64, ref intervals, ref strides } = selected.value
+        else { panic!("exact integral witness: {:?}", selected.value); };
+    // The exact six patterns may be encoded as overlapping sparse
+    // pieces when separate incoming paths share an endpoint. Verify
+    // both containment directions, without assuming a particular split.
+    let numbers = [-2.0_f64, -1.0, -0.0, 0.0, 1.0, 2.0];
+    let mut seen = [false; 6];
+    for interval in intervals {
+        let mut covered = 0_usize;
+        for (i, number) in numbers.into_iter().enumerate() {
+            let bits = number.to_bits();
+            let rank = BigInt::from(if bits >> 63 == 0 { bits ^ (1 << 63) } else { !bits });
+            if rank >= interval.low && rank <= interval.high { seen[i] = true; covered += 1; }
+        }
+        assert_eq!(&interval.high - &interval.low + 1_u8, BigInt::from(covered), "dense piece: {interval:?}");
+    }
+    for stride in strides {
+        assert!(stride.step > BigInt::ZERO && stride.low <= stride.high);
+        let mut covered = 0_usize;
+        for (number, at) in [(-2, 0), (-1, 1), (0, 3), (1, 4), (2, 5)] {
+            let n = BigInt::from(number);
+            if n >= stride.low && n <= stride.high && (n - &stride.low) % &stride.step == BigInt::ZERO {
+                seen[at] = true;
+                covered += 1;
+            }
+        }
+        assert_eq!((&stride.high - &stride.low) / &stride.step + 1_u8,
+            BigInt::from(covered), "stride piece: {stride:?}");
+    }
+    assert!(seen.into_iter().all(|found| found), "missing exact bit patterns: {:?}", selected.value);
+
+    let SemanticLookup::Found(negative) = eval.partition_symbolic_callable(&root("negative_only"))
+        else { panic!("project the actual one-sided domain"); };
+    assert!(negative.pending.is_empty());
+    let states = negative.returns.iter().map(|row| (row.path.clone(), row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = eval.select_state(&SemanticType::Primitive(SemanticPrimitive::F64), &states).unwrap();
+    let SelectedValue::FloatProgressions { order: FiniteOrder::F64, ref intervals, ref strides } = selected.value
+        else { panic!("exact negative witness: {:?}", selected.value); };
+    let negative_zero = BigInt::from(0x7fff_ffff_ffff_ffff_u64);
+    assert!(intervals.iter().all(|piece| piece.high <= negative_zero)
+        && intervals.iter().any(|piece| piece.high == negative_zero)
+        && !strides.is_empty() && strides.iter().all(|piece| piece.high < BigInt::ZERO),
+        "input confined to the negative side cannot contribute positive zero: {:?}", selected.value);
 }
 
 #[test]

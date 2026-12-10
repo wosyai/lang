@@ -381,6 +381,8 @@ fn integral_rank_image(order: FiniteOrder, low: u64, high: u64)
     let middle_low = rank(-&limit)?;
     let middle_high = rank(limit)?;
     let zero = order.negative_zero_rank()?;
+    let minus_one = rank((-1).into())?;
+    let plus_one = rank(1.into())?;
     let mut ranked = Vec::new();
     for (from, to) in [(low, high.min(middle_low - 1)), (low.max(zero), high.min(zero + 1)),
                        (low.max(middle_high + 1), high)] {
@@ -392,8 +394,8 @@ fn integral_rank_image(order: FiniteOrder, low: u64, high: u64)
         _ => None,
     };
     let mut exact = Vec::new();
-    for (from, to) in [(low.max(middle_low), high.min(zero - 1)),
-                       (low.max(zero + 2), high.min(middle_high))] {
+    for (from, to) in [(low.max(middle_low), high.min(minus_one)),
+                       (low.max(plus_one), high.min(middle_high))] {
         if from <= to { exact.push(IntegerProgression { low: integer_at(from)?, high: integer_at(to)?, step: 1.into() }); }
     }
     Some((ranked, exact))
