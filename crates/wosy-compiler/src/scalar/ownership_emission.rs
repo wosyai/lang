@@ -185,7 +185,7 @@ fn placement_for_binding(
     local: &LocalOriginFacts, plan: &LocalStoragePlan,
 ) -> Result<Placement, OpenReleaseSchedule> {
     let LocalPlacement::Owned(edge) = plan.placement else { return Err(OpenReleaseSchedule::MissingAnchor); };
-    let receiver = unique_port(&local.resource_ports().bindings, &plan.receiver)?;
+    let receiver = local.resource_ports().binding_index(&plan.receiver)?;
     let materialization = local.find_emission_edge(edge)?;
     Ok(Placement { receiver, materialization })
 }
@@ -397,9 +397,8 @@ impl<'p> OwnershipDerivation<'p> {
         let (LocalPlacement::Owned(edge), ResourcePort::PreviousBacking { snapshot, storage }) =
             (allocation.placement, saved) else { return Err(MissingAnchor); };
         let ports = local.resource_ports();
-        let mut bindings = ports.bindings.iter().enumerate().filter(|(_, port)| *port == &allocation.receiver);
-        let (receiver, _) = bindings.next().ok_or(MissingAnchor)?;
-        if bindings.next().is_some() || &local.bindings[receiver].storage != storage {
+        let receiver = ports.binding_index(&allocation.receiver)?;
+        if &local.bindings[receiver].storage != storage {
             return Err(MissingAnchor);
         }
         let materialization = local.find_emission_edge(edge)?;
@@ -488,7 +487,7 @@ impl<'p> OwnershipDerivation<'p> {
         let Some(BodyDerivation::Observed { local, observed, regions, .. }) = self.bodies.get(context)
             else { return Err(MissingAnchor); };
         let ports = local.resource_ports();
-        let binding = unique_port(&ports.bindings, request.owner)?;
+        let binding = ports.binding_index(request.owner)?;
         let installed_at = local.bindings.get(binding).ok_or(MissingAnchor)?.install;
         let version = AllocatorVersion { binding, installed_at };
         let acquisitions = request.acquired.iter().map(|&edge| local.find_emission_edge(edge))
@@ -504,7 +503,7 @@ impl<'p> OwnershipDerivation<'p> {
             let materialization = local.find_emission_edge(edge)?;
             match &requested.receiver {
                 row @ ResourcePort::Binding { .. } =>
-                    members.push(Placement { receiver: unique_port(&ports.bindings, row)?, materialization }),
+                    members.push(Placement { receiver: ports.binding_index(row)?, materialization }),
                 row @ ResourcePort::Field { .. } =>
                     fields.push(FieldPlacement { qualification: unique_port(&ports.fields, row)?, materialization }),
                 _ => return Err(MissingAnchor),
@@ -527,13 +526,6 @@ impl<'p> OwnershipDerivation<'p> {
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let ports = local.resource_ports();
         let open = || OpenReleaseSchedule::Route(PendingRoute::UnknownPlacement);
-        let mut by_install = HashMap::with_capacity(ports.bindings.len());
-        for (index, port) in ports.bindings.iter().enumerate() {
-            let ResourcePort::Binding { installed, receiver, .. } = port else { return Err(open()); };
-            if by_install.insert((*installed, *receiver), index).is_some() {
-                return Err(OpenReleaseSchedule::NoBranchPartition);
-            }
-        }
         let mut seen = BTreeSet::new();
         let mut selected = BTreeSet::new();
         let mut storage = Vec::with_capacity(input.len());
@@ -543,9 +535,8 @@ impl<'p> OwnershipDerivation<'p> {
         for request in input {
             let ResourcePort::Binding { installed, receiver, .. } = &request.receiver else { return Err(open()); };
             let key = (*installed, *receiver);
-            let &receiver = by_install.get(&key).ok_or_else(open)?;
-            let port = ports.bindings.get(receiver).ok_or_else(open)?;
-            if port != &request.receiver || !seen.insert(receiver) { return Err(open()); }
+            let receiver = ports.binding_index(&request.receiver)?;
+            if !seen.insert(receiver) { return Err(open()); }
             let site = local.bindings.get(receiver).ok_or_else(open)?;
             match request.placement {
                 LocalPlacement::Value if observed.scalar_placements.get(receiver) == Some(&ScalarPlacement::ValueOnly) => {},

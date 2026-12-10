@@ -136,6 +136,7 @@ pub(super) enum ResourcePort {
 }
 
 pub(super) struct ResourcePorts {
+    by_install: std::sync::OnceLock<HashMap<(SemanticFlowPoint, usize), Option<usize>>>,
     pub(super) bindings: Vec<ResourcePort>,
     pub(super) formals: Vec<ResourcePort>,
     pub(super) fields: Vec<ResourcePort>,
@@ -143,6 +144,23 @@ pub(super) struct ResourcePorts {
 }
 
 impl ResourcePorts {
+    pub(super) fn binding_index(&self, receipt: &ResourcePort) -> Result<usize, OpenReleaseSchedule> {
+        use OpenReleaseSchedule::{MissingAnchor, NoBranchPartition};
+        let ResourcePort::Binding { installed, receiver, .. } = receipt else { return Err(MissingAnchor); };
+        let by_install = self.by_install.get_or_init(|| {
+            let mut rows = HashMap::with_capacity(self.bindings.len());
+            for (index, port) in self.bindings.iter().enumerate() {
+                if let ResourcePort::Binding { installed, receiver, .. } = port {
+                    rows.entry((*installed, *receiver)).and_modify(|row| *row = None).or_insert(Some(index));
+                }
+            }
+            rows
+        });
+        let index = by_install.get(&(*installed, *receiver)).ok_or(MissingAnchor)?
+            .ok_or(NoBranchPartition)?;
+        (self.bindings.get(index) == Some(receipt)).then_some(index).ok_or(MissingAnchor)
+    }
+
     fn holder(&self, index: usize) -> Option<&ResourcePort> {
         self.bindings.get(index).or_else(|| self.formals.get(index.checked_sub(self.bindings.len())?))
     }
@@ -912,7 +930,7 @@ impl OwnershipDerivation<'_> {
         let route = ownership_resources::local_discarded_reference_release(&mut receives, index, output, use_site.commit, optional)
             .map_err(|why| Open::Caller(OpenReleaseSchedule::Route(why)))?;
         let allocation = ResourcePort::ReturnedBacking { executed: call.execution, output };
-        let ports = ResourcePorts { bindings: vec![allocation.clone()], formals: Vec::new(),
+        let ports = ResourcePorts { by_install: std::sync::OnceLock::new(), bindings: vec![allocation.clone()], formals: Vec::new(),
             fields: Vec::new(), explicit: Vec::new() };
         let receipt = optional.then_some((&allocation, ReleaseGuard::ReturnedOwner { executed: call.execution, output }));
         let caller_releases = anchor_release_schedule_with_receipt(local, &ports, &allocation, route, receipt)
@@ -985,7 +1003,7 @@ pub(super) fn discarded_previous_owner_schedule(
     let mut inputs = ReleaseInputs::new(local, observed);
     let plan = ownership_resources::previous::discarded_previous(&mut inputs, placement, discarded)
         .map_err(OpenReleaseSchedule::Route)?;
-    let ports = ResourcePorts { bindings: vec![allocation.clone(), saved], formals: Vec::new(),
+    let ports = ResourcePorts { by_install: std::sync::OnceLock::new(), bindings: vec![allocation.clone(), saved], formals: Vec::new(),
         fields: Vec::new(), explicit: Vec::new() };
     anchor_release_schedule(local, &ports, &allocation, plan)
 }
@@ -1475,6 +1493,7 @@ fn anchor_release_schedule_with_receipt(
 impl LocalOriginFacts {
     pub(super) fn resource_ports(&self) -> &ResourcePorts {
         self.resource_anchors.get_or_init(|| ResourcePorts {
+            by_install: std::sync::OnceLock::new(),
             bindings: self.bindings.iter().map(|site| ResourcePort::Binding {
                 installed: self.point_anchors[site.install.0], receiver: site.position, storage: site.storage.clone(),
             }).collect(),
