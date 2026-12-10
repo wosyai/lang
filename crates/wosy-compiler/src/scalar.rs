@@ -2821,7 +2821,6 @@ fn typecheck_scalar_program_with_occurrences(
         drop(inference);
         PreparationOccurrenceTyping::default()
     };
-    drop(overloads);
     drop(owners);
     (
         ScalarValidation {
@@ -3052,13 +3051,13 @@ fn typecheck_scalar_project(project: ScalarProject) -> ScalarProjectValidation {
 fn typecheck_scalar_project_with_occurrences(
     project: ScalarProject,
 ) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>) {
-    let (validated, occurrences, _, _) = typecheck_project_and_proofs(project, &[]);
+    let (validated, occurrences, _, _) = typecheck_project_types(project);
     (validated, occurrences)
 }
 
-fn typecheck_project_and_proofs(
-    project: ScalarProject, proof_declarations: &[ProofDeclaration],
-) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>, Vec<TypedProofForBinding>, proof::ProofRegionSeeds) {
+fn typecheck_project_types(
+    project: ScalarProject,
+) -> (ScalarProjectValidation, Vec<PreparationOccurrenceTyping>, ScalarDeclarationEnvironment, ScalarOverloadEnvironment) {
     let mut project = project;
     let mut diagnostics = Vec::new();
     for module in &mut project.modules {
@@ -3560,15 +3559,6 @@ fn typecheck_project_and_proofs(
     }
     drop(module_items);
     drop(modules);
-    let (typed_proofs, proof_regions) = if diagnostics.is_empty() {
-        match proof::resolve_headers(&project, proof_declarations, &resolution_declarations, &overloads) {
-            Ok(typed) => typed,
-            Err(errors) => {
-                diagnostics.extend(errors);
-                (Vec::new(), Vec::new())
-            }
-        }
-    } else { (Vec::new(), Vec::new()) };
     let occurrence_typing = if diagnostics.is_empty() {
         record_project_overload_selections(&mut project, &overloads);
         project
@@ -3585,7 +3575,6 @@ fn typecheck_project_and_proofs(
         drop(inferences);
         Vec::new()
     };
-    drop(overloads);
     drop(owners);
     (
         ScalarProjectValidation {
@@ -3593,8 +3582,8 @@ fn typecheck_project_and_proofs(
             diagnostics,
         },
         occurrence_typing,
-        typed_proofs,
-        proof_regions,
+        resolution_declarations,
+        overloads,
     )
 }
 
@@ -4330,7 +4319,7 @@ mod static_calls;
 mod semantic;
 mod proof;
 pub mod proof_kernel;
-pub use proof::{PreparedProofInput, RefutedProofObligation, proof_obligation_diagnostic, ProofRewriteFailure, rewrite_prepared_goal, RewriteOperand, select_prepared_rewrite, ProofDomainEngine, ProofDomainFailure, ProofReadPhase, restrict_proof_domain, ObservedReturn, PreparedProofEngine, PreparedProofFailure, ReturnClosure, verify_prepared_returning, PreparedProofArm, PreparedProofPlan, PreparedProofRule, PreparedProofStep, PreparedProofTermEvaluation, PreparedProofTermType, PreparedProofUse, ProofDeclaration, ProofForBinding, ProofFormattedNode, ProofInvocationShape, ProofLogicalBinding, ProofQuantifier, ProofSyntaxArm, ProofSyntaxOperation, ProofSyntaxStep, ProofTypedForm, ProofTypedNode, TypedProofForBinding};
+pub use proof::{PreparedProofInput, PreparedProofSelector, RefutedProofObligation, proof_obligation_diagnostic, ProofRewriteFailure, rewrite_prepared_goal, RewriteOperand, select_prepared_rewrite, ProofDomainEngine, ProofDomainFailure, ProofReadPhase, restrict_proof_domain, ObservedReturn, PreparedProofEngine, PreparedProofFailure, ReturnClosure, verify_prepared_returning, PreparedProofArm, PreparedProofPlan, PreparedProofRule, PreparedProofStep, PreparedProofTermEvaluation, PreparedProofTermType, PreparedProofUse, ProofDeclaration, ProofForBinding, ProofFormattedNode, ProofInvocationShape, ProofLogicalBinding, ProofQuantifier, ProofSyntaxArm, ProofSyntaxOperation, ProofSyntaxStep, ProofTypedForm, ProofTypedNode, TypedProofForBinding};
 pub use semantic::{
     SemanticAssignment, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId, SemanticBodyRead, SemanticBodySnapshot, SemanticCapture, SemanticCaptureFact, SemanticClosure, SemanticClosureIdentity, SemanticClosureSite, SemanticClosureSnapshot, SemanticConstant, SemanticControl, SemanticEffect, SemanticExecutionAddress, SemanticLexicalRoot, SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind, SemanticVariant, SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticInitializationSnapshot, SemanticExternLink, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget, SemanticLocalSlot, SemanticLookup, SemanticStorage, SemanticStorageFact, SemanticStorageIdentity, SemanticFact, SemanticQuerySession, SemanticReads, SemanticModuleId,
     SemanticOccurrence, SemanticOccurrenceId, SemanticOccurrenceRole, SemanticNode, SemanticOperand, SemanticOperandRole, SemanticOperation, SemanticPrimitive, SemanticProjection, SemanticQuery, SemanticRead, SemanticRevision, SemanticReceipt, SEMANTIC_QUERY_CONTRACT,

@@ -84,7 +84,7 @@ impl SemanticModuleIndex {
         }
     }
 
-    pub(super) fn template_id(
+    pub(in crate::scalar) fn template_id(
         &self, project: &ScalarProject, id: &SemanticBodyId, declaration: &ScalarFunction,
     ) -> Option<SemanticTemplateId> {
         Some(SemanticTemplateId {
@@ -247,7 +247,7 @@ impl SemanticModuleIndex {
         self.resolve_bound_type(project, ty, &[])
     }
 
-    pub(super) fn resolve_bound_type(
+    pub(in crate::scalar) fn resolve_bound_type(
         &self, project: &ScalarProject, ty: &ScalarType, parameters: &[ScalarGenericParameter],
     ) -> Option<SemanticType> {
         use ScalarType as T;

@@ -45,5 +45,5 @@ pub(in crate::scalar) struct ProofRegionSeed {
     pub(in crate::scalar) assignments: inference::ScalarAssignmentTyping,
 }
 
-pub(in crate::scalar) type ProofRegionSeeds = Vec<Vec<Option<ProofRegionSeed>>>;
+pub(in crate::scalar) type ProofRegionSeeds = Vec<Vec<Vec<Option<ProofRegionSeed>>>>;
 pub(in crate::scalar) type PreparedProofRegions = Vec<Vec<Option<PreparedProofRegion>>>;

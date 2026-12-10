@@ -3,6 +3,16 @@ mod typing;
 mod region;
 pub(super) use region::{PreparedProofCaptures, PreparedProofRegion, PreparedProofRegions, ProofRegionSeed, ProofRegionSeeds};
 pub use region::PreparedProofInput;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedProofSelector {
+    pub module: SourceIdentity,
+    pub external: Option<String>,
+    pub member: String,
+    /// Selected/monomorphic family instances that cannot bind this header by
+    /// position. Different arities never fall back to another arm's plan.
+    pub incompatible_instances: Vec<super::SemanticInstanceId>,
+}
 mod verify;
 mod domain;
 mod rewrite;
@@ -258,6 +268,10 @@ pub(super) fn lower_declaration(source: &SourceIdentity, node: &CstNode) -> Resu
 /// Check time; the type positions come from the binding as seen by both clients.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TypedProofForBinding {
+    /// Canonical instance selected by ordinary Prepare; None is only a
+    /// non-family callable binding with a single declared ABI.
+    pub instance: Option<super::SemanticInstanceId>,
+    pub(super) region_base: usize,
     pub module: SourceIdentity,
     pub external: Option<String>,
     pub member: String,
@@ -267,6 +281,12 @@ pub struct TypedProofForBinding {
     pub terms: Vec<PreparedProofTermType>,
     pub uses: Vec<PreparedProofUse>,
     pub plan: Option<PreparedProofPlan>,
+}
+
+impl TypedProofForBinding {
+    /// This number belongs to the originating Prepare only. Proof rules keep
+    /// plan-local term indices; semantic address queries use this mapping.
+    pub fn region_ordinal(&self, term: usize) -> usize { self.region_base + term }
 }
 
 fn signature<'a>(
@@ -319,10 +339,14 @@ pub(super) fn resolve_headers(
     proofs: &[ProofDeclaration],
     environment: &super::ScalarDeclarationEnvironment,
     overloads: &super::ScalarOverloadEnvironment,
-) -> Result<(Vec<TypedProofForBinding>, ProofRegionSeeds), Vec<Diagnostic>> {
+    calls: &super::reference::ProjectCallSiteResults,
+    symbols: &super::semantic::SemanticModuleIndex,
+) -> Result<(Vec<PreparedProofSelector>, Vec<Vec<TypedProofForBinding>>, ProofRegionSeeds), Vec<Diagnostic>> {
     let mut seen_proofs = HashSet::new();
     let mut errors = Vec::new();
     let mut resolved = Vec::new();
+    let mut selectors = Vec::new();
+    let concrete_calls = std::cell::OnceCell::new();
     for decl in proofs {
         if !seen_proofs.insert((&decl.source, decl.name.as_str())) {
             errors.push(diagnostic(&decl.source, decl.span, format!("duplicate proof {}", decl.name)));
@@ -344,29 +368,123 @@ pub(super) fn resolve_headers(
             )));
             continue;
         };
-        let output_types: Vec<_> = outputs.outputs.iter().map(|output| output.ty.clone()).collect();
-        // A unit-returning function has no proof output position. A tuple with
-        // multiple outputs retains every declared position, including unit.
-        let output_types = if output_types.as_slice() == [ScalarType::Unit] {
-            Vec::new()
-        } else {
-            output_types
+        let mut selector = PreparedProofSelector {
+            module: module.clone(), external: external.clone(), member: decl.target.member.clone(),
+            incompatible_instances: Vec::new(),
         };
-        if parameters.len() != decl.inputs.len() || output_types.len() != decl.outputs.len() {
+        let family = if external.is_none() {
+            let id = super::SemanticBodyId { module: module.into(), name: decl.target.member.clone() };
+            let function = project.modules.iter().find(|candidate| candidate.source == *module)
+                .and_then(|owner| owner.items.iter().find_map(|item| match item {
+                    ScalarItem::Function(function) if function.name == decl.target.member => Some(function),
+                    _ => None,
+                }));
+            function.filter(|function| !function.generic_parameters.is_empty() || !function.overload_arms.is_empty())
+                .map(|function| (id, function))
+        } else { None };
+        let mut variants = Vec::new();
+        if let Some((id, family)) = family {
+            let catalog = concrete_calls.get_or_init(|| proof_call_catalog(calls));
+            let origins = catalog.get(&(module.clone(), family.name_span)).map_or(&[][..], Vec::as_slice);
+            for (instance, signature) in family_signatures(project, symbols, &id, family, origins) {
+                let ScalarType::Callable { parameters, outputs } = signature else { continue; };
+                // No invented selector for families with a different arity.
+                // The runtime cannot use another arm's plan when this one is absent.
+                if let Some(plan) = header_plan(decl, module, &external, parameters, &outputs, Some(instance.clone())) {
+                    variants.push(plan);
+                } else {
+                    selector.incompatible_instances.push(instance);
+                }
+            }
+        } else if let Some(plan) = header_plan(decl, module, &external, parameters.clone(), outputs, None) {
+            variants.push(plan);
+        } else {
             errors.push(diagnostic(&decl.source, decl.target.span, format!(
                 "proof {} binds {} inputs and {} outputs; callable requires {} inputs and {} outputs",
-                decl.name, decl.inputs.len(), decl.outputs.len(), parameters.len(), output_types.len(),
+                decl.name, decl.inputs.len(), decl.outputs.len(), parameters.len(), proof_output_types(outputs).len(),
             )));
         }
-        resolved.push(TypedProofForBinding {
-            module: module.clone(), external, member: decl.target.member.clone(),
-            inputs: parameters.clone(), outputs: output_types,
-            quantified: Vec::new(), terms: Vec::new(), uses: Vec::new(), plan: None,
-        });
+        resolved.push(variants);
+        selectors.push(selector);
     }
     if !errors.is_empty() { return Err(errors); }
     let (errors, regions) = typing::check(project, proofs, &mut resolved, environment, overloads);
-    if errors.is_empty() { Ok((resolved, regions)) } else { Err(errors) }
+    if errors.is_empty() { Ok((selectors, resolved, regions)) } else { Err(errors) }
+}
+
+fn proof_output_types(outputs: &super::ScalarOutputSequence) -> Vec<ScalarType> {
+    let types: Vec<_> = outputs.outputs.iter().map(|output| output.ty.clone()).collect();
+    if types.as_slice() == [ScalarType::Unit] { Vec::new() } else { types }
+}
+fn header_plan(
+    declaration: &ProofDeclaration, module: &SourceIdentity, external: &Option<String>,
+    inputs: Vec<ScalarType>, outputs: &super::ScalarOutputSequence,
+    instance: Option<super::SemanticInstanceId>,
+) -> Option<TypedProofForBinding> {
+    let outputs = proof_output_types(outputs);
+    if inputs.len() != declaration.inputs.len() || outputs.len() != declaration.outputs.len() {
+        return None;
+    }
+    Some(TypedProofForBinding {
+        module: module.clone(), external: external.clone(), member: declaration.target.member.clone(),
+        instance, region_base: 0, inputs, outputs, quantified: Vec::new(), terms: Vec::new(),
+        uses: Vec::new(), plan: None,
+    })
+}
+
+type ProofCallOrigin = (super::ConcreteCallSelection, Vec<ScalarType>);
+type ProofCallCatalog = std::collections::HashMap<(SourceIdentity, ByteSpan), Vec<ProofCallOrigin>>;
+
+fn proof_call_catalog(calls: &super::reference::ProjectCallSiteResults) -> ProofCallCatalog {
+    let mut records: ProofCallCatalog = Default::default();
+    calls.visit_proof_call_selections(|target, args| {
+        let super::ResolvedCallTarget::ModuleCallable { source, declaration_span, concrete } = target else { return; };
+        if args.is_empty() && matches!(concrete, super::ConcreteCallSelection::Declaration) {
+            return;
+        }
+        let bucket = records.entry((source.clone(), *declaration_span)).or_default();
+        if !bucket.iter().any(|(selection, arguments)| selection == concrete && arguments == args) {
+            bucket.push((concrete.clone(), args.to_vec()));
+        }
+    });
+    records
+}
+
+fn family_signatures(
+    project: &ScalarProject, symbols: &super::semantic::SemanticModuleIndex,
+    id: &super::SemanticBodyId, family: &super::ScalarFunction, origins: &[ProofCallOrigin],
+) -> std::collections::BTreeMap<super::SemanticInstanceId, ScalarType> {
+    use super::ConcreteCallSelection;
+    let mut selected = std::collections::BTreeMap::new();
+    let mut add = |arm: &super::ScalarFunction, arguments: &[ScalarType]| {
+        if arm.generic_parameters.len() != arguments.len() { return; }
+        let substitutions = arm.generic_parameters.iter().zip(arguments)
+            .map(|(binder, ty)| (binder.name.clone(), ty.clone())).collect();
+        let signature = super::substitute_type(&arm.signature, &substitutions);
+        let Some(template) = symbols.template_id(project, id, arm) else { return; };
+        let Some(arguments) = arguments.iter().map(|ty| symbols.resolve_bound_type(project, ty, &[]))
+            .collect::<Option<Vec<_>>>() else { return; };
+        let Some(instance) = template.instance(arguments) else { return; };
+        selected.entry(instance).or_insert(signature);
+    };
+    for arm in &family.overload_arms {
+        if arm.generic_parameters.is_empty() { add(arm, &[]); }
+    }
+    for (concrete, explicit) in origins {
+        match concrete {
+            ConcreteCallSelection::Declaration if family.overload_arms.is_empty() => add(family, explicit),
+            ConcreteCallSelection::Overload(selection) => {
+                let Some(arm) = family.overload_arms.get(selection.arm_index) else { continue; };
+                if let Some(arguments) = arm.generic_parameters.iter().map(|parameter|
+                    selection.substitutions.get(&parameter.name).cloned()
+                ).collect::<Option<Vec<_>>>() {
+                    add(arm, &arguments);
+                }
+            }
+            _ => {}
+        }
+    }
+    selected
 }
 
 #[cfg(test)]
@@ -384,6 +502,64 @@ mod tests {
             vec![source],
             ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
         )
+    }
+
+    #[test]
+    fn overload_proof_regions_keep_distinct_typed_signatures_and_term_addresses() {
+        let prepared = prepare_text(r#"%%start
+choose = overload {
+    u8(u8) => fn(n) { n };
+    u16(u16) => fn(n) { n };
+};
+proof retained for choose(input) -> (out) ensures (out == input) {}
+%%end"#).unwrap();
+        let p = &prepared.proof_declarations()[0];
+        let plans = prepared.proof_plans(0);
+        assert_eq!(plans.len(), 2);
+        assert!(plans.iter().any(|plan| plan.inputs == [ScalarType::U8]));
+        assert!(plans.iter().any(|plan| plan.inputs == [ScalarType::U16]));
+        let mut ordinals = HashSet::new();
+        for plan in plans {
+            assert_eq!(plan.inputs, plan.outputs);
+            assert!(plan.instance.is_some());
+            let ordinal = plan.region_ordinal(plan.plan.as_ref().unwrap().conclusion);
+            assert!(ordinals.insert(ordinal));
+            assert!(matches!(prepared.semantic_proof_inputs(&(&p.source).into(), &p.name, ordinal),
+                crate::SemanticLookup::Found(_)));
+        }
+    }
+
+    #[test]
+    fn generic_proof_uses_the_concrete_arguments_selected_by_ordinary_calls() {
+        let prepared = prepare_text(r#"%%start
+generic T;
+T(T) identity = fn(n) { n };
+u8(u8) use_u8 = fn(n) { identity<u8>(n) };
+u16(u16) use_u16 = fn(n) { identity<u16>(n) };
+proof retained for identity(input) -> (out) ensures (out == input) {}
+%%end"#).unwrap();
+        let plans = prepared.proof_plans(0);
+        assert_eq!(plans.len(), 2);
+        assert!(plans.iter().any(|plan| plan.inputs == [ScalarType::U8]));
+        assert!(plans.iter().any(|plan| plan.inputs == [ScalarType::U16]));
+        assert_eq!(prepared.proof_binding_selector(0).unwrap().member, "identity");
+    }
+
+    #[test]
+    fn incompatible_family_arm_cannot_borrow_a_different_plan() {
+        let prepared = prepare_text(r#"%%start
+pick = overload {
+    u8(u8, u8) => fn(a, b) { a + b };
+    u16(u16) => fn(n) { n };
+};
+proof single for pick(input) -> (out) ensures (out == input) {}
+%%end"#).unwrap();
+        let [plan] = prepared.proof_plans(0) else { panic!("incompatible arm supplied a proof plan"); };
+        assert_eq!(plan.inputs, [ScalarType::U16]);
+        let selector = prepared.proof_binding_selector(0).unwrap();
+        assert_eq!(selector.member, "pick");
+        assert_eq!(selector.incompatible_instances.len(), 1);
+        assert_ne!(plan.instance.as_ref(), selector.incompatible_instances.first());
     }
 
     #[test]

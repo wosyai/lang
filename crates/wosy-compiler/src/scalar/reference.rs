@@ -8413,7 +8413,6 @@ pub(super) fn resolve_project_call_sites(modules: &[ScalarModule]) -> ProjectCal
     resolve_project_call_sites_impl(modules, OccurrenceTypingInputs::StructuralOnly)
 }
 
-#[cfg(test)]
 pub(super) fn resolve_project_call_sites_with_occurrences(
     modules: &[ScalarModule],
     occurrence_typing: Vec<PreparationOccurrenceTyping>,
@@ -8431,7 +8430,6 @@ enum OccurrenceTypingInputs {
     StructuralOnly,
 }
 
-#[cfg(test)]
 fn resolve_project_call_sites_impl(
     modules: &[ScalarModule], occurrence_inputs: OccurrenceTypingInputs,
 ) -> ProjectCallSiteResults {
@@ -8440,22 +8438,78 @@ fn resolve_project_call_sites_impl(
     resolve_project_from_index(modules, occurrence_inputs, &declarations)
 }
 
-pub(super) fn resolve_project_with_proof_regions(
+/// Read only selections already made by the ordinary call resolver. This
+/// inventory is for preparing possible proof plans, not proof reachability.
+impl ProjectCallSiteResults {
+    pub(super) fn visit_proof_call_selections(
+        &self,
+        mut visit: impl FnMut(&ResolvedCallTarget, &[ScalarType]),
+    ) {
+        fn nodes(
+            body: &FunctionCallSites,
+            visit: &mut impl FnMut(&ResolvedCallTarget, &[ScalarType]),
+        ) {
+            for call in &body.call_occurrences {
+                let Some(target) = body.call_target_at(call.ordinal) else { continue; };
+                let args = body.structure.call_type_arguments.get(&call.ordinal)
+                    .map_or(&[][..], Vec::as_slice);
+                visit(target, args);
+            }
+            for body in body.arms.iter().chain(body.closure_bodies.values()) {
+                nodes(body, visit);
+            }
+        }
+        for module in self.modules.iter().filter_map(|result| result.as_ref().ok()) {
+            for body in module.functions.values() { nodes(body, &mut visit); }
+            if let super::control::ModuleInitializationDetail::Occurrences(body) = &module.initialization.detail {
+                use super::control::ModuleInitializationCallTarget as Target;
+                for target in body.call_targets.values() {
+                    match target {
+                        Target::Direct { declaration, concrete } => visit(&ResolvedCallTarget::ModuleCallable {
+                            source: declaration.source.clone(), declaration_span: declaration.range,
+                            concrete: concrete.clone(),
+                        }, &[]),
+                        Target::Generic { declaration, type_arguments } => visit(&ResolvedCallTarget::ModuleCallable {
+                            source: declaration.source.clone(), declaration_span: declaration.range,
+                            concrete: ConcreteCallSelection::Declaration,
+                        }, type_arguments),
+                        _ => {}
+                    }
+                }
+                for lexical in body.lexical_calls.values() { nodes(lexical, &mut visit); }
+            }
+        }
+    }
+}
+
+pub(super) fn resolve_proof_families(
     modules: &[ScalarModule],
-    occurrence_typing: Vec<PreparationOccurrenceTyping>,
     proofs: &[ProofDeclaration],
+    plans: &mut [Vec<TypedProofForBinding>],
     regions: proof::ProofRegionSeeds,
-) -> (ProjectCallSiteResults, Result<proof::PreparedProofRegions, Vec<Diagnostic>>) {
-    assert_eq!(modules.len(), occurrence_typing.len());
+) -> Result<proof::PreparedProofRegions, Vec<Diagnostic>> {
     assert_eq!(proofs.len(), regions.len());
+    if proofs.is_empty() { return Ok(Vec::new()); }
     let views = modules.iter().map(CallResolutionModule::module).collect::<Vec<_>>();
     let declarations = CallDeclarationIndex::new(&views);
-    let calls = resolve_project_from_index(modules, OccurrenceTypingInputs::Typed(occurrence_typing.into_iter()), &declarations);
     let mut errors = Vec::new();
-    let regions = proofs.iter().zip(regions).map(|(proof, seeds)|
-        prepare_proof_regions(proof, seeds, &declarations, &mut errors)
-    ).collect();
-    (calls, if errors.is_empty() { Ok(regions) } else { Err(errors) })
+    let regions = proofs.iter().zip(plans).zip(regions).map(|((proof, plans), families)| {
+        let mut result = Vec::new();
+        assert_eq!(plans.len(), families.len());
+        for (plan, seeds) in plans.iter_mut().zip(families) {
+            let base = result.len();
+            plan.region_base = base;
+            let mut prepared = prepare_proof_regions(proof, seeds, &declarations, &mut errors);
+            for region in prepared.iter_mut().flatten() {
+                if let Some(captures) = &mut region.captures {
+                    captures.parent_term += base;
+                }
+            }
+            result.append(&mut prepared);
+        }
+        result
+    }).collect();
+    if errors.is_empty() { Ok(regions) } else { Err(errors) }
 }
 
 fn prepare_proof_regions(

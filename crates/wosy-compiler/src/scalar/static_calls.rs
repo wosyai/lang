@@ -177,6 +177,8 @@ impl PreparedProgram {
 pub struct PreparedScalarProject {
     proof_declarations: Vec<ProofDeclaration>,
     typed_proof_bindings: Vec<TypedProofForBinding>,
+    proof_plans: Vec<std::ops::Range<usize>>,
+    proof_selectors: Vec<proof::PreparedProofSelector>,
     proof_regions: proof::PreparedProofRegions,
     semantic_modules: std::sync::OnceLock<semantic::SemanticModuleIndex>,
     project: ScalarProject,
@@ -268,22 +270,16 @@ impl PreparedScalarProject {
         project: ScalarProject,
         proof_declarations: Vec<ProofDeclaration>,
     ) -> Result<Self, ScalarProjectPreparationRejection> {
-        let (validation, occurrence_typing, typed_proof_bindings, seeds) = typecheck_project_and_proofs(project, &proof_declarations);
+        let (validation, occurrence_typing, declarations, overloads) = typecheck_project_types(project);
         if !validation.diagnostics.is_empty() {
             return Err(ScalarProjectPreparationRejection::extraction_or_typing(
                 validation,
             ));
         }
         let project = validation.project;
-        let (calls, proof_regions) = reference::resolve_project_with_proof_regions(
-            &project.modules, occurrence_typing, &proof_declarations, seeds,
+        let calls = reference::resolve_project_call_sites_with_occurrences(
+            &project.modules, occurrence_typing,
         );
-        let proof_regions = match proof_regions {
-            Ok(regions) => regions,
-            Err(diagnostics) => return Err(ScalarProjectPreparationRejection::extraction_or_typing(
-                ScalarProjectValidation { project, diagnostics },
-            )),
-        };
         let diagnostics = calls
             .lookup_errors()
             .map(ReferenceAnalysisError::diagnostic)
@@ -297,9 +293,35 @@ impl PreparedScalarProject {
                 kind: ProjectPreparationRejectionKind::StaticLookup(calls),
             });
         }
+        let semantic_modules = std::sync::OnceLock::new();
+        let (proof_selectors, mut proof_plans, seeds) = if proof_declarations.is_empty() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let symbols = semantic_modules.get_or_init(|| semantic::SemanticModuleIndex::new(&project));
+            match proof::resolve_headers(&project, &proof_declarations, &declarations, &overloads, &calls, symbols) {
+                Ok(typed) => typed,
+                Err(diagnostics) => return Err(ScalarProjectPreparationRejection::extraction_or_typing(
+                    ScalarProjectValidation { project, diagnostics },
+                )),
+            }
+        };
+        let proof_regions = match reference::resolve_proof_families(
+            &project.modules, &proof_declarations, &mut proof_plans, seeds,
+        ) {
+            Ok(regions) => regions,
+            Err(diagnostics) => return Err(ScalarProjectPreparationRejection::extraction_or_typing(
+                ScalarProjectValidation { project, diagnostics },
+            )),
+        };
+        let mut typed_proof_bindings = Vec::new();
+        let proof_plans = proof_plans.into_iter().map(|plans| {
+            let start = typed_proof_bindings.len();
+            typed_proof_bindings.extend(plans);
+            start..typed_proof_bindings.len()
+        }).collect();
         Ok(Self {
-            project, calls, proof_declarations, typed_proof_bindings, proof_regions,
-            semantic_modules: std::sync::OnceLock::new(),
+            project, calls, proof_declarations, typed_proof_bindings, proof_plans, proof_selectors, proof_regions,
+            semantic_modules,
         })
     }
 
@@ -392,9 +414,21 @@ impl PreparedScalarProject {
         &self.proof_declarations
     }
 
-    /// Callable binding signatures, in exactly the declaration order.
+    /// Flat inventory of all plans, not indexed by declaration.
+    /// Use proof_plans when selecting a plan for a particular declaration.
     pub fn typed_proof_bindings(&self) -> &[TypedProofForBinding] {
         &self.typed_proof_bindings
+    }
+
+    /// A resolved proof binding, even if there are no concrete plans.
+    pub fn proof_binding_selector(&self, declaration_ordinal: usize) -> Option<&proof::PreparedProofSelector> {
+        self.proof_selectors.get(declaration_ordinal)
+    }
+
+    /// The available plans for a declaration in this Prepare snapshot.
+    /// Missing plans are not evidence that an activation satisfies a proof.
+    pub fn proof_plans(&self, declaration_ordinal: usize) -> &[TypedProofForBinding] {
+        self.proof_plans.get(declaration_ordinal).map_or(&[], |range| &self.typed_proof_bindings[range.clone()])
     }
 
     pub fn project(&self) -> &ScalarProject {
