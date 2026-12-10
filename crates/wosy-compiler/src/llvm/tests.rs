@@ -709,6 +709,20 @@ if (inspect() != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_empty_alias_adapter_still_cannot_enter_ordinary_emitters() {
+    let prepared = prepare_initializer_test("%%start\nu8 value = 7;\n%%end", ScalarTargetLayout::NATIVE64);
+    let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared).unwrap();
+    let (rows, origins) = transport.artifact_rows().unwrap();
+    assert!(rows.is_empty());
+    let layout = crate::scalar::analyze_scalar_build_for_owner_transport(&prepared, &origins).unwrap();
+    assert!(layout.diagnostics().is_empty(), "{:?}", layout.diagnostics());
+    let single = super::emit_scalar_build_single_module_llvm(&layout).err().expect("projected layout only");
+    let project = super::emit_scalar_build_project_llvm(&layout).err().expect("projected layout only");
+    assert!(single.contains("requires its prepared ownership transport emitter"));
+    assert!(project.contains("requires its prepared ownership transport emitter"));
+}
+
+#[test]
 fn prepared_projected_module_scalar_borrow_has_no_result_backing() {
     let source = r#"%%start
 u8 module_value = 7;

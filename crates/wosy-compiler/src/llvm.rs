@@ -839,6 +839,9 @@ fn emit_scalar_build_single_module_with_metadata(
     metadata: PartitionMetadata<'_>,
     exports: &[WasmRootExport<'_>],
 ) -> Result<LlvmPartition, String> {
+    if validation.owner_transport_only() {
+        return Err("this validation requires its prepared ownership transport emitter".into());
+    }
     if !validation.diagnostics().is_empty() {
         return Err("cannot emit LLVM for an invalid scalar program".into());
     }
@@ -1383,6 +1386,9 @@ fn emit_scalar_build_project_with_policy(
     metadata: PartitionMetadata<'_>,
     exports: &[WasmRootExport<'_>],
 ) -> Result<LlvmPartition, String> {
+    if validation.owner_transport_only() {
+        return Err("this validation requires its prepared ownership transport emitter".into());
+    }
     if !validation.diagnostics().is_empty() {
         return Err("cannot emit LLVM for an invalid scalar project".into());
     }
