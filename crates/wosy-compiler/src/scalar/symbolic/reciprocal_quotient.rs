@@ -1,7 +1,7 @@
 //! A monotonically projected truncating quotient with fixed numerator
 //! and an actual affine divisor whose sign is known on the current path.
 use super::{Condition, ConditionFact, InputBoundary, IntegerBounds, IntegerType, PathCondition, Relation, ScaledInteger, Value};
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ReciprocalQuotient {
@@ -38,6 +38,42 @@ impl ReciprocalQuotient {
         let (a, b) = (&self.numerator / high, &self.numerator / low);
         let (a, b) = if self.negative { (-b, -a) } else { (a, b) };
         Some(IntegerBounds { low: Some(a), high: Some(b) })
+    }
+
+    /// Invert factor-vs-quotient when the factor is the *same* live
+    /// divisor up to the shared sign. A bound on two unrelated inputs
+    /// cannot establish this relation.
+    pub(super) fn compare_matching_factor(&self, path: &PathCondition, factor: &Value, relation: Relation)
+        -> Option<Condition>
+    {
+        if !matches!(factor, Value::Integer(_) | Value::IntegerDifference(_) | Value::ScaledInteger(_))
+            || self.denominator.bounds(path).low? <= BigInt::ZERO
+        { return None; }
+        let (expected, relation) = if self.negative {
+            (self.denominator.negated(), super::scalar_order::reverse_relation(relation))
+        } else { (self.denominator.clone(), relation) };
+        let equal = super::pure::integer_comparison(path, factor, &Value::ScaledInteger(expected), Relation::Eq)?;
+        if path.fact(&equal) != ConditionFact::AlwaysTrue { return None; }
+        // d <= floor(n/d) iff d² <= n, and
+        // d >= floor(n/d) iff d(d+1) > n, for positive integer d.
+        let le = || {
+            let bound = square_root(&self.numerator);
+            self.denominator.compare_to(&bound, Relation::Le)
+        };
+        let ge = || {
+            let limit = (square_root(&(&self.numerator * 4_u8 + 1_u8)) - 1_u8) / 2_u8;
+            self.denominator.compare_to(&limit, Relation::Gt)
+        };
+        Some(match relation {
+            Relation::Le => le(),
+            Relation::Gt => Condition::Not(Box::new(le())),
+            Relation::Ge => ge(),
+            Relation::Lt => Condition::Not(Box::new(ge())),
+            Relation::Eq | Relation::Ne => {
+                let equality = Condition::And(Box::new(le()), Box::new(ge()));
+                if relation == Relation::Eq { equality } else { Condition::Not(Box::new(equality)) }
+            }
+        })
     }
 
     pub(super) fn compare_related(&self, path: &PathCondition, other: &Self, relation: Relation) -> Option<Condition> {
@@ -92,5 +128,19 @@ impl ReciprocalQuotient {
                 if relation == Relation::Eq { equals } else { Condition::Not(Box::new(equals)) }
             }
         })
+    }
+}
+
+
+// Integer Newton iteration from a power-of-two upper bound. Work is
+// determined by the actual numerator width, not its number of values.
+fn square_root(value: &BigInt) -> BigInt {
+    let value = value.magnitude();
+    if value == &BigUint::ZERO { return BigInt::ZERO; }
+    let mut bound = BigUint::from(1_u8) << value.bits().div_ceil(2);
+    loop {
+        let next = (&bound + value / &bound) >> 1_u8;
+        if next >= bound { return BigInt::from(bound); }
+        bound = next;
     }
 }
