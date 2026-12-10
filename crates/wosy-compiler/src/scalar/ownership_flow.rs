@@ -1132,21 +1132,12 @@ fn captured_publications(
     uses
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum BackingChange {
-    End,
-    Replace { backing: SemanticNode, length: SemanticNode },
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ResourceContinuation {
+    /// Index of the authoritative ResourceObservation. Keep the intent
+    /// and source provenance there, not cloned onto every continuation.
     pub(super) operation: usize,
     pub(super) edge: usize,
-    pub(super) change: BackingChange,
-    /// Possible affected binding identities; a region selector's storage
-    /// still needs version/lifetime proof before it identifies an instance.
-    pub(super) bindings: BTreeSet<usize>,
-    pub(super) projected: Vec<super::ownership_subplaces::Path>,
     pub(super) unknown_selector: bool,
     /// Loans actually live past this transition. The operand's final use
     /// at the resource operation itself does not create a continuation.
@@ -1172,11 +1163,6 @@ fn resource_continuations(
     for (operation, (event, trace)) in resources.iter().enumerate() {
         if !solver.is_reachable(event.point) { continue; }
         let mut bindings = BTreeSet::new();
-        let change = match event.intent {
-            ResourceIntent::AllocateRaw { .. } => continue,
-            ResourceIntent::Rebind { backing, length, .. } => BackingChange::Replace { backing, length },
-            _ => BackingChange::End,
-        };
         match event.intent {
             ResourceIntent::AllocateRaw { .. } => continue,
             ResourceIntent::ReleaseAll { .. } => {
@@ -1200,8 +1186,7 @@ fn resource_continuations(
                 bindings.extend(trace.iter().flat_map(|row| row.exact_binding_roots.values().copied()));
             }
         }
-        let projected = trace.iter().flat_map(|row| row.projected_roots.values().cloned()).collect::<Vec<_>>();
-        bindings.extend(projected.iter().filter_map(|path|
+        bindings.extend(trace.iter().flat_map(|row| row.projected_roots.values()).filter_map(|path|
             path.storage_root().and_then(|root| roots.get(root).copied().flatten())));
         let unknown_selector = match event.intent {
             // Raw/region identity is not implied by a slot or nominal type.
@@ -1227,8 +1212,8 @@ fn resource_continuations(
                     _ => { unknown_live_origins.insert(loan); }
                 }
             }
-            result.push(ResourceContinuation { operation, edge, change, bindings: bindings.clone(),
-                projected: projected.clone(), unknown_selector, live_after, candidates_for_changed_owner, unknown_live_origins });
+            result.push(ResourceContinuation { operation, edge, unknown_selector,
+                live_after, candidates_for_changed_owner, unknown_live_origins });
         }
     }
     result
