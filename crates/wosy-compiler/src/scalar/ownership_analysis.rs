@@ -931,11 +931,19 @@ pub(super) fn select_local_region_publication(
     let direct_loans = local.sites.iter().filter_map(|site|
         matches!(&site.place.root, PlaceRoot::Storage(place) if storage.contains(place)).then_some(site.loan));
     let family = ownership_resources::region_loan_family(direct_loans, &observed.reborrow_grants);
-    let returned_checked = observed.returns.iter().map(|(&output, loans)| {
-        let retained = loans.iter().copied().filter(|loan| family.contains(loan))
-            .collect::<BTreeSet<_>>();
-        (output, retained)
-    }).filter(|(_, loans)| !loans.is_empty()).collect();
+    let mut returned_checked = BTreeMap::<ownership_resources::RegionOutputPath, BTreeSet<Loan>>::new();
+    // One port can publish more than one grant on alternative incoming
+    // paths. Keep its whole selected set, not just the first witness.
+    for (&output, loans) in &observed.returns {
+        let selected = loans.iter().copied().filter(|loan| family.contains(loan)).collect::<BTreeSet<_>>();
+        if !selected.is_empty() { returned_checked.insert((output, Vec::new()), selected); }
+    }
+    for (path, loans) in &observed.call_ports.projected_outputs {
+        let selected = loans.iter().copied().filter(|loan| family.contains(loan)).collect::<BTreeSet<_>>();
+        if !selected.is_empty() {
+            returned_checked.entry((path.output, path.suffix.clone())).or_default().extend(selected);
+        }
+    }
     Ok(ownership_resources::RegionPublication { taken, owner_output, returned_checked })
 }
 
@@ -991,7 +999,7 @@ pub(super) struct BoundOwnedRegionReturn {
     receiver_edges: Vec<usize>,
     member_loans: BTreeSet<Loan>,
     pub(super) installed_at: Vec<SemanticFlowEdge>,
-    pub(super) member_outputs: Vec<usize>,
+    pub(super) member_outputs: Vec<ownership_resources::RegionOutputPath>,
 }
 
 impl OwnershipDerivation {
@@ -1052,15 +1060,16 @@ impl OwnershipDerivation {
             .map(|(i, _)| i).collect::<Vec<_>>();
         let installed_at = receiver_edges.iter().map(|&i| edge_anchor(local, i)).collect::<Result<Vec<_>, _>>()?;
         if installed_at.is_empty() { return Err(OpenReleaseSchedule::MissingAnchor); }
-        let member_loans = publication.returned_checked.keys().map(|&output| {
+        let member_loans = publication.returned_checked.keys().map(|(output, suffix)| {
             let mut loans = local.call_loans.iter().filter(|row|
-                row.invocation == invocation && row.output == output && row.projection.is_none());
+                row.invocation == invocation && row.output == *output
+                    && row.projection.as_deref().unwrap_or_default() == suffix);
             let loan = loans.next().ok_or(OpenReleaseSchedule::MissingAnchor)?.loan;
             if loans.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
             Ok(loan)
         }).collect::<Result<BTreeSet<_>, _>>()?;
         Ok(BoundOwnedRegionReturn { callee, selected, executed: call.execution, published_at,
-            receiver: receive, receiver_version, receiver_edges, member_loans, installed_at, member_outputs: publication.returned_checked.keys().copied().collect() })
+            receiver: receive, receiver_version, receiver_edges, member_loans, installed_at, member_outputs: publication.returned_checked.keys().cloned().collect() })
     }
 
     pub(super) fn discharge_received_region(

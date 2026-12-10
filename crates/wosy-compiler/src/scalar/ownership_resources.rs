@@ -858,10 +858,12 @@ pub(super) struct FieldPlacement {
 
 /// Selected publication of the actual local instance, with a declared
 /// result slot through which the caller can discharge the region.
+pub(super) type RegionOutputPath = (usize, Vec<super::ownership_subplaces::Segment>);
+
 pub(super) struct RegionPublication {
     pub(super) taken: Point,
     pub(super) owner_output: usize,
-    pub(super) returned_checked: BTreeMap<usize, BTreeSet<super::ownership_origins::Loan>>,
+    pub(super) returned_checked: BTreeMap<RegionOutputPath, BTreeSet<super::ownership_origins::Loan>>,
 }
 
 pub(super) struct LocalRegionPlacements<'a> {
@@ -1013,8 +1015,11 @@ pub(super) fn local_region_lifetime(
         || observed.captured_publications.iter().flat_map(|row| &row.possible_loans).copied().any(member_loan)
         || observed.returns.iter().any(|(output, loans)| loans.iter().copied().any(|loan|
             member_loan(loan) && !publication.is_some_and(|publish|
-                publish.returned_checked.get(output).is_some_and(|allowed| allowed.contains(&loan)))))
-        || observed.call_ports.projected_outputs.iter().flat_map(|(_, ports)| ports).copied().any(member_loan)
+                publish.returned_checked.get(&(*output, Vec::new())).is_some_and(|allowed| allowed.contains(&loan)))))
+        || observed.call_ports.projected_outputs.iter().any(|(demand, loans)| loans.iter().copied().any(|loan|
+            member_loan(loan) && !publication.is_some_and(|publish|
+                publish.returned_checked.get(&(demand.output, demand.suffix.clone()))
+                    .is_some_and(|allowed| allowed.contains(&loan)))))
         || observed.environment_cells.iter().any(|cell| cell.cell.owner == facts.root
             && concrete.contains_key(&cell.cell.storage))
         || facts.places.iter().any(|row| row.intent == AccessIntent::ExposeRawAddress
