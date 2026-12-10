@@ -1020,7 +1020,17 @@ fn moved_accesses(
     let mut observations = facts.places.iter().filter(|row| matches!(row.intent,
         AccessIntent::Observe | AccessIntent::Borrow(_) | AccessIntent::CallThroughPlace | AccessIntent::ExposeRawAddress))
         .map(|row| (facts.points[&row.point], row.place.clone())).collect::<Vec<_>>();
+    let selectors = facts.value_sources.iter().filter_map(|row| match row.source {
+        ValueSource::Projection { receiver: SemanticNode::Expression(ordinal), .. }
+            if value_place(row, &facts.root, &rows).is_some() => Some(ordinal),
+        _ => None,
+    }).collect::<HashSet<_>>();
     for row in &facts.value_sources {
+        // Reading a typed field's address does not read every sibling's
+        // old value. The projected place is the authored observation.
+        if selectors.contains(&row.occurrence) {
+            continue;
+        }
         if let Some(place) = value_place(row, &facts.root, &rows) {
             observations.push((facts.points[&row.point], place));
         }
@@ -1142,6 +1152,9 @@ fn resource_continuations(
     resources: &[(ResourceObservation, Option<ResourceProvenance>)],
     solver: &mut Origins<'_>,
 ) -> Vec<ResourceContinuation> {
+    if resources.is_empty() {
+        return Vec::new();
+    }
     let mut endpoints = HashMap::<_, Vec<_>>::new();
     for (index, edge) in facts.graph.edges.iter().enumerate() {
         endpoints.entry(edge.from).or_default().push((index, edge.to));
@@ -1361,6 +1374,32 @@ u8() inspect = fn {
         assert_ne!(moved.at, facts.transfers[index].commit);
         let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
         assert_eq!(observed.moved_storage, moves);
+        assert!(observed.moved_uses.is_empty());
+    }
+
+    #[test]
+    fn a_partial_move_does_not_consume_siblings_and_its_field_can_be_restored() {
+        let (prepared, root) = prepare(r#"
+struct Payload {
+    u8 value;
+}
+struct Holder {
+    Payload data;
+    u8 other;
+}
+u8() inspect = fn {
+    Holder holder = {.data = {.value = 4}, .other = 5};
+    Payload saved = holder.data;
+    u8 unaffected = holder.other;
+    holder.data = {.value = 9};
+    holder.data.value + unaffected
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared partial move transport");
+        let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        let [moved] = observed.moved_storage.as_slice() else { panic!("expected one existing-source move"); };
+        assert_eq!(moved.place.steps.len(), 1);
         assert!(observed.moved_uses.is_empty());
     }
 
