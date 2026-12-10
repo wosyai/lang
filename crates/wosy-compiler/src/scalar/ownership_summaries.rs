@@ -196,6 +196,13 @@ pub(super) struct SummaryTopology {
     targets: BTreeMap<Context, BTreeMap<usize, (Vec<Context>, bool)>>,
 }
 
+impl SummaryTopology {
+    pub(super) fn targets_at(&self, body: &Context, invocation: usize) -> Option<(&[Context], bool)> {
+        let (targets, open) = self.targets.get(body)?.get(&invocation)?;
+        Some((targets.as_slice(), *open))
+    }
+}
+
 pub(super) fn summary_topology(
     bodies: &BTreeMap<Context, (&LocalOriginFacts, &BodyObservations)>,
 ) -> SummaryTopology {
@@ -210,9 +217,11 @@ pub(super) fn summary_topology(
             _ => None,
         }).collect::<BTreeMap<_, _>>();
         let mut selected = BTreeMap::new();
-        for loan in &facts.call_loans {
-            selected.entry(loan.invocation).or_insert_with(|| {
-                invocation_targets(facts, body, loan.invocation, descriptors.get(&loan.invocation).copied())
+        let reached = observed.reachable_calls.iter().copied().filter(|&index|
+            !matches!(facts.calls[index].invocation.call.target, SemanticInvocationTarget::Core(_)));
+        for index in reached.chain(facts.call_loans.iter().map(|loan| loan.invocation)) {
+            selected.entry(index).or_insert_with(|| {
+                invocation_targets(facts, body, index, descriptors.get(&index).copied())
             });
         }
         if !selected.is_empty() { targets.insert(body.clone(), selected); }

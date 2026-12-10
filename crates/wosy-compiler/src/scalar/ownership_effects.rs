@@ -2,13 +2,12 @@
 //! reference provenance. A pass that returns a pointer need not read
 //! the backing, and an opaque target is never treated as transparent.
 
-use super::ownership_closures::DescriptorDemand;
 use super::ownership_descriptor_summary::{DescriptorPort, Provider};
 use super::ownership_flow::{BodyObservations, IncomingLoan, IncomingSource, LocalOriginFacts, ReferentIntent};
 use super::ownership_origins::Loan;
 use super::ownership_specialization::Context;
 use super::ownership_subplaces::Segment;
-use super::ownership_summaries::{invocation_targets, SummaryReturns, SummarySource};
+use super::ownership_summaries::{SummaryReturns, SummarySource};
 use super::SemanticInvocationTarget;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -110,6 +109,7 @@ type Bodies<'a> = BTreeMap<Context, (&'a LocalOriginFacts, &'a BodyObservations)
 pub(super) fn summarize(
     bodies: &Bodies<'_>,
     invoked: &SummaryReturns,
+    topology: &super::ownership_summaries::SummaryTopology,
     providers: &BTreeMap<DescriptorPort, BTreeSet<Provider>>,
 ) -> EffectSummaries {
     let mut summaries = EffectSummaries { bodies: BTreeMap::new(), opaque_calls: BTreeSet::new(), applied: BTreeMap::new() };
@@ -135,9 +135,8 @@ pub(super) fn summarize(
                 // contracts; they are not ordinary referent reads.
                 continue;
             }
-            let descriptor = observed.descriptors.iter().find(|row| matches!(row.demand,
-                DescriptorDemand::Invocation { index: selected } if selected == index));
-            let (mut targets, open) = invocation_targets(facts, body, index, descriptor);
+            let (targets, open) = topology.targets_at(body, index).unwrap_or((&[], true));
+            let mut targets = targets.to_vec();
             for provider in providers.get(&DescriptorPort::Invocation { caller: body.clone(), index })
                 .into_iter().flatten()
             {

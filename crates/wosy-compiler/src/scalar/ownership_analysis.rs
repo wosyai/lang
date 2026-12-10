@@ -1913,7 +1913,7 @@ pub(super) fn derive_with_runtime_facts(
     let returns = ownership_summaries::summarize_calls(&available, &topology, PortLens::Lifetime);
     let returned_grants = ownership_summaries::summarize_calls(&available, &topology, PortLens::Grant);
     let reached_descriptors = ownership_descriptor_summary::reached_providers(&available);
-    let referent_effects = ownership_effects::summarize(&available, &returned_grants, &reached_descriptors);
+    let referent_effects = ownership_effects::summarize(&available, &returned_grants, &topology, &reached_descriptors);
     let borrowed_region_calls = bind_borrowed_region_calls(&bodies);
     let runtime_evidence = runtime.bodies.into_iter().map(|(context, body)| (context, body.rows)).collect();
     let mut analysis = OwnershipDerivation { prepared, region_effects: RegionEffectMemo::default(), bodies, returns: returns.scalar, projected_returns: returns.projected,
