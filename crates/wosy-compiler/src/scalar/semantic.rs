@@ -401,14 +401,14 @@ fn qualified_array_context<'a>(
 }
 
 /// Subset of ordinary contextual widening that has a checked fixed
-/// source shape before emission. Indirect/generic call ABI selection is
-/// not reconstructed from a single primary result type.
+/// source shape before emission. A call is only a candidate here; its
+/// typed materialization query must validate the complete result ABI.
 fn qualified_fixed_widening(
     structure: &reference::OccurrenceStructure, occurrences: &[reference::OccurrenceMetadata], value: usize,
 ) -> Option<u64> {
     use SemanticOperation as Op;
     if !matches!(occurrences.get(value)?.operation,
-        Op::ReadName | Op::ReadMember | Op::LoadPlace | Op::LoadIndexedPlace | Op::ProjectField)
+        Op::ReadName | Op::ReadMember | Op::LoadPlace | Op::LoadIndexedPlace | Op::ProjectField | Op::InvokeName)
         || !qualified_array_context(structure, occurrences).contains_key(&value)
     { return None; }
     let ScalarType::Array { length, .. } =

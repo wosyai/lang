@@ -733,11 +733,24 @@ impl<'a> Execution<'a> {
         if !matches!(prepared.semantic_allocator_protocol(&owner), SemanticLookup::Found(_)) {
             return SemanticLookup::Unavailable;
         }
+        let widened_length = super::qualified_fixed_widening(structure, occurrences, value);
+        if let Some(length) = widened_length {
+            if occurrences.get(value).is_some_and(|row| row.operation == SemanticOperation::InvokeName) {
+                let SemanticLookup::Found(call) = self.invocation(value) else { return SemanticLookup::Unavailable; };
+                if matches!(call.target, SemanticInvocationTarget::Core(_) | SemanticInvocationTarget::Indirect)
+                    || !matches!(call.signature.outputs.as_slice(), [ty]
+                        if matches!(ty.substitute_arguments(arguments), Some(SemanticType::Array { element: source, length: output })
+                            if source == element && output == length))
+                {
+                    return SemanticLookup::Unavailable;
+                }
+            }
+        }
         let existing_runtime_value = occurrences.get(value).is_some_and(|row| row.operation == SemanticOperation::ReadName)
             && matches!(self.ty(value).and_then(|ty| ty.substitute_arguments(arguments)),
                 Some(SemanticType::RuntimeArray { element: source }) if source == element);
         SemanticLookup::Found(SemanticQualifiedArrayField { authored_initializer, literal, position, allocator: SemanticNode::Expression(allocator),
-            allocator_type, projection, element: *element, widened_length: super::qualified_fixed_widening(structure, occurrences, value),
+            allocator_type, projection, element: *element, widened_length,
             existing_runtime_value })
     }
 
