@@ -16,6 +16,7 @@ mod initializer_facts_tests;
 
 pub(crate) struct InitializerCallNodes<'a> {
     semantic_bindings: HashMap<*const ScalarBinding, BlockPosition>,
+    semantic_assignments: HashMap<*const crate::ScalarAssignment, BlockPosition>,
     semantic_blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     source: &'a SourceIdentity,
     targets: HashMap<*const ScalarExpression, (usize, &'a ModuleInitializationCallTarget)>,
@@ -119,6 +120,7 @@ impl<'a> InitializerCallNodes<'a> {
         };
         let mut nodes = Self {
             semantic_bindings: HashMap::new(),
+            semantic_assignments: HashMap::new(),
             semantic_blocks: HashMap::new(),
             source: &region.source,
             targets: HashMap::with_capacity(topology.calls.len()),
@@ -280,7 +282,9 @@ impl<'a> InitializerCallNodes<'a> {
         nodes.imported_places = proof.places
             .into_iter().filter_map(|(key, occurrence)|
                 imported.get(&occurrence).map(|site| (key, *site))).collect();
-        { nodes.semantic_bindings = proof.bindings; nodes.semantic_blocks = proof.blocks; }
+        nodes.semantic_bindings = proof.bindings;
+        nodes.semantic_assignments = proof.assignments;
+        nodes.semantic_blocks = proof.blocks;
         nodes.lexical_constructions = proof.lexical_constructions;
         { nodes.lexical_sites = proof.lexical_sites; }
         if nodes.targets.len() != topology.calls.len() {
@@ -328,6 +332,11 @@ impl<'a> InitializerCallNodes<'a> {
 
     pub(crate) fn semantic_binding_install(&self, binding: &ScalarBinding) -> Option<super::super::SemanticFlowPoint> {
         let position = self.semantic_bindings.get(&std::ptr::from_ref(binding))?;
+        Some(super::super::SemanticFlowPoint::Install { block: position.block.0, item: position.item })
+    }
+
+    pub(crate) fn semantic_assignment_install(&self, assignment: &crate::ScalarAssignment) -> Option<super::super::SemanticFlowPoint> {
+        let position = self.semantic_assignments.get(&std::ptr::from_ref(assignment))?;
         Some(super::super::SemanticFlowPoint::Install { block: position.block.0, item: position.item })
     }
 

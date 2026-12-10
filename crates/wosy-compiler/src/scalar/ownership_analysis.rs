@@ -1013,7 +1013,6 @@ impl OwnershipDerivation<'_> {
                 if !destination.steps.is_empty()
                     || !matches!(destination.ty, SemanticType::CheckedReference { .. })
                     || !matches!(site, SemanticFlowPoint::Install { .. })
-                    || matches!(caller.scope, super::SemanticExecutionAddress::ModuleInitialization(_))
                 { return Err(Open::OpaqueCall); }
                 let mut bindings = local.bindings.iter().enumerate().filter(|(_, row)| &row.storage == storage);
                 let (index, original) = bindings.next().ok_or(Open::OpaqueCall)?;

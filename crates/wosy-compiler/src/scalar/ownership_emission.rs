@@ -944,7 +944,8 @@ impl ProjectedRetainedReceivers<'_> {
         matches!(self.caller.scope, super::SemanticExecutionAddress::ModuleInitialization(_))
             && self.use_site.effects.authored_edges.is_empty()
             && self.use_site.effects.retained_aliases.iter().all(|(_, port)|
-                matches!(port, ResourcePort::Binding { storage: super::SemanticStorageFact::Local(_), .. }))
+                matches!(port, ResourcePort::Binding { storage: super::SemanticStorageFact::Local(_), .. }
+                    | ResourcePort::Replacement { storage: super::SemanticStorageFact::Local(_), .. }))
             && self.exact_binding(prepared, producer, None, producer_instance).is_some_and(|(_, _, leave)|
                 matches!(leave, SemanticFlowPoint::Leave(SemanticNode::Block(_))))
     }
