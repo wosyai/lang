@@ -2,7 +2,7 @@
 //! supplies the resolution and producers; the wire never provides facts,
 //! compiler verdicts, current operands, or resolved project inputs.
 use crate::{
-    comptime::{accept_with_source, ComptimeValue, ExpectedInvocation},
+    comptime::{accept_with_source, bind_retained_values, ComptimeInputs, ComptimeValue, EvaluatorCode, ExpectedInvocation, FragmentAnchor},
     graph::{Error, GraphStore, JobClaim, JobStatus, LeaseGrant, Node, Retainer, RootKind, SnapshotId},
     projection::{admit_projection, restore_projection, ReadyProjection, RestoredProjection, BuildRecord, CheckRecord, Producer},
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedConfiguration, ResolvedRouting, RoutingError, SourceCatalog},
@@ -10,14 +10,58 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 use wosy_protocol::{Artifact, ComptimeFragment, Diagnostic, Outcome, Projection, Request, Response, RootLease};
 
-/// The host lists only unresolved invocations in the client request. It
-/// includes cached invocations in expected only after ranking their inputs.
+/// Descriptor supplied by the real compiler emitter. Do not allocate
+/// evaluator wire bytes before authorizing and ranking the prior graph.
+pub struct SelectedEvaluator {
+    pub authored: std::sync::Arc<FragmentAnchor>,
+    pub code: std::sync::Arc<EvaluatorCode>,
+    pub inputs: ComptimeInputs,
+}
+
 pub struct SelectedComptime {
-    pub expected: Vec<ExpectedInvocation>,
-    pub missing: Vec<ComptimeFragment>,
-    /// Current compiler-produced IR, schema, closed input and watch nodes.
-    /// These are not persisted until the selected values are accepted.
+    pub invocations: Vec<SelectedEvaluator>,
+    /// Current ABI, captured values, rules and other typed input nodes.
+    /// No client result becomes an input until the acceptance transaction.
     pub evidence: Vec<Node>,
+}
+
+impl SelectedComptime {
+    async fn schedule(
+        self, prior: Option<&crate::graph::GraphRead<'_>>,
+    ) -> Result<(Vec<ExpectedInvocation>, Vec<ComptimeFragment>, Vec<Node>), Error> {
+        let mut staged = BTreeMap::new();
+        for node in self.evidence {
+            let id = node.id()?;
+            staged.entry(id).or_insert(node);
+        }
+        let mut expected = Vec::with_capacity(self.invocations.len());
+        let mut code = Vec::with_capacity(self.invocations.len());
+        let mut distinct = BTreeSet::new();
+        for row in self.invocations {
+            row.code.validate_selection(&row.authored, &row.inputs)?;
+            if row.inputs.watch_fingerprints.is_none() {
+                return Err(Error::Invalid("comptime selection lacks client watch observations"));
+            }
+            let authored = row.authored.node().id()?;
+            if !distinct.insert((authored, row.inputs.specialize)) {
+                return Err(Error::Invalid("Prepare selected one comptime invocation more than once"));
+            }
+            staged.entry(authored).or_insert_with(|| row.authored.node().clone());
+            staged.entry(row.code.id()).or_insert_with(|| row.code.node().clone());
+            expected.push(ExpectedInvocation { fragment: authored.wire(), inputs: row.inputs, retained: None });
+            code.push((row.authored, row.code));
+        }
+        if let Some(prior) = prior {
+            bind_retained_values(prior, &mut expected).await?;
+        }
+        let mut missing = Vec::new();
+        for (position, (authored, code)) in code.into_iter().enumerate() {
+            if expected[position].retained.is_none() {
+                missing.push(code.request(&authored, &expected[position].inputs)?);
+            }
+        }
+        Ok((expected, missing, staged.into_values().collect()))
+    }
 }
 
 pub struct ProjectionResult {
@@ -195,16 +239,13 @@ impl<P: CompilerProducers> Session<P> {
                         Err(Error::Invalid("typed comptime preparation has not been connected to evaluator scheduling"))
                     }
                     Ok(PreparationResponse::Prepared(prepared)) => {
-                        let SelectedComptime { mut expected, mut missing, evidence } = self.producers.select_comptime(&self.store, &prepared)?;
-                        validate_selection(&expected, &missing)?;
-                        if let Some(previous) = base.filter(|_| !missing.is_empty()) {
-                            if let Some((_, selected)) = self.store.read_authorized(
-                                previous, self.principal, now,
-                            ).await? {
-                                crate::comptime::retain_selected_prior(&selected, &mut expected, &mut missing).await?;
-                                validate_selection(&expected, &missing)?;
-                            }
-                        }
+                        let selected = self.producers.select_comptime(&self.store, &prepared)?;
+                        let prior = if let Some(previous) = base.filter(|_| !selected.invocations.is_empty()) {
+                            self.store.read_authorized(previous, self.principal, now).await?
+                        } else { None };
+                        let (expected, missing, evidence) = selected.schedule(
+                            prior.as_ref().map(|(_, selected)| selected),
+                        ).await?;
                         let sources: BTreeMap<_, _> = evidence.iter()
                             .filter(|node| node.kind() == crate::graph::NodeKind::ComptimeSource)
                             .map(|node| node.id().map(|id| (id.wire().0, id))).collect::<Result<_, _>>()?;
@@ -352,35 +393,6 @@ impl<P: CompilerProducers> Session<P> {
             _ => Err(Error::Invalid("retention requires the host's authenticated retention dispatcher")),
         }
     }
-}
-
-fn validate_selection(expected: &[ExpectedInvocation], missing: &[ComptimeFragment]) -> Result<(), Error> {
-    let mut all = BTreeSet::new();
-    let mut needed = BTreeSet::new();
-    for invocation in expected {
-        // A command must rank fresh typed evidence even when the actual
-        // selected watch set is empty; graph-only legacy input ids cannot
-        // authorize skipping the client evaluator in the live command.
-        if invocation.inputs.watch_fingerprints.is_none() {
-            return Err(Error::Invalid("comptime selection lacks client watch observations"));
-        }
-        let position = (invocation.fragment, wosy_protocol::Identity(invocation.inputs.specialize));
-        if !all.insert(position) {
-            return Err(Error::Invalid("Prepare selected one comptime invocation more than once"));
-        }
-        if invocation.retained.is_none() {
-            needed.insert((position, invocation.inputs.declaration(), invocation.inputs.key()?.wire()));
-        }
-    }
-    for fragment in missing {
-        if !needed.remove(&((fragment.fragment, fragment.specialization), fragment.declaration.clone(), fragment.expected_inputs)) {
-            return Err(Error::Invalid("runner fragment is not the one requested by Prepare"));
-        }
-    }
-    if !needed.is_empty() {
-        return Err(Error::Invalid("Prepare requires a comptime fragment not given to the runner"));
-    }
-    Ok(())
 }
 
 fn wire_lease(grant: LeaseGrant) -> RootLease {

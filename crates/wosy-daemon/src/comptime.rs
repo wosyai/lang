@@ -236,7 +236,7 @@ impl WatchRounds {
 /// position. A reached invocation associates this node with its own
 /// source evidence; editing another declaration need not change this IR.
 #[cfg(feature = "compiler-kernel")]
-pub struct EvaluatorCode(Node);
+pub struct EvaluatorCode { node: Node, id: NodeId, schema: NodeId }
 
 #[cfg(feature = "compiler-kernel")]
 impl EvaluatorCode {
@@ -251,28 +251,36 @@ impl EvaluatorCode {
         let mut data = Vec::from(Self::HEADER);
         data.extend(emitter);
         partition.write_text(&mut data)?;
-        Ok(Self(Node::new(NodeKind::ComptimeEvaluatorIr, data, vec![
-            Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: schema.id()? },
-        ])?))
+        let schema = schema.id()?;
+        let node = Node::new(NodeKind::ComptimeEvaluatorIr, data, vec![
+            Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: schema },
+        ])?;
+        Ok(Self { id: node.id()?, node, schema })
     }
 
-    pub fn node(&self) -> &Node { &self.0 }
+    pub fn id(&self) -> NodeId { self.id }
 
-    pub fn into_node(self) -> Node { self.0 }
+    pub fn node(&self) -> &Node { &self.node }
+
+    pub fn into_node(self) -> Node { self.node }
+
+    pub(crate) fn validate_selection(&self, anchor: &FragmentAnchor, expected: &ComptimeInputs) -> Result<(), Error> {
+        if self.id != expected.fragment_ir || self.schema != expected.result_schema
+            || anchor.authored.package.0 != expected.package
+            || anchor.authored.identifier != expected.identifier
+        {
+            return Err(Error::Invalid("compiled evaluator does not match its admitted specialization"));
+        }
+        Ok(())
+    }
 
     /// Produce executable wire IR from the exact graph node, never from a
     /// parallel source artifact supplied by the client.
     pub fn request(
         &self, anchor: &FragmentAnchor, expected: &ComptimeInputs,
     ) -> Result<wosy_protocol::ComptimeFragment, Error> {
-        if self.0.id()? != expected.fragment_ir
-            || self.0.edge(EdgeKind::DerivedFrom, 0).map(|edge| edge.to) != Some(expected.result_schema)
-            || anchor.authored.package.0 != expected.package
-            || anchor.authored.identifier != expected.identifier
-        {
-            return Err(Error::Invalid("compiled evaluator does not match its admitted specialization"));
-        }
-        let code = self.0.data().strip_prefix(Self::HEADER)
+        self.validate_selection(anchor, expected)?;
+        let code = self.node.data().strip_prefix(Self::HEADER)
             .and_then(|bytes| bytes.get(32..)).filter(|bytes| !bytes.is_empty())
             .ok_or(Error::Invalid("compiled evaluator contains no canonical IR"))?;
         Ok(wosy_protocol::ComptimeFragment {
@@ -564,12 +572,10 @@ pub struct ExpectedInvocation {
 /// Rebind exact retained values to new requested invocations. The caller
 /// already checked that the producer's request/expected lists agree; this
 /// graph capability is the request's authenticated preceding snapshot.
-pub(crate) async fn retain_selected_prior(
+pub(crate) async fn bind_retained_values(
     graph: &crate::graph::GraphRead<'_>, expected: &mut [ExpectedInvocation],
-    missing: &mut Vec<wosy_protocol::ComptimeFragment>,
 ) -> Result<(), Error> {
     let mut ranks = BTreeMap::new();
-    let mut rebound = std::collections::BTreeSet::new();
     for invocation in expected.iter_mut().filter(|row| row.retained.is_none()) {
         use std::collections::btree_map::Entry;
         let key = invocation.inputs.key()?;
@@ -585,9 +591,19 @@ pub(crate) async fn retain_selected_prior(
         }
         if let Some(value) = rank {
             invocation.retained = Some(value.clone());
-            rebound.insert((invocation.fragment, wosy_protocol::Identity(invocation.inputs.specialize)));
         }
     }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn retain_selected_prior(
+    graph: &crate::graph::GraphRead<'_>, expected: &mut [ExpectedInvocation],
+    missing: &mut Vec<wosy_protocol::ComptimeFragment>,
+) -> Result<(), Error> {
+    bind_retained_values(graph, expected).await?;
+    let rebound: std::collections::BTreeSet<_> = expected.iter().filter(|row| row.retained.is_some())
+        .map(|row| (row.fragment, wosy_protocol::Identity(row.inputs.specialize))).collect();
     missing.retain(|fragment| !rebound.contains(&(fragment.fragment, fragment.specialization)));
     Ok(())
 }
