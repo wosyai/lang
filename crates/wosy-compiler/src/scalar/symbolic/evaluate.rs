@@ -1218,6 +1218,12 @@ struct RawArrayInitialization {
 }
 
 #[derive(Clone)]
+struct QualifiedWidenSource {
+    memory: Memory<Value>,
+    named_place: Option<SymbolicPlace>,
+}
+
+#[derive(Clone)]
 enum RawArrayPayload {
     Literal { ty: SemanticType, layout: super::super::ScalarLayout },
     Generated,
@@ -1243,7 +1249,7 @@ struct Frame {
     allocator_release: BTreeMap<AllocatorSlot, SelectedCallee>,
     qualified_array_backings: BTreeMap<usize, RawArrayInitialization>,
     qualified_array_commits: BTreeMap<usize, ArrayInstance>,
-    qualified_widen_entries: BTreeMap<usize, Memory<Value>>,
+    qualified_widen_entries: BTreeMap<usize, QualifiedWidenSource>,
     release_on_return: BTreeMap<usize, ReleasedDescriptor>,
     match_views: HashMap<usize, SymbolicEnum>,
     generations: HashMap<usize, Generation>,
@@ -3258,21 +3264,40 @@ impl PreparedExecution<'_> {
                         result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                         break 'step;
                     };
-                    if field.widened_length.is_some() && !frame.allocator_returns.contains_key(&slot) {
-                        frame.qualified_widen_entries.entry(value).or_insert_with(|| state.memory.clone());
+                    if field.widened_length.is_some() && !frame.allocator_returns.contains_key(&slot)
+                        && !frame.qualified_widen_entries.contains_key(&value)
+                    {
+                        let named_place = self.fixed_widen_named_place(root, value, frame, &state.modules, &state.memory);
+                        frame.qualified_widen_entries.insert(value, QualifiedWidenSource { memory: state.memory.clone(), named_place });
                     }
                     if let Some(returned) = frame.allocator_returns.remove(&slot) {
                         let release = frame.allocator_release.remove(&slot);
                         let copy_entry = frame.qualified_widen_entries.remove(&value);
+                        let copy_value = if field.widened_length.is_none() { Some(None) } else {
+                            copy_entry.as_ref().and_then(|source| {
+                                if state.memory.preserves_entry_cells(&source.memory) { return Some(None); }
+                                let current = observe_place(source.named_place.as_ref()?, &state.memory)?;
+                                let valid = match (&payload, current) {
+                                    (RawArrayPayload::Literal { ty: SemanticType::Array { length, .. }, .. }, Value::Array(array)) =>
+                                        array.length() == Term::constant(*length),
+                                    (RawArrayPayload::Generated, Value::SparseArray(array)) => array.cells.element == field.element
+                                        && array.extent.condition(&state.path, &extent, Relation::Eq)
+                                            .is_some_and(|same| state.path.fact(&same) == ConditionFact::AlwaysTrue),
+                                    _ => false,
+                                };
+                                valid.then(|| Some(current.clone()))
+                            })
+                        };
                         let edge = match returned {
                             Value::Null => failure,
                             Value::Place(SymbolicPlace::Raw { allocation, offset })
-                                if (field.widened_length.is_none() || copy_entry.as_ref()
-                                    .is_some_and(|entry| state.memory.preserves_entry_cells(entry)))
-                                    && matches!(initialized_cell(&allocation, &state.memory), Some(Value::RawAllocation(data))
+                                if copy_value.is_some() && matches!(initialized_cell(&allocation, &state.memory), Some(Value::RawAllocation(data))
                                         if data.backing_range_for_value(&state.path, &offset, &extent.value(), &layout)
                                             .is_some_and(|test| state.path.fact(&test) == ConditionFact::AlwaysTrue)) =>
                             {
+                                if let Some(Some(updated)) = copy_value {
+                                    frame.values.insert(Node::Expression(value), vec![updated]);
+                                }
                                 frame.qualified_array_backings.insert(value, RawArrayInitialization {
                                     view: ReboundArray { generation: ids.array_instance(), extent,
                                         element: field.element, layout, allocation, address: offset, release },
@@ -5616,6 +5641,28 @@ impl PreparedExecution<'_> {
             SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,
             _ => SemanticLookup::Unavailable,
         }
+    }
+
+    fn fixed_widen_named_place(
+        &mut self, root: &Root, value: usize, frame: &Frame, modules: &ModuleCells, memory: &Memory<Value>,
+    ) -> Option<SymbolicPlace> {
+        let SemanticLookup::Found(operation) = self.operation(root, value) else { return None; };
+        if operation.operation != Op::ReadName { return None; }
+        // A fixed named value lowers as its storage address. Capture that
+        // address before allocation, then read its current bytes at Copy;
+        // do not treat unrelated expressions or Ready formals as addresses.
+        let SemanticLookup::Found(storage) = self.storage(root, value) else { return None; };
+        let cell = match storage {
+            SemanticStorageFact::Local(slot) => frame.locals.get(&slot)?,
+            SemanticStorageFact::Module(symbol) => modules.get(&symbol)?,
+            SemanticStorageFact::Capture { slot } => {
+                let CaptureSource::Cell { cell, deferred: None } = &frame.captures.get(slot)?.source else { return None; };
+                cell
+            }
+            _ => return None,
+        };
+        matches!(initialized_cell(cell, memory), Some(Value::Array(_) | Value::SparseArray(_)))
+            .then(|| SymbolicPlace::Cell(cell.clone()))
     }
 
     fn selected_allocator_value<'a>(

@@ -629,7 +629,7 @@ fn selected_access_uses_an_ordinary_delegated_gate_not_a_hypothetical_require() 
 }
 
 #[test]
-fn a_qualified_widening_does_not_copy_a_source_snapshot_invalidated_by_the_allocator() {
+fn a_qualified_widening_copies_the_live_named_source_after_the_allocator_returns() {
     use wosy_compiler::symbolic::ObservedCallSite;
     for changed in [false, true] {
         let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-copy-after-alloc.w".into(), "r1".into());
@@ -666,15 +666,10 @@ fn a_qualified_widening_does_not_copy_a_source_snapshot_invalidated_by_the_alloc
         let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
             target.template.function.name == "probe")).expect("actual call");
         let returned = run.call_returns.iter().find(|row| &row.activation == probe.activation.id());
-        if changed {
-            assert!(returned.is_none(), "a stale copied payload is not a returning witness");
-            assert!(run.pending.iter().any(|row| matches!(row.point,
-                wosy_compiler::SemanticFlowPoint::MaterializeQualifiedArray { .. })));
-        } else {
-            assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
-            assert!(matches!(returned, Some(row) if matches!(&row.outputs[..],
-                [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
-        }
+        assert!(run.pending.is_empty(), "{changed}: {:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        assert!(matches!(returned, Some(row) if matches!(&row.outputs[..],
+            [Value::Bool(result)] if row.path.fact(result) ==
+                if changed { ConditionFact::AlwaysFalse } else { ConditionFact::AlwaysTrue })));
     }
 }
 
