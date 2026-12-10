@@ -4294,6 +4294,8 @@ mod ownership_analysis;
 #[cfg(test)]
 mod ownership_closures;
 #[cfg(test)]
+mod ownership_call_effects;
+#[cfg(test)]
 mod ownership_conflicts;
 #[cfg(test)]
 mod ownership_descriptor_summary;

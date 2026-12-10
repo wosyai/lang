@@ -38,7 +38,8 @@ pub(super) enum BodyDerivation {
     },
 }
 
-pub(super) struct OwnershipDerivation {
+pub(super) struct OwnershipDerivation<'p> {
+    pub(super) prepared: &'p PreparedScalarProject,
     pub(super) bodies: BTreeMap<Context, BodyDerivation>,
     pub(super) returns: BTreeMap<(Context, usize), BTreeSet<SummarySource>>,
     pub(super) reached_descriptors: BTreeMap<DescriptorPort, BTreeSet<Provider>>,
@@ -510,7 +511,7 @@ pub(super) struct AnchoredBorrowedRegionEffects {
     pub(super) invocations_to_compose: Vec<SemanticFlowPoint>,
 }
 
-impl OwnershipDerivation {
+impl OwnershipDerivation<'_> {
     pub(super) fn authored_borrowed_region_effects(
         &self,
         context: &Context,
@@ -565,7 +566,7 @@ pub(super) struct BorrowedDischargeBoundary {
     pub(super) authored: Vec<(Context, SemanticFlowEdge)>,
 }
 
-impl OwnershipDerivation {
+impl OwnershipDerivation<'_> {
     /// Resolve direct forwarding of the same allocator formal through
     /// ordinary calls, including recursion. The three count classes
     /// form a monotone finite lattice at each concrete port; an empty
@@ -576,37 +577,29 @@ impl OwnershipDerivation {
         from: &Context,
         position: usize,
     ) -> Result<Vec<(Context, SemanticFlowEdge)>, OpenReleaseSchedule> {
+        use super::ownership_call_effects::{self, CountedBody, ForwardedCall};
         use ownership_resources::{ActualRegionAllocator, ActualRegionArguments, EffectCount, Topology};
         type Port = (Context, usize);
-        type Counts = BTreeSet<EffectCount>;
         let open = || OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease);
-        struct Body {
-            topology: Topology,
-            end: super::ownership_origins::Point,
-            effects: BTreeMap<usize, Counts>,
-            forwarded: BTreeMap<usize, Port>,
-        }
         let root = (from.clone(), position);
         let mut pending = BTreeSet::from([root.clone()]);
-        let mut bodies = BTreeMap::<Port, Body>::new();
-        let mut callers = BTreeMap::<Port, BTreeSet<Port>>::new();
+        let mut bodies = BTreeMap::<Port, CountedBody<Port>>::new();
         let mut authored = Vec::new();
         while let Some(port) = pending.pop_first() {
             if bodies.contains_key(&port) { continue; }
             let Some(BodyDerivation::Observed { local, observed, regions, .. }) = self.bodies.get(&port.0)
                 else { return Err(open()); };
             let summary = self.authored_borrowed_region_effects(&port.0, port.1)?;
-            if !summary.unresolved_releases.is_empty() || !summary.termination.is_empty() { return Err(open()); }
+            if !summary.unresolved_releases.is_empty() { return Err(open()); }
             let topology = Topology::prepared(&local.graph);
-            let mut effects = BTreeMap::<usize, Counts>::new();
+            let mut effects = BTreeMap::<usize, u8>::new();
             for row in &observed.resource_continuations {
                 if regions.borrowed_discharges.get(&row.operation) != Some(&port.1) { continue; }
-                effects.entry(row.edge).and_modify(|states| {
-                    *states = states.iter().map(|&count| count.then(EffectCount::Once)).collect();
-                }).or_insert_with(|| BTreeSet::from([EffectCount::Once]));
+                effects.entry(row.edge).and_modify(|mask| *mask = EffectCount::Multiple.bit())
+                    .or_insert_with(|| EffectCount::Once.bit());
             }
             authored.extend(summary.operations.into_iter().map(|edge| (port.0.clone(), edge)));
-            let mut forwarded = BTreeMap::new();
+            let mut forwarded = Vec::new();
             let resolver = ActualRegionArguments::new(local, observed);
             for &index in &observed.reachable_calls {
                 let call = &local.calls[index];
@@ -622,34 +615,19 @@ impl OwnershipDerivation {
                 let &(formal, _) = actuals.next().ok_or_else(open)?;
                 if actuals.next().is_some() { return Err(open()); }
                 let target = (context, formal);
-                for &edge in topology.outgoing(call.point) {
-                    if forwarded.insert(edge, target.clone()).is_some() { return Err(open()); }
-                }
-                callers.entry(target.clone()).or_default().insert(port.clone());
+                let (explicit_terminal_edges, normal_edges) = topology.outgoing(call.point).iter().copied()
+                    .partition(|&edge| Some(local.graph.edges[edge].to) == local.terminal);
+                forwarded.push(ForwardedCall { exec: call.point, normal_edges, explicit_terminal_edges,
+                    target: target.clone() });
                 if !bodies.contains_key(&target) { pending.insert(target); }
             }
-            bodies.insert(port, Body { topology, end: local.completion, effects, forwarded });
+            bodies.insert(port, CountedBody { topology, completion: local.completion,
+                terminal: local.terminal, effects, forwarded });
         }
-        let mut results = BTreeMap::<Port, Counts>::new();
-        let mut agenda = bodies.keys().cloned().collect::<BTreeSet<_>>();
-        while let Some(port) = agenda.pop_first() {
-            let body = &bodies[&port];
-            let mut observed = body.topology.count_masks_by_exit(&[body.end], |edge| {
-                let local = body.effects.get(&edge).map_or(EffectCount::None.bit(), |counts|
-                    counts.iter().fold(0, |mask, count| mask | count.bit()));
-                let Some(child) = body.forwarded.get(&edge) else { return local; };
-                let Some(counts) = results.get(child) else { return 0; };
-                EffectCount::ALL.into_iter().filter(|left| local & left.bit() != 0)
-                    .fold(0, |mask, left| counts.iter().fold(mask, |mask, &right| mask | left.then(right).bit()))
-            }).remove(&body.end).unwrap_or_default();
-            let previous = results.entry(port.clone()).or_default();
-            observed.retain(|state| !previous.contains(state));
-            if !observed.is_empty() {
-                previous.extend(observed);
-                agenda.extend(callers.get(&port).into_iter().flatten().cloned());
-            }
-        }
-        if results.get(&root) == Some(&BTreeSet::from([EffectCount::Once])) {
+        let results = ownership_call_effects::compose(&bodies).ok_or_else(open)?;
+        if results.get(&root).is_some_and(|outcome|
+            outcome.normal == BTreeSet::from([EffectCount::Once]) && outcome.terminal.is_empty())
+        {
             Ok(authored)
         } else {
             Err(open())
@@ -704,7 +682,7 @@ pub(super) struct AnchoredInvocationEffects {
     pub(super) referents: Vec<(ownership_flow::ReferentIntent, Option<OriginPort>)>,
 }
 
-impl OwnershipDerivation {
+impl OwnershipDerivation<'_> {
     pub(super) fn invocation_effects(&self, context: &Context) -> Vec<AnchoredInvocationEffects> {
         let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(context) else {
             return Vec::new();
@@ -739,7 +717,7 @@ pub(super) struct OwnerCallBoundary {
     pub(super) possible_handoffs: Vec<OwnerTransfer>,
 }
 
-impl OwnershipDerivation {
+impl OwnershipDerivation<'_> {
     pub(super) fn direct_owner_call(
         &self,
         caller: &Context,
@@ -797,7 +775,7 @@ pub(super) enum OpenArgumentHandoff {
     Callee(OpenReleaseSchedule),
 }
 
-impl OwnershipDerivation {
+impl OwnershipDerivation<'_> {
     /// Complementary standard-owner plans. The caller releases only its
     /// remaining paths; the callee acquires the existing backing strictly
     /// through this value formal. A returned owner remains an obligation.
@@ -857,7 +835,7 @@ pub(super) struct ReturnedReferenceBoundary {
     pub(super) receiving_releases: Vec<AnchoredRelease>,
 }
 
-impl OwnershipDerivation {
+impl OwnershipDerivation<'_> {
     pub(super) fn standard_returned_reference_boundary(
         &self,
         caller: &Context,
@@ -1198,7 +1176,7 @@ pub(super) struct BoundOwnedRegionReturn {
     pub(super) member_outputs: Vec<ownership_resources::RegionOutputPath>,
 }
 
-impl OwnershipDerivation {
+impl OwnershipDerivation<'_> {
     pub(super) fn bind_owned_region_return(
         &self,
         caller: &Context,
@@ -1423,11 +1401,11 @@ impl LocalOriginFacts {
 /// A single future Build-facing derivation from its authoritative
 /// entry points. Context selection reads and per-body proof reads are
 /// kept separately; neither relies on a prior Check execution.
-pub(super) struct OwnershipFromRoots {
+pub(super) struct OwnershipFromRoots<'p> {
     pub(super) selection_reads: SemanticReads,
     pub(super) opaque_calls: BTreeMap<super::SemanticExecutionAddress, BTreeSet<usize>>,
     pub(super) startup: Vec<StartupDispatch>,
-    pub(super) analysis: OwnershipDerivation,
+    pub(super) analysis: OwnershipDerivation<'p>,
 }
 
 pub(super) fn derive_from_roots(
@@ -1435,7 +1413,7 @@ pub(super) fn derive_from_roots(
     roots: impl IntoIterator<Item = Context>,
     compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
     compare_literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
-) -> Result<OwnershipFromRoots, SelectionError> {
+) -> Result<OwnershipFromRoots<'_>, SelectionError> {
     derive_from_roots_with_runtime_facts(prepared, roots, IndexFacts { indexes: compare_indexes, literal: compare_literal })
 }
 
@@ -1443,7 +1421,7 @@ pub(super) fn derive_from_roots_with_runtime_facts(
     prepared: &PreparedScalarProject,
     roots: impl IntoIterator<Item = Context>,
     runtime: impl RuntimeFacts,
-) -> Result<OwnershipFromRoots, SelectionError> {
+) -> Result<OwnershipFromRoots<'_>, SelectionError> {
     let selection = ownership_contexts::selected_contexts(prepared, roots)?;
     let analysis = derive_with_runtime_facts(prepared, selection.selected, runtime);
     Ok(OwnershipFromRoots { selection_reads: selection.reads,
@@ -1544,7 +1522,7 @@ pub(super) fn derive(
     prepared: &PreparedScalarProject,
     selected: impl IntoIterator<Item = Context>,
     compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
-) -> OwnershipDerivation {
+) -> OwnershipDerivation<'_> {
     derive_with_index_literals(prepared, selected, compare_indexes, |_, _| IndexRelation::Unknown)
 }
 
@@ -1553,7 +1531,7 @@ pub(super) fn derive_with_index_literals(
     selected: impl IntoIterator<Item = Context>,
     compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
     compare_literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
-) -> OwnershipDerivation {
+) -> OwnershipDerivation<'_> {
     derive_with_runtime_facts(prepared, selected, IndexFacts { indexes: compare_indexes, literal: compare_literal })
 }
 
@@ -1561,7 +1539,7 @@ pub(super) fn derive_with_runtime_facts(
     prepared: &PreparedScalarProject,
     selected: impl IntoIterator<Item = Context>,
     runtime: impl RuntimeFacts,
-) -> OwnershipDerivation {
+) -> OwnershipDerivation<'_> {
     let mut runtime = ObservedRuntime { runtime, bodies: BTreeMap::new() };
     let mut selected = selected.into_iter().collect::<BTreeSet<_>>();
     let mut pending = selected.clone();
@@ -1692,7 +1670,7 @@ pub(super) fn derive_with_runtime_facts(
     let referent_effects = ownership_effects::summarize(&available, &returned_grants, &reached_descriptors);
     let borrowed_region_calls = bind_borrowed_region_calls(&bodies);
     let runtime_evidence = runtime.bodies.into_iter().map(|(context, body)| (context, body.rows)).collect();
-    OwnershipDerivation { bodies, returns: returns.scalar, projected_returns: returns.projected,
+    OwnershipDerivation { prepared, bodies, returns: returns.scalar, projected_returns: returns.projected,
         reached_descriptors, returned_grants, referent_effects, borrowed_region_calls, runtime_evidence }
 }
 

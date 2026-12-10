@@ -4,7 +4,7 @@
 use super::ownership_analysis::{self, AnchoredRelease, BodyDerivation, OpenReleaseSchedule, OwnershipDerivation, ResourcePort};
 use super::ownership_resources::{PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
-use super::{SemanticFlowEdge, SemanticFlowPoint};
+use super::{PreparedScalarProject, SemanticFlowEdge, SemanticFlowPoint};
 use std::collections::{BTreeSet, HashMap};
 
 /// An authoritative physical placement proposed for a typed receiver.
@@ -23,20 +23,27 @@ pub(super) struct LocalStoragePlan {
 
 /// Keep each proven schedule and its precise control partition. Order
 /// between independent resources is not re-derived by this projection.
-pub(super) struct LocalEmissionPlan {
+pub(super) struct LocalEmissionPlan<'p> {
+    prepared: &'p PreparedScalarProject,
     pub(super) context: Context,
     pub(super) storage: Vec<LocalStoragePlan>,
     releases: HashMap<(SemanticFlowPoint, SemanticFlowPoint), Vec<AnchoredRelease>>,
 }
 
-impl LocalEmissionPlan {
+impl LocalEmissionPlan<'_> {
+    /// Never consume a structurally similar point from a different
+    /// Prepare snapshot. Cross-revision reuse needs real re-anchoring.
+    pub(super) fn belongs_to(&self, prepared: &PreparedScalarProject, context: &Context) -> bool {
+        std::ptr::eq(self.prepared, prepared) && &self.context == context
+    }
+
     pub(super) fn releases_on(&self, edge: SemanticFlowEdge) -> impl Iterator<Item = &AnchoredRelease> {
         self.releases.get(&(edge.from, edge.to)).into_iter().flatten()
             .filter(move |row| row.edge == edge)
     }
 }
 
-impl OwnershipDerivation {
+impl<'p> OwnershipDerivation<'p> {
     /// Plan only the local automatic route. Formal/result transfers,
     /// promoted cells, custom fields and regional releases have their
     /// own typed route and are not implicitly accepted or discarded.
@@ -44,7 +51,7 @@ impl OwnershipDerivation {
         &self,
         context: &Context,
         input: &[LocalStoragePlan],
-    ) -> Result<LocalEmissionPlan, OpenReleaseSchedule> {
+    ) -> Result<LocalEmissionPlan<'p>, OpenReleaseSchedule> {
         let Some(BodyDerivation::Observed { local, observed, scalar_placements, .. }) = self.bodies.get(context)
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let ports = local.resource_ports();
@@ -92,6 +99,6 @@ impl OwnershipDerivation {
                 releases.entry((row.edge.from, row.edge.to)).or_default().push(row);
             }
         }
-        Ok(LocalEmissionPlan { context: context.clone(), storage, releases })
+        Ok(LocalEmissionPlan { prepared: self.prepared, context: context.clone(), storage, releases })
     }
 }

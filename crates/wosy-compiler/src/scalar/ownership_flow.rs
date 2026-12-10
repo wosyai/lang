@@ -1337,6 +1337,30 @@ mod tests {
         (prepared, root)
     }
 
+    #[test]
+    fn exact_prepared_value_binding_needs_no_generated_release() {
+        use crate::scalar::ownership_analysis::{derive, BodyDerivation, ResourcePort};
+        use crate::scalar::ownership_emission::{LocalPlacement, LocalStoragePlan};
+        let (prepared, root) = prepare("u8() inspect = fn { u8 value = 7; value };");
+        let context = Context::validated(&root, None).expect("concrete body");
+        let result = derive(&prepared, [context.clone()], |_, _| super::super::ownership_prepare::IndexRelation::Unknown);
+        let Some(BodyDerivation::Observed { local, .. }) = result.bodies.get(&context) else {
+            panic!("expected prepared local dataflow");
+        };
+        let [receiver] = local.resource_ports().bindings.as_slice() else { panic!("expected one binding"); };
+        let result = result.local_emission_plan(&context, &[LocalStoragePlan {
+            receiver: receiver.clone(), placement: LocalPlacement::Value,
+        }]).expect("plain scalar is proved value-only");
+        let [stored] = result.storage.as_slice() else { panic!("expected exactly one placement"); };
+        assert_eq!(&stored.receiver, receiver);
+        assert!(matches!(stored.receiver, ResourcePort::Binding { .. }));
+        for (index, edge) in local.graph.edges.iter().enumerate() {
+            let edge = super::super::SemanticFlowEdge { from: local.point_anchors[edge.from.0],
+                to: local.point_anchors[edge.to.0], guard: local.edge_guards[index] };
+            assert_eq!(result.releases_on(edge).count(), 0);
+        }
+    }
+
     fn borrow_probe(declarations: &str) -> (LocalOriginFacts, Point, Origin) {
         let (prepared, root) = prepare(declarations);
         let mut query = prepared.semantic_queries();
