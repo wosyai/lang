@@ -178,6 +178,7 @@ pub struct PreparedScalarProject {
     semantic_modules: std::sync::OnceLock<semantic::SemanticModuleIndex>,
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
+    integer_mode_bindings: Option<BTreeMap<String, super::integer_mode_policy::PreparedIntegerMode>>,
 }
 
 /// Rejected preparation with read-only `project` and `diagnostics` inspection.
@@ -282,8 +283,67 @@ impl PreparedScalarProject {
                 kind: ProjectPreparationRejectionKind::StaticLookup(calls),
             });
         }
-        Ok(Self { project, calls, semantic_modules: std::sync::OnceLock::new(), live_snapshot: std::sync::Arc::new(()) })
+        Ok(Self { project, calls, semantic_modules: std::sync::OnceLock::new(), live_snapshot: std::sync::Arc::new(()),
+            integer_mode_bindings: None })
     }
+
+    pub(super) fn install_integer_mode_bindings(
+        &mut self, bindings: BTreeMap<String, super::integer_mode_policy::PreparedIntegerMode>,
+    ) {
+        self.integer_mode_bindings = Some(bindings);
+    }
+
+    pub(super) fn integer_mode_binding(&self, mode: &super::integer_mode_policy::ModeHelper)
+        -> Option<&super::integer_mode_policy::PreparedIntegerMode>
+    {
+        self.integer_mode_bindings.as_ref()?.get(&mode.symbol())
+    }
+
+    pub(super) fn has_integer_mode_bindings(&self) -> bool { self.integer_mode_bindings.is_some() }
+
+    /// Bind the project's already-resolved std source using the mode
+    /// requests in this exact accepted Prepare. The caller isn't typed again.
+    pub fn with_effective_integer_policy(mut self, source: &crate::StdlibPolicySource) -> Result<Self, String> {
+        use super::integer_mode_policy::AuthoredIntegerPolicies;
+        if self.integer_mode_bindings.is_some() {
+            return Err("effective integer policy already selected for this Prepare".into());
+        }
+        let modes = self.calls.integer_mode_requests()?;
+        if modes.is_empty() {
+            self.install_integer_mode_bindings(BTreeMap::new());
+            self.live_snapshot = std::sync::Arc::new(());
+            return Ok(self);
+        }
+        let selected = SemanticModuleId::from(&source.identity);
+        if self.project.modules.iter().any(|module| SemanticModuleId::from(&module.source) == selected) {
+            return Err(format!("{}: the effective policy already occupies a prepared module", source.identity.path));
+        }
+        let target = self.project.modules.first().ok_or("no prepared program target")?.target_layout;
+        if self.project.modules.iter().any(|module| module.target_layout != target) {
+            return Err("one prepared policy must use the program's exact target layout".into());
+        }
+        let policy = AuthoredIntegerPolicies::parse(source.identity.clone(), source.text.clone(), &source.comment_categories)?
+            .prepare(&modes, target)?;
+        let bindings = modes.iter().map(|mode| Ok((mode.symbol(), policy.binding(mode)?)))
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        let PreparedScalarProject { project: policy_project, calls: policy_calls, .. } = policy.prepared;
+        self.calls.append_closed_policy(policy_calls)?;
+        self.project.modules.extend(policy_project.modules);
+        self.project.initialization_order.extend(policy_project.initialization_order);
+        self.semantic_modules.take();
+        self.live_snapshot = std::sync::Arc::new(());
+        self.install_integer_mode_bindings(bindings);
+        // Retention by the host must include the actual selected source.
+        source.used.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(self)
+    }
+
+    pub(crate) fn prepared_integer_modes(&self)
+        -> Option<&BTreeMap<String, super::integer_mode_policy::PreparedIntegerMode>>
+    {
+        self.integer_mode_bindings.as_ref()
+    }
+
 
     fn semantic_modules(&self) -> &semantic::SemanticModuleIndex {
         self.semantic_modules.get_or_init(|| semantic::SemanticModuleIndex::new(&self.project))

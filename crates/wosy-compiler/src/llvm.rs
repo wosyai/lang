@@ -28,7 +28,8 @@ use crate::scalar::{
     ScalarBindingOutputOrigin, ScalarFieldReference, ScalarOverloadSelection, ScalarReferenceCfg,
 };
 use crate::{
-    BinaryOperator, ScalarAssignment, ScalarBlock, ScalarBlockItem, ScalarBuildValidation,
+    BinaryOperator, ResolvedStdlibPolicies, StdlibPolicySource,
+    ScalarAssignment, ScalarBlock, ScalarBlockItem, ScalarBuildValidation,
     ScalarExpression, ScalarFunction, ScalarItem, ScalarModule, ScalarPlace, ScalarProject,
     ScalarProjectValidation, ScalarStruct, ScalarTargetLayout, ScalarType, ScalarValidation,
 };
@@ -137,6 +138,7 @@ struct MemberName<'module> {
 struct ProjectNames<'ctx, 'module> {
     scopes: Vec<ModuleNames<'ctx, 'module>>,
     positions: HashMap<&'module wosy_syntax::SourceIdentity, usize>,
+    prepared_integer_modes: Option<BTreeMap<String, String>>,
 }
 
 impl<'ctx, 'module> ProjectNames<'ctx, 'module> {
@@ -499,20 +501,6 @@ fn declare_core_runtime<'ctx>(context: &'ctx Context, module: &Module<'ctx>) {
     }
 }
 
-/// Source and identity of a policy module from the project's resolved `std`.
-pub struct StdlibPolicySource {
-    pub identity: wosy_syntax::SourceIdentity,
-    pub text: String,
-    pub comment_categories: Vec<String>,
-    pub used: std::sync::atomic::AtomicBool,
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct ResolvedStdlibPolicies<'a> {
-    pub checked_access: Option<&'a StdlibPolicySource>,
-    pub integer_modes: Option<&'a StdlibPolicySource>,
-}
-
 #[derive(Clone, Copy)]
 enum PartitionMetadata<'a> {
     Full,
@@ -663,7 +651,7 @@ pub fn emit_scalar_build_cli_artifact_llvm(
     let metadata = PartitionMetadata::CliExternsOnly(stdlib);
     if let Some((root, requested)) = root_exports {
         emit_scalar_build_wasm_root_exports_with_metadata(validation, root, requested, metadata)
-    } else if singleton {
+    } else if singleton && validation.prepared().project().modules.len() == 1 {
         emit_scalar_build_single_module_with_metadata(validation, metadata, &[])
     } else {
         emit_scalar_build_project_with_policy(validation, EmissionPolicy::Prepared, metadata, &[])
@@ -794,6 +782,9 @@ fn emit_scalar_build_single_module_with_metadata(
         return Err("cannot emit LLVM for an invalid scalar program".into());
     }
     let prepared = validation.prepared();
+    if prepared.prepared_integer_modes().is_some() {
+        return emit_scalar_build_project_with_policy(validation, EmissionPolicy::Prepared, metadata, exports);
+    }
     let modules = &prepared.project().modules;
     let [module] = modules.as_slice() else {
         return Err(format!(
@@ -1787,9 +1778,21 @@ fn emit_project_llvm<'a>(
         let first_position = *module_positions.entry(&module.source).or_insert(position);
         ordered_positions[ordinal] = first_position;
     }
+    let prepared_integer_modes = project_build.and_then(|validation| validation.prepared().prepared_integer_modes())
+        .map(|bindings| {
+            bindings.iter().map(|(request, binding)| {
+                let symbol = definitions.iter().find_map(|(_, module, function, _, symbol, _, arm)| {
+                    (module.source == binding.authored.source && function.name == binding.instance.template.function.name
+                        && arm.is_none()).then_some(symbol.clone())
+                }).ok_or_else(|| format!("{}: a prepared integer policy has no compiled definition: {request}",
+                    binding.authored.source.path))?;
+                Ok((request.clone(), symbol))
+            }).collect::<Result<BTreeMap<_, _>, String>>()
+        }).transpose()?;
     let names = ProjectNames {
         scopes,
         positions: module_positions,
+        prepared_integer_modes,
     };
     for (ordinal, source_module, function, cfg, name, item, arm, original) in definitions
         .iter()

@@ -351,6 +351,7 @@ impl PathCondition {
                 (left_order == right_order).then(|| Condition::Compare(super::Difference::new(left, right), Relation::Eq))
             }
             (ArtifactId(left), ArtifactId(right)) => Some(Condition::Constant(left == right)),
+            (Place(left), Place(right)) => left.observed_address_identity(right, self),
             (OpaqueRawPointer(_), Null | OpaqueRawPointer(_) | Place(_))
             | (Null | Place(_), OpaqueRawPointer(_)) => {
                 let rows = PureOp::ComparePointers(Relation::Eq).transfer(self, &[left.clone(), right.clone()])?;
@@ -463,31 +464,45 @@ impl SymbolicPlace {
     /// membership in one alias set. The inverse is not a disjointness fact:
     /// different nominal fields or zero-sized elements can share an address.
     pub(super) fn same_observed_address(&self, other: &Self, path: &PathCondition) -> bool {
-        let source = |a: &Self, b: &Self| a.same_observed_address(b, path);
-        let index_eq = |i: &Term, j: &Term|
-            i == j || path.integers().entails(&Difference::new(i.clone(), j.clone()), Relation::Eq);
-        let raw_eq = |p: &super::RawByteAddress, q: &super::RawByteAddress|
-            p == q || p.compare(q, path, Relation::Eq)
-                .is_some_and(|condition| path.fact(&condition) == ConditionFact::AlwaysTrue);
-        match (self, other) {
-            (Self::Cell(a), Self::Cell(b)) => a == b,
-            (Self::ArrayView { source: left, generation: before }, Self::ArrayView { source: right, generation: after }) =>
-                before == after && source(left, right),
-            (Self::Raw { allocation: a, offset: p }, Self::Raw { allocation: b, offset: q }) => a == b && raw_eq(p, q),
-            (Self::StaticUtf8 { text: a, offset: p }, Self::StaticUtf8 { text: b, offset: q }) =>
-                Arc::ptr_eq(a, b) && raw_eq(p, q),
-            (Self::Field { source: a, owner: a_owner, name: a_name },
-             Self::Field { source: b, owner: b_owner, name: b_name }) =>
-                a_owner == b_owner && a_name == b_name && source(a, b),
-            (Self::Payload { source: a, owner: a_owner, tag: a_tag, position: a_slot },
-             Self::Payload { source: b, owner: b_owner, tag: b_tag, position: b_slot }) =>
-                a_owner == b_owner && a_tag == b_tag && a_slot == b_slot && source(a, b),
-            (Self::Index { source: a, index: i }, Self::Index { source: b, index: j }) =>
-                index_eq(i, j) && source(a, b),
-            _ => false,
-        }
+        self.observed_address_identity(other, path)
+            .is_some_and(|condition| path.fact(&condition) == ConditionFact::AlwaysTrue)
     }
 
+    fn observed_address_identity(&self, other: &Self, path: &PathCondition) -> Option<Condition> {
+        let mut compared = Some((self, other));
+        let mut conditions = Vec::new();
+        let raw_eq = |p: &super::RawByteAddress, q: &super::RawByteAddress| {
+            if p == q { Some(Condition::Constant(true)) } else { p.compare(q, path, Relation::Eq) }
+        };
+        let mut record = |condition: Condition| {
+            if !matches!(condition, Condition::Constant(true)) { conditions.push(condition); }
+        };
+        while let Some((left, right)) = compared.take() {
+            match (left, right) {
+                (Self::Cell(a), Self::Cell(b)) if a == b => (),
+                (Self::ArrayView { source: left, generation: before },
+                 Self::ArrayView { source: right, generation: after }) if before == after =>
+                    compared = Some((left, right)),
+                (Self::Raw { allocation: a, offset: p }, Self::Raw { allocation: b, offset: q }) if a == b =>
+                    record(raw_eq(p, q)?),
+                (Self::StaticUtf8 { text: a, offset: p }, Self::StaticUtf8 { text: b, offset: q })
+                    if Arc::ptr_eq(a, b) => record(raw_eq(p, q)?),
+                (Self::Field { source: a, owner: a_owner, name: a_name },
+                 Self::Field { source: b, owner: b_owner, name: b_name })
+                    if a_owner == b_owner && a_name == b_name => compared = Some((a, b)),
+                (Self::Payload { source: a, owner: a_owner, tag: a_tag, position: a_slot },
+                 Self::Payload { source: b, owner: b_owner, tag: b_tag, position: b_slot })
+                    if a_owner == b_owner && a_tag == b_tag && a_slot == b_slot => compared = Some((a, b)),
+                (Self::Index { source: a, index: i }, Self::Index { source: b, index: j }) => {
+                    if i != j { record(Condition::Compare(Difference::new(i.clone(), j.clone()), Relation::Eq)); }
+                    compared = Some((a, b));
+                }
+                _ => return None,
+            }
+        }
+        Some(conditions.into_iter().reduce(|a, b| Condition::And(Box::new(a), Box::new(b)))
+            .unwrap_or(Condition::Constant(true)))
+    }
 }
 
 impl Value {
@@ -761,6 +776,7 @@ pub(super) fn ready_inputs(values: &[Value]) -> Arc<[RegionInput]> {
 
 #[derive(Clone)]
 enum Selected {
+    IntegerMode { target: SemanticInstanceId, outputs: Vec<SemanticType> },
     Concrete { callee: SelectedCallee, selector: SemanticInvocationTarget, outputs: Vec<SemanticType> },
     External { symbol: SemanticSymbolId, link: SemanticExternLink, inputs: Vec<SemanticType>, outputs: Vec<SemanticType> },
     Core { operation: CoreOperationId, ty: SemanticType, inputs: Vec<SemanticType>, type_arguments: Vec<SemanticType> },
@@ -1017,6 +1033,7 @@ pub struct ExecutionPartition {
     /// partition; the presence of an entry is not a verified proof summary.
     pub calls: Vec<ObservedCall>,
     observed_children: HashMap<ActivationId, Vec<usize>>,
+    observations_by_activation: HashMap<ActivationId, usize>,
     represented_generators: BTreeSet<SemanticTemplateId>,
     pub call_returns: Vec<ReturningState<Value>>,
     pub call_completions: Vec<CallCompletion>,
@@ -1049,8 +1066,18 @@ impl ExecutionPartition {
         if let Some(parent) = &call.parent_activation {
             self.observed_children.entry(parent.clone()).or_default().push(self.calls.len());
         }
+        let previous = self.observations_by_activation.insert(call.activation.id().clone(), self.calls.len());
+        debug_assert!(previous.is_none());
         self.calls.push(call);
         self.completions_by_observation.push(None);
+    }
+
+    /// An observed ordinary/lexical/external call in this exact run. The
+    /// root activation has its own observation and never occupies this map.
+    pub fn observed_call(&self, activation: &ActivationId) -> Option<(usize, &ObservedCall)> {
+        let index = *self.observations_by_activation.get(activation)?;
+        let call = self.calls.get(index).filter(|call| call.activation.id() == activation)?;
+        Some((index, call))
     }
 
     fn register_completion(&mut self, completed: CallCompletion) -> usize {
@@ -1727,7 +1754,7 @@ impl PreparedExecution<'_> {
         }));
         let mut result = ExecutionPartition {
             root_call,
-            returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), completions_by_observation: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
+            returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), observations_by_activation: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), completions_by_observation: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
             declared_artifacts: BTreeMap::new(),
             narrow_discards: Vec::new(), deferred_cycles: Vec::new(), conditional_returns: Vec::new(),
             observation_effects: Vec::new(),
@@ -2351,18 +2378,42 @@ impl PreparedExecution<'_> {
                     frame.selected.insert(occurrence, selected);
                 } else if let Point::Execute(Node::Expression(ordinal)) = point {
                     frame.match_views.remove(&ordinal);
-                    if let Some(selected) = frame.selected.remove(&ordinal) {
-                        let mut args = if let Some(generation) = frame.generations.get(&ordinal) {
-                            vec![Value::Integer(Term::constant(generation.next))]
+                    let selected = frame.selected.remove(&ordinal).or_else(|| {
+                        if !self.prepared.has_integer_mode_bindings() { return None; }
+                        let SemanticLookup::Found(op) = self.operation(root, ordinal) else { return None; };
+                        if !matches!(op.operation, Op::Binary(Bin::IntegerMode(..))) { return None; }
+                        let type_arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+                        let SemanticLookup::Found(target) = self.selected_integer_mode(root, ordinal, type_arguments)
+                            else { return None; };
+                        let SemanticType::Callable { outputs, .. } = &target.template.signature else { return None; };
+                        let outputs = outputs.clone();
+                        Some(Selected::IntegerMode { target, outputs })
+                    });
+                    if let Some(selected) = selected {
+                        let args = if let Some(generation) = frame.generations.get(&ordinal) {
+                            Some(vec![Value::Integer(Term::constant(generation.next))])
+                        } else if matches!(&selected, Selected::IntegerMode { .. }) {
+                            (|| {
+                                let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(ordinal))
+                                    else { return None; };
+                                let value = |role| {
+                                    let node = operands.iter().find(|operand| operand.role == role)?.child;
+                                    one(&frame.values, node).cloned()
+                                };
+                                Some(vec![value(Role::BinaryLeft)?, value(Role::BinaryRight)?])
+                            })()
                         } else {
-                            let Some(args) = self.call_arguments(root, ordinal, frame) else {
-                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
-                                break 'step;
-                            };
-                            args
+                            self.call_arguments(root, ordinal, frame)
+                        };
+                        let Some(mut args) = args else {
+                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                            break 'step;
                         };
                         let (callee, selector, output_types) = match selected {
                             Selected::Concrete { callee, selector, outputs } => (callee, selector, outputs),
+                            Selected::IntegerMode { target, outputs } => (
+                                SelectedCallee::Nominal(target.clone()), SemanticInvocationTarget::Instance(target), outputs,
+                            ),
                             Selected::External { symbol, link, inputs, outputs } => {
                                 if purpose == EvalPurpose::SnapshotObservation {
                                     result.observation_effects.push(ObservationEffect {
@@ -2719,9 +2770,9 @@ impl PreparedExecution<'_> {
                                 && args.iter().zip(prior.arguments.iter()).all(|(entered, prior)|
                                     prior.ready().is_some_and(|earlier| state.path.same_observed_value(entered, earlier)));
                             let unchanged_entry = same_arguments && !in_analysis_argument && previous.as_ref().and_then(|previous| {
-                                result.root_call.iter().map(|call| &call.activation)
-                                    .chain(result.calls.iter().map(|call| &call.activation))
-                                    .find(|activation| activation.id() == previous)
+                                result.root_call.as_ref().map(|call| &call.activation)
+                                    .filter(|activation| activation.id() == previous)
+                                    .or_else(|| result.observed_call(previous).map(|(_, call)| &call.activation))
                             }).is_some_and(|earlier| state.memory.preserves_entry_cells(earlier.entry_memory()));
                             let cycle = DeferredCycle {
                                 caller: root.clone(), occurrence: ordinal,

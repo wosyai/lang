@@ -8320,6 +8320,100 @@ impl ProjectCallSiteResults {
 }
 
 impl ProjectCallSiteResults {
+    /// Concrete std integer policy requests at real prepared occurrences.
+    /// Compounds use the receiving place's typed value, not the spelling
+    /// or an independently inferred type of the RHS.
+    pub(super) fn integer_mode_requests(&self)
+        -> Result<Vec<super::integer_mode_policy::ModeHelper>, String>
+    {
+        use super::{BinaryOperator, SemanticOperation};
+        use super::control::ModuleInitializationDetail;
+        use super::integer_mode_policy::ModeHelper;
+        fn collect(
+            structure: &OccurrenceStructure,
+            occurrences: &[OccurrenceMetadata],
+            assignments: &HashMap<(BlockOrdinal, usize), AssignmentGroup>,
+            modes: &mut BTreeMap<String, ModeHelper>,
+        ) -> Result<(), String> {
+            let mut record = |operation, ty: Option<&ScalarType>| {
+                if let BinaryOperator::IntegerMode(kind, mode) = operation {
+                    let ty = ty.ok_or_else(|| "a prepared integer mode has no typed operand".to_owned())?;
+                    let selected = ModeHelper::new(ty, kind, mode)?;
+                    modes.entry(selected.symbol()).or_insert(selected);
+                }
+                Ok::<_, String>(())
+            };
+            for (ordinal, occurrence) in occurrences.iter().enumerate() {
+                if let SemanticOperation::Binary(operation @ BinaryOperator::IntegerMode(..)) = occurrence.operation {
+                    record(operation, structure.checked_types.expressions.get(&OccurrenceOrdinal(ordinal)))?;
+                }
+            }
+            for assignment in assignments.values() {
+                if let Some(operation @ BinaryOperator::IntegerMode(..)) = assignment.compound {
+                    for slot in assignment.destinations() {
+                        record(operation, structure.checked_types.places.get(&slot.destination))?;
+                    }
+                }
+            }
+            for assignment in structure.expression_assignments.values() {
+                if let Some(operation @ BinaryOperator::IntegerMode(..)) = assignment.compound {
+                    for destination in &assignment.destinations {
+                        record(operation, structure.checked_types.places.get(&OccurrenceOrdinal(*destination)))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        let mut modes = BTreeMap::new();
+        for module in &self.modules {
+            let module = module.as_ref().map_err(|_| "no accepted typed module for integer policy selection")?;
+            let mut work = module.functions.values().collect::<Vec<_>>();
+            if let ModuleInitializationDetail::Occurrences(init) = &module.initialization.detail {
+                collect(&init.structure, &init.occurrences, &init.assignments, &mut modes)?;
+                work.extend(init.lexical_calls.values());
+            }
+            while let Some(body) = work.pop() {
+                collect(&body.structure, &body.occurrences, &body.assignments, &mut modes)?;
+                work.extend(&body.arms);
+                work.extend(body.closure_bodies.values());
+            }
+        }
+        Ok(modes.into_values().collect())
+    }
+
+    /// Attach accepted closed policy modules. Source/occurrence identities
+    /// remain unchanged; only the local module index in an overload receipt
+    /// needs adjustment.
+    pub(super) fn append_closed_policy(&mut self, mut other: Self) -> Result<(), String> {
+        use super::control::ModuleInitializationDetail;
+        let offset = self.modules.len();
+        let limit = other.modules.len();
+        let rebase = |signatures: &mut HashMap<OccurrenceOrdinal, CheckedCallSignature>| {
+            for signature in signatures.values_mut() {
+                if let Some((module, _)) = &mut signature.overload_origin {
+                    if *module >= limit { return Err("a prepared policy overload points outside its own accepted module set"); }
+                    *module = offset.checked_add(*module).ok_or("prepared module index overflow")?;
+                }
+            }
+            Ok::<_, &'static str>(())
+        };
+        for module in &mut other.modules {
+            let module = module.as_mut().map_err(|_| "a policy module was not accepted")?;
+            let mut work = module.functions.values_mut().collect::<Vec<_>>();
+            if let ModuleInitializationDetail::Occurrences(init) = &mut module.initialization.detail {
+                rebase(&mut init.checked_call_signatures)?;
+                work.extend(init.lexical_calls.values_mut());
+            }
+            while let Some(body) = work.pop() {
+                rebase(&mut body.checked_call_signatures)?;
+                work.extend(&mut body.arms);
+                work.extend(body.closure_bodies.values_mut());
+            }
+        }
+        self.modules.append(&mut other.modules);
+        Ok(())
+    }
+
     pub(super) fn lookup_errors(&self) -> impl Iterator<Item = &ReferenceAnalysisError> {
         self.modules
             .iter()

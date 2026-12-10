@@ -62,7 +62,7 @@ pub struct CellId(GeneratedSymbol);
 pub struct CellVersion(GeneratedSymbol);
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ActivationId(GeneratedSymbol);
+pub struct ActivationId(Arc<GeneratedSymbol>);
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct OperandObservationId(GeneratedSymbol);
@@ -149,7 +149,7 @@ impl EvaluationIds {
 
     pub fn array_instance(&mut self) -> ArrayInstance { ArrayInstance(self.next()) }
 
-    pub fn activation(&mut self) -> ActivationId { ActivationId(self.next()) }
+    pub fn activation(&mut self) -> ActivationId { ActivationId(Arc::new(self.next())) }
 
     pub(crate) fn change(&mut self) -> CellVersion { CellVersion(self.next()) }
 }

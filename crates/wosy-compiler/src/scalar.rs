@@ -4307,6 +4307,7 @@ mod reference;
 pub(crate) use reference::PreparedCaptureCell;
 mod static_calls;
 mod semantic;
+pub(crate) mod integer_mode_policy;
 pub mod symbolic;
 pub use semantic::{
     SemanticAssignment, SemanticExpressionAssignment, SemanticBindingInstall, SemanticPublishedOutput, SemanticBindingReceiver, SemanticMaterialization, SemanticBindingStep, SemanticBindingValue, SemanticBlockStep, SemanticBody, SemanticBodyId, SemanticBodyRead, SemanticBodySnapshot, SemanticCapture, SemanticCaptureFact, SemanticClosure, SemanticClosureIdentity, SemanticClosureSite, SemanticClosureSnapshot, SemanticConstant, SemanticControl, SemanticEffect, SemanticExecutionAddress, SemanticLexicalRoot, SemanticAllocatorProtocol, SemanticDefinition, SemanticField, SemanticLayout, SemanticNominalId, SemanticNominalKind, SemanticVariant, SemanticAssignmentSite, SemanticFlow, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInitialization, SemanticInitializationCall, SemanticInitializationRead, SemanticInitializationStep, SemanticInitializationSnapshot, SemanticExternLink, SemanticInvocation, SemanticInvocationSignature, SemanticInvocationTarget, SemanticLocalSlot, SemanticLookup, SemanticStorage, SemanticStorageFact, SemanticStorageIdentity, SemanticFact, SemanticQuerySession, SemanticReads, SemanticModuleId,

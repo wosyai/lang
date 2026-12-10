@@ -2078,6 +2078,9 @@ fn completion_lookup_does_not_match_a_different_activation_with_equal_arguments(
     assert!(run.pending.is_empty());
     let [earlier, later] = run.calls.as_slice() else { panic!("two actual calls"); };
     assert_ne!(earlier.activation.id(), later.activation.id());
+    assert_eq!(run.observed_call(earlier.activation.id()).map(|(index, _)| index), Some(0));
+    assert_eq!(run.observed_call(later.activation.id()).map(|(index, _)| index), Some(1));
+    assert!(run.observed_call(run.root_call.as_ref().unwrap().activation.id()).is_none());
     assert!(run.completed_call(0, later.activation.id()).is_none());
     assert!(run.completed_call(1, earlier.activation.id()).is_none());
     for (site, call) in [(0, earlier), (1, later)] {
@@ -2085,5 +2088,93 @@ fn completion_lookup_does_not_match_a_different_activation_with_equal_arguments(
         assert!(!completion.open);
         let [row] = completion.return_rows.as_slice() else { panic!("one returning lane for this activation"); };
         assert_eq!(&run.call_returns[*row].activation, call.activation.id());
+    }
+}
+
+#[test]
+fn place_identity_refines_the_original_symbolic_indices_not_pointer_bits() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "conditional-place.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8[2] entries = [11, 23];
+        (*u8, *u8)(u64, u64) observed = fn(i, j) {
+            if (i < 2 && j < 2) { &entries[i], &entries[j] }
+            else { null, null }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("typed roots"); };
+    assert!(roots.is_closed());
+    let root = roots.additional.iter().find(|root| root.template.function.name == "observed").expect("unreached callable observed");
+    let candidates = root.contexts.iter().filter_map(|context| match &context.execution {
+        SemanticLookup::Found(execution) => Some(&execution.returns),
+        _ => None,
+    }).flatten();
+    assert!(candidates.into_iter().any(|row| {
+        let [left @ Value::Place(_), right @ Value::Place(_)] = row.outputs.as_slice() else { return false; };
+        let Some(condition) = row.path.observed_equality_condition(left, right) else { return false; };
+        row.path.fact(&condition) == ConditionFact::BothPossible
+            && row.path.refine(&condition, true).iter().all(|path| path.same_observed_value(left, right))
+            && row.path.refine(&condition, false).iter().all(|path| !path.same_observed_value(left, right))
+    }));
+}
+
+#[test]
+fn selected_std_integer_mode_runs_on_the_original_symbolic_call_stack() {
+    use std::sync::atomic::AtomicBool;
+    use wosy_compiler::{IntegerArithmeticKind, IntegerArithmeticMode, IntegerModeRequest,
+        StdlibPolicySource, prepare_scalar_project_with_integer_policies};
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "mode-caller.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u16() observed = fn {
+            u16 left = 2;
+            u16 right = 3;
+            left +@ right
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let declarations = || derive_scalar_declarations_from_cst(parsed.result.canonical_cst());
+    let policy = StdlibPolicySource {
+        identity: SourceIdentity::new("project".into(), "std".into(), "integer_modes.w".into(), "selected-patch".into()),
+        text: "%%start\nu8(u8, u8) wrap_add = fn(left, right) { left; right; 19 };\n%%end".into(),
+        comment_categories: vec![],
+        used: AtomicBool::new(false),
+    };
+    let missing = prepare_scalar_project(
+        vec![(declarations(), vec![])], vec![source.clone()],
+        ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let effective = prepare_scalar_project_with_integer_policies(
+        vec![(declarations(), vec![])], vec![source.clone()],
+        ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        &policy, &[IntegerModeRequest {
+            operand: SemanticPrimitive::U16, kind: IntegerArithmeticKind::Add, mode: IntegerArithmeticMode::Wrapping,
+        }],
+    ).unwrap();
+    let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
+    for prepared in [&missing, &effective] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+        let mut engine = PreparedExecution::new(prepared);
+        let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+            else { panic!("typed root"); };
+        if std::ptr::eq(prepared, &missing) {
+            assert!(!run.pending.is_empty());
+            assert!(run.returns.is_empty());
+            continue;
+        }
+        assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        let [row] = run.returns.as_slice() else { panic!("one caller return"); };
+        assert!(matches!(row.outputs.as_slice(), [Value::Integer(term)] if term.exact_constant() == Some(&num_bigint::BigInt::from(19))));
+        assert_eq!(run.calls.len(), 2);
+        let call = &run.calls[0];
+        assert_eq!(&call.caller, &Root::Callable(body.template_id().unwrap().clone()));
+        let target = call.activation.target.nominal().expect("prepared std target");
+        assert_eq!(target.template.function.module, (&policy.identity).into());
+        assert!(run.completed_call(0, call.activation.id()).is_some_and(|row| !row.open));
     }
 }

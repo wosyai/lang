@@ -6,7 +6,12 @@ use wosy_syntax::{
 };
 
 mod scalar;
+mod stdlib_policy;
+pub use stdlib_policy::{ResolvedStdlibPolicies, StdlibPolicySource};
 pub use scalar::symbolic;
+pub use scalar::integer_mode_policy::{
+    prepare_scalar_project_with_integer_policies, IntegerModeRequest, ProjectWithIntegerPoliciesError,
+};
 pub use llvm::{
     emit_scalar_build_cli_artifact_llvm,
     emit_scalar_build_project_artifact_llvm, emit_scalar_build_project_llvm,
@@ -14,7 +19,7 @@ pub use llvm::{
     emit_scalar_build_single_module_artifact_llvm,
     emit_scalar_build_single_module_llvm, emit_scalar_build_single_module_llvm_text,
     emit_scalar_build_wasm_root_exports_artifact_llvm, emit_scalar_build_wasm_root_exports_llvm_text, emit_scalar_llvm, emit_scalar_llvm_text, emit_scalar_project_llvm, LlvmFunction, LlvmPartition,
-    LlvmValueType, ResolvedStdlibPolicies, StdlibPolicySource,
+    LlvmValueType,
 };
 pub use scalar::{
     analyze_scalar_build, derive_scalar_declarations_from_cst, derive_scalar_diagnostics_from_cst,

@@ -19,6 +19,7 @@ pub enum SemanticQuery {
     Operation { root: SemanticExecutionAddress, ordinal: usize },
     OccurrenceLocation { root: SemanticExecutionAddress, ordinal: usize },
     Invocation { root: SemanticExecutionAddress, ordinal: usize },
+    SelectedIntegerMode { root: SemanticExecutionAddress, ordinal: usize, type_arguments: Vec<SemanticType> },
     Projection { root: SemanticExecutionAddress, ordinal: usize },
     ValueProjection { root: SemanticExecutionAddress, ordinal: usize },
     LiteralField { root: SemanticExecutionAddress, ordinal: usize },
@@ -94,6 +95,7 @@ pub enum SemanticFact {
     TypeLayout(ScalarLayout),
     Operation { operation: SemanticOperation, ty: SemanticType, constant: Option<SemanticConstant> },
     Invocation(SemanticInvocation),
+    SelectedIntegerMode(SemanticInstanceId),
     Projection(SemanticProjection),
     Storage(SemanticStorageFact),
     Operands(Vec<SemanticOperand>),
@@ -718,6 +720,19 @@ fn compare_query(
                 };
                 let constant = structure.constants.get(&reference::OccurrenceOrdinal(*ordinal)).cloned();
                 SemanticLookup::Found(SemanticFact::Operation { operation: row.operation, ty, constant })
+            }),
+        SemanticQuery::SelectedIntegerMode { root, ordinal, type_arguments } => execution(prepared, root)
+            .bind(|body| {
+                let (_, occurrences) = body.structure();
+                let Some(row) = occurrences.get(*ordinal) else { return SemanticLookup::Absent; };
+                let SemanticOperation::Binary(super::super::BinaryOperator::IntegerMode(kind, mode)) = row.operation
+                    else { return SemanticLookup::Absent; };
+                let Some(SemanticType::Primitive(operand)) = body.ty(*ordinal)
+                    .and_then(|ty| ty.substitute_arguments(type_arguments)) else { return SemanticLookup::Unavailable; };
+                let Some(request) = super::super::integer_mode_policy::ModeHelper::prepared(operand, kind, mode)
+                    else { return SemanticLookup::Unavailable; };
+                prepared.integer_mode_binding(&request).map_or(SemanticLookup::Unavailable, |binding|
+                    SemanticLookup::Found(SemanticFact::SelectedIntegerMode(binding.instance.clone())))
             }),
         SemanticQuery::Invocation { root, ordinal } => execution(prepared, root)
             .bind(|body| body.invocation(*ordinal).map(SemanticFact::Invocation)),

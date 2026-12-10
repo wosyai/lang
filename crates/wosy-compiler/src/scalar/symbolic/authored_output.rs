@@ -47,10 +47,13 @@ impl PreparedExecution<'_> {
     {
         use AuthoredOutputError as Error;
         let first = witnesses.first().ok_or(Error::Empty)?;
-        let trace = first.trace.steps();
-        if witnesses.iter().any(|w| w.root != first.root || w.occurrence != first.occurrence
-            || w.kind != first.kind || w.trace.steps() != trace) {
-            return Err(Error::MismatchedStructuralPath);
+        let repetitions = first.trace.exact_repetition_counts(&first.path).ok_or(Error::StateNotRefined)?;
+        for witness in witnesses.iter().skip(1) {
+            if witness.root != first.root || witness.occurrence != first.occurrence
+                || witness.kind != first.kind || !witness.trace.same_structure(&first.trace)
+            { return Err(Error::MismatchedStructuralPath); }
+            let other = witness.trace.exact_repetition_counts(&witness.path).ok_or(Error::StateNotRefined)?;
+            if repetitions != other { return Err(Error::MismatchedStructuralPath); }
         }
         let values: Values = witnesses.iter().map(|w| (w.path.clone(), w.output.clone())).collect();
         let stdout = singleton_text(&self.named(&values, "stdout")?, "stdout")?;

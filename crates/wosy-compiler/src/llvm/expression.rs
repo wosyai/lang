@@ -3346,11 +3346,22 @@ fn emit_integer_mode<'ctx>(
     let symbol = spec.symbol();
     let ty = integer_type(context, ty)?;
     let signature = ty.fn_type(&[ty.into(), ty.into()], false);
-    let function = state.module.get_function(&symbol)
-        .unwrap_or_else(|| state.module.add_function(&symbol, signature, None));
-    if function.get_type() != signature || function.count_basic_blocks() != 0 {
-        return Err(format!("reserved arithmetic mode helper collision: {symbol}"));
-    }
+    let function = if let Some(bindings) = state.project_names.and_then(|names| names.prepared_integer_modes.as_ref()) {
+        let resolved = bindings.get(&symbol).ok_or_else(|| format!("integer mode was not prepared: {symbol}"))?;
+        let function = state.functions.get(resolved).copied()
+            .ok_or_else(|| format!("prepared integer mode has no declaration: {symbol}"))?;
+        if function.get_type() != signature {
+            return Err(format!("prepared integer mode has the wrong signature: {symbol}"));
+        }
+        function
+    } else {
+        let function = state.module.get_function(&symbol)
+            .unwrap_or_else(|| state.module.add_function(&symbol, signature, None));
+        if function.get_type() != signature || function.count_basic_blocks() != 0 {
+            return Err(format!("reserved arithmetic mode helper collision: {symbol}"));
+        }
+        function
+    };
     let call = state.builder.build_call(function, &[left.into(), right.into()], "std_mode")
         .map_err(builder_error)?;
     call.try_as_basic_value().basic()

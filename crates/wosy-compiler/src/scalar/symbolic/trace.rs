@@ -69,6 +69,29 @@ impl PathTrace {
         ancestors(self.0.as_deref()).map(|node| &node.step)
     }
 
+    /// Exact repeated corridors in newest-first order. None is a
+    /// summary whose concrete execution shape has not been established.
+    pub(super) fn repetitions(&self) -> impl Iterator<Item = Option<(&Term, u8)>> {
+        self.newest_first().filter_map(|step| match step {
+            TraceStep::ExactGenerator { extent, .. } => Some(Some((extent, 1))),
+            TraceStep::ExactInduction { repeat_count, .. } => Some(repeat_count.as_ref().map(|count| (count, 0))),
+            _ => None,
+        })
+    }
+
+    /// A report's path identity contains exact corridor counts, not the
+    /// incidental symbolic names used to establish those counts.
+    pub(super) fn exact_repetition_counts(&self, path: &super::PathCondition)
+        -> Option<Vec<num_bigint::BigInt>>
+    {
+        self.repetitions().map(|item| {
+            let (term, minimum) = item?;
+            let bounds = path.integers().bounds(term);
+            let number = bounds.low?;
+            (number >= minimum.into() && bounds.high.as_ref() == Some(&number)).then_some(number)
+        }).collect()
+    }
+
     pub fn steps(&self) -> Vec<&TraceStep> {
         let mut reversed = Vec::new();
         let mut next = self.0.as_deref();
@@ -111,5 +134,42 @@ impl Drop for PathTrace {
             let Some(node) = Arc::into_inner(link) else { break; };
             next = node.prior;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbolic::{PathCondition, Variable};
+    use crate::{SemanticBodyId, SemanticTemplateId};
+    use wosy_syntax::SourceIdentity;
+
+    #[test]
+    fn equal_report_counts_do_not_require_the_same_symbolic_term() {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "generator.w".into(), "r1".into());
+        let module = SemanticModuleId::from(&source);
+        let template = SemanticTemplateId {
+            function: SemanticBodyId { module: module.clone(), name: "factory".into() },
+            generic_arity: 0,
+            signature: SemanticType::Callable { outputs: Vec::new(), parameters: Vec::new() },
+        };
+        let target = template.instance(vec![]).unwrap();
+        let make = |extent| {
+            let mut trace = PathTrace::default();
+            trace.push(TraceStep::ExactGenerator { caller: SemanticExecutionAddress::ModuleInitialization(module.clone()),
+                occurrence: 7, target: target.clone(), extent });
+            trace
+        };
+        let first = Term::variable(Variable(101));
+        let second = Term::variable(Variable(102));
+        let a = make(first.clone());
+        let b = make(second.clone());
+        assert!(a.same_structure(&b));
+        assert_ne!(a.steps(), b.steps());
+        let domain = PathCondition::default();
+        let a_counts = a.exact_repetition_counts(&domain.constrain_integer(&first, 5, 5).unwrap());
+        assert_eq!(a_counts, b.exact_repetition_counts(&domain.constrain_integer(&second, 5, 5).unwrap()));
+        assert_ne!(a_counts, b.exact_repetition_counts(&domain.constrain_integer(&second, 6, 6).unwrap()));
+        assert!(b.exact_repetition_counts(&domain.constrain_integer(&second, 5, 6).unwrap()).is_none());
     }
 }

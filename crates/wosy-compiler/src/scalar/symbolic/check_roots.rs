@@ -141,15 +141,13 @@ impl CheckRoots {
 }
 
 fn uses_unexpanded_summary(witness: &ContractFailure) -> bool {
-    witness.trace.steps().iter().any(|step| matches!(step, super::TraceStep::ExactInduction { repeat_count: None, .. }))
+    witness.trace.repetitions().any(|step| step.is_none())
 }
 
-fn repeated_corridors(trace: &super::PathTrace) -> Vec<(super::Term, num_bigint::BigInt)> {
-    trace.steps().into_iter().filter_map(|step| match step {
-        super::TraceStep::ExactGenerator { extent, .. } => Some((extent.clone(), 1.into())),
-        super::TraceStep::ExactInduction { repeat_count: Some(count), .. } => Some((count.clone(), 0.into())),
-        _ => None,
-    }).collect()
+fn repeated_corridors(trace: &super::PathTrace) -> Option<Vec<(&super::Term, u8)>> {
+    let mut terms = trace.repetitions().collect::<Option<Vec<_>>>()?;
+    terms.reverse();
+    Some(terms)
 }
 
 /// Choosing the exact counts materializes one structural path without
@@ -157,10 +155,10 @@ fn repeated_corridors(trace: &super::PathTrace) -> Vec<(super::Term, num_bigint:
 fn structural_counts(row: &ContractFailure) -> Option<Vec<num_bigint::BigInt>> {
     let mut path = row.path.clone();
     let mut counts = Vec::new();
-    for (extent, minimum) in repeated_corridors(&row.trace) {
-        let count = path.integers().bounds(&extent).low?;
-        if count < minimum { return None; }
-        path = path.constrain_integer(&extent, count.clone(), count.clone())?;
+    for (extent, minimum) in repeated_corridors(&row.trace)? {
+        let count = path.integers().bounds(extent).low?;
+        if count < minimum.into() { return None; }
+        path = path.constrain_integer(extent, count.clone(), count.clone())?;
         counts.push(count);
     }
     Some(counts)
@@ -238,11 +236,11 @@ impl PreparedExecution<'_> {
         }
         let rows = same.filter_map(|other| {
             let mut path = other.path.clone();
-            let extents = repeated_corridors(&other.trace);
+            let extents = repeated_corridors(&other.trace)?;
             if counts.len() != extents.len() { return None; }
             for ((extent, minimum), count) in extents.into_iter().zip(&counts) {
-                if count < &minimum { return None; }
-                path = path.constrain_integer(&extent, count.clone(), count.clone())?;
+                if count < &minimum.into() { return None; }
+                path = path.constrain_integer(extent, count.clone(), count.clone())?;
             }
             Some(ContractFailure { root: other.root.clone(), occurrence: other.occurrence, kind: other.kind,
                 path, trace: other.trace.clone(), output: other.output.clone() })
