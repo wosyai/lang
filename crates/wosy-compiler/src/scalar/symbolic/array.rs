@@ -66,13 +66,20 @@ impl InitializedArray {
             let (written, initial) = self.writes.read(&within, index);
             result.values.extend(written);
             for path in initial {
-                if let Some(position) = index.exact_constant().and_then(|n| usize::try_from(n).ok()) {
-                    if let Some(value) = self.elements.get(position) {
-                        result.values.push((path, value.clone()));
-                    }
+                // Inspect only authored positions inside the proved arrival
+                // interval. Narrowed selectors do not scan unrelated lanes.
+                let bounds = path.integers().bounds(index);
+                let extent = self.elements.len();
+                let first = bounds.low.as_ref().and_then(|bound| usize::try_from(bound).ok())
+                    .unwrap_or(0).min(extent);
+                let limit = bounds.high.as_ref().and_then(|bound| usize::try_from(bound).ok())
+                    .and_then(|last| last.checked_add(1)).unwrap_or(extent).min(extent);
+                let Some(candidates) = self.elements.get(first..limit) else { continue; };
+                if let [only] = candidates {
+                    result.values.push((path, only.clone()));
                     continue;
                 }
-                for (position, value) in self.elements.iter().enumerate() {
+                for (position, value) in (first..limit).zip(candidates) {
                     let equals = Condition::Compare(
                         Difference::new(index.clone(), Term::constant(position)), Relation::Eq,
                     );

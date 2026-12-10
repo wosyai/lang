@@ -146,9 +146,16 @@ impl RawAllocation {
             if remaining.is_empty() { break; }
             let mut older = Vec::new();
             for state in remaining {
+                if let Some(projected) = project_stored_array_element(write, ty, layout, offset, &state) {
+                    exact.extend(projected.values);
+                    // These are whole element lanes on either side of the
+                    // stored array, not partial overlaps of the same bytes.
+                    older.extend(projected.outside);
+                    continue;
+                }
                 if matches!(write.value, Value::Record(_)) && write.width >= layout.size && &write.ty != ty {
-                    // Consult the exact displacement only; the observation
-                    // cannot choose one field while its location is ambiguous.
+                    // Record fields need one exact displacement; their
+                    // varying layout cannot be divided by a guessed stride.
                     let bounds = offset.difference_bounds(&write.offset, &state);
                     let displacement = bounds.low.filter(|first| Some(first) == bounds.high.as_ref())
                         .and_then(|first| u64::try_from(first).ok());
@@ -408,6 +415,25 @@ fn read_literal_bytes(
         at = next;
     }
     Some((values, outside))
+}
+
+fn project_stored_array_element(
+    write: &RawWrite, element: &SemanticType, layout: &ScalarLayout, offset: &RawByteAddress,
+    path: &PathCondition,
+) -> Option<super::ArrayProjection> {
+    let (SemanticType::Array { element: stored, length }, Value::Array(array)) = (&write.ty, &write.value)
+        else { return None; };
+    if stored.as_ref() != element || layout.size == 0 || write.width != layout.size.checked_mul(*length)?
+        || u64::try_from(array.authored_length()).ok()? != *length
+    { return None; }
+    let index = offset.relative_element(&write.offset, path, layout.size)?;
+    let projected = array.project(path, &index);
+    // A newer whole-array write shadows the older history. If the lane
+    // cannot be projected over every inside state, it cannot borrow bytes.
+    if !path.uncovered_by(projected.values.iter().map(|(state, _)| state).chain(&projected.outside)).is_empty() {
+        return None;
+    }
+    Some(projected)
 }
 
 fn prepared_record_geometry(

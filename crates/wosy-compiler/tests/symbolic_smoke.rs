@@ -1866,3 +1866,88 @@ fn an_artifact_name_can_be_an_ordinary_utf8_slice_with_a_proved_static_value() {
     let [row] = run.returns.as_slice() else { panic!("one static name"); };
     assert!(matches!(&row.outputs[..], [Value::ArtifactId(name)] if name.as_ref() == "Worker"));
 }
+
+#[test]
+fn raw_load_of_one_element_projects_the_latest_typed_array_store() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "raw-array.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        unit(*?u8, T) store_array = fn(raw, values) {
+            unsafe {
+                *?T view = core.pointer_cast<*?T>(raw);
+                core.store<T>(view, values);
+            }
+        };
+        bool() observed = fn {
+            unsafe {
+                *?u8 raw = core.alloc(3, 1, core.global_region());
+                if (raw == null) { true } else {
+                    u8[3] values = [17, 23, 29];
+                    store_array<u8[3]>(raw, values);
+                    u8 before = core.load<u8>(core.offset<u8>(raw, 1));
+                    core.store<u8>(raw, 31);
+                    u8 latest = core.load<u8>(raw);
+                    u8 untouched = core.load<u8>(core.offset<u8>(raw, 2));
+                    core.free(raw, core.global_region());
+                    before == 23 && latest == 31 && untouched == 29
+                }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 2);
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn a_symbolic_raw_index_reads_the_selected_lane_of_a_typed_array_store() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "raw-array.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        unit(*?u8, T) store_array = fn(raw, values) {
+            unsafe {
+                *?T view = core.pointer_cast<*?T>(raw);
+                core.store<T>(view, values);
+            }
+        };
+        bool(i64) observed = fn(i) {
+            if (i >= 0 && i < 2) {
+                unsafe {
+                    *?u8 raw = core.alloc(8, 4, core.global_region());
+                    if (raw == null) { true } else {
+                        u32[2] values = [17, 23];
+                        store_array<u32[2]>(raw, values);
+                        *?u32 scalar = core.pointer_cast<*?u32>(raw);
+                        u32 value = core.load<u32>(core.offset<u32>(scalar, i));
+                        core.free(raw, core.global_region());
+                        (i == 0 && value == 17) || (i == 1 && value == 23)
+                    }
+                }
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
+}

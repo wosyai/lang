@@ -177,6 +177,21 @@ impl RawByteAddress {
         }
     }
 
+    /// Recover the element index for an address proved to be aligned to
+    /// this precise aggregate's first byte. This is relative geometry, not
+    /// an inferred base address or a guessed division of symbolic bytes.
+    pub(super) fn relative_element(&self, base: &Self, path: &PathCondition, stride: u64) -> Option<Term> {
+        if stride == 0 { return None; }
+        let divisor = BigInt::from(stride);
+        if let Some(exact) = singleton(self.difference_bounds(base, path)) {
+            return (&exact % &divisor == BigInt::ZERO).then(|| Term::constant(exact / divisor));
+        }
+        let (difference, scale, bias) = self.difference_or_bounds(base, path).ok()?;
+        if scale != divisor || &bias % &divisor != BigInt::ZERO { return None; }
+        let origin = singleton(path.integers().bounds(&difference.right))?;
+        Some(difference.left.translate(bias / divisor - origin))
+    }
+
     pub(super) fn compare(&self, other: &Self, path: &PathCondition, relation: Relation) -> Option<Condition> {
         let (term, step, bias) = match self.difference_or_bounds(other, path) {
             Ok(exact) => exact,
