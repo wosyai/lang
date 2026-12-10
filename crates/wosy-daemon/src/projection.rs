@@ -18,16 +18,44 @@ pub struct CheckRecord {
     pub diagnostics: Vec<wosy_protocol::Diagnostic>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct BuildRecord {
+    pub outcome: wosy_protocol::Outcome,
+    pub diagnostics: Vec<wosy_protocol::Diagnostic>,
+    pub artifacts: Vec<ArtifactSelection>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ArtifactSelection {
+    pub key: wosy_protocol::Identity,
+    pub codegen: wosy_protocol::Identity,
+    pub partition: wosy_protocol::Identity,
+}
+
 pub struct ProjectionPublication {
     snapshot: Snapshot,
     nodes: Vec<Node>,
 }
 
 impl ProjectionPublication {
+    pub fn build(
+        snapshot: Snapshot, version: [u8; 32], comptime: NodeId, result: &BuildRecord,
+        evidence: impl IntoIterator<Item = NodeId>, nodes: Vec<Node>,
+    ) -> Result<Self, Error> {
+        Self::new(snapshot, Producer::Build { version }, comptime, result, evidence, nodes)
+    }
+
+    pub fn check(
+        snapshot: Snapshot, version: [u8; 32], comptime: NodeId, result: &CheckRecord,
+        evidence: impl IntoIterator<Item = NodeId>, nodes: Vec<Node>,
+    ) -> Result<Self, Error> {
+        Self::new(snapshot, Producer::Check { version }, comptime, result, evidence, nodes)
+    }
+
     /// Snapshot is selected by the daemon, not submitted from the wire.
     /// If unchanged, the sibling phase remains reachable but is not an
     /// input to this derivation. Different comptime results invalidate it.
-    pub fn new<T: Serialize>(
+    fn new<T: Serialize>(
         mut snapshot: Snapshot,
         producer: Producer,
         comptime: NodeId,

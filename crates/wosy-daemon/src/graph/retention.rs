@@ -1,6 +1,6 @@
 use super::{load, read_root, Error, GraphRead, GraphStore, SnapshotId};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path, PathBuf}, sync::{Mutex, atomic::{AtomicU64, Ordering}}};
+use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, io::{self, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, sync::{Mutex, atomic::{AtomicU64, Ordering}}};
 use surrealkv::{Durability, LSMIterator, Mode, Transaction};
 
 pub(super) const LEASE: u8 = 8;
@@ -11,6 +11,7 @@ const AUTHORITY: u8 = 12;
 pub struct BlobId(pub(super) [u8; 32]);
 
 impl BlobId {
+    pub fn wire(self) -> wosy_protocol::Identity { wosy_protocol::Identity(self.0) }
     pub(super) fn from_digest(bytes: [u8; 32]) -> Self { Self(bytes) }
 }
 
@@ -93,7 +94,7 @@ impl CasStore {
         Ok(Self { directory: path.to_path_buf(), owner: graph.instance, uploads: Mutex::new(BTreeMap::new()) })
     }
 
-    pub(super) fn check_owner(&self, graph: &GraphStore) -> Result<(), Error> {
+    pub(crate) fn check_owner(&self, graph: &GraphStore) -> Result<(), Error> {
         if self.owner == graph.instance { Ok(()) }
         else { Err(Error::Invalid("CAS is not owned by the selected compiler graph")) }
     }
@@ -138,6 +139,21 @@ impl CasStore {
     }
 
     pub fn verify_blob(&self, id: BlobId) -> io::Result<()> { self.verify(id, false) }
+
+    pub(crate) fn read_chunk(&self, id: BlobId, offset: u64, size: usize, expected: u64) -> io::Result<Vec<u8>> {
+        let path = self.path(id);
+        let info = fs::symlink_metadata(&path)?;
+        if !info.file_type().is_file() || info.len() != expected || offset > expected {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "partition blob length or offset mismatch"));
+        }
+        let mut file = File::open(path)?;
+        let count = (expected - offset).min(size as u64) as usize;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = vec![0; count];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
 
     pub(super) fn sweep(
         &self, max_deletions: usize, mut is_referenced: impl FnMut(BlobId) -> Result<bool, Error>,

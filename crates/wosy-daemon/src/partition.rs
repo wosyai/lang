@@ -1,0 +1,64 @@
+//! Large IR lives in the daemon CAS. A client can read only a partition
+//! directly selected by an artifact of its authorized Build snapshot.
+use crate::{
+    graph::{BlobId, CasStore, Edge, EdgeKind, Error, GraphStore, Node, NodeId, NodeKind, Retainer, RootKind},
+    projection::{BuildRecord, Producer},
+};
+use serde::{Deserialize, Serialize};
+use wosy_protocol::{Identity, Response};
+
+#[derive(Serialize, Deserialize)]
+pub struct Partition {
+    pub producer: [u8; 32],
+    pub total_bytes: u64,
+    pub blob: BlobId,
+}
+
+impl Partition {
+    pub fn graph_node(&self, observed_inputs: impl IntoIterator<Item = NodeId>) -> Result<Node, Error> {
+        let edges = observed_inputs.into_iter().enumerate().map(|(slot, to)| {
+            Ok(Edge { kind: EdgeKind::DerivedFrom,
+                slot: u32::try_from(slot).map_err(|_| Error::Invalid("partition input index exceeds format"))?, to })
+        }).collect::<Result<Vec<_>, Error>>()?;
+        Ok(Node::new(NodeKind::ArtifactPartition, serde_json::to_vec(self)?, edges)?.with_blobs(vec![self.blob]))
+    }
+}
+
+pub struct Selection {
+    pub root: Identity,
+    pub artifact: Identity,
+    pub partition: Identity,
+    pub offset: u64,
+    pub bytes: usize,
+}
+
+pub(crate) async fn read(
+    store: &GraphStore, cas: &CasStore, principal: Retainer, now: u64, selected: Selection,
+) -> Result<Response, Error> {
+    cas.check_owner(store)?;
+    let Some((_, read)) = store.read_authorized(selected.root, principal, now).await?
+        else { return Ok(Response::MissingBase); };
+    let Some(build) = read.component(RootKind::Build)? else { return Ok(Response::MissingBase); };
+    let (producer, build): (Producer, BuildRecord) = serde_json::from_slice(build.data())?;
+    if !matches!(producer, Producer::Build { .. })
+        || !build.artifacts.iter().any(|entry| entry.key == selected.artifact && entry.partition == selected.partition)
+    {
+        return Err(Error::Invalid("artifact partition is not selected by this Build"));
+    }
+    let node = read.selected_child(RootKind::Build, selected.partition)?
+        .ok_or(Error::Invalid("Build could not locate its retained partition"))?;
+    if node.kind() != NodeKind::ArtifactPartition || selected.bytes == 0 {
+        return Err(Error::Invalid("invalid partition selection"));
+    }
+    let partition: Partition = serde_json::from_slice(node.data())?;
+    if node.blobs() != [partition.blob] {
+        return Err(Error::Invalid("partition CAS address does not belong to its graph node"));
+    }
+    // Keep the graph read barrier live until the requested bytes are read.
+    let bytes = cas.read_chunk(partition.blob, selected.offset, selected.bytes, partition.total_bytes)?;
+    drop(read);
+    Ok(Response::PartitionChunk {
+        partition: selected.partition, digest: partition.blob.wire(),
+        offset: selected.offset, total_bytes: partition.total_bytes, bytes,
+    })
+}

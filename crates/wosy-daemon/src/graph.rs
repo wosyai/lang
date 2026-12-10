@@ -37,6 +37,11 @@ const BLOB_REF: u8 = 15;
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct NodeId([u8; 32]);
 
+impl NodeId {
+    pub fn wire(self) -> wosy_protocol::Identity { wosy_protocol::Identity(self.0) }
+}
+
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct RevisionEvent([u8; 32]);
 
@@ -185,6 +190,7 @@ impl Node {
     pub fn kind(&self) -> NodeKind { self.kind }
     pub fn data(&self) -> &[u8] { &self.data }
     pub fn edges(&self) -> &[Edge] { &self.edges }
+    pub fn blobs(&self) -> &[BlobId] { &self.blobs }
     pub fn id(&self) -> Result<NodeId, Error> { Ok(encoded(self)?.0) }
 }
 
@@ -386,6 +392,16 @@ impl GraphRead<'_> {
     fn children(&self, parent: &Node, kind: EdgeKind) -> Result<Vec<Node>, Error> {
         parent.edges().iter().filter(|edge| edge.kind == kind)
             .map(|edge| load(&self.tx, edge.to)).collect()
+    }
+
+    pub(crate) fn selected_child(
+        &self, role: RootKind, wire: wosy_protocol::Identity,
+    ) -> Result<Option<Node>, Error> {
+        let Some(parent) = self.component(role)? else { return Ok(None); };
+        let Some(edge) = parent.edges().iter().find(|edge|
+            edge.kind == EdgeKind::Contains && edge.to.wire() == wire)
+        else { return Ok(None); };
+        Ok(Some(load(&self.tx, edge.to)?))
     }
 
     /// Keep a producer result and its evidence in one read transaction of

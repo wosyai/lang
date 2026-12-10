@@ -120,6 +120,13 @@ pub enum Request {
         revision: WorkspaceRevision,
         lowered: Vec<CstDelta>,
     },
+    ReadPartition {
+        root: Identity,
+        artifact: Identity,
+        partition: Identity,
+        offset: u64,
+        maximum_bytes: u32,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -165,6 +172,13 @@ pub enum Response {
     Pins(Vec<(String, Identity)>),
     Failed { message: String },
     PreparationRejected { source_snapshot: Identity, lease: RootLease, diagnostics: Vec<Diagnostic> },
+    PartitionChunk {
+        partition: Identity,
+        digest: Identity,
+        offset: u64,
+        total_bytes: u64,
+        bytes: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

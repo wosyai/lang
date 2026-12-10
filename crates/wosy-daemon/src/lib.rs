@@ -26,3 +26,5 @@ pub mod projection;
 pub mod session;
 
 pub mod local;
+
+pub mod partition;
