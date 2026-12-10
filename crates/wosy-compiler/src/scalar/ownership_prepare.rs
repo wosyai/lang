@@ -607,6 +607,7 @@ pub(super) struct PreparedAccesses {
     pub(super) places: Vec<AccessOccurrence>,
     pub(super) calls: Vec<CallOccurrence>,
     pub(super) value_sources: Vec<ValueTransport>,
+    pub(super) scalar_results: Vec<usize>,
     pub(super) resource_intents: Vec<(SemanticFlowPoint, ResourceIntent)>,
     pub(super) region_releases: Vec<(SemanticFlowPoint, AllocatorSelection)>,
     pub(super) block_assignments: Vec<AssignmentOccurrence>,
@@ -801,6 +802,7 @@ pub(super) fn place_accesses(
     let mut places = Vec::new();
     let mut calls = Vec::new();
     let mut value_sources = Vec::new();
+    let mut scalar_results = Vec::new();
     let mut qualifiers = Vec::new();
     let mut constructed_structs = std::collections::BTreeSet::new();
     let mut expression_assignments = Vec::new();
@@ -815,6 +817,12 @@ pub(super) fn place_accesses(
         let node = SemanticNode::Expression(ordinal);
         if let Some(transport) = inspect_value_transport(session, root, ordinal, tag, &ty)? {
             value_sources.push(transport);
+        } else if matches!(ty, SemanticType::Primitive(_))
+            && !matches!(tag, SemanticOperation::InvokeName | SemanticOperation::InvokePlace)
+        {
+            // Non-place scalar results have no storage to transport.
+            // Calls already carry ordered result types in their receipt.
+            scalar_results.push(ordinal);
         }
         if tag == SemanticOperation::ConstructStruct {
             constructed_structs.insert(ordinal);
@@ -923,7 +931,7 @@ pub(super) fn place_accesses(
         // two values of this same nominal type need not share a region.
         region_releases.push((point, selection));
     }
-    Ok(PreparedAccesses {
+    Ok(PreparedAccesses { scalar_results,
         flow, places, calls, value_sources, resource_intents, region_releases, block_assignments, bindings,
         fallible_materializations: materializations, qualifiers, constructed_structs, expression_assignments, aggregate_inputs, closures,
     })

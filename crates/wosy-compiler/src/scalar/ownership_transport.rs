@@ -251,9 +251,11 @@ pub(super) fn move_candidates(
             // a closure descriptor. This does not extend to pointers
             // (even copyable references), which may carry a separate
             // allocation obligation along the return boundary.
-            if !matches!(typed_outputs.get(&transfer.producer).and_then(|rows| rows.get(transfer.projection)),
-                Some(super::SemanticType::Primitive(_)))
-            {
+            let prepared_scalar = transfer.projection == 0
+                && facts.scalar_results.binary_search(&transfer.producer).is_ok();
+            let call_scalar = matches!(typed_outputs.get(&transfer.producer).and_then(|rows| rows.get(transfer.projection)),
+                Some(super::SemanticType::Primitive(_)));
+            if !prepared_scalar && !call_scalar {
                 unresolved.push(index);
             }
             continue;

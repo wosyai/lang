@@ -58,7 +58,21 @@ impl<'a> FrameStorageInputs<'a> {
                     || row.intent == AccessIntent::Write
                         && !matches!(row.place.ty, SemanticType::Primitive(_))
                         && !matches!(row.place.root, PlaceRoot::Storage(SemanticStorageFact::Local(_)))))
-            || !observed.unresolved_transfers.is_empty()
+            || !observed.unresolved_transfers.is_empty() && {
+                // Only actual checked-address issuance into a local
+                // binding is accounted for by the loan family instead
+                // of an unresolved ownership transfer. Call/return or
+                // unknown origins are still not a placement proof.
+                let borrows = facts.sites.iter().filter_map(|site| match facts.point_anchors[site.creation.0] {
+                    SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) => Some(ordinal),
+                    _ => None,
+                }).collect::<std::collections::HashSet<_>>();
+                observed.unresolved_transfers.iter().any(|&index| {
+                    let transfer = &facts.transfers[index];
+                    !(transfer.projection == 0 && borrows.contains(&transfer.producer)
+                        && matches!(&transfer.target, TransferTarget::Binding(SemanticStorageFact::Local(_))))
+                })
+            }
             || facts.transfers.iter().any(|row| reachable[row.commit.0] && matches!(&row.target,
                 TransferTarget::Binding(storage) if !matches!(storage, SemanticStorageFact::Local(_))));
         Self { facts, reborrows: ReborrowIndex::new(&observed.reborrow_grants),
