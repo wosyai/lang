@@ -4984,55 +4984,65 @@ fn a_backed_allocator_uses_its_actual_typed_record_and_byte_version() {
 
 #[test]
 fn free_all_retires_the_live_region_even_when_its_callback_does_not_release_raw_bytes() {
-    let source = SourceIdentity::new("project".into(), "fixture".into(), "region-retirement-receipts.w".into(), "r1".into());
-    let parsed = parse_source(source.clone(), r#"%%start
-        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
-        unit() marker = fn {};
-        bool() trial = fn {
-            Allocator heap = {
-                .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
-                .free_all = fn {};
+    for field_member in [false, true] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "region-retirement-receipts.w".into(), "r1".into());
+        let text = r#"%%start
+            struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+            unit() marker = fn {};
+            bool() trial = fn {
+                Allocator heap = {
+                    .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+                    .free_all = fn {};
+                };
+                $heap u8[] bytes =? [4, 19];
+                bool result = if (&bytes == null) { true } else { bytes[1] == 19 };
+                marker();
+                core.free_all(heap);
+                marker();
+                result
             };
-            $heap u8[] bytes =? [4, 19];
-            bool result = if (&bytes == null) { true } else { bytes[1] == 19 };
-            marker();
-            core.free_all(heap);
-            marker();
-            result
-        };
-    %%end"#.into(), &[]);
-    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-    let prepared = prepare_scalar_project(
-        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
-        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
-    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
-        module: (&source).into(), name: "trial".into(),
-    }).result else { panic!("typed allocator fixture"); };
-    let mut evaluator = PreparedExecution::new(&prepared);
-    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
-        else { panic!("real trial"); };
-    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
-    assert_eq!(run.returns.len(), 2);
-    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
-        [Value::Bool(known)] if row.path.fact(known) == ConditionFact::AlwaysTrue)));
-    let markers = run.calls.iter().filter(|call| call.activation.target.nominal().is_some_and(|target|
-        target.template.function.name == "marker")).collect::<Vec<_>>();
-    let first_ordinal = markers.iter().map(|call| call.site.source_ordinal()).min().unwrap();
-    let before = markers.iter().copied().filter(|call| call.site.source_ordinal() == first_ordinal).collect::<Vec<_>>();
-    let after = markers.iter().copied().filter(|call| call.site.source_ordinal() != first_ordinal).collect::<Vec<_>>();
-    assert_eq!((before.len(), after.len()), (2, 2));
-    let mut retired = 0;
-    for after in after {
-        let after = after.activation.entry_memory();
-        let mut matching = before.iter().map(|call| call.activation.entry_memory())
-            .filter(|before| after.changes_since(before).is_some());
-        let before = matching.next().expect("same actual caller memory lineage");
-        assert!(matching.next().is_none());
-        assert_eq!(after.changes_since(before).unwrap().count(), 0, "do not fabricate a raw free");
-        retired += usize::from(!after.preserves_entry_cells(before));
+        %%end"#;
+        let text = if field_member {
+            text.replace("unit() marker = fn {};", "struct Packet { u8[] body; } unit() marker = fn {};")
+                .replace("$heap u8[] bytes =? [4, 19];", "Packet item = {$heap .body = [4, 19];};")
+                .replace("if (&bytes == null) { true } else { bytes[1] == 19 }", "item.body[1] == 19")
+        } else { text.to_owned() };
+        let parsed = parse_source(source.clone(), text, &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: "trial".into(),
+        }).result else { panic!("typed allocator fixture"); };
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("real trial"); };
+        assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        let returns = if field_member { 1 } else { 2 };
+        assert_eq!(run.returns.len(), returns);
+        assert_eq!(run.terminal_paths.len(), usize::from(field_member));
+        assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+            [Value::Bool(known)] if row.path.fact(known) == ConditionFact::AlwaysTrue)));
+        let markers = run.calls.iter().filter(|call| call.activation.target.nominal().is_some_and(|target|
+            target.template.function.name == "marker")).collect::<Vec<_>>();
+        let first_ordinal = markers.iter().map(|call| call.site.source_ordinal()).min().unwrap();
+        let before = markers.iter().copied().filter(|call| call.site.source_ordinal() == first_ordinal).collect::<Vec<_>>();
+        let after = markers.iter().copied().filter(|call| call.site.source_ordinal() != first_ordinal).collect::<Vec<_>>();
+        assert_eq!((before.len(), after.len()), (returns, returns));
+        let mut retired = 0;
+        for after in after {
+            let after = after.activation.entry_memory();
+            let mut matching = before.iter().map(|call| call.activation.entry_memory())
+                .filter(|before| after.changes_since(before).is_some());
+            let before = matching.next().expect("same actual caller memory lineage");
+            assert!(matching.next().is_none());
+            assert_eq!(after.changes_since(before).unwrap().count(), 0, "do not fabricate a raw free");
+            retired += usize::from(!after.preserves_entry_cells(before));
+        }
+        assert_eq!(retired, 1, "only the branch with a real successful region member lost typed authority");
     }
-    assert_eq!(retired, 1, "only the branch with a real successful region member lost typed authority");
 }
 
 #[test]
