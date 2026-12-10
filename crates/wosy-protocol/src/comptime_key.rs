@@ -152,6 +152,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn watch_batch_requires_each_reached_declaration_and_same_draft() {
+        let owner = Identity([3; 32]);
+        let local = |identifier: &str| ComptimeDeclaration { package: owner, dependency_binding: None, identifier: identifier.into() };
+        let left = local("first");
+        let right = local("second");
+        let exactly = |declaration: ComptimeDeclaration| WatchReport {
+            declaration, observed_rules: Identity([8; 32]), owner_files: BTreeMap::new(), consumer_files: BTreeMap::new(),
+        };
+        let challenge = WatchChallenge { preparation: Identity([9; 32]), declarations: vec![left.clone(), right.clone()] };
+        let mut batch = WatchBatch { preparation: challenge.preparation, reports: vec![exactly(left.clone()), exactly(right)] };
+        assert!(challenge.admits(&batch).is_ok(), "empty file sets are valid observations");
+        batch.reports.swap(0, 1);
+        assert!(challenge.admits(&batch).is_err());
+        batch.reports.swap(0, 1);
+        batch.preparation = Identity([7; 32]);
+        assert!(challenge.admits(&batch).is_err());
+        batch.preparation = challenge.preparation;
+        batch.reports.pop();
+        assert!(challenge.admits(&batch).is_err(), "missing report differs from an empty set");
+        let noncanonical = WatchChallenge { preparation: challenge.preparation, declarations: vec![left.clone(), left] };
+        assert!(noncanonical.validate().is_err());
+    }
+
+    #[test]
     fn watches_bind_owning_package_consumer_and_content_without_graph_addresses() {
         let declaration = ComptimeDeclaration { package: Identity([3; 32]), dependency_binding: Some("dep".into()),
             identifier: "schema".into() };
