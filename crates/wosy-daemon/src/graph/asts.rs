@@ -77,3 +77,31 @@ impl GraphRead<'_> {
         Ok(Some((file, source, Some(node))))
     }
 }
+
+
+#[cfg(feature = "compiler-kernel")]
+impl super::GraphStore {
+    /// A selected Prepare may lazily load compiler inputs, one node at a time.
+    /// Never expose this lookup by arbitrary node id on the wire.
+    pub(crate) fn with_selected_asts<T>(
+        &self, snapshot: super::SnapshotId,
+        read: impl FnOnce(&Node, &mut dyn FnMut(usize) -> Result<Node, Error>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let tx = self.tree.begin_with_mode(surrealkv::Mode::ReadOnly)?;
+        let root = super::read_root(&tx, snapshot)?.ok_or(Error::Missing(snapshot.0))?;
+        let selected: super::Snapshot = serde_json::from_slice(root.data())?;
+        let prepare = selected.roots.get(&super::RootKind::Preparation)
+            .ok_or(Error::Invalid("selected snapshot contains no Prepare"))?;
+        let root = load(&tx, *prepare)?;
+        if root.kind() != NodeKind::Lowered { return Err(Error::Invalid("selected Prepare has wrong node kind")); }
+        let contains: Vec<_> = root.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).copied().collect();
+        let mut next = |slot: usize| {
+            let edge = contains.get(slot).filter(|edge| edge.slot as usize == slot)
+                .ok_or(Error::Invalid("retained Prepare is missing an AST input"))?;
+            let node = load(&tx, edge.to)?;
+            if node.kind() != NodeKind::Ast { return Err(Error::Invalid("Prepare input is not canonical AST")); }
+            Ok(node)
+        };
+        read(&root, &mut next)
+    }
+}

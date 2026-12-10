@@ -35,12 +35,12 @@ pub trait CompilerProducers {
 
     fn route(&mut self, accepted: &mut SourceCatalog<'_, '_>) -> Result<ResolvedRouting, RoutingError>;
 
-    fn select_comptime(&mut self, prepared: &PreparedRevision) -> Result<SelectedComptime, Error>;
+    fn select_comptime(&mut self, store: &GraphStore, prepared: &PreparedRevision) -> Result<SelectedComptime, Error>;
 
     /// Validate the compiler's concrete type and canonical value encoding
     /// before any evaluator output becomes an immutable compiler input.
     fn validate_comptime(
-        &mut self, prepared: &PreparedRevision, requested: &ExpectedInvocation, value: &ComptimeValue,
+        &mut self, store: &GraphStore, prepared: &PreparedRevision, requested: &ExpectedInvocation, value: &ComptimeValue,
     ) -> Result<(), Error>;
 
     /// The selected engine supplies its real build/proof schema version.
@@ -180,7 +180,7 @@ impl<P: CompilerProducers> Session<P> {
                         Ok(Response::PreparationRejected { source_snapshot: source_snapshot.wire(), lease: source_lease, diagnostics })
                     }
                     Ok(PreparationResponse::Prepared(prepared)) => {
-                        let SelectedComptime { expected, missing } = self.producers.select_comptime(&prepared)?;
+                        let SelectedComptime { expected, missing } = self.producers.select_comptime(&self.store, &prepared)?;
                         validate_selection(&expected, &missing)?;
                         let preparation = prepared.snapshot.wire();
                         self.pending = Some(Pending { prepared, invocations: expected, projection });
@@ -208,7 +208,7 @@ impl<P: CompilerProducers> Session<P> {
                     authorized.selected_snapshot()?
                 };
                 let (root, mut nodes) = accept_results(preparation, pending.invocations, comptime,
-                    |requested, value| self.producers.validate_comptime(&pending.prepared, requested, value))?;
+                    |requested, value| self.producers.validate_comptime(&self.store, &pending.prepared, requested, value))?;
                 let root_id = root.id()?;
                 nodes.push(root);
                 let ready = admit_projection(

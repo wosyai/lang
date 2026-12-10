@@ -206,6 +206,7 @@ fn reusable_value<T: PersistedCompilerValue>(
 /// producer owns the path and context; the transport cannot select query
 /// results or dictate that a stale result has been verified.
 pub fn reuse_at<T: PersistedCompilerValue>(
+    store: &crate::graph::GraphStore,
     prior: &crate::graph::GraphRead<'_>,
     role: crate::graph::RootKind,
     path: &[(EdgeKind, u32)],
@@ -216,7 +217,7 @@ pub fn reuse_at<T: PersistedCompilerValue>(
     locate: impl FnMut(&SemanticQuery) -> Option<SemanticOccurrenceId>,
 ) -> Result<Option<T>, Error> {
     let Some((candidate, receipts)) = prior.selected_evidence(role, path)? else { return Ok(None); };
-    let typed = prepared.typed().map_err(|_| Error::Invalid("current Prepare cannot validate prior receipts"))?;
+    let typed = prepared.typed(store).map_err(|_| Error::Invalid("current Prepare cannot validate prior receipts"))?;
     reusable_value(&candidate, &receipts, producer, subject, prepared.occurrence_context,
         context, typed, locate)
 }

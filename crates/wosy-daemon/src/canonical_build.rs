@@ -130,7 +130,7 @@ pub async fn complete(
     {
         return Err(Error::Invalid("Build inputs refer to a different compiler Prepare"));
     }
-    let typed = prepared.typed().map_err(|_| Error::Invalid("retained Prepare could not be reconstructed"))?;
+    let typed = prepared.typed(store).map_err(|_| Error::Invalid("retained Prepare could not be reconstructed"))?;
     let validation = analyze_scalar_build(typed);
     let diagnostics: Vec<_> = validation.diagnostics().iter().cloned().map(compiler_diagnostic).collect();
     let outcome = if diagnostics.is_empty() { Outcome::Accepted } else { Outcome::Rejected };
