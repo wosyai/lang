@@ -1412,6 +1412,12 @@ fn active_activation(state: &Arrival) -> Option<&ActivationId> {
     })
 }
 
+fn terminal_observation_is_open(state: &Arrival, purpose: EvalPurpose) -> bool {
+    state.frames.iter().any(|frame| !frame.contracts.is_empty())
+        || (!purpose.erases_analysis_contracts() && state.frames.iter().any(|frame|
+            matches!(frame.returns_to, Some(Resume::CheckedAccess { .. })) && !frame.access_requirement_satisfied))
+}
+
 #[derive(Clone)]
 struct ImplicitCall {
     site: ObservedCallSite,
@@ -2749,6 +2755,19 @@ impl PreparedExecution<'_> {
                 }
                 let graph = Arc::clone(&frame.graph);
                 let root = graph.root();
+                if point == Point::Terminal {
+                    // The same scheduler accounts for an authored terminal
+                    // control edge and a direct core.system_panic. A terminal
+                    // path is not a result of a hypothetical argument or a
+                    // replacement for a selected std requirement.
+                    if terminal_observation_is_open(&state, purpose) {
+                        result.pending.push(PendingExecution { root: root.clone(), point,
+                            path: state.path, trace: state.trace });
+                    } else {
+                        result.terminal_paths.push((state.path, state.trace));
+                    }
+                    break 'step;
+                }
                 if let Point::PreviousValues(site) = point {
                     let assignment = match site {
                         SemanticAssignmentSite::Expression { occurrence } =>
@@ -4262,10 +4281,7 @@ impl PreparedExecution<'_> {
                                     break 'step;
                                 }
                                 if operation == CoreOperationId::SystemPanic && args.is_empty() {
-                                    let unclassified_access = !purpose.erases_analysis_contracts() && state.frames.iter().any(|frame|
-                                        matches!(frame.returns_to, Some(Resume::CheckedAccess { .. }))
-                                            && !frame.access_requirement_satisfied);
-                                    if in_analysis_argument || unclassified_access {
+                                    if terminal_observation_is_open(&state, purpose) {
                                         result.pending.push(PendingExecution { root: root.clone(), point,
                                             path: state.path, trace: state.trace });
                                     } else {
