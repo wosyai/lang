@@ -191,7 +191,7 @@ pub struct ComptimeInputs {
     pub matching_files: BTreeMap<String, NodeId>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ComptimeKey([u8; 32]);
 
 impl ComptimeKey {
@@ -293,7 +293,8 @@ fn result_root(results: impl IntoIterator<Item = (Invocation, ComptimeKey, Node)
 /// Immutable accepted values are loaded from the projection's authorized
 /// graph transaction, never from a caller-provided or previous pending root.
 pub struct AcceptedComptime {
-    values: BTreeMap<Invocation, (ComptimeInputs, ComptimeValue)>,
+    bindings: BTreeMap<Invocation, ComptimeKey>,
+    values: BTreeMap<ComptimeKey, (NodeId, ComptimeInputs, ComptimeValue)>,
 }
 
 impl AcceptedComptime {
@@ -303,7 +304,8 @@ impl AcceptedComptime {
         if !root.data().is_empty() {
             return Err(Error::Invalid("projection did not select a comptime result root"));
         }
-        let mut values = BTreeMap::new();
+        let mut values = BTreeMap::<ComptimeKey, (NodeId, ComptimeInputs, ComptimeValue)>::new();
+        let mut bindings = BTreeMap::new();
         if root.edges().iter().any(|edge| edge.kind != EdgeKind::Contains) {
             return Err(Error::Invalid("compile-time result root contains the wrong relation"));
         }
@@ -312,6 +314,20 @@ impl AcceptedComptime {
                 return Err(Error::Invalid("invalid comptime invocation binding"));
             }
             let (invocation, key): (Invocation, ComptimeKey) = serde_json::from_slice(binding.data())?;
+            let [value_edge] = binding.edges() else {
+                return Err(Error::Invalid("comptime binding does not have one value edge"));
+            };
+            if value_edge.kind != EdgeKind::Uses || value_edge.slot != 0
+                || bindings.insert(invocation, key).is_some()
+            {
+                return Err(Error::Invalid("invalid comptime invocation value edge"));
+            }
+            if let Some((id, inputs, _)) = values.get(&key) {
+                if *id != value_edge.to || inputs.specialize != invocation.1 {
+                    return Err(Error::Invalid("comptime invocation changed the value of an existing key"));
+                }
+                continue;
+            }
             let Some(value_node) = graph.selected_relation_async(&binding, EdgeKind::Uses, 0).await? else {
                 return Err(Error::Invalid("comptime invocation did not select an evaluator value"));
             };
@@ -320,19 +336,20 @@ impl AcceptedComptime {
             }
             let (inputs, output): (ComptimeInputs, ComptimeValue) = serde_json::from_slice(value_node.data())?;
             if inputs.specialize != invocation.1 || inputs.key()? != key || output.evaluated_key != key
-                || output.verify(&inputs)?.id()? != value_node.id()?
-                || values.insert(invocation, (inputs, output)).is_some()
+                || output.verify(&inputs)?.id()? != value_edge.to
             {
                 return Err(Error::Invalid("comptime invocation disagrees with its verified evaluator inputs"));
             }
+            values.insert(key, (value_edge.to, inputs, output));
         }
-        Ok(Self { values })
+        Ok(Self { bindings, values })
     }
 
     pub fn get(
         &self, fragment: wosy_protocol::Identity, specialize: wosy_protocol::Identity, expected: &ComptimeInputs,
     ) -> Option<&ComptimeValue> {
-        let (inputs, value) = self.values.get(&(fragment.0, specialize.0))?;
+        let key = self.bindings.get(&(fragment.0, specialize.0))?;
+        let (_, inputs, value) = self.values.get(key)?;
         (inputs == expected).then_some(value)
     }
 }
