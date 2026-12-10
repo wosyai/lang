@@ -151,6 +151,7 @@ pub fn watch_evidence(
     rules: &wosy_project::comptime_watch::WatchRules,
     observed: &wosy_project::comptime_watch::WatchObservation,
 ) -> Result<WatchEvidence, Error> {
+    rules.validate_observation(observed)?;
     let authored = anchor.authored();
     let declaration = wosy_protocol::ComptimeDeclaration { package: authored.package,
         identifier: authored.identifier.clone(), dependency_binding: binding.map(str::to_owned) };
@@ -639,6 +640,9 @@ mod tests {
         assert_ne!(first.files["owner/table.bin"], first.files["consumer/table.bin"]);
         observed.owner.insert("table.bin".into(), [5; 32]);
         let second = watch_evidence(&fragment, Identity([2; 32]), Some("dep"), &rules, &observed).unwrap();
+        observed.consumer.insert("unselected.bin".into(), [5; 32]);
+        assert!(watch_evidence(&fragment, Identity([2; 32]), Some("dep"), &rules, &observed).is_err());
+        observed.consumer.remove("unselected.bin");
         assert_eq!(first.rules, second.rules);
         assert_eq!(first.files["consumer/table.bin"], second.files["consumer/table.bin"]);
         assert_ne!(first.files["owner/table.bin"], second.files["owner/table.bin"]);

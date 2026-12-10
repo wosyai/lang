@@ -29,6 +29,30 @@ impl WatchRules {
         Ok(Self { owner: local, consumer: additional })
     }
 
+    /// Validate the client's selected claims using the same matching
+    /// machine, without reopening or reading any watched file in the daemon.
+    /// The reporting client owns completeness; this verifies admissibility.
+    pub fn validate_observation(&self, observed: &WatchObservation) -> io::Result<()> {
+        for (globs, files) in [(&self.owner, &observed.owner), (&self.consumer, &observed.consumer)] {
+            let patterns = compile_patterns(globs)?;
+            let initial = initial_states(&patterns);
+            for path in files.keys() {
+                let mut states = initial.clone();
+                for segment in path.split('/') {
+                    if matches!(segment, "" | "." | "..") || segment.contains('\\') {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "watch report contains a noncanonical path"));
+                    }
+                    states = advance(&patterns, &states, segment);
+                }
+                if !accepts(&patterns, &states) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        "watch report contains a path outside its selected rules"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn observe(&self, owner_root: &Path, consumer_root: &Path) -> io::Result<WatchObservation> {
         Ok(WatchObservation {
             owner: observe(owner_root, &self.owner)?,
@@ -160,6 +184,35 @@ fn add_state(selected: &mut BTreeSet<State>, patterns: &[Vec<PathPart>], label: 
     }
 }
 
+fn compile_patterns(globs: &[String]) -> io::Result<Vec<Vec<PathPart>>> {
+    globs.iter().map(|glob|
+        compile_glob(glob).map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
+    ).collect()
+}
+
+fn initial_states(patterns: &[Vec<PathPart>]) -> BTreeSet<State> {
+    let mut states = BTreeSet::new();
+    for label in 0..patterns.len() { add_state(&mut states, patterns, label, 0); }
+    states
+}
+
+fn advance(patterns: &[Vec<PathPart>], states: &BTreeSet<State>, name: &str) -> BTreeSet<State> {
+    let mut next = BTreeSet::new();
+    for &(label, part) in states {
+        match patterns[label].get(part) {
+            Some(PathPart::Recursive) => add_state(&mut next, patterns, label, part),
+            Some(PathPart::Segment(tokens)) if matches_segment(tokens, name) =>
+                add_state(&mut next, patterns, label, part + 1),
+            _ => {}
+        }
+    }
+    next
+}
+
+fn accepts(patterns: &[Vec<PathPart>], states: &BTreeSet<State>) -> bool {
+    states.iter().any(|&(label, part)| part == patterns[label].len())
+}
+
 struct Directory {
     entries: ReadDir,
     relative: String,
@@ -169,27 +222,16 @@ struct Directory {
 fn observe(root: &Path, globs: &[String]) -> io::Result<BTreeMap<String, [u8; 32]>> {
     let mut files = BTreeMap::new();
     if globs.is_empty() { return Ok(files); }
-    let patterns: Vec<_> = globs.iter().map(|value|
-        compile_glob(value).map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message)))
-        .collect::<Result<_, _>>()?;
+    let patterns = compile_patterns(globs)?;
     let root = root.canonicalize()?;
-    let mut states = BTreeSet::new();
-    for label in 0..patterns.len() { add_state(&mut states, &patterns, label, 0); }
+    let states = initial_states(&patterns);
     let mut stack = vec![Directory { entries: fs::read_dir(&root)?, relative: String::new(), states }];
     while let Some(directory) = stack.last_mut() {
         let Some(entry) = directory.entries.next() else { stack.pop(); continue; };
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue; };
-        let mut advanced = BTreeSet::new();
-        for &(label, part) in &directory.states {
-            match patterns[label].get(part) {
-                Some(PathPart::Recursive) => add_state(&mut advanced, &patterns, label, part),
-                Some(PathPart::Segment(tokens)) if matches_segment(tokens, name) =>
-                    add_state(&mut advanced, &patterns, label, part + 1),
-                _ => {}
-            }
-        }
+        let advanced = advance(&patterns, &directory.states, name);
         if advanced.is_empty() { continue; }
         let path = entry.path();
         let relative = if directory.relative.is_empty() { name.to_owned() }
@@ -197,7 +239,7 @@ fn observe(root: &Path, globs: &[String]) -> io::Result<BTreeMap<String, [u8; 32
         let kind = entry.file_type()?;
         if kind.is_dir() && advanced.iter().any(|&(label, part)| part < patterns[label].len()) {
             stack.push(Directory { entries: fs::read_dir(path)?, relative, states: advanced });
-        } else if advanced.iter().any(|&(label, part)| part == patterns[label].len()) {
+        } else if accepts(&patterns, &advanced) {
             if kind.is_file() {
                 files.insert(relative, digest(path)?);
             } else if kind.is_symlink() {
