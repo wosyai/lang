@@ -81,6 +81,17 @@ impl ArrayCells {
             && self.initial.same_origin(&other.initial) && self.history.same_snapshot(&other.history)
     }
 
+    pub(super) fn generated_baseline(&self) -> Option<&ArrayInitial> {
+        matches!(self.initial, ArrayInitial::Index | ArrayInitial::Constant(_)).then_some(&self.initial)
+    }
+
+    /// Newest first. Only callers that retain the original coordinate and
+    /// its bounds may reinterpret these as published array contents.
+    pub(super) fn writes(&self) -> impl Iterator<Item = (&ArrayIndex, &Value)> {
+        std::iter::successors(self.history.0.as_deref(), |node| node.before.as_deref())
+            .map(|node| (&node.index, &node.value))
+    }
+
     /// The caller establishes the range on the same prepared extent before
     /// recording a write. ArrayCells does not define an unchecked policy.
     pub fn written(&self, index: impl Into<ArrayIndex>, value: Value) -> Self {

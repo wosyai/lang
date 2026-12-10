@@ -207,6 +207,19 @@ fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
                 core.array_len(&generated) == count && generated[at] == at
             } else { true }
         };
+        unit(u64) report_array = fn(count) {
+            u64[] sequence = [factory; count];
+            if (count > 3) {
+                sequence[3] = 19;
+                core.require(false, {.stdout = ""; .stderr = ""; .code = 1;
+                    .files = [{.path = "array.json"; .state = {.selected = sequence;};}];});
+            };
+        };
+        unit(u64) report_empty = fn(count) {
+            u64[] sequence = [factory; count];
+            core.require(false, {.stdout = ""; .stderr = ""; .code = 1;
+                .files = [{.path = "empty.json"; .state = {.selected = sequence;};}];});
+        };
         unit(u64) report = fn(count) {
             u64[] generated = [factory; count];
             core.require(count == 0, {.stdout = ""; .stderr = ""; .code = 1;
@@ -259,6 +272,38 @@ fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
         else { panic!("one selected structural call count"); };
     let AuthoredFileContent::State(state) = &witness.files[0].content else { panic!("typed witness"); };
     assert_eq!(state["value"]["selected_count"]["value"], 1);
+
+    let body = SemanticBodyId { module: (&source).into(), name: "report_array".into() };
+    let SemanticLookup::Found(array_reporter) = prepared.semantic_ordinary_body(&body).result
+        else { panic!("typed generated-array reporter"); };
+    let huge = 1_000_000_000_000_000_u64;
+    let main = execution.partition_callable_with_inputs(&array_reporter.template_id().unwrap().clone().into(),
+        PathCondition::default(), Arc::from([RegionInput::Ready(Value::Integer(Term::constant(huge)))]), &mut FactoryGate);
+    let roots = CheckRoots { main, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
+    let Some(ClosedContracts::FirstViolation(witness)) = execution.finish_closed_contracts(&roots).unwrap()
+        else { panic!("the author explicitly selected the generated array"); };
+    let AuthoredFileContent::State(state) = &witness.files[0].content else { panic!("typed array value"); };
+    let selected = &state["value"]["selected"]["value"];
+    assert_eq!(selected["kind"], "generated_array");
+    assert_eq!(selected["length"], huge);
+    assert_eq!(selected["elements"]["kind"], "index");
+    assert_eq!(selected["overrides"][0]["index"], 3);
+    assert_eq!(selected["overrides"][0]["value"]["value"], 19);
+    assert!(selected.to_string().len() < 1024, "preserve the exact shape without allocating all elements");
+
+    let body = SemanticBodyId { module: (&source).into(), name: "report_empty".into() };
+    let SemanticLookup::Found(empty) = prepared.semantic_ordinary_body(&body).result
+        else { panic!("typed empty reporter"); };
+    let main = execution.partition_callable_with_inputs(&empty.template_id().unwrap().clone().into(),
+        PathCondition::default(), Arc::from([RegionInput::Ready(Value::Integer(Term::constant(0)))]), &mut FactoryGate);
+    let roots = CheckRoots { main, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
+    let Some(ClosedContracts::FirstViolation(witness)) = execution.finish_closed_contracts(&roots).unwrap()
+        else { panic!("actual empty selected array"); };
+    let AuthoredFileContent::State(state) = &witness.files[0].content else { panic!("typed empty array"); };
+    assert!(state["value"]["selected"]["value"].as_array().is_some_and(Vec::is_empty),
+        "an empty output cannot disclose the unexecuted generator");
+
+
 }
 
 #[test]

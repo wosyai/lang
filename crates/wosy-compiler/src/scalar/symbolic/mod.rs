@@ -83,7 +83,7 @@ mod trace;
 pub use trace::{PathTrace, TraceStep};
 
 mod selected_state;
-pub use selected_state::{ConcreteCompileLiteral, ConcreteCompileValue, IntegerInterval, IntegerProgression, SelectedState, SelectedValue, SelectedVariant};
+pub use selected_state::{ConcreteCompileLiteral, ConcreteCompileValue, GeneratedArrayBasis, IntegerInterval, IntegerProgression, SelectedGeneratedArray, SelectedState, SelectedValue, SelectedVariant};
 
 mod check_roots;
 pub use check_roots::{AdditionalBindingRoot, AdditionalRoot, CheckFailure, CheckRoots, CheckRun, CheckVerdict, ClosedContracts, RootContext, RootCoverage};

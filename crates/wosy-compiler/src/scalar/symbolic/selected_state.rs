@@ -53,9 +53,27 @@ pub enum SelectedValue {
     Array(Vec<SelectedState>),
     /// Distinct, actually initialized runtime array extents.
     ArrayAlternatives(Vec<Vec<SelectedState>>),
+    /// Distinct observed array value forms (e.g. literal and generated).
+    ArrayChoices(Vec<SelectedValue>),
+    /// A complete, mechanically certified generated array and exact
+    /// later lane overrides. This is the selected value, not a trace.
+    GeneratedArray(Vec<SelectedGeneratedArray>),
     /// An address is not a runtime integer or a diagnostic payload. Retain
     /// the established null alternatives without publishing cell identities.
     Pointer { null: bool, address: bool },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedGeneratedArray {
+    pub length: BigInt,
+    pub basis: GeneratedArrayBasis,
+    pub overrides: Vec<(BigInt, SelectedState)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GeneratedArrayBasis {
+    Constant(Box<SelectedState>),
+    Index,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -215,6 +233,17 @@ impl PreparedExecution<'_> {
                     SemanticType::Array { length, .. } => Some(usize::try_from(*length).ok()?),
                     _ => None,
                 };
+                if values.iter().any(|(_, value)| matches!(value, Value::SparseArray(_))) {
+                    if values.iter().all(|(_, value)| matches!(value, Value::SparseArray(_))) {
+                        return self.select_generated_arrays(ty, element, expected_length, values);
+                    }
+                    let (generated, dense): (Vec<_>, Vec<_>) = values.iter().cloned()
+                        .partition(|(_, value)| matches!(value, Value::SparseArray(_)));
+                    let generated = self.select_generated_arrays(ty, element, expected_length, &generated)?.value;
+                    let dense = self.select_state(ty, &dense)?.value;
+                    let value = if generated == dense { dense } else { SelectedValue::ArrayChoices(vec![dense, generated]) };
+                    return Some(SelectedState { ty: ty.clone(), value });
+                }
                 let mut shapes = BTreeMap::<usize, Vec<_>>::new();
                 for (path, value) in values {
                     let Value::Array(array) = value else { return None; };
@@ -244,6 +273,57 @@ impl PreparedExecution<'_> {
         };
         Some(SelectedState { ty: ty.clone(), value: known })
     }
+    fn select_generated_arrays(
+        &mut self,
+        ty: &SemanticType,
+        element: &SemanticType,
+        expected_length: Option<usize>,
+        values: &[(PathCondition, Value)],
+    ) -> Option<SelectedState> {
+        use super::cells::ArrayInitial;
+        let singleton = |bounds: super::IntegerBounds| {
+            let low = bounds.low?;
+            (bounds.high.as_ref() == Some(&low)).then_some(low)
+        };
+        let mut alternatives = Vec::new();
+        let mut empty = false;
+        for (path, value) in values {
+            let Value::SparseArray(array) = value else { return None; };
+            if &array.cells.element != element { return None; }
+            let length = singleton(array.extent.bounds(path))?;
+            if length < BigInt::ZERO || expected_length.is_some_and(|fixed| length != fixed.into()) {
+                return None;
+            }
+            if length == BigInt::ZERO {
+                empty = true;
+                continue;
+            }
+            let basis = match array.cells.generated_baseline()? {
+                ArrayInitial::Constant(value) => GeneratedArrayBasis::Constant(Box::new(
+                    self.select_state(element, &[(path.clone(), value.as_ref().clone())])?,
+                )),
+                ArrayInitial::Index if element == &SemanticType::Primitive(SemanticPrimitive::U64) =>
+                    GeneratedArrayBasis::Index,
+                _ => return None,
+            };
+            let mut overrides = BTreeMap::new();
+            for (index, value) in array.cells.writes() {
+                let index = singleton(index.bounds(path))?;
+                if index < BigInt::ZERO || index >= length { return None; }
+                if !overrides.contains_key(&index) {
+                    let selected = self.select_state(element, &[(path.clone(), value.clone())])?;
+                    overrides.insert(index, selected);
+                }
+            }
+            let selected = SelectedGeneratedArray { length, basis, overrides: overrides.into_iter().collect() };
+            if !alternatives.contains(&selected) { alternatives.push(selected); }
+        }
+        let value = if empty && alternatives.is_empty() { SelectedValue::Array(vec![]) }
+            else if empty { SelectedValue::ArrayChoices(vec![SelectedValue::Array(vec![]), SelectedValue::GeneratedArray(alternatives)]) }
+            else { SelectedValue::GeneratedArray(alternatives) };
+        Some(SelectedState { ty: ty.clone(), value })
+    }
+
 }
 
 /// A lossless concrete compile-time observation, not a runtime identity or
@@ -316,7 +396,7 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
             Some((name, selected_concrete(field)?))).collect::<Option<_>>()?),
         SelectedValue::Array(elements) if matches!(&ty, SemanticType::Array { .. }) =>
             Literal::Array(elements.into_iter().map(selected_concrete).collect::<Option<_>>()?),
-        SelectedValue::Array(_) | SelectedValue::ArrayAlternatives(_) => return None,
+        SelectedValue::Array(_) | SelectedValue::ArrayAlternatives(_) | SelectedValue::GeneratedArray(_) | SelectedValue::ArrayChoices(_) => return None,
         SelectedValue::Enumeration(variants) => {
             let row = only(variants)?;
             Literal::Variant { name: row.name, payload: row.payload.into_iter().map(selected_concrete).collect::<Option<_>>()? }

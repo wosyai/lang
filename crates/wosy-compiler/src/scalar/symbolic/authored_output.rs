@@ -235,7 +235,11 @@ fn type_json(ty: &SemanticType) -> Option<Json> {
 }
 
 fn encode(state: &SelectedState) -> Option<Json> {
-    let value = match &state.value {
+    Some(json!({ "type": type_json(&state.ty)?, "value": encode_value(&state.value)? }))
+}
+
+fn encode_value(value: &SelectedValue) -> Option<Json> {
+    Some(match value {
         SelectedValue::Unit => Json::Null,
         SelectedValue::Boolean(ConditionFact::AlwaysTrue) => Json::Bool(true),
         SelectedValue::Boolean(ConditionFact::AlwaysFalse) => Json::Bool(false),
@@ -275,14 +279,25 @@ fn encode(state: &SelectedState) -> Option<Json> {
         SelectedValue::Array(elements) => Json::Array(elements.iter().map(encode).collect::<Option<Vec<_>>>()?),
         SelectedValue::ArrayAlternatives(arrays) => alternatives(arrays.iter().map(|array|
             Some(Json::Array(array.iter().map(encode).collect::<Option<Vec<_>>>()?))))?,
+        SelectedValue::ArrayChoices(choices) => alternatives(choices.iter().map(encode_value))?,
+        SelectedValue::GeneratedArray(arrays) => alternatives(arrays.iter().map(|array| {
+            use super::selected_state::GeneratedArrayBasis;
+            let basis = match &array.basis {
+                GeneratedArrayBasis::Constant(value) => json!({ "kind": "constant", "element": encode(value)? }),
+                GeneratedArrayBasis::Index => json!({ "kind": "index" }),
+            };
+            let overrides = array.overrides.iter().map(|(index, value)|
+                Some(json!({"index": integer_json(index)?, "value": encode(value)?}))).collect::<Option<Vec<_>>>()?;
+            Some(json!({ "kind": "generated_array", "length": integer_json(&array.length)?,
+                "elements": basis, "overrides": overrides }))
+        }))?,
         SelectedValue::Pointer { null, address } => {
             let mut possibilities = Vec::new();
             if *null { possibilities.push(Some(Json::Null)); }
             if *address { possibilities.push(Some(json!({ "kind": "symbolic_address", "non_null": true }))); }
             alternatives(possibilities)?
         }
-    };
-    Some(json!({ "type": type_json(&state.ty)?, "value": value }))
+    })
 }
 
 fn alternatives(values: impl IntoIterator<Item = Option<Json>>) -> Option<Json> {
@@ -313,6 +328,10 @@ fn progression_json(value: &super::IntegerProgression) -> Option<Json> {
         object.insert("stride".into(), Json::Number(Number::from_str(&value.step.to_str_radix(10)).ok()?));
     }
     Some(range)
+}
+
+fn integer_json(value: &num_bigint::BigInt) -> Option<Json> {
+    Some(Json::Number(Number::from_str(&value.to_str_radix(10)).ok()?))
 }
 
 fn interval_json(interval: &IntegerInterval) -> Option<Json> {
