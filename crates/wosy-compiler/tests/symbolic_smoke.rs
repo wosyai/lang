@@ -456,6 +456,65 @@ fn fixed_aggregate_assignment_uses_its_declared_extent_and_the_selected_std_body
 }
 
 #[test]
+fn a_fixed_value_field_guard_precedes_the_next_real_index_call() {
+    use wosy_compiler::{SemanticCheckedAccessSite, StdlibPolicySource};
+    use wosy_compiler::symbolic::ObservedCallSite;
+    for (first, outside) in [(0, false), (5, true)] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "field-index-access.w".into(), "r1".into());
+        let authored = format!(r#"%%start
+            struct copy Matrix {{ u8[2][2] cells; }}
+            Matrix() make = fn {{ {{.cells = [[2, 3], [5, 7]];}} }};
+            u64() next_index = fn {{ 1 }};
+            u8() probe = fn {{ make().cells[{first}][next_index()] }};
+            probe();
+        %%end"#);
+        let parsed = parse_source(source.clone(), authored.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+            text: include_str!("../../../stdlib/src/checked_access.w")
+                .replace("checked index outside its extent", "selected field extent obligation"),
+            comment_categories: Vec::new(), used: Default::default(),
+        }).expect("typed std policy");
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+            else { panic!("selected main flow"); };
+        let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+        assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        let mut queries = prepared.semantic_queries();
+        let observed = run.calls.iter().filter_map(|call| {
+            let ObservedCallSite::CheckedAccess { occurrence } = call.site else { return None; };
+            match queries.read(SemanticQuery::CheckedAccessSite {
+                root: call.caller.clone(), occurrence, type_arguments: Vec::new(),
+            }) {
+                SemanticLookup::Found(SemanticFact::CheckedAccessSite(SemanticCheckedAccessSite::FixedValueFieldExtent {
+                    position, length: 2, ..
+                })) => Some(position),
+                other => panic!("actual author index guard: {other:?}"),
+            }
+        }).collect::<Vec<_>>();
+        assert_eq!(observed, if outside { vec![0] } else { vec![0, 1] });
+        assert_eq!(run.calls.iter().any(|call| call.activation.target.nominal().is_some_and(|target|
+            target.template.function.name == "next_index")), !outside);
+        if outside {
+            let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
+                else { panic!("the selected first index failed"); };
+            assert_eq!(output.stderr, "selected field extent obligation");
+        } else {
+            assert!(run.contract_failures.is_empty());
+            let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+                target.template.function.name == "probe")).unwrap();
+            assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
+                && matches!(&row.outputs[..], [Value::Integer(value)] if value == &Term::constant(3))));
+        }
+    }
+}
+
+#[test]
 fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
     struct FactoryGate;
     impl RegionInputs for FactoryGate {
