@@ -205,6 +205,40 @@ impl CommandPlan {
         Ok(ConfiguredParameter { value, dependency })
     }
 
+    /// Admit a complete watch round for exactly the declarations reached
+    /// by this draft. Multiple specializations of the same authored block
+    /// share one observation, but neither omission nor an extra declaration
+    /// is equivalent to an explicitly reported empty set.
+    pub fn admit_comptime_watch_round<'a>(
+        &self,
+        reached: impl IntoIterator<Item = &'a crate::comptime::FragmentAnchor>,
+        reports: Vec<wosy_protocol::comptime_key::WatchReport>,
+    ) -> Result<BTreeMap<wosy_protocol::ComptimeDeclaration, crate::comptime::WatchEvidence>, Error> {
+        let mut expected = BTreeMap::new();
+        for anchor in reached {
+            let authored = anchor.authored();
+            let dependency_binding = (authored.package.0 != self.selection.local_package)
+                .then(|| authored.source.package.clone());
+            let declaration = wosy_protocol::ComptimeDeclaration {
+                package: authored.package, identifier: authored.identifier.clone(), dependency_binding,
+            };
+            if expected.insert(declaration, anchor).is_some_and(|prior| prior.authored() != authored) {
+                return Err(Error::Invalid("one selected declaration has two different authored anchors"));
+            }
+        }
+        let mut evidence = BTreeMap::new();
+        for report in reports {
+            let declaration = report.declaration.clone();
+            let anchor = expected.remove(&declaration)
+                .ok_or(Error::Invalid("client reported duplicate or unrequested comptime watches"))?;
+            evidence.insert(declaration, self.admit_comptime_watches(anchor, report)?);
+        }
+        if !expected.is_empty() {
+            return Err(Error::Invalid("watch round omitted a selected declaration"));
+        }
+        Ok(evidence)
+    }
+
     /// Convert one exact client observation to graph facts. The client
     /// does not choose the binding, rules, or namespace of those facts.
     /// Project-specific files and evaluator mounts remain client-owned.
