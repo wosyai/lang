@@ -716,11 +716,12 @@ pub(super) fn scalar_placements(
         (placements[index] == ScalarPlacement::ValueOnly).then_some((site.loan, index))
     }).collect::<HashMap<_, _>>();
     if !physical.is_empty() {
+        let mut candidates = Vec::new();
         for &(point, origin) in &facts.graph.uses {
-            let candidates = solver.candidate_loans(point, origin).filter_map(|loan|
+            candidates.extend(solver.candidate_loans(point, origin).filter_map(|loan|
                 physical.get(&loan).copied().filter(|&index| placements[index] == ScalarPlacement::ValueOnly)
-                    .map(|index| (loan, index))).collect::<Vec<_>>();
-            for (loan, index) in candidates {
+                    .map(|index| (loan, index))));
+            for (loan, index) in candidates.drain(..) {
                 use super::ownership_origins::{Candidate, OriginVerdict};
                 if solver.resolve_live(Candidate { point, origin, loan }) == OriginVerdict::ReachesPoint {
                     placements[index] = ScalarPlacement::NeedsStorageProof;

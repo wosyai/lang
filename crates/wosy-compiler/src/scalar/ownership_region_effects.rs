@@ -58,7 +58,7 @@ impl OwnershipDerivation<'_> {
         position: usize,
     ) -> Result<AuthoredDischarges, OpenReleaseSchedule> {
         use super::ownership_call_effects::{self, CountedBody, ForwardedCall};
-        use ownership_resources::{ActualRegionAllocator, ActualRegionArguments, EffectCount, Topology};
+        use ownership_resources::{ActualRegionAllocator, ActualRegionArguments, EffectCount};
         type Port = (Context, Option<usize>);
         let open = || OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease);
         let root = (from.clone(), Some(position));

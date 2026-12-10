@@ -1176,6 +1176,7 @@ fn resource_continuations(
     let mut result = Vec::new();
     let roots = binding_root_index(facts);
     let mut resolved = BTreeMap::new();
+    let mut candidates = Vec::new();
     for (operation, (event, trace)) in resources.iter().enumerate() {
         if !solver.is_reachable(event.point) { continue; }
         let mut bindings = BTreeSet::new();
@@ -1212,8 +1213,8 @@ fn resource_continuations(
         };
         for &edge in topology.outgoing(event.point) {
             let successor = facts.graph.edges[edge].to;
-            let reachable = solver.candidates_at(successor).collect::<Vec<_>>();
-            let live_after = reachable.into_iter().filter_map(|(loan, origin)|
+            candidates.extend(solver.candidates_at(successor));
+            let live_after = candidates.drain(..).filter_map(|(loan, origin)|
                 solver.reaches_via(edge, origin, loan).then_some(loan)).collect::<BTreeSet<_>>();
             let mut candidates_for_changed_owner = BTreeSet::new();
             let mut unknown_live_origins = BTreeSet::new();
@@ -1250,7 +1251,7 @@ pub(super) struct BodyObservations {
     pub(super) reachable_dynamic_writes: Vec<SemanticFlowPoint>,
     pub(super) moved_uses: Vec<PossibleMovedUse>,
     pub(super) resources: Vec<(ResourceObservation, Option<ResourceProvenance>)>,
-    pub(super) resource_continuations: Vec<ResourceContinuation>,
+    resource_continuations: Vec<ResourceContinuation>,
     pub(super) reachable_calls: BTreeSet<usize>,
     pub(super) reachable_qualified_fields: BTreeSet<usize>,
     pub(super) referent_uses: Vec<ReferentUse>,
