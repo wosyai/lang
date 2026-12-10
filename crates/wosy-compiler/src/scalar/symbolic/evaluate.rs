@@ -1277,6 +1277,7 @@ impl Frame {
             && frame.match_views.is_empty() && frame.generations.is_empty() && frame.selected.is_empty();
         if !simple(self) || !simple(earlier) || !Arc::ptr_eq(&self.graph, &earlier.graph)
             || self.instance != earlier.instance || self.locals != earlier.locals
+            || self.qualified_array_commits != earlier.qualified_array_commits
             || self.arguments.len() != earlier.arguments.len() || self.values.len() != earlier.values.len()
             || self.captures.len() != earlier.captures.len()
         { return false; }

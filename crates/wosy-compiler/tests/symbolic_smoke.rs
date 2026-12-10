@@ -526,6 +526,82 @@ fn fixed_authored_index_routes_do_not_bypass_the_real_policy_for_an_in_range_ind
 }
 
 #[test]
+fn qualified_generated_record_fields_use_callback_backing_before_the_factory() {
+    use wosy_compiler::StdlibPolicySource;
+    use wosy_compiler::symbolic::ObservedCallSite;
+    for rejected in [false, true] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-generated-field.w".into(), "r1".into());
+        let allocator = if rejected { "*Allocator selected = null;" } else {
+            r#"Allocator heap = {
+                .alloc = fn(size, alignment) {
+                    allocator_calls = core.add_wrapping<u8>(allocator_calls, 1);
+                    unsafe { core.alloc(size, alignment, core.global_region()) }
+                };
+                .free_all = fn {};
+            };
+            *Allocator selected = &heap;"#
+        };
+        let authored = format!(r#"%%start
+            struct Allocator {{ *?u8(u64, u64) alloc; unit() free_all; }}
+            struct Packet {{ u64[] body; }}
+            bool() probe = fn {{
+                u8 allocator_calls = 0;
+                u8 factory_calls = 0;
+                {allocator}
+                u64(u64) factory = fn(index) {{
+                    factory_calls = core.add_wrapping<u8>(factory_calls, 1);
+                    index
+                }};
+                Packet packet = {{$selected .body = [factory; 3];}};
+                packet.body[2] == 2 && allocator_calls == 1 && factory_calls == 3
+            }};
+            probe();
+        %%end"#);
+        let parsed = parse_source(source.clone(), authored.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+            text: include_str!("../../../stdlib/src/checked_access.w")
+                .replace("checked access through null", "selected field allocator rejected null"),
+            comment_categories: Vec::new(), used: Default::default(),
+        }).expect("actual std policy");
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+            else { panic!("selected main flow"); };
+        let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+        assert!(run.pending.is_empty(), "{rejected}: {:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        let allocations = run.calls.iter().filter_map(|call| match call.site {
+            ObservedCallSite::FieldAllocation { value, .. } => Some((value, call)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        if rejected {
+            assert!(allocations.is_empty());
+            let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
+                else { panic!("selected std rejects null before invoking a callback"); };
+            assert_eq!(output.stderr, "selected field allocator rejected null");
+        } else {
+            assert!(run.contract_failures.is_empty());
+            let [(value, callback)] = allocations.as_slice() else { panic!("one real field allocation callback"); };
+            assert!(run.call_returns.iter().any(|row| &row.activation == callback.activation.id()
+                && matches!(&row.outputs[..], [Value::Place(_)])));
+            assert!(run.terminal_paths.iter().any(|(_, trace)| trace.steps().iter().any(|step|
+                matches!(step, TraceStep::Branch { edge, .. } if edge.from ==
+                    (wosy_compiler::SemanticFlowPoint::MaterializeQualifiedArray { value: *value })
+                    && edge.to == wosy_compiler::SemanticFlowPoint::Terminal))
+                && !trace.steps().iter().any(|step| matches!(step, TraceStep::LexicalCall { occurrence, .. } if occurrence == value))));
+            let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+                target.template.function.name == "probe")).expect("actual call");
+            assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
+                && matches!(&row.outputs[..], [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+        }
+    }
+}
+
+#[test]
 fn no_contract_failure_is_invented_after_an_unclassified_field_acquisition() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-field-order.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
