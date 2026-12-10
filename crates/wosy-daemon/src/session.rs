@@ -2,7 +2,7 @@
 //! supplies the resolution and producers; the wire never provides facts,
 //! compiler verdicts, current operands, or resolved project inputs.
 use crate::{
-    comptime::{accept_results, ExpectedInvocation},
+    comptime::{accept_results, ComptimeValue, ExpectedInvocation},
     graph::{Error, GraphStore, JobClaim, JobStatus, LeaseGrant, Retainer, RootKind, SnapshotId},
     projection::{admit_projection, restore_projection, ReadyProjection, RestoredProjection, BuildRecord, CheckRecord, Producer},
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedConfiguration, ResolvedRouting, RoutingError, SourceCatalog},
@@ -36,6 +36,12 @@ pub trait CompilerProducers {
     fn route(&mut self, accepted: &mut SourceCatalog<'_, '_>) -> Result<ResolvedRouting, RoutingError>;
 
     fn select_comptime(&mut self, prepared: &PreparedRevision) -> Result<SelectedComptime, Error>;
+
+    /// Validate the compiler's concrete type and canonical value encoding
+    /// before any evaluator output becomes an immutable compiler input.
+    fn validate_comptime(
+        &mut self, prepared: &PreparedRevision, requested: &ExpectedInvocation, value: &ComptimeValue,
+    ) -> Result<(), Error>;
 
     /// The selected engine supplies its real build/proof schema version.
     /// Parse has no derived compiler projection job.
@@ -187,7 +193,8 @@ impl<P: CompilerProducers> Session<P> {
                     ).await? else { return Ok(Response::MissingPreparation); };
                     authorized.selected_snapshot()?
                 };
-                let (root, mut nodes) = accept_results(preparation, pending.invocations, comptime)?;
+                let (root, mut nodes) = accept_results(preparation, pending.invocations, comptime,
+                    |requested, value| self.producers.validate_comptime(&pending.prepared, requested, value))?;
                 let root_id = root.id()?;
                 nodes.push(root);
                 let ready = admit_projection(

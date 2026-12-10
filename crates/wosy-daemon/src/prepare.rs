@@ -527,7 +527,9 @@ mod tests {
         let snapshot = store.snapshot(after_gap.snapshot).unwrap().unwrap();
         // The fixture has no comptime syntax; this is its actual empty
         // invocation set, not a substitute for any Symbolic/Proof producer.
-        let (comptime, _) = crate::comptime::accept_results(after_gap.snapshot.wire(), vec![], vec![]).unwrap();
+        let (comptime, _) = crate::comptime::accept_results(
+            after_gap.snapshot.wire(), vec![], vec![], |_, _| unreachable!("source has no comptime"),
+        ).unwrap();
         let values = comptime.id().unwrap();
         let target = Node::new(NodeKind::TargetInput, b"native output fixture".to_vec(), vec![]).unwrap();
         let build_inputs = target.id().unwrap();

@@ -11,6 +11,7 @@ pub struct ComptimeInputs {
     pub package: [u8; 32],
     pub identifier: String,
     pub fragment_ir: NodeId,
+    pub result_schema: NodeId,
     pub specialize: [u8; 32],
     pub consumed_values: NodeId,
     pub target_and_profile: NodeId,
@@ -36,7 +37,7 @@ impl ComptimeInputs {
         if self.identifier.is_empty() {
             return Err(Error::Invalid("comptime evaluator lacks its package-local identifier"));
         }
-        let mut hash = blake3::Hasher::new_derive_key("Wosy comptime evaluator inputs v2");
+        let mut hash = blake3::Hasher::new_derive_key("Wosy comptime evaluator inputs v3");
         hash.update(&serde_json::to_vec(self)?);
         Ok(ComptimeKey(*hash.finalize().as_bytes()))
     }
@@ -45,7 +46,7 @@ impl ComptimeInputs {
         [
             self.fragment_ir, self.consumed_values, self.target_and_profile,
             self.runner_and_toolchain, self.compile_parameters, self.build_permissions,
-            self.comptime_builder, self.watch_rules,
+            self.comptime_builder, self.watch_rules, self.result_schema,
         ].into_iter().chain(self.matching_files.values().copied()).enumerate()
             .map(|(slot, to)| Ok(Edge {
                 kind: EdgeKind::DerivedFrom,
@@ -126,6 +127,7 @@ pub fn accept_results(
     preparation: wosy_protocol::Identity,
     expected: Vec<ExpectedInvocation>,
     submitted: Vec<wosy_protocol::ComptimeResult>,
+    mut validate: impl FnMut(&ExpectedInvocation, &ComptimeValue) -> Result<(), Error>,
 ) -> Result<(Node, Vec<Node>), Error> {
     let mut supplied = BTreeMap::new();
     for value in submitted {
@@ -135,11 +137,11 @@ pub fn accept_results(
         }
     }
     let mut verified = Vec::new();
-    for request in expected {
+    for mut request in expected {
         let key = request.inputs.key()?;
         let invocation = (request.fragment.0, request.inputs.specialize);
         let sent = supplied.remove(&invocation);
-        let value = match (request.retained, sent) {
+        let value = match (request.retained.take(), sent) {
             (Some(value), None) => value,
             (None, Some(value)) => ComptimeValue {
                 evaluated_key: ComptimeKey(value.effective_inputs.0),
@@ -148,6 +150,10 @@ pub fn accept_results(
             (Some(_), Some(_)) => return Err(Error::Invalid("client supplied a retained comptime invocation")),
             (None, None) => return Err(Error::Invalid("missing comptime result for selected invocation")),
         };
+        if value.evaluated_key != key {
+            return Err(Error::Invalid("comptime result came from a different input context"));
+        }
+        validate(&request, &value)?;
         verified.push((invocation, key, value.verify(&request.inputs)?));
     }
     if !supplied.is_empty() {
@@ -167,6 +173,7 @@ mod tests {
             package: [14; 32],
             identifier: "schema_bundle".into(),
             fragment_ir: id,
+            result_schema: id,
             specialize: [9; 32],
             consumed_values: id,
             target_and_profile: id,
@@ -177,6 +184,12 @@ mod tests {
             watch_rules: id,
             matching_files: BTreeMap::new(),
         }
+    }
+
+    /// Fixture represents a canonical one-byte scalar, not an analysis
+    /// producer. The live callback belongs to the real compiler.
+    fn one_byte(_: &ExpectedInvocation, value: &ComptimeValue) -> Result<(), Error> {
+        if value.value.len() == 1 { Ok(()) } else { Err(Error::Invalid("expected one-byte fixture value")) }
     }
 
     #[test]
@@ -197,14 +210,14 @@ mod tests {
             inputs: inputs.clone(),
             retained,
         };
-        let (cold, _) = accept_results(preparation, vec![expectation(None)], vec![submitted.clone()]).unwrap();
+        let (cold, _) = accept_results(preparation, vec![expectation(None)], vec![submitted.clone()], one_byte).unwrap();
         let (warm, _) = accept_results(preparation, vec![expectation(Some(ComptimeValue {
             evaluated_key: key, value: vec![42],
-        }))], vec![]).unwrap();
+        }))], vec![], one_byte).unwrap();
         assert_eq!(cold.id().unwrap(), warm.id().unwrap());
         let wrong_context = ComptimeResult { effective_inputs: Identity([3; 32]), ..submitted };
-        assert!(accept_results(preparation, vec![expectation(None)], vec![wrong_context]).is_err());
-        assert!(accept_results(preparation, vec![expectation(None)], vec![]).is_err());
+        assert!(accept_results(preparation, vec![expectation(None)], vec![wrong_context], one_byte).is_err());
+        assert!(accept_results(preparation, vec![expectation(None)], vec![], one_byte).is_err());
     }
 
     #[test]
@@ -215,10 +228,10 @@ mod tests {
         let invocation = |site, value: ComptimeValue| ExpectedInvocation {
             fragment: Identity([site; 32]), inputs: input.clone(), retained: Some(value),
         };
-        let (one, _) = accept_results(preparation, vec![invocation(8, value.clone())], vec![]).unwrap();
+        let (one, _) = accept_results(preparation, vec![invocation(8, value.clone())], vec![], one_byte).unwrap();
         let (two, nodes) = accept_results(preparation, vec![
             invocation(7, value.clone()), invocation(8, value.clone()),
-        ], vec![]).unwrap();
+        ], vec![], one_byte).unwrap();
         assert_ne!(one.id().unwrap(), two.id().unwrap());
         assert_eq!(nodes.iter().filter(|node| node.kind() == NodeKind::Comptime).count(), 1);
         let binds: Vec<_> = nodes.iter().filter(|node| node.kind() == NodeKind::ComptimeInvocation).collect();
@@ -230,6 +243,6 @@ mod tests {
         divergent.value = vec![99];
         assert!(accept_results(preparation, vec![
             invocation(7, value), invocation(8, divergent),
-        ], vec![]).is_err());
+        ], vec![], one_byte).is_err());
     }
 }
