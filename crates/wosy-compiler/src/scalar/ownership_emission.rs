@@ -1,11 +1,11 @@
 //! Typed projection of validated local allocation obligations for the
 //! emitter. No AST inspection, source-span lookup, analyzer fallback,
 //! or authored release replay belongs here.
-use super::ownership_analysis::{self, AnchoredFieldRelease, AnchoredRelease, BodyDerivation, DiscardedReferenceBoundary,
+use super::ownership_analysis::{self, AnchoredFieldRelease, AnchoredRegionProof, AnchoredRelease, BodyDerivation, DiscardedReferenceBoundary,
     OpenArgumentHandoff, OpenReleaseSchedule, OwnershipDerivation, ResourcePort};
 use super::ownership_flow::LocalOriginFacts;
 use super::ownership_prepare::AllocatorSelection;
-use super::ownership_resources::{FieldPlacement, PendingRoute, Placement, ScalarPlacement};
+use super::ownership_resources::{AllocatorVersion, FieldPlacement, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowPoint, SemanticInvocationTarget, SemanticProjection};
 use std::collections::{BTreeSet, HashMap};
@@ -131,6 +131,40 @@ impl QualifiedFieldEmissionPlan<'_> {
             Err(OpenReleaseSchedule::MissingAnchor)
         }
     }
+}
+
+/// A Build consumer passes the layouts it actually chose. Region
+/// effects only validate authored release; they cannot emit an extra
+/// free_all or release a member through an individual heap callback.
+pub(super) struct LocalRegionRequest<'a> {
+    pub(super) owner: &'a ResourcePort,
+    pub(super) acquired: &'a [SemanticFlowEdge],
+    pub(super) materialized_members: &'a [LocalStoragePlan],
+}
+
+pub(super) struct LocalRegionEmission<'p> {
+    prepared: &'p PreparedScalarProject,
+    context: Context,
+    proof: AnchoredRegionProof,
+}
+
+impl LocalRegionEmission<'_> {
+    pub(super) fn bind(&self, prepared: &PreparedScalarProject, context: &Context)
+        -> Result<&AnchoredRegionProof, OpenReleaseSchedule>
+    {
+        if std::ptr::eq(self.prepared, prepared) && &self.context == context {
+            Ok(&self.proof)
+        } else {
+            Err(OpenReleaseSchedule::MissingAnchor)
+        }
+    }
+}
+
+fn unique_port(ports: &[ResourcePort], requested: &ResourcePort) -> Result<usize, OpenReleaseSchedule> {
+    let mut selected = ports.iter().enumerate().filter(|(_, row)| *row == requested);
+    let (index, _) = selected.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    if selected.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
+    Ok(index)
 }
 
 /// Keep each proven schedule and its precise control partition. Order
@@ -260,6 +294,42 @@ impl<'p> OwnershipDerivation<'p> {
         let rows = ownership_analysis::local_qualified_field_schedule(local, observed,
             &[FieldPlacement { qualification, materialization }]).pop().ok_or(MissingAnchor)??;
         Ok(QualifiedFieldEmissionPlan { prepared: self.prepared, context: context.clone(), allocator, rows })
+    }
+
+    pub(super) fn local_region_emission_plan(
+        &self,
+        context: &Context,
+        request: &LocalRegionRequest<'_>,
+    ) -> Result<LocalRegionEmission<'p>, OpenReleaseSchedule> {
+        use OpenReleaseSchedule::MissingAnchor;
+        let Some(BodyDerivation::Observed { local, observed, regions, .. }) = self.bodies.get(context)
+            else { return Err(MissingAnchor); };
+        let ports = local.resource_ports();
+        let binding = unique_port(&ports.bindings, request.owner)?;
+        let installed_at = local.bindings.get(binding).ok_or(MissingAnchor)?.install;
+        let version = AllocatorVersion { binding, installed_at };
+        let acquisitions = request.acquired.iter().map(|&edge| local.find_emission_edge(edge))
+            .collect::<Result<Vec<_>, _>>()?;
+        let acquisition_set = acquisitions.iter().copied().collect::<BTreeSet<_>>();
+        if acquisition_set.is_empty() || acquisition_set.len() != acquisitions.len() {
+            return Err(OpenReleaseSchedule::Route(PendingRoute::UnknownPlacement));
+        }
+        let mut members = Vec::new();
+        let mut fields = Vec::new();
+        for requested in request.materialized_members {
+            let LocalPlacement::Owned(edge) = requested.placement else { return Err(MissingAnchor); };
+            let materialization = local.find_emission_edge(edge)?;
+            match &requested.receiver {
+                row @ ResourcePort::Binding { .. } =>
+                    members.push(Placement { receiver: unique_port(&ports.bindings, row)?, materialization }),
+                row @ ResourcePort::Field { .. } =>
+                    fields.push(FieldPlacement { qualification: unique_port(&ports.fields, row)?, materialization }),
+                _ => return Err(MissingAnchor),
+            }
+        }
+        let proof = ownership_analysis::local_region_proof(local, observed, version, regions, &acquisitions,
+            &members, &fields, &observed.scalar_placements, None)?;
+        Ok(LocalRegionEmission { prepared: self.prepared, context: context.clone(), proof })
     }
 
     /// Plan the local individually releasable route, including a custom
