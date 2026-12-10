@@ -317,21 +317,25 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         self, destination: &Self, context: &'ctx Context, builder: &Builder<'ctx>,
     ) -> Result<(), String> {
         self.transfer_projected_to_empty_with_presence(destination, context, builder,
-            crate::scalar::OwnerResultPresence::SelectedByReceipt)
+            crate::scalar::OwnerResultPresence::SelectedByReceipt).map(|_| ())
     }
 
     #[cfg(test)]
     fn transfer_projected_to_empty_with_presence(
         self, destination: &Self, context: &'ctx Context, builder: &Builder<'ctx>,
         presence: crate::scalar::OwnerResultPresence,
-    ) -> Result<(), String> {
+    ) -> Result<inkwell::values::IntValue<'ctx>, String> {
         let (Self::Projected { owner: old, backing }, Self::Projected { owner: new, backing: next }) =
             (self, destination) else { return Err("projected transfer requires matching result shapes".into()); };
+        let live_before_move = || match presence {
+            crate::scalar::OwnerResultPresence::OnEveryNormalReturn => Ok(context.bool_type().const_int(1, false)),
+            crate::scalar::OwnerResultPresence::SelectedByReceipt => OwnerReceipt::read_owned(context, builder, old),
+        };
         if old == *new {
             if backing.pointer() != next.pointer() {
                 return Err("the owner parameter and backing parameter must move as one receipt".into());
             }
-            return Ok(());
+            return live_before_move();
         }
         if backing.pointer() == next.pointer() {
             return Err("different owners cannot share one live backing slot".into());
@@ -344,9 +348,10 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
             OwnerReceipt::write_owned(context, builder, old, context.bool_type().const_zero())
         };
         if presence == crate::scalar::OwnerResultPresence::OnEveryNormalReturn {
-            return move_storage();
+            move_storage()?;
+            return live_before_move();
         }
-        let owns_backing = OwnerReceipt::read_owned(context, builder, old)?;
+        let owns_backing = live_before_move()?;
         let function = builder.get_insert_block().and_then(|block| block.get_parent())
             .ok_or("projected owner transfer outside a function")?;
         let live = context.append_basic_block(function, "projected_transfer.live");
@@ -356,7 +361,7 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         move_storage()?;
         builder.build_unconditional_branch(done).map_err(builder_error)?;
         builder.position_at_end(done);
-        Ok(())
+        Ok(owns_backing)
     }
 
     /// Consume a discarded projected output using the publication's
@@ -549,12 +554,7 @@ pub(super) fn relay_projected_call_at_return<'ctx>(
         .ok_or("relay does not belong to this execution and return")?;
     let source = incoming.remove(&from).ok_or("relay has no selected source backing receipt")?;
     let target = state.return_owner_slots.get(&to).ok_or("relay has no prepared return backing slot")?;
-    let live = match presence {
-        crate::scalar::OwnerResultPresence::OnEveryNormalReturn => context.bool_type().const_int(1, false),
-        crate::scalar::OwnerResultPresence::SelectedByReceipt =>
-            OwnerReceipt::read_owned(context, state.builder, source.ownership_record())?,
-    };
-    source.transfer_projected_to_empty_with_presence(target, context, state.builder, presence)?;
+    let live = source.transfer_projected_to_empty_with_presence(target, context, state.builder, presence)?;
     state.return_owner_flags.insert(to, live);
     Ok(())
 }
