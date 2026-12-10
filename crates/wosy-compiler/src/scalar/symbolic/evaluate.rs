@@ -5962,6 +5962,12 @@ impl PreparedExecution<'_> {
     ) -> bool {
         match point {
             Point::Enter(_) => true,
+            Point::PublishQualifiedArray { value } => {
+                let args = state.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+                let SemanticLookup::Found(field) = self.qualified_array_field(root, value, args) else { return false; };
+                field.widened_length.is_some() && one(&state.values, Node::Expression(value)).and_then(array_generation)
+                    .is_some_and(|generation| state.qualified_array_commits.get(&field.authored_initializer) == Some(generation))
+            }
             Point::MaterializationFailed { block, item } => state.materialized.get(&(block, item)) == Some(&false),
             Point::Item { block, item } => {
                 let (slot, signature) = match self.local_closure_binding(root, block, item) {

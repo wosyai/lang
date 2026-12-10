@@ -802,6 +802,53 @@ fn a_qualified_match_acquires_backing_only_for_its_selected_output() {
 }
 
 #[test]
+fn runtime_edge_evidence_executes_the_selected_fixed_guard_and_keeps_unknown_effects_open() {
+    use wosy_compiler::{SemanticFlowGuard, StdlibPolicySource};
+    for (variant, expected) in [("stock", [false, true]), ("trap", [true, true]), ("foreign", [false, false])] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "runtime-selected-fixed-guard.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            bool() probe = fn {
+                u8[2] values = [3, 7];
+                u8 picked = values[1];
+                if (picked == 7) { true } else { false }
+            };
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let stock = include_str!("../../../stdlib/src/checked_access.w");
+        let text = match variant {
+            "trap" => stock.replace("if (index >= count)", "if (index >= count || index == 1)"),
+            "foreign" => stock.replacen("%%start", r#"%%start
+                env = extern wasm "env" { unit(*?u8) observe; };
+            "#, 1).replacen("fn(index, count) {", r#"fn(index, count) {
+                unsafe {
+                    *?u8 observed = core.alloc(1, 1, core.global_region());
+                    if (observed != null) { env.observe(observed); };
+                };
+            "#, 1),
+            _ => stock.to_owned(),
+        };
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+            text, comment_categories: Vec::new(), used: Default::default(),
+        }).expect("exact selected std policy");
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: "probe".into(),
+        }).result else { panic!("typed caller"); };
+        let root = Root::Callable(body.template_id().unwrap().clone());
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("exact flow"); };
+        let edge = |value| flow.edges.iter().find(|edge|
+            matches!(edge.guard, SemanticFlowGuard::Boolean { value: actual, .. } if actual == value)).copied().unwrap();
+        assert_eq!(engine.prove_runtime_edges_dead_at(&root, None, &[edge(true), edge(false)]), expected,
+            "{variant}: Build evidence must not borrow a Check contract or ignore an unclassified selected helper");
+    }
+}
+
+#[test]
 fn a_nested_checked_write_and_address_share_the_same_observed_parent_lane() {
     use wosy_compiler::StdlibPolicySource;
     let source = SourceIdentity::new("project".into(), "fixture".into(), "nested-live-index-address.w".into(), "r1".into());
