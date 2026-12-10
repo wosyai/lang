@@ -2976,6 +2976,8 @@ fn store_binding_outputs<'ctx, 'module>(
         state.storage.track_capture_declarations(receiver_tokens);
     }
     if aggregate_transfer::store_received_binding(state, binding, &value)? {
+        #[cfg(test)]
+        owner_receipt::capture_installed_field_binding(context, state, binding)?;
         return register_received_region_bindings(state, binding);
     }
     let receivers = binding_receivers(binding);
@@ -3034,6 +3036,8 @@ fn store_binding_outputs<'ctx, 'module>(
             )?;
         }
     }
+    #[cfg(test)]
+    owner_receipt::capture_installed_field_binding(context, state, binding)?;
     register_received_region_bindings(state, binding)?;
     if matches!(&binding.value, ScalarExpression::Assignment(_)) {
         if let EmitValue::Aggregate { outputs, .. } = &value {
@@ -4067,7 +4071,7 @@ fn emit_project_function<'ctx, 'module>(
     #[cfg(test)]
     let (fresh_return_outputs, branch_return_outputs) = if let Some(definition) = projected_definition {
         let physical = definition.lanes.iter().filter_map(|&(lane, shape)|
-            (shape == crate::scalar::OwnerResultSlot::Projected).then_some(lane)).collect();
+            matches!(shape, crate::scalar::OwnerResultSlot::Projected | crate::scalar::OwnerResultSlot::ProjectedArray).then_some(lane)).collect();
         (physical, ownership::ReturnBranches::new())
     } else if relay_lanes.is_some() {
         (BTreeSet::new(), ownership::ReturnBranches::new())
@@ -7436,6 +7440,8 @@ fn emit_project_block_item<'ctx, 'module>(
                     }
                     #[cfg(not(test))]
                     let _ = materialized;
+                    #[cfg(test)]
+                    owner_receipt::capture_installed_field_binding(context, state, binding)?;
                     return Ok(EmitValue::Unit);
                 }
             }

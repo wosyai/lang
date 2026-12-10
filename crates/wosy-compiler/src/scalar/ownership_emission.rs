@@ -100,6 +100,7 @@ pub(super) struct OwnerResultAbi<'p> {
     prepared: &'p PreparedScalarProject,
     callee: Context,
     outputs: BTreeMap<usize, std::sync::Arc<ownership_analysis::PlannedOwnerHandoff>>,
+    field: Option<(QualifiedElementEmissionPlan<'p>, OwnerResultSlot)>,
 }
 
 /// The backend's selected producer, already bound to the live Prepare
@@ -136,6 +137,7 @@ impl ProjectedOwnerSite<'_> {
 pub(crate) struct OwnerResultTransport<'a> {
     pub(crate) lanes: Vec<(usize, OwnerResultSlot)>,
     pub(crate) projected_sites: Vec<ProjectedOwnerSite<'a>>,
+    pub(crate) projected_fields: Vec<ProjectedFieldElementSite<'a>>,
 }
 
 pub(super) use super::OwnerResultSlot;
@@ -241,6 +243,36 @@ impl<'p> ProjectedRetainedFixture<'p> {
             &caller_context, selected, output, &body.abi,
         ).map_err(|why| format!("{why:?}"))? else { return Err("fixture expected a retained owning group".into()); };
         Ok(Self { body, retained })
+    }
+
+    pub(crate) fn qualified_field(
+        prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize),
+        output: usize, shape: OwnerResultSlot,
+    ) -> Result<Self, String> {
+        let caller_context = fixture_context(prepared, caller)?;
+        let expected = fixture_context(prepared, producer)?;
+        let roots = ownership_analysis::derive_from_roots(prepared, [caller_context.clone()],
+            |_, _| super::ownership_prepare::IndexRelation::Unknown, |_, _| None)
+            .map_err(|why| format!("{why:?}"))?;
+        let analysis = roots.analysis;
+        let Some(BodyDerivation::Observed { local: destination, .. }) = analysis.bodies.get(&caller_context)
+            else { return Err("missing prepared caller".into()); };
+        let [call] = destination.calls.as_slice() else { return Err("expected one prepared producer call".into()); };
+        let context = analysis.unique_observed_callee(&caller_context, 0).map_err(|why| format!("{why:?}"))?;
+        if context != expected { return Err("call selected another field producer".into()); }
+        let Some(BodyDerivation::Observed { local, .. }) = analysis.bodies.get(&context)
+            else { return Err("missing field producer".into()); };
+        let [site] = local.qualified_fields.as_slice() else { return Err("expected one qualified field".into()); };
+        let [port] = local.resource_ports().fields.as_slice() else { return Err("expected one qualified field port".into()); };
+        let [edge] = local.topology().outgoing(site.at) else { return Err("expected one field materialization continuation".into()); };
+        let selected = LocalStoragePlan { receiver: port.clone(),
+            placement: LocalPlacement::Owned(ownership_analysis::edge_anchor(local, *edge).map_err(|why| format!("{why:?}"))?) };
+        let abi = analysis.owner_result_abi_for_qualified_element(&context, &selected, output, shape)
+            .map_err(|why| format!("{why:?}"))?;
+        let ProjectedInvocationUse::Retain(retained) = analysis.projected_invocation_use(
+            &caller_context, call.invocation.selection, output, &abi,
+        ).map_err(|why| format!("{why:?}"))? else { return Err("the chosen caller must retain the field backing".into()); };
+        Ok(Self { body: ProjectedBodyFixture { scope: context.scope.clone(), context, abi }, retained })
     }
 
     pub(crate) fn lexical(
@@ -565,14 +597,17 @@ impl OwnerResultAbi<'_> {
         let outputs = self.bind(prepared, callee)?;
         let mut lanes = Vec::with_capacity(outputs.len());
         let mut projected_sites = Vec::new();
+        let mut projected_fields = Vec::new();
         for (&output, handoff) in outputs {
             let shape = self.grouped_output_slot(prepared, callee, output)?;
-            if shape == OwnerResultSlot::Projected {
+            if let Some((field, _)) = self.field.as_ref().filter(|(field, _)| field.output == output) {
+                projected_fields.push(field.projected_site().ok_or(OpenReleaseSchedule::MissingAnchor)?);
+            } else if shape == OwnerResultSlot::Projected {
                 projected_sites.push(self.projected_site_from_lane(output, handoff)?);
             }
             lanes.push((output, shape));
         }
-        Ok(OwnerResultTransport { lanes, projected_sites })
+        Ok(OwnerResultTransport { lanes, projected_sites, projected_fields })
     }
 
     pub(super) fn grouped_output_slot(
@@ -602,6 +637,9 @@ impl OwnerResultAbi<'_> {
             return Err(OpenReleaseSchedule::SharedReturnedBacking {
                 outputs: lane.returned_alias_outputs.clone(),
             });
+        }
+        if let Some((_, shape)) = self.field.as_ref().filter(|(field, _)| field.output == output) {
+            return Ok(*shape);
         }
         if lane.requires_original_base() {
             if lane.original_backing.is_none() {
@@ -645,9 +683,10 @@ impl OwnerResultAbi<'_> {
         &self, prepared: &PreparedScalarProject, callee: &Context, lane: usize,
     ) -> Result<(usize, OwnerResultPresence), OpenReleaseSchedule> {
         let output = match self.grouped_output_slot(prepared, callee, lane)? {
-            OwnerResultSlot::Projected => lane,
+            OwnerResultSlot::Projected | OwnerResultSlot::ProjectedArray => lane,
             OwnerResultSlot::SharedAlias { owner_output }
-                if self.grouped_output_slot(prepared, callee, owner_output)? == OwnerResultSlot::Projected => owner_output,
+                if matches!(self.grouped_output_slot(prepared, callee, owner_output)?,
+                    OwnerResultSlot::Projected | OwnerResultSlot::ProjectedArray) => owner_output,
             _ => return Err(OpenReleaseSchedule::MissingAnchor),
         };
         Ok((output, self.result_presence(prepared, callee, output)?))
@@ -851,6 +890,7 @@ pub(super) struct ProjectedRelay {
     pub(super) from_owner_lane: usize,
     pub(super) to_owner_lane: usize,
     pub(super) presence: OwnerResultPresence,
+    owner_shape: OwnerResultSlot,
     pub(super) lanes: Vec<(usize, usize)>,
 }
 
@@ -899,7 +939,7 @@ impl ProjectedRelaySite<'_> {
 
     pub(crate) fn output_layout(&self) -> Vec<(usize, OwnerResultSlot)> {
         let mut lanes = self.relay.lanes.iter().map(|&(_, output)| {
-            (output, if output == self.relay.to_owner_lane { OwnerResultSlot::Projected }
+            (output, if output == self.relay.to_owner_lane { self.relay.owner_shape }
                 else { OwnerResultSlot::SharedAlias { owner_output: self.relay.to_owner_lane } })
         }).collect::<Vec<_>>();
         lanes.sort_unstable_by_key(|row| row.0);
@@ -961,6 +1001,7 @@ pub(super) struct QualifiedElementEmissionPlan<'p> {
     context: Context,
     pub(super) allocator: AllocatorReceipt,
     pub(super) publication: ownership_analysis::AnchoredFieldPublication,
+    array_type: SemanticType,
     output: usize,
     pub(super) reads: super::SemanticReads,
 }
@@ -968,6 +1009,7 @@ pub(super) struct QualifiedElementEmissionPlan<'p> {
 /// Narrow backend binding for a descriptor installed directly in a
 /// prepared local. A grouped/nested descriptor requires its own
 /// field-path binding rather than a guessed field offset.
+#[derive(Clone, Copy)]
 pub(crate) struct ProjectedFieldElementSite<'p> {
     prepared: &'p PreparedScalarProject,
     scope: &'p super::SemanticExecutionAddress,
@@ -980,6 +1022,14 @@ pub(crate) struct ProjectedFieldElementSite<'p> {
 }
 
 impl ProjectedFieldElementSite<'_> {
+    pub(crate) fn installation(
+        &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
+        instance: Option<&super::SemanticInstanceId>,
+    ) -> Option<(SemanticFlowPoint, usize)> {
+        (std::ptr::eq(self.prepared, prepared) && self.scope == scope && self.instance == instance)
+            .then_some((self.installation, self.receiver))
+    }
+
     pub(crate) fn installed_projection(
         &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
         instance: Option<&super::SemanticInstanceId>, installation: SemanticFlowPoint, receiver: usize,
@@ -1029,6 +1079,7 @@ impl QualifiedElementEmissionPlan<'_> {
 
 /// The storage placement captures this actual selected callback. The
 /// release can never fetch a replacement allocator from the same slot.
+#[derive(Clone)]
 pub(super) struct AllocatorReceipt {
     pub(super) sampled_at: SemanticFlowPoint,
     pub(super) acquired: SemanticFlowEdge,
@@ -1330,6 +1381,33 @@ impl<'p> OwnershipDerivation<'p> {
     /// Resolve a materialization from the actual local storage root of
     /// all reaching returned loans. This is a placement candidate, not
     /// escape authorization: the exact owner route below still must close.
+    /// This placement and the backing representation are selected by
+    /// emission, then joined to the same caller/producer obligation
+    /// engine used for other projected references.
+    pub(super) fn owner_result_abi_for_qualified_element(
+        &self, callee: &Context, placement: &LocalStoragePlan, output: usize, shape: OwnerResultSlot,
+    ) -> Result<OwnerResultAbi<'p>, OpenReleaseSchedule> {
+        if !matches!(shape, OwnerResultSlot::Projected | OwnerResultSlot::ProjectedArray) {
+            return Err(OpenReleaseSchedule::MissingAnchor);
+        }
+        let field = self.qualified_element_emission_plan(callee, placement, output)?;
+        let publication = &field.publication;
+        let plan = ownership_analysis::PlannedOwnerHandoff {
+            owns_on_all_normal_returns: true, local_releases: Vec::new(),
+            returned_owner: publication.handoffs.clone(),
+            returned_addresses: vec![publication.address.clone()],
+            returned_alias_outputs: vec![output],
+            original_backing: Some(ownership_analysis::OriginalBacking {
+                resource: publication.field.clone(), acquired: field.allocator.acquired, ty: field.array_type.clone(),
+            }),
+            returned_allocator: Some(ownership_analysis::TransportedAllocator {
+                owner: publication.allocator.clone(), captured_callback: field.allocator.clone(),
+            }),
+        };
+        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(),
+            outputs: BTreeMap::from([(output, std::sync::Arc::new(plan))]), field: Some((field, shape)) })
+    }
+
     pub(super) fn owner_result_abi_for_direct_local_return(
         &self, callee: &Context, output: usize,
     ) -> Result<OwnerResultAbi<'p>, OpenReleaseSchedule> {
@@ -1364,7 +1442,7 @@ impl<'p> OwnershipDerivation<'p> {
             let placement = direct_local_return_placement(local, observed, output)?;
             add_producer_family(local, observed, placement, output, &mut outputs)?;
         }
-        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs })
+        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs, field: None })
     }
 
     pub(super) fn owner_result_abi(
@@ -1380,7 +1458,7 @@ impl<'p> OwnershipDerivation<'p> {
             let request = placement_for_binding(local, &row.allocation)?;
             add_producer_family(local, observed, request, row.output, &mut outputs)?;
         }
-        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs })
+        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs, field: None })
     }
 
     fn callee_birth(
@@ -1467,7 +1545,8 @@ impl<'p> OwnershipDerivation<'p> {
                 let Ok(abi) = producer else { continue; };
                 let Ok(known) = abi.bind(self.prepared, &callee) else { continue; };
                 for &lane in known.keys() {
-                    if abi.grouped_output_slot(self.prepared, &callee, lane) != Ok(OwnerResultSlot::Projected) {
+                    if !matches!(abi.grouped_output_slot(self.prepared, &callee, lane),
+                        Ok(OwnerResultSlot::Projected | OwnerResultSlot::ProjectedArray)) {
                         continue;
                     }
                     let subject = (caller.clone(), call.selection, lane);
@@ -1603,8 +1682,9 @@ impl<'p> OwnershipDerivation<'p> {
         if !matches!(exit, SemanticFlowPoint::Leave(SemanticNode::Block(_))) {
             return Err(Open::Caller(OpenReleaseSchedule::MissingAnchor));
         }
+        let owner_shape = abi.grouped_output_slot(self.prepared, &callee, from_owner_lane).map_err(Open::Callee)?;
         Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(), effects: ProjectedRelay {
-            executed: call.invocation.execution, exit, callee, from_owner_lane, to_owner_lane, presence, lanes,
+            executed: call.invocation.execution, exit, callee, from_owner_lane, to_owner_lane, presence, owner_shape, lanes,
         } })
     }
 
@@ -1693,7 +1773,7 @@ impl<'p> OwnershipDerivation<'p> {
         }
         let publication = ownership_analysis::qualified_element_schedule(local, observed, placement, output)?;
         Ok(QualifiedElementEmissionPlan { prepared: self.prepared, context: context.clone(), allocator,
-            publication, output, reads: session.finish() })
+            publication, array_type: field.ty.clone(), output, reads: session.finish() })
     }
 
     /// Bind the logical cell independently of the descriptor that

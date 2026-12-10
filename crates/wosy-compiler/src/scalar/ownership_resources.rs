@@ -1513,7 +1513,7 @@ fn local_qualified_field_route(
         let selections = AllocatorSelections::new(facts, observed, input.topology);
         let version = lexical_allocator_version(facts, &selections, input.topology, &site.allocator)
             .ok_or(PendingRoute::IndependentFieldPublication { output })?;
-        Some((holders[descriptor], (descriptor.clone(), returned, version)))
+        Some((holders[descriptor], (descriptor.clone(), returned, version), *loan))
     } else { None };
     // Only a statically matched whole projection may release the saved
     // field receipt. An overlapping parent or unknown index does not
@@ -1539,7 +1539,9 @@ fn local_qualified_field_route(
     if facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress | AccessIntent::Write)
             && overlaps(&row.place) && input.solver.is_reachable(facts.points[&row.point])
             && !covered_exchange_write(row))
-        || observed.call_ports.outputs.values().flatten().copied().any(dependent)
+        || observed.call_ports.outputs.iter().any(|(&output, loans)| loans.iter().copied().any(|loan|
+            dependent(loan) && !(published_output == Some(output)
+                && publication.as_ref().is_some_and(|(_, _, selected)| *selected == loan))))
         || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).copied().any(dependent)
         || observed.call_ports.projected_arguments(facts)
             .flat_map(|(_, loans)| loans).copied().any(dependent)
@@ -1641,7 +1643,7 @@ fn local_qualified_field_route(
             effects.entry(edge).or_default().extend(moves.iter().copied());
         }
     }
-    if let Some((holder, _)) = &publication {
+    if let Some((holder, _, _)) = &publication {
         for &(edge, _) in incoming.at(facts.completion) {
             effects.entry(edge).or_default().push(Effect::TransferToCaller(*holder));
         }
@@ -1653,7 +1655,7 @@ fn local_qualified_field_route(
     }
     let obligations = validate_anchored(input.topology, State::Unmaterialized, ReleasePolicy::Individual,
         &[facts.completion], &effects);
-    if let (Some(output), Some((holder, _))) = (published_output, &publication) {
+    if let (Some(output), Some((holder, _, _))) = (published_output, &publication) {
         if obligations.at.get(&facts.completion) != Some(&BTreeSet::from([State::Transferred]))
             || obligations.handoffs.is_empty() || !obligations.conditional_handoffs.is_empty()
             || obligations.handoffs.iter().any(|handoff| handoff.holder != *holder)
@@ -1674,7 +1676,7 @@ fn local_qualified_field_route(
     let live_terminal_owner = facts.terminal.and_then(|point| obligations.at.get(&point))
         .is_some_and(|rows| rows.iter().any(|state| state.owner().is_some()));
     Ok(LocalFieldRelease { holders: transfers.holders, snapshots, obligations, live_terminal_owner,
-        published_descriptor: publication.map(|(_, descriptor)| descriptor) })
+        published_descriptor: publication.map(|(_, descriptor, _)| descriptor) })
 }
 
 /// Schedule one already-materialized backing received into an exact

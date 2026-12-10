@@ -367,6 +367,8 @@ pub(super) fn finish_block_return<'ctx, 'module>(
     value: EmitValue<'ctx>,
     emission: BlockEmission<'_, 'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
+    #[cfg(test)]
+    owner_receipt::publish_installed_field_at_exit(context, state, block)?;
     let outputs = emission.ordered_outputs();
     let value = materialize_return_branch(context, state, block, value, outputs)?;
     let value = if let Some(outputs) = emission.return_outputs() {

@@ -670,7 +670,7 @@ pub(super) fn projected_backing_retirement<'ctx, 'module>(
 pub(super) struct InstalledFieldElement<'ctx, 'p> {
     descriptor: PointerValue<'ctx>,
     element: ScalarType,
-    authorization: &'p crate::scalar::ProjectedFieldElementSite<'p>,
+    authorization: crate::scalar::ProjectedFieldElementSite<'p>,
 }
 
 #[cfg(test)]
@@ -679,7 +679,7 @@ impl<'ctx, 'p> InstalledFieldElement<'ctx, 'p> {
         context: &'ctx Context, state: &EmitState<'ctx, '_>, nodes: &CallableBodyCallNodes<'_>,
         binding: &crate::ScalarBinding, receiver: usize, container: PointerValue<'ctx>,
         prepared: &crate::PreparedScalarProject, scope: &crate::SemanticExecutionAddress,
-        instance: Option<&crate::SemanticInstanceId>, authorization: &'p crate::scalar::ProjectedFieldElementSite<'p>,
+        instance: Option<&crate::SemanticInstanceId>, authorization: crate::scalar::ProjectedFieldElementSite<'p>,
     ) -> Result<Self, String> {
         let installation = nodes.semantic_binding_install(binding).ok_or("field owner has no prepared installation")?;
         let projection = authorization.installed_projection(prepared, scope, instance, installation, receiver)
@@ -883,6 +883,7 @@ pub(super) struct ProjectedProducerDefinition<'p> {
     pub(super) instance: Option<&'p crate::SemanticInstanceId>,
     pub(super) lanes: Vec<(usize, crate::scalar::OwnerResultSlot)>,
     pub(super) sites: Vec<crate::scalar::ProjectedOwnerSite<'p>>,
+    pub(super) field_sites: Vec<crate::scalar::ProjectedFieldElementSite<'p>>,
     pub(super) ordinary_callers: Vec<(ProjectedCallerDefinition, ProjectedCallUse<'p>)>,
 }
 
@@ -908,9 +909,11 @@ impl<'p> ProjectedProducerDefinition<'p> {
             return Err("projected producer does not belong to this exact Prepare definition".into());
         }
         let lanes: BTreeSet<_> = self.lanes.iter().filter_map(|&(lane, shape)|
-            (shape == Shape::Projected).then_some(lane)).collect();
-        if lanes.is_empty() || self.sites.len() != lanes.len()
-            || self.sites.iter().map(|site| site.output).collect::<BTreeSet<_>>() != lanes
+            matches!(shape, Shape::Projected | Shape::ProjectedArray).then_some(lane)).collect();
+        if lanes.is_empty() || self.sites.len() + self.field_sites.len() != lanes.len()
+            || (!self.is_named() && !self.field_sites.is_empty())
+            || self.sites.iter().map(|site| site.output).chain(self.field_sites.iter().map(|site| site.output()))
+                .collect::<BTreeSet<_>>() != lanes
         {
             return Err("each projected parameter must have one backing producer".into());
         }
@@ -994,7 +997,7 @@ impl<'p> ProjectedProducerDefinition<'p> {
     pub(super) fn bind_body<'ctx>(
         &self, nodes: &CallableBodyCallNodes<'_>, body: &ScalarBlock,
     ) -> Result<ProjectedProducer<'ctx, 'p>, String> {
-        bind_projected_producer_body(self.prepared, self.scope, self.instance, &self.sites, nodes, body)
+        bind_projected_producer_body(self.prepared, self.scope, self.instance, &self.sites, &self.field_sites, nodes, body)
     }
 }
 
@@ -1027,14 +1030,14 @@ pub(super) fn bind_projected_lexical_body<'ctx, 'p>(
     if *last != site || !same_enclosing {
         return Err("projected lexical producer has a different prepared closure path".into());
     }
-    bind_projected_producer_body(prepared, scope, instance, sites, nodes, occurrence.body())
+    bind_projected_producer_body(prepared, scope, instance, sites, &[], nodes, occurrence.body())
 }
 
 #[cfg(test)]
 fn bind_projected_producer_body<'ctx, 'p>(
     prepared: &'p crate::PreparedScalarProject, scope: &'p crate::SemanticExecutionAddress,
     instance: Option<&'p crate::SemanticInstanceId>, sites: &[crate::scalar::ProjectedOwnerSite<'p>],
-    nodes: &CallableBodyCallNodes<'_>, body: &ScalarBlock,
+    fields: &[crate::scalar::ProjectedFieldElementSite<'p>], nodes: &CallableBodyCallNodes<'_>, body: &ScalarBlock,
 ) -> Result<ProjectedProducer<'ctx, 'p>, String> {
     let root = nodes.block_ordinal(body).ok_or("missing original projected body anchor")?;
     for site in sites {
@@ -1045,7 +1048,14 @@ fn bind_projected_producer_body<'ctx, 'p>(
             return Err("nested original storage requires an edge-specific scope handoff".into());
         }
     }
-    ProjectedProducer::new(prepared, scope, instance, sites.iter().copied())
+    for field in fields {
+        let Some((crate::SemanticFlowPoint::Install { block, .. }, _)) = field.installation(prepared, scope, instance)
+            else { return Err("projected field producer needs an exact installation".into()); };
+        if block != root {
+            return Err("nested projected field storage must preserve the exact moved holder".into());
+        }
+    }
+    ProjectedProducer::new(prepared, scope, instance, sites.iter().copied(), fields.iter().copied())
 }
 
 /// Exact prepared origins in one emitted partition. Independent
@@ -1487,6 +1497,8 @@ pub(super) struct ProjectedProducer<'ctx, 'module> {
     sites: HashMap<(crate::SemanticFlowPoint, usize), crate::scalar::ProjectedOwnerSite<'module>>,
     selected: BTreeSet<usize>,
     installed: BTreeMap<usize, BoundProjectedMaterialization<'ctx>>,
+    field_sites: HashMap<crate::SemanticFlowPoint, (usize, crate::scalar::ProjectedFieldElementSite<'module>)>,
+    installed_fields: BTreeMap<usize, InstalledFieldElement<'ctx, 'module>>,
 }
 
 #[cfg(test)]
@@ -1495,6 +1507,7 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
         prepared: &'module crate::PreparedScalarProject, scope: &'module crate::SemanticExecutionAddress,
         instance: Option<&'module crate::SemanticInstanceId>,
         requested: impl IntoIterator<Item = crate::scalar::ProjectedOwnerSite<'module>>,
+        requested_fields: impl IntoIterator<Item = crate::scalar::ProjectedFieldElementSite<'module>>,
     ) -> Result<Self, String> {
         let mut sites = HashMap::new();
         let mut selected = BTreeSet::new();
@@ -1505,7 +1518,33 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
                 return Err("one original materialization can publish only one receipt".into());
             }
         }
-        Ok(Self { prepared, scope, instance, sites, selected, installed: BTreeMap::new() })
+        let mut field_sites = HashMap::new();
+        for field in requested_fields {
+            let (install, position) = field.installation(prepared, scope, instance)
+                .ok_or("projected field does not belong to this exact prepared body")?;
+            if !selected.insert(field.output()) || field_sites.insert(install, (position, field)).is_some() {
+                return Err("multiple projected fields in one holder require a joint schedule".into());
+            }
+        }
+        Ok(Self { prepared, scope, instance, sites, selected, field_sites,
+            installed: BTreeMap::new(), installed_fields: BTreeMap::new() })
+    }
+
+    fn field_install(
+        &self, nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding,
+    ) -> Option<(usize, crate::scalar::ProjectedFieldElementSite<'module>)> {
+        self.field_sites.get(&nodes.semantic_binding_install(binding)?).copied()
+    }
+
+    fn take_field_at_exit(&mut self, exit: crate::SemanticFlowPoint)
+        -> Result<Option<(usize, crate::SemanticFlowEdge, InstalledFieldElement<'ctx, 'module>)>, String>
+    {
+        let mut matching = self.field_sites.values().filter_map(|(_, site)| site.exit_edge(exit).map(|edge| (site.output(), edge)));
+        let Some((output, edge)) = matching.next() else { return Ok(None); };
+        if matching.next().is_some() { return Err("multiple field publications need their exact ordered edge schedule".into()); }
+        let installed = self.installed_fields.remove(&output)
+            .ok_or("projected field was not captured in the selected installed holder")?;
+        Ok(Some((output, edge, installed)))
     }
 
     pub(super) fn request(
@@ -1537,6 +1576,36 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
         self.installed.remove(&output).map(Some)
             .ok_or("selected original backing does not reach this emitted result".into())
     }
+}
+
+#[cfg(test)]
+pub(super) fn capture_installed_field_binding<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, binding: &crate::ScalarBinding,
+) -> Result<(), String> {
+    let Some((producer, nodes)) = state.projected_producer.as_ref().zip(state.body_call_nodes) else { return Ok(()); };
+    let Some((position, site)) = producer.field_install(nodes, binding) else { return Ok(()); };
+    let selected = binding.receivers.get(position).ok_or("missing field container receiver")?;
+    let (storage, ty) = state.storage.get(&selected.name).ok_or("field container has no installed LLVM storage")?;
+    if ty != &selected.ty { return Err("field container storage does not match its exact prepared receiver".into()); }
+    let installed = InstalledFieldElement::capture(context, state, nodes, binding, position, *storage,
+        producer.prepared, producer.scope, producer.instance, site)?;
+    let producer = state.projected_producer.as_mut().ok_or("missing projected field producer")?;
+    if producer.installed_fields.insert(site.output(), installed).is_some() {
+        return Err("multiple installed field activations need an edge-specific transport".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn publish_installed_field_at_exit<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, block: &ScalarBlock,
+) -> Result<(), String> {
+    let Some((producer, nodes)) = state.projected_producer.as_mut().zip(state.body_call_nodes) else { return Ok(()); };
+    let Some(exit) = nodes.semantic_scope_exit(block) else { return Ok(()); };
+    let Some((output, edge, installed)) = producer.take_field_at_exit(exit)? else { return Ok(()); };
+    publish_projected_field_array(context, state, installed, edge, output)?;
+    state.fresh_return_outputs.remove(&output);
+    Ok(())
 }
 
 /// Lower one selected, already-live handoff edge. The materializer owns
