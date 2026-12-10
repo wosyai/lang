@@ -5765,7 +5765,7 @@ impl PreparedExecution<'_> {
             _ => return None,
         };
         let established = match &place {
-            SymbolicPlace::Index { .. } => indexed_address_is_in_range(&place, path, memory, initial),
+            SymbolicPlace::Index { .. } => indexed_address_is_in_range(self, root, &place, path, memory, initial),
             _ => place.has_address(),
         };
         (established && observed_pointer_operand(&Value::Place(place.clone()), memory)).then_some(place)
@@ -6601,7 +6601,7 @@ impl PreparedExecution<'_> {
                     if let (address @ Value::Place(place), Value::Null)
                         | (Value::Null, address @ Value::Place(place)) = (left, right)
                     {
-                        if observed_pointer_operand(address, memory) && indexed_address_is_in_range(place, path, memory, initial) {
+                        if observed_pointer_operand(address, memory) && indexed_address_is_in_range(self, root, place, path, memory, initial) {
                             return Some(vec![Value::Bool(Condition::Constant(relation == Relation::Ne))]);
                         }
                     }
@@ -7405,8 +7405,18 @@ fn observed_pointer_operand(value: &Value, memory: &Memory<Value>) -> bool {
 /// A typed index is not inherently a non-null address.  Check the actual
 /// frozen array descriptor and both logical bounds without reading the
 /// selected element or assuming the authored std helper's condition.
-fn indexed_address_is_in_range(place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>, initial: &InitialArrays) -> bool {
+fn indexed_address_is_in_range(evaluator: &mut PreparedExecution<'_>, root: &Root,
+    place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>, initial: &InitialArrays,
+) -> bool {
     let SymbolicPlace::Index { source, index } = place else { return false; };
+    // A fixed field of an allocation-backed record has no separate array
+    // snapshot to inspect. Use the exact nominal projection, check every
+    // logical index, and require a live aligned lane in the same backing.
+    if let Some((object, _, layout, address)) = backed_place_geometry(evaluator, root, place, path, memory) {
+        let Some(Value::RawAllocation(raw)) = initialized_cell(&object.allocation, memory) else { return false; };
+        return raw.span(path, &address, &layout)
+            .is_some_and(|inside| path.fact(&inside) == ConditionFact::AlwaysTrue);
+    }
     let extent = match observed_aggregate_ancestor(source, path, memory, initial) {
         Some(Value::Array(array)) => ArrayIndex::from(array.length()),
         Some(Value::SparseArray(array)) => array.extent.clone(),
