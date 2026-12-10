@@ -8,7 +8,7 @@ use super::ownership_prepare::{IndexComparison, IndexRelation};
 use super::ownership_resources::{self, MatchingRegionOwner, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, SummarySource};
-use super::{PreparedScalarProject, SemanticFlowPoint, SemanticReads};
+use super::{PreparedScalarProject, SemanticFlowPoint, SemanticNode, SemanticReads};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) enum BodyDerivation {
@@ -107,11 +107,19 @@ pub(super) fn derive(
             Ok(local) => {
                 let points = local.points.iter().map(|(anchor, point)| (*point, *anchor)).collect::<HashMap<_, _>>();
                 let observed = ownership_flow::observe_body_anchored(&local, |row| {
-                    let (Some(&at), Some(&left), Some(&right)) =
-                        (points.get(&row.at), points.get(&row.left.0), points.get(&row.right.0)) else {
+                    let capture = |operand| {
+                        let SemanticNode::Expression(_) = operand else { return None; };
+                        let completed = SemanticFlowPoint::Leave(operand);
+                        local.points.contains_key(&completed).then_some((completed, operand))
+                    };
+                    let (Some(&at), Some(left), Some(right)) =
+                        (points.get(&row.at), capture(row.left.1), capture(row.right.1)) else {
                         return IndexRelation::Unknown;
                     };
-                    compare_indexes(&context, IndexComparison { at, left: (left, row.left.1), right: (right, row.right.1) })
+                    // Runtime Symbolic must compare the value observed
+                    // when each expression completed, not the current
+                    // storage denoted by the original index expression.
+                    compare_indexes(&context, IndexComparison { at, left, right })
                 });
                 let scalar_placements = ownership_resources::scalar_placements(&local, &observed);
                 let matching_regions = ownership_resources::matching_region_owners(&local, &observed);
