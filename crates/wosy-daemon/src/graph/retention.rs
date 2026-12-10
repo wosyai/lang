@@ -62,6 +62,7 @@ pub struct UploadedBlob<'a> {
 impl UploadedBlob<'_> {
     pub fn id(&self) -> BlobId { self.id }
     pub fn total_bytes(&self) -> u64 { self.total_bytes }
+    pub(crate) fn belongs_to(&self, cas: &CasStore) -> bool { std::ptr::eq(self.cas, cas) }
 }
 
 struct DigestWriter<'a> {

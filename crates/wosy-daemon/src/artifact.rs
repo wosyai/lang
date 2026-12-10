@@ -178,6 +178,91 @@ pub(crate) fn artifact_node(manifest: &Manifest, signer: &str, signature: &[u8])
         Ok(Node::new(NodeKind::ArtifactManifest, data, edges)?.with_blobs(vec![manifest.binary]))
 }
 
+/// Public signers read from the exact locked package revision, not from the
+/// candidate's manifest or the builder's environment.
+pub struct LockedSignerKeys<'a> {
+    pub package: [u8; 32],
+    pub source: NodeId,
+    pub keys: &'a BTreeMap<String, Vec<u8>>,
+}
+
+pub struct StagedAcceptance<'a> {
+    pub build_root: wosy_protocol::Identity,
+    pub key: ArtifactKey,
+    pub now_unix_millis: u64,
+    pub grant: crate::graph::LeaseGrant,
+    pub signed: SignedArtifact,
+    pub upload: &'a crate::graph::UploadedBlob<'a>,
+}
+
+struct NativeVerification<'a, V> {
+    signatures: &'a V,
+    cas: &'a crate::graph::CasStore,
+}
+impl<V: Verification> Verification for NativeVerification<'_, V> {
+    fn verify_signature(&self, key: &[u8], bytes: &[u8], signature: &[u8]) -> Result<bool, Error> {
+        self.signatures.verify_signature(key, bytes, signature)
+    }
+    fn verify_blob(&self, id: BlobId) -> Result<bool, Error> {
+        self.cas.verify_blob(id)?;
+        Ok(true)
+    }
+}
+
+/// Accept a signed result only for a recipe selected by this authenticated
+/// Build. A storage caller holds its upload lease through durable pinning.
+pub async fn accept_and_pin(
+    store: &crate::graph::GraphStore,
+    cas: &crate::graph::CasStore,
+    locked: LockedSignerKeys<'_>,
+    acceptance: StagedAcceptance<'_>,
+    verifier: &impl Verification,
+) -> Result<crate::graph::SnapshotId, Error> {
+    use crate::graph::RootKind;
+    use crate::projection::{BuildRecord, Producer};
+    use wosy_protocol::Outcome;
+
+    cas.check_owner(store)?;
+    if !acceptance.upload.belongs_to(cas) || acceptance.upload.id() != acceptance.signed.manifest.binary
+        || acceptance.grant.expires_unix_millis <= acceptance.now_unix_millis
+    {
+        return Err(Error::Invalid("artifact upload has no matching active publication scope"));
+    }
+    let (_, read) = store.read_authorized(
+        acceptance.build_root, acceptance.grant.principal, acceptance.now_unix_millis,
+    ).await?.ok_or(Error::Invalid("no authorized Build root for signed artifact"))?;
+    let build = read.component_async(RootKind::Build).await?
+        .ok_or(Error::Invalid("signed artifact does not name a published Build"))?;
+    let (phase, selected): (Producer, BuildRecord) = serde_json::from_slice(build.data())?;
+    let Producer::Build { version } = phase else { return Err(Error::Invalid("selected result is not Build")); };
+    if selected.outcome != Outcome::Accepted {
+        return Err(Error::Invalid("a rejected Build cannot accept an uploaded artifact"));
+    }
+    let selection = selected.artifacts.iter().find(|selection| selection.key.0 == acceptance.key.0)
+        .ok_or(Error::Invalid("signed artifact recipe was not selected by the authorized Build"))?;
+    let recipe = read.selected_child_async(&build, selection.recipe.wire()).await?
+        .ok_or(Error::Invalid("selected Build lacks the signed variant's rooted recipe"))?;
+    let expected = ArtifactInputs::from_recipe(&recipe)?;
+    if expected.key()? != acceptance.key || expected.package != locked.package
+        || expected.source != locked.source || expected.producer != version
+    {
+        return Err(Error::Invalid("public signing keys do not belong to the locked artifact inputs"));
+    }
+    let accepted = VerifiedArtifact::accept(
+        acceptance.signed, &expected, locked.keys, &NativeVerification { signatures: verifier, cas },
+    )?;
+    let accepted_node = accepted.graph_node()?;
+    let mut snapshot = read.selected_snapshot()?;
+    drop(read);
+    snapshot.roots.insert(RootKind::AcceptedArtifact, accepted_node.id()?);
+    let root = store.publish_with_lease(&snapshot, [accepted_node], Some(acceptance.grant)).await?;
+    // Retain each exact verified bytes/recipe pair independently.
+    let key = blake3::Hash::from_bytes(acceptance.key.0).to_hex();
+    let binary = blake3::Hash::from_bytes(acceptance.upload.id().wire().0).to_hex();
+    store.confirm_pin(acceptance.grant.principal, &format!("artifact/{key}/{binary}"), root, cas).await?;
+    Ok(root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
