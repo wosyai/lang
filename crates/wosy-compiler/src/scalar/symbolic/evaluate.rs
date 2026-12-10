@@ -789,7 +789,7 @@ enum Selected {
 enum Resume {
     Call { occurrence: usize, activation: ActivationId },
     Compound { site: SemanticAssignmentSite, lane: usize, activation: ActivationId },
-    Allocation { block: usize, item: usize, activation: ActivationId },
+    Allocation { block: usize, item: usize, resume: Point, activation: ActivationId },
     Initialization { resume: Point },
 }
 
@@ -912,8 +912,13 @@ struct FrozenAssignment {
 #[derive(Clone)]
 struct RawArrayInitialization {
     view: ReboundArray,
-    payload: SemanticType,
-    layout: super::super::ScalarLayout,
+    payload: RawArrayPayload,
+}
+
+#[derive(Clone)]
+enum RawArrayPayload {
+    Literal { ty: SemanticType, layout: super::super::ScalarLayout },
+    Generated,
 }
 
 #[derive(Clone)]
@@ -982,6 +987,7 @@ struct ImplicitCall {
     callee: SelectedCallee,
     selector: SemanticInvocationTarget,
     arguments: Vec<Value>,
+    resume_at: Option<Point>,
 }
 
 pub struct ClosedReturn {
@@ -1123,7 +1129,8 @@ impl ExecutionPartition {
             ObservedCallSite::Allocation { block, item, .. } => (
                 TraceStep::AllocationCall { caller: root.clone(), block, item, target: target.root(),
                     type_arguments: target.type_arguments().into() },
-                Resume::Allocation { block, item, activation: id.clone() },
+                Resume::Allocation { block, item,
+                    resume: selected.resume_at.unwrap_or(Point::MaterializeBinding { block, item }), activation: id.clone() },
             ),
             ObservedCallSite::Expression(_) => unreachable!("ordinary invocations use the observed expression"),
         };
@@ -2038,7 +2045,7 @@ impl PreparedExecution<'_> {
                         result.start_implicit(&mut work, state, current_activation.as_ref(), ids, ImplicitCall {
                             site: ObservedCallSite::Compound { site, lane, destination },
                             graph: callee_graph, callee: SelectedCallee::Nominal(target.clone()),
-                            selector: SemanticInvocationTarget::Instance(target), arguments: args,
+                            selector: SemanticInvocationTarget::Instance(target), arguments: args, resume_at: None,
                         });
                         break 'step;
                     }
@@ -2135,9 +2142,9 @@ impl PreparedExecution<'_> {
                         break 'step;
                     }
                     let request = (|| {
-                        let SemanticLookup::Found(binding) = self.generator_materialization(root, occurrence) else { return None; };
+                        let SemanticLookup::Found((block, item, binding)) = self.generator_materialization(root, occurrence) else { return None; };
                         let [receiver] = binding.receivers.as_slice() else { return None; };
-                        if binding.materialization != SemanticMaterialization::GeneratedArray || receiver.allocator.is_some()
+                        if binding.materialization != SemanticMaterialization::GeneratedArray
                             || !matches!(binding.initialization, SemanticBindingStep::Values { primary, .. } if primary == occurrence)
                         { return None; }
                         let input = self.generation_inputs(root, occurrence, frame, &state.path)?;
@@ -2146,17 +2153,101 @@ impl PreparedExecution<'_> {
                         let success = *edges.iter().find(|edge| edge.guard == Guard::Materialized { success: true })?;
                         let failure = *edges.iter().find(|edge| edge.guard == Guard::Materialized { success: false })?;
                         if edges.len() != 2 { return None; }
-                        Some((success, failure, super::raw::allocation_array_success(&state.path, &input.extent, &layout)))
+                        let allocator_operand = match receiver.allocator {
+                            Some(Node::Expression(operand)) => Some(operand), None => None, _ => return None,
+                        };
+                        Some((success, failure, block, item, allocator_operand, input, layout))
                     })();
-                    let Some((success, failure, accepted)) = request else {
+                    let Some((success, failure, block, item, allocator_operand, input, layout)) = request else {
                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                         break 'step;
                     };
-                    for path in accepted {
-                        let mut next = state.clone();
-                        next.path = path;
-                        next.trace.push(TraceStep::Branch { root: root.clone(), edge: success });
-                        work.schedule((success.to, next), current_activation.as_ref());
+                    if let Some(operand) = allocator_operand {
+                        if let Some(returned) = frame.allocator_returns.remove(&(block, item)) {
+                            let release = frame.allocator_release.remove(&(block, item));
+                            match returned {
+                                Value::Null => (), // follow the exact failure edge below
+                                Value::Place(SymbolicPlace::Raw { allocation, offset }) => {
+                                    let valid = match initialized_cell(&allocation, &state.memory) {
+                                        Some(Value::RawAllocation(data)) =>
+                                            data.backing_range(&state.path, &offset, &input.extent, &layout)
+                                                .is_some_and(|test| state.path.fact(&test) == ConditionFact::AlwaysTrue),
+                                        _ => false,
+                                    };
+                                    if !valid {
+                                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                        break 'step;
+                                    }
+                                    frame.raw_array_initializers.insert((block, item), RawArrayInitialization {
+                                        view: ReboundArray {
+                                            generation: ids.array_instance(), extent: input.extent,
+                                            element: input.element, layout, allocation, address: offset, release,
+                                        },
+                                        payload: RawArrayPayload::Generated,
+                                    });
+                                    state.trace.push(TraceStep::Branch { root: root.clone(), edge: success });
+                                    work.schedule((success.to, state), current_activation.as_ref());
+                                    break 'step;
+                                }
+                                _ => {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                    break 'step;
+                                }
+                            }
+                        } else {
+                            let maximum = u64::MAX.checked_div(layout.size).unwrap_or(u64::MAX);
+                            let valid = super::Condition::And(
+                                Box::new(super::raw::compare(input.extent.clone(), Term::constant(0), Relation::Ge)),
+                                Box::new(super::raw::compare(input.extent.clone(), Term::constant(maximum), Relation::Le)),
+                            );
+                            let valid_paths = state.path.refine(&valid, true);
+                            let callee = if valid_paths.is_empty() { None } else { (|| {
+                                let (ty, value) = self.selected_allocator_value(root, operand, frame, &state.memory)?;
+                                let callee = self.allocator_callback(&ty, value, AllocatorField::Allocate)?;
+                                if let Some(release) = self.allocator_callback(&ty, value, AllocatorField::Free) {
+                                    frame.allocator_release.insert((block, item), release);
+                                }
+                                let SemanticLookup::Found(graph) = self.graph(&callee.target().root()) else { return None; };
+                                Some((callee, graph))
+                            })() };
+                            for path in state.path.refine(&valid, false) {
+                                let mut next = state.clone();
+                                next.path = path;
+                                next.trace.push(TraceStep::Branch { root: root.clone(), edge: failure });
+                                let frame = next.frames.last_mut().expect("overflowed materialization frame");
+                                frame.allocator_release.remove(&(block, item));
+                                frame.values.insert(Node::Expression(occurrence), vec![Value::NoAllocation]);
+                                work.schedule((failure.to, next), current_activation.as_ref());
+                            }
+                            let bytes = Value::ScaledInteger(super::ScaledInteger {
+                                term: Difference::new(input.extent, Term::constant(0)),
+                                scale: layout.size.into(), bias: 0.into(),
+                            });
+                            let align = Value::Integer(Term::constant(layout.alignment));
+                            for path in valid_paths {
+                                if let Some((callee, graph)) = &callee {
+                                    let mut next = state.clone();
+                                    next.path = path;
+                                    result.start_implicit(&mut work, next, current_activation.as_ref(), ids, ImplicitCall {
+                                        site: ObservedCallSite::Allocation { block, item, allocator_operand: operand },
+                                        graph: Arc::clone(graph), callee: callee.clone(),
+                                        selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
+                                        arguments: vec![bytes.clone(), align.clone()], resume_at: Some(point),
+                                    });
+                                } else {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(), point, path });
+                                }
+                            }
+                            break 'step;
+                        }
+                    } else {
+                        let accepted = super::raw::allocation_array_success(&state.path, &input.extent, &layout);
+                        for path in accepted {
+                            let mut next = state.clone();
+                            next.path = path;
+                            next.trace.push(TraceStep::Branch { root: root.clone(), edge: success });
+                            work.schedule((success.to, next), current_activation.as_ref());
+                        }
                     }
                     state.trace.push(TraceStep::Branch { root: root.clone(), edge: failure });
                     state.frames.last_mut().expect("materialization failure frame")
@@ -2359,7 +2450,7 @@ impl PreparedExecution<'_> {
                                             generation: ids.array_instance(), extent, element: (**element).clone(),
                                             layout: element_layout, allocation, address: offset, release,
                                         },
-                                        payload, layout,
+                                        payload: RawArrayPayload::Literal { ty: payload, layout },
                                     })
                                 })();
                                 let Some(backing) = backing else {
@@ -2399,7 +2490,7 @@ impl PreparedExecution<'_> {
                                 result.start_implicit(&mut work, state, current_activation.as_ref(), ids, ImplicitCall {
                                     site: ObservedCallSite::Allocation { block, item, allocator_operand: operand },
                                     graph: callee_graph, callee, selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
-                                    arguments: vec![Value::Integer(size), align],
+                                    arguments: vec![Value::Integer(size), align], resume_at: None,
                                 });
                                 break 'step;
                             }
@@ -3286,9 +3377,8 @@ impl PreparedExecution<'_> {
                             });
                             work.returned(&activation, row, (destination, state));
                         }
-                        Some(Resume::Allocation { block, item, activation }) => {
+                        Some(Resume::Allocation { block, item, resume: destination, activation }) => {
                             let parent = state.frames.last_mut().expect("fallible allocation caller");
-                            let destination = Point::MaterializeBinding { block, item };
                             let [value] = outputs.as_slice() else {
                                 result.pending.push(PendingExecution { root: parent.graph.root().clone(), point: destination,
                                     trace: state.trace, path: state.path });
@@ -3947,7 +4037,10 @@ impl PreparedExecution<'_> {
                     }
                 }
                 let mut raw_initializer = state.raw_array_initializers.remove(&(block, item));
-                if binding.receivers.iter().any(|r| r.allocator.is_some())
+                let generated_failed = binding.materialization == SemanticMaterialization::GeneratedArray
+                    && matches!(binding.initialization, SemanticBindingStep::Values { primary, .. }
+                        if matches!(one(&state.values, Node::Expression(primary)), Some(Value::NoAllocation)));
+                if binding.receivers.iter().any(|r| r.allocator.is_some()) && !generated_failed
                     && (binding.receivers.len() != 1 || raw_initializer.is_none())
                 { return false; }
                 for receiver in binding.receivers {
@@ -3986,14 +4079,25 @@ impl PreparedExecution<'_> {
                             )))
                         },
                     };
-                    if let Some(RawArrayInitialization { view, payload, layout }) = raw_initializer.take() {
+                    if let Some(RawArrayInitialization { view, payload }) = raw_initializer.take() {
                         let Some(initialized) = initial.as_ref() else { return false; };
                         let Some(Value::RawAllocation(data)) = initialized_cell(&view.allocation, memory)
                             else { return false; };
-                        let Some((mut accepted, outside)) = data.written(path, &view.address, &payload, &layout, initialized)
-                            else { return false; };
-                        if !outside.is_empty() || accepted.len() != 1 { return false; }
-                        let (_, updated) = accepted.pop().expect("exact backing write");
+                        let updated = match payload {
+                            RawArrayPayload::Literal { ty, layout } => {
+                                let Some((mut accepted, outside)) = data.written(path, &view.address, &ty, &layout, initialized)
+                                    else { return false; };
+                                if !outside.is_empty() || accepted.len() != 1 { return false; }
+                                accepted.pop().expect("exact backing write").1
+                            }
+                            RawArrayPayload::Generated => {
+                                let Value::SparseArray(array) = initialized else { return false; };
+                                if array.extent != view.extent || array.cells.element != view.element { return false; }
+                                let Some(stored) = data.written_generated(path, &view.address, &view.layout, array)
+                                    else { return false; };
+                                stored
+                            }
+                        };
                         if !memory.write(ids, &view.allocation, Value::RawAllocation(updated)) { return false; }
                         initial = Some(Value::ReboundArray(Arc::new(view)));
                     }

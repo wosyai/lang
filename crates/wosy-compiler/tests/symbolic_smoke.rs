@@ -2484,7 +2484,7 @@ fn a_symbolically_sized_raw_allocation_covers_its_last_correlated_element() {
                 *?u8 base = core.alloc(size, 4, core.global_region());
                 if (base == null) { true } else {
                     *?u32 typed = core.pointer_cast<*?u32>(base);
-                    *?u32 tail = core.offset<u32>(typed, core.sub_wrapping<u64>(count, 1));
+                    *?u32 tail = core.offset<u32>(typed, core.bitcast<i64>(core.sub_wrapping<u64>(count, 1)));
                     core.store<u32>(tail, 181);
                     bool observed = core.load<u32>(tail) == 181;
                     core.free(base, core.global_region());
@@ -2506,6 +2506,66 @@ fn a_symbolically_sized_raw_allocation_covers_its_last_correlated_element() {
         else { panic!("actual checked flow"); };
     assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
     assert!(run.returns.len() >= 3, "include the bypass, explicit null and successful allocation");
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn custom_generated_array_keeps_symbolic_extent_and_aliases_its_raw_backing() {
+    struct FactoryGate;
+    impl RegionInputs for FactoryGate {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_generator(&self, target: &SemanticInstanceId, _: &SemanticInvocationTarget) -> bool {
+            target.template.function.name == "factory"
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "generated-allocator.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        u64(u64) factory = fn(index) { index };
+        bool(u64) checked = fn(count) {
+            if (count == 0 || count > 100000000) { true } else {
+                *?u8 backing = null;
+                Allocator heap = {
+                    .alloc = fn(size, align) { unsafe {
+                        backing = core.alloc(size, align, core.global_region());
+                        backing
+                    } },
+                    .free_all = fn { unsafe { core.free(backing, core.global_region()); }; },
+                };
+                $heap u64[] generated =? [factory; count];
+                bool ok = if (&generated == null) { backing == null } else { unsafe {
+                    u64 tail = core.sub_wrapping<u64>(count, 1);
+                    *?u64 raw = core.offset<u64>(core.pointer_cast<*?u64>(backing), core.bitcast<i64>(tail));
+                    bool same = core.load<u64>(raw) == tail && generated[tail] == tail;
+                    core.store<u64>(raw, 181);
+                    bool reflected = generated[tail] == 181 && core.array_len(&generated) == count;
+                    core.invalidate(&generated);
+                    same && reflected
+                } };
+                core.free_all(heap);
+                ok
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "checked".into(),
+    }).result else { panic!("typed generated allocator fixture"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U64).unwrap();
+    let (input_path, count) = ty.constrain_input(&PathCondition::default(), Variable(606)).unwrap();
+    let SemanticLookup::Found(run) = eval.partition_callable_with_inputs(
+        &Root::Callable(body.template_id().unwrap().clone()), input_path,
+        Arc::from([RegionInput::Ready(Value::Integer(count))]), &mut FactoryGate,
+    ) else { panic!("actual checked flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.returns.iter().any(|row| row.trace.steps().iter().any(|event| matches!(event, TraceStep::ExactGenerator { .. }))));
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }

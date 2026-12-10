@@ -22,10 +22,30 @@ struct RawHistory(Option<Arc<RawWrite>>);
 #[derive(Debug)]
 struct RawWrite {
     offset: RawByteAddress,
-    ty: SemanticType,
-    width: u64,
-    value: Value,
+    content: RawWriteValue,
     prior: Option<Arc<RawWrite>>,
+}
+
+#[derive(Debug)]
+enum RawWriteValue {
+    Typed { ty: SemanticType, width: u64, value: Value },
+    /// One initialization of the actual backing, retaining the factory's
+    /// sparse/closed cell semantics rather than filling a dense vector.
+    Generated { array: super::SparseArray, layout: ScalarLayout, end: RawByteAddress },
+}
+
+struct TypedRawWrite<'a> {
+    offset: &'a RawByteAddress,
+    ty: &'a SemanticType,
+    width: u64,
+    value: &'a Value,
+}
+
+impl RawWrite {
+    fn typed(&self) -> Option<TypedRawWrite<'_>> {
+        let RawWriteValue::Typed { ty, width, value } = &self.content else { return None; };
+        Some(TypedRawWrite { offset: &self.offset, ty, width: *width, value })
+    }
 }
 
 impl Drop for RawHistory {
@@ -69,12 +89,32 @@ impl RawAllocation {
         let store = Self {
             extent: self.extent.clone(), alignment: self.alignment, target: self.target,
             history: RawHistory(Some(Arc::new(RawWrite {
-                offset: offset.clone(), ty: ty.clone(), width: layout.size,
-                value: value.clone(), prior: self.history.0.clone(),
+                offset: offset.clone(),
+                content: RawWriteValue::Typed { ty: ty.clone(), width: layout.size, value: value.clone() },
+                prior: self.history.0.clone(),
             }))),
         };
         Some((path.refine(&inside, true).into_iter().map(|path| (path, store.clone())).collect(),
             path.refine(&inside, false)))
+    }
+
+    pub(super) fn written_generated(
+        &self, path: &PathCondition, offset: &RawByteAddress, layout: &ScalarLayout, array: &super::SparseArray,
+    ) -> Option<Self> {
+        let contained = self.backing_range(path, offset, &array.extent, layout)?;
+        if path.fact(&contained) != super::ConditionFact::AlwaysTrue { return None; }
+        if layout.size == 0 || path.fact(&compare(array.extent.clone(), Term::constant(0), Relation::Eq))
+            == super::ConditionFact::AlwaysTrue
+        { return Some(self.clone()); }
+        let end = offset.index(path, &Value::Integer(array.extent.clone()), layout.size)?;
+        Some(Self {
+            extent: self.extent.clone(), alignment: self.alignment, target: self.target,
+            history: RawHistory(Some(Arc::new(RawWrite {
+                offset: offset.clone(),
+                content: RawWriteValue::Generated { array: array.clone(), layout: layout.clone(), end },
+                prior: self.history.0.clone(),
+            }))),
+        })
     }
 
     pub(super) fn read(
@@ -161,21 +201,28 @@ impl RawAllocation {
         let mut node = self.history.0.as_deref();
         while let Some(write) = node {
             node = write.prior.as_deref();
+            let Some(write) = write.typed() else {
+                let RawWriteValue::Generated { end, .. } = &write.content else { unreachable!() };
+                if generated_disjoint(&write.offset, end, offset, layout.size, path)
+                    .is_some_and(|disjoint| path.fact(&disjoint) == AlwaysTrue)
+                { continue; }
+                return None;
+            };
             if write.width == 0 { continue; }
             let disjoint = [
-                offset.translated(layout.size).compare(&write.offset, path, Relation::Le),
+                offset.translated(layout.size).compare(write.offset, path, Relation::Le),
                 write.offset.translated(write.width).compare(offset, path, Relation::Le),
             ].into_iter().flatten().any(|test| path.fact(&test) == AlwaysTrue);
             if disjoint { continue; }
-            if &write.ty == ty && write.width == layout.size
-                && offset.compare(&write.offset, path, Relation::Eq)
+            if write.ty == ty && write.width == layout.size
+                && offset.compare(write.offset, path, Relation::Eq)
                     .is_some_and(|test| path.fact(&test) == AlwaysTrue)
             {
-                let Value::Array(base) = &write.value else { return None; };
+                let Value::Array(base) = write.value else { return None; };
                 if u64::try_from(base.authored_length()).ok()? != length { return None; }
                 return Some(overlays.into_iter().rev().fold(base.clone(), |array, (index, value)| array.written(index, value)));
             }
-            if &write.ty != element || write.width != stride { return None; }
+            if write.ty != element || write.width != stride { return None; }
             let index = write.offset.relative_element(offset, path, stride)?;
             let range = super::array::within_length(&index, Term::constant(length));
             if path.fact(&range) != AlwaysTrue { return None; }
@@ -198,34 +245,57 @@ impl RawAllocation {
             if remaining.is_empty() { break; }
             let mut older = Vec::new();
             for state in remaining {
-                if let Some(projected) = project_stored_array_element(write, ty, layout, offset, &state) {
+                let Some(write) = write.typed() else {
+                    let RawWriteValue::Generated { array, layout: stored_layout, end } = &write.content else { unreachable!() };
+                    if &array.cells.element == ty && stored_layout == layout {
+                        if let Some(index) = offset.relative_element(&write.offset, &state, layout.size) {
+                            let inside = super::array::within_length(&index, array.extent.clone());
+                            older.extend(state.refine(&inside, false));
+                            for admissible in state.refine(&inside, true) {
+                                for (condition, content) in array.cells.read(&admissible, &index) {
+                                    match content {
+                                        super::CellContent::Known(value) => exact.push((condition, value)),
+                                        super::CellContent::Unwritten { .. } => open.push(condition),
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(disjoint) = generated_disjoint(&write.offset, end, offset, layout.size, &state) {
+                        older.extend(state.refine(&disjoint, true));
+                        open.extend(state.refine(&disjoint, false));
+                    } else { open.push(state); }
+                    continue;
+                };
+                if let Some(projected) = project_stored_array_element(&write, ty, layout, offset, &state) {
                     exact.extend(projected.values);
                     // These are whole element lanes on either side of the
                     // stored array, not partial overlaps of the same bytes.
                     older.extend(projected.outside);
                     continue;
                 }
-                if matches!(write.value, Value::Record(_)) && write.width >= layout.size && &write.ty != ty {
+                if matches!(write.value, Value::Record(_)) && write.width >= layout.size && write.ty != ty {
                     // Record fields need one exact displacement; their
                     // varying layout cannot be divided by a guessed stride.
-                    let bounds = offset.difference_bounds(&write.offset, &state);
+                    let bounds = offset.difference_bounds(write.offset, &state);
                     let displacement = bounds.low.filter(|first| Some(first) == bounds.high.as_ref())
                         .and_then(|first| u64::try_from(first).ok());
                     if let Some(value) = displacement.filter(|delta|
                         delta.checked_add(layout.size).is_some_and(|end| end <= write.width))
-                        .and_then(|delta| project(&write.ty, &write.value, delta))
+                        .and_then(|delta| project(write.ty, write.value, delta))
                     {
                         exact.push((state, value));
                         continue;
                     }
                 }
-                let same = offset.compare(&write.offset, &state, Relation::Eq);
+                let same = offset.compare(write.offset, &state, Relation::Eq);
                 let unknown = if let Some(same) = same.filter(|_| write.width == layout.size) {
                     for path in state.refine(&same, true) {
-                        if &write.ty == ty {
+                        if write.ty == ty {
                             exact.push((path, write.value.clone()));
                         } else if let Some(value) =
-                            super::machine_scalar::bitcast_numeric(&path, &write.ty, ty, &write.value)
+                            super::machine_scalar::bitcast_numeric(&path, write.ty, ty, write.value)
                         {
                             exact.push((path, value));
                         } else {
@@ -235,7 +305,7 @@ impl RawAllocation {
                     state.refine(&same, false)
                 } else { vec![state] };
                 for state in unknown {
-                    let before = offset.translated(layout.size).compare(&write.offset, &state, Relation::Le);
+                    let before = offset.translated(layout.size).compare(write.offset, &state, Relation::Le);
                     let after = write.offset.translated(write.width).compare(offset, &state, Relation::Le);
                     if let (Some(before), Some(after)) = (before, after) {
                         let disjoint = Condition::Or(Box::new(before), Box::new(after));
@@ -275,6 +345,13 @@ impl RawAllocation {
         let mut history = self.history.0.as_deref();
         while let Some(write) = history {
             history = write.prior.as_deref();
+            let Some(write) = write.typed() else {
+                let RawWriteValue::Generated { end, .. } = &write.content else { unreachable!() };
+                if generated_disjoint(&write.offset, end, offset, layout.size, path)
+                    .is_some_and(|disjoint| path.fact(&disjoint) == super::ConditionFact::AlwaysTrue)
+                { continue; }
+                return None;
+            };
             let bounds = write.offset.difference_bounds(offset, path);
             let (first, last) = (bounds.low?, bounds.high?);
             if first >= width.into() || last <= -num_bigint::BigInt::from(write.width) { continue; }
@@ -283,9 +360,9 @@ impl RawAllocation {
             let left = usize::try_from(start.max(0)).ok()?;
             let right = usize::try_from((start + i128::from(write.width)).min(width as i128)).ok()?;
             if seen[left..right].iter().all(|covered| *covered) { continue; }
-            let writer_width = super::machine_scalar::byte_width(&write.ty)?;
+            let writer_width = super::machine_scalar::byte_width(write.ty)?;
             if u64::try_from(writer_width).ok()? != write.width { return None; }
-            let bits = super::machine_scalar::observed_bits(path, &write.ty, &write.value)?;
+            let bits = super::machine_scalar::observed_bits(path, write.ty, write.value)?;
             for target in left..right {
                 if seen[target] { continue; }
                 let writer = usize::try_from(target as i128 - start).ok()?;
@@ -470,16 +547,25 @@ fn read_literal_bytes(
     Some((values, outside))
 }
 
+fn generated_disjoint(
+    start: &RawByteAddress, end: &RawByteAddress, offset: &RawByteAddress, width: u64, path: &PathCondition,
+) -> Option<Condition> {
+    Some(Condition::Or(
+        Box::new(offset.translated(width).compare(start, path, Relation::Le)?),
+        Box::new(end.compare(offset, path, Relation::Le)?),
+    ))
+}
+
 fn project_stored_array_element(
-    write: &RawWrite, element: &SemanticType, layout: &ScalarLayout, offset: &RawByteAddress,
+    write: &TypedRawWrite<'_>, element: &SemanticType, layout: &ScalarLayout, offset: &RawByteAddress,
     path: &PathCondition,
 ) -> Option<super::ArrayProjection> {
-    let (SemanticType::Array { element: stored, length }, Value::Array(array)) = (&write.ty, &write.value)
+    let (SemanticType::Array { element: stored, length }, Value::Array(array)) = (write.ty, write.value)
         else { return None; };
     if stored.as_ref() != element || layout.size == 0 || write.width != layout.size.checked_mul(*length)?
         || u64::try_from(array.authored_length()).ok()? != *length
     { return None; }
-    let index = offset.relative_element(&write.offset, path, layout.size)?;
+    let index = offset.relative_element(write.offset, path, layout.size)?;
     let projected = array.project(path, &index);
     // A newer whole-array write shadows the older history. If the lane
     // cannot be projected over every inside state, it cannot borrow bytes.

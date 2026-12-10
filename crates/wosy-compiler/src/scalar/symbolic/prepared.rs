@@ -71,10 +71,10 @@ impl<'p> PreparedExecution<'p> {
 
     pub(super) fn generator_materialization(
         &mut self, root: &SemanticExecutionAddress, ordinal: usize,
-    ) -> SemanticLookup<SemanticBindingInstall> {
+    ) -> SemanticLookup<(usize, usize, SemanticBindingInstall)> {
         match self.reads.read(SemanticQuery::GeneratorMaterialization { root: root.clone(), ordinal }) {
             SemanticLookup::Found(SemanticFact::GeneratorMaterialization { block, item }) =>
-                self.binding_install(root, block, item),
+                self.binding_install(root, block, item).map(|binding| (block, item, binding)),
             SemanticLookup::Absent => SemanticLookup::Absent,
             SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,
             _ => SemanticLookup::Unavailable,
