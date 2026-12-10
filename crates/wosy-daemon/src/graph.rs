@@ -745,7 +745,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_comptime_reuses_value_without_losing_invocation_after_reopen() {
-        use crate::comptime::{AcceptedComptime, ComptimeInputs, ComptimeValue, ExpectedInvocation, accept_results};
+        use crate::comptime::{AcceptedComptime, ComptimeInputs, ComptimeValue, ExpectedInvocation, accept_with_source};
         use wosy_protocol::Identity;
         let dir = Temp::new();
         let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
@@ -759,7 +759,12 @@ mod tests {
             build_permissions: id, comptime_builder: id, watch_rules: id, matching_files: BTreeMap::new(), watch_fingerprints: None,
         };
         let value = ComptimeValue { evaluated_key: input.key().unwrap(), value: vec![42] };
-        let invocations = [Identity([7; 32]), Identity([8; 32])];
+        let anchors = [leaf(NodeKind::ComptimeSource, 7), leaf(NodeKind::ComptimeSource, 8)];
+        let invocations = anchors.each_ref().map(|anchor| anchor.id().unwrap().wire());
+        let source = anchors.iter().map(|anchor| {
+            let id = anchor.id().unwrap();
+            (id.0, id)
+        }).collect();
         let mut expected: Vec<_> = invocations.iter().map(|&fragment|
             ExpectedInvocation { fragment, inputs: input.clone(), retained: Some(std::sync::Arc::new(value.clone())) }).collect();
         // More than one leaf and an independent keyed specialization for
@@ -772,11 +777,12 @@ mod tests {
                 inputs: specialized,
             });
         }
-        let (root, evaluations) = accept_results(Identity([1; 32]), expected,
-            vec![], |_, _| Ok(())).unwrap();
+        let (root, evaluations) = accept_with_source(Identity([1; 32]), expected,
+            vec![], &source, |_, _| Ok(())).unwrap();
         assert!(evaluations.iter().filter(|node| node.kind() == NodeKind::ComptimeLookup).count() > 1);
         snapshot.roots.insert(RootKind::Comptime, root.id().unwrap());
         nodes.extend(evaluations);
+        nodes.extend(anchors);
         nodes.extend([dependency, root]);
         let saved = graph.publish(&snapshot, nodes).await.unwrap();
         graph.close().await.unwrap();
@@ -784,6 +790,15 @@ mod tests {
         let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
         let read = graph.read(saved).await.unwrap().unwrap();
         let accepted = AcceptedComptime::read(&read).await.unwrap();
+        let evaluation_root = read.component_async(RootKind::Comptime).await.unwrap().unwrap();
+        let mut restored_sources = BTreeSet::new();
+        for binding in read.selected_children_async(&evaluation_root, EdgeKind::Contains).await.unwrap() {
+            if let Some(anchor) = read.selected_relation_async(&binding, EdgeKind::AppliesTo, 0).await.unwrap() {
+                assert_eq!(anchor.kind(), NodeKind::ComptimeSource);
+                restored_sources.insert(anchor.id().unwrap().wire());
+            }
+        }
+        assert_eq!(restored_sources, invocations.into_iter().collect());
         let specialization = Identity(input.specialize);
         assert_eq!(accepted.get(invocations[0], specialization, &input), Some(&value));
         assert_eq!(accepted.get(invocations[1], specialization, &input), Some(&value));
