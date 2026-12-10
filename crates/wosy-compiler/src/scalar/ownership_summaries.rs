@@ -26,6 +26,7 @@ struct CallRule {
     destination: Port,
     label: Loan,
     arguments: Arc<BTreeMap<usize, Vec<Port>>>,
+    captured: BTreeMap<Loan, Vec<Port>>,
 }
 
 struct SummaryWorklist {
@@ -86,7 +87,16 @@ impl SummaryWorklist {
                     }
                     SummarySource::LocalBorrow(_) | SummarySource::FromInvocation(_) =>
                         self.add(destination, SummarySource::FromInvocation(rule.label)),
-                    SummarySource::Context(_) | SummarySource::PendingInvocation(_) =>
+                    SummarySource::Context(port) => {
+                        let Some(actual) = rule.captured.get(&port).cloned() else {
+                            self.add(destination, SummarySource::PendingInvocation(rule.label));
+                            continue;
+                        };
+                        for from in actual {
+                            self.forward(from, destination);
+                        }
+                    }
+                    SummarySource::PendingInvocation(_) =>
                         self.add(destination, SummarySource::PendingInvocation(rule.label)),
                 }
             }
@@ -99,7 +109,7 @@ impl SummaryWorklist {
 /// graph and actual direct or lexically resolved targets. Every unknown target
 /// or nonlocal caller context is explicit. An empty may-source result is
 /// not evidence of non-nullness, release, or termination.
-pub(super) fn summarize_direct(
+pub(super) fn summarize_calls(
     bodies: &BTreeMap<SemanticExecutionAddress, (&LocalOriginFacts, &BodyObservations)>,
 ) -> BTreeMap<Output, BTreeSet<SummarySource>> {
     let mut size = 0;
@@ -160,13 +170,31 @@ pub(super) fn summarize_direct(
             };
             unresolved |= targets.is_empty();
             for target in targets {
-                let Some(root) = outputs.get(&(target, loan.output)) else {
+                let Some(root) = outputs.get(&(target.clone(), loan.output)) else {
                     unresolved = true;
                     continue;
                 };
+                let Some((callee, _)) = bodies.get(&target) else {
+                    unresolved = true;
+                    continue;
+                };
+                let captures = observed.captured_call_values.iter().filter(|row|
+                    row.invocation == loan.invocation && row.origin.is_some()
+                        && !row.possible_loans.is_empty()
+                        && facts.closures[row.construction].construction.invocation_root == target
+                );
+                let mut captured = BTreeMap::<Loan, Vec<Port>>::new();
+                for row in captures {
+                    for port in &callee.incoming_loans {
+                        if matches!(&port.source, IncomingSource::Capture(cell) if *cell == row.source) {
+                            captured.entry(port.loan).or_default().extend(row.possible_loans.iter().map(|loan| start + loan.0));
+                        }
+                    }
+                }
                 let index = state.rules.len();
                 state.rules.push(CallRule {
                     destination, label: loan.loan, arguments: actual_arguments[&(body.clone(), loan.invocation)].clone(),
+                    captured,
                 });
                 for &port in root {
                     state.calls[port].push(index);
@@ -206,6 +234,12 @@ mod tests {
     *u8(*u8) identity = fn(value) { value };
     identity(parameter)
 };
+*u8(*u8, *u8) capture_value = fn(left, right) {
+    *u8 choice = left;
+    *u8() view = fn { choice };
+    choice = right;
+    view()
+};
 %%end"#.to_owned(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
@@ -215,7 +249,7 @@ mod tests {
         ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
         let mut query = prepared.semantic_queries();
         let mut bodies = BTreeMap::new();
-        for name in ["bounce", "inspect", "invoke_local"] {
+        for name in ["bounce", "inspect", "invoke_local", "capture_value"] {
             let id = SemanticBodyId { module: (&source).into(), name: name.into() };
             let SemanticLookup::Found(templates) = prepared.semantic_templates(&id).result else {
                 panic!("missing template for {name}");
@@ -233,10 +267,24 @@ mod tests {
             (root, observe_body(facts, |_, _, _| IndexRelation::Unknown))).collect::<BTreeMap<_, _>>();
         let prepared = bodies.iter().map(|(root, facts)|
             (root.clone(), (facts, &observations[&root]))).collect();
-        let result = summarize_direct(&prepared);
-        assert_eq!(result.len(), 4);
-        for sources in result.values() {
-            assert_eq!(sources, &BTreeSet::from([SummarySource::Formal(0)]));
+        let result = summarize_calls(&prepared);
+        assert_eq!(result.len(), 6);
+        let mut direct = 0;
+        for ((root, _), sources) in result {
+            match root {
+                SemanticExecutionAddress::Callable(id) => {
+                    direct += 1;
+                    let position = usize::from(id.function.name == "capture_value");
+                    assert_eq!(sources, BTreeSet::from([SummarySource::Formal(position)]));
+                }
+                SemanticExecutionAddress::Closure { .. } => {
+                    assert_eq!(sources.len(), 1);
+                    assert!(sources.iter().all(|source|
+                        matches!(source, SummarySource::Formal(0) | SummarySource::Context(_))));
+                }
+                _ => panic!("unexpected initialization port"),
+            }
         }
+        assert_eq!(direct, 4);
     }
 }
