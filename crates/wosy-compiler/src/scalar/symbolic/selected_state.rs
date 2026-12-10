@@ -149,7 +149,7 @@ impl PreparedExecution<'_> {
                             if low == high || step == BigInt::from(1) { intervals.push(IntegerInterval { low, high }); }
                             else { strides.insert(IntegerProgression { low, high, step }); }
                         } else {
-                            let bounds = value.bounds(path);
+                            let bounds = value.extrema(path)?;
                             let (low, high) = (bounds.low?, bounds.high?);
                             if low == high { intervals.push(IntegerInterval { low, high }); }
                             else { symbolic_bounds.push(IntegerInterval { low, high }); }

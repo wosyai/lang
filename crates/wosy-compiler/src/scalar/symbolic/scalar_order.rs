@@ -262,8 +262,21 @@ pub(super) fn compare_monotone_cuts(relation: Relation,
 {
     match relation {
         Relation::Eq | Relation::Ne => {
-            let eq = Condition::And(Box::new(cut(false, Relation::Ge)?), Box::new(cut(true, Relation::Lt)?));
-            Some(if relation == Relation::Ne { Condition::Not(Box::new(eq)) } else { eq })
+            let at_least = cut(false, Relation::Ge)?;
+            let before_greater = cut(true, Relation::Lt)?;
+            let equal = match (at_least, before_greater) {
+                (Condition::Compare(a, Relation::Ge), Condition::Compare(b, Relation::Lt)) if a == b =>
+                    Condition::Constant(false),
+                (Condition::Constant(false), _) | (_, Condition::Constant(false)) => Condition::Constant(false),
+                (Condition::Constant(true), other) | (other, Condition::Constant(true)) => other,
+                (at_least, before_greater) => Condition::And(Box::new(at_least), Box::new(before_greater)),
+            };
+            // An omitted rank has an empty inverse fibre. Keep only the
+            // original row when testing inequality to that rank; there
+            // is no authored alternative to refine or publish.
+            Some(if relation == Relation::Ne {
+                match equal { Condition::Constant(value) => Condition::Constant(!value), _ => Condition::Not(Box::new(equal)) }
+            } else { equal })
         }
         Relation::Lt => cut(false, Relation::Lt),
         Relation::Le => cut(true, Relation::Lt),

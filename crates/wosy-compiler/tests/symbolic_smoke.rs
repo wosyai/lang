@@ -5539,12 +5539,23 @@ fn multi_band_machine_wrapping_preserves_its_phase_and_original_coordinate() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "complete-machine-period.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
         u64(u64) even = fn(input) { core.mul_wrapping<u64>(input, 6) };
+        u64(u64) quartile = fn(input) {
+            core.mul_wrapping<u64>(core.div_trunc<u64>(input, 4), 12)
+        };
+        bool(u64) check_quartile = fn(input) {
+            u64 product = core.mul_wrapping<u64>(core.div_trunc<u64>(input, 4), 12);
+            u64 reflected = core.sub_wrapping<u64>(0, product);
+            product != 2 && (product & 3) == 0 && core.add_wrapping<u64>(product, reflected) == 0
+        };
         bool(u64) check_phase = fn(input) {
             u64 product = core.mul_wrapping<u64>(input, 6);
             u64 reflected = core.sub_wrapping<u64>(0, product);
             u64 odd = core.add_wrapping<u64>(product, 1);
             product != 1 && (product & 1) == 0 && (odd & 1) == 1
                 && core.add_wrapping<u64>(product, reflected) == 0
+        };
+        u64(u64) partial = fn(input) {
+            if (input < 7) { core.mul_wrapping<u64>(input, 9223372036854775807) } else { 0 }
         };
         bool(u64) inverse = fn(input) {
             if (input < 7) {
@@ -5567,18 +5578,28 @@ fn multi_band_machine_wrapping_preserves_its_phase_and_original_coordinate() {
         body.template_id().unwrap().clone()
     };
     let mut evaluator = PreparedExecution::new(&prepared);
-    for name in ["check_phase", "inverse"] {
+    for name in ["check_phase", "check_quartile", "inverse"] {
         let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&template(name))
             else { panic!("prepared machine-period operation {name}"); };
         assert!(run.pending.is_empty(), "{name}: {:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
         assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
             if row.path.fact(test) == ConditionFact::AlwaysTrue)));
     }
-    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&template("even"))
-        else { panic!("prepared full period observation"); };
+    for (name, step) in [("even", 2_u64), ("quartile", 4)] {
+        let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&template(name))
+            else { panic!("prepared full period observation {name}"); };
+        let rows = run.returns.into_iter().map(|row| (row.path, row.outputs[0].clone())).collect::<Vec<_>>();
+        let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::U64), &rows).unwrap();
+        assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::IntegerProgressions { intervals, strides }
+            if intervals.is_empty() && matches!(&strides[..], [image] if image.low == 0.into()
+                && image.high == (u64::MAX - step + 1).into() && image.step == step.into())));
+    }
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&template("partial"))
+        else { panic!("prepared partial machine period"); };
     let rows = run.returns.into_iter().map(|row| (row.path, row.outputs[0].clone())).collect::<Vec<_>>();
     let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::U64), &rows).unwrap();
-    assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::IntegerProgressions { intervals, strides }
-        if intervals.is_empty() && matches!(&strides[..], [even] if even.low == 0.into()
-            && even.high == (u64::MAX - 1).into() && even.step == 2.into())));
+    assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::IntegerObservations {
+        symbolic_bounds, strides, ..
+    } if strides.is_empty() && matches!(&symbolic_bounds[..], [partial]
+        if partial.low == 0.into() && partial.high == (u64::MAX - 1).into())));
 }

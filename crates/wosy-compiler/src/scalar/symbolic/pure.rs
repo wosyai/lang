@@ -906,8 +906,12 @@ fn wrap_quotient(ty: &IntegerType, path: &PathCondition, quotient: super::Intege
         });
     };
     let quotient = quotient.translated(offset);
-    wrap_monotone_integer(ty, path, quotient, IntegerQuotient::bounds,
-        IntegerQuotient::translated, IntegerQuotient::against_constant, |_, value| Value::IntegerQuotient(value.clone()))
+    let narrow_bands = wrap_monotone_integer(ty, path, quotient.clone(), IntegerQuotient::bounds,
+        IntegerQuotient::translated, IntegerQuotient::against_constant, |_, value| Value::IntegerQuotient(value.clone()));
+    Some(narrow_bands.unwrap_or_else(|| PurePartition {
+        values: vec![(path.clone(), Value::MachineResidue(super::MachineResidue::from_quotient(ty, &quotient)))],
+        arithmetic_violation: Vec::new(),
+    }))
 }
 
 // Wrap after partitioning the original numeric coordinate. Both scalar
