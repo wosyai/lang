@@ -714,22 +714,19 @@ impl OwnershipDerivation<'_> {
         let BodyDerivation::Observed { local, ownership_transfers, .. } = self.bodies.get(caller)? else {
             return None;
         };
-        let site = local.calls.iter().find(|site| site.invocation.selection == selected)?;
-        let SemanticInvocationTarget::Instance(id) = &site.invocation.call.target else {
-            return None;
-        };
-        if site.invocation.call.signature.inputs.get(position).is_none() {
-            return None;
-        }
-        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
-            (id.template.generic_arity != 0).then_some(id)).ok()?;
+        let mut calls = local.calls.iter().enumerate().filter(|(_, site)| site.invocation.selection == selected);
+        let (index, site) = calls.next()?;
+        if calls.next().is_some() { return None; }
+        let input_type = site.invocation.call.signature.inputs.get(position)?;
+        let callee = self.unique_observed_callee(caller, index).ok()?;
         let BodyDerivation::Observed { local: receiving, .. } = self.bodies.get(&callee)? else {
             return None;
         };
+        if receiving.formal_types.get(position)? != input_type { return None; }
         let formal = receiving.resource_ports().formals.get(position)?.clone();
         let possible_handoffs = ownership_transfers.iter().filter(|row| matches!(&row.to,
-            TransferPort::Argument { selected: from, callee: SemanticInvocationTarget::Instance(target),
-                position: input } if *from == selected && target == id && *input == position
+            TransferPort::Argument { selected: from, callee: target, position: input }
+                if *from == selected && target == &site.invocation.call.target && *input == position
         )).cloned().collect::<Vec<_>>();
         if possible_handoffs.is_empty() {
             return None;
@@ -1396,11 +1393,8 @@ impl OwnershipDerivation<'_> {
         });
         let (invocation, call) = calls.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
         if calls.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
-        let SemanticInvocationTarget::Instance(id) = &call.call.target else {
-            return Err(OpenReleaseSchedule::Route(PendingRoute::Escape));
-        };
-        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
-            (id.template.generic_arity != 0).then_some(id)).map_err(|_| OpenReleaseSchedule::MissingAnchor)?;
+        let callee = self.unique_observed_callee(caller, invocation)
+            .map_err(|_| OpenReleaseSchedule::MissingAnchor)?;
         let Some(BodyDerivation::Observed { local: body, observed: actions, ownership_transfers, regions, .. }) =
             self.bodies.get(&callee) else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let publication = select_local_region_publication(body, actions, ownership_transfers, regions, version)?;
@@ -1571,14 +1565,7 @@ impl LocalOriginFacts {
             bindings: self.bindings.iter().map(|site| ResourcePort::Binding {
                 installed: self.point_anchors[site.install.0], receiver: site.position, storage: site.storage.clone(),
             }).collect(),
-            formals: match &self.root {
-                SemanticExecutionAddress::Callable(row) => match &row.signature {
-                    SemanticType::Callable { parameters, .. } => (0..parameters.len())
-                        .map(|position| ResourcePort::Formal { position }).collect(),
-                    _ => Vec::new(),
-                },
-                _ => Vec::new(),
-            },
+            formals: (0..self.formal_types.len()).map(|position| ResourcePort::Formal { position }).collect(),
             fields: self.qualified_fields.iter().map(|site| ResourcePort::Field {
                 constructed: self.point_anchors[site.at.0], field: site.field.clone(),
             }).collect(),

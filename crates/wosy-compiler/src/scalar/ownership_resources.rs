@@ -1392,14 +1392,8 @@ impl<'a> ReleaseInputs<'a> {
         let mut solver = Origins::new(&facts.graph);
         solver.demand(observed.captured_call_values.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
         solver.demand(observed.captured_publications.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
-        let formals = match &facts.root {
-            SemanticExecutionAddress::Callable(row) => match &row.signature {
-                SemanticType::Callable { parameters, .. } => (0..parameters.len()).map(|position|
-                    SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position })).collect(),
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
-        };
+        let formals = (0..facts.formal_types.len()).map(|position|
+            SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position })).collect();
         Self { facts, observed, topology: facts.topology(), bindings, by_source, formals,
             uncertain_moves: observed.moved_uses.iter().map(|row| row.moved).collect(),
             reborrows: std::cell::OnceCell::new(), solver }

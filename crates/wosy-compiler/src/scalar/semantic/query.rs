@@ -35,6 +35,7 @@ pub enum SemanticQuery {
     ClosureSites(SemanticExecutionAddress),
     ClosureCaptures(SemanticExecutionAddress),
     ValueProjection { root: SemanticExecutionAddress, ordinal: usize },
+    ExecutionSignature(SemanticExecutionAddress),
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -100,6 +101,7 @@ pub enum SemanticFact {
     TransferPolicy(CopyPolicy),
     ClosureSites(Vec<SemanticClosureSite>),
     ClosureCaptures(Vec<SemanticCaptureFact>),
+    ExecutionSignature(SemanticInvocationSignature),
 }
 
 /// A Build root enumeration read. Changes of order or identity are
@@ -332,6 +334,23 @@ fn execution<'a>(
 }
 
 impl<'a> Execution<'a> {
+    fn signature(&self) -> SemanticLookup<SemanticInvocationSignature> {
+        let (symbols, project, boundary) = match self {
+            Self::Body(body) => (body.symbols, body.project, &body.prepared.boundary),
+            Self::Closure(closure) => (closure.symbols, closure.project, &closure.body.boundary),
+            Self::Initialization(_) => return SemanticLookup::Found(SemanticInvocationSignature {
+                inputs: Vec::new(), outputs: Vec::new(),
+            }),
+        };
+        let normalize = |ty: &ScalarType| symbols.resolve_bound_type(project, ty, &boundary.generics);
+        let inputs = boundary.parameters.iter().map(|slot| normalize(&slot.ty)).collect::<Option<Vec<_>>>();
+        let outputs = boundary.results.iter().map(|slot| normalize(&slot.ty)).collect::<Option<Vec<_>>>();
+        match (inputs, outputs) {
+            (Some(inputs), Some(outputs)) => SemanticLookup::Found(SemanticInvocationSignature { inputs, outputs }),
+            _ => SemanticLookup::Unavailable,
+        }
+    }
+
     fn structure(&self) -> (&reference::OccurrenceStructure, &[reference::OccurrenceMetadata]) {
         match self {
             Self::Body(body) => (&body.prepared.structure, &body.prepared.occurrences),
@@ -722,6 +741,8 @@ fn compare_query(
                 .map_or(SemanticLookup::Absent, |operands| SemanticLookup::Found(SemanticFact::Operands(operands)))),
         SemanticQuery::Flow(root) => execution(prepared, root)
             .map(|body| SemanticFact::Flow(body.flow())),
+        SemanticQuery::ExecutionSignature(root) => execution(prepared, root)
+            .bind(|body| body.signature().map(SemanticFact::ExecutionSignature)),
         SemanticQuery::Capture { root, slot } =>
             capture_fact(prepared, root, *slot).map(SemanticFact::Capture),
         SemanticQuery::AssignmentGroup { root, block, item } => execution(prepared, root)

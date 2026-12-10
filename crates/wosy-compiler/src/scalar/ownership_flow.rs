@@ -68,6 +68,7 @@ pub(super) struct DeferredInvocation {
 /// These rows describe local flow. Interprocedural effects and memory
 /// materialization remain separate inputs, not guessed from a local shape.
 pub(super) struct LocalOriginFacts {
+    pub(super) formal_types: Vec<SemanticType>,
     pub(super) root: SemanticExecutionAddress,
     pub(super) context: Context,
     pub(super) resource_anchors: std::sync::OnceLock<super::ownership_analysis::ResourcePorts>,
@@ -350,6 +351,13 @@ pub(super) fn lower_origins_with_demand(
 ) -> Result<LocalOriginFacts, LoweringError> {
     use SemanticFlowPoint as Flow;
     let context = Context::validated(root, instance)?;
+    let SemanticFact::ExecutionSignature(signature) = ownership_prepare::read(
+        session, SemanticQuery::ExecutionSignature(root.clone()),
+    )? else { return Err(LoweringError::InvalidPoint); };
+    let mut formal_types = signature.inputs;
+    for ty in &mut formal_types {
+        context.instantiate(ty)?;
+    }
     let mut access = ownership_prepare::place_accesses(session, root)?;
     context.accesses(session, &mut access)?;
     resolutions.apply(&mut access);
@@ -773,7 +781,7 @@ pub(super) fn lower_origins_with_demand(
     let mut incoming_loans = incoming_loans.into_values().collect::<Vec<_>>();
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     let points_at_terminal = points.get(&SemanticFlowPoint::Terminal).copied();
-    Ok(LocalOriginFacts {
+    Ok(LocalOriginFacts { formal_types,
         root: root.clone(), context, resource_anchors: std::sync::OnceLock::new(), origin_anchors: std::sync::OnceLock::new(), graph, keys: lower.keys, points, point_anchors: ordered_points, edge_guards, topology: std::sync::OnceLock::new(), sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
@@ -2198,6 +2206,37 @@ u8() inspect = fn {
         assert_eq!(captured.possible_loans, vec![updated.loan]);
         assert!(captured.origin.is_some());
         assert_eq!(captured.point, facts.calls[captured.invocation].point);
+    }
+
+    #[test]
+    fn lexical_callee_owns_the_actual_typed_value_parameter() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation, ResourcePort};
+        use super::super::ownership_resources::Placement;
+        let (prepared, root) = prepare(r#"
+struct Packet { u8 value; }
+u8() inspect = fn {
+    u8(Packet) consume = fn(packet) { packet.value };
+    Packet packet = {.value = 4};
+    consume(packet)
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let result = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None)
+            .expect("prepared lexical call");
+        let BodyDerivation::Observed { local, .. } = &result.analysis.bodies[&caller]
+            else { panic!("prepared caller"); };
+        let (receiver, packet) = local.bindings.iter().enumerate()
+            .find(|(_, binding)| binding.ty == local.calls[0].invocation.call.signature.inputs[0])
+            .expect("one actual packet");
+        let [materialization] = local.topology().outgoing(packet.install) else { panic!("one placement"); };
+        let planned = result.analysis.standard_call_handoff(
+            &caller, local.calls[0].invocation.selection, 0, Placement { receiver, materialization: *materialization }, None,
+        ).expect("the unique lexical body receives the actual allocation");
+        assert!(matches!(planned.boundary.callee.scope, SemanticExecutionAddress::Closure { .. }));
+        assert_eq!(planned.boundary.formal, ResourcePort::Formal { position: 0 });
+        assert!(planned.caller_releases.is_empty());
+        assert_eq!(planned.transferred.len(), 1);
+        assert_eq!(planned.callee.local_releases.len(), 1);
     }
 
     #[test]
