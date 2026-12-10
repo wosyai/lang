@@ -924,6 +924,7 @@ pub(super) struct ReturnedReferenceBoundary {
     pub(super) receiving_backing: ResourcePort,
     pub(super) owner_handoff: Arc<PlannedOwnerHandoff>,
     pub(super) receiving_releases: Vec<AnchoredRelease>,
+    pub(super) authored_release: Option<AnchoredRelease>,
     pub(super) single_normal_scope_ingress: bool,
 }
 
@@ -1018,8 +1019,17 @@ impl OwnershipDerivation<'_> {
         let original_receipt = optional.then_some((&receiving_binding,
             ReleaseGuard::ReturnedOwner { executed, output: owner_output }));
         let receiving_releases = anchor_release_schedule_with_receipt(
-            local, local.resource_ports(), &receiving_backing, route, original_receipt)
+            local, local.resource_ports(), &receiving_backing, route.route, original_receipt)
             .map_err(Open::Caller)?;
+        let authored_release = if let Some(point) = route.authored_release {
+            let [release] = receiving_releases.as_slice() else { return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition)); };
+            if local.point_anchors.get(point.0) != Some(&release.edge.from)
+                || release.guard != ReleaseGuard::ProvenLive
+            {
+                return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
+            }
+            Some(release.clone())
+        } else { None };
         let single_normal_scope_ingress = if let [release] = receiving_releases.as_slice() {
             let leave = local.points.get(&release.edge.to).copied().ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
             match local.topology().sole_incoming(leave) {
@@ -1030,7 +1040,7 @@ impl OwnershipDerivation<'_> {
         let retained_aliases = receivers.into_iter().map(|(output, receiver)|
             (output, local.resource_ports().bindings[receiver].clone())).collect();
         Ok(ReturnedReferenceBoundary { caller: caller.clone(), callee, executed,
-            reference, receiving_binding, retained_aliases, receiving_backing, owner_handoff, receiving_releases, single_normal_scope_ingress })
+            reference, receiving_binding, retained_aliases, receiving_backing, owner_handoff, receiving_releases, authored_release, single_normal_scope_ingress })
     }
 }
 

@@ -1685,12 +1685,17 @@ fn local_qualified_field_route(
 /// Schedule one already-materialized backing received into an exact
 /// caller binding. There is no caller allocation to repeat; returning the
 /// owner again or switching slots requires another matched handoff.
+pub(super) struct ImportedReleaseRoute {
+    pub(super) route: LocalReleaseRoute,
+    pub(super) authored_release: Option<Point>,
+}
+
 pub(super) fn local_imported_reference_release(
     input: &mut ReleaseInputs<'_>,
     invocation: usize,
     receivers: &[(usize, usize)],
     optional_owner: bool,
-) -> Result<LocalReleaseRoute, PendingRoute> {
+) -> Result<ImportedReleaseRoute, PendingRoute> {
     let facts = input.facts;
     let observed = input.observed;
     let call = facts.calls.get(invocation).ok_or(PendingRoute::UnresolvedTransport)?;
@@ -1718,9 +1723,52 @@ pub(super) fn local_imported_reference_release(
     }
     let family = input.loan_family(roots);
     let tracks = |candidate: &Loan| family.contains(candidate);
+    let mut explicit_release = None;
+    for (index, (event, trace)) in observed.resources.iter().enumerate() {
+        if !input.solver.is_reachable(event.point) || matches!(event.intent, ResourceIntent::AllocateRaw { .. }) {
+            continue;
+        }
+        let ResourceIntent::ReleaseChecked { reference } = event.intent else {
+            return Err(PendingRoute::UnresolvedRelease);
+        };
+        let Some(trace) = trace.as_ref().filter(|row| !row.incomplete) else {
+            return Err(PendingRoute::UnresolvedRelease);
+        };
+        let direct_standard = !trace.roots.is_empty() && trace.external.is_empty()
+            && trace.roots.iter().all(|loan| !tracks(loan)
+                && trace.exact_binding_roots.get(loan).and_then(|&index| facts.bindings.get(index))
+                    .is_some_and(|site| !slots.contains(&site.storage) && site.allocator.is_none()
+                        && site.initializes_value && matches!(site.ty, SemanticType::Primitive(_))));
+        if direct_standard { continue; }
+        let [operand] = trace.operand.as_slice() else { return Err(PendingRoute::UnresolvedRelease); };
+        if optional_owner || !tracks(operand) || !trace.roots.is_empty() || trace.external.len() != 1
+            || !trace.external.iter().all(tracks)
+        {
+            return Err(PendingRoute::UnresolvedRelease);
+        }
+        // This solver already linked the incoming checked result to
+        // the caller receipt. Do not derive an address or a release
+        // operation from that public reference.
+        let mut authored = facts.calls.iter().enumerate().filter(|(_, row)|
+            row.point == event.point && row.invocation.resource_intent().ok().flatten()
+                == Some(ResourceIntent::ReleaseChecked { reference }));
+        let (call_index, _) = authored.next().ok_or(PendingRoute::UnresolvedRelease)?;
+        if authored.next().is_some() || explicit_release.replace((call_index, event.point)).is_some() {
+            return Err(PendingRoute::UnresolvedRelease);
+        }
+        let mut continuations = observed.continuations_at(index);
+        let first = continuations.next().ok_or(PendingRoute::UnresolvedRelease)?;
+        if std::iter::once(first).chain(continuations).any(|row| row.live_after.iter().any(tracks)
+            || !row.unknown_live_origins.is_empty())
+        {
+            return Err(PendingRoute::DependentLoan);
+        }
+    }
     if observed.call_ports.outputs.values().flatten().any(tracks)
         || observed.call_ports.projected_outputs(facts).flat_map(|(_, loans)| loans).any(tracks)
-        || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).any(tracks)
+        || observed.call_ports.arguments.iter().enumerate()
+            .filter(|(index, _)| explicit_release.is_none_or(|(selected, _)| *index != selected))
+            .flat_map(|(_, ports)| ports.values().flatten()).any(tracks)
         || observed.call_ports.projected_arguments(facts).flat_map(|(_, loans)| loans).any(tracks)
         || observed.captured_call_values.iter().flat_map(|row| &row.possible_loans).any(tracks)
         || observed.escaping_captures().flat_map(|row| &row.possible_loans).any(tracks)
@@ -1735,11 +1783,6 @@ pub(super) fn local_imported_reference_release(
             && reaching_loans(&mut input.solver, row.at, row.origin).iter().any(tracks))
     {
         return Err(PendingRoute::Escape);
-    }
-    if observed.resources.iter().any(|(event, _)| input.solver.is_reachable(event.point)
-        && !matches!(event.intent, ResourceIntent::AllocateRaw { .. }))
-    {
-        return Err(PendingRoute::UnresolvedRelease);
     }
     let temporary = Holder(facts.bindings.len());
     let owner = Holder(primary);
@@ -1758,6 +1801,11 @@ pub(super) fn local_imported_reference_release(
             Effect::ProjectMove { from: temporary, to: owner }
         } else { Effect::Move { from: temporary, to: owner } });
     }
+    if let Some((_, execution)) = explicit_release {
+        for &edge in input.topology.outgoing(execution) {
+            overlay.entry(edge).or_default().push(Effect::ExplicitRelease(owner));
+        }
+    }
     let candidates = input.solver.candidates_at(endpoint).filter(|(candidate, _)| family.contains(candidate))
         .collect::<Vec<_>>();
     for &(edge, _) in input.topology.incoming().at(endpoint) {
@@ -1770,8 +1818,9 @@ pub(super) fn local_imported_reference_release(
         &[facts.completion], &overlay);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(LocalReleaseRoute { holders: BTreeSet::from([primary]), published: None, returned_addresses: Vec::new(),
-        returned_alias_outputs: Vec::new(), returned_allocator_version: None, argument: None, obligations, terminal_states })
+    Ok(ImportedReleaseRoute { authored_release: explicit_release.map(|(_, point)| point),
+        route: LocalReleaseRoute { holders: BTreeSet::from([primary]), published: None, returned_addresses: Vec::new(),
+            returned_alias_outputs: Vec::new(), returned_allocator_version: None, argument: None, obligations, terminal_states } })
 }
 
 /// The selected result was authored as discarded by the receiver.

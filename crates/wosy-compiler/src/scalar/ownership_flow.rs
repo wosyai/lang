@@ -1920,6 +1920,40 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn imported_projected_backing_can_discharge_at_its_authored_checked_free() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation, ReleaseGuard};
+        let (prepared, root) = prepare(r#"
+struct Packet { u32 first; u32 second; }
+*u32() make = fn {
+    Packet packet = { .first = 3; .second = 7; };
+    &packet.second
+};
+u8() inspect = fn {
+    *u32 value = make();
+    unsafe { core.free(value); };
+    1
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let derived = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None).unwrap();
+        let Some(BodyDerivation::Observed { local, observed, .. }) = derived.analysis.bodies.get(&caller) else {
+            panic!("missing the prepared caller");
+        };
+        let (index, invocation) = local.calls.iter().enumerate().find(|(_, call)|
+            !matches!(call.invocation.call.target, super::super::SemanticInvocationTarget::Core(_))).unwrap();
+        let callee = derived.analysis.unique_observed_callee(&caller, index).unwrap();
+        let abi = derived.analysis.owner_result_abi_for_direct_local_return(&callee, 0).unwrap();
+        let boundary = derived.analysis.returned_reference_from_abi(&caller, invocation.invocation.selection, 0, &abi)
+            .unwrap_or_else(|why| panic!("expected explicit release of the exact receipt: {why:?}"));
+        let released = boundary.authored_release.expect("an authored free, not the lexical expiry");
+        let (event, _) = observed.resources.iter().find(|(event, _)|
+            matches!(event.intent, super::super::ownership_prepare::ResourceIntent::ReleaseChecked { .. })).unwrap();
+        assert_eq!(released.edge.from, local.point_anchors[event.point.0]);
+        assert_eq!(released.guard, ReleaseGuard::ProvenLive);
+        assert_eq!(boundary.receiving_releases.len(), 1);
+    }
+
+    #[test]
     fn distinct_prepared_callers_share_one_owner_layout_but_not_one_use_plan() {
         use super::super::ownership_analysis::derive_from_roots;
         use super::super::ownership_emission::ProjectedInvocationUse;
