@@ -244,13 +244,18 @@ impl super::ownership_analysis::OwnershipDerivation<'_> {
         let formal = SemanticLocalSlot::Parameter { position };
         let storage = SemanticStorageFact::Local(formal);
         let places_formal = |root: &PlaceRoot| matches!(root, PlaceRoot::Storage(held) if held == &storage);
-        if target.value_sources.iter().any(|row| match &row.source {
-            ValueSource::Named(root) => places_formal(root),
-            ValueSource::Place(place) => places_formal(&place.root),
-            ValueSource::UnresolvedStorage => true,
-            _ => false,
-        }) || target.places.iter().any(|row| places_formal(&row.place.root))
-            || target.closures.iter().any(|closure| closure.construction.cells.iter()
+        let reachable = target.topology().reachable_points();
+        let observed_at = |at: SemanticFlowPoint| target.points.get(&at).is_none_or(|point| reachable[point.0]);
+        if target.value_sources.iter().any(|row| {
+            let at = SemanticFlowPoint::Execute(super::SemanticNode::Expression(row.occurrence));
+            observed_at(at) && match &row.source {
+                ValueSource::Named(root) => places_formal(root),
+                ValueSource::Place(place) => places_formal(&place.root),
+                ValueSource::UnresolvedStorage => true,
+                _ => false,
+            }
+        }) || target.places.iter().any(|row| observed_at(row.point) && places_formal(&row.place.root))
+            || target.closures.iter().any(|closure| reachable[closure.at.0] && closure.construction.cells.iter()
                 .any(|cell| cell.owner == target.root && cell.storage == storage))
             || body.reachable_calls.iter().any(|&index| matches!(&target.calls[index].invocation.call.target,
                 SemanticInvocationTarget::Local(slot) if *slot == formal))
