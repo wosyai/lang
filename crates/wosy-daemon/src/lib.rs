@@ -28,3 +28,6 @@ pub mod session;
 pub mod local;
 
 pub mod partition;
+
+#[cfg(feature = "compiler-kernel")]
+pub mod canonical_build;

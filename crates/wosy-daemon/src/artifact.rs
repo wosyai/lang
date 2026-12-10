@@ -21,7 +21,10 @@ pub struct ArtifactInputs {
     pub source: NodeId,
     pub patches: Vec<NodeId>,
     pub dependencies: NodeId,
+    /// Graph identity for full provenance, including compiler prerequisites.
     pub partitioned_ir: NodeId,
+    /// Canonical partition bytes, unaffected by equivalent provenance changes.
+    pub ir_content: BlobId,
     pub comptime_values: NodeId,
     pub build_inputs: NodeId,
     pub parameters: BTreeMap<String, String>,
@@ -29,7 +32,7 @@ pub struct ArtifactInputs {
 
 impl ArtifactInputs {
     pub fn key(&self) -> Result<ArtifactKey, Error> {
-        let mut hash = blake3::Hasher::new_derive_key("Wosy artifact inputs v1");
+        let mut hash = blake3::Hasher::new_derive_key("Wosy artifact inputs v2");
         hash.update(&serde_json::to_vec(self)?);
         Ok(ArtifactKey(*hash.finalize().as_bytes()))
     }
@@ -43,10 +46,10 @@ impl ArtifactInputs {
     /// Code generation compares only inputs that can change the binary.
     /// Source revision and lock/patch receipts stay in the signed full key.
     pub fn codegen_identity(&self) -> Result<wosy_protocol::Identity, Error> {
-        let mut hash = blake3::Hasher::new_derive_key("Wosy artifact codegen inputs v1");
+        let mut hash = blake3::Hasher::new_derive_key("Wosy artifact codegen inputs v2");
         let variant = (&self.artifact, &self.profile, &self.target, &self.backend, &self.output);
         let compiler = (self.producer, self.compiler_rules, self.builder, &self.builder_arguments);
-        let program = (self.partitioned_ir, self.comptime_values, self.build_inputs, &self.parameters);
+        let program = (self.ir_content, self.comptime_values, self.build_inputs, &self.parameters);
         hash.update(&serde_json::to_vec(&(variant, compiler, program))?);
         Ok(wosy_protocol::Identity(*hash.finalize().as_bytes()))
     }
@@ -73,7 +76,7 @@ impl Manifest {
 
     /// Signs the exact canonical input list and the digest, not its location.
     pub fn signing_message(&self) -> Result<Vec<u8>, Error> {
-        let mut bytes = b"Wosy artifact manifest v1\0".to_vec();
+        let mut bytes = b"Wosy artifact manifest v2\0".to_vec();
         bytes.extend(serde_json::to_vec(self)?);
         Ok(bytes)
     }

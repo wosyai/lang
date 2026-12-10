@@ -40,7 +40,7 @@ pub fn select<'a>(
     binary_path: &Path,
 ) -> io::Result<Selection<'a>> {
     if let Some(existing) = existing.filter(|saved| {
-        saved.codegen == request.codegen && saved.partition == request.partition
+        saved.codegen == request.codegen
     }) {
         if matches_digest(binary_path, existing.binary)? {
             return Ok(Selection::RetainLocal { binary: existing.binary, new_provenance_key: request.key });
@@ -56,6 +56,12 @@ pub fn select<'a>(
 }
 
 fn matches_digest(path: &Path, expected: Identity) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
