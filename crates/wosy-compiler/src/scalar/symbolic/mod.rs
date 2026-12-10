@@ -40,6 +40,9 @@ mod evaluate;
 
 pub use evaluate::{RuntimeIndexRelation, AnalysisOperand, CallCompletion, ClosedReturn, ConditionedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, ReturnFacts, ReturnRefinement, RootCall, SymbolicClosure, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
 
+mod scalar_order;
+pub use scalar_order::FiniteOrder;
+
 mod pure;
 
 pub use pure::{PureOp, PurePartition};

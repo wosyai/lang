@@ -2,7 +2,7 @@
 //! This module never writes a file or renders internal solver/trace state.
 
 use super::{AnalysisOperand, CellContent, ConditionFact, ContractFailure, IntegerInterval, PathCondition,
-    PreparedExecution, SelectedState, SelectedValue, Term, Value};
+    FiniteOrder, PreparedExecution, SelectedState, SelectedValue, Term, Value};
 use super::super::{SemanticDefinition, SemanticLookup, SemanticPrimitive, SemanticType};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Number, Value as Json};
@@ -224,9 +224,11 @@ fn encode(state: &SelectedState) -> Option<Json> {
         SelectedValue::Char(values) => alternatives(values.iter().map(|value| Some(Json::String(value.to_string()))))?,
         SelectedValue::Text(values) => alternatives(values.iter().map(|value| Some(Json::String(value.clone()))))?,
         SelectedValue::Float32(values) => alternatives(values.iter().map(|bits|
-            Number::from_str(&f32::from_bits(*bits).to_string()).ok().map(Json::Number)))?,
+            Number::from_f64(f64::from(f32::from_bits(*bits))).map(Json::Number)))?,
         SelectedValue::Float64(values) => alternatives(values.iter().map(|bits|
             Number::from_f64(f64::from_bits(*bits)).map(Json::Number)))?,
+        SelectedValue::FiniteScalar { order, intervals } =>
+            alternatives(intervals.iter().map(|interval| ranked_interval_json(*order, interval)))?,
         SelectedValue::Enumeration(variants) => alternatives(variants.iter().map(|variant| {
             let payload = variant.payload.iter().map(encode).collect::<Option<Vec<_>>>()?;
             Some(json!({ "variant": variant.name, "payload": payload }))
@@ -250,6 +252,19 @@ fn alternatives(values: impl IntoIterator<Item = Option<Json>>) -> Option<Json> 
         1 => values.pop(),
         _ => Some(json!({ "kind": "alternatives", "values": values })),
     }
+}
+
+fn ranked_interval_json(order: FiniteOrder, interval: &IntegerInterval) -> Option<Json> {
+    let literal = |bound: &num_bigint::BigInt| match order.value_at(u64::try_from(bound).ok()?)? {
+        Value::Char(ch) => Some(Json::String(ch.to_string())),
+        Value::Float32(bits) => Number::from_f64(f64::from(f32::from_bits(bits))).map(Json::Number),
+        Value::Float64(bits) => Number::from_f64(f64::from_bits(bits)).map(Json::Number),
+        _ => None,
+    };
+    let minimum = literal(&interval.low)?;
+    if interval.low == interval.high { return Some(minimum); }
+    let maximum = literal(&interval.high)?;
+    Some(json!({ "kind": "range", "minimum": minimum, "maximum": maximum }))
 }
 
 fn interval_json(interval: &IntegerInterval) -> Option<Json> {

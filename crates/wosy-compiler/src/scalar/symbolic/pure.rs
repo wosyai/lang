@@ -47,22 +47,8 @@ impl PureOp {
                 one(Value::Bool(Condition::Or(Box::new(left.clone()), Box::new(right.clone())))),
             (CompareIntegers(op), [Value::Integer(left), Value::Integer(right)]) =>
                 one(Value::Bool(Condition::Compare(Difference::new(left.clone(), right.clone()), *op))),
-            (CompareScalars(rel), [left, right]) => {
-                let order = match (left, right) {
-                    (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
-                    (Value::Float32(a), Value::Float32(b)) =>
-                        f32::from_bits(*a).partial_cmp(&f32::from_bits(*b)),
-                    (Value::Float64(a), Value::Float64(b)) =>
-                        f64::from_bits(*a).partial_cmp(&f64::from_bits(*b)),
-                    _ => return None,
-                }?;
-                let truth = match rel {
-                    Relation::Eq => order.is_eq(), Relation::Ne => !order.is_eq(),
-                    Relation::Lt => order.is_lt(), Relation::Le => !order.is_gt(),
-                    Relation::Gt => order.is_gt(), Relation::Ge => !order.is_lt(),
-                };
-                one(Value::Bool(Condition::Constant(truth)))
-            }
+            (CompareScalars(rel), [left, right]) =>
+                one(Value::Bool(super::FiniteOrder::compare(left, right, *rel)?)),
             (CompareBooleans(op @ (Relation::Eq | Relation::Ne)), [Value::Bool(left), Value::Bool(right)]) => {
                 let and = |a, b| Box::new(Condition::And(Box::new(a), Box::new(b)));
                 let not = |a: &Condition| Condition::Not(Box::new(a.clone()));
@@ -231,6 +217,7 @@ mod numeric_tests {
         let partition = PureOp::CompareScalars(Relation::Eq).transfer(&PathCondition::default(), &[
             Value::Float64((-0.0f64).to_bits()), Value::Float64(0.0f64.to_bits()),
         ]).unwrap();
-        assert!(matches!(&partition.values[..], [(_, Value::Bool(Condition::Constant(true)))]));
+        let [(path, Value::Bool(condition))] = &partition.values[..] else { panic!("float comparison"); };
+        assert_eq!(path.fact(condition), super::super::ConditionFact::AlwaysTrue);
     }
 }

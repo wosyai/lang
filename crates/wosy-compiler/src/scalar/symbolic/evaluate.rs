@@ -1,11 +1,11 @@
 //! Transfer of typed values over the prepared CFG. Unhandled transfer is
 //! unfinished work for the evaluator, never a public Check result.
 use super::super::semantic::AnalysisContainer;
-use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
+use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root,
     CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
-    SemanticStorageFact, SemanticCaptureFact, SemanticClosureSite, SemanticLexicalRoot, SemanticDefinition, SemanticPrimitive, SemanticProjection, SemanticBodyId, SemanticInvocation, SemanticSymbolKind, SemanticModuleId, SemanticNominalId, SemanticNominalKind, SemanticTemplateId, SemanticType, UnaryOperator};
+    SemanticStorageFact, SemanticCaptureFact, SemanticClosureSite, SemanticDefinition, SemanticPrimitive, SemanticProjection, SemanticBodyId, SemanticInvocation, SemanticSymbolKind, SemanticModuleId, SemanticNominalId, SemanticNominalKind, SemanticTemplateId, SemanticType, UnaryOperator};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::scheduler::CallScheduler;
 use super::exact_cycle::{prove_exact_cycle, ExactCycleCertificate};
@@ -21,6 +21,7 @@ pub enum Value {
     Char(char),
     Float32(u32),
     Float64(u64),
+    OrderedScalar { order: FiniteOrder, rank: Term },
     Array(InitializedArray),
     SparseArray(SparseArray),
     Record(SymbolicRecord),
@@ -672,8 +673,8 @@ impl PreparedExecution<'_> {
     /// demanded it. Captures never arrive by caller-supplied CellId.
     pub fn partition_region_with_lexical_inputs(
         &mut self, execution: &ExecutionPartition, root: &Root, requested: PathCondition,
-        inputs: Arc<[RegionInput]>, demand: &RegionDemand<'_>, ids: &mut EvaluationIds,
-        resolver: &mut dyn RegionInputs,
+        inputs: Arc<[RegionInput]>, demand: &RegionDemand<'_>, refined: Option<&PlaceObservations>,
+        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<ExecutionPartition> {
         if !execution.matches_prepared(self.prepared) { return SemanticLookup::Unavailable; }
         let Some(path) = demand.path.intersection(&requested) else { return SemanticLookup::Absent; };
@@ -689,8 +690,15 @@ impl PreparedExecution<'_> {
                 SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
             }
         }
+        let observations = match refined {
+            Some(refined) => match demand.observations.merge_initial_observations(refined) {
+                Some(merged) => merged,
+                None => return SemanticLookup::Unavailable,
+            },
+            None => demand.observations.clone(),
+        };
         self.evaluate_core(EvalPurpose::Check, root, path, inputs, ids, demand.memory.clone(),
-            demand.observations.clone(), resolver, None, captures.into(), None)
+            observations, resolver, None, captures.into(), None)
     }
 
     /// Analyze a derivation under returning-only induction hypotheses.
@@ -1813,15 +1821,7 @@ impl PreparedExecution<'_> {
         modules: &HashMap<SemanticSymbolId, CellId>, memory: &mut Memory<Value>, ids: &mut EvaluationIds,
     ) -> Option<Arc<SymbolicClosure>> {
         if !matches!(signature, SemanticType::Callable { .. }) { return None; }
-        let (root, mut path) = match owner {
-            Root::Callable(template) => (SemanticLexicalRoot::Callable(template.clone()), vec![]),
-            Root::ModuleInitialization(module) => (SemanticLexicalRoot::ModuleInitialization(module.clone()), vec![]),
-            Root::Closure { root, path } => (root.clone(), path.clone()),
-            #[allow(unreachable_patterns)]
-            _ => return None,
-        };
-        path.push(site);
-        let lexical = Root::Closure { root, path };
+        let lexical = super::prepared::closure_address(owner, site)?;
         if !matches!(self.flow(&lexical), SemanticLookup::Found(_)) { return None; }
         let mut captures = Vec::new();
         loop {
@@ -2019,8 +2019,9 @@ impl PreparedExecution<'_> {
                 let op = match (left, right) {
                     (Value::Integer(_), Value::Integer(_)) => PureOp::CompareIntegers(relation),
                     (Value::Bool(_), Value::Bool(_)) => PureOp::CompareBooleans(relation),
-                    (Value::Char(_), Value::Char(_)) | (Value::Float32(_), Value::Float32(_))
-                    | (Value::Float64(_), Value::Float64(_)) => PureOp::CompareScalars(relation),
+                    (Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. },
+                     Value::Char(_) | Value::Float32(_) | Value::Float64(_) | Value::OrderedScalar { .. }) =>
+                        PureOp::CompareScalars(relation),
                     (Value::Null | Value::Place(_), Value::Null | Value::Place(_)) =>
                         PureOp::ComparePointers(relation),
                     _ => return None,
@@ -2153,6 +2154,12 @@ pub(super) fn fresh_typed(ty: &SemanticType, path: &PathCondition, ids: &mut Eva
     -> Option<(PathCondition, Value)>
 {
     let SemanticType::Primitive(primitive) = ty else { return None; };
+    match primitive {
+        SemanticPrimitive::Char => return FiniteOrder::Char.fresh(path, ids),
+        SemanticPrimitive::F32 => return FiniteOrder::F32.fresh(path, ids),
+        SemanticPrimitive::F64 => return FiniteOrder::F64.fresh(path, ids),
+        _ => {},
+    }
     match primitive {
         SemanticPrimitive::Bool => Some((path.clone(), Value::Bool(Condition::Generated(ids.next())))),
         SemanticPrimitive::Unit => Some((path.clone(), Value::Unit)),

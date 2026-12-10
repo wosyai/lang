@@ -4,7 +4,7 @@
 use super::super::semantic::AnalysisContainer;
 
 use super::super::{
-    PreparedScalarProject, SemanticCaptureFact, SemanticAssignment, SemanticBindingInstall, SemanticBodyId, SemanticConstant, SemanticDefinition, SemanticExecutionAddress, SemanticFact,
+    PreparedScalarProject, SemanticCaptureFact, SemanticAssignment, SemanticBindingInstall, SemanticBodyId, SemanticClosureSite, SemanticLexicalRoot, SemanticConstant, SemanticDefinition, SemanticExecutionAddress, SemanticFact,
     SemanticFlow, SemanticInvocation, SemanticLocalSlot, SemanticLookup, SemanticModuleId, SemanticNode, SemanticNominalId, SemanticOperand,
     SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
     SemanticPublishedOutput, SemanticReads, SemanticStorageFact, SemanticTemplateId, SemanticType,
@@ -249,4 +249,19 @@ mod tests {
         }
         assert_eq!(engine.finish().reads().count(), 5);
     }
+}
+
+pub(super) fn closure_address(owner: &SemanticExecutionAddress, site: SemanticClosureSite)
+    -> Option<SemanticExecutionAddress>
+{
+    use SemanticExecutionAddress as Root;
+    let (root, mut path) = match owner {
+        Root::Callable(template) => (SemanticLexicalRoot::Callable(template.clone()), vec![]),
+        Root::ModuleInitialization(module) => (SemanticLexicalRoot::ModuleInitialization(module.clone()), vec![]),
+        Root::Closure { root, path } => (root.clone(), path.clone()),
+        #[allow(unreachable_patterns)]
+        _ => return None,
+    };
+    path.push(site);
+    Some(Root::Closure { root, path })
 }

@@ -2,7 +2,7 @@
 //! Observation does not serialize or write files, and never attaches unrelated
 //! compiler metadata or a replay to a user-selected state.
 
-use super::{ConditionFact, PathCondition, PreparedExecution, Term, Value};
+use super::{ConditionFact, FiniteOrder, PathCondition, PreparedExecution, Term, Value};
 use super::super::{
     SemanticDefinition, SemanticLookup, SemanticNominalId, SemanticNominalKind, SemanticPrimitive, SemanticType,
 };
@@ -22,6 +22,7 @@ pub enum SelectedValue {
     Char(Vec<char>),
     Float32(Vec<u32>),
     Float64(Vec<u64>),
+    FiniteScalar { order: FiniteOrder, intervals: Vec<IntegerInterval> },
     Text(Vec<String>),
     Enumeration(Vec<SelectedVariant>),
     /// Ordered, non-overlapping intervals. A singleton is exact and
@@ -81,13 +82,19 @@ impl PreparedExecution<'_> {
                 SelectedValue::Integer(disjoint(intervals))
             }
             SemanticType::Primitive(SemanticPrimitive::Char) => {
-                SelectedValue::Char(unique(values, |value| match value { Value::Char(ch) => Some(*ch), _ => None })?)
+                if let Some(exact) = unique(values, |value| match value { Value::Char(ch) => Some(*ch), _ => None }) {
+                    SelectedValue::Char(exact)
+                } else { select_ranked(FiniteOrder::Char, values)? }
             }
             SemanticType::Primitive(SemanticPrimitive::F32) => {
-                SelectedValue::Float32(unique(values, |value| match value { Value::Float32(bits) => Some(*bits), _ => None })?)
+                if let Some(exact) = unique(values, |value| match value { Value::Float32(bits) => Some(*bits), _ => None }) {
+                    SelectedValue::Float32(exact)
+                } else { select_ranked(FiniteOrder::F32, values)? }
             }
             SemanticType::Primitive(SemanticPrimitive::F64) => {
-                SelectedValue::Float64(unique(values, |value| match value { Value::Float64(bits) => Some(*bits), _ => None })?)
+                if let Some(exact) = unique(values, |value| match value { Value::Float64(bits) => Some(*bits), _ => None }) {
+                    SelectedValue::Float64(exact)
+                } else { select_ranked(FiniteOrder::F64, values)? }
             }
             SemanticType::Enum { module, name } => {
                 let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: SemanticNominalKind::Enum };
@@ -159,6 +166,16 @@ impl PreparedExecution<'_> {
         };
         Some(SelectedState { ty: ty.clone(), value: known })
     }
+}
+
+fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Option<SelectedValue> {
+    let intervals = values.iter().map(|(path, value)| {
+        let (actual, rank) = FiniteOrder::observe(value)?;
+        if actual != order { return None; }
+        let bounds = path.integers().bounds(&rank);
+        Some(IntegerInterval { low: bounds.low?, high: bounds.high? })
+    }).collect::<Option<Vec<_>>>()?;
+    Some(SelectedValue::FiniteScalar { order, intervals: disjoint(intervals) })
 }
 
 fn unique<T: Ord>(values: &[(PathCondition, Value)], mut pick: impl FnMut(&Value) -> Option<T>) -> Option<Vec<T>> {

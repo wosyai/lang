@@ -4,7 +4,8 @@
 use super::{AuthoredCheckOutput, AuthoredOutputError, ContractFailure, EvaluationIds,
     ExecutionPartition, PreparedExecution, RegionInputs};
 use super::super::{
-    SemanticBodyId, SemanticExecutionAddress, SemanticFlowPoint, SemanticInvocationTarget,
+    SemanticBodyId, SemanticClosureSite, SemanticExecutionAddress, SemanticFlowPoint, SemanticInvocationTarget,
+    SemanticNode, SemanticOperation, SemanticStorageFact, SemanticSymbolKind,
     SemanticLookup, SemanticModuleId, SemanticTemplateId,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -220,20 +221,46 @@ impl PreparedExecution<'_> {
     fn root_order(&mut self, available: &BTreeSet<SemanticTemplateId>) -> Vec<SemanticTemplateId> {
         let mut graph = BTreeMap::new();
         for caller in available {
-            let root = SemanticExecutionAddress::Callable(caller.clone());
             let mut targets = BTreeSet::new();
-            if let SemanticLookup::Found(flow) = self.flow(&root) {
-                let invocation_sites = flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter_map(|point| match point {
-                    SemanticFlowPoint::SelectInvocation { occurrence } => Some(occurrence), _ => None,
-                }).collect::<BTreeSet<_>>();
-                for site in invocation_sites {
-                    let SemanticLookup::Found(call) = self.invocation(&root, site) else { continue; };
-                    let template = match call.target {
-                        SemanticInvocationTarget::Instance(target) => target.template,
-                        SemanticInvocationTarget::Template { target, .. } => target,
-                        _ => continue,
-                    };
-                    if available.contains(&template) { targets.insert(template); }
+            let mut lexical_regions = vec![SemanticExecutionAddress::Callable(caller.clone())];
+            let mut visited = BTreeSet::new();
+            while let Some(root) = lexical_regions.pop() {
+                if !visited.insert(root.clone()) { continue; }
+                let SemanticLookup::Found(flow) = self.flow(&root) else { continue; };
+                let mut seen = std::collections::HashSet::new();
+                for point in flow.edges.iter().flat_map(|edge| [edge.from, edge.to])
+                    .filter(|point| seen.insert(*point))
+                {
+                    match point {
+                        SemanticFlowPoint::SelectInvocation { occurrence } => {
+                            let SemanticLookup::Found(call) = self.invocation(&root, occurrence) else { continue; };
+                            let template = match call.target {
+                                SemanticInvocationTarget::Instance(target) => target.template,
+                                SemanticInvocationTarget::Template { target, .. } => target,
+                                _ => continue,
+                            };
+                            if available.contains(&template) { targets.insert(template); }
+                        }
+                        SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)) => {
+                            let SemanticLookup::Found(op) = self.operation(&root, occurrence) else { continue; };
+                            if op.operation == SemanticOperation::ConstructCallable {
+                                lexical_regions.extend(super::prepared::closure_address(&root,
+                                    SemanticClosureSite::Literal { occurrence }));
+                            } else if matches!(op.operation, SemanticOperation::ReadName | SemanticOperation::ReadMember) {
+                                let SemanticLookup::Found(SemanticStorageFact::Module(symbol)) =
+                                    self.storage(&root, occurrence) else { continue; };
+                                if symbol.kind != SemanticSymbolKind::Function { continue; }
+                                let nominal = SemanticBodyId { module: symbol.module, name: symbol.name };
+                                let SemanticLookup::Found(templates) = self.callable_templates(nominal) else { continue; };
+                                targets.extend(templates.into_iter().filter(|template| available.contains(template)));
+                            }
+                        }
+                        SemanticFlowPoint::Item { block, item } if matches!(
+                            self.local_closure_binding(&root, block, item), SemanticLookup::Found(_)
+                        ) => lexical_regions.extend(super::prepared::closure_address(&root,
+                            SemanticClosureSite::LocalFunction { block, item })),
+                        _ => {},
+                    }
                 }
             }
             graph.insert(caller.clone(), targets);
