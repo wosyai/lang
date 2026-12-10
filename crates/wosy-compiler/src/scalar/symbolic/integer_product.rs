@@ -140,6 +140,45 @@ impl IntegerProduct {
         })
     }
 
+    /// Equal wrap shifts cancel. Within each feasible sign quadrant,
+    /// comparing squares is exactly comparing their affine magnitudes.
+    /// The returned guards refer to the original observed factors.
+    pub(super) fn compare_squares(
+        &self, path: &PathCondition, other: &Self, relation: Relation,
+    ) -> Option<Condition> {
+        let left = self.square_coordinate()?;
+        let right = other.square_coordinate()?;
+        if self.square_shift(path, &left)? != other.square_shift(path, &right)? { return None; }
+        let mut result = Condition::Constant(false);
+        for left_negative in [false, true] {
+            for right_negative in [false, true] {
+                let sign = |factor: &super::ScaledInteger, negative| factor.compare_to(
+                    &BigInt::ZERO, if negative { Relation::Lt } else { Relation::Ge },
+                );
+                let guard = Condition::And(Box::new(sign(&left, left_negative)),
+                    Box::new(sign(&right, right_negative)));
+                let paths = path.refine(&guard, true);
+                let guarded = match paths.as_slice() {
+                    [] => continue,
+                    [guarded] => guarded,
+                    _ => return None,
+                };
+                let magnitude = |factor: &super::ScaledInteger, negative| Value::ScaledInteger(
+                    if negative { factor.negated() } else { factor.clone() },
+                );
+                let test = super::pure::integer_comparison(guarded,
+                    &magnitude(&left, left_negative), &magnitude(&right, right_negative), relation)?;
+                let branch = match guarded.fact(&test) {
+                    super::ConditionFact::AlwaysFalse => continue,
+                    super::ConditionFact::AlwaysTrue => guard,
+                    super::ConditionFact::BothPossible => Condition::And(Box::new(guard), Box::new(test)),
+                };
+                result = Condition::Or(Box::new(result), Box::new(branch));
+            }
+        }
+        Some(result)
+    }
+
     fn square_coordinate(&self) -> Option<super::ScaledInteger> {
         if !self.square { return None; }
         Some(match &self.factors[0] {

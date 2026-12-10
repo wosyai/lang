@@ -785,8 +785,11 @@ pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Val
         }.decide_zero(relation).map(Condition::Constant);
     }
     if matches!(left, Value::IntegerProduct(_)) || matches!(right, Value::IntegerProduct(_)) {
-        if matches!((left, right), (Value::IntegerProduct(a), Value::IntegerProduct(b)) if a.same_product(path, b)) {
-            return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+        if let (Value::IntegerProduct(a), Value::IntegerProduct(b)) = (left, right) {
+            if a.same_product(path, b) {
+                return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+            }
+            if let Some(test) = a.compare_squares(path, b, relation) { return Some(test); }
         }
         for (product, point, relation) in [(left, right, relation),
             (right, left, super::scalar_order::reverse_relation(relation))]

@@ -2193,6 +2193,22 @@ fn bounded_signed_products_keep_the_original_factors_and_can_be_transported() {
                 } else { product <= 69 }
             } else { true }
         };
+        bool(i16, i16) square_order = fn(left, right) {
+            if (left >= -100 && left <= 100 && right >= -100 && right <= 100) {
+                i16 ll = core.mul_wrapping<i16>(left, left);
+                i16 rr = core.mul_wrapping<i16>(right, right);
+                if (left >= 0 && right >= 0) { (ll <= rr) == (left <= right) }
+                else { if (left < 0 && right < 0) { (ll < rr) == (left > right) }
+                else { true } }
+            } else { true }
+        };
+        bool(u8, u8) same_wrap_square_order = fn(left, right) {
+            if (left >= 16 && left <= 18 && right >= 16 && right <= 18) {
+                u8 ll = core.mul_wrapping<u8>(left, left);
+                u8 rr = core.mul_wrapping<u8>(right, right);
+                (ll == rr) == (left == right) && (ll > rr) == (left > right)
+            } else { true }
+        };
         i16(i16, i16) retained = fn(left, right) {
             if (left >= -4 && left <= -2 && right >= 2 && right <= 5) {
                 core.mul_wrapping<i16>(left, right)
@@ -2205,7 +2221,7 @@ fn bounded_signed_products_keep_the_original_factors_and_can_be_transported() {
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
     let mut execution = PreparedExecution::new(&prepared);
-    for name in ["observed", "zero_guard", "square", "wrapped"] {
+    for name in ["observed", "zero_guard", "square", "wrapped", "square_order", "same_wrap_square_order"] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("typed observed product"); };
