@@ -1833,6 +1833,50 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn distinct_prepared_callers_share_one_owner_layout_but_not_one_use_plan() {
+        use super::super::ownership_analysis::derive_from_roots;
+        use super::super::ownership_emission::ProjectedInvocationUse;
+        let (prepared, root) = prepare(r#"
+struct Packet { u32 first; u32 second; }
+(u8, *u32)() make = fn {
+    Packet packet = { .first = 3; .second = 7; };
+    1, &packet.second
+};
+u8() inspect = fn {
+    u8 value = make();
+    value
+};
+u8() probe = fn {
+    u8 tag, *u32 value = make();
+    if (value == null) { 0 } else { tag }
+};
+"#);
+        let other = prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, crate::ScalarItem::Function(function) if function.name == "probe")).unwrap();
+        let other = SemanticExecutionAddress::Callable(prepared.bind_emission_template(0, other, None).unwrap());
+        let caller = Context::validated(&root, None).unwrap();
+        let probe = Context::validated(&other, None).unwrap();
+        let closed = derive_from_roots(&prepared, [caller.clone(), probe.clone()],
+            |_, _| IndexRelation::Unknown, |_, _| None).unwrap();
+        let inventory = closed.analysis.projected_transport_inventory();
+        assert_eq!(inventory.producers.len(), 1);
+        assert!(inventory.opaque_providers.is_empty());
+        let (discard, retain) = inventory.invocations.iter().fold((None, None), |(discard, retain), (key, plan)| {
+            match plan.as_ref().unwrap() {
+                ProjectedInvocationUse::Discard(plan) if key.0 == caller =>
+                    (Some(plan.bind(&prepared, &caller).unwrap()), retain),
+                ProjectedInvocationUse::Retain(plan) if key.0 == probe =>
+                    (discard, Some(plan.bind(&prepared, &probe).unwrap())),
+                _ => panic!("unexpected prepared call"),
+            }
+        });
+        let (discard, retain) = (discard.unwrap(), retain.unwrap());
+        assert!(std::sync::Arc::ptr_eq(&discard.effects.owner_handoff, &retain.effects.owner_handoff));
+        assert_eq!(discard.owner_lane, 1);
+        assert_eq!(retain.owner_lane, 1);
+    }
+
+    #[test]
     fn direct_relay_preserves_the_same_projected_backing_group() {
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
         use super::super::ownership_emission::OwnerResultPresence;

@@ -581,6 +581,15 @@ impl InvocationEmission<'_, ProjectedInvocationResult<ReturnedReferenceBoundary>
     }
 }
 
+/// Snapshot-local result layout by actual producer, and separate use
+/// proofs per selected caller. The same layout never depends on whether
+/// some particular caller kept, discarded, or relayed a result lane.
+pub(super) struct ProjectedTransportInventory<'p> {
+    pub(super) producers: BTreeMap<Context, Result<OwnerResultAbi<'p>, OpenReleaseSchedule>>,
+    pub(super) invocations: HashMap<(Context, SemanticFlowPoint, usize), Result<ProjectedInvocationUse<'p>, OpenArgumentHandoff>>,
+    pub(super) opaque_providers: HashSet<(Context, SemanticFlowPoint)>,
+}
+
 pub(super) enum ProjectedInvocationUse<'p> {
     Discard(InvocationEmission<'p, ProjectedInvocationResult<DiscardedReferenceBoundary>>),
     Retain(InvocationEmission<'p, ProjectedInvocationResult<ReturnedReferenceBoundary>>),
@@ -1070,6 +1079,41 @@ impl<'p> OwnershipDerivation<'p> {
     /// Classify the real checked-output consumers once for the entire
     /// physical group. An open or mixed route is not a different kind of
     /// successful transfer and is not tried against a legacy convention.
+    pub(super) fn projected_transport_inventory(&self) -> ProjectedTransportInventory<'p> {
+        let mut producers = BTreeMap::new();
+        let mut invocations = HashMap::new();
+        let mut opaque_providers = HashSet::new();
+        for (caller, body) in &self.bodies {
+            let BodyDerivation::Observed { local, observed, .. } = body else { continue; };
+            for &index in &observed.reachable_calls {
+                let call = &local.calls[index].invocation;
+                let Ok(callee) = self.unique_observed_callee(caller, index) else {
+                    opaque_providers.insert((caller.clone(), call.selection));
+                    continue;
+                };
+                let producer = producers.entry(callee.clone()).or_insert_with(|| {
+                    let Some(BodyDerivation::Observed { local, .. }) = self.bodies.get(&callee)
+                        else { return Err(OpenReleaseSchedule::MissingAnchor); };
+                    self.owner_result_abi_for_direct_local_returns(&callee,
+                        local.checked_returns.iter().map(|&(lane, _, _)| lane))
+                });
+                let Ok(abi) = producer else { continue; };
+                let Ok(known) = abi.bind(self.prepared, &callee) else { continue; };
+                for &lane in known.keys() {
+                    if abi.grouped_output_slot(self.prepared, &callee, lane) != Ok(OwnerResultSlot::Projected) {
+                        continue;
+                    }
+                    let subject = (caller.clone(), call.selection, lane);
+                    let result = self.projected_invocation_use(caller, call.selection, lane, abi);
+                    invocations.entry(subject)
+                        .and_modify(|event| *event = Err(OpenArgumentHandoff::Caller(OpenReleaseSchedule::NoBranchPartition)))
+                        .or_insert(result);
+                }
+            }
+        }
+        ProjectedTransportInventory { producers, invocations, opaque_providers }
+    }
+
     pub(super) fn projected_invocation_use(
         &self, caller: &Context, selection: SemanticFlowPoint, output: usize, abi: &OwnerResultAbi<'_>,
     ) -> Result<ProjectedInvocationUse<'p>, OpenArgumentHandoff> {
