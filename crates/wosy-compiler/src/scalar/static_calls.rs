@@ -351,6 +351,30 @@ impl PreparedScalarProject {
         proof::logical_candidates(self, declaration, inputs)
     }
 
+    /// Prepare the exact generic declaration body with its original type
+    /// binders. A template does not stand for any concrete instance.
+    pub fn materialize_parametric_proof(
+        &self, declaration: usize, template: &SemanticTemplateId,
+    ) -> Result<std::sync::Arc<proof::PreparedProofInstance>, proof::PreparedProofInstantiationError> {
+        self.proof_instances.as_ref().ok_or(proof::PreparedProofInstantiationError::WrongTarget)?
+            .materialize_parametric(self, declaration, template)
+    }
+
+    pub(super) fn parametric_proof_region_owner(
+        &self, module: &SemanticModuleId, proof: &str, template: &SemanticTemplateId,
+    ) -> Option<std::sync::Arc<proof::PreparedProofInstance>> {
+        let index = self.proof_declaration_in(module, proof)?;
+        self.proof_instances.as_ref()?.get_parametric(index, template)
+    }
+
+    pub(super) fn prepare_parametric_proof_for_read(
+        &self, module: &SemanticModuleId, proof: &str, template: &SemanticTemplateId,
+    ) {
+        if let Some(index) = self.proof_declaration_in(module, proof) {
+            let _ = self.materialize_parametric_proof(index, template);
+        }
+    }
+
     pub(super) fn instantiated_proof_region_owner(
         &self, module: &SemanticModuleId, proof: &str, instance: &SemanticInstanceId,
     ) -> Option<std::sync::Arc<proof::PreparedProofInstance>> {

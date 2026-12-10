@@ -416,7 +416,7 @@ proof {name} for identity(input) -> (out) ensures (out == input) {{}}
         let source = source.canonical_root;
         let identity = source.source.clone();
         prepare_scalar_project(vec![(crate::derive_scalar_declarations_from_cst(&source), Vec::new())],
-            vec![identity], ScalarPreparationInputs::default()).unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
+            vec![identity], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 }).unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
     };
     let before = prepare("identity_law");
     let SemanticLookup::Found(mut candidates) = before.semantic_proof_logical_candidates(
@@ -453,7 +453,7 @@ ensures (if (flag) { exists (*u8 candidate) { *candidate == *out } } else { true
 %%end"#).canonical_root;
     let module = SemanticModuleId::from(&source.source);
     let prepared = prepare_scalar_project(vec![(crate::derive_scalar_declarations_from_cst(&source), Vec::new())],
-        vec![source.source.clone()], ScalarPreparationInputs::default()).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        vec![source.source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 }).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
     let plan = &prepared.proof_plans(0)[0];
     let conclusion = plan.plan.as_ref().unwrap().conclusion;
     let crate::ProofTypedForm::Apply { operands, .. } = &plan.terms[conclusion].graph.form
@@ -470,6 +470,8 @@ ensures (if (flag) { exists (*u8 candidate) { *candidate == *out } } else { true
     assert_eq!(capture.owner, address(conclusion));
     let crate::SemanticStorageFact::Local(crate::SemanticLocalSlot::Parameter { position }) = capture.storage
         else { panic!("lexical position must resolve to the real parent proof formal"); };
-    assert_eq!(prepared.semantic_proof_inputs(&module, "conditional", plan.region_ordinal(conclusion))
-        .and_then(|parameters| parameters.get(position)), SemanticLookup::Found(&crate::PreparedProofInput::CallOutput(0)));
+    let SemanticLookup::Found(parameters) = prepared.semantic_proof_inputs(
+        &module, "conditional", plan.region_ordinal(conclusion),
+    ) else { panic!("missing typed proof formals"); };
+    assert_eq!(parameters.get(position), Some(&crate::PreparedProofInput::CallOutput(0)));
 }

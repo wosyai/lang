@@ -554,6 +554,45 @@ proof mixed for local(a, b) -> (out) ensures (out || !out) {
     }
 
     #[test]
+    fn an_unused_generic_proof_keeps_its_canonical_type_parameter() {
+        use crate::{SemanticBodyId, SemanticExecutionAddress, SemanticFact, SemanticFlowPoint,
+                    SemanticLookup, SemanticNode, SemanticPrimitive, SemanticQuery, SemanticType};
+        let source = r#"%%start
+generic T;
+T(T) identity = fn(value) { value };
+proof parametric for identity(input) -> (out)
+ensures (if (true) { out; true } else { false }) {}
+%%end"#;
+        let prepared = prepare_text(source).unwrap();
+        let fresh = prepare_text(source).unwrap();
+        let module = (&prepared.proof_declarations()[0].source).into();
+        let mut queries = prepared.semantic_queries();
+        let SemanticLookup::Found(SemanticFact::CallableTemplates(templates)) =
+            queries.read(SemanticQuery::CallableTemplates(SemanticBodyId { module, name: "identity".into() }))
+        else { panic!("missing generic template"); };
+        let [template] = templates.as_slice() else { panic!("ambiguous generic template"); };
+        let generic = prepared.materialize_parametric_proof(0, template).unwrap();
+        assert!(generic.binding().instance.is_none());
+        let repeated = prepared.materialize_parametric_proof(0, template).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&generic, &repeated));
+        let root = generic.address(generic.binding().plan.as_ref().unwrap().conclusion).unwrap();
+        assert!(matches!(&root, SemanticExecutionAddress::ParametricProofTerm { template: actual, .. } if actual == template));
+        let SemanticLookup::Found(SemanticFact::Flow(flow)) = queries.read(SemanticQuery::Flow(root.clone()))
+        else { panic!("no canonical flow for the parametric proof"); };
+        assert!(flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).any(|point| {
+            let (SemanticFlowPoint::Enter(SemanticNode::Expression(ordinal))
+                | SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal))) = point else { return false; };
+            matches!(queries.read(SemanticQuery::Operation { root: root.clone(), ordinal }),
+                SemanticLookup::Found(SemanticFact::Operation { ty: SemanticType::TypeParameter(0), .. }))
+        }));
+        assert!(queries.finish().changed(&fresh).is_empty(), "parametric typing revalidates without another activation");
+        let instance = template.instance(vec![SemanticType::Primitive(SemanticPrimitive::U8)]).unwrap();
+        let concrete = prepared.materialize_proof_instance(0, &instance).unwrap();
+        assert!(matches!(concrete.address(concrete.binding().plan.as_ref().unwrap().conclusion),
+            Some(SemanticExecutionAddress::InstantiatedProofTerm { .. })));
+    }
+
+    #[test]
     fn a_concrete_generic_proof_region_is_materialized_in_its_own_prepare_only() {
         use crate::{SemanticBodyId, SemanticExecutionAddress, SemanticFact, SemanticLookup,
             SemanticPrimitive, SemanticQuery, SemanticType};

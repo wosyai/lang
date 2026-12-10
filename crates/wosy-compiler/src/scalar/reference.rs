@@ -8506,7 +8506,7 @@ pub(super) fn resolve_proof_families(
         for (plan, seeds) in plans.iter_mut().zip(families) {
             let base = result.len();
             plan.region_base = base;
-            let mut prepared = prepare_proof_regions(proof, seeds, &declarations, &mut errors);
+            let mut prepared = prepare_proof_regions(proof, seeds, &[], &declarations, &mut errors);
             for region in prepared.iter_mut().flatten() {
                 if let Some(captures) = &mut region.captures {
                     captures.parent_term += base;
@@ -8521,16 +8521,18 @@ pub(super) fn resolve_proof_families(
 
 pub(super) fn resolve_instantiated_proof_regions(
     modules: &[ScalarModule], proof: &ProofDeclaration, seeds: Vec<Option<proof::ProofRegionSeed>>,
+    generic_parameters: &[ScalarGenericParameter],
 ) -> Result<Vec<Option<proof::PreparedProofRegion>>, Vec<Diagnostic>> {
     let views = modules.iter().map(CallResolutionModule::module).collect::<Vec<_>>();
     let declarations = CallDeclarationIndex::new(&views);
     let mut errors = Vec::new();
-    let regions = prepare_proof_regions(proof, seeds, &declarations, &mut errors);
+    let regions = prepare_proof_regions(proof, seeds, generic_parameters, &declarations, &mut errors);
     if errors.is_empty() { Ok(regions) } else { Err(errors) }
 }
 
 fn prepare_proof_regions(
     proof: &ProofDeclaration, mut seeds: Vec<Option<proof::ProofRegionSeed>>,
+    generic_parameters: &[ScalarGenericParameter],
     declarations: &CallDeclarationIndex<'_>, errors: &mut Vec<Diagnostic>,
 ) -> Vec<Option<proof::PreparedProofRegion>> {
     use proof::PreparedProofInput;
@@ -8581,7 +8583,7 @@ fn prepare_proof_regions(
         let (names, types) = parent.as_ref().map_or((&empty_names, &empty_types), |(_, scope, _, _)| (&scope.names, &scope.types));
         match walk_callable_source(
             &proof.source, seed.span, &seed.signature, &seed.names, &seed.name_spans, &seed.body,
-            &[], declarations, seed.assignments.as_map(), true, &mut seed.occurrence, names, types, Vec::new(),
+            generic_parameters, declarations, seed.assignments.as_map(), true, &mut seed.occurrence, names, types, Vec::new(),
         ) {
             Ok(calls) => {
                 let captures = parent.map(|(parent_term, scope, closure_path, parent_calls)| {

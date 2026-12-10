@@ -8,7 +8,7 @@ use super::{PreparedProofRegion, TypedProofForBinding, header_plan, typing};
 use super::super::{
     Diagnostic, PreparedProofInput, PreparedScalarProject, ScalarDeclarationEnvironment, ScalarOutput,
     ScalarOutputSequence, ScalarOverloadEnvironment, ScalarProject, ScalarType,
-    SemanticBodyId, SemanticExecutionAddress, SemanticInstanceId, SemanticLookup, SemanticModuleId, SemanticPrimitive, SemanticType,
+    SemanticBodyId, SemanticExecutionAddress, SemanticInstanceId, SemanticLookup, SemanticModuleId, SemanticPrimitive, SemanticTemplateId, SemanticType,
     infer_overload_substitutions, reference, semantic::SemanticModuleIndex, substitute_type,
 };
 use wosy_syntax::{ByteSpan, SourceIdentity};
@@ -27,11 +27,18 @@ pub enum PreparedProofInstantiationError {
 }
 
 #[derive(PartialEq)]
+enum ProofTypingSubject {
+    Instance,
+    ParametricTemplate(SemanticTemplateId),
+}
+
+#[derive(PartialEq)]
 pub struct PreparedProofInstance {
     pub(in crate::scalar) module: SemanticModuleId,
     pub(in crate::scalar) proof: String,
     pub(in crate::scalar) source: SourceIdentity,
     binding: TypedProofForBinding,
+    typing_subject: ProofTypingSubject,
     pub(in crate::scalar) regions: Vec<Option<PreparedProofRegion>>,
 }
 
@@ -39,9 +46,13 @@ impl PreparedProofInstance {
     pub fn binding(&self) -> &TypedProofForBinding { &self.binding }
     pub fn address(&self, ordinal: usize) -> Option<SemanticExecutionAddress> {
         self.regions.get(ordinal)?.as_ref()?;
-        Some(SemanticExecutionAddress::InstantiatedProofTerm {
-            module: self.module.clone(), proof: self.proof.clone(),
-            instance: self.binding.instance.as_ref()?.clone(), ordinal,
+        let module = self.module.clone();
+        let proof = self.proof.clone();
+        Some(match &self.typing_subject {
+            ProofTypingSubject::Instance =>
+                SemanticExecutionAddress::InstantiatedProofTerm { module, proof, instance: self.binding.instance.as_ref()?.clone(), ordinal },
+            ProofTypingSubject::ParametricTemplate(template) =>
+                SemanticExecutionAddress::ParametricProofTerm { module, proof, template: template.clone(), ordinal },
         })
     }
     pub fn inputs(&self, ordinal: usize) -> Option<&[PreparedProofInput]> {
@@ -49,7 +60,11 @@ impl PreparedProofInstance {
     }
 }
 
-type Key = (usize, SemanticInstanceId);
+#[derive(Eq, Hash, PartialEq)]
+enum Key {
+    Instance(usize, SemanticInstanceId),
+    ParametricTemplate(usize, SemanticTemplateId),
+}
 type Materialization = Result<Arc<PreparedProofInstance>, PreparedProofInstantiationError>;
 type ProofInstanceSlot = Arc<OnceLock<Materialization>>;
 
@@ -84,7 +99,7 @@ impl ProofInstantiations {
     }
 
     pub(in crate::scalar) fn get(&self, ordinal: usize, instance: &SemanticInstanceId) -> Option<Arc<PreparedProofInstance>> {
-        self.entries.lock().expect("proof instance registry").get(&(ordinal, instance.clone()))
+        self.entries.lock().expect("proof instance registry").get(&Key::Instance(ordinal, instance.clone()))
             .and_then(|entry| entry.get()?.as_ref().ok().cloned())
     }
 
@@ -101,7 +116,7 @@ impl ProofInstantiations {
             return Err(Error::AlreadyPrepared);
         }
         if selector.incompatible_instances.contains(instance) { return Err(Error::IncompatibleHeader); }
-        let key = (ordinal, instance.clone());
+        let key = Key::Instance(ordinal, instance.clone());
         if let Some(loaded) = self.entries.lock().expect("proof instance registry").get(&key)
             .and_then(|slot| slot.get()).cloned()
         {
@@ -138,9 +153,62 @@ impl ProofInstantiations {
                 prepared, ordinal, &mut binding, &self.declarations, &self.overloads, namespace,
             );
             if !diagnostics.is_empty() { return Err(Error::Diagnostics(diagnostics)); }
-            let regions = reference::resolve_instantiated_proof_regions(&project.modules, proof, seeds)
+            let regions = reference::resolve_instantiated_proof_regions(&project.modules, proof, seeds, &[])
                 .map_err(Error::Diagnostics)?;
-            Ok(Arc::new(PreparedProofInstance { module: (&proof.source).into(), proof: proof.name.clone(), source: proof.source.clone(), binding, regions }))
+            Ok(Arc::new(PreparedProofInstance {
+                module: (&proof.source).into(), proof: proof.name.clone(), source: proof.source.clone(), binding,
+                typing_subject: ProofTypingSubject::Instance, regions,
+            }))
+        }).clone()
+    }
+
+    pub(in crate::scalar) fn get_parametric(&self, ordinal: usize, template: &SemanticTemplateId)
+        -> Option<Arc<PreparedProofInstance>>
+    {
+        self.entries.lock().expect("proof instance registry")
+            .get(&Key::ParametricTemplate(ordinal, template.clone()))
+            .and_then(|entry| entry.get()?.as_ref().ok().cloned())
+    }
+
+    pub(in crate::scalar) fn materialize_parametric(
+        &self, prepared: &PreparedScalarProject, ordinal: usize, template: &SemanticTemplateId,
+    ) -> Materialization {
+        use PreparedProofInstantiationError as Error;
+        let proof = prepared.proof_declarations().get(ordinal).ok_or(Error::WrongTarget)?;
+        let selector = prepared.proof_binding_selector(ordinal).ok_or(Error::WrongTarget)?;
+        if template.generic_arity == 0 || selector.external.is_some()
+            || SemanticModuleId::from(&selector.module) != template.function.module
+            || selector.member != template.function.name
+        { return Err(Error::WrongTarget); }
+        let project = prepared.project();
+        let symbols = prepared.semantic_modules();
+        let family = symbols.indexed_function(project, &template.function).ok_or(Error::WrongTarget)?;
+        let candidates = if family.overload_arms.is_empty() { std::slice::from_ref(family) } else { &family.overload_arms };
+        let mut selected = candidates.iter().filter(|arm|
+            symbols.template_id(project, &template.function, arm).as_ref() == Some(template));
+        let arm = selected.next().ok_or(Error::WrongTarget)?;
+        if selected.next().is_some() { return Err(Error::Unavailable); }
+        let key = Key::ParametricTemplate(ordinal, template.clone());
+        let slot = self.entries.lock().expect("proof instance registry").entry(key).or_default().clone();
+        slot.get_or_init(|| {
+            let ScalarType::Callable { parameters, outputs } = &arm.signature
+                else { return Err(Error::Unavailable); };
+            // The original binder declarations remain in scope. No concrete
+            // substitute, type enumeration, or inherited proof result.
+            let mut binding = header_plan(proof, &selector.module, &selector.external, parameters.clone(), outputs, None)
+                .ok_or(Error::IncompatibleHeader)?;
+            let namespace = self.namespace.get_or_init(|| typing::prepared_namespace(prepared));
+            let (diagnostics, seeds) = typing::check_instance(
+                prepared, ordinal, &mut binding, &self.declarations, &self.overloads, namespace,
+            );
+            if !diagnostics.is_empty() { return Err(Error::Diagnostics(diagnostics)); }
+            let regions = reference::resolve_instantiated_proof_regions(
+                &project.modules, proof, seeds, &arm.generic_parameters,
+            ).map_err(Error::Diagnostics)?;
+            Ok(Arc::new(PreparedProofInstance {
+                module: (&proof.source).into(), proof: proof.name.clone(), source: proof.source.clone(), binding,
+                typing_subject: ProofTypingSubject::ParametricTemplate(template.clone()), regions,
+            }))
         }).clone()
     }
 }
