@@ -296,7 +296,7 @@ impl<'ctx> StorageBindings<'ctx> {
 struct PreparedBodyView {
     booleans: BTreeMap<usize, u8>,
     match_arms: BTreeMap<usize, BTreeSet<(usize, u32)>>,
-    local_values: BTreeSet<crate::SemanticFlowPoint>,
+    local_values: HashSet<crate::SemanticFlowPoint>,
 }
 type PreparedBodyViews = BTreeMap<(crate::SemanticExecutionAddress, Option<crate::SemanticInstanceId>), PreparedBodyView>;
 

@@ -1049,7 +1049,7 @@ pub(crate) struct PreparedProjectedTransport<'p> {
     inventory_reads: super::SemanticReads,
     selection_reads: super::SemanticReads,
     body_reads: BTreeMap<Context, super::SemanticReads>,
-    value_bindings: BTreeMap<Context, BTreeSet<SemanticFlowPoint>>,
+    value_bindings: BTreeMap<Context, Vec<SemanticFlowPoint>>,
     observations: BTreeMap<Context, Vec<ownership_analysis::RuntimeObservation>>,
 }
 
@@ -1137,7 +1137,7 @@ impl<'p> PreparedProjectedTransport<'p> {
         let body_reads = plan.from_roots.analysis.bodies.into_iter().map(|(context, row)| {
             let reads = match row {
                 BodyDerivation::Observed { local, observed, reads, .. } => {
-                    let mut bindings = BTreeSet::new();
+                    let mut bindings = Vec::new();
                     for (site, placement) in local.bindings.iter().zip(&observed.scalar_placements) {
                         // The prepared emitter can use its ordinary
                         // fixed-value ABI at these one-receiver bindings.
@@ -1147,7 +1147,7 @@ impl<'p> PreparedProjectedTransport<'p> {
                             && *placement == ScalarPlacement::ValueOnly
                             && super::ownership_prepare::fixed_scalar_array(&site.ty)
                         {
-                            bindings.insert(local.point_anchors[site.install.0]);
+                            bindings.push(local.point_anchors[site.install.0]);
                         }
                     }
                     if !bindings.is_empty() {
