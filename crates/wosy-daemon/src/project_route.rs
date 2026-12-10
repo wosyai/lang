@@ -37,7 +37,7 @@ pub fn resolve(
             let Some(ast) = accepted.declarations(&selected)? else { return Ok(None); };
             let source = SourceIdentity::new(project.to_owned(), package.to_owned(), path.clone());
             let current = ast.source().clone();
-            let namespace_edges = ast.namespaces().iter().map(|namespace| {
+            let namespace_edges = ast.namespaces().map(|namespace| {
                 // This is the same literal/path contract used by the
                 // standalone CLI; the canonical DFS resolves aliases once.
                 let raw = serde_json::from_str::<String>(&namespace.path)

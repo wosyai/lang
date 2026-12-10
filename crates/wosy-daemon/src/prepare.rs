@@ -445,7 +445,7 @@ mod tests {
             for selected in &mut selected_files {
                 let declarations = catalog.declarations(selected)?
                     .ok_or(Error::Invalid("fixture file missing from the accepted graph"))?;
-                assert!(declarations.namespaces().is_empty());
+                assert!(declarations.namespaces().next().is_none());
             }
             Ok(ResolvedRouting {
                 selected_files, initialization_order,

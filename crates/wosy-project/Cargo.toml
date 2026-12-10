@@ -6,11 +6,11 @@ license.workspace = true
 
 [features]
 default = ["local-client"]
-local-client = ["dep:rusqlite", "dep:uuid"]
+local-client = ["dep:rusqlite"]
 
 [dependencies]
 blake3.workspace = true
-uuid = { version = "1", features = ["v7"], optional = true }
+uuid = { version = "1", features = ["v7"] }
 serde_json.workspace = true
 serde.workspace = true
 toml_edit.workspace = true
