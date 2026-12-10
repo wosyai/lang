@@ -8,7 +8,7 @@ use wosy_syntax::SyntaxKind;
 
 pub mod source;
 
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 
 /// Base input can project the original source exactly from the executable
 /// CST and its annotation plane. Other lowerings need their own source map.
@@ -89,6 +89,15 @@ pub struct CstDelta {
 pub struct CommandTarget {
     pub target: String,
     pub profile: String,
+    pub dependency_check: Option<DependencyCheck>,
+}
+
+/// A separately scheduled Check under the consumer's installed resolution.
+/// Selectors are compared against the host's package resolver before Prepare.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DependencyCheck {
+    pub binding: String,
+    pub manifest: Identity,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

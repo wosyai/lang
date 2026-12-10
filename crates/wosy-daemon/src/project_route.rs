@@ -19,6 +19,7 @@ use wosy_syntax::{SourceIdentity as CompilerSource, SourceSpan as CompilerSpan};
 pub struct CommandPlan {
     selection: wosy_project::compilation_selection::Selection,
     package_sources: BTreeMap<(String, String), Identity>,
+    check_namespace_pkgs: Option<BTreeMap<String, wosy_project::ResolvedPackage>>,
 }
 
 pub struct ConfiguredParameter<'plan> {
@@ -44,11 +45,21 @@ pub struct BuildEnvironment<'a> {
 impl CommandPlan {
     pub fn load(workspace: &std::path::Path, requested: &crate::prepare::PreparationRequest) -> Result<Self, Error> {
         let target = requested.revision.target.as_ref().ok_or(Error::Invalid("command has no selected target/profile"))?;
-        let selection = wosy_project::compilation_selection::Selection::load(
+        let mut selection = wosy_project::compilation_selection::Selection::load(
             workspace, Some(&target.target), Some(&target.profile), &requested.revision.parameter_overrides,
         ).map_err(std::io::Error::other)?;
+        if let Some(dependency) = &target.dependency_check {
+            if !matches!(requested.projection, wosy_protocol::Projection::Check(options) if !options.dependencies) {
+                return Err(Error::Invalid("independent dependency selector requires a leaf Check"));
+            }
+            selection = selection.check_dependency(&dependency.binding, dependency.manifest.0)
+                .map_err(std::io::Error::other)?.ok_or(Error::ObservationChanged)?;
+        }
+        let check_namespace_pkgs = selection.check_dependency.as_ref()
+            .map(|root| root.namespace_packages(&selection.configuration.resolved_packages))
+            .transpose().map_err(std::io::Error::other)?;
         let package_sources = selection.package_sources.iter().map(|(key, value)| (key.clone(), Identity(*value))).collect();
-        let plan = Self { selection, package_sources };
+        let plan = Self { selection, package_sources, check_namespace_pkgs };
         let identities = plan.identities();
         if identities.project_config != requested.revision.project_config
             || identities.dependencies != requested.revision.dependencies
@@ -70,6 +81,11 @@ impl CommandPlan {
     }
 
     fn packages(&self) -> NamespacePackages<'_> {
+        if let Some(dependencies) = &self.check_namespace_pkgs {
+            // No workspace root namespace is visible to an independent
+            // dependency. Its root and relatives use verified installed packages.
+            return NamespacePackages { root_name: "", root_source: None, dependencies };
+        }
         NamespacePackages {
             root_name: &self.selection.project.package,
             root_source: self.selection.configuration.module_source_root.as_ref(),
@@ -81,11 +97,23 @@ impl CommandPlan {
         self.selection.project.root.to_str().ok_or(Error::Invalid("selected workspace has no UTF-8 identity"))
     }
 
-    pub fn route(&self, catalog: &mut SourceCatalog<'_, '_>) -> Result<ResolvedRouting, RoutingError> {
+    /// Resolve the actual entry owner. Dependency entries stay under their
+    /// own package and patched manifest, never the consumer's source root.
+    pub fn entry_source(&self) -> Result<(Identity, SourceIdentity), Error> {
+        if let Some(target) = &self.selection.check_dependency {
+            let package = self.selection.configuration.resolved_packages.get(&target.binding)
+                .ok_or(Error::Invalid("checked dependency is no longer selected"))?;
+            return Ok((Identity(target.package),
+                SourceIdentity::new(package.identity.project.clone(), target.binding.clone(), target.entry.clone())));
+        }
         let project = &self.selection.project;
-        let root = PackageRelativePath::source_file(project.source_root.clone()).map_err(std::io::Error::other)
-            .map_err(Error::from)?;
-        let entry = SourceIdentity::new(self.project_name()?.to_owned(), project.package.clone(), root);
+        let root = PackageRelativePath::source_file(project.source_root.clone()).map_err(std::io::Error::other)?;
+        Ok((Identity(self.selection.local_package),
+            SourceIdentity::new(self.project_name()?.to_owned(), project.package.clone(), root)))
+    }
+
+    pub fn route(&self, catalog: &mut SourceCatalog<'_, '_>) -> Result<ResolvedRouting, RoutingError> {
+        let (_, entry) = self.entry_source()?;
         let layout = self.selection.target_layout;
         let target_layout = match (layout.pointer_size, layout.pointer_alignment) {
             (4, 4) => wosy_compiler::ScalarTargetLayout::WASM32,
@@ -123,9 +151,21 @@ impl CommandPlan {
             return Err(Error::Invalid("parameter source belongs to a different selected revision"));
         }
         let dependency = (package.0 != self.selection.local_package).then_some(source.package.as_str());
-        let value = self.selection.compile_parameters.lookup(dependency, name).map_err(std::io::Error::other)?;
-        let data = serde_json::to_vec(&("configured-parameter-v1", package,
-            &self.selection.target, &self.selection.profile, name, value))?;
+        let mut target = &self.selection.target;
+        let mut profile = &self.selection.profile;
+        let mut value = self.selection.compile_parameters.lookup(dependency, name).map_err(std::io::Error::other)?;
+        if let Some(checked) = &self.selection.check_dependency {
+            target = &checked.target;
+            profile = &checked.profile;
+            if value.is_none() {
+                if checked.binding == source.package {
+                    value = checked.parameters.lookup(None, name).map_err(std::io::Error::other)?;
+                } else if checked.dependencies.contains(&source.package) {
+                    value = checked.parameters.lookup(Some(&source.package), name).map_err(std::io::Error::other)?;
+                }
+            }
+        }
+        let data = serde_json::to_vec(&("configured-parameter-v1", package, target, profile, name, value))?;
         // No whole manifest, source body or other parameter belongs to the
         // value node. The live compiler read binds it to actual occurrence.
         let dependency = crate::graph::Node::new(crate::graph::NodeKind::TargetInput, data, Vec::new())?;
@@ -188,8 +228,7 @@ impl CommandPlan {
                 .ok_or(Error::Invalid("reachable Build artifact has no selected profile"))?;
             let builder = self.selection.configuration.builders.get(&profile.builder)
                 .ok_or(Error::Invalid("selected artifact builder is unknown"))?;
-            let mut builder_identity = blake3::Hasher::new_derive_key("Wosy resolved artifact builder v1");
-            builder_identity.update(&serde_json::to_vec(builder)?);
+            let builder_identity = wosy_project::compilation_selection::builder_identity(builder)?;
             let layout = profile.target_layout().map_err(std::io::Error::other)?;
             if layout != self.selection.target_layout {
                 return Err(Error::Invalid("artifact layout needs its own selected Prepare"));
@@ -203,7 +242,7 @@ impl CommandPlan {
                 package: self.selection.local_package, source, dependencies, target_layout,
                 artifact: artifact.artifact.clone(), profile: self.selection.profile.clone(),
                 target: self.selection.target.clone(), backend: profile.backend.clone(), output: profile.output.clone(),
-                compiler_rules: environment.compiler_rules, builder: *builder_identity.finalize().as_bytes(),
+                compiler_rules: environment.compiler_rules, builder: builder_identity,
                 builder_arguments: builder.args.clone(), root_exports: profile.exports.as_ref().map(|exports| (&entry, exports)),
                 stdlib: stdlib.fork_emission(), patches: environment.patches.clone(), comptime_values, build_inputs,
                 parameters: environment.effective_parameters.clone(), maximum_ir_bytes: environment.maximum_ir_bytes,
@@ -247,8 +286,12 @@ impl CommandPlan {
         let mut known = BTreeMap::new();
         let mut active = std::collections::BTreeSet::new();
         let mut roots = Vec::new();
-        for name in self.selection.configuration.dependencies.keys() {
-            roots.push(visit(name, packages, &self.package_sources, &mut known, &mut active, &mut nodes)?);
+        if let Some(checked) = &self.selection.check_dependency {
+            roots.push(visit(&checked.binding, packages, &self.package_sources, &mut known, &mut active, &mut nodes)?);
+        } else {
+            for name in self.selection.configuration.dependencies.keys() {
+                roots.push(visit(name, packages, &self.package_sources, &mut known, &mut active, &mut nodes)?);
+            }
         }
         Ok(crate::prepare::ResolvedConfiguration {
             identity: self.identities(), dependency_roots: roots, dependency_nodes: nodes,

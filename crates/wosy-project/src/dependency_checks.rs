@@ -14,6 +14,7 @@ pub struct PrimaryCheck {
     pub entry: PackageRelativePath,
     pub target_layout: TargetLayout,
     pub dependencies: Vec<String>,
+    pub parameters: crate::compile_parameters::Parameters,
 }
 
 impl PrimaryCheck {
@@ -21,15 +22,38 @@ impl PrimaryCheck {
     /// already resolved by PackageManager, including transitive packages.
     /// Errors cannot turn into a silently omitted dependency Check.
     pub fn from_selection(selected: &Selection) -> Result<Vec<Self>, String> {
-        selected.configuration.resolved_packages.iter().map(|(binding, package)| {
-            let source = selected.package_sources.get(&(package.identity.project.clone(), binding.clone()))
-                .copied().ok_or_else(|| format!("Check dependency {binding}: missing selected package address"))?;
-            let manifest = manifest(package).map_err(|message| format!("Check dependency {binding}: {message}"))?;
-            let doc = toml_edit::ImDocument::parse(manifest).map_err(|error| error.to_string())?;
-            primary(binding, source, doc.as_table(), *blake3::hash(doc.raw().as_bytes()).as_bytes(), package.dependencies.clone())
-                .map_err(|message| format!("Check dependency {binding}: {message}"))
-        }).collect()
+        selected.configuration.resolved_packages.keys().map(|binding| Self::selected(selected, binding)).collect()
     }
+
+    pub fn selected(selected: &Selection, binding: &str) -> Result<Self, String> {
+        let error = |message: String| format!("Check dependency {binding}: {message}");
+        let package = selected.configuration.resolved_packages.get(binding)
+            .ok_or_else(|| error("not in the consuming project's resolution".into()))?;
+        let source = selected.package_sources.get(&(package.identity.project.clone(), binding.to_owned()))
+            .copied().ok_or_else(|| error("missing selected package address".into()))?;
+        let manifest = manifest(package).map_err(error)?;
+        let doc = toml_edit::ImDocument::parse(manifest).map_err(|cause| error(cause.to_string()))?;
+        primary(binding, source, doc.as_table(), *blake3::hash(doc.raw().as_bytes()).as_bytes(),
+            package.dependencies.clone()).map_err(error)
+    }
+
+    /// The independent Check may observe only this actual package closure.
+    /// It does not expose arbitrary consuming-project or sibling sources.
+    pub fn namespace_packages(&self, installed: &std::collections::BTreeMap<String, ResolvedPackage>)
+        -> Result<std::collections::BTreeMap<String, ResolvedPackage>, String>
+    {
+        let mut pending = vec![self.binding.as_str()];
+        let mut selected = std::collections::BTreeMap::new();
+        while let Some(binding) = pending.pop() {
+            if selected.contains_key(binding) { continue; }
+            let resolved = installed.get(binding).ok_or_else(|| format!(
+                "Check dependency {} has unresolved package {binding}", self.binding))?;
+            pending.extend(resolved.dependencies.iter().map(String::as_str));
+            selected.insert(binding.to_owned(), resolved.clone());
+        }
+        Ok(selected)
+    }
+
 }
 
 fn manifest(package: &ResolvedPackage) -> Result<String, String> {
@@ -56,7 +80,11 @@ fn primary(binding: &str, address: [u8; 32], document: &Table, manifest: [u8; 32
     let artifact = artifacts.get(main).and_then(|artifact| artifact.profiles.get(&profile))
         .ok_or_else(|| format!("missing artifact {main} for primary profile {profile}"))?;
     let target_layout = artifact.target_layout()?;
-    Ok(PrimaryCheck { package: address, binding: binding.to_owned(), manifest, target, profile, entry, target_layout, dependencies })
+    let parameters = crate::compile_parameters::Parameters::load(document, selected,
+        crate::compile_parameters::profile_table(selected, &profile)?, &Default::default(),
+        dependencies.iter().cloned())?;
+    Ok(PrimaryCheck { package: address, binding: binding.to_owned(), manifest, target, profile,
+        entry, target_layout, dependencies, parameters })
 }
 
 #[cfg(test)]

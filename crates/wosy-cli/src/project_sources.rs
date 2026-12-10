@@ -18,6 +18,7 @@ pub struct SelectedProject {
     pub project: ProjectContext,
     pub configuration: ProjectConfiguration,
     pub inputs: Inputs,
+    pub check_dependency: Option<wosy_project::dependency_checks::PrimaryCheck>,
     pub runtime_permissions: Vec<String>,
     pub runtime_mounts: Vec<wosy_project::comptime_config::ComptimeMount>,
     /// Exact canonical package-source addresses agreed with the daemon,
@@ -38,6 +39,21 @@ impl LocalTarget {
     ) -> Result<Self, ObservationError> {
         let compiled = wosy_project::compilation_selection::Selection::load(root, target, profile, parameters)
             .map_err(io::Error::other)?;
+        Self::from_compilation(compiled)
+    }
+
+    pub fn load_dependency(
+        root: &Path, target: Option<&str>, profile: Option<&str>, parameters: &BTreeMap<String, String>,
+        dependency: &wosy_project::dependency_checks::PrimaryCheck,
+    ) -> Result<Self, ObservationError> {
+        let compiled = wosy_project::compilation_selection::Selection::load(root, target, profile, parameters)
+            .map_err(io::Error::other)?.check_dependency(&dependency.binding, dependency.manifest)
+            .map_err(io::Error::other)?.ok_or(ObservationError::Io(io::Error::new(
+                io::ErrorKind::Interrupted, "dependency manifest changed during Check selection")))?;
+        Self::from_compilation(compiled)
+    }
+
+    fn from_compilation(compiled: wosy_project::compilation_selection::Selection) -> Result<Self, ObservationError> {
         let git = crate::git_observation::observe(&compiled.project.root)?;
         let (grammar, lowering) = crate::cst_store::base_schema();
         let (source, branch, dirty) = git.map_or((None, None, true), |git|
@@ -54,8 +70,10 @@ impl SelectedProject {
     pub fn worktree_key(&self) -> io::Result<String> {
         let selected = self.inputs.target.as_ref().ok_or_else(|| io::Error::new(
             io::ErrorKind::InvalidInput, "local compiler command is missing target or profile"))?;
-        let mut hash = blake3::Hasher::new_derive_key("Wosy client target worktree selection v1");
-        hash.update(&serde_json::to_vec(selected).map_err(io::Error::other)?);
+        let mut hash = blake3::Hasher::new_derive_key("Wosy client target worktree selection v2");
+        let address = (&selected.target, &selected.profile,
+            selected.dependency_check.as_ref().map(|scope| &scope.binding));
+        hash.update(&serde_json::to_vec(&address).map_err(io::Error::other)?);
         Ok(hash.finalize().to_hex().to_string())
     }
 
@@ -66,14 +84,17 @@ impl SelectedProject {
         selected: wosy_project::compilation_selection::Selection,
         git: Option<wosy_protocol::GitSource>, grammar: Identity, lowering: Identity,
     ) -> Self {
+        let dependency_check = selected.check_dependency.as_ref().map(|root| wosy_protocol::DependencyCheck {
+            binding: root.binding.clone(), manifest: Identity(root.manifest),
+        });
         Self {
-            project: selected.project, configuration: selected.configuration,
+            project: selected.project, configuration: selected.configuration, check_dependency: selected.check_dependency,
             runtime_permissions: selected.runtime_permissions, runtime_mounts: selected.runtime_mounts,
             inputs: Inputs {
                 git, grammar, lowering, project_config: Identity(selected.project_configuration),
                 dependencies: Identity(selected.dependency_inputs), profile: Identity(selected.profile_inputs),
                 statement_limit: selected.statement_limit, parameter_overrides: selected.parameter_overrides,
-                target: Some(wosy_protocol::CommandTarget { target: selected.target, profile: selected.profile }),
+                target: Some(wosy_protocol::CommandTarget { target: selected.target, profile: selected.profile, dependency_check }),
             },
             package_sources: selected.package_sources.into_iter().map(|(name, address)| (name, Identity(address))).collect(),
         }
@@ -86,11 +107,28 @@ pub(crate) fn observe_target(
     let project = &plan.project;
     let root_name = project.root.to_str().ok_or_else(|| io::Error::new(
         io::ErrorKind::InvalidInput, "selected project root is not UTF-8"))?;
-    let entry_path = PackageRelativePath::source_file(project.source_root.clone()).map_err(io::Error::other)?;
-    let entry = ProjectSource::new(root_name.to_owned(), project.package.clone(), entry_path.clone());
-    let packages = NamespacePackages {
-        root_name: &project.package, root_source: plan.configuration.module_source_root.as_ref(),
-        dependencies: &plan.configuration.resolved_packages,
+    let dependency_packages;
+    let (entry, packages) = if let Some(dependency) = &plan.check_dependency {
+        if !matches!(projection, Projection::Check(options) if !options.dependencies) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "dependency source requires independent Check").into());
+        }
+        dependency_packages = dependency.namespace_packages(&plan.configuration.resolved_packages)
+            .map_err(io::Error::other)?;
+        let selected = dependency_packages.get(&dependency.binding).ok_or_else(|| io::Error::new(
+            io::ErrorKind::NotFound, "missing selected Check package"))?;
+        (
+            ProjectSource::new(selected.identity.project.clone(), dependency.binding.clone(), dependency.entry.clone()),
+            NamespacePackages { root_name: "", root_source: None, dependencies: &dependency_packages },
+        )
+    } else {
+        let entry_path = PackageRelativePath::source_file(project.source_root.clone()).map_err(io::Error::other)?;
+        (
+            ProjectSource::new(root_name.to_owned(), project.package.clone(), entry_path),
+            NamespacePackages {
+                root_name: &project.package, root_source: plan.configuration.module_source_root.as_ref(),
+                dependencies: &plan.configuration.resolved_packages,
+            },
+        )
     };
     let mut observations = Vec::new();
     let mut attempted = BTreeMap::<(Identity, String), (Identity, Identity)>::new();
@@ -244,6 +282,7 @@ mod tests {
 
         let package = Identity([7; 32]);
         let plan = || SelectedProject {
+            check_dependency: None,
             runtime_permissions: vec![], runtime_mounts: vec![],
             project: ProjectContext {
                 root: directory.clone(), package: "app".into(), source_root: "a.w".into(),

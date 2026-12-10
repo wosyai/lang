@@ -85,6 +85,98 @@ where
     }, execute_comptime).await
 }
 
+pub struct DependencyResult<T> {
+    pub target: wosy_project::dependency_checks::PrimaryCheck,
+    pub result: T,
+}
+
+/// Run one ordinary leaf Check per actual resolved dependency. The group
+/// request never treats the consumer's main answers as dependency results.
+/// The same registered daemon handles all leaves and the client passes an
+/// evaluator from its authorized environment, not from dependency files.
+pub async fn run_dependency_checks<F, Fut, Read, ReadFuture, Report>(
+    command: ProjectCommand<'_>, target: Option<&str>, profile: Option<&str>,
+    parameters: &std::collections::BTreeMap<String, String>,
+    mut execute_comptime: F, mut read_result: Read,
+) -> Result<Vec<DependencyResult<Report>>, ObservationError>
+where
+    F: FnMut(wosy_project::dependency_checks::PrimaryCheck, Identity, ComptimeFragment) -> Fut,
+    Fut: Future<Output = io::Result<ComptimeResult>>,
+    Read: FnMut(wosy_project::dependency_checks::PrimaryCheck, Completed) -> ReadFuture,
+    ReadFuture: Future<Output = Result<Report, ObservationError>>,
+{
+    for attempt in 1..=command.attempts.get() {
+        let result = run_dependency_checks_once(
+            &command, target, profile, parameters, &mut execute_comptime, &mut read_result,
+        ).await;
+        let replaced = matches!(&result, Err(ObservationError::Superseded))
+            || matches!(&result, Err(ObservationError::Io(error)) if error.kind() == io::ErrorKind::Interrupted);
+        if !replaced || attempt == command.attempts.get() { return result; }
+        tokio::time::sleep(command.retry_interval).await;
+    }
+    unreachable!("dependency Check attempts is nonzero")
+}
+
+async fn run_dependency_checks_once<F, Fut, Read, ReadFuture, Report>(
+    command: &ProjectCommand<'_>, target: Option<&str>, profile: Option<&str>,
+    parameters: &std::collections::BTreeMap<String, String>,
+    execute_comptime: &mut F, read_result: &mut Read,
+) -> Result<Vec<DependencyResult<Report>>, ObservationError>
+where
+    F: FnMut(wosy_project::dependency_checks::PrimaryCheck, Identity, ComptimeFragment) -> Fut,
+    Fut: Future<Output = io::Result<ComptimeResult>>,
+    Read: FnMut(wosy_project::dependency_checks::PrimaryCheck, Completed) -> ReadFuture,
+    ReadFuture: Future<Output = Result<Report, ObservationError>>,
+{
+    use crate::project_sources::LocalTarget;
+    use wosy_project::{compilation_selection::Selection, dependency_checks::PrimaryCheck};
+    let Projection::Check(options) = command.projection else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "dependency graph is a Check command").into());
+    };
+    if !options.dependencies {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "dependency Check was not explicitly selected").into());
+    }
+    let read_consumer = || Selection::load(command.project, target, profile, parameters).map_err(io::Error::other);
+    let initial = read_consumer()?;
+    let baseline = (initial.project_configuration, initial.dependency_inputs, initial.profile_inputs);
+    let targets = PrimaryCheck::from_selection(&initial).map_err(io::Error::other)?;
+    drop(initial);
+    let mut results = Vec::with_capacity(targets.len());
+    for dependency in targets {
+        let load = || LocalTarget::load_dependency(command.project, target, profile, parameters, &dependency);
+        let selected = load()?.selected;
+        if selected.inputs.project_config.0 != baseline.0 || selected.inputs.dependencies.0 != baseline.1 {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "dependency Check project configuration changed").into());
+        }
+        let worktree = selected.worktree_key()?;
+        let result = run_target(ProjectCommand {
+            project: command.project, socket: command.socket, workspace: command.workspace, worktree: &worktree,
+            projection: Projection::Check(wosy_protocol::CheckOptions { dependencies: false, ..options }),
+            max_payload_bytes: command.max_payload_bytes, attempts: command.attempts,
+            retry_interval: command.retry_interval, dirty_retention: None,
+        }, || {
+            let current = load()?.selected;
+            if current.inputs.project_config.0 != baseline.0 || current.inputs.dependencies.0 != baseline.1 {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "dependency Check project configuration changed").into());
+            }
+            Ok(current)
+        }, |preparation, fragment| execute_comptime(dependency.clone(), preparation, fragment)).await?;
+        // Read and verify the witness while this leaf still owns its lease.
+        // The consumer may stage bytes privately but only displays or writes
+        // user outputs after the group snapshot checks below have succeeded.
+        let report = read_result(dependency.clone(), result).await?;
+        results.push(DependencyResult { target: dependency, result: report });
+    }
+    let finished = read_consumer()?;
+    if (finished.project_configuration, finished.dependency_inputs, finished.profile_inputs) != baseline
+        || PrimaryCheck::from_selection(&finished).map_err(io::Error::other)?.iter()
+            .ne(results.iter().map(|checked| &checked.target))
+    {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "dependency Check selection changed before reporting").into());
+    }
+    Ok(results)
+}
+
 async fn run_selection<R, F, Fut>(
     command: ProjectCommand<'_>,
     mut resolve: R,

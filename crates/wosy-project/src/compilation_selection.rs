@@ -12,6 +12,7 @@ pub struct Selection {
     pub target: String,
     pub profile: String,
     pub target_layout: TargetLayout,
+    pub check_dependency: Option<crate::dependency_checks::PrimaryCheck>,
     pub runtime_permissions: Vec<String>,
     pub runtime_mounts: Vec<comptime_config::ComptimeMount>,
     pub statement_limit: i64,
@@ -68,10 +69,22 @@ impl Selection {
         };
         let dependency_inputs = fingerprint("Wosy selected dependency closure v1", &(&metadata.lock, dependencies))?;
         package_sources.insert((root_name.to_owned(), project.package.clone()), local_package);
-        Ok(Self { project, configuration, target, profile, target_layout, runtime_permissions, runtime_mounts, statement_limit,
+        Ok(Self { project, configuration, target, profile, target_layout, check_dependency: None, runtime_permissions, runtime_mounts, statement_limit,
             parameter_overrides: overrides.clone(), compile_parameters, project_configuration, dependency_inputs,
             profile_inputs, local_package, package_sources })
     }
+    /// Compare the exact manifest of the independent dependency selected by
+    /// the reader. A move to another manifest requires an actual re-observation.
+    pub fn check_dependency(mut self, binding: &str, manifest: [u8; 32]) -> Result<Option<Self>, String> {
+        let selected = crate::dependency_checks::PrimaryCheck::selected(&self, binding)?;
+        if selected.manifest != manifest { return Ok(None); }
+        self.profile_inputs = fingerprint("Wosy selected dependency Check profile v1",
+            &(self.profile_inputs, &selected))?;
+        self.target_layout = selected.target_layout;
+        self.check_dependency = Some(selected);
+        Ok(Some(self))
+    }
+
 }
 
 fn package_address(package: &ResolvedPackage) -> Result<[u8; 32], String> {
@@ -109,4 +122,12 @@ pub fn local_workspace_identity(root: &Path) -> std::io::Result<(std::path::Path
     id.update(&dir.dev().to_be_bytes());
     id.update(&dir.ino().to_be_bytes());
     Ok((root, *id.finalize().as_bytes()))
+}
+
+/// Builder identity is part of both the daemon's codegen recipe and the
+/// client's selected artifact manifest. Runner configuration is not included.
+pub fn builder_identity(builder: &crate::BuilderConfig) -> Result<[u8; 32], serde_json::Error> {
+    let mut hash = blake3::Hasher::new_derive_key("Wosy resolved artifact builder v1");
+    hash.update(&serde_json::to_vec(builder)?);
+    Ok(*hash.finalize().as_bytes())
 }
