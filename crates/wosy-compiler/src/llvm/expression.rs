@@ -1092,6 +1092,14 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
     }
 }
 
+fn projected_execution_site(
+    state: &EmitState<'_, '_>, expression: &ScalarExpression,
+) -> Option<crate::SemanticFlowPoint> {
+    state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
+        .map(|ordinal| crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(ordinal)))
+        .or_else(|| state.projected_callers.startup()?.startup_call_site(state.initializer_nodes?, expression))
+}
+
 fn emit_prepared_call<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -1115,10 +1123,9 @@ fn emit_prepared_call<'ctx, 'module>(
             if !crate::scalar::scalar_type_equal(&actual, &expected) {
                 return Err("indirect callable storage differs from the exact checked signature".into());
             }
-            if let Some((site, lanes)) = state.body_call_nodes.and_then(|nodes| {
-                let site = crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(nodes.expression_ordinal(expression)?));
-                state.projected_callers.call(site)?.descriptor_lanes(nodes, expression)
-            }) {
+            if let Some((site, lanes)) = projected_execution_site(state, expression)
+                .and_then(|site| state.projected_callers.call(site)?.descriptor_lanes(site))
+            {
                 return callable_value::invoke_projected_descriptor(context, state, address, &expected, site, lanes, arguments, project);
             }
             return callable_value::invoke(context, state, address, &expected, span, arguments, project);
@@ -1163,9 +1170,7 @@ fn emit_prepared_call<'ctx, 'module>(
         emit_private_scalar_value_call(context, state, target, entry, values.values)?
     } else {
         {
-            let occurrence = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
-                .map(|ordinal| crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(ordinal)))
-                .or_else(|| state.projected_callers.startup()?.startup_call_site(state.initializer_nodes?, expression));
+            let occurrence = projected_execution_site(state, expression);
             emit_call_values_inner(context, state, target, values.values, occurrence)?
         }
     };

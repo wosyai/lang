@@ -1731,11 +1731,9 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
     }
 
     pub(super) fn descriptor_lanes(
-        &self, nodes: &CallableBodyCallNodes<'_>, expression: &ScalarExpression,
+        &self, site: crate::SemanticFlowPoint,
     ) -> Option<(crate::SemanticFlowPoint, &'p [(usize, crate::scalar::OwnerResultSlot)])> {
-        (matches!(&self.endpoint, ProjectedCallEndpoint::Descriptor)
-            && nodes.expression_ordinal(expression)
-                .map(|ordinal| crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(ordinal))) == Some(self.executed))
+        (matches!(&self.endpoint, ProjectedCallEndpoint::Descriptor) && site == self.executed)
             .then_some((self.executed, self.lanes))
     }
 
