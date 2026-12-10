@@ -2591,7 +2591,7 @@ fn a_custom_record_keeps_its_actual_backing_across_checked_and_raw_observations(
                 bool first = item.flag == 23 && item.count == 9;
                 item = {.flag = 24; .count = 42;};
                 item.flag = 25;
-                *?u8 raw_field = core.pointer_cast<*?u8>(&item.flag);
+                *?u8 raw_field = &?item.flag;
                 bool second = raw_field == backing && core.load<u8>(raw_field) == 25 && item.count == 42;
                 core.free(&item);
                 first && second
@@ -2714,7 +2714,7 @@ fn rebinding_replaces_the_address_without_discarding_the_allocator_owner() {
                     .free = fn(pointer) { pointer; released_by = 19; },
                 };
                 unsafe {
-                    *?u8 previous = core.pointer_cast<*?u8>(&bytes);
+                    *?u8 previous = core.pointer_cast<*?u8>(&?bytes);
                     *?u8 replacement = core.alloc(3, 1, core.global_region());
                     if (replacement == null) {
                         core.free(&bytes);

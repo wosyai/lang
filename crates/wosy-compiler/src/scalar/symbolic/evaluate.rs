@@ -3163,7 +3163,7 @@ impl PreparedExecution<'_> {
                                         _ => None,
                                     }
                                 } else {
-                                    mechanical_core(self, root, operation, &ty, &inputs, &state.path, &args, &state.memory)
+                                    mechanical_core(operation, &ty, &inputs, &state.path, &args, &state.memory)
                                 };
                                 let Some(outcomes) = outcomes else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
@@ -4763,7 +4763,7 @@ impl PreparedExecution<'_> {
                 }
                 let place = if matches!(op.operation, Op::CheckedAddress(_)) {
                     freeze_array_place(place, memory)
-                } else if contains_array_view(place) {
+                } else if contains_array_view(place) || rebound_storage(place, memory).is_some() {
                     rebound_raw_address(place, memory, path)?
                 } else if let Some((object, _, _, offset)) = backed_place_geometry(self, root, place, path, memory) {
                     SymbolicPlace::Raw { allocation: object.allocation.clone(), offset }
@@ -4940,7 +4940,7 @@ fn owned_backing_release(
 }
 
 fn mechanical_core(
-    evaluator: &mut PreparedExecution<'_>, root: &Root, operation: CoreOperationId, ty: &SemanticType, input_types: &[SemanticType], path: &PathCondition, arguments: &[Value],
+    operation: CoreOperationId, ty: &SemanticType, input_types: &[SemanticType], path: &PathCondition, arguments: &[Value],
     memory: &Memory<Value>,
 ) -> Option<Vec<(PathCondition, Value)>> {
     if operation == CoreOperationId::GlobalRegion && arguments.is_empty()
@@ -4955,14 +4955,6 @@ fn mechanical_core(
         let selected = match address {
             Value::Place(place) if matches!(ty, SemanticType::RawPointer(_)) && contains_array_view(place) =>
                 Value::Place(rebound_raw_address(place, memory, path)?),
-            Value::Place(place) if matches!(ty, SemanticType::RawPointer(_)) => match backed_place_geometry(
-                evaluator, root, place, path, memory,
-            ) {
-                Some((object, _, _, offset)) => Value::Place(SymbolicPlace::Raw {
-                    allocation: object.allocation.clone(), offset,
-                }),
-                None => address.clone(),
-            },
             value => value.clone(),
         };
         return Some(vec![(path.clone(), selected)]);
@@ -5243,12 +5235,19 @@ fn contains_array_view(place: &SymbolicPlace) -> bool {
     }
 }
 
-fn rebound_raw_address(place: &SymbolicPlace, memory: &Memory<Value>, path: &PathCondition) -> Option<SymbolicPlace> {
+fn rebound_storage<'a>(
+    place: &'a SymbolicPlace, memory: &'a Memory<Value>,
+) -> Option<(&'a ReboundArray, Option<&'a Term>)> {
     let (storage, index) = match place {
         SymbolicPlace::Index { source, index } => (source.as_ref(), Some(index)),
         _ => (place, None),
     };
     let Value::ReboundArray(array) = observe_place(storage, memory)? else { return None; };
+    Some((array, index))
+}
+
+fn rebound_raw_address(place: &SymbolicPlace, memory: &Memory<Value>, path: &PathCondition) -> Option<SymbolicPlace> {
+    let (array, index) = rebound_storage(place, memory)?;
     let offset = if let Some(index) = index {
         if path.fact(&super::array::within_length(index, array.extent.clone())) != ConditionFact::AlwaysTrue {
             return None;
