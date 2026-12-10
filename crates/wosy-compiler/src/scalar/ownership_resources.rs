@@ -434,9 +434,15 @@ pub(super) fn same_lexical_allocator_version(
 /// same lexical allocator version. This does not classify whether the
 /// object materialized or whether any dependent loan is still live.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RegionSubject {
+    Binding(usize),
+    QualifiedField(usize),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct MatchingRegionOwner {
     pub(super) operation: usize,
-    pub(super) allocation_binding: usize,
+    pub(super) subject: RegionSubject,
     pub(super) instance: AllocatorVersion,
 }
 
@@ -455,11 +461,13 @@ pub(super) fn matching_region_owners(
     }
     let topology = Topology::prepared(&facts.graph);
     let mut qualified = HashMap::<_, Vec<_>>::new();
-    for (index, binding) in facts.bindings.iter().enumerate() {
-        if let Some(allocator) = &binding.allocator {
-            if let Some(storage) = storage(allocator) {
-                qualified.entry(storage).or_default().push((index, allocator));
-            }
+    let receivers = facts.bindings.iter().enumerate().filter_map(|(index, site)|
+        site.allocator.as_ref().map(|allocator| (RegionSubject::Binding(index), allocator)))
+        .chain(facts.qualified_fields.iter().enumerate().map(|(index, site)|
+            (RegionSubject::QualifiedField(index), &site.allocator)));
+    for (subject, allocator) in receivers {
+        if let Some(storage) = storage(allocator) {
+            qualified.entry(storage).or_default().push((subject, allocator));
         }
     }
     let mut matches = Vec::new();
@@ -470,9 +478,9 @@ pub(super) fn matching_region_owners(
         let Some(candidates) = storage(selector).and_then(|storage| qualified.get(storage)) else {
             continue;
         };
-        for &(allocation_binding, birth) in candidates {
+        for &(subject, birth) in candidates {
             if let Some(instance) = same_lexical_allocator_version(facts, observed, &topology, birth, selector) {
-                matches.push(MatchingRegionOwner { operation, allocation_binding, instance });
+                matches.push(MatchingRegionOwner { operation, subject, instance });
             }
         }
     }
