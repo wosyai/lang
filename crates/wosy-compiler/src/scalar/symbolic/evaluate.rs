@@ -3946,7 +3946,13 @@ impl PreparedExecution<'_> {
                         let parameterized = selected_target.parametric_application();
                         let mut prior = None;
                         let mut changed_binders = false;
-                        for ancestor in state.frames.iter().rev() {
+                        // A lexical slice borrows frame data but does
+                        // not call that frame's body. Counting the carrier
+                        // as an active invocation would cut a real inner
+                        // call (possibly of the same template with a new
+                        // argument) before its default state is observed.
+                        let first_invocation = usize::from(slice_finish.is_some());
+                        for ancestor in state.frames[first_invocation..].iter().rev() {
                             if ancestor.instance.as_ref() == Some(&selected_target) {
                                 prior = Some(ancestor);
                                 break;
