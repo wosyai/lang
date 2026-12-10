@@ -46,6 +46,44 @@ impl<'ctx> OwnerReceipt<'ctx> {
         Ok(slot)
     }
 
+    #[cfg(test)]
+    fn allocate_guarded_slot(
+        context: &'ctx Context, state: &EmitState<'ctx, '_>,
+    ) -> Result<PointerValue<'ctx>, String> {
+        let slot = entry_alloca(state, receipt_type(context).into(), "projected_owner")?;
+        Self::write_owned(context, state.builder, slot, context.bool_type().const_zero())?;
+        Ok(slot)
+    }
+
+    #[cfg(test)]
+    fn read_owned(
+        context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
+    ) -> Result<inkwell::values::IntValue<'ctx>, String> {
+        let field = builder.build_struct_gep(receipt_type(context), slot, 0, "returned_owned_slot")
+            .map_err(builder_error)?;
+        Ok(builder.build_load(context.bool_type(), field, "returned_is_owned")
+            .map_err(builder_error)?.into_int_value())
+    }
+
+    /// Only called on the producer's actual owner branch. The inactive
+    /// branch never reads these words and does not initialize them.
+    #[cfg(test)]
+    fn read_live_release(
+        context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
+    ) -> Result<runtime_array::AllocatorRelease<'ctx>, String> {
+        let pointer = context.ptr_type(AddressSpace::default());
+        let read = |i, label| {
+            let field = builder.build_struct_gep(receipt_type(context), slot, i, "selected_release_field")
+                .map_err(builder_error)?;
+            Ok::<_, String>(builder.build_load(pointer, field, label).map_err(builder_error)?.into_pointer_value())
+        };
+        Ok(runtime_array::AllocatorRelease {
+            code: read(1, "selected_free_code")?,
+            environment: read(2, "selected_free_view")?,
+            drop_view: read(3, "selected_drop_view")?,
+        })
+    }
+
     pub(super) fn write_release(
         context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
         release: runtime_array::AllocatorRelease<'ctx>,
@@ -221,6 +259,22 @@ pub(super) enum BoundOwnerResultSlot<'ctx> {
 
 #[cfg(test)]
 impl<'ctx> BoundOwnerResultSlot<'ctx> {
+    pub(super) fn append_parameter_types(
+        context: &'ctx Context, shape: crate::scalar::OwnerResultSlot,
+        parameters: &mut Vec<BasicMetadataTypeEnum<'ctx>>,
+    ) {
+        use crate::scalar::OwnerResultSlot as Shape;
+        let pointer = context.ptr_type(AddressSpace::default());
+        match shape {
+            Shape::ExistingResult => {}
+            Shape::Whole => parameters.push(pointer.into()),
+            Shape::Projected => {
+                parameters.push(pointer.into());
+                parameters.push(pointer.into());
+            }
+        }
+    }
+
     /// Stage exactly the hidden shape declared by the producing instance.
     /// ExistingResult carries no ABI argument. For a projected result,
     /// both pointers follow the normal result ABI in output-lane order.
@@ -230,7 +284,11 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     ) -> Result<Option<Self>, String> {
         use crate::scalar::OwnerResultSlot as Shape;
         if shape == Shape::ExistingResult { return Ok(None); }
-        let owner = OwnerReceipt::allocate_slot(context, state, "selected_returned_owner")?;
+        let owner = if shape == Shape::Projected {
+            OwnerReceipt::allocate_guarded_slot(context, state)?
+        } else {
+            OwnerReceipt::allocate_slot(context, state, "selected_returned_owner")?
+        };
         arguments.push(owner.into());
         if shape == Shape::Projected {
             let backing = ProjectedBackingSlot::allocate(context, state)?;
@@ -258,15 +316,16 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         if backing.pointer() == next.pointer() {
             return Err("different owners cannot share one live backing slot".into());
         }
-        let receipt = OwnerReceipt::read(context, builder, old)?;
+        let owns_backing = OwnerReceipt::read_owned(context, builder, old)?;
         let function = builder.get_insert_block().and_then(|block| block.get_parent())
             .ok_or("projected owner transfer outside a function")?;
         let move_storage = context.append_basic_block(function, "projected_transfer.live");
         let done = context.append_basic_block(function, "projected_transfer.done");
-        builder.build_conditional_branch(receipt.owned, move_storage, done).map_err(builder_error)?;
+        builder.build_conditional_branch(owns_backing, move_storage, done).map_err(builder_error)?;
         builder.position_at_end(move_storage);
+        let release = OwnerReceipt::read_live_release(context, builder, old)?;
         backing.forward_live(context, builder, next)?;
-        OwnerReceipt::write_release(context, builder, *new, receipt.release)?;
+        OwnerReceipt::write_release(context, builder, *new, release)?;
         OwnerReceipt::write_owned(context, builder, *new, context.bool_type().const_int(1, false))?;
         OwnerReceipt::write_owned(context, builder, old, context.bool_type().const_zero())?;
         builder.build_unconditional_branch(done).map_err(builder_error)?;
@@ -283,14 +342,15 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         let Self::Projected { owner, backing } = self else {
             return Err("projected retirement requires the selected backing slot".into());
         };
-        let receipt = OwnerReceipt::read(context, builder, owner)?;
+        let owns_backing = OwnerReceipt::read_owned(context, builder, owner)?;
         let function = builder.get_insert_block().and_then(|block| block.get_parent())
             .ok_or("discarded projected result outside a function")?;
         let retire = context.append_basic_block(function, "projected_discard.live");
         let done = context.append_basic_block(function, "projected_discard.done");
-        builder.build_conditional_branch(receipt.owned, retire, done).map_err(builder_error)?;
+        builder.build_conditional_branch(owns_backing, retire, done).map_err(builder_error)?;
         builder.position_at_end(retire);
-        backing.retire_live(context, builder, receipt.release)?;
+        let release = OwnerReceipt::read_live_release(context, builder, owner)?;
+        backing.retire_live(context, builder, release)?;
         builder.build_unconditional_branch(done).map_err(builder_error)?;
         builder.position_at_end(done);
         Ok(())
@@ -443,8 +503,12 @@ mod projected_backing_tests {
         use crate::scalar::OwnerResultSlot as Shape;
         let context = Context::create();
         let module = context.create_module("ownership_abi_shape");
-        let pointer = context.ptr_type(AddressSpace::default());
-        let callable = module.add_function("selected", context.void_type().fn_type(&[pointer.into(); 3], false), None);
+        let mut parameters = Vec::new();
+        for shape in [Shape::ExistingResult, Shape::Whole, Shape::Projected] {
+            BoundOwnerResultSlot::append_parameter_types(&context, shape, &mut parameters);
+        }
+        assert_eq!(parameters.len(), 3);
+        let callable = module.add_function("selected", context.void_type().fn_type(&parameters, false), None);
         let mut position = 0;
         assert!(BoundOwnerResultSlot::receive(callable, &mut position, Shape::ExistingResult).unwrap().is_none());
         assert_eq!(position, 0);
@@ -503,6 +567,7 @@ mod projected_backing_tests {
         let guard = ir.find("br i1 %returned_is_owned").unwrap();
         let load = ir.find("%returned_original_allocation = load").unwrap();
         assert!(guard < load);
+        assert!(guard < ir.find("%selected_free_code = load").unwrap());
         assert!(!ir.contains("icmp"));
     }
 

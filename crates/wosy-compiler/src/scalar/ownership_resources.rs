@@ -9,7 +9,7 @@ use super::ownership_flow::{reaching_loans, BodyObservations, LocalOriginFacts, 
 use super::ownership_origins::{Graph, Loan, Origin, Origins, Point};
 use super::ownership_prepare::{AccessIntent, AllocatorSelection, PlaceRoot, ResourceIntent, ValueSource};
 use super::ownership_subplaces::{place_path, FieldDestination, Path};
-use super::{ScalarReferenceMutability, SemanticExecutionAddress, SemanticFlowPoint, SemanticLocalSlot, SemanticNode, SemanticStorageFact, SemanticType};
+use super::{ScalarReferenceMutability, SemanticFlowPoint, SemanticLocalSlot, SemanticNode, SemanticStorageFact, SemanticType};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
