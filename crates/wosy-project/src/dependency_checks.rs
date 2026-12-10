@@ -108,6 +108,7 @@ mod tests {
         assert_eq!(check.manifest, digest);
         assert_eq!(check.target, "smoke");
         assert_eq!(check.profile, "dev");
+        assert_eq!(check.main_artifact_name, "Main");
         assert_eq!(check.entry.as_path(), Path::new("tests/smoke.w"));
         assert_eq!(check.target_layout.pointer_size, 4);
         let profile = crate::compilation_selection::Selection::dependency_profile_identity;
