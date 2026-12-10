@@ -1223,12 +1223,22 @@ pub(super) fn local_region_lifetime(
     for (index, event) in facts.resource_observations.iter().enumerate() {
         if !reachable[event.point.0] { continue; }
         if !matches!(event.intent, ResourceIntent::ReleaseAll { .. }) {
-            // An explicit member epoch change needs its own schedule;
-            // running the region owner proof is not a waiver for it.
-            if observed.resources.get(index).and_then(|(_, trace)| trace.as_ref())
-                .is_some_and(|trace| trace.roots.iter().copied().any(member_loan))
-            {
-                return Err(PendingRoute::UnresolvedRelease);
+            // An explicit member epoch change needs its own proof. A
+            // missing selector cannot be treated as proof of no effect
+            // on this region's existing materialized members.
+            match event.intent {
+                ResourceIntent::AllocateRaw { .. } => continue,
+                ResourceIntent::ReleaseChecked { .. } | ResourceIntent::Invalidate { .. }
+                | ResourceIntent::Rebind { .. } => {
+                    let trace = observed.resources.get(index)
+                        .and_then(|(_, trace)| trace.as_ref())
+                        .filter(|trace| !trace.incomplete && trace.external.is_empty() && !trace.roots.is_empty())
+                        .ok_or(PendingRoute::UnresolvedRelease)?;
+                    if trace.roots.iter().copied().any(member_loan) {
+                        return Err(PendingRoute::UnresolvedRelease);
+                    }
+                }
+                _ => return Err(PendingRoute::UnresolvedRelease),
             }
             continue;
         }
