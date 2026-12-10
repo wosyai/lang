@@ -537,6 +537,9 @@ fn returned_loan_candidates(facts: &LocalOriginFacts, solver: &mut Origins<'_>) 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct ResourceProvenance {
     pub(super) roots: BTreeSet<Loan>,
+    /// Whole local bindings that can designate storage. A proper subplace
+    /// still needs its own aggregate transport and allocator evidence.
+    pub(super) exact_binding_roots: BTreeMap<Loan, usize>,
     pub(super) external: BTreeSet<Loan>,
     pub(super) parents: BTreeMap<Loan, Vec<Loan>>,
     pub(super) operand: Vec<Loan>,
@@ -554,13 +557,22 @@ fn reaching_loans(solver: &mut Origins<'_>, point: Point, origin: Origin) -> Vec
 /// their contributing parent loans at each issuance, not the current point.
 /// Separate unresolved boundaries from opaque raw roots; neither is local
 /// evidence. A cycle also cannot serve as its own evidence.
+fn binding_root_index(facts: &LocalOriginFacts) -> HashMap<&SemanticStorageFact, Option<usize>> {
+    let mut bindings = HashMap::new();
+    for (index, site) in facts.bindings.iter().enumerate() {
+        bindings.entry(&site.storage).and_modify(|prior| *prior = None).or_insert(Some(index));
+    }
+    bindings
+}
+
 fn resource_provenance(
     facts: &LocalOriginFacts,
     solver: &mut Origins<'_>,
 ) -> Vec<(ResourceObservation, Option<ResourceProvenance>)> {
+    let binding_roots = binding_root_index(facts);
     facts.resource_observations.iter().copied().map(|observation| {
         let trace = observation.checked_origin.map(|origin| {
-            checked_provenance(facts, solver, observation.point, origin)
+            checked_provenance(facts, solver, &binding_roots, observation.point, origin)
         });
         (observation, trace)
     }).collect()
@@ -569,6 +581,7 @@ fn resource_provenance(
 fn checked_provenance(
     facts: &LocalOriginFacts,
     solver: &mut Origins<'_>,
+    binding_roots: &HashMap<&SemanticStorageFact, Option<usize>>,
     point: Point,
     origin: Origin,
 ) -> ResourceProvenance {
@@ -582,7 +595,15 @@ fn checked_provenance(
         }
         match facts.sites.get(loan.0).filter(|site| site.loan == loan) {
             Some(site) => match &site.place.root {
-                PlaceRoot::Storage(_) | PlaceRoot::Captured(_) => { trace.roots.insert(loan); }
+                PlaceRoot::Storage(storage) => {
+                    trace.roots.insert(loan);
+                    if site.place.steps.is_empty() {
+                        if let Some(binding) = binding_roots.get(storage).copied().flatten() {
+                            trace.exact_binding_roots.insert(loan, binding);
+                        }
+                    }
+                }
+                PlaceRoot::Captured(_) => { trace.roots.insert(loan); }
                 PlaceRoot::CheckedReference { value: SemanticNode::Expression(occurrence), .. } => {
                     let parents = facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 })
                         .map_or_else(Vec::new, |&origin| reaching_loans(solver, site.creation, origin));
@@ -852,10 +873,12 @@ u8() inspect = fn {
 };
 "#);
         let mut pass = Origins::new(&facts.graph);
-        let trace = checked_provenance(&facts, &mut pass, point, origin);
+        let trace = checked_provenance(&facts, &mut pass, &binding_root_index(&facts), point, origin);
         let loan = facts.sites[0].loan;
         assert_eq!(trace.operand, vec![loan]);
         assert_eq!(trace.roots, BTreeSet::from([loan]));
+        let binding = &facts.bindings[trace.exact_binding_roots[&loan]];
+        assert!(matches!(&facts.sites[0].place.root, PlaceRoot::Storage(storage) if storage == &binding.storage));
         assert!(trace.parents.is_empty());
         assert!(trace.external.is_empty());
         assert!(!trace.incomplete);
