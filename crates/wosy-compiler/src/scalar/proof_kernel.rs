@@ -49,6 +49,20 @@ pub struct InductiveApplication<G> {
     conclusion: G,
 }
 
+/// Evidence for a returning-only derivation. This is deliberately
+/// distinct from an ordinary verified call: it authorizes no assumption
+/// about termination or about the outputs of a different context.
+#[derive(Debug)]
+pub struct ReturningInduction<K> {
+    context: K,
+    derivation: VerifiedDerivation<K>,
+}
+
+impl<K> ReturningInduction<K> {
+    pub fn context(&self) -> &K { &self.context }
+    pub fn dependencies(&self) -> &BTreeSet<K> { self.derivation.dependencies() }
+}
+
 pub trait ProofEngine {
     type Goal: Clone;
     type State: Clone;
@@ -437,6 +451,7 @@ pub enum ProofVerificationStatus {
 /// authority's responsibility.
 pub struct ProofAuthority<P, C> {
     stack: Vec<ProofContext<P, C>>,
+    focused: bool,
     verified: BTreeMap<ProofContext<P, C>, VerifiedDerivation<ProofContext<P, C>>>,
     dependents: BTreeMap<ProofContext<P, C>, BTreeSet<ProofContext<P, C>>>,
     empty: BTreeSet<ProofContext<P, C>>,
@@ -447,6 +462,7 @@ impl<P, C> Default for ProofAuthority<P, C> {
     fn default() -> Self {
         Self {
             stack: Vec::new(),
+            focused: false,
             verified: BTreeMap::new(),
             dependents: BTreeMap::new(),
             empty: BTreeSet::new(),
@@ -459,6 +475,7 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
     /// Retire one context and every verified derivation depending on it.
     /// Separate activations or unrelated declarations are not touched.
     pub fn invalidate(&mut self, context: &ProofContext<P, C>) {
+        if self.focused { return; }
         let mut work = VecDeque::from([context.clone()]);
         while let Some(invalidated) = work.pop_front() {
             self.empty.remove(&invalidated);
@@ -511,6 +528,44 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
             && !self.has_declaration_path(&proof.declaration, consumer)
     }
 
+    /// Run the same authority checks in an isolated induction. No focused
+    /// premise or derived conclusion can enter the ordinary registry. The
+    /// caller has to use this result through a returning-only continuation
+    /// of the same context, not through apply_verified.
+    pub fn verify_returning_induction<E>(
+        &mut self, context: ProofContext<P, C>,
+        derive: impl FnOnce(&mut Self) -> Result<Option<VerifiedDerivation<ProofContext<P, C>>>, E>,
+    ) -> Result<Option<ReturningInduction<ProofContext<P, C>>>, ProofAuthorityError<E>> {
+        if self.stack.iter().any(|active| active.declaration == context.declaration) {
+            return Err(ProofAuthorityError::DependencyCycle);
+        }
+        // Share the read-only dependency registry rather than cloning it.
+        // Neither verify nor invalidate can publish or retire a certificate
+        // during this nested hypothetical execution.
+        let previous_focus = std::mem::replace(&mut self.focused, true);
+        self.stack.push(context.clone());
+        let result = derive(self);
+        self.stack.pop();
+        self.focused = previous_focus;
+        let Some(derivation) = result.map_err(ProofAuthorityError::Derivation)? else { return Ok(None); };
+        self.validate_dependencies(&context, &derivation)?;
+        Ok(Some(ReturningInduction { context, derivation }))
+    }
+
+    fn validate_dependencies<E>(
+        &self, context: &ProofContext<P, C>, summary: &VerifiedDerivation<ProofContext<P, C>>,
+    ) -> Result<(), ProofAuthorityError<E>> {
+        for dependency in &summary.dependencies {
+            if self.has_declaration_path(&dependency.declaration, &context.declaration) {
+                return Err(ProofAuthorityError::DependencyCycle);
+            }
+            if !self.verified.contains_key(dependency) {
+                return Err(ProofAuthorityError::UnverifiedDependency);
+            }
+        }
+        Ok(())
+    }
+
     /// Supersedes any previous certificate for this context. Even when a
     /// derivation previously succeeded, a failed or vacuous new result must
     /// retire dependents of the prior proof, not silently keep old facts.
@@ -519,6 +574,7 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         context: ProofContext<P, C>,
         derive: impl FnOnce(&mut Self) -> Result<Option<VerifiedDerivation<ProofContext<P, C>>>, E>,
     ) -> Result<(), ProofAuthorityError<E>> {
+        if self.focused { return Err(ProofAuthorityError::UnverifiedDependency); }
         if self.stack.iter().any(|active| active.declaration == context.declaration) {
             return Err(ProofAuthorityError::DependencyCycle);
         }
@@ -527,14 +583,7 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         let result = derive(self);
         self.stack.pop();
         if let Some(summary) = result.map_err(ProofAuthorityError::Derivation)? {
-            for dependency in &summary.dependencies {
-                if self.has_declaration_path(&dependency.declaration, &context.declaration) {
-                    return Err(ProofAuthorityError::DependencyCycle);
-                }
-                if !self.verified.contains_key(dependency) {
-                    return Err(ProofAuthorityError::UnverifiedDependency);
-                }
-            }
+            self.validate_dependencies(&context, &summary)?;
             for dependency in &summary.dependencies {
                 self.dependents.entry(dependency.clone()).or_default().insert(context.clone());
                 let edges = self.declaration_edges.entry(context.declaration.clone()).or_default();
@@ -759,6 +808,26 @@ mod authority_tests {
         assert!(authority.verified(&a1).unwrap().is_none());
         assert!(authority.verified(&b).unwrap().is_none());
         assert!(authority.verified(&a2).unwrap().is_some());
+    }
+
+    #[test]
+    fn focused_induction_never_publishes_an_ordinary_verified_observation() {
+        let mut authority = ProofAuthority::default();
+        let current = key("recursive", 9);
+        let ordinary = key("ordinary", 2);
+        authority.verify(ordinary.clone(), |_| Ok::<_, ()>(Some(certificate()))).unwrap();
+        let result = authority.verify_returning_induction(current.clone(), |focused| {
+            assert!(matches!(focused.induct(&"recursive", "hypothesis", |active| active == &current),
+                Ok(ProofUse::Induction(_))));
+            focused.invalidate(&ordinary);
+            assert_eq!(focused.status(&ordinary), Ok(ProofVerificationStatus::Verified));
+            assert_eq!(focused.verify(key("unrelated", 3), |_| Ok::<_, ()>(Some(certificate()))),
+                Err(ProofAuthorityError::UnverifiedDependency));
+            Ok::<_, ()>(Some(certificate()))
+        }).unwrap().unwrap();
+        assert_eq!(result.context(), &current);
+        assert!(result.dependencies().is_empty());
+        assert_eq!(authority.status(&current), Ok(ProofVerificationStatus::NotVerified));
     }
 
     #[test]
