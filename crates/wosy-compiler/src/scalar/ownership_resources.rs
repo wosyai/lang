@@ -60,6 +60,10 @@ pub(super) enum Effect {
     Observe,
     ExplicitRelease(Holder),
     ReleaseRegion(Holder),
+    /// Project the verified allocator discharge onto one member. A
+    /// member may be absent or already individually freed. The
+    /// allocator itself is tracked separately, where release is strict.
+    DischargeRegionMember,
     /// Already released by the author; do not emit a second release.
     Invalidate(Holder),
     Rebind { owner: Holder, at: Point },
@@ -231,6 +235,16 @@ fn step(
             }
             S::Discharged
         }
+        E::DischargeRegionMember => {
+            if !matches!(policy, ReleasePolicy::Region { .. } | ReleasePolicy::IndividualAndRegion) {
+                return Err(V::WrongReleasePolicy);
+            }
+            match state {
+                S::Unmaterialized | S::Discharged => state,
+                S::Owned(_) | S::Rebound { .. } => S::Discharged,
+                S::Borrowed | S::Transferred => return Err(V::ExplicitReleaseNotOwned),
+            }
+        }
         E::Invalidate(holder) if state.owner() == Some(holder) => S::Discharged,
         E::Rebind { owner, at } if state.owner() == Some(owner) => S::Rebound { owner, at },
         E::Invalidate(_) | E::Rebind { .. } => return Err(V::BackingChangeNotOwned),
@@ -265,6 +279,38 @@ pub(super) fn validate_anchored(
     assert!(actions.keys().all(|&edge| edge < topology.destinations.len()));
     validate_with(topology, entry_state, policy, normal_exits,
         |edge| actions.get(&edge).map_or(&[], Vec::as_slice))
+}
+
+/// Exactly-once resource obligations for the allocator instance, not
+/// the number of allocations in it. Every transition is anchored by the
+/// caller's independent identity/ownership evidence before use.
+#[derive(Clone, Copy)]
+pub(super) enum RegionTransition {
+    Acquire(Holder),
+    Move { from: Holder, to: Holder },
+    EndOwner(Holder),
+    Discharge(Holder),
+    Publish(Holder),
+}
+
+pub(super) fn region_obligations(
+    topology: &Topology,
+    transferable: bool,
+    initial: State,
+    terminating: &[Point],
+    anchored: &BTreeMap<usize, Vec<RegionTransition>>,
+) -> Obligations {
+    let actions = anchored.iter().map(|(&edge, transitions)| {
+        let effects = transitions.iter().map(|transition| match *transition {
+            RegionTransition::Acquire(holder) => Effect::Materialize(holder),
+            RegionTransition::Move { from, to } => Effect::Move { from, to },
+            RegionTransition::EndOwner(holder) => Effect::EndScope(holder),
+            RegionTransition::Discharge(holder) => Effect::ReleaseRegion(holder),
+            RegionTransition::Publish(holder) => Effect::TransferToCaller(holder),
+        }).collect::<Vec<_>>();
+        (edge, effects)
+    }).collect();
+    validate_anchored(topology, initial, ReleasePolicy::Region { transferable }, terminating, &actions)
 }
 
 fn validate_with<'a>(
@@ -821,6 +867,24 @@ mod tests {
         assert_eq!(result.release, BTreeSet::from([ScopedRelease {
             edge: 2, action: 0, holder: Holder(0),
         }]));
+    }
+
+    #[test]
+    fn region_obligation_is_independent_of_its_optional_member() {
+        let topology = Topology::from_edges(4, Point(0),
+            [(Point(0), Point(1)), (Point(1), Point(2)), (Point(2), Point(3))].into_iter());
+        let holder = Holder(0);
+        let actions = BTreeMap::from([
+            (0, vec![RegionTransition::Acquire(holder)]),
+            (1, vec![RegionTransition::Discharge(holder)]),
+            (2, vec![RegionTransition::EndOwner(holder)]),
+        ]);
+        let owner = region_obligations(&topology, false, State::Unmaterialized, &[Point(3)], &actions);
+        assert!(owner.edge_issues.is_empty() && owner.exit_issues.is_empty());
+        assert_eq!(owner.at[&Point(3)], BTreeSet::from([State::Discharged]));
+        let member = step(ReleasePolicy::Region { transferable: false }, State::Unmaterialized,
+            Effect::DischargeRegionMember);
+        assert_eq!(member, Ok((State::Unmaterialized, None)));
     }
 
     #[test]
