@@ -50,6 +50,7 @@ struct Packet { u8 prefix; u32 payload; }
     Packet packet = { .prefix = 3; .payload = 7; };
     &packet.payload
 };
+%%end
 "#;
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let prepared = prepare_initializer_test(text, target);
