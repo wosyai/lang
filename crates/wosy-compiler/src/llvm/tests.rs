@@ -511,14 +511,14 @@ struct Packet { u8 first; u32 payload; }
     &packet.payload
 };
 u8() inspect = fn {
-    u8 first = {
+    u8 first = if (true) {
         *u32 value = make();
         if (value == null) { 0 } else { 1 }
-    };
-    u8 second = {
+    } else { 0 };
+    u8 second = if (true) {
         *u32 value = make();
         if (value == null) { 0 } else { 1 }
-    };
+    } else { 0 };
     first + second
 };
 %%end

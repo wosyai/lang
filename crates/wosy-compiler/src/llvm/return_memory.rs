@@ -29,7 +29,11 @@ pub(super) fn record_forwarded_return_owner_at<'ctx>(
     destination: usize,
 ) -> Result<(), String> {
     #[cfg(test)]
-    if state.projected_callers.relay().is_some_and(|caller| caller.relays_output(destination)) {
+    if state.projected_callers.relay().is_some_and(|caller| caller.relays_output(destination))
+        || state.projected_producer.as_ref().is_some_and(|producer| producer.publishes(destination))
+    {
+        // The exact original materialization/relay supplies this slot
+        // at the publication point; the pointer expression does not.
         return Ok(());
     }
     if !state.return_owner_slots.contains_key(&destination) {

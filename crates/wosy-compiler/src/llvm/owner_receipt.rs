@@ -1206,6 +1206,10 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
         Ok(())
     }
 
+    pub(super) fn publishes(&self, output: usize) -> bool {
+        self.selected.contains(&output)
+    }
+
     pub(super) fn take(&mut self, output: usize) -> Result<Option<BoundProjectedMaterialization<'ctx>>, String> {
         if !self.selected.contains(&output) { return Ok(None); }
         self.installed.remove(&output).map(Some)
