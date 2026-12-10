@@ -85,6 +85,39 @@ pub(super) fn operation(
     Ok((operation, ty, constant))
 }
 
+/// Recognize only a prepared, directly authored comparison of a whole
+/// checked address with the null storage fact. No result is inferred for
+/// arbitrary pointer values, projected addresses, or unresolved storage.
+pub(super) fn whole_address_null_condition(
+    session: &mut SemanticQuerySession<'_>, root: &SemanticExecutionAddress, condition: usize,
+) -> Result<Option<(usize, bool)>, MissingPlaceFact> {
+    use super::BinaryOperator;
+    let (op, _, _) = operation(session, root, condition)?;
+    let equals_null = match op {
+        SemanticOperation::Binary(BinaryOperator::Equal) => true,
+        SemanticOperation::Binary(BinaryOperator::NotEqual) => false,
+        _ => return Ok(None),
+    };
+    let parent = SemanticNode::Expression(condition);
+    let left = child(session, root, parent, SemanticOperandRole::BinaryLeft)?;
+    let right = child(session, root, parent, SemanticOperandRole::BinaryRight)?;
+    let (SemanticNode::Expression(left), SemanticNode::Expression(right)) = (left, right)
+        else { return Ok(None); };
+    for (address, other) in [(left, right), (right, left)] {
+        if !matches!(operation(session, root, address)?.0, SemanticOperation::CheckedAddress(_))
+            || !matches!(operation(session, root, other)?.0, SemanticOperation::ReadName)
+        {
+            continue;
+        }
+        if matches!(session.read(SemanticQuery::Storage { root: root.clone(), ordinal: other }),
+            SemanticLookup::Found(SemanticFact::Storage(SemanticStorageFact::Null)))
+        {
+            return Ok(Some((address, equals_null)));
+        }
+    }
+    Ok(None)
+}
+
 /// Resolve one typed place into an ordered structural path. An unavailable
 /// fact is not a verdict, and absence is not a substitute for a missing base.
 pub(super) fn prepare_place(

@@ -79,6 +79,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) points: HashMap<SemanticFlowPoint, Point>,
     pub(super) point_anchors: Vec<SemanticFlowPoint>,
     pub(super) edge_guards: Vec<SemanticFlowGuard>,
+    pub(super) allocation_address_guards: HashMap<usize, (SemanticStorageFact, bool)>,
     pub(super) topology: std::sync::OnceLock<super::ownership_resources::Topology>,
     pub(super) sites: Vec<BorrowSite>,
     pub(super) places: Vec<AccessOccurrence>,
@@ -746,9 +747,27 @@ pub(super) fn lower_origins_with_demand(
     uses.sort_unstable();
     let edge_guards = access.flow.edges.iter().map(|edge| edge.guard).collect();
     let mut impossible = BTreeSet::new();
+    let mut allocation_address_guards = HashMap::new();
+    let address_storage: HashMap<_, _> = access.places.iter().filter_map(|row| {
+        let Flow::Execute(SemanticNode::Expression(ordinal)) = row.point else { return None; };
+        let PlaceRoot::Storage(ref storage) = row.place.root else { return None; };
+        (matches!(row.intent, AccessIntent::Borrow(_)) && row.place.steps.is_empty())
+            .then_some((ordinal, storage))
+    }).collect();
+    let mut classified_conditions = HashMap::new();
     for (edge, row) in access.flow.edges.iter().enumerate() {
         let SemanticFlowGuard::Boolean { condition, value } = row.guard else { continue; };
         let (_, _, known) = ownership_prepare::operation(session, root, condition)?;
+        let comparison = match classified_conditions.entry(condition) {
+            std::collections::hash_map::Entry::Occupied(row) => *row.get(),
+            std::collections::hash_map::Entry::Vacant(row) => *row.insert(
+                ownership_prepare::whole_address_null_condition(session, root, condition)?),
+        };
+        if let Some((address, equals_null)) = comparison {
+            if let Some(&storage) = address_storage.get(&address) {
+                allocation_address_guards.insert(edge, (storage.clone(), value != equals_null));
+            }
+        }
         if let Some(SemanticConstant::Boolean(known)) = known {
             if known != value {
                 impossible.insert(edge);
@@ -786,7 +805,7 @@ pub(super) fn lower_origins_with_demand(
     let authored_null_values = lower.authored_null_values.into_iter()
         .map(|(point, origin)| (points[&point], origin)).collect();
     Ok(LocalOriginFacts { formal_types,
-        root: root.clone(), context, resource_anchors: std::sync::OnceLock::new(), origin_anchors: std::sync::OnceLock::new(), graph, keys: lower.keys, authored_null_values, points, point_anchors: ordered_points, edge_guards, topology: std::sync::OnceLock::new(), sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
+        root: root.clone(), context, resource_anchors: std::sync::OnceLock::new(), origin_anchors: std::sync::OnceLock::new(), graph, keys: lower.keys, authored_null_values, points, point_anchors: ordered_points, edge_guards, allocation_address_guards, topology: std::sync::OnceLock::new(), sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
         completion, terminal: points_at_terminal, bindings, qualified_fields, qualified_field_routes, value_sources: access.value_sources, scalar_results: access.scalar_results, value_joins, dynamic_references, dynamic_writes, descriptor_subplaces, transfers: transports, old_value_backing_moves, old_value_discards, closures,
