@@ -7133,6 +7133,43 @@ fn counted_recursion_can_transport_a_finite_float_without_using_it_as_a_rank() {
 }
 
 #[test]
+fn a_strict_counted_prefix_does_not_need_an_unrelated_wrapping_payload_rank() {
+    struct AllowReach;
+    impl RegionInputs for AllowReach {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_cycle_summary(&self, templates: &[wosy_compiler::SemanticTemplateId]) -> bool {
+            templates.iter().all(|template| template.function.name == "reaches")
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "recursive-sufficient-prefix.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64, i64, i64) reaches = fn(depth, left, right) {
+            if (depth == 0) { true }
+            else {
+                i64 changed = core.sub_wrapping<i64>(left, right);
+                reaches(core.sub_wrapping<u64>(depth, 1), changed, right)
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "reaches".into(),
+    }).result else { panic!("typed recurring arithmetic"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable_with_inputs(
+        body.template_id().unwrap(), &mut AllowReach) else { panic!("actual recurrence"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(run.returns.iter().any(|row| row.trace.steps().iter().any(|step| matches!(step, TraceStep::ExactInduction { .. }))));
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
+        if row.path.fact(value) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn repeated_or_complementary_boolean_facts_do_not_partition_the_same_observation() {
     let path = PathCondition::default();
     let present = Condition::Input(wosy_compiler::symbolic::BooleanInput(4));

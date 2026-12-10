@@ -311,37 +311,40 @@ fn descends(
     if child.activation.target.nominal().map(|instance| &instance.template) != Some(template) || child.previous.as_ref() != Some(parent.id())
         || parent.arguments.len() != parameters.len() || child.activation.arguments.len() != parameters.len()
     { return false; }
-    let mut measures = Vec::new();
-    let path = &child.activation.entry_path;
+    // A strict coordinate resolves only its own arrival rows. On the
+    // residual equal prefix, ask the existing typed transfer about the
+    // next coordinate. A proved prefix does not require establishing an
+    // unrelated truncated, multiplied or otherwise changing payload.
+    let mut equal_prefix = vec![child.activation.entry_path.clone()];
     for ((ty, before), after) in parameters.iter().zip(&parent.arguments).zip(&child.activation.arguments) {
-        match (ty, before, after) {
-            (SemanticType::Primitive(SemanticPrimitive::Bool), Value::Bool(_), Value::Bool(_))
-            | (SemanticType::Primitive(SemanticPrimitive::Unit), Value::Unit, Value::Unit) => {},
-            (SemanticType::Primitive(primitive), Value::Integer(before), Value::Integer(after)) => {
-                let Some(ty) = IntegerType::from_primitive(*primitive) else { return false; };
-                let bounded = |term: &Term| {
-                    path.integers().entails(&Difference::new(term.clone(), Term::constant(ty.low().clone())), Relation::Ge)
-                        && path.integers().entails(&Difference::new(term.clone(), Term::constant(ty.high().clone())), Relation::Le)
-                };
+        if equal_prefix.is_empty() { return true; }
+        let SemanticType::Primitive(primitive) = ty else { return false; };
+        if let Some(machine) = IntegerType::from_primitive(*primitive) {
+            let mut residual = Vec::new();
+            for path in equal_prefix {
+                let bounded = |value| super::pure::integer_bounds(&path, value).is_some_and(|range|
+                    range.low.as_ref().is_some_and(|low| low >= machine.low())
+                    && range.high.as_ref().is_some_and(|high| high <= machine.high()));
                 if !bounded(before) || !bounded(after) { return false; }
-                measures.push(Difference::new(after.clone(), before.clone()));
+                let Some(less) = super::pure::integer_comparison(&path, after, before, Relation::Lt) else { return false; };
+                for nondecreasing in path.refine(&less, false) {
+                    let Some(equal) = super::pure::integer_comparison(
+                        &nondecreasing, after, before, Relation::Eq,
+                    ) else { return false; };
+                    if !nondecreasing.refine(&equal, false).is_empty() { return false; }
+                    residual.extend(nondecreasing.refine(&equal, true));
+                }
             }
-            // A payload of exact finite scalar type is checked in the
-            // base and inductive steps, but does not have to decrease.
-            // The ranking obligation remains strict on the ordered tuple
-            // of the verified bounded integer coordinates.
-            (SemanticType::Primitive(primitive), before, after)
-                if FiniteOrder::for_primitive(*primitive).is_some_and(|order|
+            equal_prefix = residual;
+        } else {
+            match (primitive, before, after) {
+                (SemanticPrimitive::Bool, Value::Bool(_), Value::Bool(_))
+                | (SemanticPrimitive::Unit, Value::Unit, Value::Unit) => {},
+                _ if FiniteOrder::for_primitive(*primitive).is_some_and(|order|
                     FiniteOrder::of(before) == Some(order) && FiniteOrder::of(after) == Some(order)) => {},
-            _ => return false,
+                _ => return false,
+            }
         }
     }
-    let mut lower = Condition::Constant(false);
-    for difference in measures.into_iter().rev() {
-        lower = Condition::Or(
-            Box::new(Condition::Compare(difference.clone(), Relation::Lt)),
-            Box::new(Condition::And(Box::new(Condition::Compare(difference, Relation::Eq)), Box::new(lower))),
-        );
-    }
-    path.fact(&lower) == ConditionFact::AlwaysTrue
+    equal_prefix.is_empty()
 }
