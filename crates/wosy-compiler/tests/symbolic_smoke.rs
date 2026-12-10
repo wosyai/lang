@@ -7231,17 +7231,19 @@ fn raw_byte_extent_and_tail_keep_their_common_truncated_multiple() {
 fn an_unresolved_allocation_success_keeps_the_real_null_outcome() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "open-alloc-null.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
-        u8(u64,u64) observe = fn(numerator,width) {
+        u8(u64,u64,u64) available = fn(numerator,width,alignment) {
             if (width >= 2 && numerator >= width && numerator <= 1000000000000000) {
                 u64 quotient = core.div_trunc<u64>(numerator,width);
                 u64 count = core.mul_wrapping<u64>(quotient,width);
                 u64 bytes = core.mul_wrapping<u64>(count,8);
                 unsafe {
-                    *?u8 raw = core.alloc(bytes,8,core.global_region());
+                    *?u8 raw = core.alloc(bytes,alignment,core.global_region());
                     if (raw == null) { 7 } else { core.free(raw,core.global_region()); 19 }
                 }
             } else { 0 }
         };
+        u8(u64,u64) observe = fn(dividend,divisor) { available(dividend,divisor,8) };
+        u8(u64,u64) invalid = fn(dividend,divisor) { available(dividend,divisor,3) };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -7255,6 +7257,17 @@ fn an_unresolved_allocation_success_keeps_the_real_null_outcome() {
     let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
         else { panic!("actual explicit allocation"); };
     assert!(!run.pending.is_empty(), "no fabricated success geometry");
+    assert!(run.returns.iter().any(|row| matches!(&row.outputs[..],
+        [Value::Integer(value)] if value == &Term::constant(7))));
+    assert!(!run.returns.iter().any(|row| matches!(&row.outputs[..],
+        [Value::Integer(value)] if value == &Term::constant(19))));
+
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "invalid".into(),
+    }).result else { panic!("typed invalid alignment"); };
+    let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual invalid raw allocator call"); };
+    assert!(run.pending.is_empty(), "an invalid alignment rules out success even with unresolved geometry");
     assert!(run.returns.iter().any(|row| matches!(&row.outputs[..],
         [Value::Integer(value)] if value == &Term::constant(7))));
     assert!(!run.returns.iter().any(|row| matches!(&row.outputs[..],

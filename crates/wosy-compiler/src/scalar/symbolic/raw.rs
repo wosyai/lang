@@ -1,7 +1,7 @@
 //! Raw allocation identity and byte ranges. Allocation choices and writes
 //! occur in the uninterrupted interpreter, not in proof observations.
 
-use super::{CellState, Condition, EvaluationIds, IntegerType, Memory,
+use super::{CellState, Condition, EvaluationIds, Memory,
     PathCondition, PreparedExecution, RawByteAddress, Relation, SymbolicPlace, SymbolicRecord, Term, Value};
 use super::super::{CoreOperationId as Core, ScalarByteOrder, ScalarLayout, SemanticExecutionAddress as Root,
     ScalarTargetLayout, SemanticDefinition, SemanticLayout, SemanticLookup, SemanticNominalId, SemanticNominalKind,
@@ -462,16 +462,12 @@ pub(super) fn transfer(
             // for capacity. The exact null continuation does not depend on
             // proving geometry for the distinct success alternative.
             result.values.push((path.clone(), Value::Null, memory.clone()));
-            let Some((extent, requests)) = RawByteAddress::zero().index(path, size, 1)
-                .and_then(|extent| {
-                    let requests = allocation_requests(path, &extent, align)?;
-                    Some((extent, requests))
-                })
-            else {
-                result.open.push(path.clone());
-                return Some(result);
-            };
-            for (path, alignment) in requests {
+            let extent = RawByteAddress::zero().index(path, size, 1);
+            let AllocationRequests { valid, open } = classify_allocation_requests(path, extent.as_ref(), align);
+            result.open = open;
+            for (path, alignment) in valid {
+                // Only rows with authenticated allocator geometry are here.
+                let extent = extent.as_ref().expect("classified extent");
                 let mut next = memory.clone();
                 let allocation = next.reserve(ids);
                 let data = Value::RawAllocation(RawAllocation::allocate(extent.clone(), alignment, target));
@@ -685,29 +681,63 @@ pub(super) fn allocation_array_success(
     Some(path.refine(&extent.bounded_by(path, &bound.into())?, true))
 }
 
+#[derive(Default)]
+struct AllocationRequests {
+    valid: Vec<(PathCondition, u64)>,
+    open: Vec<PathCondition>,
+}
+
 pub(super) fn allocation_requests(path: &PathCondition, extent: &RawByteAddress, align: &Value)
     -> Option<Vec<(PathCondition, u64)>>
 {
-    let ty = IntegerType::from_primitive(SemanticPrimitive::U64).expect("typed byte extent");
-    let valid_size = Condition::And(
+    let result = classify_allocation_requests(path, Some(extent), align);
+    result.open.is_empty().then_some(result.valid)
+}
+
+fn allocation_size(path: &PathCondition, extent: &RawByteAddress) -> Option<Condition> {
+    Some(Condition::And(
         Box::new(extent.compare(&RawByteAddress::zero(), path, Relation::Ge)?),
         Box::new(extent.compare(&RawByteAddress::at(Term::constant(STANDARD_ALLOCATION_BYTE_LIMIT)), path, Relation::Le)?),
-    );
-    let mut outcomes = Vec::new();
-    for state in path.refine(&valid_size, true) {
-        let bounds = super::pure::integer_bounds(&state, align)?;
+    ))
+}
+
+fn classify_allocation_requests(
+    path: &PathCondition, extent: Option<&RawByteAddress>, align: &Value,
+) -> AllocationRequests {
+    let checked_extent = extent.and_then(|extent| allocation_size(path, extent));
+    let states = match &checked_extent {
+        Some(condition) => path.refine(condition, true),
+        None => vec![path.clone()],
+    };
+    let mut result = AllocationRequests::default();
+    for state in states {
+        let Some(bounds) = super::pure::integer_bounds(&state, align) else {
+            result.open.push(state);
+            continue;
+        };
+        let mut unknown_alignment = false;
         for exponent in 0..=31 {
+            // This is the runtime ABI's entire admissible alignment set,
+            // independent of the number of symbolic size/argument values.
             let value = 1_u64 << exponent;
             let n = num_bigint::BigInt::from(value);
-            if n < *ty.low() || n > *ty.high()
-                || bounds.low.as_ref().is_some_and(|low| &n < low)
+            if bounds.low.as_ref().is_some_and(|low| &n < low)
                 || bounds.high.as_ref().is_some_and(|high| &n > high) { continue; }
             let datum = Value::Integer(Term::constant(value));
-            let equality = state.observed_equality_condition(align, &datum)?;
-            outcomes.extend(state.refine(&equality, true).into_iter().map(|path| (path, value)));
+            let Some(equality) = state.observed_equality_condition(align, &datum) else {
+                unknown_alignment = true;
+                continue;
+            };
+            for arrived in state.refine(&equality, true) {
+                if checked_extent.is_some() { result.valid.push((arrived, value)); }
+                else if let Some(size) = extent.and_then(|extent| allocation_size(&arrived, extent)) {
+                    result.valid.extend(arrived.refine(&size, true).into_iter().map(|row| (row, value)));
+                } else { result.open.push(arrived); }
+            }
         }
+        if unknown_alignment { result.open.push(state); }
     }
-    Some(outcomes)
+    result
 }
 
 
