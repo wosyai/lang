@@ -8,9 +8,7 @@ pub(in crate::scalar) fn supports_type(ty: &SemanticType) -> bool {
 
 pub(in crate::scalar) struct FrameStorageInputs<'a> {
     facts: &'a LocalOriginFacts,
-    reborrows: ReborrowIndex,
-    observable_loans: BTreeSet<Loan>,
-    issued: HashMap<&'a SemanticStorageFact, Vec<Loan>>,
+    observable_backing: std::collections::HashSet<&'a SemanticStorageFact>,
     captured: std::collections::HashSet<&'a SemanticStorageFact>,
     owner_mutations: BTreeSet<usize>,
     opaque_storage_effect: bool,
@@ -18,19 +16,21 @@ pub(in crate::scalar) struct FrameStorageInputs<'a> {
 
 impl<'a> FrameStorageInputs<'a> {
     pub(in crate::scalar) fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations) -> Self {
-        let observable_loans = observed.call_ports.outputs.values().flatten()
+        let observed_ports = observed.call_ports.outputs.values().flatten()
             .chain(observed.call_ports.projected_outputs(facts).flat_map(|(_, loans)| loans))
             .chain(observed.call_ports.arguments.iter().flat_map(|positions| positions.values().flatten()))
             .chain(observed.call_ports.projected_arguments(facts).flat_map(|(_, loans)| loans))
             .chain(observed.captured_call_values.iter().flat_map(|row| &row.possible_loans))
             .chain(observed.escaping_captures().flat_map(|row| &row.possible_loans))
-            .copied().collect();
-        let mut issued = HashMap::<_, Vec<_>>::new();
-        for site in &facts.sites {
-            if let PlaceRoot::Storage(storage) = &site.place.root {
-                issued.entry(storage).or_default().push(site.loan);
-            }
-        }
+            .copied();
+        // A slot can have observable identity exactly when an issued
+        // loan is an ancestor of a port observed outside the slot. Walk
+        // backwards once for the body, not forwards for every receiver.
+        let observable = observed_ancestors(&observed.reborrow_grants, observed_ports);
+        let observable_backing = facts.sites.iter().filter_map(|site| {
+            let PlaceRoot::Storage(storage) = &site.place.root else { return None; };
+            observable.contains(&site.loan).then_some(storage)
+        }).collect();
         let topology = facts.topology();
         let reachable = topology.reachable_points();
         let captured = facts.closures.iter().filter(|row| reachable[row.at.0])
@@ -79,8 +79,7 @@ impl<'a> FrameStorageInputs<'a> {
             }
             || facts.transfers.iter().any(|row| reachable[row.commit.0] && matches!(&row.target,
                 TransferTarget::Binding(storage) if !matches!(storage, SemanticStorageFact::Local(_))));
-        Self { facts, reborrows: ReborrowIndex::new(&observed.reborrow_grants),
-            observable_loans, issued, captured, owner_mutations, opaque_storage_effect }
+        Self { facts, observable_backing, captured, owner_mutations, opaque_storage_effect }
     }
 
     pub(in crate::scalar) fn permits(&self, index: usize) -> bool {
@@ -92,7 +91,42 @@ impl<'a> FrameStorageInputs<'a> {
         {
             return false;
         }
-        let family = self.reborrows.family(self.issued.get(&site.storage).into_iter().flatten().copied());
-        family.is_disjoint(&self.observable_loans)
+        !self.observable_backing.contains(&site.storage)
+    }
+}
+
+
+fn observed_ancestors(
+    grants: &BTreeMap<Loan, Vec<Loan>>,
+    ports: impl IntoIterator<Item = Loan>,
+) -> std::collections::HashSet<Loan> {
+    let mut observed = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    for port in ports {
+        if observed.insert(port) { pending.push(port); }
+    }
+    while let Some(child) = pending.pop() {
+        for &parent in grants.get(&child).into_iter().flatten() {
+            if observed.insert(parent) { pending.push(parent); }
+        }
+    }
+    observed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_reborrow_ancestry_is_walked_without_including_sibling_branches() {
+        let grants = BTreeMap::from([
+            (Loan(2), vec![Loan(0), Loan(1)]),
+            (Loan(3), vec![Loan(2)]),
+            (Loan(4), vec![Loan(2)]),
+            (Loan(5), vec![Loan(3)]),
+            (Loan(1), vec![Loan(2)]),
+        ]);
+        assert_eq!(observed_ancestors(&grants, [Loan(3), Loan(5), Loan(3)]),
+            std::collections::HashSet::from([Loan(0), Loan(1), Loan(2), Loan(3), Loan(5)]));
     }
 }
