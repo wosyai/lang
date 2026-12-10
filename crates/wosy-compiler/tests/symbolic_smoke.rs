@@ -6245,6 +6245,42 @@ fn an_allocation_literal_and_a_dynamic_length_both_have_prepared_runtime_operati
 }
 
 #[test]
+fn a_repeated_instantiated_body_uses_the_actual_generic_binding() {
+    struct MechanicalOnly;
+    impl RegionInputs for MechanicalOnly {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_proven_nonreturn(&self, _: &[wosy_compiler::SemanticTemplateId]) -> bool { true }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "generic-repeat-binding.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        u8(T, bool) sometimes = fn(input, looping) {
+            if (looping) { sometimes<T>(input, looping) } else { 7 }
+        };
+        u8(bool) caller = fn(looping) { sometimes<u16>(42, looping) };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "caller".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed caller"); };
+    let mut execution = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = execution.partition_symbolic_callable_with_inputs(
+        body.template_id().unwrap(), &mut MechanicalOnly,
+    ) else { panic!("actual caller"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(matches!(run.returns.as_slice(), [row] if matches!(&row.outputs[..],
+        [Value::Integer(value)] if *value == Term::constant(7))));
+    assert!(run.terminal_paths.iter().any(|(_, trace)| trace.steps().iter().any(|step|
+        matches!(step, TraceStep::ProvenNonReturn { target, .. }
+            if target.template.function.name == "sometimes"
+                && target.type_arguments.as_slice() == [SemanticType::Primitive(SemanticPrimitive::U16)]))));
+}
+
+#[test]
 fn repeated_readonly_calls_distinguish_dormant_storage_from_a_fresh_input() {
     struct MechanicalOnly;
     impl RegionInputs for MechanicalOnly {
