@@ -1615,7 +1615,6 @@ struct Packet { u32 first; u32 second; }
     #[test]
     fn locally_selected_callable_returns_its_backing_to_the_actual_caller() {
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
-        use super::super::ownership_resources::Placement;
         let (prepared, root) = prepare(r#"
 struct Packet { u32 payload; }
 u8() inspect = fn {
@@ -1639,10 +1638,21 @@ u8() inspect = fn {
             else { panic!("typed producer"); };
         let [materialization] = body.topology().outgoing(body.bindings[0].install)
             else { panic!("one backing acquisition"); };
-        let transferred = derivation.analysis.standard_returned_reference_boundary(
-            &caller, call.selection, 0, Placement { receiver: 0, materialization: *materialization },
+        use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, OwnerResultPlacement};
+        let allocation = LocalStoragePlan {
+            receiver: body.resource_ports().bindings[0].clone(),
+            placement: LocalPlacement::Owned(super::super::ownership_analysis::edge_anchor(body, *materialization).unwrap()),
+        };
+        let abi = derivation.analysis.owner_result_abi(&actual, &[OwnerResultPlacement { output: 0, allocation }])
+            .expect("ownership ABI of the producer");
+        let transferred = derivation.analysis.returned_reference_from_abi(
+            &caller, call.selection, 0, &abi,
         ).expect("actual closure returns its materialized backing");
         assert_eq!(transferred.callee, actual);
+        assert!(abi.bind(&prepared, &caller).is_err());
+        assert_eq!(abi.output_slot(&prepared, &actual, 0),
+            Ok(super::super::ownership_emission::OwnerResultSlot::ExistingResult));
+        assert!(std::sync::Arc::ptr_eq(&transferred.owner_handoff, &abi.bind(&prepared, &actual).unwrap()[&0]));
         assert!(transferred.owner_handoff.owns_on_all_normal_returns);
         assert_eq!(transferred.receiving_releases.len(), 1);
     }

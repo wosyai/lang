@@ -10,7 +10,7 @@ use super::ownership_prepare::AllocatorSelection;
 use super::ownership_resources::{AllocatorVersion, FieldPlacement, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticType};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 impl LocalOriginFacts {
     fn find_emission_edge(&self, edge: SemanticFlowEdge) -> Result<usize, OpenReleaseSchedule> {
@@ -70,6 +70,58 @@ pub(super) struct CallResultPlacement {
     pub(super) selected: SemanticFlowPoint,
     pub(super) output: usize,
     pub(super) allocation_in_callee: LocalStoragePlan,
+}
+
+/// Stage ABI requirements on the producing specialization, not on
+/// whichever caller happened to consume or discard its result first.
+pub(super) struct OwnerResultPlacement {
+    pub(super) output: usize,
+    pub(super) allocation: LocalStoragePlan,
+}
+
+pub(super) struct OwnerResultAbi<'p> {
+    prepared: &'p PreparedScalarProject,
+    callee: Context,
+    outputs: BTreeMap<usize, std::sync::Arc<ownership_analysis::PlannedOwnerHandoff>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum OwnerResultSlot {
+    /// Standard, unconditional owner; the result remains the allocation.
+    ExistingResult,
+    /// An actual liveness or captured allocator receipt is needed.
+    Whole,
+    /// Keep the owner receipt and independently store the backing and
+    /// its typed retirement. The result pointer is not a release operand.
+    Projected,
+}
+
+impl OwnerResultAbi<'_> {
+    pub(super) fn bind(
+        &self, prepared: &PreparedScalarProject, callee: &Context,
+    ) -> Result<&BTreeMap<usize, std::sync::Arc<ownership_analysis::PlannedOwnerHandoff>>, OpenReleaseSchedule> {
+        if std::ptr::eq(self.prepared, prepared) && &self.callee == callee {
+            Ok(&self.outputs)
+        } else {
+            Err(OpenReleaseSchedule::MissingAnchor)
+        }
+    }
+
+    pub(super) fn output_slot(
+        &self, prepared: &PreparedScalarProject, callee: &Context, output: usize,
+    ) -> Result<OwnerResultSlot, OpenReleaseSchedule> {
+        let lane = self.bind(prepared, callee)?.get(&output).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        if lane.requires_original_base() {
+            if lane.original_backing.is_none() {
+                return Err(OpenReleaseSchedule::MissingAnchor);
+            }
+            Ok(OwnerResultSlot::Projected)
+        } else if lane.returned_allocator.is_some() || !lane.owns_on_all_normal_returns {
+            Ok(OwnerResultSlot::Whole)
+        } else {
+            Ok(OwnerResultSlot::ExistingResult)
+        }
+    }
 }
 
 /// An ownership boundary is valid only in its selected caller and the
@@ -345,6 +397,22 @@ impl BoundLocalEmission<'_, '_> {
 }
 
 impl<'p> OwnershipDerivation<'p> {
+    pub(super) fn owner_result_abi(
+        &self, callee: &Context, selected: &[OwnerResultPlacement],
+    ) -> Result<OwnerResultAbi<'p>, OpenReleaseSchedule> {
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(callee)
+            else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let mut outputs = BTreeMap::new();
+        for row in selected {
+            let request = placement_for_binding(local, &row.allocation)?;
+            let derived = ownership_analysis::local_reference_owner_handoff(local, observed, request, row.output)?;
+            if outputs.insert(row.output, std::sync::Arc::new(derived)).is_some() {
+                return Err(OpenReleaseSchedule::NoBranchPartition);
+            }
+        }
+        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs })
+    }
+
     fn callee_birth(
         &self,
         caller: &Context,

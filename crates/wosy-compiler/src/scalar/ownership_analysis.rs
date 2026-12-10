@@ -16,7 +16,7 @@ use super::ownership_region_effects::{BorrowedDischargeBoundary, RegionEffectMem
 use super::ownership_resources::{self, AllocatorVersion, ArgumentDeparture, LocalReleaseRoute, PendingRoute, Placement, RegionInventory, RegionSubject, ReleaseInputs, ScalarPlacement, Violation};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
-use super::{PreparedScalarProject, SemanticCaptureFact, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticLocalSlot, SemanticNode, SemanticOperandRole, SemanticProjection, SemanticReads, SemanticStorageFact, SemanticType};
+use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticLocalSlot, SemanticNode, SemanticOperandRole, SemanticProjection, SemanticReads, SemanticStorageFact, SemanticType};
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -840,11 +840,32 @@ pub(super) struct ReturnedReferenceBoundary {
     pub(super) reference: OriginPort,
     pub(super) receiving_binding: ResourcePort,
     pub(super) receiving_backing: ResourcePort,
-    pub(super) owner_handoff: PlannedOwnerHandoff,
+    pub(super) owner_handoff: Arc<PlannedOwnerHandoff>,
     pub(super) receiving_releases: Vec<AnchoredRelease>,
 }
 
+enum CalleeHandoff<'a, 'p> {
+    FromLocalPlacement(Placement),
+    FromProducerAbi(&'a super::ownership_emission::OwnerResultAbi<'p>),
+}
+
 impl OwnershipDerivation<'_> {
+    fn prepared_callee_handoff(
+        &self, callee: &Context, output: usize, request: CalleeHandoff<'_, '_>,
+    ) -> Result<Arc<PlannedOwnerHandoff>, OpenArgumentHandoff> {
+        match request {
+            CalleeHandoff::FromLocalPlacement(placement) => {
+                let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(callee)
+                    else { return Err(OpenArgumentHandoff::OpaqueCall); };
+                local_reference_owner_handoff(local, observed, placement, output)
+                    .map(Arc::new).map_err(OpenArgumentHandoff::Callee)
+            }
+            CalleeHandoff::FromProducerAbi(abi) => abi.bind(self.prepared, callee)
+                .map_err(OpenArgumentHandoff::Callee)?.get(&output).cloned()
+                .ok_or(OpenArgumentHandoff::OpaqueCall),
+        }
+    }
+
     pub(super) fn unique_observed_callee(
         &self, caller: &Context, invocation: usize,
     ) -> Result<Context, OpenArgumentHandoff> {
@@ -861,6 +882,19 @@ impl OwnershipDerivation<'_> {
         position: usize,
         placement: Placement,
     ) -> Result<ReturnedReferenceBoundary, OpenArgumentHandoff> {
+        self.returned_reference_boundary(caller, selected, position, CalleeHandoff::FromLocalPlacement(placement))
+    }
+
+    pub(super) fn returned_reference_from_abi(
+        &self, caller: &Context, selected: SemanticFlowPoint, position: usize,
+        abi: &super::ownership_emission::OwnerResultAbi<'_>,
+    ) -> Result<ReturnedReferenceBoundary, OpenArgumentHandoff> {
+        self.returned_reference_boundary(caller, selected, position, CalleeHandoff::FromProducerAbi(abi))
+    }
+
+    fn returned_reference_boundary(
+        &self, caller: &Context, selected: SemanticFlowPoint, position: usize, handoff: CalleeHandoff<'_, '_>,
+    ) -> Result<ReturnedReferenceBoundary, OpenArgumentHandoff> {
         use OpenArgumentHandoff as Open;
         let Some(BodyDerivation::Observed { local, observed: receives, .. }) = self.bodies.get(caller)
             else { return Err(Open::OpaqueCall); };
@@ -873,8 +907,6 @@ impl OwnershipDerivation<'_> {
             return Err(Open::OpaqueCall);
         }
         let callee = self.unique_observed_callee(caller, index)?;
-        let Some(BodyDerivation::Observed { local: producing, observed, .. }) = self.bodies.get(&callee)
-            else { return Err(Open::OpaqueCall); };
         let executed = invocation.invocation.execution;
         let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = executed
             else { return Err(Open::OpaqueCall); };
@@ -891,8 +923,7 @@ impl OwnershipDerivation<'_> {
             .ok_or(Open::OpaqueCall)?;
         let reference = local.origin_ports().get(&loan.loan).cloned()
             .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
-        let owner_handoff = local_reference_owner_handoff(producing, observed, placement, position)
-            .map_err(Open::Callee)?;
+        let owner_handoff = self.prepared_callee_handoff(&callee, position, handoff)?;
         let optional = owner_handoff.exact_optional_result().map_err(Open::Callee)?;
         let mut input = ReleaseInputs::new(local, receives);
         let route = ownership_resources::local_imported_reference_release(&mut input, index, position, receiving, optional)
@@ -915,7 +946,7 @@ pub(super) struct DiscardedReferenceBoundary {
     pub(super) callee: Context,
     pub(super) executed: SemanticFlowPoint,
     pub(super) output: usize,
-    pub(super) owner_handoff: PlannedOwnerHandoff,
+    pub(super) owner_handoff: Arc<PlannedOwnerHandoff>,
     pub(super) caller_releases: Vec<AnchoredRelease>,
 }
 
@@ -926,6 +957,19 @@ impl OwnershipDerivation<'_> {
         selected: SemanticFlowPoint,
         output: usize,
         placement: Placement,
+    ) -> Result<DiscardedReferenceBoundary, OpenArgumentHandoff> {
+        self.discarded_returned_reference(caller, selected, output, CalleeHandoff::FromLocalPlacement(placement))
+    }
+
+    pub(super) fn discarded_reference_from_abi(
+        &self, caller: &Context, selected: SemanticFlowPoint, output: usize,
+        abi: &super::ownership_emission::OwnerResultAbi<'_>,
+    ) -> Result<DiscardedReferenceBoundary, OpenArgumentHandoff> {
+        self.discarded_returned_reference(caller, selected, output, CalleeHandoff::FromProducerAbi(abi))
+    }
+
+    fn discarded_returned_reference(
+        &self, caller: &Context, selected: SemanticFlowPoint, output: usize, handoff: CalleeHandoff<'_, '_>,
     ) -> Result<DiscardedReferenceBoundary, OpenArgumentHandoff> {
         use OpenArgumentHandoff as Open;
         let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(caller)
@@ -947,10 +991,7 @@ impl OwnershipDerivation<'_> {
             return Err(Open::OpaqueCall);
         }
         let callee = self.unique_observed_callee(caller, index)?;
-        let Some(BodyDerivation::Observed { local: producing, observed: source, .. }) = self.bodies.get(&callee)
-            else { return Err(Open::OpaqueCall); };
-        let owner_handoff = local_reference_owner_handoff(producing, source, placement, output)
-            .map_err(Open::Callee)?;
+        let owner_handoff = self.prepared_callee_handoff(&callee, output, handoff)?;
         let optional = owner_handoff.exact_optional_result().map_err(Open::Callee)?;
         let mut receives = ReleaseInputs::new(local, observed);
         let route = ownership_resources::local_discarded_reference_release(&mut receives, index, output, use_site.commit, optional)
