@@ -6217,7 +6217,7 @@ fn checked_access_arguments(
 ) -> Option<Vec<Value>> {
     use super::super::SemanticCheckedAccessSite as Access;
     match site {
-        Access::NonNull { pointer } | Access::ArrayLengthNonNull { pointer } | Access::MatchNonNull { pointer } => match one(&frame.values, pointer)? {
+        Access::NonNull { pointer } | Access::ArrayLengthNonNull { pointer } | Access::MatchNonNull { pointer } | Access::AllocatorNonNull { pointer, .. } => match one(&frame.values, pointer)? {
             observed @ (Value::Null | Value::Place(_) | Value::OpaqueCheckedReference(_)) =>
                 Some(vec![observed.clone()]),
             _ => None,

@@ -163,6 +163,7 @@ pub enum SemanticCheckedAccessSite {
     NonNull { pointer: SemanticNode },
     ArrayLengthNonNull { pointer: SemanticNode },
     MatchNonNull { pointer: SemanticNode },
+    AllocatorNonNull { pointer: SemanticNode, acquisition: SemanticFlowPoint },
     RuntimeExtent { base: SemanticNode, index: SemanticNode },
     FixedAssignmentExtent { base: SemanticNode, index: SemanticNode, length: u64 },
     FixedValueFieldExtent { projection: usize, position: usize, index: SemanticNode, length: u64 },
@@ -173,6 +174,7 @@ impl SemanticCheckedAccessSite {
         let place = SemanticNode::Place(occurrence);
         match self {
             Self::NonNull { .. } => SemanticFlowPoint::Execute(place),
+            Self::AllocatorNonNull { acquisition, .. } => acquisition,
             Self::ArrayLengthNonNull { .. } => SemanticFlowPoint::Execute(SemanticNode::Expression(occurrence)),
             Self::RuntimeExtent { .. } | Self::FixedAssignmentExtent { .. } => SemanticFlowPoint::Leave(place),
             Self::FixedValueFieldExtent { .. } | Self::MatchNonNull { .. } => SemanticFlowPoint::Leave(SemanticNode::Expression(occurrence)),
@@ -181,7 +183,7 @@ impl SemanticCheckedAccessSite {
 
     pub fn target(self, policy: SemanticCheckedAccessPolicy) -> SemanticInstanceId {
         match self {
-            Self::NonNull { .. } | Self::ArrayLengthNonNull { .. } | Self::MatchNonNull { .. } => policy.non_null,
+            Self::NonNull { .. } | Self::ArrayLengthNonNull { .. } | Self::MatchNonNull { .. } | Self::AllocatorNonNull { .. } => policy.non_null,
             Self::RuntimeExtent { .. } | Self::FixedAssignmentExtent { .. } | Self::FixedValueFieldExtent { .. } => policy.in_extent,
         }
     }
@@ -696,6 +698,30 @@ impl<'a> Execution<'a> {
                 Some(SemanticType::Enum { .. }) => SemanticLookup::Absent,
                 _ => SemanticLookup::Unavailable,
             };
+        }
+        if let Some(entry) = super::binding_allocator_sites(structure).get(&ordinal) {
+            let Some((block, item, position)) = *entry else { return SemanticLookup::Unavailable; };
+            let pointer = SemanticNode::Expression(ordinal);
+            return self.binding_install(block, item).bind(|binding| {
+                let Some(receiver) = binding.receivers.iter().find(|receiver| receiver.position == position)
+                    else { return SemanticLookup::Unavailable; };
+                if receiver.allocator != Some(pointer) { return SemanticLookup::Unavailable; }
+                match self.ty(ordinal).and_then(|ty| ty.substitute_arguments(arguments)) {
+                    Some(SemanticType::CheckedReference { inner, .. }) if matches!(inner.as_ref(), SemanticType::Struct { .. }) => (),
+                    Some(SemanticType::Struct { .. }) => return SemanticLookup::Absent,
+                    _ => return SemanticLookup::Unavailable,
+                }
+                let acquisition = match (binding.materialization, binding.initialization) {
+                    (super::SemanticMaterialization::BeforeInitializer, _) =>
+                        SemanticFlowPoint::MaterializeBinding { block, item },
+                    (super::SemanticMaterialization::GeneratedArray, super::SemanticBindingStep::Values { primary, .. }) =>
+                        SemanticFlowPoint::MaterializeGenerator { occurrence: primary },
+                    // Placement outside these explicit acquisition stages is
+                    // not an authorized physical allocation site.
+                    _ => return SemanticLookup::Unavailable,
+                };
+                SemanticLookup::Found(Access::AllocatorNonNull { pointer, acquisition })
+            });
         }
         if let Some(row) = occurrences.get(ordinal).filter(|row| row.role == reference::OccurrenceRole::Expression) {
             if !matches!(row.operation, Op::InvokeName | Op::InvokePlace) { return SemanticLookup::Absent; }

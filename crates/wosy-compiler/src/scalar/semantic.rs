@@ -296,6 +296,7 @@ pub struct SemanticOperand {
 pub(super) struct SemanticOperandCache {
     rows: std::sync::OnceLock<BTreeMap<SemanticNode, Vec<SemanticOperand>>>,
     assignment_places: std::sync::OnceLock<std::collections::BTreeSet<usize>>,
+    binding_allocator_sites: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
     match_scrutinees: std::sync::OnceLock<std::collections::BTreeSet<usize>>,
     value_field_indices: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize)>>>,
 }
@@ -347,6 +348,23 @@ fn assignment_places(structure: &reference::OccurrenceStructure) -> &std::collec
              reference::OccurrenceNode::Place(place)) => Some(place.0),
             _ => None,
         }).collect()
+    })
+}
+
+/// Inverse of each canonical binding allocator operand, not an estimate
+/// of where the backend might elide physical storage.
+fn binding_allocator_sites(structure: &reference::OccurrenceStructure) -> &BTreeMap<usize, Option<(usize, usize, usize)>> {
+    structure.semantic_operands.binding_allocator_sites.get_or_init(|| {
+        let mut index = BTreeMap::new();
+        for ((parent, role), child) in &structure.edges {
+            if let (reference::OccurrenceParent::Block(block), SemanticOperandRole::BindingAllocator { item, position },
+                reference::OccurrenceNode::Expression(operand)) = (parent, role, child)
+            {
+                index.entry(operand.0).and_modify(|entry| *entry = None)
+                    .or_insert(Some((block.0, *item, *position)));
+            }
+        }
+        index
     })
 }
 
