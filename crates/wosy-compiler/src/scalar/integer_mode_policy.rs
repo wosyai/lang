@@ -1,11 +1,24 @@
 //! Shared specialization of the actual selected std integer policy.
 //! Do not evaluate arithmetic modifiers directly from the surface token:
 //! the effective standard library owns their behavior.
-use super::{IntegerArithmeticKind, IntegerArithmeticMode, ScalarType};
+use super::{BinaryOperator, IntegerArithmeticKind, IntegerArithmeticMode, ScalarType};
 use std::{collections::BTreeMap, fmt::Write};
 use wosy_syntax::{ByteSpan, CstNode, ParseResult, SourceIdentity, SourceSpan, SyntaxKind};
 
 pub(crate) const PREFIX: &str = "__wosy_std_integer_mode_";
+
+/// The source operation may authorize a std policy only after its
+/// contextual operand type has been selected by the compiler.
+pub(crate) fn binary_policy(operation: BinaryOperator) -> Option<(IntegerArithmeticKind, IntegerArithmeticMode)> {
+    use IntegerArithmeticKind as Kind;
+    use IntegerArithmeticMode as Mode;
+    match operation {
+        BinaryOperator::IntegerMode(kind, mode) => Some((kind, mode)),
+        BinaryOperator::Add => Some((Kind::Add, Mode::Checked)),
+        BinaryOperator::Subtract => Some((Kind::Subtract, Mode::Checked)),
+        _ => None,
+    }
+}
 
 pub(crate) struct ModeHelper {
     tag: &'static str,
@@ -36,6 +49,11 @@ impl ModeHelper {
         kind: IntegerArithmeticKind,
         mode: IntegerArithmeticMode,
     ) -> Result<Self, String> {
+        if mode == IntegerArithmeticMode::Checked
+            && !matches!(kind, IntegerArithmeticKind::Add | IntegerArithmeticKind::Subtract)
+        {
+            return Err("no checked arithmetic policy for this operator".into());
+        }
         let (scalar, signed, width) = match ty {
             ScalarType::I8 => ("i8", true, 8),
             ScalarType::I16 => ("i16", true, 16),
@@ -63,6 +81,7 @@ impl ModeHelper {
         let mode = match self.mode {
             IntegerArithmeticMode::Wrapping => "wrap",
             IntegerArithmeticMode::Saturating => "sat",
+            IntegerArithmeticMode::Checked => "checked",
         };
         format!("{PREFIX}{mode}_{}_{}", self.tag, self.scalar)
     }
@@ -84,6 +103,11 @@ impl ModeHelper {
         use IntegerArithmeticKind::*;
         use IntegerArithmeticMode::*;
         let (name, bound_count) = match (self.kind, self.mode, self.signed) {
+            (Add, Checked, false) => ("checked_add_unsigned", 0),
+            (Subtract, Checked, false) => ("checked_sub_unsigned", 0),
+            (Add, Checked, true) => ("checked_add_signed", 0),
+            (Subtract, Checked, true) => ("checked_sub_signed", 0),
+            (_, Checked, _) => unreachable!("validated checked arithmetic policy"),
             (Add, Wrapping, _) => ("wrap_add", 0),
             (Subtract, Wrapping, _) => ("wrap_sub", 0),
             (Multiply, Wrapping, _) => ("wrap_mul", 0),

@@ -209,7 +209,7 @@ impl<'a> InitializerCallNodes<'a> {
                 }
             }
             if let ScalarExpression::Binary { operator, left, .. } = expression {
-                if matches!(operator, BinaryOperator::IntegerMode(..)) {
+                if super::super::integer_mode_policy::binary_policy(*operator).is_some() {
                     if let Some(ty) = topology.structure.checked_types.expressions.get(&ordinal) {
                         nodes.integer_mode_types.insert(std::ptr::from_ref(expression), ty);
                     }

@@ -172,3 +172,50 @@ fn authored_regular_add_and_subtract_prove_contracts_without_runtime_guards() {
         assert!(!ir.contains("integer subtraction overflows"));
     }
 }
+
+#[test]
+fn regular_binary_routes_use_the_prepared_authored_policy_in_check_and_build() {
+    use wosy_compiler::{SemanticLookup, symbolic::{ClosedContracts, EvaluationIds, PreparedExecution,
+        RegionDemand, RegionInputOutcome, RegionInputs, RootCoverage}};
+
+    struct NoDemands;
+    impl RegionInputs for NoDemands {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+    }
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let main = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "regular".into());
+        let parsed = parse_source(main.clone(), r#"%%start
+            u16(u16, u16) computed = fn(left, right) { left + right };
+            i32(i32, i32) subtracted = fn(left, right) { left - right };
+            u16 observed = computed(2, 3);
+            i32 difference = subtracted(7, 2);
+            core.require(observed == 19 && difference == 5, {.stdout = ""; .stderr = "selected regular std"; .code = 1; .files = [];});
+        %%end"#.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let source = include_str!("../../../stdlib/src/integer_modes.w")
+            .replacen("    result\n};", "    19\n};", 1);
+        let policy = StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/integer_modes.w".into(), "effective-regular-patch".into()),
+            text: source, comment_categories: vec![], used: AtomicBool::new(false),
+        };
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![main.clone()], ScalarPreparationInputs { target_layout: target },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
+            .with_effective_integer_policy(&policy).expect("actual prepared regular policy");
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(
+            &(&main).into(), RootCoverage::MainFlowOnly, &mut NoDemands,
+        ) else { panic!("typed std policy startup"); };
+        assert_eq!(engine.finish_closed_contracts(&roots).unwrap(), Some(ClosedContracts::NoViolation));
+        let emitted = analyze_scalar_build(&prepared);
+        assert!(emitted.diagnostics().is_empty(), "{:?}", emitted.diagnostics());
+        let ir = emit_scalar_build_cli_artifact_llvm(&emitted, false, None, ResolvedStdlibPolicies::default())
+            .expect("stock LLVM uses real regular policies").to_text();
+        let encoded = |name: &str| name.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        assert!(ir.contains(&format!("__{}(", encoded("__wosy_std_integer_mode_checked_add_u16"))), "{ir}");
+        assert!(ir.contains(&format!("__{}(", encoded("__wosy_std_integer_mode_checked_sub_i32"))), "{ir}");
+        assert!(!ir.contains("selected regular std"));
+    }
+}

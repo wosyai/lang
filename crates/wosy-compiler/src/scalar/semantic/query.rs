@@ -742,12 +742,13 @@ pub(in crate::scalar) fn integer_policy_request(
             .bind(|body| {
                 let (_, occurrences) = body.structure();
                 let Some(row) = occurrences.get(*ordinal) else { return SemanticLookup::Absent; };
-                let SemanticOperation::Binary(super::super::BinaryOperator::IntegerMode(kind, mode)) = row.operation
-                    else { return SemanticLookup::Absent; };
-                let Some(SemanticType::Primitive(operand)) = body.ty(*ordinal)
-                    .and_then(|ty| ty.substitute_arguments(type_arguments)) else { return SemanticLookup::Unavailable; };
-                let Some(request) = super::super::integer_mode_policy::ModeHelper::prepared(operand, kind, mode)
+                use super::super::integer_mode_policy::{binary_policy, ModeHelper};
+                let SemanticOperation::Binary(operator) = row.operation else { return SemanticLookup::Absent; };
+                let Some((kind, mode)) = binary_policy(operator) else { return SemanticLookup::Absent; };
+                let Some(operand) = body.ty(*ordinal).and_then(|ty| ty.substitute_arguments(type_arguments))
                     else { return SemanticLookup::Unavailable; };
+                let SemanticType::Primitive(operand) = operand else { return SemanticLookup::Absent; };
+                let Some(request) = ModeHelper::prepared(operand, kind, mode) else { return SemanticLookup::Absent; };
                 SemanticLookup::Found(request)
             }),
         SemanticQuery::SelectedCompoundIntegerMode { root, site, lane, type_arguments } => execution(prepared, root)

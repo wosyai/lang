@@ -2874,7 +2874,9 @@ impl PreparedExecution<'_> {
                     let selected = frame.selected.remove(&ordinal).or_else(|| {
                         if !self.prepared.has_integer_mode_bindings() { return None; }
                         let SemanticLookup::Found(op) = self.operation(root, ordinal) else { return None; };
-                        if !matches!(op.operation, Op::Binary(Bin::IntegerMode(..))) { return None; }
+                        if !matches!(op.operation, Op::Binary(operator)
+                            if crate::scalar::integer_mode_policy::binary_policy(operator).is_some())
+                        { return None; }
                         let type_arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
                         let SemanticLookup::Found(target) = self.selected_integer_mode(root, ordinal, type_arguments)
                             else { return None; };
@@ -3929,7 +3931,11 @@ impl PreparedExecution<'_> {
                     }
                     Point::Execute(Node::Expression(ordinal)) => {
                         let SemanticLookup::Found(operation) = self.operation(&root, ordinal) else { return None; };
-                        if matches!(operation.operation, Op::Binary(Bin::IntegerMode(..))) {
+                        if matches!(operation.operation, Op::Binary(operator)
+                            if crate::scalar::integer_mode_policy::binary_policy(operator).is_some()
+                                && matches!(operation.ty.substitute_arguments(arguments),
+                                    Some(SemanticType::Primitive(ty)) if IntegerType::from_primitive(ty).is_some()))
+                        {
                             // Authored integer modes execute the selected std
                             // helper, not an assumed pure primitive. It can
                             // participate only under its exact Prepare receipt.

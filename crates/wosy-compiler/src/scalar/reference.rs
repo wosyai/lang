@@ -8328,7 +8328,7 @@ impl ProjectCallSiteResults {
     {
         use super::{BinaryOperator, SemanticOperation};
         use super::control::ModuleInitializationDetail;
-        use super::integer_mode_policy::ModeHelper;
+        use super::integer_mode_policy::{binary_policy, ModeHelper};
         fn collect(
             structure: &OccurrenceStructure,
             occurrences: &[OccurrenceMetadata],
@@ -8360,16 +8360,27 @@ impl ProjectCallSiteResults {
                 }
             }
             let mut record = |operation, ty: Option<&ScalarType>| {
-                if let BinaryOperator::IntegerMode(kind, mode) = operation {
-                    let ty = ty.ok_or_else(|| "a prepared integer mode has no typed operand".to_owned())?;
-                    let selected = ModeHelper::new(ty, kind, mode)?;
+                if let Some((kind, mode)) = binary_policy(operation) {
+                    let explicit = matches!(operation, BinaryOperator::IntegerMode(..));
+                    let Some(ty) = ty else {
+                        if explicit { return Err("a prepared integer mode has no typed operand".to_owned()); }
+                        // An ordinary token does not select an integer
+                        // overload until Prepare supplies its operand type.
+                        return Ok(());
+                    };
+                    let selected = match ModeHelper::new(ty, kind, mode) {
+                        Ok(selected) => selected,
+                        Err(error) if explicit => return Err(error),
+                        // Raw and float additions are distinct operators.
+                        Err(_) => return Ok(()),
+                    };
                     modes.entry(selected.symbol()).or_insert(selected);
                 }
                 Ok::<_, String>(())
             };
             for (ordinal, occurrence) in occurrences.iter().enumerate() {
                 if erased.contains(&OccurrenceParent::Expression(OccurrenceOrdinal(ordinal))) { continue; }
-                if let SemanticOperation::Binary(operation @ BinaryOperator::IntegerMode(..)) = occurrence.operation {
+                if let SemanticOperation::Binary(operation) = occurrence.operation {
                     record(operation, structure.checked_types.expressions.get(&OccurrenceOrdinal(ordinal)))?;
                 }
             }

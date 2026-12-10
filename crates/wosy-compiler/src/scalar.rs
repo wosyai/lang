@@ -2021,7 +2021,7 @@ pub enum BinaryOperator {
 pub enum IntegerArithmeticKind { Add, Subtract, Multiply, Divide, Remainder }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum IntegerArithmeticMode { Wrapping, Saturating }
+pub enum IntegerArithmeticMode { Wrapping, Saturating, Checked }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum UnaryOperator {

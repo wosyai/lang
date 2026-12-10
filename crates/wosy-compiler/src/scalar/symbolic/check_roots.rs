@@ -4,7 +4,7 @@
 use super::{AuthoredCheckOutput, AuthoredOutputError, ContractFailure, EvaluationIds,
     ClosedReturn, ExecutionPartition, PreparedExecution, RegionInputs};
 use super::super::{
-    BinaryOperator, CoreOperationId, SemanticBodyId, SemanticClosureSite, SemanticExecutionAddress, SemanticFlowPoint, SemanticInvocationTarget,
+    CoreOperationId, SemanticBodyId, SemanticClosureSite, SemanticExecutionAddress, SemanticFlowPoint, SemanticInvocationTarget,
     SemanticNode, SemanticOperation, SemanticStorageFact, SemanticSymbolKind,
     SemanticLookup, SemanticModuleId, SemanticSymbolId, SemanticTemplateId, SemanticType,
 };
@@ -403,8 +403,10 @@ impl PreparedExecution<'_> {
                     if matches!(invocation.target, SemanticInvocationTarget::Core(CoreOperationId::SizeOf | CoreOperationId::AlignOf))),
             SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) =>
                 matches!(self.operation(&root, ordinal), SemanticLookup::Found(operation)
-                    if !matches!(operation.operation, SemanticOperation::Binary(BinaryOperator::IntegerMode(..))
-                        | SemanticOperation::Assign(_) | SemanticOperation::ConstructCallable | SemanticOperation::GenerateArray)),
+                    if !matches!(operation.operation, SemanticOperation::Assign(_)
+                            | SemanticOperation::ConstructCallable | SemanticOperation::GenerateArray)
+                        && !matches!(operation.operation, SemanticOperation::Binary(operator)
+                            if crate::scalar::integer_mode_policy::binary_policy(operator).is_some())),
             _ => false,
         })
     }
