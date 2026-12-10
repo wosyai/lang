@@ -432,13 +432,11 @@ pub async fn read_comptime_draft(
     selected: &crate::graph::GraphRead<'_>,
 ) -> Result<Option<Vec<ComptimeTypingInput>>, Error> {
     use crate::graph::RootKind;
-    let Some(root) = selected.component(RootKind::ComptimeDraft)? else { return Ok(None); };
+    let Some(root) = selected.component_async(RootKind::ComptimeDraft).await? else { return Ok(None); };
     if root.data() != COMPTIME_DRAFT_SCHEMA {
         return Err(Error::Invalid("unknown comptime draft producer schema"));
     }
-    let candidate = root.edges().iter().find(|edge| edge.kind == EdgeKind::DerivedFrom && edge.slot == 0)
-        .ok_or(Error::Invalid("comptime draft lacks its typed candidate inputs"))?;
-    let candidate = selected.selected_child_async(&root, candidate.to.wire()).await?
+    let candidate = selected.selected_dependency_async(&root, 0).await?
         .filter(|node| node.kind() == NodeKind::Lowered)
         .ok_or(Error::Invalid("comptime draft candidate input is not a lowered node"))?;
     let selected_asts: std::collections::BTreeSet<_> = candidate.edges().iter()
@@ -462,7 +460,7 @@ pub async fn read_comptime_draft(
         let header = match source_headers.entry(*source_ast) {
             Entry::Occupied(header) => header.into_mut(),
             Entry::Vacant(slot) => {
-                let ast = selected.selected_child_async(&fact, source_ast.wire()).await?
+                let ast = selected.selected_dependency_async(&fact, 0).await?
                     .filter(|node| node.kind() == NodeKind::Ast)
                     .ok_or(Error::Invalid("comptime typing has no source AST"))?;
                 slot.insert(serde_json::from_slice::<FileAst>(ast.data())?)

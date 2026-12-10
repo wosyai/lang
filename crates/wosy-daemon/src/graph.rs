@@ -438,6 +438,15 @@ impl GraphRead<'_> {
         Ok(Some(load_async(&self.tx, edge.to).await?))
     }
 
+    pub(crate) async fn selected_dependency_async(
+        &self, parent: &Node, slot: u32,
+    ) -> Result<Option<Node>, Error> {
+        let Some(edge) = parent.edges().iter().find(|edge|
+            edge.kind == EdgeKind::DerivedFrom && edge.slot == slot)
+        else { return Ok(None); };
+        Ok(Some(load_async(&self.tx, edge.to).await?))
+    }
+
     /// Keep a producer result and its evidence in one read transaction of
     /// the same graph capability. A transport never supplies these addresses.
     pub(crate) fn selected_evidence(
