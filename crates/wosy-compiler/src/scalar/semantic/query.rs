@@ -79,7 +79,7 @@ pub enum SemanticFact {
     Operands(Vec<SemanticOperand>),
     Flow(SemanticFlow),
     Capture(SemanticCaptureFact),
-    ComptimeBoundary { identifier: String, result_type: SemanticType },
+    ComptimeBoundary { identifier: String, result_type: SemanticType, body: usize },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -441,7 +441,14 @@ fn compare_query(
                     .and_then(|sites| sites.get(&reference::OccurrenceOrdinal(*ordinal)))
                 else { return SemanticLookup::Absent; };
                 let Some(result_type) = body.ty(*ordinal) else { return SemanticLookup::Unavailable; };
-                SemanticLookup::Found(SemanticFact::ComptimeBoundary { identifier: identifier.clone(), result_type })
+                let mut bodies = operand_row(body.structure().0, SemanticNode::Expression(*ordinal)).iter()
+                    .filter_map(|operand| match (operand.role, operand.child) {
+                        (SemanticOperandRole::BlockBody, SemanticNode::Block(body)) => Some(body),
+                        _ => None,
+                    });
+                let Some(body) = bodies.next() else { return SemanticLookup::Unavailable; };
+                if bodies.next().is_some() { return SemanticLookup::Unavailable; }
+                SemanticLookup::Found(SemanticFact::ComptimeBoundary { identifier: identifier.clone(), result_type, body })
             }),
         SemanticQuery::Invocation { root, ordinal } => execution(prepared, root)
             .bind(|body| body.invocation(*ordinal).map(SemanticFact::Invocation)),
