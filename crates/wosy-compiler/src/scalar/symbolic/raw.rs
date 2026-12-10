@@ -112,8 +112,8 @@ impl RawAllocation {
         let extent = array.extent.value();
         let contained = self.backing_range_for_value(path, offset, &extent, layout)?;
         if path.fact(&contained) != super::ConditionFact::AlwaysTrue { return None; }
-        if layout.size == 0 || path.fact(&array.extent.against_constant(&num_bigint::BigInt::ZERO, Relation::Eq))
-            == super::ConditionFact::AlwaysTrue
+        if layout.size == 0 || array.extent.against_constant(path, &num_bigint::BigInt::ZERO, Relation::Eq)
+            .is_some_and(|condition| path.fact(&condition) == super::ConditionFact::AlwaysTrue)
         { return Some(self.clone()); }
         let end = offset.index(path, &extent, layout.size)?;
         Some(Self {
@@ -657,15 +657,12 @@ const STANDARD_ALLOCATION_MAX_ALIGNMENT: u64 = 0x8000_0000;
 
 pub(super) fn allocation_array_success(
     path: &PathCondition, extent: &super::ArrayIndex, element: &ScalarLayout,
-) -> Vec<PathCondition> {
+) -> Option<Vec<PathCondition>> {
     if !element.alignment.is_power_of_two() || element.alignment > STANDARD_ALLOCATION_MAX_ALIGNMENT {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let bound = STANDARD_ALLOCATION_BYTE_LIMIT.checked_div(element.size).unwrap_or(u64::MAX);
-    path.refine(&Condition::And(
-        Box::new(extent.against_constant(&num_bigint::BigInt::ZERO, Relation::Ge)),
-        Box::new(extent.against_constant(&bound.into(), Relation::Le)),
-    ), true)
+    Some(path.refine(&extent.bounded_by(path, &bound.into())?, true))
 }
 
 pub(super) fn allocation_requests(path: &PathCondition, extent: &RawByteAddress, align: &Value)

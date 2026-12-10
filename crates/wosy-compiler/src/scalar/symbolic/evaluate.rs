@@ -2584,10 +2584,10 @@ impl PreparedExecution<'_> {
                             }
                         } else {
                             let maximum = u64::MAX.checked_div(layout.size).unwrap_or(u64::MAX);
-                            let valid = super::Condition::And(
-                                Box::new(input.extent.against_constant(&num_bigint::BigInt::ZERO, Relation::Ge)),
-                                Box::new(input.extent.against_constant(&maximum.into(), Relation::Le)),
-                            );
+                            let Some(valid) = input.extent.bounded_by(&state.path, &maximum.into()) else {
+                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                break 'step;
+                            };
                             let valid_paths = state.path.refine(&valid, true);
                             let callee = if valid_paths.is_empty() { None } else { (|| {
                                 let (ty, value) = self.selected_allocator_value(root, operand, frame, &state.memory)?;
@@ -2633,7 +2633,10 @@ impl PreparedExecution<'_> {
                             break 'step;
                         }
                     } else {
-                        let accepted = super::raw::allocation_array_success(&state.path, &input.extent, &layout);
+                        let Some(accepted) = super::raw::allocation_array_success(&state.path, &input.extent, &layout) else {
+                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                            break 'step;
+                        };
                         for path in accepted {
                             let mut next = state.clone();
                             next.path = path;
@@ -2669,7 +2672,10 @@ impl PreparedExecution<'_> {
                             let done = graph.successors(point).iter().find(|edge|
                                 edge.guard == (Guard::Iteration { generator, more: false }));
                             if let (Some((factory, initial)), Some(done)) = (certificate, done) {
-                                let is_empty = input.extent.against_constant(&num_bigint::BigInt::ZERO, Relation::Eq);
+                                let Some(is_empty) = input.extent.against_constant(&state.path, &num_bigint::BigInt::ZERO, Relation::Eq) else {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                    break 'step;
+                                };
                                 let array = SparseArray { extent: input.extent.clone(), cells: super::ArrayCells::with_initial(
                                     ids.array_instance(), input.element.clone(), initial,
                                 ) };
@@ -2702,7 +2708,10 @@ impl PreparedExecution<'_> {
                                 result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                                 break 'step;
                             };
-                            let is_empty = input.extent.against_constant(&num_bigint::BigInt::ZERO, Relation::Eq);
+                            let Some(is_empty) = input.extent.against_constant(&state.path, &num_bigint::BigInt::ZERO, Relation::Eq) else {
+                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                break 'step;
+                            };
                             for path in state.path.refine(&is_empty, true) {
                                 let mut next = state.clone();
                                 next.path = path;

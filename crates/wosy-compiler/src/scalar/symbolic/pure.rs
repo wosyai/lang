@@ -705,12 +705,27 @@ fn shifts(path: &PathCondition, operator: BinaryOperator, ty: &IntegerType,
                         let (min, max) = (bounds.low? >> count, bounds.high? >> count);
                         if min == max { min } else {
                             let divisor = BigInt::from(1_u8) << count;
-                            if let Value::IntegerQuotient(quotient) = left {
-                                rows.values.extend(quotient.floor_again(&path, divisor)?.into_iter()
-                                    .map(|(path, floor)| (path, Value::IntegerQuotient(floor))));
-                            } else {
-                                let floor = super::IntegerQuotient::floor(as_difference(left)?, divisor)?;
-                                rows.values.push((path, Value::IntegerQuotient(floor)));
+                            match left {
+                                Value::IntegerQuotient(quotient) =>
+                                    rows.values.extend(quotient.floor_again(&path, divisor)?.into_iter()
+                                        .map(|(path, floor)| (path, Value::IntegerQuotient(floor)))),
+                                Value::MachineResidue(image) =>
+                                    rows.values.push((path, Value::MachineResidue(image.shift_right_aligned(&divisor)?))),
+                                Value::ScaledInteger(affine) if &affine.scale % &divisor == BigInt::ZERO => {
+                                    let fractional = ((&affine.bias % &divisor) + &divisor) % &divisor;
+                                    let floor = ScaledInteger { term: affine.term.clone(), scale: &affine.scale / &divisor,
+                                        bias: (&affine.bias - fractional) / divisor };
+                                    let value = scaled_value(&path, &floor);
+                                    rows.values.push((path, value));
+                                }
+                                Value::ScaledInteger(affine) => {
+                                    let floor = super::IntegerQuotient::floor_affine(affine, divisor)?;
+                                    rows.values.push((path, Value::IntegerQuotient(floor)));
+                                }
+                                _ => {
+                                    let floor = super::IntegerQuotient::floor(as_difference(left)?, divisor)?;
+                                    rows.values.push((path, Value::IntegerQuotient(floor)));
+                                }
                             }
                             continue;
                         }

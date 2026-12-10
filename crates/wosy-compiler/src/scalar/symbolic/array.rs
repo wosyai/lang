@@ -82,10 +82,15 @@ impl InitializedArray {
                     result.values.push((path, only.clone()));
                     continue;
                 }
+                let mut open = false;
                 for (position, value) in (first..limit).zip(candidates) {
-                    let equals = index.against_constant(&position.into(), Relation::Eq);
+                    let Some(equals) = index.against_constant(&path, &position.into(), Relation::Eq) else {
+                        open = true;
+                        continue;
+                    };
                     result.values.extend(path.refine(&equals, true).into_iter().map(|path| (path, value.clone())));
                 }
+                if open { result.unresolved.push(path); }
             }
         }
         result

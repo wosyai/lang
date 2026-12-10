@@ -6,7 +6,7 @@ use super::{Condition, Difference, IntegerBounds, IntegerQuotient, IntegerType, 
 use num_bigint::BigInt;
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct MachineResidue {
     basis: Arc<ResidueBasis>,
     step: BigInt,
@@ -18,7 +18,7 @@ pub struct MachineResidue {
 
 /// The basis itself is a complete integer coordinate on each live row;
 /// a quotient with a dense numerator increment retains that guarantee.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum ResidueBasis {
     Difference(Difference),
     Quotient(IntegerQuotient),
@@ -127,11 +127,41 @@ impl MachineResidue {
         let limits = self.bounds(path);
         let (first, last) = (factor * limits.low? + bias, factor * limits.high? + bias);
         if [&first, &last].into_iter().any(|bound| bound < ty.low() || bound > ty.high()) { return None; }
+        self.affine_image(factor, bias)
+    }
+
+    /// Mathematical coordinate only; runtime integer transfers must also
+    /// validate their result ABI with mathematical_affine.
+    pub(super) fn affine_image(&self, factor: &BigInt, bias: &BigInt) -> Option<Self> {
+        if factor == &BigInt::ZERO { return None; }
         let modulus = &self.modulus * BigInt::from(factor.magnitude().clone());
         let low = factor * if factor < &BigInt::ZERO { &self.high } else { &self.low } + bias;
         let high = &low + &modulus - 1_u8;
         Some(Self { basis: Arc::clone(&self.basis), step: factor * &self.step,
             phase: factor * &self.phase + bias, low, high, modulus })
+    }
+
+    pub(super) fn uses_preexisting_inputs(&self, boundary: &super::InputBoundary) -> bool {
+        match self.basis.as_ref() {
+            ResidueBasis::Difference(term) =>
+                term.left.uses_preexisting_inputs(boundary) && term.right.uses_preexisting_inputs(boundary),
+            ResidueBasis::Quotient(value) => value.uses_preexisting_inputs(boundary),
+        }
+    }
+
+    /// Divide this result as an arithmetic bit shift without forgetting
+    /// the carry relationship. This distributes only if both period
+    /// endpoints are aligned and the live coordinate advances by a
+    /// whole number of divisor lanes; floor the phase, not the result.
+    pub(super) fn shift_right_aligned(&self, divisor: &BigInt) -> Option<Self> {
+        if divisor <= &BigInt::ZERO || &self.modulus % divisor != BigInt::ZERO
+            || &self.low % divisor != BigInt::ZERO || &self.step % divisor != BigInt::ZERO
+        { return None; }
+        let modulus = &self.modulus / divisor;
+        let low = &self.low / divisor;
+        let high = &low + &modulus - 1_u8;
+        Some(Self { basis: Arc::clone(&self.basis), step: &self.step / divisor,
+            phase: (&self.phase - residue(&self.phase, divisor)) / divisor, low, high, modulus })
     }
 
     pub(super) fn wrapping_step(&self) -> BigInt {
@@ -314,8 +344,9 @@ impl MachineResidue {
         if matches!(relation, Eq | Ne) {
             for (image, other) in [(left, right), (right, left)] {
                 let Value::MachineResidue(image) = image else { continue; };
-                if let Some(point) = super::pure::exact_integer_value(path, other) {
-                    let equals = image.equal_constant(path, &point)?;
+                if let Some(equals) = super::pure::exact_integer_value(path, other)
+                    .and_then(|point| image.equal_constant(path, &point))
+                {
                     return Some(if relation == Ne { Condition::Not(Box::new(equals)) } else { equals });
                 }
             }

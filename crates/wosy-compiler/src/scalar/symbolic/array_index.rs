@@ -2,7 +2,7 @@
 //! useful for keys; alias decisions instead use the exact comparison below.
 
 use num_bigint::BigInt;
-use super::{Condition, Difference, InputBoundary, IntegerBounds, IntegerQuotient, PathCondition, Relation, ScaledInteger, Term, Value};
+use super::{Condition, Difference, InputBoundary, IntegerBounds, IntegerQuotient, MachineResidue, PathCondition, Relation, ScaledInteger, Term, Value};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ArrayIndex {
@@ -10,6 +10,7 @@ pub enum ArrayIndex {
     Relative(Difference),
     Strided(ScaledInteger),
     Quotient(IntegerQuotient),
+    Modular(MachineResidue),
 }
 
 impl From<Term> for ArrayIndex {
@@ -23,6 +24,7 @@ impl ArrayIndex {
             Value::IntegerDifference(difference) => Some(Self::Relative(difference.clone())),
             Value::ScaledInteger(strided) => Some(Self::Strided(strided.clone())),
             Value::IntegerQuotient(quotient) => Some(Self::Quotient(quotient.clone())),
+            Value::MachineResidue(value) => Some(Self::Modular(value.clone())),
             _ => None,
         }
     }
@@ -37,6 +39,7 @@ impl ArrayIndex {
             Self::Relative(difference) => Value::IntegerDifference(difference.clone()),
             Self::Strided(strided) => Value::ScaledInteger(strided.clone()),
             Self::Quotient(quotient) => Value::IntegerQuotient(quotient.clone()),
+            Self::Modular(value) => Value::MachineResidue(value.clone()),
         }
     }
 
@@ -48,9 +51,11 @@ impl ArrayIndex {
             Self::Relative(difference) => (difference.clone(), BigInt::from(bytes_per_element), BigInt::ZERO),
             Self::Strided(strided) => (strided.term.clone(), &strided.scale * bytes_per_element,
                 &strided.bias * bytes_per_element),
-            Self::Quotient(_) if bytes_per_element == 0 => return Some(Value::Integer(Term::constant(0))),
+            Self::Quotient(_) | Self::Modular(_) if bytes_per_element == 0 => return Some(Value::Integer(Term::constant(0))),
             Self::Quotient(value) => return value.scaled(&BigInt::from(bytes_per_element))
                 .map(Value::IntegerQuotient),
+            Self::Modular(value) => return value.affine_image(&BigInt::from(bytes_per_element), &BigInt::ZERO)
+                .map(Value::MachineResidue),
         };
         Some(Value::ScaledInteger(ScaledInteger { term, scale, bias }))
     }
@@ -61,6 +66,7 @@ impl ArrayIndex {
             Self::Relative(difference) => path.integers().difference_bounds(difference),
             Self::Strided(strided) => strided.bounds(path),
             Self::Quotient(quotient) => quotient.bounds(path),
+            Self::Modular(value) => value.extrema(path).unwrap_or_else(|| value.bounds(path)),
         }
     }
 
@@ -69,19 +75,30 @@ impl ArrayIndex {
             return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
         }
         if let Some(point) = rhs.as_term().and_then(Term::exact_constant) {
-            return Some(self.against_constant(point, relation));
+            return self.against_constant(path, point, relation);
         }
         super::pure::integer_comparison(path, &self.value(), &rhs.value(), relation)
     }
 
-    pub(super) fn against_constant(&self, point: &BigInt, relation: Relation) -> Condition {
-        match self {
+    pub(super) fn against_constant(&self, path: &PathCondition, point: &BigInt, relation: Relation)
+        -> Option<Condition>
+    {
+        Some(match self {
             Self::Direct(term) => Condition::Compare(
                 Difference::new(term.clone(), Term::constant(point.clone())), relation),
             Self::Relative(difference) => Condition::Compare(difference.translate(-point), relation),
             Self::Strided(strided) => strided.compare_to(point, relation),
             Self::Quotient(quotient) => quotient.against_constant(point, relation),
-        }
+            Self::Modular(value) => return super::pure::integer_comparison(path, &Value::MachineResidue(value.clone()),
+                &Value::Integer(Term::constant(point.clone())), relation),
+        })
+    }
+
+    pub(super) fn bounded_by(&self, path: &PathCondition, upper: &BigInt) -> Option<Condition> {
+        Some(Condition::And(
+            Box::new(self.against_constant(path, &BigInt::ZERO, Relation::Ge)?),
+            Box::new(self.against_constant(path, upper, Relation::Le)?),
+        ))
     }
 
     pub(super) fn within(&self, path: &PathCondition, extent: &Term) -> Option<Condition> {
@@ -90,7 +107,7 @@ impl ArrayIndex {
 
     pub(super) fn within_extent(&self, path: &PathCondition, extent: &Self) -> Option<Condition> {
         Some(Condition::And(
-            Box::new(self.against_constant(&BigInt::ZERO, Relation::Ge)),
+            Box::new(self.against_constant(path, &BigInt::ZERO, Relation::Ge)?),
             Box::new(self.condition(path, extent, Relation::Lt)?),
         ))
     }
@@ -101,6 +118,7 @@ impl ArrayIndex {
             Self::Relative(difference) => difference,
             Self::Strided(strided) => &strided.term,
             Self::Quotient(quotient) => return quotient.uses_preexisting_inputs(boundary),
+            Self::Modular(value) => return value.uses_preexisting_inputs(boundary),
         };
         difference.left.uses_preexisting_inputs(boundary) &&
             difference.right.uses_preexisting_inputs(boundary)

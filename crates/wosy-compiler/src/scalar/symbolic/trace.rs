@@ -67,7 +67,7 @@ impl TraceCount<'_> {
 
     pub(super) fn constrain(self, path: &PathCondition, count: &BigInt) -> Option<PathCondition> {
         let equals = match self {
-            Self::Generated(extent) => extent.against_constant(count, Relation::Eq),
+            Self::Generated(extent) => extent.against_constant(path, count, Relation::Eq)?,
             Self::Inductive(extent) => Condition::Compare(
                 Difference::new(extent.clone(), Term::constant(count.clone())), Relation::Eq),
         };

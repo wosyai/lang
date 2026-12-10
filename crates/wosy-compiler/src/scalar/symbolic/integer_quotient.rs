@@ -54,6 +54,10 @@ impl IntegerQuotient {
         Self::from_positive_divisor(Self::unscaled(numerator), divisor, QuotientRounding::Floor)
     }
 
+    pub(super) fn floor_affine(numerator: &ScaledInteger, divisor: BigInt) -> Option<Self> {
+        Self::from_positive_divisor(numerator.clone(), divisor, QuotientRounding::Floor)
+    }
+
     pub(super) fn floor_again(&self, path: &PathCondition, divisor: BigInt)
         -> Option<Vec<(PathCondition, Self)>>
     {
