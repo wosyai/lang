@@ -2,9 +2,9 @@
 //! This module does not validate the language or issue a Build verdict.
 
 use super::ownership_origins::{Assignment, Candidate, Edge, Graph, Issuance, Loan, Origin, OriginVerdict, Origins, Point, PrecisionStats};
-use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurrence, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PreparedPlace, ResourceIntent, ValueTransport};
+use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurrence, IndexRelation, MissingPlaceFact, PlaceRelation, PlaceRoot, PlaceStep, PreparedPlace, ResourceIntent, ValueSource, ValueTransport};
 use super::{
-    ScalarReferenceMutability, SemanticBindingStep, SemanticBindingValue, SemanticCaptureFact,
+    CopyPolicy, ScalarReferenceMutability, SemanticBindingStep, SemanticBindingValue, SemanticCaptureFact,
     SemanticExecutionAddress, SemanticFact, SemanticLocalSlot,
     SemanticFlow, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticOperandRole, SemanticOperation, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
@@ -212,6 +212,77 @@ fn transfer_uses(
         }
     }
     Ok(records)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct MoveCandidate {
+    pub(super) place: PreparedPlace,
+    pub(super) at: Point,
+    pub(super) destinations: BTreeSet<usize>,
+}
+
+/// Return possible moves of existing storage and the unresolved consuming
+/// operations separately. No consumption is inferred for an arbitrary read,
+/// a taking-address instruction, or a value with an uninstantiated policy.
+pub(super) fn move_candidates(
+    facts: &LocalOriginFacts,
+    root: &SemanticExecutionAddress,
+) -> (Vec<MoveCandidate>, Vec<usize>) {
+    fn place(
+        value: &ValueTransport,
+        root: &SemanticExecutionAddress,
+        rows: &HashMap<usize, &ValueTransport>,
+    ) -> Option<PreparedPlace> {
+        let mut source = value;
+        let mut fields = Vec::new();
+        let mut seen = HashSet::new();
+        let (base, mut steps) = loop {
+            if !seen.insert(source.occurrence) {
+                return None;
+            }
+            match &source.source {
+                ValueSource::Named(base) => break (base.clone(), Vec::new()),
+                ValueSource::Place(place) => break (place.root.clone(), place.steps.clone()),
+                ValueSource::Projection { receiver: SemanticNode::Expression(base), projection } => {
+                    if !matches!(projection, super::SemanticProjection::Field { raw_receiver: false, .. }) {
+                        return None;
+                    }
+                    fields.push(PlaceStep::Field(projection.clone()));
+                    source = rows.get(base)?;
+                }
+                _ => return None,
+            }
+        };
+        steps.extend(fields.into_iter().rev());
+        Some(PreparedPlace { owner: root.clone(), root: base, steps, ty: value.ty.clone() })
+    }
+
+    let rows = facts.value_sources.iter().map(|row| (row.occurrence, row)).collect::<HashMap<_, _>>();
+    let mut ledger = BTreeMap::<usize, MoveCandidate>::new();
+    let mut unresolved = Vec::new();
+    for (index, transfer) in facts.transfers.iter().enumerate() {
+        let Some(value) = rows.get(&transfer.producer).filter(|_| transfer.projection == 0) else {
+            // The observed channel can originate from a returned value or
+            // a temporary owning aggregate. It is not a direct source move.
+            unresolved.push(index);
+            continue;
+        };
+        match value.policy {
+            CopyPolicy::Copy => {}
+            CopyPolicy::Deferred => unresolved.push(index),
+            CopyPolicy::Move => {
+                if let Some(current) = ledger.get_mut(&value.occurrence) {
+                    current.destinations.insert(index);
+                } else if let Some(place) = place(value, root, &rows) {
+                    ledger.insert(value.occurrence, MoveCandidate { place,
+                        at: facts.points[&value.point], destinations: BTreeSet::from([index]) });
+                } else {
+                    unresolved.push(index);
+                }
+            }
+        }
+    }
+    (ledger.into_values().collect(), unresolved)
 }
 
 /// A resource transition observed at an actual call; an origin is an
@@ -928,6 +999,30 @@ mod tests {
         let origin = facts.keys[&OriginKey::Value { occurrence, output: 0 }];
         let point = facts.points[&dereference.point];
         (facts, point, origin)
+    }
+
+    #[test]
+    fn consuming_a_noncopy_struct_points_to_its_actual_source() {
+        let (prepared, root) = prepare(r#"
+struct Packet {
+    u8 value;
+}
+u8() inspect = fn {
+    Packet first = {.value = 4};
+    Packet second = first;
+    second.value
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("same prepared transfer channels");
+        let (moves, _) = move_candidates(&facts, &root);
+        let [moved] = moves.as_slice() else { panic!("expected one existing-source move"); };
+        let PlaceRoot::Storage(from) = &moved.place.root else { panic!("expected direct source"); };
+        assert!(moved.place.steps.is_empty());
+        let index = *moved.destinations.first().expect("destination binding");
+        let TransferTarget::Binding(to) = &facts.transfers[index].target else { panic!("expected binding"); };
+        assert_ne!(from, to);
+        assert_ne!(moved.at, facts.transfers[index].commit);
     }
 
     #[test]

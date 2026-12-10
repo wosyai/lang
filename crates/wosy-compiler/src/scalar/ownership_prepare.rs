@@ -480,6 +480,7 @@ pub(super) struct ValueTransport {
     pub(super) occurrence: usize,
     pub(super) point: SemanticFlowPoint,
     pub(super) source: ValueSource,
+    pub(super) ty: SemanticType,
     pub(super) policy: CopyPolicy,
 }
 
@@ -488,6 +489,7 @@ fn inspect_value_transport(
     root: &SemanticExecutionAddress,
     ordinal: usize,
     tag: SemanticOperation,
+    ty: &SemanticType,
 ) -> Result<Option<ValueTransport>, MissingPlaceFact> {
     let node = SemanticNode::Expression(ordinal);
     let source = match tag {
@@ -517,7 +519,8 @@ fn inspect_value_transport(
     let SemanticFact::TransferPolicy(policy) = read(session, SemanticQuery::TransferPolicy {
         root: root.clone(), ordinal,
     })? else { return Err(MissingPlaceFact::InvalidShape); };
-    Ok(Some(ValueTransport { occurrence: ordinal, point: SemanticFlowPoint::Execute(node), source, policy }))
+    Ok(Some(ValueTransport { occurrence: ordinal, point: SemanticFlowPoint::Execute(node),
+        source, ty: ty.clone(), policy }))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -670,14 +673,14 @@ pub(super) fn place_accesses(
     let mut value_sources = Vec::new();
     let mut qualifiers = Vec::new();
     for ordinal in ordinals {
-        let tag = match operation(session, root, ordinal) {
-            Ok((operation, _, _)) => operation,
+        let (tag, ty) = match operation(session, root, ordinal) {
+            Ok((operation, ty, _)) => (operation, ty),
             // A caller cannot treat incomplete operation facts as a complete
             // ownership plan or as authorization for code generation.
             Err(cause) => return Err(cause),
         };
         let node = SemanticNode::Expression(ordinal);
-        if let Some(transport) = inspect_value_transport(session, root, ordinal, tag)? {
+        if let Some(transport) = inspect_value_transport(session, root, ordinal, tag, &ty)? {
             value_sources.push(transport);
         }
         if tag == SemanticOperation::ConstructStruct {
