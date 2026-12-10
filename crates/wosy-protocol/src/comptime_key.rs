@@ -98,7 +98,7 @@ mod tests {
         let declaration = ComptimeDeclaration { package: Identity([3; 32]), dependency_binding: Some("dep".into()),
             identifier: "schema".into() };
         let consumer = Identity([8; 32]);
-        let mut owner = [("same.txt".into(), [7; 32])].into();
+        let mut owner: BTreeMap<String, [u8; 32]> = [("same.txt".into(), [7; 32])].into();
         let consumer_files = owner.clone();
         let owner_rules = ["same.txt".to_owned()];
         let create = |owner: &BTreeMap<_, _>| WatchIdentities::observed(&declaration, consumer, &owner_rules,

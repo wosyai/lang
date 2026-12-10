@@ -121,9 +121,24 @@ pub fn evaluate_admitted(
     emit_llvm: impl FnOnce(&[u8]) -> io::Result<Vec<u8>>,
     validate_value: impl Fn(&[u8]) -> io::Result<()>,
 ) -> io::Result<ComptimeResult> {
-    let (commands, watches) = admitted_command(selection, &fragment)?;
-    let effective_inputs = derive_inputs(&commands, watches.rules(), &watches.observe()?)?;
     let declaration = fragment.declaration.clone();
+    // Always derive the mutable watch inputs here. The canonical compiler
+    // adapter supplies its selected IR/context, never the client's watches.
+    let observed_inputs = |commands: &wosy_project::comptime_config::ComptimeCommands<'_>,
+        watches: &wosy_project::comptime_watch::SelectedWatches| -> io::Result<EffectiveComptimeInputs> {
+        let rules = watches.rules();
+        let observed = watches.observe()?;
+        let mut effective = derive_inputs(commands, rules, &observed)?;
+        let fingerprint = wosy_protocol::comptime_key::WatchIdentities::observed(
+            &declaration, Identity(selection.local_package), &rules.owner, &rules.consumer,
+            &observed.owner, &observed.consumer,
+        )?;
+        effective.watch_rules = fingerprint.rules;
+        effective.matching_files = fingerprint.files;
+        Ok(effective)
+    };
+    let (commands, watches) = admitted_command(selection, &fragment)?;
+    let effective_inputs = observed_inputs(&commands, &watches)?;
     let selected = SelectedEnvironment {
         root: &selection.project.root, builder: commands.builder, runner: commands.runner,
         permissions: &commands.permissions, mounts: &commands.mounts, parameters, max_result_bytes,
@@ -131,7 +146,7 @@ pub fn evaluate_admitted(
     };
     evaluate(&selected, preparation, fragment, emit_llvm, || {
         let (commands, watches) = admitted_declaration(selection, &declaration)?;
-        derive_inputs(&commands, watches.rules(), &watches.observe()?)
+        observed_inputs(&commands, &watches)
     }, validate_value)
 }
 
