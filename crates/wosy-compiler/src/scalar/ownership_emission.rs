@@ -7,7 +7,7 @@ use super::ownership_flow::LocalOriginFacts;
 use super::ownership_prepare::AllocatorSelection;
 use super::ownership_resources::{AllocatorVersion, FieldPlacement, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
-use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowPoint, SemanticInvocationTarget, SemanticNode, SemanticProjection};
+use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticNode, SemanticProjection};
 use std::collections::{BTreeSet, HashMap};
 
 impl LocalOriginFacts {
@@ -222,28 +222,36 @@ pub(super) struct NamedRetirement {
     pub(super) endpoint: SemanticFlowEdge,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum NamedDisposition {
+    ValueOnly,
+    NoImplicitRetirement,
+    Retire(NamedRetirement),
+}
+
 impl BoundLocalEmission<'_, '_> {
     pub(super) fn storage(&self) -> &[LocalStoragePlan] {
         &self.plan.storage
     }
 
     pub(super) fn named_retirement(&self, resource: &ResourcePort)
-        -> Result<Option<NamedRetirement>, OpenReleaseSchedule>
+        -> Result<NamedDisposition, OpenReleaseSchedule>
     {
         use OpenReleaseSchedule::{MissingAnchor, NoBranchPartition};
         let ResourcePort::Binding { installed, receiver, .. } = resource else { return Err(MissingAnchor); };
         let mut requests = self.plan.storage.iter().filter(|plan| &plan.receiver == resource);
         let request = requests.next().ok_or(MissingAnchor)?;
         if requests.next().is_some() { return Err(NoBranchPartition); }
-        if request.placement == LocalPlacement::Value { return Ok(None); }
+        if request.placement == LocalPlacement::Value { return Ok(NamedDisposition::ValueOnly); }
         let mut releases = self.plan.releases.values().flatten().filter(|row| &row.allocation == resource);
-        let Some(action) = releases.next() else { return Ok(None); };
+        let Some(action) = releases.next() else { return Ok(NamedDisposition::NoImplicitRetirement); };
         if releases.next().is_some() || action.predecessor_partition.is_some() ||
-            &action.holder != resource || !matches!(action.edge.to, SemanticFlowPoint::Leave(SemanticNode::Block(_)))
+            &action.holder != resource || action.edge.guard != SemanticFlowGuard::Next
+            || !matches!(action.edge.to, SemanticFlowPoint::Leave(SemanticNode::Block(_)))
         {
             return Err(NoBranchPartition);
         }
-        Ok(Some(NamedRetirement { installed: *installed, receiver: *receiver, endpoint: action.edge }))
+        Ok(NamedDisposition::Retire(NamedRetirement { installed: *installed, receiver: *receiver, endpoint: action.edge }))
     }
 
     pub(super) fn captured_allocators(&self) -> &[(ResourcePort, AllocatorReceipt)] {

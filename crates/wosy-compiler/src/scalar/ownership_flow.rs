@@ -1392,7 +1392,7 @@ mod tests {
     #[test]
     fn exact_prepared_value_binding_needs_no_generated_release() {
         use crate::scalar::ownership_analysis::{derive, BodyDerivation, ResourcePort};
-        use crate::scalar::ownership_emission::{LocalPlacement, LocalStoragePlan};
+        use crate::scalar::ownership_emission::{LocalPlacement, LocalStoragePlan, NamedDisposition};
         let (prepared, root) = prepare("u8() inspect = fn { u8 value = 7; value };");
         let template = prepared.bind_emission_template(0, 0, None).expect("already chosen Prepare row");
         let emitter_address = SemanticExecutionAddress::Callable(template);
@@ -1410,6 +1410,7 @@ mod tests {
         let [stored] = result.storage() else { panic!("expected exactly one placement"); };
         assert_eq!(&stored.receiver, receiver);
         assert!(matches!(stored.receiver, ResourcePort::Binding { .. }));
+        assert_eq!(result.named_retirement(receiver), Ok(NamedDisposition::ValueOnly));
         for (index, edge) in local.graph.edges.iter().enumerate() {
             let edge = super::super::SemanticFlowEdge { from: local.point_anchors[edge.from.0],
                 to: local.point_anchors[edge.to.0], guard: local.edge_guards[index] };
