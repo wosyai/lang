@@ -561,6 +561,7 @@ pub(super) struct BorrowedDischargeBoundary {
     pub(super) callee: Context,
     pub(super) invoked: SemanticFlowPoint,
     pub(super) actual: ResourcePort,
+    local_version: Option<AllocatorVersion>,
     pub(super) authored: Vec<SemanticFlowEdge>,
 }
 
@@ -595,12 +596,13 @@ impl OwnershipDerivation {
             .ok_or(OpenReleaseSchedule::MissingAnchor)?;
         let resolver = ActualRegionArguments::new(local, observed);
         let ports = local.resource_ports();
-        let actual = match resolver.resolve(value, call.execution) {
-            ActualRegionAllocator::Local(version) => ports.bindings.get(version.binding),
-            ActualRegionAllocator::BorrowedFormal(position) => ports.formals.get(position),
-            ActualRegionAllocator::Unresolved => None,
-        }.ok_or(OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease))?.clone();
-        Ok(BorrowedDischargeBoundary { callee, invoked: call.execution, actual, authored: effects.operations })
+        let (actual, local_version) = match resolver.resolve(value, call.execution) {
+            ActualRegionAllocator::Local(version) => (ports.bindings.get(version.binding), Some(version)),
+            ActualRegionAllocator::BorrowedFormal(position) => (ports.formals.get(position), None),
+            ActualRegionAllocator::Unresolved => (None, None),
+        };
+        let actual = actual.ok_or(OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease))?.clone();
+        Ok(BorrowedDischargeBoundary { callee, invoked: call.execution, actual, local_version, authored: effects.operations })
     }
 }
 
@@ -1070,7 +1072,7 @@ pub(super) fn local_region_proof(
     let route = ownership_resources::local_region_lifetime(
         local, observed, instance, inventory, ownership_resources::LocalRegionPlacements {
             acquisitions, members, fields, value_only: scalar_placements,
-        }, published, None).map_err(OpenReleaseSchedule::Route)?;
+        }, published, None, &BTreeSet::new()).map_err(OpenReleaseSchedule::Route)?;
     require_no_violations(local, &route.obligations)?;
     let ports = local.resource_ports();
     let owner = ports.bindings.get(instance.binding).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
@@ -1181,6 +1183,43 @@ impl OwnershipDerivation {
             receiver: receive, receiver_version, receiver_edges, member_loans, installed_at, member_outputs: publication.returned_checked.keys().cloned().collect() })
     }
 
+    /// Validate a helper's recorded release at the actual call edge.
+    /// The emitter still runs the authored call and never emits a second
+    /// free_all at this location.
+    pub(super) fn discharge_local_region_through_helpers(
+        &self,
+        caller: &Context,
+        version: AllocatorVersion,
+        placements: ownership_resources::LocalRegionPlacements<'_>,
+        applications: &[(SemanticFlowPoint, usize)],
+    ) -> Result<Vec<(BorrowedDischargeBoundary, Vec<SemanticFlowEdge>)>, OpenReleaseSchedule> {
+        let Some(BodyDerivation::Observed { local, observed, regions, .. }) = self.bodies.get(caller)
+            else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let mut at = BTreeSet::new();
+        let mut helpers = Vec::new();
+        for &(selected, position) in applications {
+            let boundary = self.bind_authored_borrowed_discharge(caller, selected, position)?;
+            if boundary.local_version != Some(version) {
+                return Err(OpenReleaseSchedule::Route(PendingRoute::UnknownHolder));
+            }
+            let &point = local.points.get(&boundary.invoked).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+            if !at.insert(point) { return Err(OpenReleaseSchedule::NoBranchPartition); }
+            helpers.push((point, boundary));
+        }
+        let route = ownership_resources::local_region_lifetime(
+            local, observed, version, regions, placements, None, None, &at)
+            .map_err(OpenReleaseSchedule::Route)?;
+        require_no_violations(local, &route.obligations)?;
+        let mut by_call = BTreeMap::<_, Vec<_>>::new();
+        for edge in route.delegated_discharges {
+            by_call.entry(local.graph.edges[edge].from).or_default().push(edge_anchor(local, edge)?);
+        }
+        helpers.into_iter().map(|(point, boundary)| {
+            let effects = by_call.remove(&point).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+            Ok((boundary, effects))
+        }).collect()
+    }
+
     pub(super) fn discharge_received_region(
         &self,
         caller: &Context,
@@ -1197,7 +1236,7 @@ impl OwnershipDerivation {
             local, observed, handoff.receiver_version, regions, ownership_resources::LocalRegionPlacements {
                 acquisitions: &handoff.receiver_edges, members: caller_members,
                 fields: caller_fields, value_only: scalar_placements,
-            }, None, Some(&handoff.member_loans)).map_err(OpenReleaseSchedule::Route)?;
+            }, None, Some(&handoff.member_loans), &BTreeSet::new()).map_err(OpenReleaseSchedule::Route)?;
         require_no_violations(local, &plan.obligations)?;
         let authored = plan.discharges.into_iter().map(|edge| edge_anchor(local, edge))
             .collect::<Result<_, _>>()?;

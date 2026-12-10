@@ -947,6 +947,7 @@ pub(super) struct LocalRegionPlacements<'a> {
 pub(super) struct LocalRegionRoute {
     pub(super) obligations: Obligations,
     pub(super) discharges: BTreeSet<usize>,
+    pub(super) delegated_discharges: BTreeSet<usize>,
 }
 
 // Known grants keep the whole region's backing alive. A child with
@@ -980,6 +981,7 @@ pub(super) fn local_region_lifetime(
     placements: LocalRegionPlacements<'_>,
     publication: Option<&RegionPublication>,
     imported_members: Option<&BTreeSet<super::ownership_origins::Loan>>,
+    verified_delegations: &BTreeSet<Point>,
 ) -> Result<LocalRegionRoute, PendingRoute> {
     let LocalRegionPlacements { acquisitions, members, fields, value_only } = placements;
     let region = inventory.demands.get(&instance).ok_or(PendingRoute::UnknownHolder)?;
@@ -1114,6 +1116,12 @@ pub(super) fn local_region_lifetime(
             overlay.entry(edge).or_default().push(RegionTransition::ObserveMember);
         }
     }
+    let known_free_continuation = |loan, solver: &mut Origins<'_>| {
+        if member_loan(loan) { return false; }
+        super::ownership_conflicts::resolved_loan_place(facts, solver, loan)
+            .is_some_and(|place| matches!(place.root,
+                PlaceRoot::Storage(SemanticStorageFact::Local(_))) && member_place(&place) == Some(false))
+    };
     let mut discharges = BTreeSet::new();
     for (index, event) in facts.resource_observations.iter().enumerate() {
         if !reachable[event.point.0] { continue; }
@@ -1138,12 +1146,8 @@ pub(super) fn local_region_lifetime(
         let mut traversed = false;
         for row in observed.resource_continuations.iter().filter(|row| row.operation == index) {
             traversed = true;
-            let all_local_nonmembers = row.live_after.iter().copied().all(|loan| {
-                if member_loan(loan) { return false; }
-                super::ownership_conflicts::resolved_loan_place(facts, &mut solver, loan)
-                    .is_some_and(|place| matches!(place.root,
-                        PlaceRoot::Storage(SemanticStorageFact::Local(_))) && member_place(&place) == Some(false))
-            });
+            let all_local_nonmembers = row.live_after.iter().copied()
+                .all(|loan| known_free_continuation(loan, &mut solver));
             if !all_local_nonmembers { return Err(PendingRoute::DependentLoan); }
             discharges.insert(row.edge);
         }
@@ -1153,6 +1157,25 @@ pub(super) fn local_region_lifetime(
     }
     for &edge in &discharges {
         overlay.entry(edge).or_default().push(RegionTransition::Discharge(holder));
+    }
+    let mut delegated_discharges = BTreeSet::new();
+    for &point in verified_delegations {
+        let edges = topology.outgoing(point);
+        if !reachable[point.0] || edges.is_empty() { return Err(PendingRoute::UnresolvedRelease); }
+        for &edge in edges {
+            let successor = facts.graph.edges[edge].to;
+            if Some(successor) == facts.terminal || discharges.contains(&edge) {
+                return Err(PendingRoute::UnresolvedRelease);
+            }
+            let live = solver.candidates_at(successor).collect::<Vec<_>>();
+            for (loan, origin) in live {
+                if solver.reaches_via(edge, origin, loan) && !known_free_continuation(loan, &mut solver) {
+                    return Err(PendingRoute::DependentLoan);
+                }
+            }
+            overlay.entry(edge).or_default().push(RegionTransition::Discharge(holder));
+            delegated_discharges.insert(edge);
+        }
     }
     let exported = Holder(facts.bindings.len());
     for (edge, row) in facts.graph.edges.iter().enumerate() {
@@ -1170,7 +1193,7 @@ pub(super) fn local_region_lifetime(
     }
     let endpoints = std::iter::once(facts.completion).chain(facts.terminal).collect::<Vec<_>>();
     let obligations = region_obligations(&topology, publication.is_some(), State::Unmaterialized, &endpoints, &overlay);
-    Ok(LocalRegionRoute { obligations, discharges })
+    Ok(LocalRegionRoute { obligations, discharges, delegated_discharges })
 }
 
 /// A candidate backend projection for a fully local route, still separate
