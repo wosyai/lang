@@ -50,6 +50,7 @@ pub(super) struct Graph {
 /// A client determines actual overlap and which origins can participate in
 /// this access. This engine decides only whether those origins can carry
 /// the candidate loan at the selected point.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Candidate {
     pub(super) point: Point,
     pub(super) origin: Origin,
@@ -132,6 +133,7 @@ pub(super) struct Origins<'a> {
     cyclic: std::cell::OnceCell<Vec<bool>>,
     global: Vec<BTreeSet<Loan>>,
     live: Vec<BTreeSet<Origin>>,
+    refined: HashMap<Candidate, OriginVerdict>,
     stats: PrecisionStats,
 }
 
@@ -193,7 +195,7 @@ impl<'a> Origins<'a> {
         // predecessor. Record only pairs demanded by an actual use.
         let mut pass = Self {
             graph, incoming, outgoing, reachable, cyclic: std::cell::OnceCell::new(), global, live: vec![BTreeSet::new(); graph.points],
-            stats: PrecisionStats::default(),
+            refined: HashMap::new(), stats: PrecisionStats::default(),
         };
         pass.demand(graph.uses.iter().copied());
         pass
@@ -252,7 +254,16 @@ impl<'a> Origins<'a> {
         if !self.reachable[point.0] || !self.global[origin.0].contains(&loan) {
             return OriginVerdict::NotInFunctionWideRelation;
         }
+        if let Some(&answer) = self.refined.get(&candidate) { return answer; }
         self.stats.candidates_refined += 1;
+        let answer = self.refine(candidate);
+        self.refined.insert(candidate, answer);
+        answer
+    }
+
+    // Reachability is fixed for this exact graph; later liveness
+    // demands may change whether we ask, never this refinement's answer.
+    fn refine(&mut self, Candidate { point, origin, loan }: Candidate) -> OriginVerdict {
         let mut visited = HashSet::new();
         let mut work = vec![(point, origin)];
         while let Some((point, origin)) = work.pop() {
@@ -731,7 +742,12 @@ mod tests {
         assert_eq!(analysis.resolve(observe(3, 1, 0)), OriginVerdict::NotAtPoint);
         assert_eq!(analysis.resolve(observe(4, 1, 0)), OriginVerdict::ReachesPoint);
         assert_eq!(analysis.resolve(observe(5, 1, 0)), OriginVerdict::NotAtPoint);
-        assert_eq!(analysis.stats().candidates_refined, 3);
+        let counted = analysis.stats();
+        assert_eq!(counted.candidates_refined, 3);
+        analysis.demand([(Point(4), Origin(1)), (Point(5), Origin(1))]);
+        assert_eq!(analysis.resolve_live(observe(4, 1, 0)), OriginVerdict::ReachesPoint);
+        assert_eq!(analysis.resolve_live(observe(5, 1, 0)), OriginVerdict::NotAtPoint);
+        assert_eq!(analysis.stats(), counted);
     }
 
     #[test]
