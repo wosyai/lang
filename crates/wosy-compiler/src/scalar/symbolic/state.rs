@@ -279,6 +279,7 @@ impl Drop for MemoryJournal {
 pub(super) struct RegionOrigin {
     pub(super) cell: CellId,
     pub(super) version: CellVersion,
+    pub(super) backing: Option<(CellId, CellVersion)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -621,7 +622,7 @@ mod tests {
         let raw = memory.reserve(&mut ids);
         assert!(memory.write(&mut ids, &owner, 7));
         assert!(memory.write(&mut ids, &raw, 19));
-        let origin = RegionOrigin { cell: owner.clone(), version: memory.observe(&owner).unwrap().version.clone() };
+        let origin = RegionOrigin { cell: owner.clone(), version: memory.observe(&owner).unwrap().version.clone(), backing: None };
         let first = memory.observe_region_member(&mut ids, Some(origin.clone()), false).unwrap();
         let earlier = memory.clone();
         assert_eq!(memory.prepare_region_close(Some(&origin)), Some(Some(first.clone())));
@@ -647,10 +648,10 @@ mod tests {
         let mut memory = Memory::<u8>::default();
         let old = memory.reserve(&mut ids);
         assert!(memory.write(&mut ids, &old, 7));
-        let origin = RegionOrigin { cell: old.clone(), version: memory.observe(&old).unwrap().version.clone() };
+        let origin = RegionOrigin { cell: old.clone(), version: memory.observe(&old).unwrap().version.clone(), backing: None };
         let lifetime = memory.observe_region_member(&mut ids, Some(origin.clone()), false).unwrap();
         assert!(memory.write(&mut ids, &old, 7));
-        let overwritten = RegionOrigin { cell: old.clone(), version: memory.observe(&old).unwrap().version.clone() };
+        let overwritten = RegionOrigin { cell: old.clone(), version: memory.observe(&old).unwrap().version.clone(), backing: None };
         assert!(memory.prepare_region_close(Some(&overwritten)).is_none());
         assert!(memory.region_is_live(&lifetime));
         let mut unknown = memory.clone();

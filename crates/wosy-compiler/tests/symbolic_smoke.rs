@@ -4923,6 +4923,66 @@ fn a_custom_allocation_failure_uses_the_selected_closure_and_skips_initializer()
 }
 
 #[test]
+fn a_backed_allocator_uses_its_actual_typed_record_and_byte_version() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-backed-record-owner.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Owner { *?u8(u64, u64) alloc; unit(*?u8) free; }
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        bool() trial = fn {
+            *?u8 region_bytes = null;
+            Owner outer = {
+                .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+                .free = fn(pointer) { unsafe { core.free(pointer, core.global_region()); }; },
+            };
+            $outer Allocator heap =? {
+                .alloc = fn(size, align) { unsafe {
+                    region_bytes = core.alloc(size, align, core.global_region());
+                    region_bytes
+                } };
+                .free_all = fn { unsafe { core.free(region_bytes, core.global_region()); }; },
+            };
+            if (&heap == null) { true } else {
+                $heap u8[] bytes =? [7, 19];
+                bool result = if (&bytes == null) { region_bytes == null } else { bytes[1] == 19 };
+                core.free_all(heap);
+                core.free(&heap);
+                result
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "trial".into(),
+    }).result else { panic!("typed allocator fixture"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("real trial"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 3);
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(known)] if row.path.fact(known) == ConditionFact::AlwaysTrue)));
+    let backed = run.calls.iter().filter_map(|call| {
+        let owner = run.observed_allocator_slot(call.activation.id())?;
+        owner.backing_version.as_ref().map(|_| (call, owner))
+    }).collect::<Vec<_>>();
+    let allocation = backed.iter().find(|(call, _)| matches!(call.site,
+        wosy_compiler::symbolic::ObservedCallSite::Allocation { .. })).expect("actual raw-backed allocator callback").1;
+    let mut retires = 0;
+    for (actual, receiver) in backed {
+        if matches!(actual.selector, wosy_compiler::SemanticInvocationTarget::Core(wosy_compiler::CoreOperationId::FreeAll)) {
+            assert_eq!((&receiver.cell, &receiver.version, &receiver.backing_version),
+                (&allocation.cell, &allocation.version, &allocation.backing_version));
+            retires += 1;
+        }
+    }
+    assert_eq!(retires, 2, "real callback on both inner allocation outcomes");
+}
+
+#[test]
 fn free_all_retires_the_live_region_even_when_its_callback_does_not_release_raw_bytes() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "region-retirement-receipts.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

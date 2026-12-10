@@ -1253,7 +1253,7 @@ struct Frame {
     values: HashMap<Node, Vec<Value>>,
     // Named record loads retain the actual entry version. A later
     // cleanup or callback is not allowed to retroactively retarget it.
-    record_reads: Arc<HashMap<usize, (CellId, super::CellVersion)>>,
+    record_reads: Arc<HashMap<usize, ObservedRecordVersion>>,
     expression_install: Option<FrozenAssignment>,
     checked_access_after: Option<Point>,
     access_requirement_satisfied: bool,
@@ -1443,11 +1443,21 @@ pub struct ObservedAllocatorSlot {
     pub source: Node,
     pub cell: CellId,
     pub version: super::CellVersion,
+    pub backing_version: Option<(CellId, super::CellVersion)>,
+}
+
+#[derive(Clone)]
+struct ObservedRecordVersion {
+    cell: CellId,
+    version: super::CellVersion,
+    backing_version: Option<(CellId, super::CellVersion)>,
 }
 
 impl ObservedAllocatorSlot {
     fn region_origin(&self) -> super::state::RegionOrigin {
-        super::state::RegionOrigin { cell: self.cell.clone(), version: self.version.clone() }
+        super::state::RegionOrigin {
+            cell: self.cell.clone(), version: self.version.clone(), backing: self.backing_version.clone(),
+        }
     }
 }
 
@@ -3269,9 +3279,9 @@ impl PreparedExecution<'_> {
                             }
                             let frame = state.frames.last_mut().expect("generator acquisition frame");
                             let callee = if valid_paths.is_empty() { None } else { (|| {
-                                let (ty, value) = self.selected_allocator_value(root, operand, frame, &state.modules, &state.memory)?;
-                                let callee = self.allocator_callback(&ty, value, AllocatorField::Allocate)?;
-                                if let Some(release) = self.allocator_callback(&ty, value, AllocatorField::Free) {
+                                let (ty, value) = self.selected_allocator_value(root, operand, frame, &state.path, &state.modules, &state.memory)?;
+                                let callee = self.allocator_callback(&ty, value.as_ref(), AllocatorField::Allocate)?;
+                                if let Some(release) = self.allocator_callback(&ty, value.as_ref(), AllocatorField::Free) {
                                     frame.allocator_release.insert(AllocatorSlot::Binding { block, item }, release);
                                 }
                                 let SemanticLookup::Found(graph) = self.graph(&callee.target().root()) else { return None; };
@@ -3514,9 +3524,9 @@ impl PreparedExecution<'_> {
                     }
                     let frame = state.frames.last_mut().expect("qualified array acquisition frame");
                     let selection = (|| {
-                        let (ty, instance) = self.selected_allocator_value(root, operand, frame, &state.modules, &state.memory)?;
-                        let callee = self.allocator_callback(&ty, instance, AllocatorField::Allocate)?;
-                        let release = self.allocator_callback(&ty, instance, AllocatorField::Free);
+                        let (ty, instance) = self.selected_allocator_value(root, operand, frame, &state.path, &state.modules, &state.memory)?;
+                        let callee = self.allocator_callback(&ty, instance.as_ref(), AllocatorField::Allocate)?;
+                        let release = self.allocator_callback(&ty, instance.as_ref(), AllocatorField::Free);
                         let SemanticLookup::Found(graph) = self.graph(&callee.target().root()) else { return None; };
                         let bytes = extent.byte_extent(layout.size)?;
                         let alignment = Value::Integer(Term::constant(layout.alignment));
@@ -3808,15 +3818,15 @@ impl PreparedExecution<'_> {
                                     }
                                 }
                                 let frame = state.frames.last_mut().expect("binding acquisition frame");
-                                let Some((ty, value)) = self.selected_allocator_value(root, operand, frame, &state.modules, &state.memory) else {
+                                let Some((ty, value)) = self.selected_allocator_value(root, operand, frame, &state.path, &state.modules, &state.memory) else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
-                                let Some(callee) = self.allocator_callback(&ty, value, AllocatorField::Allocate) else {
+                                let Some(callee) = self.allocator_callback(&ty, value.as_ref(), AllocatorField::Allocate) else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
-                                if let Some(release) = self.allocator_callback(&ty, value, AllocatorField::Free) {
+                                if let Some(release) = self.allocator_callback(&ty, value.as_ref(), AllocatorField::Free) {
                                     frame.allocator_release.insert(AllocatorSlot::Binding { block, item }, release);
                                 }
                                 let target = callee.target();
@@ -5008,10 +5018,23 @@ impl PreparedExecution<'_> {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(), point, path });
                                 }
                                 let node = Node::Expression(ordinal);
+                                let observed = if op.operation == Op::ReadName {
+                                    match self.storage(root, ordinal) {
+                                        SemanticLookup::Found(storage) => materialized_storage_cell(&storage, frame, &state.modules)
+                                            .and_then(|cell| observe_record_version(cell, &state.memory)),
+                                        _ => None,
+                                    }
+                                } else { None };
                                 for (path, value) in values {
                                     let mut next = state.clone();
                                     next.path = path;
-                                    next.frames.last_mut().expect("backed read frame").values.insert(node, vec![value]);
+                                    let frame = next.frames.last_mut().expect("backed read frame");
+                                    if matches!(value, Value::Record(_)) {
+                                        if let Some(observed) = &observed {
+                                            Arc::make_mut(&mut frame.record_reads).insert(ordinal, observed.clone());
+                                        }
+                                    }
+                                    frame.values.insert(node, vec![value]);
                                     work.schedule((Point::Leave(node), next), current_activation.as_ref());
                                 }
                                 break 'step;
@@ -5964,28 +5987,42 @@ impl PreparedExecution<'_> {
     }
 
     fn selected_allocator_value<'a>(
-        &mut self, root: &Root, operand: usize, frame: &'a Frame, modules: &ModuleCells, memory: &'a Memory<Value>,
-    ) -> Option<(SemanticType, &'a Value)> {
+        &mut self, root: &Root, operand: usize, frame: &'a Frame,
+        path: &PathCondition, modules: &ModuleCells, memory: &'a Memory<Value>,
+    ) -> Option<(SemanticType, std::borrow::Cow<'a, Value>)> {
         let observed = one(&frame.values, Node::Expression(operand))?;
         let SemanticLookup::Found(operation) = self.operation(root, operand) else { return None; };
         if operation.operation != Op::ReadName { return None; }
         let args = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
-        match operation.ty.substitute_arguments(args)? {
+        let (ty, stored) = match operation.ty.substitute_arguments(args)? {
             SemanticType::CheckedReference { inner, .. } => {
                 // Selection freezes a borrowed allocator's address before
                 // factory/extent evaluation, not the record at that address.
                 let Value::Place(place) = observed else { return None; };
-                Some((*inner, observe_place(place, memory)?))
+                (*inner, observe_place(place, memory)?)
             }
             ty @ SemanticType::Struct { .. } => {
                 // Ordinary selection of an owned allocator holds its slot.
                 // The actual callbacks are loaded at acquisition, after an
                 // extent or factory expression could have replaced them.
                 let SemanticLookup::Found(storage) = self.storage(root, operand) else { return None; };
-                Some((ty, stored_value(&storage, frame, modules, memory)?))
+                (ty, stored_value(&storage, frame, modules, memory)?)
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        let value = match stored {
+            Value::BackedStorage(object) if object.ty == ty => {
+                let Value::RawAllocation(raw) = initialized_cell(&object.allocation, memory)? else { return None; };
+                let (mut values, open) = raw.read_in_context(self, path, &object.address, &ty, &object.layout)?;
+                if !open.is_empty() || values.len() != 1 { return None; }
+                let (covered, value @ Value::Record(_)) = values.pop()? else { return None; };
+                if !covered.covers(path) { return None; }
+                std::borrow::Cow::Owned(value)
+            }
+            Value::Record(_) => std::borrow::Cow::Borrowed(stored),
+            _ => return None,
+        };
+        Some((ty, value))
     }
 
     fn allocator_slot_at(&mut self, root: &Root, operand: usize, frame: &Frame,
@@ -6025,8 +6062,11 @@ impl PreparedExecution<'_> {
             };
         };
         if forwarded {
-            let (cell, version) = frame.record_reads.get(&operand)?;
-            return Some(ObservedAllocatorSlot { operand: argument, source, cell: cell.clone(), version: version.clone() });
+            let observed = frame.record_reads.get(&operand)?;
+            return Some(ObservedAllocatorSlot {
+                operand: argument, source, cell: observed.cell.clone(), version: observed.version.clone(),
+                backing_version: observed.backing_version.clone(),
+            });
         }
         let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
         let cell = match operation.ty.substitute_arguments(arguments)? {
@@ -6041,11 +6081,9 @@ impl PreparedExecution<'_> {
             }
             _ => return None,
         };
-        let version = match memory.observe(cell)? {
-            super::CellObservation { version, state: CellState::Initialized(Value::Record(_)) } => version,
-            _ => return None,
-        };
-        Some(ObservedAllocatorSlot { operand: argument, source, cell: cell.clone(), version: version.clone() })
+        let observed = observe_record_version(cell, memory)?;
+        Some(ObservedAllocatorSlot { operand: argument, source, cell: observed.cell,
+            version: observed.version, backing_version: observed.backing_version })
     }
 
     fn observed_free_all(&mut self, inputs: &[SemanticType], arguments: &[Value]) -> Option<SelectedCallee> {
@@ -6434,10 +6472,10 @@ impl PreparedExecution<'_> {
                 else { return false; };
                 if op.operation == Op::ReadName && matches!(values.as_slice(), [Value::Record(_)]) {
                     if let SemanticLookup::Found(storage) = self.storage(root, ordinal) {
-                        if let Some((cell, version)) = materialized_storage_cell(&storage, state, modules)
-                            .and_then(|cell| memory.observe(cell).map(|row| (cell.clone(), row.version.clone())))
+                        if let Some(observed) = materialized_storage_cell(&storage, state, modules)
+                            .and_then(|cell| observe_record_version(cell, memory))
                         {
-                            Arc::make_mut(&mut state.record_reads).insert(ordinal, (cell, version));
+                            Arc::make_mut(&mut state.record_reads).insert(ordinal, observed);
                         }
                     }
                 }
@@ -7535,6 +7573,22 @@ fn observe_runtime_indices(
     });
 }
 
+fn observe_record_version(cell: &CellId, memory: &Memory<Value>) -> Option<ObservedRecordVersion> {
+    let row = memory.observe(cell)?;
+    let backing_version = match row.state {
+        CellState::Initialized(Value::Record(_)) => None,
+        CellState::Initialized(Value::BackedStorage(record))
+            if record.region.as_ref().is_none_or(|region| memory.region_is_live(region)) =>
+        {
+            let backing = memory.observe(&record.allocation)?;
+            if !matches!(backing.state, CellState::Initialized(Value::RawAllocation(_))) { return None; }
+            Some((record.allocation.clone(), backing.version.clone()))
+        }
+        _ => return None,
+    };
+    Some(ObservedRecordVersion { cell: cell.clone(), version: row.version.clone(), backing_version })
+}
+
 fn materialized_storage_cell<'a>(storage: &SemanticStorageFact, frame: &'a Frame,
     modules: &'a ModuleCells,
 ) -> Option<&'a CellId> {
@@ -8285,7 +8339,7 @@ mod tests {
         let record = memory.reserve(&mut ids);
         assert!(memory.write(&mut ids, &allocator, Value::Unit));
         let origin = super::super::state::RegionOrigin {
-            cell: allocator.clone(), version: memory.observe(&allocator).unwrap().version.clone(),
+            cell: allocator.clone(), version: memory.observe(&allocator).unwrap().version.clone(), backing: None,
         };
         let region = memory.observe_region_member(&mut ids, Some(origin), false).unwrap();
         let byte = SemanticType::Primitive(SemanticPrimitive::U8);
