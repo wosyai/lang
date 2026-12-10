@@ -122,7 +122,12 @@ pub(super) fn resolved_loan_place(
                 for suffix in suffixes.into_iter().rev() {
                     steps.extend_from_slice(&suffix.steps);
                 }
-                return Some(PreparedPlace { root: site.place.root.clone(), steps, ty: requested.ty.clone() });
+                return Some(PreparedPlace {
+                    owner: site.place.owner.clone(),
+                    root: site.place.root.clone(),
+                    steps,
+                    ty: requested.ty.clone(),
+                });
             }
             PlaceRoot::CheckedReference { .. } => {
                 let parent = unique_grant_parent(facts, solver, loan)?;
