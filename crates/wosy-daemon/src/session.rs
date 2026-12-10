@@ -100,6 +100,7 @@ pub struct ProjectionResult {
 pub struct ComptimeDraft {
     pub snapshot: SnapshotId,
     pub planning: Box<wosy_compiler::ScalarComptimePreparation>,
+    pub occurrence_context: crate::graph::RevisionEvent,
 }
 
 enum PreparationStage {
@@ -302,8 +303,8 @@ impl<P: CompilerProducers> Session<P> {
                     Ok(PreparationResponse::Rejected { source_snapshot, diagnostics, .. }) => {
                         Ok(Response::PreparationRejected { source_snapshot: source_snapshot.wire(), lease: source_lease, diagnostics })
                     }
-                    Ok(PreparationResponse::ComptimePending { draft, planning, .. }) => {
-                        let draft = ComptimeDraft { snapshot: draft, planning };
+                    Ok(PreparationResponse::ComptimePending { draft, planning, occurrence_context, .. }) => {
+                        let draft = ComptimeDraft { snapshot: draft, planning, occurrence_context };
                         let selected = self.producers.select_draft_comptime(&self.store, &draft)?;
                         self.start_watches(PreparationStage::Draft(draft), selected, base, now, prepared_lease, projection).await
                     }
@@ -386,7 +387,9 @@ impl<P: CompilerProducers> Session<P> {
                             return Err(Error::Invalid("completed draft lacks its granted preparation lease"));
                         }
                         let finalized = authorized.selected_snapshot()?;
-                        if finalized.event != prepared_snapshot.event || finalized.roots.contains_key(&RootKind::ComptimeDraft)
+                        let bound_comptime = authorized.component_async(RootKind::Preparation).await?
+                            .and_then(|root| root.edge(EdgeKind::DerivedFrom, 3).map(|edge| edge.to));
+                        if bound_comptime != Some(root_id) || finalized.event != prepared_snapshot.event || finalized.roots.contains_key(&RootKind::ComptimeDraft)
                             || !finalized.roots.contains_key(&RootKind::Preparation)
                             || finalized.roots.get(&RootKind::Comptime) != Some(&root_id)
                             || [RootKind::ProjectConfig, RootKind::ExecutableSource, RootKind::Annotations,

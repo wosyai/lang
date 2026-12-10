@@ -549,6 +549,7 @@ pub enum PreparationResponse {
         source_snapshot: crate::graph::SnapshotId,
         draft: crate::graph::SnapshotId,
         planning: Box<wosy_compiler::ScalarComptimePreparation>,
+        occurrence_context: crate::graph::RevisionEvent,
     },
     ReconcileBase,
 }
@@ -668,11 +669,57 @@ pub async fn prepare_revision(
             let planning = rejection.into_comptime_preparation()
                 .ok_or(Error::Invalid("stored comptime draft has no canonical typed plan"))?;
             Ok(PreparationResponse::ComptimePending {
-                source_snapshot: current, draft: snapshot, planning: Box::new(planning),
+                source_snapshot: current, draft: snapshot, planning: Box::new(planning), occurrence_context,
             })
         },
         Err(error) => Err(error),
     }
+}
+
+/// Publish the real compiler's closed specialization project under the
+/// selected accepted draft. Its typed preparation depends on that exact
+/// comptime input root, not only on unchanged source/configuration.
+pub async fn publish_final_comptime_preparation(
+    store: &crate::graph::GraphStore, draft: &crate::session::ComptimeDraft,
+    accepted: crate::graph::SnapshotId, grant: crate::graph::LeaseGrant, now: u64,
+    typed: PreparedScalarProject,
+) -> Result<PreparedRevision, Error> {
+    use crate::graph::RootKind;
+    if grant.expires_unix_millis <= now {
+        return Err(Error::Invalid("finalized comptime preparation lease expired"));
+    }
+    let mut original = store.snapshot(draft.snapshot)?.ok_or(Error::Invalid("original typed draft is unavailable"))?;
+    let (_, selected) = store.read_authorized(accepted.wire(), grant.principal, now).await?
+        .ok_or(Error::Invalid("accepted comptime values are not retained for this authority"))?;
+    let mut output = selected.selected_snapshot()?;
+    let value_root = *output.roots.get(&RootKind::Comptime)
+        .ok_or(Error::Invalid("final comptime preparation requires the accepted value root"))?;
+    if original.roots.insert(RootKind::Comptime, value_root).is_some() || original != output
+        || output.roots.contains_key(&RootKind::Preparation)
+    {
+        return Err(Error::Invalid("accepted values do not belong to the exact typed draft"));
+    }
+    let draft_node = selected.component_async(RootKind::ComptimeDraft).await?
+        .ok_or(Error::Invalid("expected typed draft graph records"))?;
+    let base = selected.selected_relation_async(&draft_node, EdgeKind::DerivedFrom, 0).await?
+        .filter(|node| node.kind() == NodeKind::Lowered)
+        .ok_or(Error::Invalid("typed draft no longer has its canonical lexical preparation"))?;
+    let record: PreparationRecord = serde_json::from_slice(base.data())?;
+    if typed.project().initialization_order != record.order
+        || !typed.project().modules.iter().map(|module| &module.source)
+            .eq(record.routing.iter().map(|(source, _)| source))
+    {
+        return Err(Error::Invalid("compiled specialization changed the selected program identity"));
+    }
+    let mut edges = base.edges().to_vec();
+    edges.push(Edge { kind: EdgeKind::DerivedFrom, slot: 3, to: value_root });
+    let root = Node::new(NodeKind::Lowered, base.data().to_vec(), edges)?;
+    output.roots.remove(&RootKind::ComptimeDraft);
+    output.roots.insert(RootKind::Preparation, root.id()?);
+    drop(selected);
+    let snapshot = store.publish_with_lease(&output, [root], Some(grant)).await?;
+    Ok(PreparedRevision { snapshot, occurrence_context: draft.occurrence_context, prepared: OnceLock::from(Ok(typed)),
+        files_rederived: 0, files_reused: 0, changed_items_derived: 0, changed_items_reused: 0 })
 }
 
 pub(crate) fn compiler_diagnostic(diagnostic: wosy_compiler::Diagnostic) -> wosy_protocol::Diagnostic {
@@ -775,7 +822,7 @@ mod tests {
             projection: wosy_protocol::Projection::Check(wosy_protocol::CheckOptions { main_flow_only: false, dependencies: false }), base: None, revision,
             deltas: vec![structure.delta(package, "a.w".into(), None).unwrap()],
         }, &[("a.w", &structure)], package).await.unwrap();
-        let PreparationResponse::ComptimePending { source_snapshot, draft, planning } = result
+        let PreparationResponse::ComptimePending { source_snapshot, draft, planning, .. } = result
             else { panic!("unresolved comptime must retain its type observations without accepting Prepare"); };
         assert_ne!(source_snapshot, draft);
         assert_eq!(planning.types().len(), 1);
