@@ -83,18 +83,9 @@ impl Dependencies {
     }
 
     fn finite(&self) -> bool {
-        self.wraps.iter().all(|(origin, destination)| {
-            let mut seen = BTreeSet::new();
-            let mut work = vec![destination];
-            while let Some(current) = work.pop() {
-                if current == origin { return false; }
-                if seen.insert(current) {
-                    work.extend(self.edges.get(current).into_iter().flatten());
-                }
-            }
-            true
-        })
+        !super::specialization_graph::has_expanding_cycle(&self.edges, &self.wraps)
     }
+
 }
 
 pub(super) fn selected_contexts(

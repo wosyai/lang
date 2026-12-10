@@ -4299,6 +4299,7 @@ mod ownership_conflicts;
 mod ownership_descriptor_summary;
 #[cfg(test)]
 mod ownership_index;
+pub(crate) mod specialization_graph;
 #[cfg(test)]
 mod ownership_contexts;
 #[cfg(test)]

@@ -55,24 +55,13 @@ impl SpecializationDependencies {
         }
     }
 
-    // Identity/permutation cycles do not manufacture new type shapes.
-    // A constructor-growing edge is unbounded precisely when its formal
-    // can flow back to its starting slot through other template edges.
     fn validate_finite(&self) -> Result<(), String> {
-        for &(origin, destination) in &self.wrapping {
-            let mut seen = BTreeSet::new();
-            let mut pending = vec![destination];
-            while let Some(slot) = pending.pop() {
-                if slot == origin {
-                    return Err("generic call cycle requires infinitely many concrete types".into());
-                }
-                if seen.insert(slot) {
-                    if let Some(edges) = self.next.get(&slot) { pending.extend(edges); }
-                }
-            }
+        if crate::scalar::specialization_graph::has_expanding_cycle(&self.next, &self.wrapping) {
+            return Err("generic call cycle requires infinitely many concrete types".into());
         }
         Ok(())
     }
+
 }
 
 #[derive(Clone)]
