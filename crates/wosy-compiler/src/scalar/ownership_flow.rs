@@ -1131,6 +1131,8 @@ pub(super) struct BodyObservations {
     pub(super) environment_cells: Vec<super::ownership_closures::EnvironmentCell>,
     pub(super) moved_storage: Vec<MoveCandidate>,
     pub(super) unresolved_transfers: Vec<usize>,
+    pub(super) reachable_dynamic_reads: Vec<SemanticFlowPoint>,
+    pub(super) reachable_dynamic_writes: Vec<SemanticFlowPoint>,
     pub(super) moved_uses: Vec<PossibleMovedUse>,
     pub(super) returns: BTreeMap<usize, Vec<Loan>>,
     pub(super) resources: Vec<(ResourceObservation, Option<ResourceProvenance>)>,
@@ -1193,10 +1195,16 @@ pub(super) fn observe_body_anchored(
     ).collect();
     let grant_ports = call_ports(facts, &mut solver, grant_returns, reaching_grants);
     let call_ports = call_ports(facts, &mut solver, returns.clone(), reaching_loans);
-    let (moved_storage, unresolved_transfers) = move_candidates(facts);
+    let (mut moved_storage, mut unresolved_transfers) = move_candidates(facts);
+    moved_storage.retain(|row| solver.is_reachable(row.at));
+    unresolved_transfers.retain(|&index| solver.is_reachable(facts.transfers[index].commit));
+    let reachable_dynamic_reads = facts.dynamic_references.iter().map(|row| row.at)
+        .filter(|at| solver.is_reachable(facts.points[at])).collect();
+    let reachable_dynamic_writes = facts.dynamic_writes.iter().map(|row| row.at)
+        .filter(|at| solver.is_reachable(facts.points[at])).collect();
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     BodyObservations { call_ports, grant_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
-        captured_call_values, captured_publications, environment_cells, resource_continuations, moved_storage, unresolved_transfers, moved_uses, stats: solver.stats() }
+        captured_call_values, captured_publications, environment_cells, resource_continuations, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, stats: solver.stats() }
 }
 
 #[cfg(test)]

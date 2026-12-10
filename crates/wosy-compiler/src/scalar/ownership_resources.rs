@@ -774,10 +774,11 @@ pub(super) fn local_release_route(
         }
     }
 
-    if facts.dynamic_writes.iter().any(|write| match &write.place.root {
-        PlaceRoot::Storage(storage) => !bindings.get(storage).is_some_and(|index| !reached_holders.contains(index)),
-        _ => true,
-    }) {
+    if facts.dynamic_writes.iter().any(|write| observed.reachable_dynamic_writes.contains(&write.at)
+        && match &write.place.root {
+            PlaceRoot::Storage(storage) => !bindings.get(storage).is_some_and(|index| !reached_holders.contains(index)),
+            _ => true,
+        }) {
         return Err(PendingRoute::UnresolvedTransport);
     }
     let refers_to_route = |loan: super::ownership_origins::Loan| facts.sites.get(loan.0).is_some_and(|site| {

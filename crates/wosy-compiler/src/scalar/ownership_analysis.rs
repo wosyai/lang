@@ -99,8 +99,8 @@ fn proof_requests(
     rows.extend(observed.unresolved_transfers.iter().map(|&transport| ProofRequest::UnknownTransfer {
         at: local.point_anchors[local.transfers[transport].commit.0], transport,
     }));
-    rows.extend(local.dynamic_references.iter().map(|row| ProofRequest::IndexedRead(row.at)));
-    rows.extend(local.dynamic_writes.iter().map(|row| ProofRequest::IndexedWrite(row.at)));
+    rows.extend(observed.reachable_dynamic_reads.iter().copied().map(ProofRequest::IndexedRead));
+    rows.extend(observed.reachable_dynamic_writes.iter().copied().map(ProofRequest::IndexedWrite));
     rows.extend(regions.keys().copied().map(ProofRequest::RegionLifetime));
     rows.extend(observed.descriptors.iter().enumerate().filter(|(_, use_site)| {
         use super::ownership_closures::DescriptorDemand;

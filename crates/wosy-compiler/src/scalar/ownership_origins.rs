@@ -449,6 +449,10 @@ impl<'a> Origins<'a> {
         false
     }
 
+    pub(super) fn is_reachable(&self, point: Point) -> bool {
+        self.reachable[point.0]
+    }
+
     pub(super) fn stats(&self) -> PrecisionStats {
         self.stats
     }
