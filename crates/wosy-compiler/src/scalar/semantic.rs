@@ -295,6 +295,7 @@ pub struct SemanticOperand {
 #[derive(Debug, Default)]
 pub(super) struct SemanticOperandCache {
     rows: std::sync::OnceLock<BTreeMap<SemanticNode, Vec<SemanticOperand>>>,
+    qualified_array_context: std::sync::OnceLock<BTreeMap<usize, Option<usize>>>,
     qualified_array_allocators: std::sync::OnceLock<BTreeMap<usize, Option<usize>>>,
     qualified_array_fields: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
     authored_indexed_places: std::sync::OnceLock<BTreeMap<usize, Option<SemanticAuthoredIndexedPlace>>>,
@@ -359,6 +360,44 @@ fn qualified_array_fields(structure: &reference::OccurrenceStructure) -> &BTreeM
             }
         }
         index
+    })
+}
+
+/// Trace contextual storage only through the lanes that the selected
+/// block actually publishes, never through a condition or an earlier item.
+fn qualified_array_context<'a>(
+    structure: &'a reference::OccurrenceStructure, occurrences: &[reference::OccurrenceMetadata],
+) -> &'a BTreeMap<usize, Option<usize>> {
+    use SemanticOperandRole as Role;
+    use SemanticOperation as Op;
+    structure.semantic_operands.qualified_array_context.get_or_init(|| {
+        let mut context = BTreeMap::new();
+        let mut pending = qualified_array_fields(structure).keys().map(|value| (*value, *value)).collect::<Vec<_>>();
+        while let Some((producer, authored)) = pending.pop() {
+            if let Some(existing) = context.get_mut(&producer) {
+                if *existing != Some(authored) { *existing = None; }
+                continue;
+            }
+            context.insert(producer, Some(authored));
+            let Some(operation) = occurrences.get(producer) else { continue; };
+            let blocks = operand_row(structure, SemanticNode::Expression(producer));
+            for block in blocks {
+                let selected = match operation.operation {
+                    Op::SelectValue => matches!(block.role, Role::ThenBranch | Role::ElseBranch),
+                    Op::Block => block.role == Role::BlockBody,
+                    Op::Match => matches!(block.role, Role::MatchArm(_)),
+                    _ => false,
+                };
+                let SemanticNode::Block(ordinal) = block.child else { continue; };
+                if !selected { continue; }
+                let Some(region) = structure.blocks.get(ordinal) else { continue; };
+                let mut outputs = region.final_outputs();
+                if let Some(output) = outputs.next().filter(|output| output.output == 0) {
+                    if outputs.next().is_none() { pending.push((output.expression.0, authored)); }
+                }
+            }
+        }
+        context
     })
 }
 

@@ -51,6 +51,7 @@ pub enum SemanticQuery {
     AuthoredIndexedPlace { root: SemanticExecutionAddress, ordinal: usize },
     QualifiedArrayField { root: SemanticExecutionAddress, value: usize, type_arguments: Vec<SemanticType> },
     QualifiedArrayFieldValues(SemanticExecutionAddress),
+    QualifiedArrayContext { root: SemanticExecutionAddress, producer: usize },
 }
 
 impl SemanticQuery {
@@ -64,7 +65,7 @@ impl SemanticQuery {
             | Q::Operands { root, .. } | Q::Flow(root) | Q::Capture { root, .. }
             | Q::LocalClosureBinding { root, .. } | Q::AssignmentGroup { root, .. } | Q::ExpressionAssignment { root, .. }
             | Q::BindingInstall { root, .. } | Q::PublishedOutputs { root, .. } | Q::AnalysisContainer { root, .. }
-            | Q::QualifiedArrayField { root, .. } | Q::QualifiedArrayFieldValues(root) | Q::AuthoredIndexedPlace { root, .. } | Q::GeneratorMaterialization { root, .. } | Q::CheckedAccessSite { root, .. } | Q::CheckedAccessExpressionLeaves(root) => root,
+            | Q::QualifiedArrayField { root, .. } | Q::QualifiedArrayContext { root, .. } | Q::QualifiedArrayFieldValues(root) | Q::AuthoredIndexedPlace { root, .. } | Q::GeneratorMaterialization { root, .. } | Q::CheckedAccessSite { root, .. } | Q::CheckedAccessExpressionLeaves(root) => root,
             Q::OrdinaryBody(body) | Q::CallableTemplates(body) => return Some(&body.module),
             Q::ModuleMember { module, .. } | Q::ModuleInitialization(module) | Q::InitializationSteps(module)
             | Q::NamespaceTarget { module, .. } | Q::TargetLayout(module) | Q::TypeLayout { module, .. }
@@ -160,6 +161,7 @@ pub enum SemanticFact {
     AuthoredIndexedPlace(SemanticAuthoredIndexedPlace),
     QualifiedArrayField(SemanticQualifiedArrayField),
     QualifiedArrayFieldValues(Vec<usize>),
+    QualifiedArrayContext { authored_initializer: usize },
 }
 
 /// The exact ordinary source role that traverses an indexed place.
@@ -1054,6 +1056,16 @@ fn compare_query(
     let prepared = prepared.checked_access_policy().and_then(|policy|
         query.exact_module().and_then(|module| policy.companion_for(module))).unwrap_or(prepared);
     match query {
+        SemanticQuery::QualifiedArrayContext { root, producer } => execution(prepared, root).bind(|body| {
+            let (structure, occurrences) = body.structure();
+            if occurrences.get(*producer).is_none() { return SemanticLookup::Unavailable; }
+            match super::qualified_array_context(structure, occurrences).get(producer) {
+                Some(Some(authored_initializer)) =>
+                    SemanticLookup::Found(SemanticFact::QualifiedArrayContext { authored_initializer: *authored_initializer }),
+                Some(None) => SemanticLookup::Unavailable,
+                None => SemanticLookup::Absent,
+            }
+        }),
         SemanticQuery::QualifiedArrayFieldValues(root) => execution(prepared, root)
             .map(|body| SemanticFact::QualifiedArrayFieldValues(super::qualified_array_fields(body.structure().0)
                 .keys().copied().collect())),
