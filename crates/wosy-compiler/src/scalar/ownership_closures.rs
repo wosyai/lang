@@ -160,6 +160,29 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
         table.replace(facts.points[&row.point], destination, source);
     }
 
+    let mut join_successors = HashMap::<_, Vec<_>>::new();
+    for row in &facts.value_joins {
+        join_successors.entry((row.producer, row.projection)).or_default()
+            .push((row.occurrence, row.output));
+    }
+    let mut queue = std::collections::VecDeque::from_iter(known_values.iter().copied());
+    while let Some(from) = queue.pop_front() {
+        for &to in join_successors.get(&from).into_iter().flatten() {
+            if known_values.insert(to) { queue.push_back(to); }
+        }
+    }
+    let mut edge_values = HashMap::<_, BTreeMap<_, _>>::new();
+    for row in &facts.value_joins {
+        if !known_values.contains(&(row.occurrence, row.output)) {
+            continue;
+        }
+        let destination = table.value(row.occurrence, row.output);
+        let source = table.value(row.producer, row.projection);
+        if !known_values.contains(&(row.producer, row.projection)) {
+            table.unresolved.insert(source);
+        }
+        edge_values.entry(row.edge).or_default().insert(destination, source);
+    }
     let callable_bindings = facts.bindings.iter()
         .filter(|row| matches!(row.ty, SemanticType::Callable { .. }))
         .map(|row| &row.storage).collect::<HashSet<_>>();
@@ -228,17 +251,19 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
         incoming_loans: table.unknown_storages.into_iter().map(|origin|
             Issuance { origin, loan: unresolved }).collect(),
         uses: demands.iter().map(|(_, point, origin)| (*point, *origin)).collect(),
-        edges: facts.graph.edges.iter().map(|edge| {
+        edges: facts.graph.edges.iter().enumerate().map(|(index, edge)| {
             let local = table.local.get(&edge.from);
             let mut issues = local.into_iter().flatten().map(|issue|
                 Issuance { origin: issue.origin, loan: issue.loan }).collect::<Vec<_>>();
-            let assignments = table.points.get(&edge.from).into_iter().flat_map(|row| row.iter())
+            let mut assignments = table.points.get(&edge.from).into_iter().flat_map(|row| row.iter())
                 .map(|(&destination, &source)| {
                     if source.is_none() && !issues.iter().any(|row| row.origin == destination) {
                         issues.push(Issuance { origin: destination, loan: unresolved });
                     }
                     Assignment { destination, sources: source.into_iter().collect() }
-                }).collect();
+                }).collect::<Vec<_>>();
+            assignments.extend(edge_values.get(&index).into_iter().flatten().map(|(&destination, &source)|
+                Assignment { destination, sources: vec![source] }));
             Edge { from: edge.from, to: edge.to, assignments, issues }
         }).collect(),
     };

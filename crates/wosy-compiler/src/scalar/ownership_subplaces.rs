@@ -136,6 +136,64 @@ pub(super) struct SubplacePlan {
     pub(super) formal_inputs: Vec<ProjectedInput>,
 }
 
+/// A neutral prepared edge forwards one returned value into an enclosing
+/// expression. Both checked-reference and callable origin clients use
+/// the same actual predecessor and producer, including output projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ValueJoin {
+    pub(super) edge: usize,
+    pub(super) occurrence: usize,
+    pub(super) output: usize,
+    pub(super) producer: usize,
+    pub(super) projection: usize,
+}
+
+pub(super) fn collect_value_joins(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    accesses: &PreparedAccesses,
+    points: &[SemanticFlowPoint],
+) -> Result<Vec<ValueJoin>, LoweringError> {
+    let mut result = Vec::new();
+    let mut joins = HashMap::<_, Vec<_>>::new();
+    for (edge, step) in accesses.flow.edges.iter().enumerate() {
+        joins.entry((step.from, step.to)).or_default().push(edge);
+    }
+    for &point in points {
+        let SemanticFlowPoint::Execute(node @ SemanticNode::Expression(occurrence)) = point else { continue; };
+        let (tag, _, _) = ownership_prepare::operation(session, root, occurrence)?;
+        if !matches!(tag, SemanticOperation::SelectValue | SemanticOperation::Match | SemanticOperation::Block) {
+            continue;
+        }
+        let SemanticFact::Operands(operands) = ownership_prepare::read(session,
+            SemanticQuery::Operands { root: root.clone(), parent: node },
+        )? else { return Err(LoweringError::InvalidPoint); };
+        for operand in operands {
+            if !matches!(operand.role, SemanticOperandRole::ThenBranch | SemanticOperandRole::ElseBranch
+                | SemanticOperandRole::BlockBody | SemanticOperandRole::MatchArm(_))
+            {
+                continue;
+            }
+            let child @ SemanticNode::Block(block) = operand.child else { return Err(LoweringError::InvalidPoint); };
+            let Some(edges) = joins.get(&(SemanticFlowPoint::Leave(child), point)) else { continue; };
+            let SemanticFact::PublishedOutputs(outputs) = ownership_prepare::read(session,
+                SemanticQuery::PublishedOutputs { root: root.clone(), block },
+            )? else { return Err(LoweringError::InvalidPoint); };
+            for output in outputs {
+                let SemanticNode::Expression(producer) = output.producer else {
+                    return Err(LoweringError::InvalidPoint);
+                };
+                for &edge in edges {
+                    result.push(ValueJoin { edge, occurrence, output: output.position,
+                        producer, projection: output.projection });
+                }
+            }
+        }
+    }
+
+    Ok(result)
+}
+
 pub(super) fn plan(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
@@ -143,6 +201,7 @@ pub(super) fn plan(
     transports: &[TransferUse],
     context: &Context,
     points: &[SemanticFlowPoint],
+    joins: &[ValueJoin],
     coordinates: &HashMap<SemanticFlowPoint, Point>,
     external_demand: impl IntoIterator<Item = Path>,
 ) -> Result<SubplacePlan, LoweringError> {
@@ -214,41 +273,9 @@ pub(super) fn plan(
         }
     }
 
-    let mut joins = HashMap::<_, Vec<_>>::new();
-    for (edge, step) in accesses.flow.edges.iter().enumerate() {
-        joins.entry((step.from, step.to)).or_default().push(edge);
-    }
-    for &point in points {
-        let SemanticFlowPoint::Execute(node @ SemanticNode::Expression(occurrence)) = point else { continue; };
-        let (tag, _, _) = ownership_prepare::operation(session, root, occurrence)?;
-        if !matches!(tag, SemanticOperation::SelectValue | SemanticOperation::Match | SemanticOperation::Block) {
-            continue;
-        }
-        let SemanticFact::Operands(operands) = ownership_prepare::read(session,
-            SemanticQuery::Operands { root: root.clone(), parent: node },
-        )? else { return Err(LoweringError::InvalidPoint); };
-        for operand in operands {
-            if !matches!(operand.role, SemanticOperandRole::ThenBranch | SemanticOperandRole::ElseBranch
-                | SemanticOperandRole::BlockBody | SemanticOperandRole::MatchArm(_))
-            {
-                continue;
-            }
-            let child @ SemanticNode::Block(block) = operand.child else { return Err(LoweringError::InvalidPoint); };
-            let Some(edges) = joins.get(&(SemanticFlowPoint::Leave(child), point)) else { continue; };
-            let SemanticFact::PublishedOutputs(outputs) = ownership_prepare::read(session,
-                SemanticQuery::PublishedOutputs { root: root.clone(), block },
-            )? else { return Err(LoweringError::InvalidPoint); };
-            for output in outputs {
-                let SemanticNode::Expression(producer) = output.producer else {
-                    return Err(LoweringError::InvalidPoint);
-                };
-                for &edge in edges {
-                    observe(Rule { at: Timing::Edge(edge), target: Path::value(occurrence, output.position),
-                        source: Path::value(producer, output.projection),
-                    }, &mut rules);
-                }
-            }
-        }
+    for row in joins {
+        observe(Rule { at: Timing::Edge(row.edge), target: Path::value(row.occurrence, row.output),
+            source: Path::value(row.producer, row.projection) }, &mut rules);
     }
 
     let calls = accesses.calls.iter().enumerate().filter_map(|(index, call)| {

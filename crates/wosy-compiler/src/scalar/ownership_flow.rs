@@ -87,6 +87,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) bindings: Vec<BindingSite>,
     pub(super) qualified_fields: Vec<QualifiedFieldSite>,
     pub(super) value_sources: Vec<ValueTransport>,
+    pub(super) value_joins: Vec<super::ownership_subplaces::ValueJoin>,
     pub(super) transfers: Vec<TransferUse>,
     pub(super) closures: Vec<ClosureConnection>,
 }
@@ -482,8 +483,9 @@ pub(super) fn lower_origins_with_demand(
     }).collect::<Result<Vec<_>, _>>()?;
     let demand = projected_returns.iter().map(|(_, path)| path.clone())
         .chain(projected_arguments.iter().map(|(_, _, path)| path.clone()));
+    let value_joins = super::ownership_subplaces::collect_value_joins(session, root, &access, &ordered_points)?;
     let subplaces = super::ownership_subplaces::plan(session, root, &access, &transports, &context,
-        &ordered_points, &points, demand)?;
+        &ordered_points, &value_joins, &points, demand)?;
     for (timing, destination, source) in subplaces.transfers {
         use super::ownership_subplaces::Timing;
         let value = lower.origin(source);
@@ -732,7 +734,7 @@ pub(super) fn lower_origins_with_demand(
         root: root.clone(), context, graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
-        completion, terminal: points_at_terminal, bindings, qualified_fields, value_sources: access.value_sources, transfers: transports, closures,
+        completion, terminal: points_at_terminal, bindings, qualified_fields, value_sources: access.value_sources, value_joins, transfers: transports, closures,
     })
 }
 
