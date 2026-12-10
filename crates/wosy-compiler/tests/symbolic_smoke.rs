@@ -1839,6 +1839,14 @@ fn varying_division_partitions_the_original_zero_and_unit_quotient_corridors() {
                 else { quotient == 0 && remainder == left }
             } else { true }
         };
+        bool(i128) negative_three = fn(right) {
+            i128 left = -24;
+            if (right >= 7 && right <= 8) {
+                i128 quotient = core.div_trunc<i128>(left, right);
+                i128 remainder = core.rem<i128>(left, right);
+                quotient == -3 && (if (right == 8) { remainder == 0 } else { remainder == -3 })
+            } else { true }
+        };
         bool(i128) signed = fn(right) {
             i128 left = -20;
             if (right >= 20) {
@@ -1854,7 +1862,7 @@ fn varying_division_partitions_the_original_zero_and_unit_quotient_corridors() {
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    for name in ["unsigned", "signed"] {
+    for name in ["unsigned", "signed", "negative_three"] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("typed {name}"); };

@@ -397,6 +397,22 @@ impl PureOp {
                         return Some(PurePartition { values, arithmetic_violation: Vec::new() });
                     }
                 }
+                if right_fixed.is_none() {
+                    // An interval can certify one exact quotient even
+                    // when neither argument is fixed. The remainder must
+                    // still be computed from those same live operands.
+                    let quotient = fixed_varying_quotient(ty, path, left, right)?;
+                    if !remainder { return one(Value::Integer(Term::constant(quotient))); }
+                    if quotient == BigInt::ZERO { return one(left.clone()); }
+                    let (term, scale, bias) = match right {
+                        Value::ScaledInteger(rhs) => (rhs.term.clone(), &rhs.scale * &quotient, &rhs.bias * &quotient),
+                        _ => (as_difference(right)?, quotient, BigInt::ZERO),
+                    };
+                    let product = scaled_value(path, &ScaledInteger { term, scale, bias });
+                    let value = difference(path, left, &product).map(|diff| difference_value(path, &diff))
+                        .or_else(|| combine_scaled(path, left, &product, true).map(|rest| scaled_value(path, &rest)))?;
+                    return one(value);
+                }
                 let right = right_fixed?;
                 if right == BigInt::from(1) {
                     return one(if remainder { zero } else { left.clone() });
@@ -704,6 +720,26 @@ fn known_magnitude(path: &PathCondition, value: &Value) -> Option<Value> {
         Value::IntegerQuotient(value) => Value::IntegerQuotient(value.negated()),
         _ => difference_value(path, &as_difference(value)?.negate()),
     })
+}
+
+/// An enclosing magnitude interval can prove a *single* quotient
+/// without enumerating either operand or assuming correlation between them.
+fn fixed_varying_quotient(ty: &IntegerType, path: &PathCondition, left: &Value, right: &Value) -> Option<BigInt> {
+    let signs = |value: &Value| {
+        use super::IntegerBounds;
+        let IntegerBounds { low, high } = integer_bounds(path, value)?;
+        let (low, high) = (low?, high?);
+        if low >= BigInt::ZERO { Some((false, low, high)) }
+        else if high < BigInt::ZERO { Some((true, -high, -low)) }
+        else { None }
+    };
+    let (left_negative, left_low, left_high) = signs(left)?;
+    let (right_negative, right_low, right_high) = signs(right)?;
+    if right_low <= BigInt::ZERO { return None; }
+    let smallest = left_low / right_high;
+    if smallest != left_high / right_low { return None; }
+    let quotient = if left_negative != right_negative { -smallest } else { smallest };
+    (&quotient >= ty.low() && &quotient <= ty.high()).then_some(quotient)
 }
 
 /// A positive contiguous mask selects an actual bit run. Arithmetic floor
