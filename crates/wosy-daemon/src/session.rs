@@ -47,15 +47,15 @@ struct Pending {
     invocations: Vec<ExpectedInvocation>,
 }
 
-pub struct Session<'graph, P> {
-    store: &'graph GraphStore,
+pub struct Session<P> {
+    store: std::sync::Arc<GraphStore>,
     producers: P,
     principal: Retainer,
     pending: Option<Pending>,
 }
 
-impl<'graph, P: CompilerProducers> Session<'graph, P> {
-    pub fn new(store: &'graph GraphStore, principal: Retainer, producers: P) -> Self {
+impl<P: CompilerProducers> Session<P> {
+    pub fn new(store: std::sync::Arc<GraphStore>, principal: Retainer, producers: P) -> Self {
         Self { store, principal, producers, pending: None }
     }
 
@@ -107,7 +107,7 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                 let inputs = self.producers.resolve(&request)?;
                 let source_lease = wire_lease(scope.source);
                 let prepared_lease = wire_lease(scope.prepared);
-                match prepare_revision(self.store, scope, request, inputs).await {
+                match prepare_revision(&self.store, scope, request, inputs).await {
                     Ok(PreparationResponse::ReconcileBase) => Ok(Response::MissingBase),
                     Ok(PreparationResponse::Rejected { source_snapshot, diagnostics }) => {
                         Ok(Response::PreparationRejected { source_snapshot: source_snapshot.wire(), lease: source_lease, diagnostics })
@@ -141,11 +141,11 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                 let root_id = root.id()?;
                 nodes.push(root);
                 let ready = admit_projection(
-                    self.store, prepared_snapshot.clone(), scope.derive_inputs, projection,
+                    &self.store, prepared_snapshot.clone(), scope.derive_inputs, projection,
                     self.producers.projection_version(projection), root_id, nodes,
                 ).await?;
                 let result = self.producers.derive(
-                    self.store, scope.result, pending.prepared, &ready,
+                    &self.store, scope.result, pending.prepared, &ready,
                 ).await?;
                 let Some((_, authorized)) = self.store.read_authorized(
                     result.root.wire(), self.principal, scope.now_unix_millis,

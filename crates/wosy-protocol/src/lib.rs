@@ -153,6 +153,7 @@ pub enum Response {
     },
     MissingBase,
     MissingPreparation,
+    Busy,
     Retained,
     Pins(Vec<(String, Identity)>),
     Failed { message: String },

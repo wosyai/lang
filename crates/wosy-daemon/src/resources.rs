@@ -65,6 +65,10 @@ impl StoragePool {
         Ok(Self { workers, host, limits, admitted: Arc::new(Mutex::new(Admitted::default())) })
     }
 
+    pub fn can_fit(&self, working_bytes: usize) -> bool {
+        working_bytes <= self.limits.working_bytes.get()
+    }
+
     pub fn admitted(&self) -> Result<Admitted, Error> {
         self.admitted.lock().map(|row| *row)
             .map_err(|_| Error::Invalid("storage admission lock poisoned"))

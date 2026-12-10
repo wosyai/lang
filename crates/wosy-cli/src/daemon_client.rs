@@ -36,6 +36,9 @@ impl DaemonClient {
         if response.request != id {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "response does not match request"));
         }
+        if matches!(response.body, Response::Busy) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "incremental daemon storage workers are occupied"));
+        }
         Ok(response.body)
     }
 }
