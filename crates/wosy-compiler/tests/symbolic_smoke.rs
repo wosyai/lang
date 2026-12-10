@@ -6838,7 +6838,7 @@ fn a_missing_compile_parameter_observes_its_default_in_the_actual_lexical_frame(
     let parsed = parse_source(source.clone(), r#"%%start
         std = namespace std "bootstrap.w";
         u8 offset = 9;
-        u8 chosen = core.comp_param("calculation", core.add_wrapping<u8>(offset, core.comp_param("increment", 10)));
+        u8 chosen = core.comp_param("calculation", core.add_wrapping<u8>(offset, core.comp_param("increment", core.add_wrapping<u8>(offset, 1))));
         core.declare_artifact(if (chosen == 19) { "Calculated" } else { "Configured" });
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);

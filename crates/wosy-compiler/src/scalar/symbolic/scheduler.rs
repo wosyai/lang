@@ -34,6 +34,11 @@ impl<W> CallScheduler<W> {
         self.queue.pop_front()
     }
 
+    /// Resume a suspended transfer whose current flight was never retired.
+    pub(super) fn resume_retained(&mut self, successor: W) {
+        self.queue.push_front(successor);
+    }
+
     fn retain(&mut self, id: Option<&ActivationId>) {
         if let Some(id) = id {
             self.calls.get_mut(id).expect("live activation").flights += 1;
@@ -109,6 +114,25 @@ impl<W> CallScheduler<W> {
 mod tests {
     use super::*;
     use crate::symbolic::EvaluationIds;
+
+    #[test]
+    fn an_auxiliary_evaluation_resumes_the_same_counted_flight() {
+        let mut ids = EvaluationIds::default();
+        let child = ids.activation();
+        let mut scheduler = CallScheduler::new("entry");
+        assert_eq!(scheduler.next(), Some("entry"));
+        scheduler.start(child.clone(), None, 7, "suspend for a default");
+        assert_eq!(scheduler.next(), Some("suspend for a default"));
+        assert_eq!(scheduler.next(), None);
+        // No new counted flight and no completion during suspension.
+        scheduler.resume_retained("resume original expression");
+        assert_eq!(scheduler.next(), Some("resume original expression"));
+        scheduler.returned(&child, 3, "actual continuation");
+        let settled = scheduler.finish(Some(child.clone()), false, 0).unwrap();
+        assert_eq!(settled.completion.activation, child);
+        assert_eq!(settled.completion.return_rows, [3]);
+        assert_eq!(settled.parked, [(3, "actual continuation")]);
+    }
 
     #[test]
     fn an_early_return_does_not_resume_the_caller_before_other_states_close() {

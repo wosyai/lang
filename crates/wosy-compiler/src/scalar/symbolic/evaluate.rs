@@ -1240,11 +1240,34 @@ impl Frame {
     }
 }
 
-struct EvaluationSlice {
-    frame: Frame,
-    start: Point,
-    finish: Point,
+/// A compile-time expression is an isolated scheduler island, not a
+/// synthetic invocation. The caller's original flight remains retained
+/// while the island accounts for all its returning and open paths.
+struct DefaultIsland {
+    caller: (Point, Arrival),
+    site: RuntimeResolvedParameterSite,
 }
+
+struct RuntimeResolvedParameterSite {
+    root: Root,
+    occurrence: usize,
+    type_arguments: Vec<SemanticType>,
+    location: wosy_syntax::SourceSpan,
+    name: String,
+    expected: SemanticType,
+}
+
+struct ExecutionIsland {
+    work: CallScheduler<(Point, Arrival)>,
+    result: ExecutionPartition,
+    demand_authority: Arc<()>,
+    immutable_entry: Option<Memory<Value>>,
+    slice_finish: Option<Point>,
+    parent: Option<DefaultIsland>,
+    narrowed_through: HashSet<ContractScope>,
+    narrowed_away: Vec<(ContractScope, Point, Arrival)>,
+}
+
 
 #[derive(Clone)]
 struct Arrival {
@@ -1259,6 +1282,7 @@ struct Arrival {
     layout_scope: Option<GeneratedSymbol>,
     snapshot_verified: Option<Memory<Value>>,
     trace: PathTrace,
+    failed_default: Option<Point>,
 }
 
 /// A new local arbitrary cell is a new choice on every activation, even
@@ -1429,6 +1453,77 @@ pub struct ExecutionPartition {
     /// Never converted to success or a fabricated witness.
     pub pending: Vec<PendingExecution>,
     prepared: Arc<()>,
+}
+
+impl ExecutionIsland {
+    fn new(
+        first: Arrival, entry: Point, purpose: EvalPurpose, root_call: Option<RootCall>,
+        selected_target_requirement: Option<usize>, demand_authority: Arc<()>,
+        immutable_entry: Option<Memory<Value>>, slice_finish: Option<Point>,
+        parent: Option<DefaultIsland>, prepared: Arc<()>,
+    ) -> Self {
+        let result = ExecutionPartition {
+            entry_root: first.frames.last().expect("island frame").graph.root().clone(),
+            root_call,
+            returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), observations_by_activation: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), completions_by_observation: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
+            resolved_parameter_defaults: BTreeMap::new(),
+            declared_artifacts: BTreeMap::new(),
+            narrow_discards: Vec::new(), deferred_cycles: Vec::new(), conditional_returns: Vec::new(),
+            observation_effects: Vec::new(),
+            purpose, selected_target_requirement,
+            terminal_paths: Vec::new(), pending: Vec::new(),
+            prepared,
+        };
+        Self {
+            work: CallScheduler::new((entry, first)), result, demand_authority,
+            immutable_entry, slice_finish, parent,
+            narrowed_through: HashSet::new(), narrowed_away: Vec::new(),
+        }
+    }
+
+    fn parameter_default(
+        caller: Arrival, point: Point, start: Point, finish: Point, site: RuntimeResolvedParameterSite,
+        prepared: Arc<()>,
+    ) -> Self {
+        let mut frame = caller.frames.last().expect("compile parameter lexical frame").clone();
+        frame.returns_to = None;
+        frame.contracts.clear();
+        let authority = Arc::clone(&frame.demand_authority);
+        let entry = caller.memory.clone();
+        let first = Arrival {
+            path: caller.path.clone(), frames: vec![frame], memory: entry.clone(),
+            modules: caller.modules.clone(), initial_arrays: caller.initial_arrays.clone(),
+            initialized: caller.initialized.clone(), evidence: Arc::clone(&caller.evidence),
+            operand_receipts: Arc::clone(&caller.operand_receipts), layout_scope: caller.layout_scope.clone(),
+            snapshot_verified: Some(entry.clone()), trace: caller.trace.clone(), failed_default: None,
+        };
+        let parent = DefaultIsland { caller: (point, caller), site };
+        Self::new(first, start, EvalPurpose::StaticParameter, None, None, authority,
+            Some(entry), Some(finish), Some(parent), prepared)
+    }
+
+    fn resume_default(&mut self, default: DefaultIsland, outcome: Option<CompileParameterValue>) {
+        let DefaultIsland { caller: (point, mut state), site } = default;
+        let decision = outcome.and_then(|outcome|
+            compile_parameter_value(&site.expected, outcome.clone()).map(|value| (outcome, value)));
+        let next = if let Some((outcome, value)) = decision {
+            let RuntimeResolvedParameterSite { root, occurrence, type_arguments, location, name, expected } = site;
+            let key = (root.clone(), occurrence, type_arguments.clone());
+            let observed = RuntimeResolvedParameterDefault {
+                root, occurrence, type_arguments, location, name, expected, outcome,
+            };
+            self.result.resolved_parameter_defaults.entry(key).and_modify(|previous| {
+                if previous.as_ref().is_some_and(|before| before != &observed) { *previous = None; }
+            }).or_insert(Some(observed));
+            let node = Node::Expression(occurrence);
+            state.frames.last_mut().expect("resuming compiled parameter").values.insert(node, vec![value]);
+            Point::Leave(node)
+        } else {
+            state.failed_default = Some(point);
+            point
+        };
+        self.work.resume_retained((next, state));
+    }
 }
 
 impl ExecutionPartition {
@@ -1657,7 +1752,7 @@ impl PreparedExecution<'_> {
         trace.push(TraceStep::TargetEntry { startup: module.clone(), target: target.clone() });
         self.evaluate_core_from_trace(EvalPurpose::Check, &root, returned.path.clone(), Arc::from([]),
             ids, returned.memory.clone(), returned.observations.clone(), resolver,
-            Some(target), None, Arc::from([]), None, trace, None, None)
+            Some(target), None, Arc::from([]), None, trace, None)
     }
 
     /// Continue only from an actual returning row of the selected target
@@ -1708,7 +1803,7 @@ impl PreparedExecution<'_> {
         trace.push(TraceStep::TargetCompletion { producer: producer.entry_root.clone(), policy: target.clone() });
         self.evaluate_core_from_trace(EvalPurpose::Check, &root, returned.path.clone(),
             ready_inputs(&arguments), ids, returned.memory.clone(), returned.observations.clone(), resolver,
-            Some(target), None, Arc::from([]), None, trace, Some(policy.require_ordinal), None)
+            Some(target), None, Arc::from([]), None, trace, Some(policy.require_ordinal))
     }
 
     /// Start an unused ordinary callable with typed arbitrary inputs. Types
@@ -2282,32 +2377,20 @@ impl PreparedExecution<'_> {
         runtime_probe: Option<RuntimeProbe<'_>>,
     ) -> SemanticLookup<ExecutionPartition> {
         self.evaluate_core_from_trace(purpose, root, path, arguments, ids, memory, observations,
-            resolver, explicit_instance, binding_entry, root_captures, runtime_probe, PathTrace::default(), None, None)
+            resolver, explicit_instance, binding_entry, root_captures, runtime_probe, PathTrace::default(), None)
     }
 
-    fn resolve_compiled_parameter_default(
-        &mut self, root: &Root, default: usize, expected: &SemanticType, path: &PathCondition,
-        memory: &Memory<Value>, observations: PlaceObservations, frame: Frame,
-        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    fn compile_parameter_default_result(
+        &mut self, value: &ExecutionPartition, expected: &SemanticType,
     ) -> Option<CompileParameterValue> {
-        let node = Node::Expression(default);
-        let start = Point::Enter(node);
-        let finish = Point::Leave(node);
-        if frame.graph.root() != root || frame.graph.successors(start).is_empty() { return None; }
-        let slice = EvaluationSlice { frame, start, finish };
-        let SemanticLookup::Found(value) = self.evaluate_core_from_trace(
-            EvalPurpose::StaticParameter, root, path.clone(), Arc::from([]), ids,
-            memory.clone(), observations, &mut StaticParameterInputs(resolver), None, None,
-            Arc::from([]), None, PathTrace::default(), None, Some(slice),
-        ) else { return None; };
         if !value.pending.is_empty() || !value.terminal_paths.is_empty()
             || !value.observation_effects.is_empty() || !value.parameter_diagnostics.is_empty()
         { return None; }
         let mut constant = None;
-        for returned in value.returns {
-            let [output]: [Value; 1] = returned.outputs.try_into().ok()?;
+        for returned in &value.returns {
+            let [output] = returned.outputs.as_slice() else { return None; };
             let [typed]: [super::ConcreteCompileValue; 1] = self.concrete_compile_tuple(&returned.path,
-                [(expected.clone(), output)])?.try_into().ok()?;
+                [(expected.clone(), output.clone())])?.try_into().ok()?;
             let output = CompileParameterValue::from_compile_observation(typed)?;
             if constant.as_ref().is_some_and(|previous| previous != &output) { return None; }
             constant = Some(output);
@@ -2325,7 +2408,6 @@ impl PreparedExecution<'_> {
         mut runtime_probe: Option<RuntimeProbe<'_>>,
         trace: PathTrace,
         selected_target_requirement: Option<usize>,
-        slice: Option<EvaluationSlice>,
     ) -> SemanticLookup<ExecutionPartition> {
         if purpose == EvalPurpose::RuntimeObservation && self.is_check_policy_scope() {
             return SemanticLookup::Unavailable;
@@ -2336,7 +2418,7 @@ impl PreparedExecution<'_> {
             SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
             SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
         };
-        let select_root = if slice.is_some() { None } else { match (root, binding_entry) {
+        let select_root = match (root, binding_entry) {
             (_, Some((target, symbol))) if target.root() == *root =>
                 Some((target, Some(SemanticInvocationTarget::Symbol(symbol)))),
             (_, Some(_)) => return SemanticLookup::Unavailable,
@@ -2351,7 +2433,7 @@ impl PreparedExecution<'_> {
             (Root::Callable(template), None) => explicit_instance.cloned().or_else(|| template.instance(vec![]))
                 .map(|instance| (ActivationTarget::from(instance), None)),
             (_, None) => None,
-        } };
+        };
         let mut observations = observations;
         if purpose == EvalPurpose::ParametricRoot {
             observations.layout_scope = Some(ids.next());
@@ -2363,44 +2445,26 @@ impl PreparedExecution<'_> {
                 selector,
                 observations: observations.clone(),
             });
-        let (root_frame, entry_point, slice_finish) = match slice {
-            Some(mut slice) => {
-                if !Arc::ptr_eq(&graph, &slice.frame.graph) { return SemanticLookup::Unavailable; }
-                slice.frame.returns_to = None;
-                slice.frame.contracts.clear();
-                (slice.frame, slice.start, Some(slice.finish))
-            }
-            None => {
-                let mut frame = Frame::new(Arc::clone(&graph), arguments, None, Arc::new(()));
-                frame.instance = root_call.as_ref().map(|call| call.activation.target.clone());
-                frame.attach_captures(root_captures);
-                (frame, graph.entry(), None)
-            }
-        };
+        let mut root_frame = Frame::new(Arc::clone(&graph), arguments, None, Arc::new(()));
+        root_frame.instance = root_call.as_ref().map(|call| call.activation.target.clone());
+        root_frame.attach_captures(root_captures);
+        let entry_point = graph.entry();
         let demand_authority = Arc::clone(&root_frame.demand_authority);
         let mut initialized = observations.initialized;
         if let Root::ModuleInitialization(module) = root {
             if !initialized.contains(module) { Arc::make_mut(&mut initialized).insert(module.clone()); }
         }
         let immutable_entry = (purpose.observes_snapshot()).then(|| memory.clone());
-        let mut work = CallScheduler::new((entry_point, Arrival {
+        let first = Arrival {
             path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays,
             initialized, evidence: observations.evidence, operand_receipts: observations.operand_receipts,
             layout_scope: observations.layout_scope, snapshot_verified: immutable_entry.clone(),
-            trace,
-        }));
-        let mut result = ExecutionPartition {
-            entry_root: root.clone(),
-            root_call,
-            returns: Vec::new(), calls: Vec::new(), observed_children: HashMap::new(), observations_by_activation: HashMap::new(), represented_generators: BTreeSet::new(), call_returns: Vec::new(), call_completions: Vec::new(), completions_by_observation: Vec::new(), contract_failures: Vec::new(), parameter_diagnostics: Vec::new(),
-            resolved_parameter_defaults: BTreeMap::new(),
-            declared_artifacts: BTreeMap::new(),
-            narrow_discards: Vec::new(), deferred_cycles: Vec::new(), conditional_returns: Vec::new(),
-            observation_effects: Vec::new(),
-            purpose, selected_target_requirement,
-            terminal_paths: Vec::new(), pending: Vec::new(),
-            prepared: self.prepared.live_snapshot_token().clone(),
+            trace, failed_default: None,
         };
+        let mut island = ExecutionIsland::new(first, entry_point, purpose, root_call,
+            selected_target_requirement, demand_authority, immutable_entry, None, None,
+            self.prepared.live_snapshot_token().clone());
+        let mut suspended = Vec::<ExecutionIsland>::new();
         let mut checked_cycle_purity = HashMap::<SemanticTemplateId, bool>::new();
         // Only a static recipe is memoized within this live execution.
         // Its semantic reads use this run's ledger; permission from the
@@ -2410,48 +2474,73 @@ impl PreparedExecution<'_> {
         let mut repeated_parametric_groups =
             HashMap::<(SemanticTemplateId, Vec<SemanticType>), Option<Vec<SemanticTemplateId>>>::new();
         let mut exact_cycles = HashMap::<SemanticTemplateId, Option<ExactCycleCertificate>>::new();
-        let mut narrowed_through = HashSet::<ContractScope>::new();
-        let mut narrowed_away = Vec::<(ContractScope, Point, Arrival)>::new();
-        loop {
+        'islands: loop {
+            let ExecutionIsland { work, result, demand_authority, immutable_entry,
+                slice_finish, parent, narrowed_through, narrowed_away } = &mut island;
+            let purpose = result.purpose;
+            let mut static_resolver;
+            let resolver: &mut dyn RegionInputs = if purpose == EvalPurpose::StaticParameter {
+                static_resolver = StaticParameterInputs(resolver);
+                &mut static_resolver
+            } else {
+                resolver
+            };
             let Some((point, mut state)) = work.next() else {
                 // An empty gate is reportable once every arrival of
                 // this activation is accounted for. Pending states on a
                 // different, proven-disjoint corridor do not suppress it.
-                if narrowed_away.is_empty() { break; }
-                let mut scheduled = false;
-                let mut blocked = Vec::new();
-                let complete = result.pending.is_empty();
-                // All pending corridors of this root traverse the same
-                // immutable CFG. Compute the reachable gates once, rather
-                // than walking it once per possible diagnostic.
-                let reachable = (!complete).then(|| self.reachable_pending_gates(&result)).flatten();
-                for (scope, point, mut candidate) in narrowed_away.drain(..) {
-                    if narrowed_through.contains(&scope) { continue; }
-                    if !complete && !reachable.as_ref().is_some_and(|reachable| reachable.excludes(&scope)) {
-                        blocked.push((scope, point, candidate));
-                        continue;
+                if !narrowed_away.is_empty() {
+                    let mut scheduled = false;
+                    let mut blocked = Vec::new();
+                    let complete = result.pending.is_empty();
+                    // All pending corridors of this root traverse the same
+                    // immutable CFG. Compute the reachable gates once, rather
+                    // than walking it once per possible diagnostic.
+                    let reachable = (!complete).then(|| self.reachable_pending_gates(result)).flatten();
+                    for (scope, point, mut candidate) in narrowed_away.drain(..) {
+                        if narrowed_through.contains(&scope) { continue; }
+                        if !complete && !reachable.as_ref().is_some_and(|reachable| reachable.excludes(&scope)) {
+                            blocked.push((scope, point, candidate));
+                            continue;
+                        }
+                        let mut frame = candidate.frames.pop().expect("narrow output frame");
+                        frame.returns_to = None;
+                        candidate.frames = vec![frame];
+                        work.schedule((point, candidate), None);
+                        scheduled = true;
                     }
-                    let mut frame = candidate.frames.pop().expect("narrow output frame");
-                    frame.returns_to = None;
-                    candidate.frames = vec![frame];
-                    work.schedule((point, candidate), None);
-                    scheduled = true;
+                    *narrowed_away = blocked;
+                    if scheduled { continue; }
                 }
-                narrowed_away = blocked;
-                if scheduled { continue; }
-                break;
+                let Some(default) = parent.take() else { break 'islands; };
+                let mut caller = suspended.pop().expect("a default has a retained caller island");
+                let outcome = self.compile_parameter_default_result(result, &default.site.expected);
+                for diagnostic in result.parameter_diagnostics.drain(..) {
+                    if !caller.result.parameter_diagnostics.contains(&diagnostic) {
+                        caller.result.parameter_diagnostics.push(diagnostic);
+                    }
+                }
+                caller.resume_default(default, outcome);
+                island = caller;
+                continue 'islands;
             };
             let current_activation = active_activation(&state).cloned();
             let before = (result.pending.len(), result.terminal_paths.len());
             let mut immediate = None;
+            let mut default_request = None;
             // A terminating branch of an erased argument is not a
             // terminating runtime path. This applies transitively to
             // helpers evaluated for its condition or authored output.
             let in_analysis_argument = matches!(point, Point::Execute(Node::Expression(_)))
                 && state.frames.iter().any(|frame| !frame.contracts.is_empty());
             'step: {
+                if state.failed_default.take() == Some(point) {
+                    let root = state.frames.last().expect("deferred parameter caller").graph.root().clone();
+                    result.pending.push(PendingExecution { root, trace: state.trace, point, path: state.path });
+                    break 'step;
+                }
                 let frame = state.frames.last_mut().expect("live execution frame");
-                if let (Some(entry), Some(verified)) = (&immutable_entry, &mut state.snapshot_verified) {
+                if let (Some(entry), Some(verified)) = (immutable_entry.as_ref(), &mut state.snapshot_verified) {
                     // Cells used for private lexical bindings may be created
                     // and updated. Existing entry cells may be observed but
                     // never changed by this proof observation, even if a
@@ -2472,7 +2561,7 @@ impl PreparedExecution<'_> {
                     *verified = state.memory.clone();
                 }
                 if frame.returns_to.is_none() {
-                    match runtime_probe.as_mut() {
+                    match runtime_probe.as_mut().filter(|_| purpose != EvalPurpose::StaticParameter) {
                         Some(RuntimeProbe::Index(request, result)) =>
                             observe_runtime_indices(frame, &state.path, point, request, result),
                         Some(RuntimeProbe::SingletonIndex { at, captured, observed }) => {
@@ -2589,7 +2678,7 @@ impl PreparedExecution<'_> {
                             result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                             break 'step;
                         };
-                        result.start_implicit(&mut work, state, current_activation.as_ref(), ids, ImplicitCall {
+                        result.start_implicit(work, state, current_activation.as_ref(), ids, ImplicitCall {
                             site: ObservedCallSite::Compound { site, lane, destination },
                             graph: callee_graph, callee: SelectedCallee::Nominal(target.clone()),
                             selector: SemanticInvocationTarget::Instance(target), arguments: args, resume_at: None,
@@ -2779,7 +2868,7 @@ impl PreparedExecution<'_> {
                                 if let Some((callee, graph)) = &callee {
                                     let mut next = state.clone();
                                     next.path = path;
-                                    result.start_implicit(&mut work, next, current_activation.as_ref(), ids, ImplicitCall {
+                                    result.start_implicit(work, next, current_activation.as_ref(), ids, ImplicitCall {
                                         site: ObservedCallSite::Allocation { block, item, allocator_operand: operand },
                                         graph: Arc::clone(graph), callee: callee.clone(),
                                         selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
@@ -2931,7 +3020,7 @@ impl PreparedExecution<'_> {
                         };
                         let start = scope.entry();
                         state.trace.push(TraceStep::Dispatch { from: module.clone(), item, into: target });
-                        state.frames.push(Frame::new(scope, Arc::from([]), Some(Resume::Initialization { resume: edge.to }), Arc::clone(&demand_authority)));
+                        state.frames.push(Frame::new(scope, Arc::from([]), Some(Resume::Initialization { resume: edge.to }), Arc::clone(demand_authority)));
                         work.schedule((start, state), current_activation.as_ref());
                     } else {
                         work.schedule((edge.to, state), current_activation.as_ref());
@@ -3067,7 +3156,7 @@ impl PreparedExecution<'_> {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
-                                result.start_implicit(&mut work, state, current_activation.as_ref(), ids, ImplicitCall {
+                                result.start_implicit(work, state, current_activation.as_ref(), ids, ImplicitCall {
                                     site: ObservedCallSite::Allocation { block, item, allocator_operand: operand },
                                     graph: callee_graph, callee, selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
                                     arguments: vec![Value::Integer(size), align], resume_at: None,
@@ -3126,7 +3215,7 @@ impl PreparedExecution<'_> {
                         narrowed_through.insert(scope.clone());
                     }
                     let reached_target_requirement = kind == Contract::Require
-                        && selected_target_requirement == Some(occurrence)
+                        && result.selected_target_requirement == Some(occurrence)
                         && state.frames.len() == 1 && root == &result.entry_root;
                     for path in survivors {
                         let mut next = state.clone();
@@ -3244,29 +3333,17 @@ impl PreparedExecution<'_> {
                                 let value = match selected {
                                     SelectedCompileParameter::Constant(value) => value,
                                     SelectedCompileParameter::EvaluateDefault { occurrence: default }
-                                        if purpose == EvalPurpose::RuntimeObservation =>
+                                        if matches!(purpose, EvalPurpose::RuntimeObservation | EvalPurpose::StaticParameter) =>
                                     {
-                                        let lexical = frame.clone();
-                                        let type_arguments = substitutions.to_vec();
-                                        let observations = PlaceObservations {
-                                            initial_arrays: state.initial_arrays.clone(), modules: state.modules.clone(),
-                                            initialized: state.initialized.clone(), evidence: Arc::clone(&state.evidence),
-                                            operand_receipts: Arc::clone(&state.operand_receipts), layout_scope: state.layout_scope.clone(),
-                                        };
-                                        let value = self.resolve_compiled_parameter_default(root, default, &prepared.expected,
-                                            &state.path, &state.memory, observations, lexical, ids, resolver)?;
-                                        let key = (root.clone(), occurrence, type_arguments.clone());
-                                        let observed = RuntimeResolvedParameterDefault {
-                                            root: root.clone(), occurrence, type_arguments,
+                                        let node = Node::Expression(default);
+                                        let start = Point::Enter(node);
+                                        if frame.graph.successors(start).is_empty() { return None; }
+                                        default_request = Some((start, Point::Leave(node), RuntimeResolvedParameterSite {
+                                            root: root.clone(), occurrence, type_arguments: substitutions.to_vec(),
                                             location: prepared.location.clone(), name: prepared.name.clone(),
-                                            expected: prepared.expected.clone(), outcome: value.clone(),
-                                        };
-                                        result.resolved_parameter_defaults.entry(key).and_modify(|previous| {
-                                            if previous.as_ref().is_some_and(|before| before != &observed) {
-                                                *previous = None;
-                                            }
-                                        }).or_insert(Some(observed));
-                                        value
+                                            expected: prepared.expected.clone(),
+                                        }));
+                                        return None;
                                     }
                                     SelectedCompileParameter::EvaluateDefault { .. }
                                         if matches!(purpose, EvalPurpose::Check | EvalPurpose::ParametricRoot
@@ -3286,6 +3363,12 @@ impl PreparedExecution<'_> {
                                 };
                                 compile_parameter_value(&prepared.expected, value)
                             })();
+                            if let Some((start, finish, site)) = default_request.take() {
+                                let child = ExecutionIsland::parameter_default(state, point, start, finish, site,
+                                    self.prepared.live_snapshot_token().clone());
+                                suspended.push(std::mem::replace(&mut island, child));
+                                continue 'islands;
+                            }
                             if let Some(value) = resolved {
                                 let node = Node::Expression(occurrence);
                                 state.frames.last_mut().expect("compiled parameter caller").values.insert(node, vec![value]);
@@ -4003,7 +4086,7 @@ impl PreparedExecution<'_> {
                             observations: PlaceObservations::capture(&state),
                         });
                         let mut child = Frame::new(callee_graph, ready_inputs(&args),
-                            Some(Resume::Call { occurrence: ordinal, activation: selected.clone() }), Arc::clone(&demand_authority));
+                            Some(Resume::Call { occurrence: ordinal, activation: selected.clone() }), Arc::clone(demand_authority));
                         child.instance = Some(selected_target);
                         if let SelectedCallee::Lexical(closure) = callee {
                             child.attach_captures(Arc::clone(&closure.captures));
@@ -4333,6 +4416,7 @@ impl PreparedExecution<'_> {
                 settled = work.finish(group.parent, open, terminating);
             }
         }
+        let result = island.result;
         if matches!(purpose, EvalPurpose::Check | EvalPurpose::ParametricRoot) {
             if let Some(root) = &result.root_call {
                 resolver.root_completed(self, &result, root, ids);
