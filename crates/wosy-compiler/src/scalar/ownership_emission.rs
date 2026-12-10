@@ -6,25 +6,15 @@ use super::ownership_analysis::{self, AnchoredFieldRelease, AnchoredRelease, Bod
 use super::ownership_flow::LocalOriginFacts;
 use super::ownership_resources::{FieldPlacement, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
-use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget};
+use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowPoint, SemanticInvocationTarget};
 use std::collections::{BTreeSet, HashMap};
-
-pub(super) struct EmissionEdgeIndex(
-    HashMap<(SemanticFlowPoint, SemanticFlowPoint), Vec<(SemanticFlowGuard, usize)>>,
-);
 
 impl LocalOriginFacts {
     fn find_emission_edge(&self, edge: SemanticFlowEdge) -> Result<usize, OpenReleaseSchedule> {
-        let index = self.emission_index.get_or_init(|| {
-            let mut by_endpoints = HashMap::<_, Vec<_>>::new();
-            for (index, row) in self.graph.edges.iter().enumerate() {
-                by_endpoints.entry((self.point_anchors[row.from.0], self.point_anchors[row.to.0]))
-                    .or_default().push((self.edge_guards[index], index));
-            }
-            EmissionEdgeIndex(by_endpoints)
-        });
-        let mut matches = index.0.get(&(edge.from, edge.to)).into_iter().flatten().filter_map(|&(guard, index)|
-            (guard == edge.guard && !self.graph.impossible.contains(&index)).then_some(index));
+        let from = *self.points.get(&edge.from).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let to = *self.points.get(&edge.to).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let mut matches = self.topology().outgoing(from).iter().copied()
+            .filter(|&index| self.graph.edges[index].to == to && self.edge_guards[index] == edge.guard);
         let index = matches.next().ok_or(OpenReleaseSchedule::MissingAnchor)?;
         if matches.next().is_some() { return Err(OpenReleaseSchedule::NoBranchPartition); }
         Ok(index)

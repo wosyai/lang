@@ -95,6 +95,13 @@ pub(super) struct Topology {
     destinations: Vec<Point>,
 }
 
+impl LocalOriginFacts {
+    /// Shared after edge evidence has finished refining this body.
+    pub(super) fn topology(&self) -> &Topology {
+        self.topology.get_or_init(|| Topology::prepared(&self.graph))
+    }
+}
+
 impl Topology {
     pub(super) fn prepared(graph: &Graph) -> Self {
         Self::from_masked_edges(graph.points, graph.entry, graph.edges.iter().map(|row| (row.from, row.to)), &graph.impossible)
@@ -831,15 +838,15 @@ pub(super) enum ActualRegionAllocator {
 pub(super) struct ActualRegionArguments<'a> {
     facts: &'a LocalOriginFacts,
     selections: AllocatorSelections<'a>,
-    topology: Topology,
+    topology: &'a Topology,
     sources: HashMap<usize, &'a ValueSource>,
 }
 
 impl<'a> ActualRegionArguments<'a> {
     pub(super) fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations) -> Self {
         let sources = facts.value_sources.iter().map(|row| (row.occurrence, &row.source)).collect();
-        let topology = Topology::prepared(&facts.graph);
-        let selections = AllocatorSelections::new(facts, observed, &topology);
+        let topology = facts.topology();
+        let selections = AllocatorSelections::new(facts, observed, topology);
         Self { facts, selections, topology, sources }
     }
 
@@ -890,15 +897,15 @@ pub(super) fn region_demands(facts: &LocalOriginFacts, observed: &BodyObservatio
             (RegionSubject::QualifiedField(index), &site.allocator)))
         .filter(|(_, allocator)| allocator.protocol.free_all.is_some()).peekable();
     if facts.region_releases.is_empty() && receivers.peek().is_none() { return inventory; }
-    let topology = Topology::prepared(&facts.graph);
-    let selections = AllocatorSelections::new(facts, observed, &topology);
+    let topology = facts.topology();
+    let selections = AllocatorSelections::new(facts, observed, topology);
     let reachable = &selections.reachable;
     let mut acquisitions = BTreeMap::<AllocatorVersion, Vec<(RegionSubject, Point)>>::new();
     for (subject, allocator) in receivers {
         let Some(at) = facts.points.get(&SemanticFlowPoint::Execute(allocator.operand)).copied()
             else { inventory.unknown_members.insert(subject); continue; };
         if !reachable[at.0] { continue; }
-        let Some(version) = lexical_allocator_version(facts, &selections, &topology, allocator) else {
+        let Some(version) = lexical_allocator_version(facts, &selections, topology, allocator) else {
             if let Some(formal) = exact_borrowed_allocator_formal(facts, &selections, allocator) {
                 inventory.borrowed_members.push(BorrowedRegionMember { subject, formal, chosen_at: at,
                     region_only: allocator.protocol.free.is_none() });
@@ -919,7 +926,7 @@ pub(super) fn region_demands(facts: &LocalOriginFacts, observed: &BodyObservatio
             inventory.unknown_releases.insert(operation);
             continue;
         };
-        let Some(instance) = lexical_allocator_version(facts, &selections, &topology, selector) else {
+        let Some(instance) = lexical_allocator_version(facts, &selections, topology, selector) else {
             if let Some(position) = exact_borrowed_allocator_formal(facts, &selections, selector) {
                 inventory.borrowed_discharges.insert(operation, position);
             }
@@ -1040,7 +1047,7 @@ pub(super) fn local_region_lifetime(
         let acquire = if imported_members.is_some() { RegionTransition::Receive(holder) } else { RegionTransition::Acquire(holder) };
         overlay.entry(edge).or_default().push(acquire);
     }
-    let topology = Topology::prepared(&facts.graph);
+    let topology = facts.topology();
     if imported_members.is_none() {
         let initializer = site.initializer_construction.ok_or(PendingRoute::UnknownPlacement)?;
         if topology.reachable_avoiding(facts.graph.entry, site.install, &[initializer]) {
@@ -1232,7 +1239,7 @@ pub(super) fn local_region_lifetime(
         }
     }
     let endpoints = std::iter::once(facts.completion).chain(facts.terminal).collect::<Vec<_>>();
-    let obligations = region_obligations(&topology, publication.is_some(), State::Unmaterialized, &endpoints, &overlay);
+    let obligations = region_obligations(topology, publication.is_some(), State::Unmaterialized, &endpoints, &overlay);
     Ok(LocalRegionRoute { obligations, discharges, delegated_discharges })
 }
 
@@ -1255,7 +1262,7 @@ pub(super) struct LocalReleaseRoute {
 pub(super) struct ReleaseInputs<'a> {
     facts: &'a LocalOriginFacts,
     observed: &'a BodyObservations,
-    topology: Topology,
+    topology: &'a Topology,
     bindings: HashMap<&'a SemanticStorageFact, Option<usize>>,
     formals: Vec<SemanticStorageFact>,
     by_source: HashMap<&'a SemanticStorageFact, Vec<usize>>,
@@ -1287,7 +1294,7 @@ impl<'a> ReleaseInputs<'a> {
             },
             _ => Vec::new(),
         };
-        Self { facts, observed, topology: Topology::prepared(&facts.graph), bindings, by_source, formals,
+        Self { facts, observed, topology: facts.topology(), bindings, by_source, formals,
             uncertain_moves: observed.moved_uses.iter().map(|row| row.moved).collect(),
             reborrows: std::cell::OnceCell::new(), solver }
     }
@@ -1480,7 +1487,7 @@ pub(super) fn local_qualified_field_release(
             effects.entry(edge).or_default().extend(ends.iter().copied().map(Effect::EndScope));
         }
     }
-    let obligations = validate_anchored(&input.topology, State::Unmaterialized, ReleasePolicy::Individual,
+    let obligations = validate_anchored(input.topology, State::Unmaterialized, ReleasePolicy::Individual,
         &[facts.completion], &effects);
     // Check dependent loans only at an actual release of this backing.
     // An earlier lexical scope that no longer owns it cannot discharge it.
@@ -1570,7 +1577,7 @@ pub(super) fn local_imported_reference_release(
         }
     }
     if !has_normal_return { return Err(PendingRoute::UnresolvedTransport); }
-    let obligations = validate_anchored(&input.topology, State::Unmaterialized, ReleasePolicy::Individual,
+    let obligations = validate_anchored(input.topology, State::Unmaterialized, ReleasePolicy::Individual,
         &[facts.completion], &overlay);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
@@ -1622,7 +1629,7 @@ pub(super) fn local_discarded_reference_release(
         }
     }
     if !got || !dropped { return Err(PendingRoute::UnresolvedTransport); }
-    let obligations = validate_anchored(&input.topology, State::Unmaterialized, ReleasePolicy::Individual,
+    let obligations = validate_anchored(input.topology, State::Unmaterialized, ReleasePolicy::Individual,
         &[facts.completion], &actions);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
@@ -1984,7 +1991,7 @@ fn route_owner(
             actions.entry(index).or_default().extend(holders.iter().copied().map(Effect::EndScope));
         }
     }
-    let obligations = validate_anchored(&input.topology, initial, policy, &[facts.completion], &actions);
+    let obligations = validate_anchored(input.topology, initial, policy, &[facts.completion], &actions);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
     let fulfilled = !obligations.handoffs.is_empty();

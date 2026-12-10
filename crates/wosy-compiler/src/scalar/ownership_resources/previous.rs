@@ -68,7 +68,7 @@ pub(in crate::scalar) fn standard_discarded_previous(
             overlay.entry(edge).or_default().push(Effect::EndScope(owner));
         }
     }
-    let obligations = validate_anchored(&input.topology, State::Unmaterialized, ReleasePolicy::Individual,
+    let obligations = validate_anchored(input.topology, State::Unmaterialized, ReleasePolicy::Individual,
         &[facts.completion], &overlay);
     if !obligations.release.iter().any(|action| action.holder == saved) {
         return Err(PendingRoute::UnresolvedRelease);

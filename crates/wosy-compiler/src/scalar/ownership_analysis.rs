@@ -1224,7 +1224,7 @@ impl OwnershipDerivation<'_> {
         let receiver_version = AllocatorVersion { binding: index, installed_at: binding.install };
         let receive = local.resource_ports().bindings.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
         let got = *local.points.get(&call.execution).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-        let topology = ownership_resources::Topology::prepared(&local.graph);
+        let topology = local.topology();
         if topology.reachable_avoiding(local.graph.entry, binding.install, &[got]) {
             return Err(OpenReleaseSchedule::NoBranchPartition);
         }
