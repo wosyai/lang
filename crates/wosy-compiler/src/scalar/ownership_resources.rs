@@ -484,6 +484,10 @@ pub(super) fn matching_region_owners(
 pub(super) struct LocalReleaseRoute {
     pub(super) holders: BTreeSet<usize>,
     pub(super) obligations: Obligations,
+    /// Domain states seen on a real Prepare transfer to Terminal. Do not
+    /// merge a terminal call with an ordinary published return or invent a
+    /// scope exit/release that execution does not reach.
+    pub(super) terminal_states: BTreeSet<State>,
 }
 
 pub(super) fn local_release_route(
@@ -597,7 +601,9 @@ pub(super) fn local_release_route(
     }
     let topology = Topology::prepared(&facts.graph);
     let obligations = validate_anchored(&topology, State::Unmaterialized, policy, &[facts.completion], &actions);
-    Ok(LocalReleaseRoute { holders: reached_holders, obligations })
+    let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
+        .cloned().unwrap_or_default();
+    Ok(LocalReleaseRoute { holders: reached_holders, obligations, terminal_states })
 }
 
 #[cfg(test)]

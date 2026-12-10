@@ -83,6 +83,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) resource_observations: Vec<ResourceObservation>,
     pub(super) region_releases: Vec<ownership_prepare::AllocatorSelection>,
     pub(super) completion: Point,
+    pub(super) terminal: Option<Point>,
     pub(super) bindings: Vec<BindingSite>,
     pub(super) qualified_fields: Vec<QualifiedFieldSite>,
     pub(super) value_sources: Vec<ValueTransport>,
@@ -726,11 +727,12 @@ pub(super) fn lower_origins_with_demand(
     };
     let mut incoming_loans = incoming_loans.into_values().collect::<Vec<_>>();
     incoming_loans.sort_unstable_by_key(|port| port.loan);
+    let points_at_terminal = points.get(&SemanticFlowPoint::Terminal).copied();
     Ok(LocalOriginFacts {
         root: root.clone(), context, graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
-        completion, bindings, qualified_fields, value_sources: access.value_sources, transfers: transports, closures,
+        completion, terminal: points_at_terminal, bindings, qualified_fields, value_sources: access.value_sources, transfers: transports, closures,
     })
 }
 
