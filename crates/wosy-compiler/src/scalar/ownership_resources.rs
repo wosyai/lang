@@ -662,6 +662,7 @@ pub(super) enum PendingRoute {
     UnknownHolder,
     UnresolvedTransport,
     UnresolvedRelease,
+    UnresolvedFalliblePublication { output: usize, why: super::ownership_origins::BirthMismatch },
     Escape,
     DependentLoan,
 }
@@ -1988,9 +1989,8 @@ fn route_owner(
                     let address_guards = facts.allocation_address_guards.iter().filter_map(|(&edge, (slot, live))|
                         (slot == &binding.storage).then_some((edge, *live))).collect();
                     let partition = super::ownership_origins::BirthPartition { success, failure, address_guards: &address_guards };
-                    if !input.solver.matches_birth_partition(at, origin, &loans, &facts.authored_null_values, &partition) {
-                        return Err(PendingRoute::Escape);
-                    }
+                    input.solver.matches_birth_partition(at, origin, &loans, &facts.authored_null_values, &partition)
+                        .map_err(|why| PendingRoute::UnresolvedFalliblePublication { output: position, why })?;
                 }
             }
         }

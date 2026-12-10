@@ -129,6 +129,17 @@ fn predecessor_for(
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) enum BirthState { Before, Absent, Live }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BirthMismatch {
+    ReenteredMaterialization,
+    PredicateBeforeMaterialization,
+    MissingPublicationPhase,
+    NoLocalGrant,
+    UnrootedValue,
+    MismatchedGrant,
+    NotAuthoredNull,
+}
+
 pub(super) struct BirthPartition<'a> {
     pub(super) success: usize,
     pub(super) failure: usize,
@@ -136,14 +147,14 @@ pub(super) struct BirthPartition<'a> {
 }
 
 impl BirthPartition<'_> {
-    fn transfer(&self, index: usize, before: BirthState) -> Result<Option<BirthState>, ()> {
+    fn transfer(&self, index: usize, before: BirthState) -> Result<Option<BirthState>, BirthMismatch> {
         use BirthState::*;
         if index == self.success || index == self.failure {
-            if before != Before { return Err(()); } // same backing selected twice
+            if before != Before { return Err(BirthMismatch::ReenteredMaterialization); }
             return Ok(Some(if index == self.success { Live } else { Absent }));
         }
         if let Some(&non_null) = self.address_guards.get(&index) {
-            if before == Before { return Err(()); } // no materialization authority at sample
+            if before == Before { return Err(BirthMismatch::PredicateBeforeMaterialization); }
             if non_null != (before == Live) { return Ok(None); }
         }
         Ok(Some(before))
@@ -208,14 +219,14 @@ impl<'a> Origins<'a> {
     pub(super) fn matches_birth_partition(
         &self, point: Point, origin: Origin, allowed: &HashSet<Loan>,
         explicit_null: &HashSet<(Point, Origin)>, partition: &BirthPartition<'_>,
-    ) -> bool {
+    ) -> Result<(), BirthMismatch> {
         use BirthState::*;
         let mut lanes = vec![[false; 3]; self.graph.points];
         lanes[self.graph.entry.0][Before as usize] = true;
         let mut pending = vec![(self.graph.entry, Before)];
         while let Some((point, before)) = pending.pop() {
             for &index in &self.outgoing[point.0] {
-                let Ok(next) = partition.transfer(index, before) else { return false; };
+                let next = partition.transfer(index, before)?;
                 let Some(after) = next else { continue; };
                 let target = self.graph.edges[index].to;
                 if !std::mem::replace(&mut lanes[target.0][after as usize], true) {
@@ -225,14 +236,15 @@ impl<'a> Origins<'a> {
         }
 
         let [before, absent, live] = lanes[point.0];
-        if before || !absent || !live || allowed.is_empty() { return false; }
+        if before || !absent || !live { return Err(BirthMismatch::MissingPublicationPhase); }
+        if allowed.is_empty() { return Err(BirthMismatch::NoLocalGrant); }
         let mut pending = vec![(point, origin, Absent, Absent), (point, origin, Live, Live)];
         let mut seen = HashSet::new();
         while let Some((point, origin, phase, required)) = pending.pop() {
             if !seen.insert((point, origin, phase, required)) { continue; }
             // An unset/caller-sourced value is not the exact output of
             // this particular local materialization.
-            if point == self.graph.entry { return false; }
+            if point == self.graph.entry { return Err(BirthMismatch::UnrootedValue); }
             for &index in &self.incoming[point.0] {
                 let edge = &self.graph.edges[index];
                 for before in [Before, Absent, Live] {
@@ -241,14 +253,14 @@ impl<'a> Origins<'a> {
                     let mut issues = edge.issues.iter().filter(|issue| issue.origin == origin).peekable();
                     if issues.peek().is_some() {
                         if required != Live || before != Live || issues.any(|issue| !allowed.contains(&issue.loan)) {
-                            return false;
+                            return Err(BirthMismatch::MismatchedGrant);
                         }
                         continue;
                     }
                     match edge.assignments.iter().find(|row| row.destination == origin) {
                         Some(row) if row.sources.is_empty() => {
                             if required != Absent || before != Absent || !explicit_null.contains(&(edge.from, origin)) {
-                                return false;
+                                return Err(BirthMismatch::NotAuthoredNull);
                             }
                         }
                         Some(row) => pending.extend(row.sources.iter().map(|&source| (edge.from, source, before, required))),
@@ -257,7 +269,7 @@ impl<'a> Origins<'a> {
                 }
             }
         }
-        true
+        Ok(())
     }
 
     pub(super) fn new(graph: &'a Graph) -> Self {
@@ -713,11 +725,12 @@ mod tests {
         let guards = HashMap::from([(2, true), (3, false)]);
         let partition = BirthPartition { success: 0, failure: 1, address_guards: &guards };
         let null = HashSet::from([(Point(3), result)]);
-        assert!(solver.matches_birth_partition(Point(4), result, &allowed, &null, &partition));
-        assert!(!solver.matches_birth_partition(Point(4), result, &allowed, &HashSet::new(), &partition));
+        assert_eq!(solver.matches_birth_partition(Point(4), result, &allowed, &null, &partition), Ok(()));
+        assert_eq!(solver.matches_birth_partition(Point(4), result, &allowed, &HashSet::new(), &partition),
+            Err(BirthMismatch::NotAuthoredNull));
         let unknown = HashMap::new();
         let unguarded = BirthPartition { address_guards: &unknown, ..partition };
-        assert!(!solver.matches_birth_partition(Point(4), result, &allowed, &null, &unguarded));
+        assert!(solver.matches_birth_partition(Point(4), result, &allowed, &null, &unguarded).is_err());
     }
 
     #[test]
