@@ -18,7 +18,7 @@ use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticLocalSlot, SemanticNode, SemanticOperandRole, SemanticProjection, SemanticReads, SemanticStorageFact, SemanticType};
 use num_bigint::BigInt;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub(super) enum BodyDerivation {
@@ -53,6 +53,87 @@ pub(super) struct OwnershipDerivation<'p> {
 }
 
 impl OwnershipDerivation<'_> {
+    /// A local capture alone is not an escape. Admit it at a field
+    /// handoff only if the exact reachable descriptor contexts and
+    /// their existing referent effects prove the holder is read-only.
+    pub(super) fn confined_readonly_cells(&self, parent: &Context) -> HashSet<SemanticStorageFact> {
+        use super::ownership_effects::EffectSource;
+        use super::ownership_prepare::AccessIntent;
+        use super::ownership_flow::ReferentIntent;
+        use super::ScalarReferenceMutability;
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(parent)
+            else { return HashSet::new(); };
+        let mut proven = HashSet::new();
+        for capture in &observed.environment_cells {
+            if capture.cell.owner != local.root || observed.environment_cell_may_escape(local, capture) { continue; }
+            let mut work = capture.descriptors.iter().filter_map(|&index| {
+                let root = &local.closures.get(index)?.construction.invocation_root;
+                Context::validated(root, parent.instance.as_ref()).ok()
+            }).collect::<Vec<_>>();
+            if work.len() != capture.descriptors.len() { continue; }
+            let mut seen = BTreeSet::new();
+            let mut closed = true;
+            while let Some(context) = work.pop() {
+                if !seen.insert(context.clone()) { continue; }
+                let Some(BodyDerivation::Observed { local: child, observed: active, .. }) = self.bodies.get(&context) else {
+                    closed = false;
+                    break;
+                };
+                let Some(effects) = self.referent_effects.bodies.get(&context) else {
+                    closed = false;
+                    break;
+                };
+                let root_is_cell = |root: &PlaceRoot| matches!(root, PlaceRoot::Captured(cell) if cell == &capture.cell);
+                let live_points = child.topology().reachable_points();
+                let reachable = |point| child.points.get(&point).is_some_and(|point| live_points[point.0]);
+                let may_reference_cell = |loan: Loan| {
+                    if let Some(row) = child.incoming_loans.iter().find(|row| row.loan == loan) {
+                        // Formal and module references can alias the
+                        // capture at an activation. The local body need
+                        // not know which actual reference was supplied.
+                        return !matches!(&row.source, IncomingSource::Capture(cell) if cell != &capture.cell);
+                    }
+                    !child.sites.get(loan.0).is_some_and(|site|
+                        matches!(&site.place.root, PlaceRoot::Storage(SemanticStorageFact::Local(_)))
+                        && site.loan == loan)
+                };
+                if child.places.iter().any(|row| reachable(row.point) && root_is_cell(&row.place.root)
+                    && !matches!(row.intent, AccessIntent::Observe | AccessIntent::Snapshot
+                        | AccessIntent::Borrow(ScalarReferenceMutability::Shared)))
+                    || active.moved_storage.iter().any(|row| root_is_cell(&row.place.root))
+                    || active.resources.iter().any(|(event, _)|
+                        live_points[event.point.0] && !matches!(event.intent, ResourceIntent::AllocateRaw { .. }))
+                    || self.referent_effects.opaque_calls.iter().any(|(at, _)| at == &context)
+                    || effects.iter().any(|row| !matches!(row.mode, ReferentIntent::Read | ReferentIntent::SharedReborrow)
+                        && match row.referent { EffectSource::Captured(loan) => may_reference_cell(loan),
+                            EffectSource::Open | EffectSource::Formal { .. } | EffectSource::Module(_) => true })
+                    || active.call_ports.outputs.values().flatten().copied().any(may_reference_cell)
+                    || active.call_ports.projected_outputs(child).flat_map(|(_, loans)| loans).copied().any(may_reference_cell)
+                    || active.escaping_captures().any(|row| row.source == capture.cell
+                        || row.possible_loans.iter().copied().any(may_reference_cell))
+                {
+                    closed = false;
+                    break;
+                }
+                for nested in &active.environment_cells {
+                    if nested.cell != capture.cell { continue; }
+                    if active.environment_cell_may_escape(child, nested) {
+                        closed = false;
+                        break;
+                    }
+                    for &descriptor in &nested.descriptors {
+                        let next = child.closures.get(descriptor).and_then(|site|
+                            Context::validated(&site.construction.invocation_root, context.instance.as_ref()).ok());
+                        if let Some(next) = next { work.push(next); } else { closed = false; break; }
+                    }
+                }
+                if !closed { break; }
+            }
+            if closed { proven.insert(capture.cell.storage.clone()); }
+        }
+        proven
+    }
+
     /// Expose missing prepared contexts separately from observations in
     /// successfully lowered bodies. A missing body is not an empty proof
     /// request set; a request is not itself a Build diagnostic.
@@ -1414,9 +1495,10 @@ pub(super) struct AnchoredFieldPublication {
 pub(super) fn qualified_element_schedule(
     local: &LocalOriginFacts, observed: &BodyObservations,
     placement: ownership_resources::FieldPlacement, output: usize,
+    confined_reads: &HashSet<SemanticStorageFact>,
 ) -> Result<AnchoredFieldPublication, OpenReleaseSchedule> {
     let proof = ownership_resources::local_qualified_element_publication(
-        &mut ReleaseInputs::new(local, observed), placement, output,
+        &mut ReleaseInputs::new(local, observed), placement, output, confined_reads,
     ).map_err(OpenReleaseSchedule::Route)?;
     require_no_violations(local, &proof.obligations)?;
     if proof.live_terminal_owner { return Err(OpenReleaseSchedule::LiveTerminalOwner); }

@@ -1771,7 +1771,8 @@ impl<'p> OwnershipDerivation<'p> {
         {
             return Err(Route(PendingRoute::IndependentFieldPublication { output }));
         }
-        let publication = ownership_analysis::qualified_element_schedule(local, observed, placement, output)?;
+        let confined_reads = self.confined_readonly_cells(context);
+        let publication = ownership_analysis::qualified_element_schedule(local, observed, placement, output, &confined_reads)?;
         Ok(QualifiedElementEmissionPlan { prepared: self.prepared, context: context.clone(), allocator,
             publication, array_type: field.ty.clone(), output, reads: session.finish() })
     }

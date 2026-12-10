@@ -1427,7 +1427,7 @@ pub(super) struct LocalFieldRelease {
 pub(super) fn local_qualified_field_release(
     input: &mut ReleaseInputs<'_>, placement: FieldPlacement,
 ) -> Result<LocalFieldRelease, PendingRoute> {
-    local_qualified_field_route(input, placement, None)
+    local_qualified_field_route(input, placement, None, &HashSet::new())
 }
 
 /// The caller has checked the authored field is a runtime-array
@@ -1435,12 +1435,14 @@ pub(super) fn local_qualified_field_release(
 /// its independently backed element, never the containing descriptor.
 pub(super) fn local_qualified_element_publication(
     input: &mut ReleaseInputs<'_>, placement: FieldPlacement, output: usize,
+    confined_reads: &HashSet<SemanticStorageFact>,
 ) -> Result<LocalFieldRelease, PendingRoute> {
-    local_qualified_field_route(input, placement, Some(output))
+    local_qualified_field_route(input, placement, Some(output), confined_reads)
 }
 
 fn local_qualified_field_route(
     input: &mut ReleaseInputs<'_>, placement: FieldPlacement, published_output: Option<usize>,
+    confined_reads: &HashSet<SemanticStorageFact>,
 ) -> Result<LocalFieldRelease, PendingRoute> {
     let facts = input.facts;
     let observed = input.observed;
@@ -1549,7 +1551,8 @@ fn local_qualified_field_route(
         || observed.captured_call_values.iter().flat_map(|row| &row.possible_loans).copied().any(dependent)
         || observed.escaping_captures().flat_map(|row| &row.possible_loans).copied().any(dependent)
         || observed.environment_cells.iter().any(|row| row.cell.owner == facts.root
-            && transfers.holders.iter().any(|path| path.storage_root() == Some(&row.cell.storage)))
+            && transfers.holders.iter().any(|path| path.storage_root() == Some(&row.cell.storage))
+            && !confined_reads.contains(&row.cell.storage))
         || observed.referent_uses.iter().any(|row|
             row.mode == super::ownership_flow::ReferentIntent::RawAddress
                 && reaching_loans(&mut input.solver, row.at, row.origin).into_iter().any(dependent))

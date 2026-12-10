@@ -1482,7 +1482,12 @@ mod tests {
     fn qualified_field_element_publication_uses_its_own_installed_descriptor() {
         use super::super::ownership_analysis::{derive, edge_anchor, BodyDerivation};
         use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan};
-        for (address, accepts) in [("packet.body[0]", true), ("packet.sibling", false)] {
+        for (address, closure, accepts) in [
+            ("packet.body[0]", "", true),
+            ("packet.sibling", "", false),
+            ("packet.body[0]", "u8() peek = fn { packet.sibling }; peek();", true),
+            ("packet.body[0]", "unit() replace = fn { packet.body = [8, 9]; }; replace();", false),
+        ] {
             let (prepared, root) = prepare(&format!(r#"
 struct Heap {{ *?u8(u64, u64) alloc; unit(*?u8) free; }}
 struct Packet {{ u8[] body; u8 sibling; }}
@@ -1492,6 +1497,7 @@ struct Packet {{ u8[] body; u8 sibling; }}
         .free = fn(address) {{ unsafe {{ core.free(address, core.global_region()); }} }};
     }};
     Packet packet = {{ $heap .body = [7, 9]; .sibling = 1; }};
+    {closure}
     &{address}
 }};
 "#));
@@ -1507,13 +1513,13 @@ struct Packet {{ u8[] body; u8 sibling; }}
                 placement: LocalPlacement::Owned(edge_anchor(local, *edge).unwrap()) };
             let publication = derived.qualified_element_emission_plan(&context, &allocation, 0);
             if accepts {
-                let publication = publication.unwrap_or_else(|why| panic!("{address}: {why:?}"));
+                let publication = publication.unwrap_or_else(|why| panic!("{address} with {closure}: {why:?}"));
                 let (_, result) = publication.bind(&prepared, &context).unwrap();
                 assert_eq!(result.field, allocation.receiver);
                 assert_eq!(result.descriptor.suffix().len(), 1);
                 assert!(!result.handoffs.is_empty());
             } else {
-                assert!(publication.is_err(), "an unrelated sibling cannot transport the array");
+                assert!(publication.is_err(), "this path cannot transport the original backing: {address} with {closure}");
             }
         }
     }
