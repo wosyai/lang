@@ -1511,7 +1511,7 @@ impl ObservedCall {
 #[derive(Clone, Copy)]
 enum RuntimePendingOrigin {
     OuterFrame,
-    SuspendedCall(Point),
+    SuspendedContinuation(Point),
 }
 
 pub struct PendingExecution {
@@ -2718,7 +2718,9 @@ impl PreparedExecution<'_> {
                     [outer] if outer.graph.root() == &result.entry_root => Some(RuntimePendingOrigin::OuterFrame),
                     [outer, child, ..] if outer.graph.root() == &result.entry_root => match &child.returns_to {
                         Some(Resume::Call { occurrence, .. }) =>
-                            Some(RuntimePendingOrigin::SuspendedCall(Point::Execute(Node::Expression(*occurrence)))),
+                            Some(RuntimePendingOrigin::SuspendedContinuation(Point::Execute(Node::Expression(*occurrence)))),
+                        Some(Resume::CheckedAccess { resume, .. }) =>
+                            Some(RuntimePendingOrigin::SuspendedContinuation(*resume)),
                         _ => None,
                     },
                     _ => None,
@@ -5158,7 +5160,7 @@ impl PreparedExecution<'_> {
                 result.runtime_pending_origins.extend(result.pending[before.0..].iter().map(|row| {
                     match runtime_origin {
                         Some(RuntimePendingOrigin::OuterFrame) if row.root == result.entry_root => Some(row.point),
-                        Some(RuntimePendingOrigin::SuspendedCall(outer_call)) => Some(outer_call),
+                        Some(RuntimePendingOrigin::SuspendedContinuation(outer_call)) => Some(outer_call),
                         _ => None,
                     }
                 }));

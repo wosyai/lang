@@ -850,35 +850,57 @@ fn runtime_edge_evidence_executes_the_selected_fixed_guard_and_keeps_unknown_eff
 
 #[test]
 fn runtime_evidence_keeps_the_actual_caller_cone_of_an_open_child() {
-    use wosy_compiler::SemanticFlowGuard;
-    let source = SourceIdentity::new("project".into(), "fixture".into(), "open-child-caller-cone.w".into(), "r1".into());
-    let parsed = parse_source(source.clone(), r#"%%start
-        bool() opens = fn { u8[2] values = [3, 7]; values[1] == 7 };
-        bool() probe = fn {
-            if (true) {
-                if (opens()) { true } else { false }
-            } else { false }
-        };
-    %%end"#.into(), &[]);
-    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-    let prepared = prepare_scalar_project(
-        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
-        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
-    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
-        module: (&source).into(), name: "probe".into(),
-    }).result else { panic!("typed caller"); };
-    let root = Root::Callable(body.template_id().unwrap().clone());
-    let mut engine = PreparedExecution::new(&prepared);
-    let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("exact flow"); };
-    let mut branches: Vec<_> = flow.edges.iter().filter_map(|edge| match edge.guard {
-        SemanticFlowGuard::Boolean { condition, value: false } => Some((condition, *edge)),
-        _ => None,
-    }).collect();
-    branches.sort_by_key(|(condition, _)| *condition);
-    assert_eq!(branches.len(), 2);
-    assert_eq!(engine.prove_runtime_edges_dead_at(&root, None, &[branches[0].1, branches[1].1]), [true, false],
-        "the earlier untaken arm is impossible, but the later caller arm depends on the open child");
+    use wosy_compiler::{SemanticFlowGuard, StdlibPolicySource};
+    for implicit in [false, true] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "open-child-caller-cone.w".into(), "r1".into());
+        let text = r#"%%start
+            bool() opens = fn { u8[2] values = [3, 7]; values[1] == 7 };
+            bool() probe = fn {
+                if (true) {
+                    if (opens()) { true } else { false }
+                } else { false }
+            };
+        %%end"#;
+        let text = if implicit {
+            text.replace("        bool() opens = fn { u8[2] values = [3, 7]; values[1] == 7 };", "")
+                .replace("if (opens())", "u8[2] values = [3, 7]; if (values[1] == 7)")
+        } else { text.to_owned() };
+        let parsed = parse_source(source.clone(), text, &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let prepared = if implicit {
+            let stock = include_str!("../../../stdlib/src/checked_access.w");
+            let patch = stock.replacen("%%start", r#"%%start
+                env = extern wasm "env" { unit(*?u8) observe; };
+            "#, 1).replacen("fn(index, count) {", r#"fn(index, count) {
+                unsafe {
+                    *?u8 observed = core.alloc(1, 1, core.global_region());
+                    if (observed != null) { env.observe(observed); };
+                };
+            "#, 1);
+            prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+                identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+                text: patch, comment_categories: Vec::new(), used: Default::default(),
+            }).expect("selected explicit policy")
+        } else { prepared };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: "probe".into(),
+        }).result else { panic!("typed caller"); };
+        let root = Root::Callable(body.template_id().unwrap().clone());
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("exact flow"); };
+        let mut branches: Vec<_> = flow.edges.iter().filter_map(|edge| match edge.guard {
+            SemanticFlowGuard::Boolean { condition, value: false } => Some((condition, *edge)),
+            _ => None,
+        }).collect();
+        branches.sort_by_key(|(condition, _)| *condition);
+        assert_eq!(branches.len(), 2);
+        assert_eq!(engine.prove_runtime_edges_dead_at(&root, None, &[branches[0].1, branches[1].1]), [true, false],
+            "the earlier untaken arm is impossible, but the later caller arm depends on the open child");
+    }
 }
 
 #[test]
