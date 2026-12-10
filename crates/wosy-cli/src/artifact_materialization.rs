@@ -205,6 +205,8 @@ pub struct RunReady {
     pub project: PathBuf,
     pub executable: PathBuf,
     pub runner: wosy_project::RunnerConfig,
+    pub runtime_permissions: Vec<String>,
+    pub runtime_mounts: Vec<wosy_project::comptime_config::ComptimeMount>,
 }
 
 /// Observe the actual files and configured profile before selecting Run.
@@ -225,13 +227,15 @@ pub fn select_current_run(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Run profile references an unknown runner"))?;
     let variant = artifact_variant(&target.package, &command.target, &artifact.artifact, &command.profile)?;
     let project = selected.project.root.clone();
+    let runtime_permissions = selected.runtime_permissions.clone();
+    let runtime_mounts = selected.runtime_mounts.clone();
     let mut sqlite = ClientState::open(&project)?;
     let cst = crate::cst_store::CstStore::open(&project)?;
     let (inputs, files) = crate::project_sources::observe_target(&cst, &mut sqlite, &worktree, selected, Projection::Build)?;
     let observed = observe_canonical_sources(&mut sqlite, &cst, &worktree, inputs, Projection::Build, files)?;
     let executable = selected_executable(&project, &worktree, &observed.request.local, variant, executable_name)
         .map_err(ObservationError::Io)?;
-    Ok(RunReady { project, executable, runner })
+    Ok(RunReady { project, executable, runner, runtime_permissions, runtime_mounts })
 }
 
 fn digest_file(path: &Path) -> io::Result<Identity> {

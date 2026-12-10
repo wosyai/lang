@@ -12,6 +12,8 @@ pub struct Selection {
     pub target: String,
     pub profile: String,
     pub target_layout: TargetLayout,
+    pub runtime_permissions: Vec<String>,
+    pub runtime_mounts: Vec<comptime_config::ComptimeMount>,
     pub statement_limit: i64,
     pub parameter_overrides: BTreeMap<String, String>,
     pub project_configuration: [u8; 32],
@@ -40,6 +42,8 @@ impl Selection {
         let (_target, _artifact, artifact_profile, target_profile) =
             configuration.artifact_profile(&target, &profile)?;
         let target_layout = artifact_profile.target_layout()?;
+        let (runtime_permissions, runtime_mounts) = comptime_config::runtime_capabilities(
+            &root, manifest.as_table(), &target, &target_profile.main_artifact, &profile)?;
         let profile_inputs = fingerprint("Wosy selected compilation profile v1",
             &(&target, &profile, target_profile, artifact_profile, overrides))?;
         let statement_limit = comptime_config::lowered_statement_limit(manifest.as_table())?;
@@ -59,7 +63,7 @@ impl Selection {
         };
         let dependency_inputs = fingerprint("Wosy selected dependency closure v1", &(&metadata.lock, dependencies))?;
         package_sources.insert((root_name.to_owned(), project.package.clone()), local_package);
-        Ok(Self { project, configuration, target, profile, target_layout, statement_limit,
+        Ok(Self { project, configuration, target, profile, target_layout, runtime_permissions, runtime_mounts, statement_limit,
             parameter_overrides: overrides.clone(), project_configuration, dependency_inputs,
             profile_inputs, local_package, package_sources })
     }

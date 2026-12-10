@@ -18,6 +18,8 @@ pub struct SelectedProject {
     pub project: ProjectContext,
     pub configuration: ProjectConfiguration,
     pub inputs: Inputs,
+    pub runtime_permissions: Vec<String>,
+    pub runtime_mounts: Vec<wosy_project::comptime_config::ComptimeMount>,
     /// Exact canonical package-source addresses agreed with the daemon,
     /// after selecting Git revisions and overlay/patch identities.
     pub package_sources: BTreeMap<(String, String), Identity>,
@@ -66,6 +68,7 @@ impl SelectedProject {
     ) -> Self {
         Self {
             project: selected.project, configuration: selected.configuration,
+            runtime_permissions: selected.runtime_permissions, runtime_mounts: selected.runtime_mounts,
             inputs: Inputs {
                 git, grammar, lowering, project_config: Identity(selected.project_configuration),
                 dependencies: Identity(selected.dependency_inputs), profile: Identity(selected.profile_inputs),
@@ -241,6 +244,7 @@ mod tests {
 
         let package = Identity([7; 32]);
         let plan = || SelectedProject {
+            runtime_permissions: vec![], runtime_mounts: vec![],
             project: ProjectContext {
                 root: directory.clone(), package: "app".into(), source_root: "a.w".into(),
                 comment_categories: vec![],

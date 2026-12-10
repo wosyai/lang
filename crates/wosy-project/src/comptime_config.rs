@@ -40,29 +40,52 @@ pub fn selected<'a>(
         .ok_or_else(|| format!("selected comptime builder {builder} is not declared"))?;
     let runner = configuration.runners.get(runner)
         .ok_or_else(|| format!("selected comptime runner {runner} is not declared"))?;
-    let permissions = array(chosen, "build_permissions")?.iter().map(|value|
+    let (permissions, mounts) = capabilities(root, chosen, "build_permissions", "build_mounts", true)?;
+    let params = chosen.get("params").map(|value|
+        value.as_table().ok_or_else(|| "profile params must be a table".to_owned())).transpose()?;
+    Ok(ComptimeProfile { builder, runner, permissions, mounts, params })
+}
+
+/// Runtime capabilities come only from the selected artifact profile.
+pub fn runtime_capabilities(root: &Path, manifest: &Table, target: &str, artifact: &str, profile: &str)
+    -> Result<(Vec<String>, Vec<ComptimeMount>), String>
+{
+    let chosen = table(table(table(table(table(table(manifest, "targets")?, target)?, "artifacts")?,
+        artifact)?, "profiles")?, profile)?;
+    capabilities(root, chosen, "run_permissions", "run_mounts", false)
+}
+
+fn capabilities(
+    root: &Path, chosen: &Table, permission_key: &str, mount_key: &str, required: bool,
+) -> Result<(Vec<String>, Vec<ComptimeMount>), String> {
+    let permissions = contents(chosen, permission_key, required)?.map(|value|
         value.as_str().filter(|text| !text.is_empty()).map(str::to_owned)
-            .ok_or_else(|| "build permission must be a nonempty string".to_owned()))
+            .ok_or_else(|| format!("{permission_key} must contain nonempty strings")))
         .collect::<Result<Vec<_>, _>>()?;
-    let mounts = array(chosen, "build_mounts")?.iter().map(|value| {
-        let item = value.as_inline_table().ok_or_else(|| "build mount must be a table".to_owned())?;
+    let mounts = contents(chosen, mount_key, required)?.map(|value| {
+        let item = value.as_inline_table().ok_or_else(|| format!("{mount_key} must contain mount tables"))?;
         let field = |name: &'static str| item.get(name).and_then(Value::as_str).filter(|v| !v.is_empty())
-            .ok_or_else(|| format!("build mount must declare {name}"));
+            .ok_or_else(|| format!("{mount_key} entry must declare {name}"));
         let host = Path::new(field("host_path")?);
         let guest_path = field("guest_path")?.to_owned();
         if !guest_path.starts_with('/') || guest_path.split('/').any(|part| part == "." || part == "..") {
-            return Err("build mount guest_path must be a resolved absolute guest path".into());
+            return Err(format!("{mount_key} guest_path must be a resolved absolute guest path"));
         }
         let access = match field("access")? {
             "read" => MountAccess::Read,
             "read_write" => MountAccess::ReadWrite,
-            other => return Err(format!("unknown build mount access {other}")),
+            other => return Err(format!("unknown {mount_key} access {other}")),
         };
         Ok(ComptimeMount { host_path: root.join(host), guest_path, access })
     }).collect::<Result<_, String>>()?;
-    let params = chosen.get("params").map(|value|
-        value.as_table().ok_or_else(|| "profile params must be a table".to_owned())).transpose()?;
-    Ok(ComptimeProfile { builder, runner, permissions, mounts, params })
+    Ok((permissions, mounts))
+}
+
+fn contents<'a>(root: &'a Table, name: &str, required: bool)
+    -> Result<impl Iterator<Item = &'a Value>, String>
+{
+    let values = if required || root.contains_key(name) { Some(array(root, name)?) } else { None };
+    Ok(values.into_iter().flat_map(toml_edit::Array::iter))
 }
 
 pub fn lowered_statement_limit(manifest: &Table) -> Result<i64, String> {
@@ -81,4 +104,32 @@ fn required<'a>(root: &'a Table, name: &str) -> Result<&'a str, String> {
 
 fn array<'a>(root: &'a Table, name: &str) -> Result<&'a toml_edit::Array, String> {
     root.get(name).and_then(Item::as_array).ok_or_else(|| format!("selected target profile must declare {name} as an array"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_grants_belong_to_the_exact_artifact_and_never_to_comptime() {
+        let manifest = toml_edit::ImDocument::parse(r#"
+[targets.app.profiles.dev]
+build_permissions = ["network"]
+build_mounts = []
+[targets.app.artifacts.main.profiles.dev]
+run_permissions = ["filesystem:media"]
+run_mounts = [{ host_path = "media", guest_path = "/content", access = "read" }]
+[targets.app.artifacts.worker.profiles.dev]
+run_permissions = []
+"#).unwrap();
+        let root = Path::new("/selected-project");
+        let (grants, mounts) = runtime_capabilities(root, manifest.as_table(), "app", "main", "dev").unwrap();
+        assert_eq!(grants, ["filesystem:media"]);
+        assert_eq!(mounts, [ComptimeMount {
+            host_path: root.join("media"), guest_path: "/content".into(), access: MountAccess::Read,
+        }]);
+        assert_eq!(runtime_capabilities(root, manifest.as_table(), "app", "worker", "dev").unwrap(),
+            (Vec::new(), Vec::new()));
+        assert!(runtime_capabilities(root, manifest.as_table(), "app", "worker", "release").is_err());
+    }
 }
