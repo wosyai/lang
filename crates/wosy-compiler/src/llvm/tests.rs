@@ -357,6 +357,49 @@ u8() inspect = fn {
 }
 
 #[test]
+fn prepared_projected_repeated_calls_discard_at_their_own_commits() {
+    let text = r#"%%start
+struct Packet { u8 first; u32 payload; }
+(u8, *u32)() make = fn {
+    Packet packet = { .first = 3; .payload = 7; };
+    u8 code = 1;
+    code, &packet.payload
+};
+u8() inspect = fn {
+    u8 first = make();
+    u8 second = make();
+    first + second
+};
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let make = definition("make");
+        let inspect = definition("inspect");
+        let fixture = crate::scalar::ProjectedRepeatedDiscardFixture::derive(&prepared, make, inspect).unwrap();
+        let layout = fixture.layout().unwrap();
+        let plan = super::owner_receipt::ProjectedProducerDefinition {
+            prepared: &prepared, definition: make, scope: fixture.scope(),
+            lanes: layout.lanes, sites: layout.projected_sites,
+            ordinary_callers: fixture.discards().unwrap().into_iter().map(|discard|(
+                super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
+                super::owner_receipt::ProjectedCallUse::Discard(discard),
+            )).collect(),
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan).unwrap();
+        let symbol = project_function_name(&prepared.project().modules[make.0].source, "make");
+        let steps: Vec<_> = ir.lines().filter_map(|line| {
+            if line.contains("call ") && line.contains(&symbol) { Some("call") }
+            else if line.contains("call void %returned_backing_drop") { Some("drop") }
+            else { None }
+        }).collect();
+        assert_eq!(steps, ["call", "drop", "call", "drop"], "{target:?}: {ir}");
+    }
+}
+
+#[test]
 fn prepared_projected_multiple_callers_share_one_producer_abi() {
     let text = r#"%%start
 struct Packet { u32 first; u32 second; }

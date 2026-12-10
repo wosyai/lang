@@ -250,6 +250,50 @@ impl<'p> ProjectedRelayFixture<'p> {
     }
 }
 
+pub(crate) struct ProjectedRepeatedDiscardFixture<'p> {
+    prepared: &'p PreparedScalarProject,
+    producer: Context,
+    caller: Context,
+    inventory: ProjectedTransportInventory<'p>,
+}
+
+impl<'p> ProjectedRepeatedDiscardFixture<'p> {
+    pub(crate) fn derive(
+        prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize),
+    ) -> Result<Self, String> {
+        let context = |(module, item)| {
+            let template = prepared.bind_emission_template(module, item, None).ok_or("missing prepared callable")?;
+            Context::validated(&super::SemanticExecutionAddress::Callable(template), None)
+                .map_err(|why| format!("{why:?}"))
+        };
+        let producer = context(producer)?;
+        let caller = context(caller)?;
+        let roots = ownership_analysis::derive_from_roots(prepared, [caller.clone()],
+            |_, _| super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
+        let inventory = roots.analysis.projected_transport_inventory();
+        if !inventory.opaque_providers.is_empty() || inventory.producers.len() != 1 || inventory.invocations.len() != 2 {
+            return Err("fixture expected two exact calls to one producer from the same body".into());
+        }
+        Ok(Self { prepared, producer, caller, inventory })
+    }
+
+    pub(crate) fn scope(&self) -> &super::SemanticExecutionAddress { &self.producer.scope }
+
+    pub(crate) fn layout(&self) -> Result<OwnerResultTransport<'_>, String> {
+        let producer = self.inventory.producers.get(&self.producer).ok_or("missing prepared repeated producer")?
+            .as_ref().map_err(|why| format!("{why:?}"))?;
+        producer.transport(self.prepared, &self.producer).map_err(|why| format!("{why:?}"))
+    }
+
+    pub(crate) fn discards(&self) -> Result<Vec<ProjectedDiscardEdge<'_>>, String> {
+        self.inventory.invocations.iter().map(|((context, _, _), event)| {
+            let Ok(ProjectedInvocationUse::Discard(call)) = event else { return Err("expected a discarded return".into()); };
+            if context != &self.caller { return Err("discard is not in the selected prepared caller".into()); }
+            call.single_release_edge().map_err(|why| format!("{why:?}"))
+        }).collect()
+    }
+}
+
 pub(crate) struct ProjectedSharedProducerFixture<'p> {
     prepared: &'p PreparedScalarProject,
     producer: Context,
