@@ -4317,7 +4317,7 @@ mod ownership_contexts;
 mod ownership_effects;
 mod ownership_environment;
 mod ownership_emission;
-pub(crate) use ownership_emission::{PreparedLocalBacking, PreparedProducerPosition, PreparedProjectedTransport, PreparedTransportProducer, PreparedTransportCaller, PreparedTransportUse, OwnerResultPresence, ProjectedDiscardEdge, ProjectedFieldElementSite, ProjectedOwnerSite, ProjectedRelaySite, ProjectedRetainedReceivers};
+pub(crate) use ownership_emission::{NamedRetirement, NamedRetirementGuard, PreparedLocalBacking, PreparedProducerPosition, PreparedProjectedTransport, PreparedTransportProducer, PreparedTransportCaller, PreparedTransportUse, OwnerResultPresence, ProjectedDiscardEdge, ProjectedFieldElementSite, ProjectedOwnerSite, ProjectedRelaySite, ProjectedRetainedReceivers};
 #[cfg(test)]
 pub(crate) use ownership_emission::{ProjectedBodyFixture, ProjectedDiscardFixture, ProjectedRelayFixture, ProjectedRetainedFixture, ProjectedSharedProducerFixture, ProjectedRepeatedCallFixture, ProjectedIndependentProducersFixture};
 mod ownership_flow;

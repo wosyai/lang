@@ -1058,6 +1058,7 @@ pub(crate) struct PreparedProjectedTransport<'p> {
     selection_reads: super::SemanticReads,
     body_reads: BTreeMap<Context, super::SemanticReads>,
     local_fixed_bindings: BTreeMap<Context, Vec<(SemanticFlowPoint, PreparedLocalBacking)>>,
+    named_retirements: BTreeMap<Context, Vec<NamedRetirement>>,
     observations: BTreeMap<Context, Vec<ownership_analysis::RuntimeObservation>>,
 }
 
@@ -1142,27 +1143,48 @@ impl<'p> PreparedProjectedTransport<'p> {
             plan.from_roots.analysis.projected_transport_inventory()
         } else { ProjectedTransportInventory::default() };
         let mut local_fixed_bindings = BTreeMap::new();
+        let mut named_retirements = BTreeMap::new();
         let body_reads = plan.from_roots.analysis.bodies.into_iter().map(|(context, row)| {
             let reads = match row {
                 BodyDerivation::Observed { local, observed, reads, .. } => {
                     let mut bindings = Vec::new();
+                    let mut materialized = Vec::new();
                     for (index, site) in local.bindings.iter().enumerate() {
-                        if site.position != 0 || site.allocator.is_none() || site.success_edge.is_some()
-                            || !super::ownership_prepare::fixed_scalar_array(&site.ty)
-                        {
-                            continue;
-                        }
-                        // A live but entirely local checked address still
-                        // needs a real slot. Do not treat that as a proof
-                        // that the backing itself is unobservable.
                         use super::ownership_resources::frame::{self, NonAllocatingBacking as Choice};
-                        let choice = match frame::preferred(&local, &observed, index) {
-                            Some(Choice::ValueOnly) => PreparedLocalBacking::ValueOnly,
-                            Some(Choice::FrameSlot) => PreparedLocalBacking::FrameSlot,
-                            None => continue,
+                        if site.position != 0 || !site.initializes_value || site.lexical_exit.is_none() { continue; }
+                        if site.allocator.is_none() && site.success_edge.is_none() { continue; }
+                        if super::ownership_prepare::fixed_scalar_array(&site.ty) && site.success_edge.is_none() {
+                            // A live but entirely local checked address still needs
+                            // a real slot. Do not treat it as an unobserved value.
+                            if let Some(choice) = frame::preferred(&local, &observed, index) {
+                                let backing = match choice {
+                                    Choice::ValueOnly => PreparedLocalBacking::ValueOnly,
+                                    Choice::FrameSlot => PreparedLocalBacking::FrameSlot,
+                                };
+                                bindings.push((local.point_anchors[site.install.0], backing));
+                                continue;
+                            }
+                        }
+                        if !matches!(site.ty, SemanticType::Struct { .. } | SemanticType::Array { .. }) { continue; }
+                        // A reduction only authorizes the same materialization
+                        // selected by the existing typed layout. Array descriptors,
+                        // external values and free_all-only regions are separate.
+                        let birth = match (site.success_edge, local.topology().outgoing(site.install)) {
+                            (Some(edge), _) => edge,
+                            (None, [edge]) => *edge,
+                            _ => continue,
                         };
-                        bindings.push((local.point_anchors[site.install.0], choice));
+                        materialized.push(Placement { receiver: index, materialization: birth });
                     }
+                    let mut retirements = Vec::new();
+                    for (placement, schedule) in ownership_analysis::local_release_schedules(&local, &observed, materialized) {
+                        let Ok(actions) = schedule else { continue; };
+                        let port = &local.resource_ports().bindings[placement.receiver];
+                        if let Some(NamedDisposition::Retire(row)) = named_scope_disposition(&local, port, &actions) {
+                            retirements.push(row);
+                        }
+                    }
+                    if !retirements.is_empty() { named_retirements.insert(context.clone(), retirements); }
                     if !bindings.is_empty() {
                         local_fixed_bindings.insert(context.clone(), bindings);
                     }
@@ -1174,7 +1196,7 @@ impl<'p> PreparedProjectedTransport<'p> {
         }).collect();
         Ok(Self {
             prepared, inventory, open_bodies, inventory_reads: plan.inventory_reads,
-            selection_reads: plan.from_roots.selection_reads, body_reads, local_fixed_bindings,
+            selection_reads: plan.from_roots.selection_reads, body_reads, local_fixed_bindings, named_retirements,
             observations: plan.from_roots.analysis.runtime_evidence,
         })
     }
@@ -1208,6 +1230,13 @@ impl<'p> PreparedProjectedTransport<'p> {
     > {
         self.local_fixed_bindings.iter().flat_map(|(context, points)| points.iter().copied()
             .map(move |(point, backing)| (&context.scope, context.instance.as_ref(), point, backing)))
+    }
+
+    pub(crate) fn named_scope_retirements(&self) -> impl Iterator<
+        Item = (&super::SemanticExecutionAddress, Option<&super::SemanticInstanceId>, NamedRetirement),
+    > {
+        self.named_retirements.iter().flat_map(|(context, rows)| rows.iter().copied()
+            .map(move |row| (&context.scope, context.instance.as_ref(), row)))
     }
 
     /// Lowering may use only exclusions for the exact selected body.
@@ -1691,15 +1720,15 @@ impl<'p> LocalEmissionPlan<'p> {
 /// A source transfer or a conditional proof requires the full plan, not
 /// treatment as another ordinary scope release.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct NamedRetirement {
-    pub(super) installed: SemanticFlowPoint,
-    pub(super) receiver: usize,
-    pub(super) endpoint: SemanticFlowEdge,
-    pub(super) guard: NamedRetirementGuard,
+pub(crate) struct NamedRetirement {
+    pub(crate) installed: SemanticFlowPoint,
+    pub(crate) receiver: usize,
+    pub(crate) endpoint: SemanticFlowEdge,
+    pub(crate) guard: NamedRetirementGuard,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum NamedRetirementGuard {
+pub(crate) enum NamedRetirementGuard {
     ProvenLive,
     /// The allocator success bit already stored by this declaration,
     /// not a new null/access test or a lexical guess about the owner.
