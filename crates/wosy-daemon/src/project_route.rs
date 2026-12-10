@@ -43,6 +43,12 @@ pub struct BuildEnvironment<'a> {
 }
 
 impl CommandPlan {
+    /// Only call for the explicitly selected primary artifact flow.
+    /// Independent dependency Check uses its own resolved primary target.
+    pub fn primary_artifact_name(&self) -> Result<&str, Error> {
+        self.selection.primary_artifact_name().map_err(|error| std::io::Error::other(error).into())
+    }
+
     pub fn load(workspace: &std::path::Path, requested: &crate::prepare::PreparationRequest) -> Result<Self, Error> {
         let target = requested.revision.target.as_ref().ok_or(Error::Invalid("command has no selected target/profile"))?;
         let mut selection = wosy_project::compilation_selection::Selection::load(

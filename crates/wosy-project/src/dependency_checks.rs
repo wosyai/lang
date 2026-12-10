@@ -11,6 +11,8 @@ pub struct PrimaryCheck {
     pub manifest: [u8; 32],
     pub target: String,
     pub profile: String,
+    /// Exact language-level artifact name from this dependency's primary manifest.
+    pub main_artifact_name: String,
     pub entry: PackageRelativePath,
     pub target_layout: TargetLayout,
     pub dependencies: Vec<String>,
@@ -77,14 +79,16 @@ fn primary(binding: &str, address: [u8; 32], document: &Table, manifest: [u8; 32
     let profiles = crate::parse_target_profiles(selected.get("profiles"))?;
     let artifacts = crate::parse_artifacts(selected.get("artifacts"))?;
     let main = &profiles.get(&profile).ok_or_else(|| format!("missing primary profile {profile}"))?.main_artifact;
-    let artifact = artifacts.get(main).and_then(|artifact| artifact.profiles.get(&profile))
+    let artifact = artifacts.get(main)
         .ok_or_else(|| format!("missing artifact {main} for primary profile {profile}"))?;
-    let target_layout = artifact.target_layout()?;
+    let target_layout = artifact.profiles.get(&profile)
+        .ok_or_else(|| format!("missing profile {profile} for artifact {main}"))?.target_layout()?;
+    let main_artifact_name = artifact.artifact.clone();
     let parameters = crate::compile_parameters::Parameters::load(document, selected,
         crate::compile_parameters::profile_table(selected, &profile)?, &Default::default(),
         dependencies.iter().cloned())?;
     Ok(PrimaryCheck { package: address, binding: binding.to_owned(), manifest, target, profile,
-        entry, target_layout, dependencies, parameters })
+        main_artifact_name, entry, target_layout, dependencies, parameters })
 }
 
 #[cfg(test)]

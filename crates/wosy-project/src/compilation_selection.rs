@@ -74,6 +74,15 @@ impl Selection {
             parameter_overrides: overrides.clone(), compile_parameters, project_configuration, dependency_inputs,
             manifest_digest: metadata.manifest, profile_inputs, local_package, package_sources })
     }
+    /// The logical artifact name selected by the primary flow. Never the
+    /// manifest's key for that artifact and never a backend/cache identity.
+    /// Package-wide Check callers must not substitute this for another flow.
+    pub fn primary_artifact_name(&self) -> Result<&str, String> {
+        if let Some(dependency) = &self.check_dependency { return Ok(&dependency.main_artifact_name); }
+        let (_, artifact, _, _) = self.configuration.artifact_profile(&self.target, &self.profile)?;
+        Ok(&artifact.artifact)
+    }
+
     pub fn comptime_package_matches(&self, package: [u8; 32], dependency_binding: Option<&str>) -> bool {
         let Some(binding) = dependency_binding else { return package == self.local_package; };
         let Some(resolved) = self.configuration.resolved_packages.get(binding) else { return false; };
