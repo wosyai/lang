@@ -169,6 +169,12 @@ impl PreparedExecution<'_> {
                     let bounds = super::pure::integer_bounds(path, value)?;
                     let low = bounds.low?;
                     let high = bounds.high?;
+                    if matches!(value, Value::IntegerProduct(_)) && low != high {
+                        // A product can have holes even when both factors
+                        // individually cover dense integer intervals.
+                        symbolic_bounds.push(IntegerInterval { low, high });
+                        continue;
+                    }
                     let step = exact_integer_step(value);
                     if let Some(step) = step.filter(|step| low != high && step > &BigInt::from(1)) {
                         strides.insert(IntegerProgression { low, high, step });

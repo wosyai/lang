@@ -316,7 +316,10 @@ impl PureOp {
                 let fixed = exact_integer_value(path, left).map(|factor| (factor, right))
                     .or_else(|| exact_integer_value(path, right).map(|factor| (factor, left)));
                 let Some((factor, other)) = fixed else {
-                    return one(Value::Integer(invariant_product_residue(ty, left, right)?));
+                    if let Some(constant) = invariant_product_residue(ty, left, right) {
+                        return one(Value::Integer(constant));
+                    }
+                    return one(Value::IntegerProduct(super::IntegerProduct::without_wrap(path, ty, left, right)?));
                 };
                 if !other.is_integer() { return None; }
                 if factor == BigInt::ZERO { return one(Value::Integer(Term::constant(0))); }
@@ -334,6 +337,9 @@ impl PureOp {
                 }
                 if factor == BigInt::from(-1) {
                     if let Some(term) = as_difference(other) { return wrap_difference(ty, path, term.negate()); }
+                }
+                if matches!(other, Value::IntegerProduct(_)) {
+                    return one(Value::IntegerProduct(super::IntegerProduct::without_wrap(path, ty, left, right)?));
                 }
                 let (term, scale, bias) = match other {
                     Value::ScaledInteger(value) => (value.term.clone(), &value.scale * &factor, &value.bias * &factor),
@@ -619,6 +625,17 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
 pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
     -> Option<Condition>
 {
+    if matches!(left, Value::IntegerProduct(_)) || matches!(right, Value::IntegerProduct(_)) {
+        if matches!((left, right), (Value::IntegerProduct(a), Value::IntegerProduct(b)) if std::sync::Arc::ptr_eq(a, b)) {
+            return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+        }
+        let left = integer_bounds(path, left)?;
+        let right = integer_bounds(path, right)?;
+        return super::IntegerBounds {
+            low: left.low.zip(right.high).map(|(a, b)| a - b),
+            high: left.high.zip(right.low).map(|(a, b)| a - b),
+        }.decide_zero(relation).map(Condition::Constant);
+    }
     if matches!(left, Value::MachineResidue(_)) || matches!(right, Value::MachineResidue(_)) {
         return super::MachineResidue::compare(path, left, right, relation);
     }
@@ -866,6 +883,7 @@ pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<supe
         Value::Integer(term) => Some(path.integers().bounds(term)),
         Value::IntegerDifference(term) => Some(path.integers().difference_bounds(term)),
         Value::IntegerQuotient(value) => Some(value.bounds(path)),
+        Value::IntegerProduct(value) => value.bounds(path),
         Value::MachineResidue(value) => Some(value.bounds(path)),
         Value::ScaledInteger(value) => Some(value.bounds(path)),
         Value::FloatIntegerProjection(value) => value.bounds(path),

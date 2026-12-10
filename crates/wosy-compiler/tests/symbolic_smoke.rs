@@ -1828,6 +1828,56 @@ fn a_counted_recursive_witness_selects_the_path_without_unrolling_or_fixing_payl
 }
 
 #[test]
+fn bounded_signed_products_keep_the_original_factors_and_can_be_transported() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "signed-factors.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i16, i16) observed = fn(left, right) {
+            if (left >= -4 && left <= -2 && right >= 2 && right <= 5) {
+                i16 product = core.mul_wrapping<i16>(left, right);
+                i16 nested = core.mul_wrapping<i16>(product, 2);
+                product == product && product >= -20 && product <= -4 && nested >= -40 && nested <= -8
+            } else { true }
+        };
+        i16(i16, i16) retained = fn(left, right) {
+            if (left >= -4 && left <= -2 && right >= 2 && right <= 5) {
+                core.mul_wrapping<i16>(left, right)
+            } else { 0 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observed".into(),
+    }).result else { panic!("typed observed product"); };
+    let mut execution = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual product paths"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty());
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "retained".into(),
+    }).result else { panic!("typed retained product"); };
+    let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("product output"); };
+    assert!(run.pending.is_empty());
+    let observations = run.returns.into_iter().map(|row| {
+        let [product]: [Value; 1] = row.outputs.try_into().unwrap();
+        (row.path, product)
+    }).collect::<Vec<_>>();
+    let selected = execution.select_state(&SemanticType::Primitive(SemanticPrimitive::I16), &observations).unwrap();
+    assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::IntegerObservations {
+        symbolic_bounds, strides, intervals, ..
+    } if strides.is_empty() && matches!(&symbolic_bounds[..], [bound]
+        if bound.low == (-20).into() && bound.high == (-4).into())
+        && matches!(&intervals[..], [zero] if zero.low == 0.into() && zero.high == 0.into())));
+}
+
+#[test]
 fn independent_wrapping_factors_keep_only_a_proved_invariant_residue() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "independent-factors.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

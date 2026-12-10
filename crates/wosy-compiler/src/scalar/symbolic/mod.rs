@@ -54,6 +54,8 @@ pub use float_projection::FloatProjection;
 pub use float_integer::FloatIntegerProjection;
 
 mod integer_quotient;
+mod integer_product;
+pub use integer_product::IntegerProduct;
 pub use integer_quotient::IntegerQuotient;
 mod machine_residue;
 pub use machine_residue::MachineResidue;
