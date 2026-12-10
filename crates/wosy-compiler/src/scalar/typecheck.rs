@@ -2815,6 +2815,15 @@ fn type_analysis_value(
             }
             inference.record_analysis_container(expr, AnalysisContainer::List);
         }
+        (C::State, ScalarExpression::Call { receiver: Some(receiver), name, type_arguments, arguments, .. })
+            if receiver == "core" && name == "source" =>
+        {
+            if !type_arguments.is_empty() || !arguments.is_empty() {
+                diagnostics.push(typing.diagnostic("B0004", "core.source takes no arguments", span));
+            } else {
+                inference.record_core_call_signature(expr, Vec::new(), &ScalarType::Unit, span);
+            }
+        }
         (C::Text, ScalarExpression::Utf8 { .. }) => {
             // Text literal is contextually accepted for the client output.
             // Normal program text still uses its selected std.utf8 type.

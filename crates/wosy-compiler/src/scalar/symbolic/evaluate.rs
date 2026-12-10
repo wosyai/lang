@@ -383,10 +383,53 @@ pub struct ReturnFacts {
     pub observations: PlaceObservations,
 }
 
+/// Identity of the exact typed call in the prepared (comment-independent)
+/// executable view. The source provider maps it to its original CST.
+pub struct PreparedSourceSite<'a> {
+    pub root: &'a Root,
+    pub occurrence: usize,
+    pub canonical: &'a wosy_syntax::SourceSpan,
+}
+
+pub struct StaticSourceMetadata {
+    pub original: wosy_syntax::SourceSpan,
+    pub ast_selector: String,
+    pub language_version: String,
+    pub file_hash: String,
+    pub line: String,
+}
+
+impl StaticSourceMetadata {
+    fn into_value(self) -> Value {
+        let text = |source: String| AnalysisOperand {
+            ty: SemanticType::Primitive(SemanticPrimitive::Unit), value: Value::Text(Arc::from(source)),
+        };
+        let number = |number: u32| AnalysisOperand {
+            ty: SemanticType::Primitive(SemanticPrimitive::U32), value: Value::Integer(Term::constant(number)),
+        };
+        let span = Value::AnalysisRecord(Arc::new(BTreeMap::from([
+            ("start".into(), number(self.original.range.start)), ("end".into(), number(self.original.range.end)),
+        ])));
+        Value::AnalysisRecord(Arc::new(BTreeMap::from([
+            ("pkg".into(), text(self.original.source.package)),
+            ("path".into(), text(self.original.source.path)),
+            ("span".into(), AnalysisOperand { ty: SemanticType::Primitive(SemanticPrimitive::Unit), value: span }),
+            ("ast_selector".into(), text(self.ast_selector)),
+            ("language_version".into(), text(self.language_version)),
+            ("file_hash".into(), text(self.file_hash)),
+            ("line".into(), text(self.line)),
+        ])))
+    }
+}
+
 pub trait RegionInputs {
     fn demand(
         &mut self, evaluator: &mut PreparedExecution<'_>, demand: RegionDemand<'_>, ids: &mut EvaluationIds,
     ) -> Option<Vec<RegionInputOutcome>>;
+
+    /// Supplies current original bytes and language authority from the
+    /// exact prepared revision. Missing metadata cannot invent a verdict.
+    fn source_metadata(&mut self, _: PreparedSourceSite<'_>) -> Option<StaticSourceMetadata> { None }
 
     fn wants_operand_observation(&self, _: &Root, _: usize) -> bool { false }
 
@@ -1480,6 +1523,31 @@ impl PreparedExecution<'_> {
                                     });
                                     result.pending.push(PendingExecution { root: root.clone(), point,
                                         trace: state.trace, path: state.path });
+                                    break 'step;
+                                }
+                                if operation == CoreOperationId::Source {
+                                    let location = match self.location(root, ordinal) {
+                                        SemanticLookup::Found(location) if args.is_empty() && in_analysis_argument => Some(location),
+                                        _ => None,
+                                    };
+                                    let source = location.as_ref().and_then(|canonical| {
+                                        let metadata = resolver.source_metadata(PreparedSourceSite {
+                                            root, occurrence: ordinal, canonical,
+                                        })?;
+                                        (metadata.original.source == canonical.source
+                                            && metadata.original.range.start <= metadata.original.range.end
+                                            && !metadata.ast_selector.is_empty()
+                                            && !metadata.language_version.is_empty()
+                                            && !metadata.file_hash.is_empty()).then_some(metadata)
+                                    });
+                                    if let Some(source) = source {
+                                        let node = Node::Expression(ordinal);
+                                        frame.values.insert(node, vec![source.into_value()]);
+                                        work.schedule((Point::Leave(node), state), current_activation.as_ref());
+                                    } else {
+                                        result.pending.push(PendingExecution { root: root.clone(), point,
+                                            path: state.path, trace: state.trace });
+                                    }
                                     break 'step;
                                 }
                                 if operation == CoreOperationId::SystemPanic && args.is_empty() {
@@ -3650,6 +3718,54 @@ mod tests {
         let [result] = closed.returns.as_slice() else { panic!("exact return"); };
         assert!(matches!(result.outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(0)));
         assert!(result.trace.steps().iter().any(|step| matches!(step, TraceStep::ExactInduction { .. })));
+    }
+
+    #[test]
+    fn source_in_authored_state_requires_authority_for_the_typed_call() {
+        struct Metadata;
+        impl RegionInputs for Metadata {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> { None }
+
+            fn source_metadata(&mut self, site: PreparedSourceSite<'_>) -> Option<StaticSourceMetadata> {
+                Some(StaticSourceMetadata {
+                    original: wosy_syntax::SourceSpan::new(site.canonical.source.clone(), wosy_syntax::ByteSpan::new(82, 95)),
+                    ast_selector: "0.1.2".into(), language_version: "test-selected".into(),
+                    file_hash: "test-pinned".into(), line: ".source = core.source();".into(),
+                })
+            }
+        }
+        let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
+        let parse = parse_source(source.clone(), r#"%%start
+            core.require(false, {
+                .stdout = "";
+                .stderr = "selected";
+                .code = 1;
+                .files = [{.path = "selected.json"; .state = {.source = core.source();};}];
+            });
+        %%end"#.into(), &[]);
+        assert!(parse.diagnostics.is_empty(), "{:?}", parse.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parse.result.canonical_cst()), vec![])],
+            vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let root = (&source).into();
+        let SemanticLookup::Found(no_authority) = evaluator.check_roots(&root, crate::symbolic::RootCoverage::MainFlowOnly,
+            &mut NoDemands) else { panic!("typed roots"); };
+        assert_eq!(evaluator.finish_closed_contracts(&no_authority).unwrap(), None);
+        let SemanticLookup::Found(roots) = evaluator.check_roots(&root, crate::symbolic::RootCoverage::MainFlowOnly,
+            &mut Metadata) else { panic!("typed roots"); };
+        let Some(crate::symbolic::ClosedContracts::FirstViolation(output)) =
+            evaluator.finish_closed_contracts(&roots).unwrap() else { panic!("source-bound output"); };
+        let crate::symbolic::AuthoredFileContent::State(state) = &output.files[0].content else {
+            panic!("authored state");
+        };
+        let metadata = &state["value"]["source"]["value"];
+        assert_eq!(metadata["path"]["value"], "main.w");
+        assert_eq!(metadata["ast_selector"]["value"], "0.1.2");
+        assert_eq!(metadata["span"]["value"]["start"]["value"], 82);
     }
 
     #[test]

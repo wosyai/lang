@@ -381,7 +381,7 @@ impl SemanticOccurrence<'_> {
                 | C::FloatToSintTrunc | C::FloatToUintTrunc | C::FloatTrunc | C::FloatExtend
                 | C::Bitcast | C::Offset | C::PointerCast | C::AddWrapping | C::SubWrapping
                 | C::MulWrapping | C::DivTrunc | C::Rem | C::FloatFloor | C::FloatCeil
-                | C::FloatRoundNearest | C::Require | C::Narrow => None,
+                | C::FloatRoundNearest | C::Require | C::Narrow | C::Source => None,
             };
         }
         if self.storage == Some(SemanticStorage::Null) {

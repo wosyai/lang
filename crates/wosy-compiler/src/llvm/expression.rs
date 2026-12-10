@@ -1060,6 +1060,7 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         SystemPanic => "system_panic",
         Require => "require",
         Narrow => "narrow",
+        Source => "source",
         ThisArtifactId => "this_artifact_id",
         DeclareArtifact => "declare_artifact",
         IntTrunc => "int_trunc",

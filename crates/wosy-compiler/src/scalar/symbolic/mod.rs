@@ -38,7 +38,7 @@ mod exact_cycle;
 pub use exact_cycle::ExactCycleCertificate;
 mod evaluate;
 
-pub use evaluate::{RuntimeIndexRelation, AnalysisOperand, CallCompletion, ClosedReturn, ConditionedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, ObservationEffect, ObservationEffectKind, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, RegionObservedOperand, RegionOperandObservation, ReturnFacts, ReturnRefinement, RootCall, SymbolicClosure, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
+pub use evaluate::{RuntimeIndexRelation, AnalysisOperand, CallCompletion, ClosedReturn, ConditionedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, ObservationEffect, ObservationEffectKind, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, PreparedSourceSite, StaticSourceMetadata, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, RegionObservedOperand, RegionOperandObservation, ReturnFacts, ReturnRefinement, RootCall, SymbolicClosure, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
 
 mod scalar_order;
 mod machine_scalar;
