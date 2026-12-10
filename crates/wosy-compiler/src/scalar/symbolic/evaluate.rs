@@ -1226,6 +1226,7 @@ struct QualifiedWidenSource {
 #[derive(Clone)]
 enum RawArrayPayload {
     Literal { ty: SemanticType, layout: super::super::ScalarLayout },
+    Widen { ty: SemanticType, layout: super::super::ScalarLayout },
     Generated,
 }
 
@@ -3269,17 +3270,10 @@ impl PreparedExecution<'_> {
                                 let SemanticType::Array { element, length: checked } = &ty else { return None; };
                                 if element.as_ref() != &field.element || *checked != length { return None; }
                                 let extent = ArrayIndex::from(Term::constant(length));
-                                let payload = match one(&frame.values, value_node)? {
-                                    Value::Array(array) if array.length() == Term::constant(length) => {
-                                        let SemanticLookup::Found(layout) = self.type_layout(root, &ty) else { return None; };
-                                        RawArrayPayload::Literal { ty, layout }
-                                    }
-                                    Value::SparseArray(array) if array.cells.element == field.element
-                                        && array.extent.condition(&state.path, &extent, Relation::Eq)
-                                            .is_some_and(|test| state.path.fact(&test) == ConditionFact::AlwaysTrue) =>
-                                        RawArrayPayload::Generated,
-                                    _ => return None,
-                                };
+                                let stored = one(&frame.values, value_node)?;
+                                if !matches!(stored, Value::Place(_) | Value::Array(_) | Value::SparseArray(_)) { return None; }
+                                let SemanticLookup::Found(layout) = self.type_layout(root, &ty) else { return None; };
+                                let payload = RawArrayPayload::Widen { ty, layout };
                                 (extent, payload, Point::PublishQualifiedArray { value })
                             }
                             _ => return None,
@@ -3303,7 +3297,9 @@ impl PreparedExecution<'_> {
                     if field.widened_length.is_some() && !frame.allocator_returns.contains_key(&slot)
                         && !frame.qualified_widen_entries.contains_key(&value)
                     {
-                        let place = self.fixed_widen_source_place(root, value, frame, &state.modules, &state.memory);
+                        let place = match one(&frame.values, Node::Expression(value)) {
+                            Some(Value::Place(source)) => Some(source.clone()), _ => None,
+                        };
                         frame.qualified_widen_entries.insert(value, QualifiedWidenSource { memory: state.memory.clone(), place });
                     }
                     if let Some(returned) = frame.allocator_returns.remove(&slot) {
@@ -3321,7 +3317,7 @@ impl PreparedExecution<'_> {
                         };
                         let mut copies = Vec::new();
                         if field.widened_length.is_none() || copy_entry.as_ref()
-                            .is_some_and(|source| state.memory.preserves_entry_cells(&source.memory))
+                            .is_some_and(|source| source.place.is_none() && state.memory.preserves_entry_cells(&source.memory))
                         {
                             copies.push((state.path.clone(), None, state.initial_arrays.clone()));
                         } else {
@@ -3343,9 +3339,9 @@ impl PreparedExecution<'_> {
                         }
                         for (path, copied, observations) in copies {
                             let valid_source = copied.as_ref().is_none_or(|source| match (&payload, source) {
-                                (RawArrayPayload::Literal { ty: SemanticType::Array { length, .. }, .. }, Value::Array(array)) =>
+                                (RawArrayPayload::Widen { ty: SemanticType::Array { length, .. }, .. }, Value::Array(array)) =>
                                     array.length() == Term::constant(*length),
-                                (RawArrayPayload::Generated, Value::SparseArray(array)) => array.cells.element == field.element
+                                (RawArrayPayload::Widen { .. }, Value::SparseArray(array)) => array.cells.element == field.element
                                     && array.extent.condition(&path, &extent, Relation::Eq)
                                         .is_some_and(|same| path.fact(&same) == ConditionFact::AlwaysTrue),
                                 _ => false,
@@ -4077,6 +4073,21 @@ impl PreparedExecution<'_> {
                     frame.selected.insert(occurrence, selected);
                 } else if let Point::Execute(Node::Expression(ordinal)) = point {
                     frame.match_views.remove(&ordinal);
+                    if graph.successors(Point::Leave(Node::Expression(ordinal))).iter().any(|edge|
+                        edge.to == (Point::MaterializeQualifiedArray { value: ordinal }) && edge.guard == Guard::Next)
+                    {
+                        if let Some(place) = self.fixed_widen_source_place(root, ordinal, frame,
+                            &state.modules, &state.memory, &state.path)
+                        {
+                            // The source producer evaluates its address at
+                            // this point. The allocator runs before Copy
+                            // actually reads the source array bytes.
+                            let node = Node::Expression(ordinal);
+                            frame.values.insert(node, vec![Value::Place(place)]);
+                            work.schedule((Point::Leave(node), state), current_activation.as_ref());
+                            break 'step;
+                        }
+                    }
                     let mut missing_shift_policy = false;
                     let selected = frame.selected.remove(&ordinal).or_else(|| {
                         if !self.prepared.has_integer_mode_bindings() { return None; }
@@ -5702,7 +5713,7 @@ impl PreparedExecution<'_> {
     }
 
     fn fixed_widen_source_place(
-        &mut self, root: &Root, value: usize, frame: &Frame, modules: &ModuleCells, memory: &Memory<Value>,
+        &mut self, root: &Root, value: usize, frame: &Frame, modules: &ModuleCells, memory: &Memory<Value>, path: &PathCondition,
     ) -> Option<SymbolicPlace> {
         let SemanticLookup::Found(operation) = self.operation(root, value) else { return None; };
         let cell_place = |storage: &SemanticStorageFact| {
@@ -5748,10 +5759,11 @@ impl PreparedExecution<'_> {
             }
             _ => return None,
         };
-        let located = matches!(observe_place(&place, memory), Some(Value::Array(_) | Value::SparseArray(_)));
-        let actual_indexed_read = matches!(operation.operation, Op::LoadPlace | Op::LoadIndexedPlace)
-            && matches!(one(&frame.values, Node::Expression(value)), Some(Value::Array(_) | Value::SparseArray(_)));
-        (located || actual_indexed_read).then_some(place)
+        let established = match &place {
+            SymbolicPlace::Index { .. } => indexed_address_is_in_range(&place, path, memory),
+            _ => place.has_address(),
+        };
+        (established && observed_pointer_operand(&Value::Place(place.clone()), memory)).then_some(place)
     }
 
     fn selected_allocator_value<'a>(
@@ -6762,18 +6774,18 @@ fn initialize_raw_array(
 ) -> Option<Value> {
     let RawArrayInitialization { view, payload } = backing;
     let Value::RawAllocation(data) = initialized_cell(&view.allocation, memory)? else { return None; };
-    let updated = match payload {
-        RawArrayPayload::Literal { ty, layout } => {
+    let updated = match (payload, initialized) {
+        (RawArrayPayload::Literal { ty, layout } | RawArrayPayload::Widen { ty, layout }, Value::Array(_)) => {
             let (mut accepted, outside) = data.written(path, &view.address, &ty, &layout, initialized)?;
             if !outside.is_empty() || accepted.len() != 1 { return None; }
             accepted.pop()?.1
         }
-        RawArrayPayload::Generated => {
-            let Value::SparseArray(array) = initialized else { return None; };
+        (RawArrayPayload::Generated | RawArrayPayload::Widen { .. }, Value::SparseArray(array)) => {
             if array.cells.element != view.element || !array.extent.condition(path, &view.extent, Relation::Eq)
                 .is_some_and(|same| path.fact(&same) == ConditionFact::AlwaysTrue) { return None; }
             data.written_generated(path, &view.address, &view.layout, array)?
         }
+        _ => return None,
     };
     memory.write(ids, &view.allocation, Value::RawAllocation(updated))
         .then(|| Value::ReboundArray(Arc::new(view)))
