@@ -1271,7 +1271,9 @@ u8() probe = fn {
         let ir = render_prepared_projected_case(&prepared, &plan)
             .unwrap_or_else(|error| panic!("{target:?}: {error}"));
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 2, "{target:?}: {ir}");
-        assert!(ir.contains("forwarded_original_backing"), "{target:?}: {ir}");
+        assert_eq!(ir.lines().filter(|line| line.contains("returned_original_backing") && line.contains(" = alloca ")).count(), 2,
+            "each caller receives into one separate original backing slot: {target:?}: {ir}");
+        assert!(!ir.contains("forwarded_original_backing"), "there is no redundant local receipt copy: {target:?}: {ir}");
     }
 }
 
