@@ -4352,9 +4352,16 @@ impl PreparedExecution<'_> {
                 | SemanticPrimitive::U16 | SemanticPrimitive::U32 | SemanticPrimitive::U64 | SemanticPrimitive::U128
                 | SemanticPrimitive::Char | SemanticPrimitive::F32 | SemanticPrimitive::F64
             )) || (parametric && matches!(ty, SemanticType::TypeParameter(_))))) { return None; }
-            let SemanticLookup::Found(flow) = self.flow(&root) else { return None; };
+            let SemanticLookup::Found(graph) = self.graph(&root) else { return None; };
+            // Inspect every structurally possible branch from the real
+            // entry. Descriptive-only occurrences (e.g. an allocation's
+            // query placeholder) can have disconnected internal edges but
+            // cannot contribute an effect to this execution.
+            let mut points = vec![graph.entry()];
             let mut visited = HashSet::new();
-            for point in flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter(|point| visited.insert(*point)) {
+            while let Some(point) = points.pop() {
+                if !visited.insert(point) { continue; }
+                points.extend(graph.successors(point).iter().rev().map(|edge| edge.to));
                 match point {
                     Point::SelectInvocation { occurrence } => {
                         let SemanticLookup::Found(call) = self.invocation(&root, occurrence) else { return None; };
