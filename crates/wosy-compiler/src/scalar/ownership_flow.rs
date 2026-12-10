@@ -1551,6 +1551,11 @@ i32() inspect = fn {
         use super::super::ownership_resources::{self as resources, Placement, State};
         let facts = lower_local_origins(&mut query, &root).expect("same prepared body");
         let [binding] = facts.bindings.as_slice() else { panic!("expected one binding"); };
+        let ports = facts.resource_ports();
+        assert!(matches!(ports.bindings.as_slice(),
+            [super::super::ownership_analysis::ResourcePort::Binding { installed, receiver: 0, .. }]
+                if *installed == materialization.binding));
+        assert!(ports.fields.is_empty() && ports.explicit.is_empty());
         let success = binding.success_edge.expect("guarded success");
         let failure = binding.failure_edge.expect("guarded failure");
         assert_ne!(success, failure);

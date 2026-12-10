@@ -7,11 +7,11 @@ use super::ownership_closures::{observe_descriptors, DescriptorDemand};
 use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginFacts, LoweringError,
     ProjectedArgumentDemand, ProjectedReturnDemand};
 use super::ownership_origins::{Loan, Point};
-use super::ownership_prepare::{IndexComparison, IndexRelation};
+use super::ownership_prepare::{IndexComparison, IndexRelation, ResourceIntent};
 use super::ownership_resources::{self, MatchingRegionOwner, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, SummarySource};
-use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowPoint, SemanticNode, SemanticReads, SemanticStorageFact};
+use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticReads, SemanticStorageFact};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) enum BodyDerivation {
@@ -49,7 +49,37 @@ pub(super) enum OriginPort {
         position: usize, path: Vec<super::ownership_subplaces::Segment> },
 }
 
+/// Potential resource subjects anchored to authored Prepare effects.
+/// Identity of a materialized allocation is a later proof, not this port.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ResourcePort {
+    Binding { installed: SemanticFlowPoint, receiver: usize, storage: SemanticStorageFact },
+    Field { constructed: SemanticFlowPoint, field: SemanticProjection },
+    Explicit { executed: SemanticFlowPoint, intent: ResourceIntent },
+}
+
+pub(super) struct ResourcePorts {
+    pub(super) bindings: Vec<ResourcePort>,
+    pub(super) fields: Vec<ResourcePort>,
+    pub(super) explicit: Vec<ResourcePort>,
+}
+
 impl LocalOriginFacts {
+    pub(super) fn resource_ports(&self) -> ResourcePorts {
+        let points = self.points.iter().map(|(anchor, point)| (*point, *anchor)).collect::<HashMap<Point, _>>();
+        ResourcePorts {
+            bindings: self.bindings.iter().map(|site| ResourcePort::Binding {
+                installed: points[&site.install], receiver: site.position, storage: site.storage.clone(),
+            }).collect(),
+            fields: self.qualified_fields.iter().map(|site| ResourcePort::Field {
+                constructed: points[&site.at], field: site.field.clone(),
+            }).collect(),
+            explicit: self.resource_observations.iter().map(|row| ResourcePort::Explicit {
+                executed: points[&row.point], intent: row.intent,
+            }).collect(),
+        }
+    }
+
     pub(super) fn origin_ports(&self) -> BTreeMap<Loan, OriginPort> {
         let points = self.points.iter().map(|(anchor, point)| (*point, *anchor)).collect::<HashMap<Point, _>>();
         let local = self.sites.iter().map(|site|
