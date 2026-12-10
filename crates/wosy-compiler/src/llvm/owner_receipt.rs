@@ -255,6 +255,32 @@ pub(super) fn projected_backing_retirement<'ctx, 'module>(
     emit
 }
 
+/// Lower one selected, already-live handoff edge. The materializer owns
+/// both the physical base and its saved callback. Publication writes the
+/// two transport pieces before clearing the original local retirement bit.
+#[cfg(test)]
+pub(super) fn publish_projected_owner<'ctx, 'module>(
+    context: &'ctx Context,
+    state: &mut EmitState<'ctx, 'module>,
+    output: usize,
+    projected: &ProjectedBackingSlot<'ctx>,
+    materialized: ownership::NamedObjectStorage<'ctx>,
+    materialized_live: PointerValue<'ctx>,
+    allocation_type: &ScalarType,
+    captured_allocator: bool,
+) -> Result<(), String> {
+    let receipt = state.return_owner_slots.get(&output).copied()
+        .ok_or("projected backing has no selected return owner slot")?;
+    let typed_retirement = projected_backing_retirement(context, state, allocation_type, captured_allocator)?;
+    projected.write_live_backing(context, state.builder, materialized.pointer, typed_retirement)?;
+    OwnerReceipt::write_release(context, state.builder, receipt, materialized.release)?;
+    let presence = state.builder.build_load(context.bool_type(), materialized_live, "published_backing_live")
+        .map_err(builder_error)?.into_int_value();
+    state.return_owner_flags.insert(output, presence);
+    state.builder.build_store(materialized_live, context.bool_type().const_zero()).map_err(builder_error)?;
+    Ok(())
+}
+
 // Standard array memory that is still observed through a returned plain
 // carrier travels with the ordinary checked owner, not with the raw pointer.
 // Both allocations remain separate and neither changes its source layout.
