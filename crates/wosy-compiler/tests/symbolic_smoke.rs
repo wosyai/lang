@@ -1806,6 +1806,51 @@ fn free_all_invokes_the_actual_allocator_field_without_an_implicit_receiver() {
 }
 
 #[test]
+fn a_relational_repetition_count_is_certified_without_narrowing_the_payload() {
+    struct FactoryGate;
+    impl RegionInputs for FactoryGate {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_generator(&self, target: &SemanticInstanceId, _: &SemanticInvocationTarget) -> bool {
+            target.template.function.name == "factory"
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "relational-count.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u64(u64) factory = fn(index) { index };
+        unit(u64, u8) report = fn(divisor, payload) {
+            if (divisor >= 2 && divisor < 1000000000000000) {
+                u64 dividend = core.add_wrapping<u64>(divisor, 1);
+                u64 count = core.div_trunc<u64>(dividend, divisor);
+                u64[] sequence = [factory; count];
+                core.require(core.array_len(&sequence) == 0, {.stdout = ""; .stderr = "one callback"; .code = 1;
+                    .files = [{.path = "selected.json"; .state = {.payload = payload;};}];});
+            };
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "report".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed fixture"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let main = evaluator.partition_symbolic_callable_with_inputs(body.template_id().unwrap(), &mut FactoryGate);
+    let SemanticLookup::Found(run) = &main else { panic!("prepared symbolic root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.contract_failures.iter().any(|failure| failure.trace.steps().into_iter()
+        .any(|step| matches!(step, TraceStep::ExactGenerator { .. }))));
+    let roots = CheckRoots { main, target_main: None, additional: vec![], additional_bindings: vec![], missing_templates: vec![] };
+    let Some(ClosedContracts::FirstViolation(output)) = evaluator.finish_closed_contracts(&roots).unwrap()
+        else { panic!("the exact relation certifies one callback without materializing the extent"); };
+    assert_eq!(output.stderr, "one callback");
+    let AuthoredFileContent::State(state) = &output.files[0].content else { panic!("typed witness"); };
+    assert_eq!(state["value"]["payload"]["value"]["minimum"], 0);
+    assert_eq!(state["value"]["payload"]["value"]["maximum"], 255);
+}
+
+#[test]
 fn a_counted_recursive_witness_selects_the_path_without_unrolling_or_fixing_payload() {
     struct MechanicalOnly;
     impl RegionInputs for MechanicalOnly {

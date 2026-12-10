@@ -45,15 +45,29 @@ impl PreparedExecution<'_> {
     pub fn materialize_authored_output(&mut self, witnesses: &[&ContractFailure])
         -> Result<AuthoredCheckOutput, AuthoredOutputError>
     {
+        self.materialize_authored_output_for_counts(witnesses, None)
+    }
+
+    pub(super) fn materialize_authored_output_for_counts(
+        &mut self, witnesses: &[&ContractFailure], chosen: Option<&[num_bigint::BigInt]>,
+    ) -> Result<AuthoredCheckOutput, AuthoredOutputError> {
         use AuthoredOutputError as Error;
         let first = witnesses.first().ok_or(Error::Empty)?;
-        let repetitions = first.trace.exact_repetition_counts(&first.path).ok_or(Error::StateNotRefined)?;
-        for witness in witnesses.iter().skip(1) {
+        let inferred;
+        let counts = if let Some(chosen) = chosen { chosen } else {
+            inferred = first.trace.exact_repetition_counts(&first.path).ok_or(Error::StateNotRefined)?;
+            &inferred
+        };
+        for witness in witnesses {
             if witness.root != first.root || witness.occurrence != first.occurrence
                 || witness.kind != first.kind || !witness.trace.same_structure(&first.trace)
             { return Err(Error::MismatchedStructuralPath); }
-            let other = witness.trace.exact_repetition_counts(&witness.path).ok_or(Error::StateNotRefined)?;
-            if repetitions != other { return Err(Error::MismatchedStructuralPath); }
+            if chosen.is_none() {
+                let other = witness.trace.exact_repetition_counts(&witness.path).ok_or(Error::StateNotRefined)?;
+                if counts != other { return Err(Error::MismatchedStructuralPath); }
+            } else if !witness.trace.proves_repetition_counts(&witness.path, counts) {
+                return Err(Error::StateNotRefined);
+            }
         }
         let values: Values = witnesses.iter().map(|w| (w.path.clone(), w.output.clone())).collect();
         let stdout = singleton_text(&self.named(&values, "stdout")?, "stdout")?;

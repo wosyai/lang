@@ -65,15 +65,23 @@ impl TraceCount<'_> {
         }
     }
 
-    pub(super) fn constrain(self, path: &PathCondition, count: &BigInt) -> Option<PathCondition> {
-        let equals = match self {
-            Self::Generated(extent) => extent.against_constant(path, count, Relation::Eq)?,
-            Self::Inductive(extent) => Condition::Compare(
-                Difference::new(extent.clone(), Term::constant(count.clone())), Relation::Eq),
+    pub(super) fn refine(self, path: &PathCondition, relation: Relation, count: &BigInt)
+        -> Option<Vec<PathCondition>>
+    {
+        let bounds = self.bounds(path);
+        let delta = super::IntegerBounds {
+            low: bounds.low.map(|low| low - count),
+            high: bounds.high.map(|high| high - count),
         };
-        let mut refined = path.refine(&equals, true);
-        if refined.len() != 1 { return None; }
-        refined.pop()
+        if let Some(truth) = delta.decide_zero(relation) {
+            return Some(if truth { vec![path.clone()] } else { Vec::new() });
+        }
+        let condition = match self {
+            Self::Generated(extent) => extent.against_constant(path, count, relation)?,
+            Self::Inductive(extent) => Condition::Compare(
+                Difference::new(extent.clone(), Term::constant(count.clone())), relation),
+        };
+        Some(path.refine(&condition, true))
     }
 }
 
@@ -116,6 +124,15 @@ impl PathTrace {
             TraceStep::ExactInduction { repeat_count, .. } => Some(repeat_count.as_ref().map(|count| (TraceCount::Inductive(count), 0))),
             _ => None,
         })
+    }
+
+    pub(super) fn proves_repetition_counts(&self, path: &PathCondition, chosen: &[BigInt]) -> bool {
+        let mut chosen = chosen.iter().rev();
+        self.repetitions().all(|item| {
+            let (Some((extent, minimum)), Some(count)) = (item, chosen.next()) else { return false; };
+            count >= &minimum.into()
+                && extent.refine(path, Relation::Ne, count).is_some_and(|rows| rows.is_empty())
+        }) && chosen.next().is_none()
     }
 
     /// A report's path identity contains exact corridor counts, not the

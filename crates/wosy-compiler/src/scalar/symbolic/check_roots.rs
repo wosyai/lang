@@ -194,16 +194,37 @@ impl CheckRoots {
             || self.additional_bindings.iter().any(|work| incomplete_group(&work.contexts))
     }
 
-    fn ready_witness(&self) -> Option<(&ExecutionPartition, &ContractFailure)> {
-        self.partitions().filter(|execution| !execution.contract_failures.is_empty() && !self.has_missing_sibling(execution))
-            .find_map(|execution| execution.contract_failures.iter().find(|witness|
-            !uses_unexpanded_summary(witness)
-                && structural_counts(witness).is_some()
-                && !self.search_siblings(execution).any(|sibling|
-                    sibling.pending.iter().any(|open| open.trace.could_extend_to(&witness.trace))))
-            .map(|witness| (execution, witness)))
+    fn structural_siblings<'a>(&'a self, execution: &'a ExecutionPartition, first: &'a ContractFailure)
+        -> impl Iterator<Item = &'a ContractFailure> + 'a
+    {
+        self.search_siblings(execution)
+            .flat_map(|other| &other.contract_failures).filter(move |other|
+                other.root == first.root && other.occurrence == first.occurrence && other.kind == first.kind
+                    && other.trace.same_structure(&first.trace))
     }
 
+    fn ready_witness(&self) -> Option<(&ExecutionPartition, &ContractFailure, Vec<num_bigint::BigInt>)> {
+        for execution in self.partitions().filter(|execution|
+            !execution.contract_failures.is_empty() && !self.has_missing_sibling(execution))
+        {
+            for witness in &execution.contract_failures {
+                if uses_unexpanded_summary(witness) || self.search_siblings(execution).any(|sibling|
+                    sibling.pending.iter().any(|open| open.trace.could_extend_to(&witness.trace)))
+                { continue; }
+                let Some(counts) = structural_counts(witness) else { continue; };
+                // An unclassified relation on a sibling may still contribute
+                // observations to the selected structural path. Only a
+                // contradictory exact recipe may remove that sibling.
+                if counts.is_empty() || self.structural_siblings(execution, witness).all(|other|
+                    constrain_counts(other, &counts).is_some_and(|paths| paths.iter().all(|path|
+                        other.trace.proves_repetition_counts(path, &counts))))
+                {
+                    return Some((execution, witness, counts));
+                }
+            }
+        }
+        None
+    }
 }
 
 fn uses_unexpanded_summary(witness: &ContractFailure) -> bool {
@@ -216,18 +237,66 @@ fn repeated_corridors(trace: &super::PathTrace) -> Option<Vec<(super::trace::Tra
     Some(terms)
 }
 
-/// Choosing the exact counts materializes one structural path without
-/// forcing arbitrary concrete values for the requested output state.
+/// Choose feasible repetition counts by their exact comparison
+/// predicates, never by assuming that an interval envelope is dense.
 fn structural_counts(row: &ContractFailure) -> Option<Vec<num_bigint::BigInt>> {
-    let mut path = row.path.clone();
-    let mut counts = Vec::new();
-    for (extent, minimum) in repeated_corridors(&row.trace)? {
-        let count = extent.bounds(&path).low?;
-        if count < minimum.into() { return None; }
-        path = extent.constrain(&path, &count)?;
-        counts.push(count);
+    use super::Relation::{Eq, Ge, Le};
+    let extents = repeated_corridors(&row.trace)?;
+    let mut frontier = vec![row.path.clone()];
+    // Install the actual structural minima before choosing any coordinate,
+    // so selecting an early count cannot destroy a feasible later one.
+    for &(extent, minimum) in &extents {
+        frontier = refine_count(&frontier, extent, Ge, &minimum.into())?;
+        if frontier.is_empty() { return None; }
+    }
+    let mut counts = Vec::with_capacity(extents.len());
+    for (extent, _) in extents {
+        let mut bounds = frontier.iter().map(|path| extent.bounds(path));
+        let first = bounds.next()?;
+        let (mut low, mut high) = (first.low?, first.high?);
+        for bounds in bounds {
+            low = low.min(bounds.low?);
+            high = high.max(bounds.high?);
+        }
+        if let Some(smallest) = refine_count(&frontier, extent, Eq, &low).filter(|rows| !rows.is_empty()) {
+            frontier = smallest;
+            counts.push(low);
+            continue;
+        }
+        while low < high {
+            let middle = &low + (&high - &low) / 2_u8;
+            if refine_count(&frontier, extent, Le, &middle)?.is_empty() {
+                low = middle + 1_u8;
+            } else {
+                high = middle;
+            }
+        }
+        frontier = refine_count(&frontier, extent, Eq, &low)?;
+        if frontier.is_empty() { return None; }
+        counts.push(low);
     }
     Some(counts)
+}
+
+fn refine_count(
+    frontier: &[super::PathCondition], extent: super::trace::TraceCount<'_>,
+    relation: super::Relation, count: &num_bigint::BigInt,
+) -> Option<Vec<super::PathCondition>> {
+    let mut rows = Vec::new();
+    for path in frontier { rows.extend(extent.refine(path, relation, count)?); }
+    Some(rows)
+}
+
+fn constrain_counts(row: &ContractFailure, counts: &[num_bigint::BigInt]) -> Option<Vec<super::PathCondition>> {
+    let extents = repeated_corridors(&row.trace)?;
+    if counts.len() != extents.len() { return None; }
+    let mut paths = vec![row.path.clone()];
+    for ((extent, minimum), count) in extents.into_iter().zip(counts) {
+        if count < &minimum.into() { return Some(Vec::new()); }
+        paths = refine_count(&paths, extent, super::Relation::Eq, count)?;
+        if paths.is_empty() { break; }
+    }
+    Some(paths)
 }
 
 impl PreparedExecution<'_> {
@@ -291,8 +360,8 @@ impl PreparedExecution<'_> {
         // Similarly, a concrete check failure does not need to finish an
         // unrelated call. Wait if unfinished work can still affect the
         // precision of this same structural report.
-        if let Some((execution, first)) = roots.ready_witness() {
-            let output = self.output_for_structural_path(roots, execution, first)?;
+        if let Some((execution, first, counts)) = roots.ready_witness() {
+            let output = self.output_for_structural_path(roots, execution, first, &counts)?;
             let span = match self.location(&first.root, first.occurrence) {
                 SemanticLookup::Found(span) => Some(span), _ => None,
             };
@@ -317,29 +386,23 @@ impl PreparedExecution<'_> {
         Ok((Some(CheckVerdict::Success), None))
     }
 
-    fn output_for_structural_path(&mut self, roots: &CheckRoots, execution: &ExecutionPartition, first: &ContractFailure)
-        -> Result<AuthoredCheckOutput, AuthoredOutputError>
-    {
-        let counts = structural_counts(first).ok_or(AuthoredOutputError::StateNotRefined)?;
-        let same = roots.search_siblings(execution)
-            .flat_map(|other| &other.contract_failures).filter(|other|
-            other.root == first.root && other.occurrence == first.occurrence && other.kind == first.kind
-            && other.trace.same_structure(&first.trace));
+    fn output_for_structural_path(
+        &mut self, roots: &CheckRoots, execution: &ExecutionPartition, first: &ContractFailure,
+        counts: &[num_bigint::BigInt],
+    ) -> Result<AuthoredCheckOutput, AuthoredOutputError> {
+        let same = roots.structural_siblings(execution, first);
         if counts.is_empty() {
             return self.materialize_authored_output(&same.collect::<Vec<_>>());
         }
-        let rows = same.filter_map(|other| {
-            let mut path = other.path.clone();
-            let extents = repeated_corridors(&other.trace)?;
-            if counts.len() != extents.len() { return None; }
-            for ((extent, minimum), count) in extents.into_iter().zip(&counts) {
-                if count < &minimum.into() { return None; }
-                path = extent.constrain(&path, count)?;
-            }
-            Some(ContractFailure { root: other.root.clone(), occurrence: other.occurrence, kind: other.kind,
-                path, trace: other.trace.clone(), output: other.output.clone() })
-        }).collect::<Vec<_>>();
-        self.materialize_authored_output(&rows.iter().collect::<Vec<_>>())
+        let mut rows = Vec::new();
+        for other in same {
+            let paths = constrain_counts(other, counts).ok_or(AuthoredOutputError::StateNotRefined)?;
+            rows.extend(paths.into_iter().map(|path| ContractFailure {
+                root: other.root.clone(), occurrence: other.occurrence, kind: other.kind,
+                path, trace: other.trace.clone(), output: other.output.clone(),
+            }));
+        }
+        self.materialize_authored_output_for_counts(&rows.iter().collect::<Vec<_>>(), Some(counts))
     }
 
     /// The orchestration layer calls this after a complete work partition.
@@ -349,10 +412,10 @@ impl PreparedExecution<'_> {
     {
         if !roots.is_closed() { return Ok(None); }
         if !roots.belongs_to(self.prepared) { return Err(AuthoredOutputError::MismatchedPreparedSnapshot); }
-        let Some((execution, first)) = roots.ready_witness() else {
+        let Some((execution, first, counts)) = roots.ready_witness() else {
             return Ok(if roots.violations().next().is_some() { None } else { Some(ClosedContracts::NoViolation) });
         };
-        self.output_for_structural_path(roots, execution, first).map(|output| Some(ClosedContracts::FirstViolation(output)))
+        self.output_for_structural_path(roots, execution, first, &counts).map(|output| Some(ClosedContracts::FirstViolation(output)))
     }
 
     pub fn check_roots(
