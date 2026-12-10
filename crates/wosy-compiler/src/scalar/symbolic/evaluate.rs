@@ -7089,13 +7089,25 @@ fn observed_aggregate_ancestor(place: &SymbolicPlace, path: &PathCondition, memo
     if let Some(value) = observe_place(place, memory) { return Some(value.clone()); }
     match place {
         SymbolicPlace::Index { source, index } => {
-            let Value::Array(array) = observed_aggregate_ancestor(source, path, memory)? else { return None; };
-            let mut selected = array.project_index(path, index);
-            if !selected.outside.is_empty() || !selected.unresolved.is_empty() || selected.values.len() != 1 {
-                return None;
+            match observed_aggregate_ancestor(source, path, memory)? {
+                Value::Array(array) => {
+                    let mut selected = array.project_index(path, index);
+                    if !selected.outside.is_empty() || !selected.unresolved.is_empty() || selected.values.len() != 1 {
+                        return None;
+                    }
+                    let (covered, value) = selected.values.pop()?;
+                    covered.covers(path).then_some(value)
+                }
+                Value::SparseArray(array) => {
+                    let inside = index.within_extent(path, &array.extent)?;
+                    if path.fact(&inside) != ConditionFact::AlwaysTrue { return None; }
+                    let mut cells = array.cells.read_index(path, index);
+                    if cells.len() != 1 { return None; }
+                    let (covered, CellContent::Known(value)) = cells.pop()? else { return None; };
+                    covered.covers(path).then_some(value)
+                }
+                _ => None,
             }
-            let (covered, value) = selected.values.pop()?;
-            covered.covers(path).then_some(value)
         }
         SymbolicPlace::Field { source, owner, name } => {
             let Value::Record(record) = observed_aggregate_ancestor(source, path, memory)? else { return None; };

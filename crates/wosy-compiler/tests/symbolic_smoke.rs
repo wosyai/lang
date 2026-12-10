@@ -851,36 +851,43 @@ fn runtime_edge_evidence_executes_the_selected_fixed_guard_and_keeps_unknown_eff
 #[test]
 fn a_nested_checked_write_and_address_share_the_same_observed_parent_lane() {
     use wosy_compiler::StdlibPolicySource;
-    let source = SourceIdentity::new("project".into(), "fixture".into(), "nested-live-index-address.w".into(), "r1".into());
-    let parsed = parse_source(source.clone(), r#"%%start
-        bool() probe = fn {
-            u8[2][2] grid = [[1, 2], [3, 4]];
-            grid[0][1] = 19;
-            *u8 address = &grid[0][1];
-            address != null && *address == 19 && grid[1][1] == 4
-        };
-        probe();
-    %%end"#.into(), &[]);
-    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-    let prepared = prepare_scalar_project(
-        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
-        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
-    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
-        identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
-        text: include_str!("../../../stdlib/src/checked_access.w").into(),
-        comment_categories: Vec::new(), used: Default::default(),
-    }).expect("actual std policy");
-    let mut engine = PreparedExecution::new(&prepared);
-    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
-        else { panic!("selected main flow"); };
-    let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
-    assert!(run.pending.is_empty() && run.contract_failures.is_empty(), "{:?}",
-        run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
-    let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
-        target.template.function.name == "probe")).expect("actual call");
-    assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
-        && matches!(&row.outputs[..], [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+    for sparse in [false, true] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "nested-live-index-address.w".into(), "r1".into());
+        let text = r#"%%start
+            bool() probe = fn {
+                u8[2][2] grid = [[1, 2], [3, 4]];
+                grid[0][1] = 19;
+                *u8 address = &grid[0][1];
+                address != null && *address == 19 && grid[1][1] == 4
+            };
+            probe();
+        %%end"#;
+        let text = if sparse {
+            text.replace("u8[2][2] grid = [[1, 2], [3, 4]];",
+                "u8[2][2] grid; grid[0] = [1, 2]; grid[1] = [3, 4];")
+        } else { text.to_owned() };
+        let parsed = parse_source(source.clone(), text, &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+            text: include_str!("../../../stdlib/src/checked_access.w").into(),
+            comment_categories: Vec::new(), used: Default::default(),
+        }).expect("actual std policy");
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+            else { panic!("selected main flow"); };
+        let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+        assert!(run.pending.is_empty() && run.contract_failures.is_empty(), "{:?}",
+            run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+            target.template.function.name == "probe")).expect("actual call");
+        assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
+            && matches!(&row.outputs[..], [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+    }
 }
 
 #[test]
