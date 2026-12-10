@@ -142,8 +142,11 @@ u8() inspect = fn {
         if (value != null) { *value } else { 0 }
     };
     u8() second = fn {
-        *u8 value = make();
-        if (value != null && *value == 7) { 1 } else { 0 }
+        u8() child = fn {
+            *u8 value = make();
+            if (value != null && *value == 7) { 1 } else { 0 }
+        };
+        child()
     };
     if (first() == 7 && second() == 1) { 1 } else { 0 }
 };

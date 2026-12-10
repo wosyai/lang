@@ -1120,7 +1120,7 @@ impl<'p> PreparedProjectedTransport<'p> {
                     PreparedTransportCaller::Startup(module)
                 }
                 Scope::Closure { root: SemanticLexicalRoot::Callable(parent), path }
-                    if path.len() == 1 && caller.instance.is_none() => {
+                    if !path.is_empty() && caller.instance.is_none() => {
                     let (module, item, arm) = self.prepared.emission_definition_slot(parent)
                         .ok_or("lexical caller has no exact emitted parent")?;
                     if arm.is_some() || parent.generic_arity != 0 {

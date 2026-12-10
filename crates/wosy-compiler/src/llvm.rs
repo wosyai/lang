@@ -1869,11 +1869,6 @@ fn emit_project_llvm_inner<'a>(
             Some(nodes) if original && arm.is_none() => projected.lexical((ordinal, item), nodes)?,
             _ => HashMap::new(),
         };
-        #[cfg(test)]
-        let mut projected_child_callers = match nodes.as_ref() {
-            Some(nodes) if original && arm.is_none() => projected.lexical_caller_bodies((ordinal, item), nodes)?,
-            _ => HashMap::new(),
-        };
         let lexical = nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
             .map(|nodes| closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
@@ -1882,6 +1877,10 @@ fn emit_project_llvm_inner<'a>(
                 #[cfg(test)] projected_children: Some(&projected_children),
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
+        #[cfg(test)]
+        let mut projected_child_callers = if original && arm.is_none() {
+            projected.lexical_caller_bodies((ordinal, item), nodes.as_ref(), lexical.as_ref())?
+        } else { HashMap::new() };
         emit_project_function(
             prepared_render,
             aggregates.body(ordinal, item, arm),

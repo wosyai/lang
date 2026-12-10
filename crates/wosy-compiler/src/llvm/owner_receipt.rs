@@ -1007,7 +1007,7 @@ impl<'p> ProjectedProducerDefinition<'p> {
                         .filter(|row| row.generic_arity == 0);
                     match (parent, authorization.caller()) {
                         (Some(expected), Scope::Closure { root: crate::SemanticLexicalRoot::Callable(actual), path })
-                            if expected == *actual && path.len() == 1 => Some(authorization.caller().clone()),
+                            if expected == *actual && !path.is_empty() => Some(authorization.caller().clone()),
                         _ => None,
                     }
                 }
@@ -1306,25 +1306,53 @@ impl<'p> ProjectedPartition<'p> {
     }
 
     pub(super) fn lexical_caller_bodies(
-        &self, parent: (usize, usize), nodes: &CallableBodyCallNodes<'_>,
+        &self, parent: (usize, usize), nodes: Option<&CallableBodyCallNodes<'_>>,
+        lexical: Option<&super::closure_cells::PreparedLexicalEmission<'_, '_>>,
     ) -> Result<HashMap<*const ScalarBlock, Vec<ProjectedCallerCase<'p>>>, String> {
         let mut result = HashMap::<_, Vec<_>>::new();
         let Some(cases) = self.lexical_callers.get(&parent) else { return Ok(result); };
-        let mut actual = HashMap::new();
-        for &child in nodes.lexical_constructions() {
-            if let Some(site) = nodes.semantic_closure_site(child) {
-                if actual.insert(site, std::ptr::from_ref(child.body())).is_some() {
-                    return Err("multiple emitted lexical callers share one prepared construction".into());
-                }
+        let nodes = nodes.ok_or("prepared lexical caller has no bound parent")?;
+        let lexical = lexical.ok_or("prepared lexical caller has no reserved entry")?;
+        let mut children = HashMap::with_capacity(lexical.bodies.len());
+        for body in &lexical.bodies {
+            if children.insert(std::ptr::from_ref(body.occurrence.body()), &body.nodes).is_some() {
+                return Err("multiple emitted lexical callers share one authored body".into());
             }
         }
+        let mut requested = HashMap::<_, Vec<_>>::new();
         for case in cases {
             let crate::SemanticExecutionAddress::Closure { path, .. } = case.use_site.caller() else {
                 return Err("prepared lexical caller lost its invocation scope".into());
             };
-            let [site] = path.as_slice() else { return Err("unexpected prepared lexical caller depth".into()); };
-            let body = actual.get(site).ok_or("missing exact emitted lexical caller construction")?;
-            result.entry(*body).or_default().push(case.clone());
+            requested.entry(path.as_slice()).or_default().push(case.clone());
+        }
+        fn visit<'p>(
+            nodes: &CallableBodyCallNodes<'_>,
+            children: &HashMap<*const ScalarBlock, &CallableBodyCallNodes<'_>>,
+            path: &mut Vec<crate::SemanticClosureSite>,
+            requested: &mut HashMap<&[crate::SemanticClosureSite], Vec<ProjectedCallerCase<'p>>>,
+            result: &mut HashMap<*const ScalarBlock, Vec<ProjectedCallerCase<'p>>>,
+        ) -> Result<(), String> {
+            for &child in nodes.lexical_constructions() {
+                let Some(site) = nodes.semantic_closure_site(child) else { continue };
+                path.push(site);
+                let body = std::ptr::from_ref(child.body());
+                if let Some(cases) = requested.remove(path.as_slice()) {
+                    if result.insert(body, cases).is_some() {
+                        return Err("two prepared lexical paths name one emitted caller".into());
+                    }
+                }
+                if !requested.is_empty() {
+                    let child_nodes = children.get(&body).ok_or("prepared lexical parent has no reserved body")?;
+                    visit(child_nodes, children, path, requested, result)?;
+                }
+                path.pop();
+            }
+            Ok(())
+        }
+        visit(nodes, &children, &mut Vec::new(), &mut requested, &mut result)?;
+        if !requested.is_empty() {
+            return Err("missing exact emitted lexical caller construction path".into());
         }
         Ok(result)
     }
