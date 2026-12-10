@@ -55,6 +55,11 @@ impl IntegerQuotient {
         Self::new(self.numerator.clone(), &self.divisor * divisor)
     }
 
+    pub(super) fn uses_preexisting_inputs(&self, boundary: &super::InputBoundary) -> bool {
+        self.numerator.left.uses_preexisting_inputs(boundary) &&
+            self.numerator.right.uses_preexisting_inputs(boundary)
+    }
+
     pub(super) fn bounds(&self, path: &PathCondition) -> IntegerBounds {
         let bounds = path.integers().difference_bounds(&self.numerator);
         let round = |value: BigInt| {
@@ -99,20 +104,22 @@ impl IntegerQuotient {
         use Relation::*;
         if let (Value::IntegerQuotient(a), Value::IntegerQuotient(b)) = (left, right) {
             if a == b { return Some(Condition::Constant(matches!(relation, Eq | Le | Ge))); }
-            if a.divisor == b.divisor && a.offset == b.offset && a.rounding == b.rounding {
+            if a.divisor == b.divisor && a.rounding == b.rounding {
                 let fact = |check| super::pure::integer_comparison(path,
                     &Value::IntegerDifference(a.numerator.clone()),
                     &Value::IntegerDifference(b.numerator.clone()), check)
                     .map(|test| path.fact(&test));
                 if fact(Eq) == Some(ConditionFact::AlwaysTrue) {
-                    return Some(Condition::Constant(matches!(relation, Eq | Le | Ge)));
+                    let difference = &a.offset - &b.offset;
+                    return IntegerBounds { low: Some(difference.clone()), high: Some(difference) }
+                        .decide_zero(relation).map(Condition::Constant);
                 }
                 let weak = match relation {
                     Lt | Ge => Some(Ge),
                     Gt | Le => Some(Le),
                     _ => None,
                 };
-                if weak.and_then(fact) == Some(ConditionFact::AlwaysTrue) {
+                if a.offset == b.offset && weak.and_then(fact) == Some(ConditionFact::AlwaysTrue) {
                     return Some(Condition::Constant(matches!(relation, Le | Ge)));
                 }
             }

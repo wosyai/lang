@@ -4833,3 +4833,36 @@ fn signed_shift_uses_floor_and_exact_quotient_counts_keep_their_original_path() 
             matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
     }
 }
+
+#[test]
+fn divided_index_and_shifted_extent_share_the_same_exact_sparse_coordinate() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "quotient-array-coordinate.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64) observe = fn(input) {
+            if (input < 8) {
+                u64 lane = core.div_trunc<u64>(input, 2);
+                u64 extent = core.add_wrapping<u64>(lane, 1);
+                u8[extent] sparse;
+                sparse[lane] = 7;
+                u8[4] authored = [1, 2, 3, 4];
+                bool zero_lane = (authored[lane] == 1) == (input < 2);
+                zero_lane && core.array_len(&sparse) == extent && sparse[lane] == 7
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed divided index and extent"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(execution) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual prepared array writes and reads"); };
+    assert!(execution.pending.is_empty(), "{:?}", execution.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!execution.returns.is_empty() && execution.contract_failures.is_empty());
+    assert!(execution.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}

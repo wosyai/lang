@@ -2,13 +2,14 @@
 //! useful for keys; alias decisions instead use the exact comparison below.
 
 use num_bigint::BigInt;
-use super::{Condition, Difference, InputBoundary, IntegerBounds, PathCondition, Relation, ScaledInteger, Term, Value};
+use super::{Condition, Difference, InputBoundary, IntegerBounds, IntegerQuotient, PathCondition, Relation, ScaledInteger, Term, Value};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ArrayIndex {
     Direct(Term),
     Relative(Difference),
     Strided(ScaledInteger),
+    Quotient(IntegerQuotient),
 }
 
 impl From<Term> for ArrayIndex {
@@ -21,6 +22,7 @@ impl ArrayIndex {
         match value {
             Value::IntegerDifference(difference) => Some(Self::Relative(difference.clone())),
             Value::ScaledInteger(strided) => Some(Self::Strided(strided.clone())),
+            Value::IntegerQuotient(quotient) => Some(Self::Quotient(quotient.clone())),
             _ => None,
         }
     }
@@ -34,19 +36,23 @@ impl ArrayIndex {
             Self::Direct(term) => Value::Integer(term.clone()),
             Self::Relative(difference) => Value::IntegerDifference(difference.clone()),
             Self::Strided(strided) => Value::ScaledInteger(strided.clone()),
+            Self::Quotient(quotient) => Value::IntegerQuotient(quotient.clone()),
         }
     }
 
     /// Mathematical byte extent, used only after the target-size guard.
-    pub(super) fn byte_extent(&self, bytes_per_element: u64) -> Value {
+    pub(super) fn byte_extent(&self, bytes_per_element: u64) -> Option<Value> {
         let (term, scale, bias) = match self {
             Self::Direct(term) => (Difference::new(term.clone(), Term::constant(0)),
                 BigInt::from(bytes_per_element), BigInt::ZERO),
             Self::Relative(difference) => (difference.clone(), BigInt::from(bytes_per_element), BigInt::ZERO),
             Self::Strided(strided) => (strided.term.clone(), &strided.scale * bytes_per_element,
                 &strided.bias * bytes_per_element),
+            Self::Quotient(_) if bytes_per_element == 0 => return Some(Value::Integer(Term::constant(0))),
+            Self::Quotient(_) if bytes_per_element == 1 => return Some(self.value()),
+            Self::Quotient(_) => return None,
         };
-        Value::ScaledInteger(ScaledInteger { term, scale, bias })
+        Some(Value::ScaledInteger(ScaledInteger { term, scale, bias }))
     }
 
     pub fn bounds(&self, path: &PathCondition) -> IntegerBounds {
@@ -54,6 +60,7 @@ impl ArrayIndex {
             Self::Direct(term) => path.integers().bounds(term),
             Self::Relative(difference) => path.integers().difference_bounds(difference),
             Self::Strided(strided) => strided.bounds(path),
+            Self::Quotient(quotient) => quotient.bounds(path),
         }
     }
 
@@ -73,6 +80,7 @@ impl ArrayIndex {
                 Difference::new(term.clone(), Term::constant(point.clone())), relation),
             Self::Relative(difference) => Condition::Compare(difference.translate(-point), relation),
             Self::Strided(strided) => strided.compare_to(point, relation),
+            Self::Quotient(quotient) => quotient.against_constant(point, relation),
         }
     }
 
@@ -92,6 +100,7 @@ impl ArrayIndex {
             Self::Direct(term) => return term.uses_preexisting_inputs(boundary),
             Self::Relative(difference) => difference,
             Self::Strided(strided) => &strided.term,
+            Self::Quotient(quotient) => return quotient.uses_preexisting_inputs(boundary),
         };
         difference.left.uses_preexisting_inputs(boundary) &&
             difference.right.uses_preexisting_inputs(boundary)

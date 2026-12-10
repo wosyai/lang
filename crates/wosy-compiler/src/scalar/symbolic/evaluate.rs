@@ -2456,7 +2456,14 @@ impl PreparedExecution<'_> {
                                 frame.values.insert(Node::Expression(occurrence), vec![Value::NoAllocation]);
                                 work.schedule((failure.to, next), current_activation.as_ref());
                             }
-                            let bytes = input.extent.byte_extent(layout.size);
+                            let Some(bytes) = input.extent.byte_extent(layout.size) else {
+                                for path in valid_paths {
+                                    result.pending.push(PendingExecution {
+                                        root: root.clone(), trace: state.trace.clone(), point, path,
+                                    });
+                                }
+                                break 'step;
+                            };
                             let align = Value::Integer(Term::constant(layout.alignment));
                             for path in valid_paths {
                                 if let Some((callee, graph)) = &callee {
@@ -3995,9 +4002,8 @@ impl PreparedExecution<'_> {
                 SemanticPrimitive::Unit | SemanticPrimitive::Bool | SemanticPrimitive::I8 | SemanticPrimitive::I16
                 | SemanticPrimitive::I32 | SemanticPrimitive::I64 | SemanticPrimitive::I128 | SemanticPrimitive::U8
                 | SemanticPrimitive::U16 | SemanticPrimitive::U32 | SemanticPrimitive::U64 | SemanticPrimitive::U128
-            )) || (observation && matches!(ty, SemanticType::Primitive(
-                SemanticPrimitive::Char | SemanticPrimitive::F32 | SemanticPrimitive::F64
-            ))) || (parametric && matches!(ty, SemanticType::TypeParameter(_))))) { return None; }
+                | SemanticPrimitive::Char | SemanticPrimitive::F32 | SemanticPrimitive::F64
+            )) || (parametric && matches!(ty, SemanticType::TypeParameter(_))))) { return None; }
             let SemanticLookup::Found(flow) = self.flow(&root) else { return None; };
             let mut visited = HashSet::new();
             for point in flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter(|point| visited.insert(*point)) {

@@ -321,8 +321,10 @@ impl PureOp {
                     if let Some(quotient) = observed
                     {
                         let bounds = quotient.bounds(path);
-                        if &bounds.low? >= ty.low() && &bounds.high? <= ty.high() {
-                            return one(Value::IntegerQuotient(quotient));
+                        let (low, high) = (bounds.low?, bounds.high?);
+                        if &low >= ty.low() && &high <= ty.high() {
+                            return one(if low == high { Value::Integer(Term::constant(low)) }
+                                else { Value::IntegerQuotient(quotient) });
                         }
                     }
                 }
