@@ -109,18 +109,19 @@ impl GraphStore {
     /// A candidate is selected only from its exact canonical CAS filename,
     /// outside any upload lease. Its reverse index is maintained atomically
     /// with graph retention, so this does not scan or load compiler nodes.
-    pub async fn collect_cas(&self, cas: &CasStore, max_deletions: usize) -> Result<Option<usize>, Error> {
+    pub async fn collect_cas(
+        &self, cas: &CasStore, max_deletions: usize, max_visits: usize,
+    ) -> Result<usize, Error> {
         cas.check_owner(self)?;
         let _exclusive = self.publication.write().await;
         let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
-        let removed = cas.sweep(max_deletions, |id| {
+        cas.sweep(max_deletions, max_visits, |id| {
             let begin = super::blob_prefix(id);
             let end = prefix_end(&begin);
             let mut iter = tx.range(begin, end)?;
             iter.seek_first()?;
             Ok(iter.valid())
-        })?;
-        Ok(Some(removed))
+        })
     }
 
 }

@@ -755,11 +755,11 @@ mod tests {
         let cas = CasStore::open(&dir.0.join("cas"), &graph).unwrap();
         let staged = cas.import(&b"owned staged bytes"[..]).unwrap();
         assert!(CasStore::open(&dir.0.join("cas"), &other).is_err());
-        assert!(other.collect_cas(&cas, 1).await.is_err());
-        assert_eq!(graph.collect_cas(&cas, 1).await.unwrap(), Some(0));
+        assert!(other.collect_cas(&cas, 1, 64).await.is_err());
+        assert_eq!(graph.collect_cas(&cas, 1, 64).await.unwrap(), 0);
         let id = staged.id();
         drop(staged);
-        assert_eq!(graph.collect_cas(&cas, 1).await.unwrap(), Some(1));
+        assert_eq!(graph.collect_cas(&cas, 1, 64).await.unwrap(), 1);
         assert!(cas.verify_blob(id).is_err());
         graph.close().await.unwrap();
         other.close().await.unwrap();

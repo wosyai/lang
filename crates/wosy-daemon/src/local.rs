@@ -25,6 +25,7 @@ pub struct MaintenancePolicy {
     pub now_unix_millis: u64,
     pub graph_record_budget: usize,
     pub blob_deletion_budget: usize,
+    pub blob_scan_budget: usize,
     pub worker_budget_bytes: usize,
     /// The host has checked space for temporary LSM output. Do not schedule
     /// this as an ordinary foreground compilation step.
@@ -47,7 +48,9 @@ impl LocalCache {
             let started = Instant::now();
             let completed = async {
                 let collected = graph.collect_graph(policy.now_unix_millis, policy.graph_record_budget).await?;
-                let blobs_reclaimed = graph.collect_cas(&cas, policy.blob_deletion_budget).await?.unwrap_or(0);
+                let blobs_reclaimed = graph.collect_cas(
+                    &cas, policy.blob_deletion_budget, policy.blob_scan_budget,
+                ).await?;
                 let compacted = policy.permit_physical_compaction && matches!(
                     collected, Collection::Swept { nodes_reclaimed: 1.., .. },
                 );

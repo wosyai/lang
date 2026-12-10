@@ -48,6 +48,7 @@ pub struct CasStore {
     directory: PathBuf,
     owner: [u8; 32],
     uploads: Mutex<BTreeMap<BlobId, usize>>,
+    scan: Mutex<Option<fs::ReadDir>>,
 }
 
 /// Retains CAS bytes between import and publication, including while a
@@ -95,7 +96,7 @@ impl CasStore {
             }
             Err(error) => return Err(error),
         }
-        Ok(Self { directory: path.to_path_buf(), owner: graph.instance, uploads: Mutex::new(BTreeMap::new()) })
+        Ok(Self { directory: path.to_path_buf(), owner: graph.instance, uploads: Mutex::new(BTreeMap::new()), scan: Mutex::new(None) })
     }
 
     pub(crate) fn check_owner(&self, graph: &GraphStore) -> Result<(), Error> {
@@ -160,12 +161,19 @@ impl CasStore {
 
 
     pub(super) fn sweep(
-        &self, max_deletions: usize, mut is_referenced: impl FnMut(BlobId) -> Result<bool, Error>,
+        &self, max_deletions: usize, max_visits: usize,
+        mut is_referenced: impl FnMut(BlobId) -> Result<bool, Error>,
     ) -> Result<usize, Error> {
+        if max_deletions == 0 || max_visits == 0 { return Ok(0); }
+        let mut scan = self.scan.lock().map_err(|_| io::Error::other("CAS scan lock poisoned"))?;
+        if scan.is_none() { *scan = Some(fs::read_dir(&self.directory)?); }
         let uploads = self.uploads.lock().map_err(|_| io::Error::other("CAS retention lock poisoned"))?;
         let mut removed = 0;
-        for entry in fs::read_dir(&self.directory)? {
-            if removed == max_deletions { break; }
+        for _ in 0..max_visits {
+            let Some(entry) = scan.as_mut().and_then(Iterator::next) else {
+                *scan = None;
+                break;
+            };
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue; };
@@ -175,6 +183,7 @@ impl CasStore {
             if !uploads.contains_key(&id) && !is_referenced(id)? {
                 fs::remove_file(entry.path())?;
                 removed += 1;
+                if removed == max_deletions { break; }
             }
         }
         Ok(removed)
