@@ -258,19 +258,29 @@ impl GraphStore {
     pub async fn publish_with_lease(
         &self, snapshot: &Snapshot, nodes: impl IntoIterator<Item = Node>, grant: Option<LeaseGrant>,
     ) -> Result<SnapshotId, Error> {
-        self.publish_inner(snapshot, nodes, grant, None).await
+        self.publish_inner(snapshot, nodes, grant, None, None).await
     }
 
     pub(crate) async fn publish_completed_job(
         &self, snapshot: &Snapshot, nodes: impl IntoIterator<Item = Node>,
         grant: LeaseGrant, completion: jobs::Completion,
     ) -> Result<SnapshotId, Error> {
-        self.publish_inner(snapshot, nodes, Some(grant), Some(completion)).await
+        self.publish_inner(snapshot, nodes, Some(grant), Some(completion), None).await
+    }
+
+    /// Attach an accepted evaluation to its authenticated unfinished typed
+    /// draft in the same commit as its temporary lease.
+    pub(crate) async fn publish_comptime_draft_results(
+        &self, draft: SnapshotId, now: u64, snapshot: &Snapshot,
+        nodes: impl IntoIterator<Item = Node>, grant: LeaseGrant,
+    ) -> Result<SnapshotId, Error> {
+        self.publish_inner(snapshot, nodes, Some(grant), None, Some((draft, now))).await
     }
 
     async fn publish_inner(
         &self, snapshot: &Snapshot, nodes: impl IntoIterator<Item = Node>,
         grant: Option<LeaseGrant>, completion: Option<jobs::Completion>,
+        draft: Option<(SnapshotId, u64)>,
     ) -> Result<SnapshotId, Error> {
         let _publication = self.publication.read().await;
         validate_root_roles(snapshot)?;
@@ -298,7 +308,23 @@ impl GraphStore {
         // Previously published nodes already have closed immutable dependencies.
         let order = closed_batch(id, &batch)?;
         loop {
-            let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
+            let durability = if draft.is_some() { Durability::Immediate } else { Durability::Eventual };
+            let mut tx = self.tree.begin()?.with_durability(durability);
+            if let Some((draft, now)) = draft {
+                let Some(grant) = grant else { return Err(Error::Invalid("draft inputs require a retained scope")); };
+                if grant.expires_unix_millis <= now || !retention::has_authority(&tx, draft, grant.principal, now)? {
+                    return Err(Error::Invalid("cannot register evaluator values for an unauthorized draft"));
+                }
+                let original = read_root(&tx, draft)?.ok_or(Error::Missing(draft.0))?;
+                let mut original: Snapshot = serde_json::from_slice(original.data())?;
+                let accepted = *snapshot.roots.get(&RootKind::Comptime)
+                    .ok_or(Error::Invalid("draft accepted no evaluator input root"))?;
+                if !original.roots.contains_key(&RootKind::ComptimeDraft)
+                    || original.roots.insert(RootKind::Comptime, accepted).is_some() || original != *snapshot
+                {
+                    return Err(Error::Invalid("draft inputs changed the authorized program identity"));
+                }
+            }
             for (role, child) in &snapshot.roots {
                 let actual = match batch.get(child) {
                     Some((node, _)) => node.kind,
@@ -321,7 +347,9 @@ impl GraphStore {
                 intern(&mut tx, *node_id, node, bytes)?;
             }
             tx.set(key(ROOT, id), id.0.to_vec())?;
-            if let Some(grant) = grant { retention::write_lease(&mut tx, grant, SnapshotId(id))?; }
+            if let Some(grant) = grant {
+                retention::write_lease_with_draft(&mut tx, grant, SnapshotId(id), draft.map(|(draft, _)| draft))?;
+            }
             if let Some(completion) = completion {
                 jobs::finish_projection(&mut tx, completion, snapshot)?;
             }
@@ -364,6 +392,22 @@ impl GraphStore {
         }
         let Some(snapshot) = read_snapshot_async(&tx, id).await? else { return Ok(None); };
         Ok(Some((id, GraphRead { tx, root: id.0, snapshot, _access: access })))
+    }
+
+    /// Recover the last durably accepted evaluator input batch for an
+    /// authenticated, still-unfinished draft. Contents are ranked again
+    /// against current watch and configuration inputs before any reuse.
+    pub(crate) async fn read_comptime_draft_results(
+        &self, draft: SnapshotId, principal: Retainer, now: u64,
+    ) -> Result<Option<GraphRead<'_>>, Error> {
+        let access = self.publication.read().await;
+        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+        if !retention::has_authority(&tx, draft, principal, now)? { return Ok(None); }
+        let Some(root) = retention::read_comptime_draft_receipt(&tx, principal, draft, now)? else { return Ok(None); };
+        let Some(snapshot) = read_snapshot_async(&tx, root).await? else {
+            return Err(Error::Invalid("retained evaluator input root is missing"));
+        };
+        Ok(Some(GraphRead { tx, root: root.0, snapshot, _access: access }))
     }
 
     /// Server-side reverse dependency index, not exposed on the client transport.
@@ -706,6 +750,42 @@ mod tests {
         let roots = entries.iter().map(|(k, n)| (*k, n.id().unwrap())).collect();
         let nodes = entries.into_iter().map(|(_, node)| node).collect();
         (Snapshot { event: RevisionEvent::from_producer_event([event; 32]), roots }, nodes)
+    }
+
+    #[tokio::test]
+    async fn accepted_evaluator_inputs_resume_only_under_the_exact_retained_draft() {
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
+        let principal = Retainer::from_authenticated([11; 32]);
+        let grant = |id: u8, expires_unix_millis| LeaseGrant {
+            principal, lease: LeaseId([id; 32]), expires_unix_millis,
+        };
+        let (mut snapshot, mut nodes) = seed(1);
+        let typing = leaf(NodeKind::ComptimeDraft, 54);
+        snapshot.roots.insert(RootKind::ComptimeDraft, typing.id().unwrap());
+        nodes.push(typing);
+        let draft = graph.publish_with_lease(&snapshot, nodes, Some(grant(1, 1200))).await.unwrap();
+        let accepted = leaf(NodeKind::Comptime, 55);
+        let accepted_id = accepted.id().unwrap();
+        snapshot.roots.insert(RootKind::Comptime, accepted_id);
+        let unauthorized = LeaseGrant { principal: Retainer::from_authenticated([12; 32]), ..grant(2, 800) };
+        assert!(graph.publish_comptime_draft_results(draft, 200, &snapshot, [accepted.clone()], unauthorized).await.is_err());
+        let mut moved = snapshot.clone();
+        moved.event = RevisionEvent::from_producer_event([10; 32]);
+        assert!(graph.publish_comptime_draft_results(draft, 200, &moved, [accepted.clone()], grant(2, 800)).await.is_err());
+        let accepted_root = graph.publish_comptime_draft_results(draft, 200, &snapshot, [accepted], grant(2, 800)).await.unwrap();
+        graph.close().await.unwrap();
+        drop(graph);
+
+        let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
+        {
+            let resumed = graph.read_comptime_draft_results(draft, principal, 400).await.unwrap().unwrap();
+            assert_eq!(resumed.selected_snapshot().unwrap().roots.get(&RootKind::Comptime), Some(&accepted_id));
+        }
+        assert!(graph.read_comptime_draft_results(accepted_root, principal, 400).await.unwrap().is_none());
+        assert!(graph.read_comptime_draft_results(draft, unauthorized.principal, 400).await.unwrap().is_none());
+        assert!(graph.read_comptime_draft_results(draft, principal, 801).await.unwrap().is_none());
+        graph.close().await.unwrap();
     }
 
     #[tokio::test]

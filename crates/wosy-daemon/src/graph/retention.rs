@@ -17,6 +17,7 @@ pub(crate) fn explicit_pin_name(name: &str) -> bool {
 // permanent retention, separate from permission checks for any principal.
 const ROOT_RETAINER: u8 = 17;
 const LEASE_DEADLINE: u8 = 18;
+const COMPTIME_DRAFT_RECEIPT: u8 = 23;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct BlobId(pub(super) [u8; 32]);
@@ -49,6 +50,8 @@ pub struct LeaseGrant {
 pub(super) struct Lease {
     pub(super) root: SnapshotId,
     pub(super) expires_unix_millis: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comptime_draft: Option<SnapshotId>,
 }
 
 pub struct CasStore {
@@ -322,9 +325,37 @@ pub(super) fn root_retained(tx: &Transaction, root: SnapshotId, now: u64) -> Res
     }
 }
 
+fn comptime_draft_receipt(principal: Retainer, draft: SnapshotId) -> Vec<u8> {
+    retained_key(COMPTIME_DRAFT_RECEIPT, principal, &draft.0.0)
+}
+
+pub(super) fn read_comptime_draft_receipt(
+    tx: &Transaction, principal: Retainer, draft: SnapshotId, now: u64,
+) -> Result<Option<SnapshotId>, Error> {
+    let Some(record) = tx.get(comptime_draft_receipt(principal, draft))? else { return Ok(None); };
+    // The index is not a grant; it must resolve a live lease of the exact
+    // authenticated workspace, and cannot revive an expired result.
+    if record.len() != 65 || record[0] != LEASE || record[1..33] != principal.0 {
+        return Err(Error::Invalid("invalid comptime draft resume record"));
+    }
+    let Some(stored) = tx.get(&record)? else { return Err(Error::Invalid("indexed draft lease is missing")); };
+    let lease: Lease = serde_json::from_slice(&stored)?;
+    if lease.comptime_draft != Some(draft) {
+        return Err(Error::Invalid("indexed lease belongs to a different comptime draft"));
+    }
+    if lease.expires_unix_millis <= now || !has_authority(tx, lease.root, principal, now)? { return Ok(None); }
+    Ok(Some(lease.root))
+}
+
 pub(super) fn remove_lease(
     tx: &mut Transaction, record: &[u8], lease: &Lease,
 ) -> Result<(), Error> {
+    if let Some(draft) = lease.comptime_draft {
+        let bytes: [u8; 32] = record.get(1..33).and_then(|bytes| bytes.try_into().ok())
+            .ok_or(Error::Invalid("draft lease has no authenticated principal"))?;
+        let index = comptime_draft_receipt(Retainer(bytes), draft);
+        if tx.get_for_update(&index)?.as_deref() == Some(record) { tx.delete(index)?; }
+    }
     tx.delete(recorded_authority(lease.root, record)?)?;
     tx.delete(root_retainer(lease.root, lease.expires_unix_millis, record))?;
     tx.delete(lease_deadline(lease.expires_unix_millis, record))?;
@@ -365,11 +396,22 @@ pub(super) fn expire_lease_batch(
 }
 
 pub(super) fn write_lease(tx: &mut Transaction, grant: LeaseGrant, root: SnapshotId) -> Result<(), Error> {
+    write_lease_with_draft(tx, grant, root, None)
+}
+
+pub(super) fn write_lease_with_draft(
+    tx: &mut Transaction, grant: LeaseGrant, root: SnapshotId, draft: Option<SnapshotId>,
+) -> Result<(), Error> {
+    let mut comptime_draft = draft;
     let key = retained_key(LEASE, grant.principal, &grant.lease.0);
     let mut expires_unix_millis = grant.expires_unix_millis;
     if let Some(bytes) = tx.get_for_update(&key)? {
         let recorded: Lease = serde_json::from_slice(&bytes)?;
         if recorded.root != root { return Err(Error::Invalid("one lease cannot be attached to different graph roots")); }
+        if comptime_draft.is_some() && comptime_draft != recorded.comptime_draft {
+            return Err(Error::Invalid("a retained lease cannot change its originating typed draft"));
+        }
+        comptime_draft = recorded.comptime_draft;
         expires_unix_millis = expires_unix_millis.max(recorded.expires_unix_millis);
         if expires_unix_millis != recorded.expires_unix_millis {
             tx.delete(root_retainer(root, recorded.expires_unix_millis, &key))?;
@@ -378,7 +420,10 @@ pub(super) fn write_lease(tx: &mut Transaction, grant: LeaseGrant, root: Snapsho
     }
     tx.set(root_retainer(root, expires_unix_millis, &key), Vec::new())?;
     tx.set(lease_deadline(expires_unix_millis, &key), Vec::new())?;
-    tx.set(key, serde_json::to_vec(&Lease { root, expires_unix_millis })?)?;
+    if let Some(draft) = draft {
+        tx.set(comptime_draft_receipt(grant.principal, draft), key.clone())?;
+    }
+    tx.set(key, serde_json::to_vec(&Lease { root, expires_unix_millis, comptime_draft })?)?;
     tx.set(authority_key(grant.principal, root, LEASE, &grant.lease.0), expires_unix_millis.to_be_bytes().to_vec())?;
     Ok(())
 }

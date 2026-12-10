@@ -388,7 +388,9 @@ impl<P: CompilerProducers> Session<P> {
                         }
                         let mut draft_with_values = prepared_snapshot.clone();
                         draft_with_values.roots.insert(RootKind::Comptime, root_id);
-                        let accepted = self.store.publish_with_lease(&draft_with_values, nodes, Some(scope.source)).await?;
+                        let accepted = self.store.publish_comptime_draft_results(
+                            draft.snapshot, scope.now_unix_millis, &draft_with_values, nodes, scope.source,
+                        ).await?;
                         let prepared = self.producers.finish_draft(&self.store, draft, accepted, scope.prepared).await?;
                         let Some((_, authorized)) = self.store.read_authorized(
                             prepared.snapshot.wire(), self.principal, scope.now_unix_millis,
@@ -544,10 +546,16 @@ impl<P: CompilerProducers> Session<P> {
         &mut self, prepared: PreparationStage, selected: SelectedComptime,
         base: Option<wosy_protocol::Identity>, now: u64, lease: RootLease, projection: Projection,
     ) -> Result<Response, Error> {
-        let prior = if let Some(previous) = base.filter(|_| !selected.invocations.is_empty()) {
-            self.store.read_authorized(previous, self.principal, now).await?
+        let resumed = if !selected.invocations.is_empty() && matches!(&prepared, PreparationStage::Draft(_)) {
+            self.store.read_comptime_draft_results(prepared.snapshot(), self.principal, now).await?
         } else { None };
-        let (expected, missing, evidence) = selected.schedule(prior.as_ref().map(|(_, selected)| selected)).await?;
+        let prior = match (resumed, base.filter(|_| !selected.invocations.is_empty())) {
+            (Some(read), _) => Some(read),
+            (None, Some(previous)) => self.store.read_authorized(previous, self.principal, now).await?
+                .map(|(_, read)| read),
+            _ => None,
+        };
+        let (expected, missing, evidence) = selected.schedule(prior.as_ref()).await?;
         let sources: BTreeMap<_, _> = evidence.iter()
             .filter(|node| node.kind() == crate::graph::NodeKind::ComptimeSource)
             .map(|node| node.id().map(|id| (id.wire().0, id))).collect::<Result<_, _>>()?;
