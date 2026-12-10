@@ -594,28 +594,38 @@ pub(super) struct AllocatorVersion {
 
 struct AllocatorSelections<'a> {
     installs: HashMap<&'a SemanticStorageFact, Option<usize>>,
-    unstable: std::collections::HashSet<&'a SemanticStorageFact>,
+    changes: HashMap<&'a SemanticStorageFact, BTreeSet<Point>>,
+    incoming: Vec<Vec<Point>>,
+    reachable: Vec<bool>,
     exact_checked: HashMap<Point, Option<&'a SemanticStorageFact>>,
 }
 
 impl<'a> AllocatorSelections<'a> {
-    fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations) -> Self {
+    fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations, topology: &Topology) -> Self {
         let mut installs = HashMap::new();
         for (index, site) in facts.bindings.iter().enumerate() {
             installs.entry(&site.storage).and_modify(|old| *old = None).or_insert(Some(index));
         }
-        let unstable = facts.places.iter().filter_map(|access| {
-            match &access.place.root {
-                PlaceRoot::Storage(storage) if matches!(access.intent,
-                    AccessIntent::Write | AccessIntent::ExposeRawAddress
-                    | AccessIntent::Borrow(ScalarReferenceMutability::Mutable)) => Some(storage),
-                _ => None,
+        let mut changes = HashMap::<_, BTreeSet<_>>::new();
+        for access in &facts.places {
+            if let PlaceRoot::Storage(storage) = &access.place.root {
+                if matches!(access.intent, AccessIntent::Write | AccessIntent::ExposeRawAddress
+                    | AccessIntent::Borrow(ScalarReferenceMutability::Mutable))
+                {
+                    changes.entry(storage).or_default().insert(facts.points[&access.point]);
+                }
             }
-        }).chain(observed.moved_storage.iter().filter_map(|row| match &row.place.root {
-            PlaceRoot::Storage(storage) => Some(storage),
-            _ => None,
-        })).chain(facts.closures.iter().flat_map(|row| &row.construction.cells)
-            .filter(|cell| cell.owner == facts.root).map(|cell| &cell.storage)).collect();
+        }
+        for moved in &observed.moved_storage {
+            if let PlaceRoot::Storage(storage) = &moved.place.root {
+                changes.entry(storage).or_default().insert(moved.at);
+            }
+        }
+        for closure in &facts.closures {
+            for cell in closure.construction.cells.iter().filter(|cell| cell.owner == facts.root) {
+                changes.entry(&cell.storage).or_default().insert(closure.at);
+            }
+        }
         let mut exact_checked = HashMap::new();
         for site in &facts.sites {
             let PlaceRoot::Storage(storage @ SemanticStorageFact::Local(_)) = &site.place.root else { continue; };
@@ -623,7 +633,15 @@ impl<'a> AllocatorSelections<'a> {
             exact_checked.entry(site.creation)
                 .and_modify(|old| *old = None).or_insert(Some(storage));
         }
-        Self { installs, unstable, exact_checked }
+        Self { installs, changes, exact_checked, incoming: topology.incoming(),
+            reachable: topology.reachable_points() }
+    }
+
+    fn stable_at(&self, storage: &SemanticStorageFact, at: Point, epoch: &[Point]) -> bool {
+        if !self.reachable[at.0] { return false; }
+        let Some(changes) = self.changes.get(storage) else { return true; };
+        let predecessors = Topology::predecessors_avoiding(&self.incoming, at, epoch);
+        !changes.iter().any(|point| self.reachable[point.0] && predecessors[point.0])
     }
 }
 
@@ -666,7 +684,7 @@ fn lexical_allocator_storage_at(
     // A write, move, escaped pointer, or shared lexical cell can replace
     // the value supplying callable fields. Compare actual stable versions,
     // never an allocator's type or its variable spelling.
-    if selections.unstable.contains(storage)
+    if !selections.stable_at(storage, at, &[site.install, exit])
         || topology.reachable_avoiding(topology.entry, at, &[site.install])
         || !topology.reachable_avoiding(site.install, at, &[exit])
     {
@@ -710,7 +728,8 @@ fn exact_borrowed_allocator_formal(
     let Some(PlaceRoot::Storage(storage @ SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position }))) =
         &selector.storage else { return None; };
     let SemanticNode::Expression(occurrence) = selector.operand else { return None; };
-    if selections.unstable.contains(storage) { return None; }
+    let at = *facts.points.get(&SemanticFlowPoint::Execute(selector.operand))?;
+    if !selections.stable_at(storage, at, &[facts.graph.entry]) { return None; }
     // Naming a formal is not enough for a projected or computed
     // allocator. Require the actual frozen value to be this parameter.
     facts.value_sources.iter().find(|row| row.occurrence == occurrence)
@@ -739,8 +758,9 @@ pub(super) struct ActualRegionArguments<'a> {
 impl<'a> ActualRegionArguments<'a> {
     pub(super) fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations) -> Self {
         let sources = facts.value_sources.iter().map(|row| (row.occurrence, &row.source)).collect();
-        Self { facts, selections: AllocatorSelections::new(facts, observed),
-            topology: Topology::prepared(&facts.graph), sources }
+        let topology = Topology::prepared(&facts.graph);
+        let selections = AllocatorSelections::new(facts, observed, &topology);
+        Self { facts, selections, topology, sources }
     }
 
     pub(super) fn resolve(&self, operand: SemanticNode) -> ActualRegionAllocator {
@@ -754,7 +774,7 @@ impl<'a> ActualRegionArguments<'a> {
         match self.sources.get(&occurrence) {
             Some(ValueSource::Named(PlaceRoot::Storage(storage @ SemanticStorageFact::Local(
                 SemanticLocalSlot::Parameter { position }))))
-                if !self.selections.unstable.contains(storage) =>
+                if self.selections.stable_at(storage, at, &[self.facts.graph.entry]) =>
                     ActualRegionAllocator::BorrowedFormal(*position),
             _ => ActualRegionAllocator::Unresolved,
         }
@@ -772,16 +792,16 @@ pub(super) struct RegionInventory {
 
 pub(super) fn region_demands(facts: &LocalOriginFacts, observed: &BodyObservations) -> RegionInventory {
     let mut inventory = RegionInventory::default();
-    let receivers = facts.bindings.iter().enumerate().filter_map(|(index, site)|
+    let mut receivers = facts.bindings.iter().enumerate().filter_map(|(index, site)|
         site.allocator.as_ref().map(|allocator| (RegionSubject::Binding(index), allocator)))
         .chain(facts.qualified_fields.iter().enumerate().map(|(index, site)|
             (RegionSubject::QualifiedField(index), &site.allocator)))
-        .filter(|(_, allocator)| allocator.protocol.free_all.is_some());
+        .filter(|(_, allocator)| allocator.protocol.free_all.is_some()).peekable();
+    if facts.region_releases.is_empty() && receivers.peek().is_none() { return inventory; }
     let topology = Topology::prepared(&facts.graph);
-    let reachable = topology.reachable_points();
-    let selections = AllocatorSelections::new(facts, observed);
+    let selections = AllocatorSelections::new(facts, observed, &topology);
+    let reachable = &selections.reachable;
     let mut acquisitions = BTreeMap::<AllocatorVersion, Vec<(RegionSubject, Point)>>::new();
-    let incoming = (!facts.region_releases.is_empty()).then(|| topology.incoming());
     for (subject, allocator) in receivers {
         let Some(at) = facts.points.get(&SemanticFlowPoint::Execute(allocator.operand)).copied()
             else { inventory.unknown_members.insert(subject); continue; };
@@ -813,8 +833,8 @@ pub(super) fn region_demands(facts: &LocalOriginFacts, observed: &BodyObservatio
         demand.without_individual_release |= selector.protocol.free.is_none();
         let version_boundary = [instance.installed_at, exit];
         let members = demand.members_by_discharge.entry(operation).or_default();
-        if let Some((sites, incoming)) = acquisitions.get(&instance).zip(incoming.as_ref()) {
-            let predecessors = Topology::predecessors_avoiding(incoming, event.point, &version_boundary);
+        if let Some(sites) = acquisitions.get(&instance) {
+            let predecessors = Topology::predecessors_avoiding(&selections.incoming, event.point, &version_boundary);
             // The member need not dominate free_all. A path where the
             // other arm allocated nothing still discharges this owner.
             members.extend(sites.iter().filter_map(|&(subject, at)| predecessors[at.0].then_some(subject)));
