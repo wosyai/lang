@@ -29,6 +29,7 @@ pub struct BuildEnvironment<'a> {
     pub auxiliary_nodes: Vec<crate::graph::Node>,
     pub patches: Vec<crate::graph::NodeId>,
     pub effective_parameters: BTreeMap<String, String>,
+    pub reachable_artifacts: std::collections::BTreeSet<String>,
     pub maximum_ir_bytes: u64,
     pub clock: &'a (dyn Fn() -> Result<u64, Error> + Sync),
 }
@@ -126,9 +127,17 @@ impl CommandPlan {
             self.project_name()?.to_owned(), project.package.clone(),
         )?.ok_or(Error::Invalid("entry source is not in the selected Build graph"))?;
         let stdlib = self.policy_sources(&read)?;
+        let target_profile = target.profiles.get(&self.selection.profile)
+            .ok_or(Error::Invalid("selected Build target has no profile"))?;
+        if !environment.reachable_artifacts.contains(&target_profile.main_artifact) {
+            return Err(Error::Invalid("Build engine did not select the target's main artifact"));
+        }
         let mut variants = Vec::new();
-        for artifact in target.artifacts.values() {
-            let Some(profile) = artifact.profiles.get(&self.selection.profile) else { continue; };
+        for name in &environment.reachable_artifacts {
+            let artifact = target.artifacts.get(name)
+                .ok_or(Error::Invalid("reachable Build artifact is not declared"))?;
+            let profile = artifact.profiles.get(&self.selection.profile)
+                .ok_or(Error::Invalid("reachable Build artifact has no selected profile"))?;
             let builder = self.selection.configuration.builders.get(&profile.builder)
                 .ok_or(Error::Invalid("selected artifact builder is unknown"))?;
             let mut builder_identity = blake3::Hasher::new_derive_key("Wosy resolved artifact builder v1");

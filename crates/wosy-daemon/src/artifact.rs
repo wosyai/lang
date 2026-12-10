@@ -42,9 +42,7 @@ impl ArtifactInputs {
     }
 
     pub fn variant_identity(&self) -> Result<wosy_protocol::Identity, Error> {
-        let mut hash = blake3::Hasher::new_derive_key("Wosy declared artifact variant v2");
-        hash.update(&serde_json::to_vec(&(&self.package, &self.target, &self.artifact, &self.profile))?);
-        Ok(wosy_protocol::Identity(*hash.finalize().as_bytes()))
+        Ok(wosy_protocol::artifact_variant(&self.package, &self.target, &self.artifact, &self.profile)?)
     }
 
     /// Code generation compares only inputs that can change the binary.

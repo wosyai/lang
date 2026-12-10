@@ -10,6 +10,14 @@ pub mod source;
 
 pub const PROTOCOL_VERSION: u16 = 7;
 
+/// Both the client and daemon select the declared artifact by this identity;
+/// it never depends on a binary, an installation path or an invocation nonce.
+pub fn artifact_variant(package: &[u8; 32], target: &str, artifact: &str, profile: &str) -> io::Result<Identity> {
+    let mut hash = blake3::Hasher::new_derive_key("Wosy declared artifact variant v2");
+    hash.update(&serde_json::to_vec(&(package, target, artifact, profile)).map_err(io::Error::other)?);
+    Ok(Identity(*hash.finalize().as_bytes()))
+}
+
 /// Wire identities are opaque. A daemon resolves them only in the supplied
 /// snapshot/workspace context, not as permission for global graph traversal.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]

@@ -153,6 +153,39 @@ pub fn selected_executable(
     Ok(path)
 }
 
+pub struct RunReady {
+    pub project: PathBuf,
+    pub executable: PathBuf,
+    pub runner: wosy_project::RunnerConfig,
+}
+
+/// Observe the actual files and configured profile before selecting Run.
+/// A stale or missing binary is an error; this path never opens the daemon,
+/// invokes Build or Check, or asks the builder to repair the selection.
+pub fn select_current_run(
+    target: crate::project_sources::LocalTarget, executable_name: &OsStr,
+) -> Result<RunReady, crate::workspace_observer::ObservationError> {
+    use crate::workspace_observer::{observe_canonical_sources, ObservationError};
+    use wosy_protocol::{artifact_variant, Projection};
+    let selected = target.selected;
+    let worktree = selected.worktree_key()?;
+    let command = selected.inputs.target.as_ref().ok_or_else(||
+        io::Error::new(io::ErrorKind::InvalidInput, "Run has no resolved target/profile"))?;
+    let (_, artifact, profile, _) = selected.configuration.artifact_profile(&command.target, &command.profile)
+        .map_err(io::Error::other)?;
+    let runner = selected.configuration.runners.get(&profile.run_runner).cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Run profile references an unknown runner"))?;
+    let variant = artifact_variant(&target.package, &command.target, &artifact.artifact, &command.profile)?;
+    let project = selected.project.root.clone();
+    let mut sqlite = ClientState::open(&project)?;
+    let cst = crate::cst_store::CstStore::open(&project)?;
+    let (inputs, files) = crate::project_sources::observe_target(&cst, &mut sqlite, &worktree, selected, Projection::Build)?;
+    let observed = observe_canonical_sources(&mut sqlite, &cst, &worktree, inputs, Projection::Build, files)?;
+    let executable = selected_executable(&project, &worktree, &observed.request.local, variant, executable_name)
+        .map_err(ObservationError::Io)?;
+    Ok(RunReady { project, executable, runner })
+}
+
 fn digest_file(path: &Path) -> io::Result<Identity> {
     if !fs::symlink_metadata(path)?.file_type().is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "builder output is not a regular file"));

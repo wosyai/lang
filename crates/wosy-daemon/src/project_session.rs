@@ -25,6 +25,7 @@ pub struct BuildInputs {
     pub patches: Vec<NodeId>,
     pub auxiliary: Vec<Node>,
     pub parameters: BTreeMap<String, String>,
+    pub reachable_artifacts: std::collections::BTreeSet<String>,
 }
 
 /// Each adapter must be supplied by the compiler implementation. An
@@ -109,6 +110,7 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
                 plan.complete_build(store, &self.cas, &prepared, ready, attempt, producer, BuildEnvironment {
                     compiler_rules: self.engines.lowered_compiler_rules(), build_inputs: inputs.mounted,
                     auxiliary_nodes: inputs.auxiliary, patches: inputs.patches, effective_parameters: inputs.parameters,
+                    reachable_artifacts: inputs.reachable_artifacts,
                     maximum_ir_bytes: self.maximum_ir_bytes, clock: &now_unix_millis,
                 }, |validation| self.engines.build_evidence(store, &plan, &prepared, validation)).await
             }

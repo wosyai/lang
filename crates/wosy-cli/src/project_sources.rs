@@ -24,6 +24,7 @@ pub struct SelectedProject {
 }
 
 pub struct LocalTarget {
+    pub package: [u8; 32],
     pub selected: SelectedProject,
     pub branch: Option<String>,
     pub dirty: bool,
@@ -40,6 +41,7 @@ impl LocalTarget {
         let (source, branch, dirty) = git.map_or((None, None, true), |git|
             (Some(git.source), git.branch, git.dirty));
         Ok(Self {
+            package: compiled.local_package,
             selected: SelectedProject::from_compilation(compiled, source, grammar, lowering),
             branch, dirty,
         })
@@ -47,6 +49,15 @@ impl LocalTarget {
 }
 
 impl SelectedProject {
+    pub fn worktree_key(&self) -> io::Result<String> {
+        let selected = self.inputs.target.as_ref().ok_or_else(|| io::Error::new(
+            io::ErrorKind::InvalidInput, "local compiler command is missing target or profile"))?;
+        let mut hash = blake3::Hasher::new_derive_key("Wosy client target worktree selection v1");
+        hash.update(&serde_json::to_vec(selected).map_err(io::Error::other)?);
+        Ok(hash.finalize().to_hex().to_string())
+    }
+
+
     /// Adapt the same target resolution that an authenticated daemon host
     /// compares; options irrelevant to executable inputs stay outside.
     pub fn from_compilation(
