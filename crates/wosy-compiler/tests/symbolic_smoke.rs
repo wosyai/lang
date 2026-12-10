@@ -753,6 +753,44 @@ fn a_qualified_existing_runtime_value_does_not_invent_a_second_acquisition() {
 }
 
 #[test]
+fn an_authored_report_observes_the_actual_qualified_field_and_its_last_write() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-field-witness.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        struct Packet { u8[] body; }
+        unit() probe = fn {
+            Allocator heap = {
+                .alloc = fn(size, alignment) { unsafe { core.alloc(size, alignment, core.global_region()) } };
+                .free_all = fn {};
+            };
+            Packet packet = {$heap .body = [7, 9];};
+            packet.body[1] = 19;
+            core.require(false, {.stdout = ""; .stderr = "qualified field bytes"; .code = 11;
+                .files = [{.path = "field.json"; .state = {.selected = packet.body;};}];});
+        };
+        probe();
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("selected main flow"); };
+    let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let Some(ClosedContracts::FirstViolation(report)) = engine.finish_closed_contracts(&roots).unwrap()
+        else { panic!("actual qualified-field witness"); };
+    assert_eq!(report.stderr, "qualified field bytes");
+    let [file] = report.files.as_slice() else { panic!("one authored file"); };
+    let AuthoredFileContent::State(state) = &file.content else { panic!("typed field snapshot"); };
+    let lanes = state["value"]["selected"]["value"].as_array().expect("complete typed payload")
+        .iter().map(|lane| lane["value"].as_u64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(lanes, [7, 19]);
+}
+
+#[test]
 fn a_qualified_copy_keeps_its_evaluated_index_but_reads_after_allocation() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-frozen-copy-index.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
