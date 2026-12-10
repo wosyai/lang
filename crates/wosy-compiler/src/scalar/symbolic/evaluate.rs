@@ -5683,7 +5683,7 @@ impl PreparedExecution<'_> {
         &mut self, site: super::super::SemanticCheckedAccessSite, occurrence: usize, point: Point, state: &Arrival,
     ) -> Option<ImplicitCall> {
         let frame = state.frames.last()?;
-        let arguments = checked_access_arguments(site, occurrence, frame, &state.memory)?;
+        let arguments = checked_access_arguments(site, occurrence, frame, &state.path, &state.memory)?;
         let SemanticLookup::Found(binding) = self.effective_checked_access_policy() else { return None; };
         let callee = site.target(binding);
         let target = ActivationTarget::Nominal(callee.clone());
@@ -6794,7 +6794,7 @@ fn initialize_raw_array(
 /// Inspect only operands at this exact prepared guard arrival, without
 /// re-evaluating any pointer or logical array coordinate.
 fn checked_access_arguments(
-    site: super::super::SemanticCheckedAccessSite, occurrence: usize, frame: &Frame, memory: &Memory<Value>,
+    site: super::super::SemanticCheckedAccessSite, occurrence: usize, frame: &Frame, path: &PathCondition, memory: &Memory<Value>,
 ) -> Option<Vec<Value>> {
     use super::super::SemanticCheckedAccessSite as Access;
     match site {
@@ -6808,7 +6808,7 @@ fn checked_access_arguments(
         Access::RuntimeExtent { .. } => {
             let Value::Place(SymbolicPlace::Index { source, index }) = one(&frame.values, Node::Place(occurrence))?
                 else { return None; };
-            let extent = match observe_place(source, memory)? {
+            let extent = match observed_aggregate_ancestor(source, path, memory)? {
                 Value::Array(array) => Value::Integer(array.length()),
                 Value::SparseArray(array) => array.extent.value(),
                 Value::ReboundArray(array) => array.extent.value(),
@@ -7074,6 +7074,37 @@ fn backed_place_geometry(
     Some((Arc::clone(object), ty, layout, address))
 }
 
+/// Reconstruct an already-observed ancestor of an aggregate write.
+/// No initial cell/input is minted, and no place producer is rerun.
+fn observed_aggregate_ancestor(place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>) -> Option<Value> {
+    if let Some(value) = observe_place(place, memory) { return Some(value.clone()); }
+    match place {
+        SymbolicPlace::Index { source, index } => {
+            let Value::Array(array) = observed_aggregate_ancestor(source, path, memory)? else { return None; };
+            let mut selected = array.project_index(path, index);
+            if !selected.outside.is_empty() || !selected.unresolved.is_empty() || selected.values.len() != 1 {
+                return None;
+            }
+            let (covered, value) = selected.values.pop()?;
+            covered.covers(path).then_some(value)
+        }
+        SymbolicPlace::Field { source, owner, name } => {
+            let Value::Record(record) = observed_aggregate_ancestor(source, path, memory)? else { return None; };
+            record.field(owner, name).cloned()
+        }
+        SymbolicPlace::Payload { source, owner, tag, position } => {
+            let Value::Enumeration(value) = observed_aggregate_ancestor(source, path, memory)? else { return None; };
+            if &value.owner != owner || value.tag != *tag { return None; }
+            value.payload.get(*position).cloned()
+        }
+        SymbolicPlace::ArrayView { source, generation } => {
+            let view = observed_aggregate_ancestor(source, path, memory)?;
+            (array_generation(&view) == Some(generation)).then_some(view)
+        }
+        _ => None,
+    }
+}
+
 fn update_place(
     evaluator: &mut PreparedExecution<'_>, place: SymbolicPlace, value: Value,
     frame: &mut Frame, modules: &mut ModuleCells,
@@ -7088,24 +7119,24 @@ fn update_place(
         return memory.write(ids, &object.allocation, Value::RawAllocation(updated));
     }
     if let SymbolicPlace::ArrayView { source, .. } = &place {
-        if observe_place(&place, memory).is_none() { return false; }
+        if observed_aggregate_ancestor(&place, path, memory).is_none() { return false; }
         return update_place(evaluator, source.as_ref().clone(), value, frame, modules, memory, path, ids);
     }
     if let SymbolicPlace::Payload { source, owner, tag, position } = &place {
-        let Some(Value::Enumeration(previous)) = observe_place(source, memory) else { return false; };
+        let Some(Value::Enumeration(previous)) = observed_aggregate_ancestor(source, path, memory) else { return false; };
         if &previous.owner != owner || previous.tag != *tag { return false; }
-        let mut modified = previous.clone();
+        let mut modified = previous;
         let Some(slot) = Arc::make_mut(&mut modified.payload).get_mut(*position) else { return false; };
         *slot = value;
         return update_place(evaluator, source.as_ref().clone(), Value::Enumeration(modified), frame, modules, memory, path, ids);
     }
     if let SymbolicPlace::Field { source, owner, name } = &place {
-        let Some(Value::Record(before)) = observe_place(source, memory) else { return false; };
+        let Some(Value::Record(before)) = observed_aggregate_ancestor(source, path, memory) else { return false; };
         let Some(updated) = before.replace(owner, name, value, path) else { return false; };
         return update_place(evaluator, source.as_ref().clone(), Value::Record(updated), frame, modules, memory, path, ids);
     }
     if let SymbolicPlace::Index { source, index } = &place {
-        let Some(before) = observe_place(source, memory) else { return false; };
+        let Some(before) = observed_aggregate_ancestor(source, path, memory) else { return false; };
         let updated = match before {
             Value::Array(array) => {
                 let Some(inside) = index.within(path, &array.length()) else { return false; };
@@ -7348,7 +7379,7 @@ fn observed_pointer_operand(value: &Value, memory: &Memory<Value>) -> bool {
 /// selected element or assuming the authored std helper's condition.
 fn indexed_address_is_in_range(place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>) -> bool {
     let SymbolicPlace::Index { source, index } = place else { return false; };
-    let extent = match observe_place(source, memory) {
+    let extent = match observed_aggregate_ancestor(source, path, memory) {
         Some(Value::Array(array)) => ArrayIndex::from(array.length()),
         Some(Value::SparseArray(array)) => array.extent.clone(),
         Some(Value::ReboundArray(array)) => {
