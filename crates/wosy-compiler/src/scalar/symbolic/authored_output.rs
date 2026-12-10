@@ -263,7 +263,8 @@ fn encode_value(value: &SelectedValue) -> Option<Json> {
                     "kind": "float_embedding", "source": "f32",
                     "values": ranked_interval_json(FiniteOrder::F32, interval)?,
                 })))))?,
-        SelectedValue::FloatRankImage { order, intervals, representation_strides, integer_strides, f32_intervals } =>
+        SelectedValue::FloatRankImage { order, intervals, representation_strides, integer_strides,
+            f32_intervals, symbolic_bounds } =>
             alternatives(intervals.iter().map(|interval| ranked_interval_json(*order, interval))
                 .chain(integer_strides.iter().map(progression_json))
                 .chain(f32_intervals.iter().map(|interval| Some(json!({
@@ -274,7 +275,14 @@ fn encode_value(value: &SelectedValue) -> Option<Json> {
                     "kind": "float_rank_stride",
                     "minimum_rank": integer_json(&stride.low)?, "maximum_rank": integer_json(&stride.high)?,
                     "stride": integer_json(&stride.step)?,
-                })))))?,
+                }))))
+                .chain(symbolic_bounds.iter().map(|bounds| {
+                    let interval = ranked_interval_json(*order, bounds)?;
+                    Some(json!({
+                        "kind": "symbolic_float", "minimum": interval.get("minimum")?,
+                        "maximum": interval.get("maximum")?,
+                    }))
+                })))?,
         SelectedValue::Enumeration(variants) => alternatives(variants.iter().map(|variant| {
             let payload = variant.payload.iter().map(encode).collect::<Option<Vec<_>>>()?;
             Some(json!({ "variant": variant.name, "payload": payload }))
@@ -286,6 +294,12 @@ fn encode_value(value: &SelectedValue) -> Option<Json> {
         },
         SelectedValue::IntegerProgressions { intervals, strides } =>
             alternatives(intervals.iter().map(interval_json).chain(strides.iter().map(progression_json)))?,
+        SelectedValue::IntegerObservations { intervals, strides, symbolic_bounds } =>
+            alternatives(intervals.iter().map(interval_json).chain(strides.iter().map(progression_json))
+                .chain(symbolic_bounds.iter().map(|bounds| Some(json!({
+                    "kind": "symbolic_integer", "minimum": integer_json(&bounds.low)?,
+                    "maximum": integer_json(&bounds.high)?,
+                })))))?,
         SelectedValue::Record(fields) => Json::Object(fields.iter().map(|(name, field)|
             Some((name.clone(), encode(field)?))).collect::<Option<Map<_, _>>>()?),
         SelectedValue::Array(elements) => Json::Array(elements.iter().map(encode).collect::<Option<Vec<_>>>()?),

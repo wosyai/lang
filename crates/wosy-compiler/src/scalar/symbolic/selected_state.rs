@@ -48,6 +48,7 @@ pub enum SelectedValue {
         representation_strides: Vec<IntegerProgression>,
         integer_strides: Vec<IntegerProgression>,
         f32_intervals: Vec<IntegerInterval>,
+        symbolic_bounds: Vec<IntegerInterval>,
     },
     Text(Vec<String>),
     ArtifactId(Vec<String>),
@@ -58,6 +59,13 @@ pub enum SelectedValue {
     /// A union of dense intervals and exact arithmetic progressions.
     /// The stride is part of the selected value, not hidden path metadata.
     IntegerProgressions { intervals: Vec<IntegerInterval>, strides: Vec<IntegerProgression> },
+    /// An authored value can retain an exact enclosure as a symbolic
+    /// placeholder without claiming that all enclosed values occur.
+    IntegerObservations {
+        intervals: Vec<IntegerInterval>,
+        strides: Vec<IntegerProgression>,
+        symbolic_bounds: Vec<IntegerInterval>,
+    },
     Record(Vec<(String, SelectedState)>),
     Array(Vec<SelectedState>),
     /// Distinct, actually initialized runtime array extents.
@@ -132,11 +140,16 @@ impl PreparedExecution<'_> {
             SemanticType::Primitive(primitive) if super::IntegerType::from_primitive(*primitive).is_some() => {
                 let mut intervals = Vec::with_capacity(values.len());
                 let mut strides = BTreeSet::new();
+                let mut symbolic_bounds = Vec::new();
                 for (path, value) in values {
                     if let Value::FloatIntegerProjection(image) = value {
-                        let (dense, bands) = project_float_integer(path, image)?;
-                        intervals.extend(dense);
-                        strides.extend(bands);
+                        if let Some((dense, bands)) = project_float_integer(path, image) {
+                            intervals.extend(dense);
+                            strides.extend(bands);
+                        } else {
+                            let bounds = image.bounds(path)?;
+                            symbolic_bounds.push(IntegerInterval { low: bounds.low?, high: bounds.high? });
+                        }
                         continue;
                     }
                     let bounds = super::pure::integer_bounds(path, value)?;
@@ -150,7 +163,10 @@ impl PreparedExecution<'_> {
                     intervals.push(IntegerInterval { low, high });
                 }
                 let intervals = disjoint(intervals);
-                if strides.is_empty() { SelectedValue::Integer(intervals) }
+                if !symbolic_bounds.is_empty() {
+                    SelectedValue::IntegerObservations { intervals, strides: strides.into_iter().collect(),
+                        symbolic_bounds: disjoint(symbolic_bounds) }
+                } else if strides.is_empty() { SelectedValue::Integer(intervals) }
                 else { SelectedValue::IntegerProgressions { intervals, strides: strides.into_iter().collect() } }
             }
             SemanticType::Primitive(SemanticPrimitive::Char) => {
@@ -383,7 +399,8 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
             if span.low != span.high { return None; }
             Literal::Scalar(Scalar::Integer(span.low))
         }
-        SelectedValue::ArtifactId(_) | SelectedValue::IntegerProgressions { .. } => return None,
+        SelectedValue::ArtifactId(_) | SelectedValue::IntegerProgressions { .. }
+        | SelectedValue::IntegerObservations { .. } => return None,
         SelectedValue::Text(values) => Literal::Scalar(Scalar::Utf8(only(values)?.into_bytes())),
         SelectedValue::Char(values) => Literal::Scalar(Scalar::Char(only(values)?)),
         SelectedValue::Float32(values) =>
@@ -423,6 +440,7 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
     let mut strides = BTreeSet::new();
     let mut embedded_f32 = Vec::new();
     let mut representation_strides = BTreeSet::new();
+    let mut symbolic_bounds = Vec::new();
     for (path, value) in values {
         if let Value::IntegerFloat(image) = value {
             if image.order() != order { return None; }
@@ -500,9 +518,10 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
             } else if low == high || image.has_contiguous_result_ranks() {
                 intervals.push(IntegerInterval { low: low.into(), high: high.into() });
             } else {
-                // Endpoints are exact but do not make a rounded image
-                // dense. Do not author ranks not attained by any input.
-                return None;
+                // A placeholder exposes only extrema of the selected
+                // value, never the hidden operands or the internal path.
+                // It makes no claim that all enclosed ranks are attainable.
+                symbolic_bounds.push(IntegerInterval { low: low.into(), high: high.into() });
             }
         } else {
             let (actual, rank) = FiniteOrder::rank_expression(value)?;
@@ -512,10 +531,11 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
         }
     }
     let intervals = disjoint(intervals);
-    if !representation_strides.is_empty() {
+    if !representation_strides.is_empty() || !symbolic_bounds.is_empty() {
         return Some(SelectedValue::FloatRankImage { order, intervals,
             representation_strides: representation_strides.into_iter().collect(),
             integer_strides: strides.into_iter().collect(), f32_intervals: disjoint(embedded_f32),
+            symbolic_bounds: disjoint(symbolic_bounds),
         });
     }
     if !embedded_f32.is_empty() {

@@ -5156,8 +5156,12 @@ fn a_sparse_rounded_float_image_does_not_author_an_unattained_rank() {
         PureOp::CompareScalars(Relation::Ne).transfer(path, &[observed.clone(), unattained.clone()])
             .is_some_and(|rows| matches!(&rows.values[..], [(_, Value::Bool(test))]
                 if path.fact(test) == ConditionFact::AlwaysTrue))));
-    assert!(evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F32), &rows).is_none(),
-        "a rounded image with holes must not be printed as a complete interval");
+    let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F32), &rows).unwrap();
+    assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::FloatRankImage {
+        symbolic_bounds, intervals, integer_strides, representation_strides, ..
+    } if symbolic_bounds.len() == 1 && integer_strides.is_empty() && representation_strides.is_empty()
+        && intervals.iter().all(|point| point.low == point.high)),
+        "a rounded image with holes must not author an exact dense range: {:?}", selected.value);
     let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
         module: (&source).into(), name: "inspect_bits".into(),
     }).result else { panic!("typed bit projection"); };
@@ -5378,4 +5382,47 @@ fn a_complementary_rounded_affine_index_keeps_the_original_signed_coordinate() {
         assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
             if row.path.fact(test) == ConditionFact::AlwaysTrue)));
     }
+}
+
+#[test]
+fn real_contract_failure_authors_only_selected_sparse_numeric_placeholders() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "sparse-witness-placeholder.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        unit(f32) observe = fn(input) {
+            u32 high_bits = 1065353218;
+            if (input >= 1.0 && input <= core.bitcast<f32>(high_bits)) {
+                f32 projected = input * 3.0;
+                u32 observed_bits = core.bitcast<u32>(projected);
+                core.require(observed_bits == 1077936129, {
+                    .stdout = "";
+                    .stderr = "unattainable representation";
+                    .code = 1;
+                    .files = [{.path = "selected.json"; .state = {.projected = projected; .bits = observed_bits;};}];
+                });
+            };
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = evaluator.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("typed contract roots"); };
+    let Some(ClosedContracts::FirstViolation(output)) = evaluator.finish_closed_contracts(&roots).unwrap()
+        else { panic!("the real contract failure retains a sparse witness"); };
+    let [file] = output.files.as_slice() else { panic!("one authored file state"); };
+    let AuthoredFileContent::State(state) = &file.content else { panic!("typed selected state"); };
+    let projected = &state["value"]["projected"]["value"];
+    assert_eq!(projected["kind"], "symbolic_float");
+    assert_eq!(projected["minimum"].as_f64(), Some(3.0));
+    assert_eq!(projected["maximum"].as_f64(), Some(f64::from(f32::from_bits(0x4040_0003))));
+    let bits = &state["value"]["bits"]["value"];
+    assert_eq!(bits["kind"], "symbolic_integer");
+    assert_eq!(bits["minimum"].as_u64(), Some(0x4040_0000));
+    assert_eq!(bits["maximum"].as_u64(), Some(0x4040_0003));
+    assert!(projected.as_object().is_some_and(|fields| fields.len() == 3));
+    assert!(bits.as_object().is_some_and(|fields| fields.len() == 3));
+    assert!(state["value"].get("input").is_none() && state.get("trace").is_none());
 }
