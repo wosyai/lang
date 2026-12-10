@@ -149,19 +149,28 @@ impl MachineResidue {
         }
     }
 
-    /// Divide this result as an arithmetic bit shift without forgetting
-    /// the carry relationship. This distributes only if both period
-    /// endpoints are aligned and the live coordinate advances by a
-    /// whole number of divisor lanes; floor the phase, not the result.
+    /// An aligned wrap commutes with arithmetic right shift. Keep its
+    /// phase in the same coordinate when the step divides exactly;
+    /// otherwise, use the already supported dense floor quotient of
+    /// the original affine input, not an independent shifted value.
     pub(super) fn shift_right_aligned(&self, divisor: &BigInt) -> Option<Self> {
         if divisor <= &BigInt::ZERO || &self.modulus % divisor != BigInt::ZERO
-            || &self.low % divisor != BigInt::ZERO || &self.step % divisor != BigInt::ZERO
+            || &self.low % divisor != BigInt::ZERO
         { return None; }
         let modulus = &self.modulus / divisor;
         let low = &self.low / divisor;
         let high = &low + &modulus - 1_u8;
-        Some(Self { basis: Arc::clone(&self.basis), step: &self.step / divisor,
-            phase: (&self.phase - residue(&self.phase, divisor)) / divisor, low, high, modulus })
+        let (basis, step, phase) = if &self.step % divisor == BigInt::ZERO {
+            (Arc::clone(&self.basis), &self.step / divisor,
+                (&self.phase - residue(&self.phase, divisor)) / divisor)
+        } else {
+            let ResidueBasis::Difference(term) = self.basis.as_ref() else { return None; };
+            let quotient = IntegerQuotient::floor_affine(&ScaledInteger {
+                term: term.clone(), scale: self.step.clone(), bias: self.phase.clone(),
+            }, divisor.clone())?;
+            (Arc::new(ResidueBasis::Quotient(quotient)), BigInt::from(1), BigInt::ZERO)
+        };
+        Some(Self { basis, step, phase, low, high, modulus })
     }
 
     pub(super) fn wrapping_step(&self) -> BigInt {

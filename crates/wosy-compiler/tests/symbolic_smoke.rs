@@ -5905,6 +5905,10 @@ fn right_shift_preserves_exact_aligned_carry_after_a_wide_wrap() {
             i64 shifted = wrapped >> 8;
             shifted >= -36028797018963968 && shifted <= 36028797018963967
         };
+        bool(u64) relocated_cut = fn(input) {
+            u64 byte_lane = input & 255;
+            (byte_lane >> 4) == ((input >> 4) & 15)
+        };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -5912,7 +5916,7 @@ fn right_shift_preserves_exact_aligned_carry_after_a_wide_wrap() {
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
     let mut execution = PreparedExecution::new(&prepared);
-    for name in ["unsigned_carry", "signed_carry"] {
+    for name in ["unsigned_carry", "signed_carry", "relocated_cut"] {
         let id = SemanticBodyId { module: (&source).into(), name: name.into() };
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed {name}"); };
         let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
