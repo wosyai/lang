@@ -5,7 +5,7 @@ use surrealkv::{Durability, LSMIterator, Mode};
 
 pub(super) const JOB: u8 = 7;
 const READY: u8 = 10;
-const JOB_CONSUMER: u8 = 16;
+pub(super) const JOB_CONSUMER: u8 = 16;
 const CONSUMER_JOB: u8 = 19;
 const NODE_JOB: u8 = 20;
 
@@ -65,14 +65,6 @@ pub(super) struct Job {
     consumers: u64,
     pub(super) priority: JobPriority,
     pub(super) status: JobStatus,
-}
-
-impl Job {
-    pub(super) fn remove_consumers(&mut self, count: usize) -> Result<(), Error> {
-        self.consumers = self.consumers.checked_sub(u64::try_from(count).map_err(|_| Error::Invalid("invalid consumer count"))?)
-            .ok_or(Error::Invalid("job consumer count underflow"))?;
-        Ok(())
-    }
 }
 
 fn job_key(id: JobId) -> Vec<u8> {
@@ -158,25 +150,49 @@ fn consumer_batch(
     Ok(roots)
 }
 
-pub(super) fn remove_consumer_batch(
-    tx: &mut surrealkv::Transaction, id: JobId, maximum: usize,
-) -> Result<usize, Error> {
-    let batch = consumer_batch(tx, id, None, maximum)?;
-    let removed = batch.len();
-    for root in batch { remove_consumer(tx, id, root)?; }
-    Ok(removed)
+/// Called by bounded collection batches under the exclusive publication
+/// barrier. A dead root is never recreated from its consumer descriptor.
+pub(super) fn sweep_consumer(
+    tx: &mut surrealkv::Transaction, address: &[u8],
+) -> Result<(), Error> {
+    let id = JobId(address.get(1..33).and_then(|part| part.try_into().ok())
+        .ok_or(Error::Invalid("invalid job consumer key"))?);
+    let root = SnapshotId(NodeId(address.get(33..).and_then(|part| part.try_into().ok())
+        .ok_or(Error::Invalid("invalid consumer snapshot key"))?));
+    if read_root(tx, root)?.is_some() { return Ok(()); }
+    let job_address = job_key(id);
+    let value = tx.get(&job_address)?.ok_or(Error::Invalid("consumer cites missing job"))?;
+    let mut job: Job = serde_json::from_slice(&value)?;
+    if job.request.id()? != id { return Err(Error::Invalid("consumer job identity mismatch")); }
+    remove_consumer(tx, id, root)?;
+    let previous = (job.status == JobStatus::Queued).then_some(job.priority);
+    job.consumers = job.consumers.checked_sub(1).ok_or(Error::Invalid("job consumer count underflow"))?;
+    if job.consumers == 0 && !matches!(job.status, JobStatus::Complete(_)) {
+        job.status = JobStatus::Cancelled;
+    }
+    write_job(tx, job_address, id, previous, &job)
 }
 
-pub(super) fn visit_consumers(
-    tx: &surrealkv::Transaction, id: JobId, mut visit: impl FnMut(SnapshotId) -> bool,
-) -> Result<bool, Error> {
-    let mut cursor = None;
-    loop {
-        let batch = consumer_batch(tx, id, cursor, 256)?;
-        let Some(&last) = batch.last() else { return Ok(false); };
-        for root in batch { if visit(root) { return Ok(true); } }
-        cursor = Some(last);
+pub(super) fn retire_unused_job(
+    tx: &mut surrealkv::Transaction, address: &[u8], now: u64,
+) -> Result<(), Error> {
+    let value = tx.get(address)?.ok_or(Error::Invalid("indexed job is missing"))?;
+    let job: Job = serde_json::from_slice(&value)?;
+    let id = job.request.id()?;
+    if job_key(id) != address { return Err(Error::Invalid("retired job identity mismatch")); }
+    if job.consumers != 0 || matches!(job.status, JobStatus::Running(claim) if claim.expires_unix_millis > now) {
+        return Ok(());
     }
+    if job.status == JobStatus::Queued { tx.delete(priority_key(job.priority, id))?; }
+    for node in job.request.inputs.into_iter().chain(match job.status {
+        JobStatus::Complete(node) => Some(node),
+        _ => None,
+    }) {
+        remove_node_ref(tx, id, node)?;
+        super::collect::queue_orphan(tx, node)?;
+    }
+    tx.delete(address.to_vec())?;
+    Ok(())
 }
 
 pub(super) fn priority_key(priority: JobPriority, job: JobId) -> Vec<u8> {
