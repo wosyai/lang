@@ -41,7 +41,9 @@ pub async fn materialize(
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected one executable filename"));
     }
-    if completed.preparation_rejected || completed.result.outcome != Outcome::Accepted {
+    if completed.preparation_rejected || completed.result.outcome != Outcome::Accepted
+        || completed.result.witness.is_some()
+    {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot materialize a rejected Build"));
     }
     let mut variants = completed.result.artifacts.iter().filter(|a| a.variant == selected.variant);
