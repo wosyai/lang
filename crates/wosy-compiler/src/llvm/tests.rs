@@ -564,9 +564,9 @@ if (inspect() != 7) { core.system_panic(); };
         let prepared = prepare_initializer_test(source, target);
         let plan = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
             .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
-        assert!(plan.local_value_bindings().any(|(scope, instance, _)|
+        assert!(plan.local_fixed_bindings().any(|(scope, instance, _, backing)|
             matches!(scope, crate::SemanticExecutionAddress::Callable(template) if template.function.name == "inspect")
-                && instance.is_none()), "{target:?}");
+                && instance.is_none() && backing == crate::scalar::PreparedLocalBacking::ValueOnly), "{target:?}");
         let build = analyze_scalar_build(&prepared);
         let (checked_access, integer_modes) = super::test_stdlib_policies();
         let ir = super::emit_prepared_owner_transport(&build, &plan,
@@ -574,6 +574,39 @@ if (inspect() != 7) { core.system_panic(); };
             None).unwrap_or_else(|failure| panic!("{target:?}: {failure}")).into_text();
         assert!(!ir.contains("allocation_instance = call"), "{target:?}: {ir}");
         run_linked_ownership_fixture("value-only-custom-fixed-array", target, &ir);
+    }
+}
+
+#[test]
+fn prepared_value_only_confined_loan_uses_the_local_fixed_array_slot() {
+    let source = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+u8() inspect = fn {
+    Heap heap = {
+        .alloc = fn(size, alignment) { unsafe { core.alloc(size, alignment, core.global_region()) } };
+        .free = fn(address) { unsafe { core.free(address, core.global_region()); } };
+    };
+    $heap u8[2] values = [2, 7];
+    *u8 selected = &values[1];
+    if (selected != null) { *selected } else { 0 }
+};
+if (inspect() != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let plan = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert!(plan.local_fixed_bindings().any(|(scope, instance, _, backing)|
+            matches!(scope, crate::SemanticExecutionAddress::Callable(template) if template.function.name == "inspect")
+                && instance.is_none() && backing == crate::scalar::PreparedLocalBacking::FrameSlot), "{target:?}");
+        let build = analyze_scalar_build(&prepared);
+        let (checked_access, integer_modes) = super::test_stdlib_policies();
+        let ir = super::emit_prepared_owner_transport(&build, &plan,
+            super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|failure| panic!("{target:?}: {failure}")).into_text();
+        assert!(!ir.contains("allocation_instance = call"), "{target:?}: {ir}");
+        run_linked_ownership_fixture("frame-custom-fixed-array", target, &ir);
     }
 }
 

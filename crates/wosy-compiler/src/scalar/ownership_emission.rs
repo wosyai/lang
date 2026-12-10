@@ -1042,6 +1042,12 @@ pub(super) struct ProjectedTransportInventory<'p> {
 
 /// Owns the resolved observations; the backend borrows rows only from
 /// this live Prepare. A missing provider is never a legacy ABI choice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PreparedLocalBacking {
+    ValueOnly,
+    FrameSlot,
+}
+
 pub(crate) struct PreparedProjectedTransport<'p> {
     prepared: &'p PreparedScalarProject,
     inventory: ProjectedTransportInventory<'p>,
@@ -1049,7 +1055,7 @@ pub(crate) struct PreparedProjectedTransport<'p> {
     inventory_reads: super::SemanticReads,
     selection_reads: super::SemanticReads,
     body_reads: BTreeMap<Context, super::SemanticReads>,
-    value_bindings: BTreeMap<Context, Vec<SemanticFlowPoint>>,
+    local_fixed_bindings: BTreeMap<Context, Vec<(SemanticFlowPoint, PreparedLocalBacking)>>,
     observations: BTreeMap<Context, Vec<ownership_analysis::RuntimeObservation>>,
 }
 
@@ -1133,25 +1139,31 @@ impl<'p> PreparedProjectedTransport<'p> {
         let inventory = if open_bodies.is_empty() {
             plan.from_roots.analysis.projected_transport_inventory()
         } else { ProjectedTransportInventory::default() };
-        let mut value_bindings = BTreeMap::new();
+        let mut local_fixed_bindings = BTreeMap::new();
         let body_reads = plan.from_roots.analysis.bodies.into_iter().map(|(context, row)| {
             let reads = match row {
                 BodyDerivation::Observed { local, observed, reads, .. } => {
                     let mut bindings = Vec::new();
-                    for (site, placement) in local.bindings.iter().zip(&observed.scalar_placements) {
-                        // The prepared emitter can use its ordinary
-                        // fixed-value ABI at these one-receiver bindings.
-                        // It must not replace fallible or aggregate-owner
-                        // routes on the strength of this narrower proof.
-                        if site.position == 0 && site.allocator.is_some() && site.success_edge.is_none()
-                            && *placement == ScalarPlacement::ValueOnly
-                            && super::ownership_prepare::fixed_scalar_array(&site.ty)
+                    for (index, (site, placement)) in local.bindings.iter().zip(&observed.scalar_placements).enumerate() {
+                        if site.position != 0 || site.allocator.is_none() || site.success_edge.is_some()
+                            || !super::ownership_prepare::fixed_scalar_array(&site.ty)
                         {
-                            bindings.push(local.point_anchors[site.install.0]);
+                            continue;
                         }
+                        // A live but entirely local checked address still
+                        // needs a real slot. Do not treat that as a proof
+                        // that the backing itself is unobservable.
+                        let choice = match placement {
+                            ScalarPlacement::ValueOnly => PreparedLocalBacking::ValueOnly,
+                            ScalarPlacement::NeedsStorageProof if
+                                super::ownership_resources::frame::permits_qualified(&local, &observed, index) =>
+                                PreparedLocalBacking::FrameSlot,
+                            ScalarPlacement::NeedsStorageProof => continue,
+                        };
+                        bindings.push((local.point_anchors[site.install.0], choice));
                     }
                     if !bindings.is_empty() {
-                        value_bindings.insert(context.clone(), bindings);
+                        local_fixed_bindings.insert(context.clone(), bindings);
                     }
                     reads
                 }
@@ -1161,7 +1173,7 @@ impl<'p> PreparedProjectedTransport<'p> {
         }).collect();
         Ok(Self {
             prepared, inventory, open_bodies, inventory_reads: plan.inventory_reads,
-            selection_reads: plan.from_roots.selection_reads, body_reads, value_bindings,
+            selection_reads: plan.from_roots.selection_reads, body_reads, local_fixed_bindings,
             observations: plan.from_roots.analysis.runtime_evidence,
         })
     }
@@ -1190,11 +1202,11 @@ impl<'p> PreparedProjectedTransport<'p> {
                 .flat_map(|producer| producer.fields.values().map(|(plan, _)| &plan.reads)))
     }
 
-    pub(crate) fn local_value_bindings(&self) -> impl Iterator<
-        Item = (&super::SemanticExecutionAddress, Option<&super::SemanticInstanceId>, SemanticFlowPoint),
+    pub(crate) fn local_fixed_bindings(&self) -> impl Iterator<
+        Item = (&super::SemanticExecutionAddress, Option<&super::SemanticInstanceId>, SemanticFlowPoint, PreparedLocalBacking),
     > {
-        self.value_bindings.iter().flat_map(|(context, points)| points.iter().copied()
-            .map(move |point| (&context.scope, context.instance.as_ref(), point)))
+        self.local_fixed_bindings.iter().flat_map(|(context, points)| points.iter().copied()
+            .map(move |(point, backing)| (&context.scope, context.instance.as_ref(), point, backing)))
     }
 
     /// Lowering may use only exclusions for the exact selected body.

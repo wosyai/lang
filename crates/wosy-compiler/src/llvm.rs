@@ -296,15 +296,15 @@ impl<'ctx> StorageBindings<'ctx> {
 struct PreparedBodyView {
     booleans: BTreeMap<usize, u8>,
     match_arms: BTreeMap<usize, BTreeSet<(usize, u32)>>,
-    local_values: HashSet<crate::SemanticFlowPoint>,
+    local_fixed: HashMap<crate::SemanticFlowPoint, crate::scalar::PreparedLocalBacking>,
 }
 type PreparedBodyViews = BTreeMap<(crate::SemanticExecutionAddress, Option<crate::SemanticInstanceId>), PreparedBodyView>;
 
 fn prepared_body_views(transport: &crate::scalar::PreparedProjectedTransport<'_>) -> PreparedBodyViews {
     use crate::{SemanticFlowGuard as Guard, SemanticFlowPoint as Point, SemanticNode as Node};
     let mut result = PreparedBodyViews::new();
-    for (scope, instance, point) in transport.local_value_bindings() {
-        result.entry((scope.clone(), instance.cloned())).or_default().local_values.insert(point);
+    for (scope, instance, point, backing) in transport.local_fixed_bindings() {
+        result.entry((scope.clone(), instance.cloned())).or_default().local_fixed.insert(point, backing);
     }
     for (scope, instance, edge, _) in transport.runtime_unreachable_edges() {
         match edge.guard {
@@ -7539,14 +7539,16 @@ fn projected_installation(
     Some((install, state.projected_callers.installed_at(install)?))
 }
 
-fn local_value_binding(state: &EmitState<'_, '_>, binding: &crate::ScalarBinding) -> bool {
-    let Some(proof) = state.runtime_branches else { return false; };
+fn local_fixed_binding(
+    state: &EmitState<'_, '_>, binding: &crate::ScalarBinding,
+) -> Option<crate::scalar::PreparedLocalBacking> {
+    let proof = state.runtime_branches?;
     let install = if let Some(nodes) = state.body_call_nodes {
         nodes.semantic_binding_install(binding)
     } else {
         state.initializer_nodes.and_then(|nodes| nodes.semantic_binding_install(binding))
     };
-    install.is_some_and(|install| proof.local_values.contains(&install))
+    proof.local_fixed.get(&install?).copied()
 }
 
 fn emit_project_block_item<'ctx, 'module>(
@@ -7570,11 +7572,12 @@ fn emit_project_block_item<'ctx, 'module>(
                 if !force_typed_materialization && receiver.allocator.is_some()
                     && binding.fallible_allocation_span.is_none() && !binding.is_allocation
                     && matches!(receiver.ty, ScalarType::Array { .. })
-                    && local_value_binding(state, binding)
+                    && local_fixed_binding(state, binding).is_some()
                 {
                     // Evaluate exactly once via the unchanged typed
-                    // initializer, without calling a physical allocator
-                    // for storage whose backing this activation cannot observe.
+                    // initializer, without calling a physical allocator.
+                    // A frame proof preserves the exact local slot for
+                    // checked addresses rather than eliding its identity.
                     let value = emit_project_typed_expression(context, state, &binding.value, &receiver.ty, module, modules)?;
                     store_binding_outputs(context, state, binding, value)?;
                     return Ok(EmitValue::Unit);

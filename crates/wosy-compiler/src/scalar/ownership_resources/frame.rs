@@ -85,7 +85,7 @@ impl<'a> FrameStorageInputs<'a> {
     fn permits(&self, index: usize) -> bool {
         let Some(site) = self.facts.bindings.get(index) else { return false; };
         if self.opaque_storage_effect || self.owner_mutations.contains(&index) || self.captured.contains(&site.storage)
-            || site.allocator.is_some() || site.success_edge.is_some() || site.lexical_exit.is_none()
+            || site.success_edge.is_some() || site.lexical_exit.is_none()
             || !site.initializes_value || !matches!(site.storage, SemanticStorageFact::Local(_))
             || !supports_type(&site.ty)
         {
@@ -99,6 +99,19 @@ impl<'a> FrameStorageInputs<'a> {
 /// This belongs to one immutable body observation. Neither a later
 /// specialization nor a second Prepare can see these dense slot answers.
 pub(in crate::scalar) fn permits(facts: &LocalOriginFacts, observed: &BodyObservations, index: usize) -> bool {
+    facts.bindings.get(index).is_some_and(|site| site.allocator.is_none())
+        && computes_frame_slot(facts, observed, index)
+}
+
+/// A qualifier attaches callbacks to physical materialization, not to
+/// every use of the declared name. The same nonescape proof can choose a
+/// real local slot for an infallible fixed value without invoking them.
+pub(in crate::scalar) fn permits_qualified(facts: &LocalOriginFacts, observed: &BodyObservations, index: usize) -> bool {
+    facts.bindings.get(index).is_some_and(|site| site.allocator.is_some())
+        && computes_frame_slot(facts, observed, index)
+}
+
+fn computes_frame_slot(facts: &LocalOriginFacts, observed: &BodyObservations, index: usize) -> bool {
     observed.frame_slots.get_or_init(|| {
         let input = FrameStorageInputs::new(facts, observed);
         (0..facts.bindings.len()).map(|index| input.permits(index)).collect()
