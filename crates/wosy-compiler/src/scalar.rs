@@ -4300,6 +4300,8 @@ mod ownership_prepare;
 #[cfg(test)]
 mod ownership_resources;
 #[cfg(test)]
+mod ownership_specialization;
+#[cfg(test)]
 mod ownership_subplaces;
 #[cfg(test)]
 mod ownership_transport;

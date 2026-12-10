@@ -4,7 +4,7 @@
 //! function-wide subset relation is shared by all observations. Only candidate
 //! conflicts cause a traversal of the point-and-origin graph.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) struct Origin(pub(super) usize);
@@ -68,6 +68,20 @@ pub(super) struct PrecisionStats {
     pub(super) candidates_refined: usize,
     pub(super) point_origins_examined: usize,
     pub(super) joint_point_origins_examined: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WitnessBirth {
+    Incoming,
+    Edge(usize),
+}
+
+/// Structural, not necessarily predicate-feasible. The caller can
+/// refine this footprint without tracing unrelated paths or facts.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct ReachabilityWitness {
+    pub(super) birth: WitnessBirth,
+    pub(super) trace: Vec<usize>,
 }
 
 fn predecessor_origins(
@@ -241,6 +255,53 @@ impl<'a> Origins<'a> {
         OriginVerdict::NotAtPoint
     }
 
+    /// Allocate a witness only when an ownership consumer asks for one.
+    pub(super) fn witness(&self, candidate: Candidate) -> Option<ReachabilityWitness> {
+        let Candidate { point, origin, loan } = candidate;
+        let goal = (point, origin);
+        if !self.reachable[point.0] {
+            return None;
+        }
+        let mut work = VecDeque::from([goal]);
+        let mut seen = HashSet::from([goal]);
+        let mut forward = HashMap::<(Point, Origin), ((Point, Origin), usize)>::new();
+        while let Some(current @ (point, origin)) = work.pop_front() {
+            if !self.global[origin.0].contains(&loan) {
+                continue;
+            }
+            let ordered_trace = |forward: &HashMap<(Point, Origin), ((Point, Origin), usize)>, mut current| {
+                let mut trace = Vec::new();
+                while let Some(&(next, edge)) = forward.get(&current) {
+                    trace.push(edge);
+                    current = next;
+                }
+                trace
+            };
+            if point == self.graph.entry && self.graph.incoming_loans.iter()
+                .any(|issue| issue.origin == origin && issue.loan == loan)
+            {
+                return Some(ReachabilityWitness { birth: WitnessBirth::Incoming, trace: ordered_trace(&forward, current) });
+            }
+            for &index in &self.incoming[point.0] {
+                let edge = &self.graph.edges[index];
+                if !self.reachable[edge.from.0] {
+                    continue;
+                }
+                for prior in predecessor_origins(edge, Some(origin), loan) {
+                    let Some(prior) = prior else {
+                        return Some(ReachabilityWitness { birth: WitnessBirth::Edge(index), trace: ordered_trace(&forward, current) });
+                    };
+                    let previous = (edge.from, prior);
+                    if seen.insert(previous) {
+                        forward.insert(previous, (current, index));
+                        work.push_back(previous);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Report whether both requested loans can reach the point on the
     /// same structural CFG path. The separate cheap candidate relation
     /// is necessary but not sufficient at a join. This query makes no
@@ -403,6 +464,9 @@ mod tests {
         let mut analysis = Origins::new(&graph);
         assert!(analysis.reaches_via(2, Origin(0), Loan(0)));
         assert!(!analysis.reaches_via(3, Origin(0), Loan(0)));
+        assert_eq!(analysis.witness(observe(3, 0, 0)), Some(ReachabilityWitness {
+            birth: WitnessBirth::Edge(0), trace: vec![2],
+        }));
     }
 
     #[test]

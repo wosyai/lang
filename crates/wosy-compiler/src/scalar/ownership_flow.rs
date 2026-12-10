@@ -9,6 +9,7 @@ use super::{
     SemanticFlow, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticOperandRole, SemanticOperation, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
 };
+use super::ownership_specialization::Context;
 use super::ownership_transport::{binding_value, move_candidates, moved_accesses, transfer_uses, MoveCandidate, PossibleMovedUse};
 pub(super) use super::ownership_transport::{TransferTarget, TransferUse};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -63,6 +64,7 @@ pub(super) struct DeferredInvocation {
 /// materialization remain separate inputs, not guessed from a local shape.
 pub(super) struct LocalOriginFacts {
     pub(super) root: SemanticExecutionAddress,
+    pub(super) context: Context,
     pub(super) graph: Graph,
     pub(super) keys: HashMap<OriginKey, Origin>,
     pub(super) points: HashMap<SemanticFlowPoint, Point>,
@@ -266,6 +268,7 @@ fn retain_return_origins(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
     flow: &SemanticFlow,
+    context: &Context,
     lower: &mut LocalLowering,
 ) -> Result<Vec<(usize, SemanticFlowPoint, Origin)>, LoweringError> {
     let SemanticFlowPoint::Leave(SemanticNode::Block(block)) = flow.completion else {
@@ -290,7 +293,7 @@ fn retain_return_origins(
         let SemanticNode::Expression(ordinal) = output.producer else {
             return Err(LoweringError::InvalidPoint);
         };
-        let ty = if let Some(signature) = signature {
+        let mut ty = if let Some(signature) = signature {
             signature.get(output.position).cloned().ok_or(LoweringError::InvalidPoint)?
         } else if output.projection == 0 {
             ownership_prepare::operation(session, root, ordinal)?.1
@@ -302,6 +305,7 @@ fn retain_return_origins(
             };
             call.signature.outputs.get(output.projection).cloned().ok_or(LoweringError::InvalidPoint)?
         };
+        context.instantiate(&mut ty)?;
         if matches!(ty, SemanticType::CheckedReference { .. }) {
             let origin = lower.value(ordinal, output.projection);
             lower.uses.insert((flow.completion, origin));
@@ -315,8 +319,18 @@ pub(super) fn lower_local_origins(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
 ) -> Result<LocalOriginFacts, LoweringError> {
+    lower_origins_in_context(session, root, None)
+}
+
+pub(super) fn lower_origins_in_context(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    instance: Option<&super::SemanticInstanceId>,
+) -> Result<LocalOriginFacts, LoweringError> {
     use SemanticFlowPoint as Flow;
-    let access = ownership_prepare::place_accesses(session, root)?;
+    let context = Context::validated(root, instance)?;
+    let mut access = ownership_prepare::place_accesses(session, root)?;
+    context.accesses(session, &mut access)?;
     let mut points = HashMap::new();
     let mut ordered_points = Vec::new();
     for point in [access.flow.entry, access.flow.completion].into_iter()
@@ -417,7 +431,8 @@ pub(super) fn lower_local_origins(
     let mut incoming_loans = BTreeMap::new();
     for point in ordered_points {
         let Flow::Execute(SemanticNode::Expression(ordinal)) = point else { continue; };
-        let (tag, ty, _) = ownership_prepare::operation(session, root, ordinal)?;
+        let (tag, mut ty, _) = ownership_prepare::operation(session, root, ordinal)?;
+        context.instantiate(&mut ty)?;
         if !matches!(ty, SemanticType::CheckedReference { .. }) {
             continue;
         }
@@ -455,9 +470,10 @@ pub(super) fn lower_local_origins(
                             SemanticStorageFact::Capture { slot } => {
                                 let result = ownership_prepare::read(session,
                                     SemanticQuery::Capture { root: root.clone(), slot })?;
-                                let SemanticFact::Capture(capture) = result else {
+                                let SemanticFact::Capture(mut capture) = result else {
                                     return Err(LoweringError::InvalidPoint);
                                 };
+                                context.instantiate(&mut capture.ty)?;
                                 Some(IncomingSource::Capture(capture))
                             }
                             SemanticStorageFact::Module(_) => Some(IncomingSource::Module { storage, ty }),
@@ -576,7 +592,7 @@ pub(super) fn lower_local_origins(
         Ok(ResourceObservation { intent, point: points[&point], checked_origin,
             region_selection: region_selectors.get(&point).copied() })
     }).collect::<Result<_, _>>()?;
-    let checked_returns = retain_return_origins(session, root, &access.flow, &mut lower)?
+    let checked_returns = retain_return_origins(session, root, &access.flow, &context, &mut lower)?
         .into_iter().map(|(position, point, origin)| (position, points[&point], origin)).collect();
     let produced = lower.effects.values().flat_map(|effects| &effects.assignments)
         .chain(lower.edge_copies.values().flatten())
@@ -613,7 +629,7 @@ pub(super) fn lower_local_origins(
     let mut incoming_loans = incoming_loans.into_values().collect::<Vec<_>>();
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     Ok(LocalOriginFacts {
-        root: root.clone(), graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
+        root: root.clone(), context, graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
         checked_returns, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
         completion, bindings, qualified_fields, value_sources: access.value_sources, transfers: transports, closures,
@@ -767,6 +783,7 @@ pub(super) struct CheckedCooccurrence {
 pub(super) struct PotentialBorrowConflict {
     pub(super) issuer: Loan,
     pub(super) existing: Loan,
+    pub(super) carrier: Origin,
     pub(super) location: Point,
     pub(super) overlap: PlaceRelation,
     pub(super) checked: Option<CheckedCooccurrence>,
@@ -776,12 +793,14 @@ pub(super) struct PotentialBorrowConflict {
 pub(super) struct PotentialAccessConflict {
     pub(super) observation: usize,
     pub(super) active: Loan,
+    pub(super) carrier: Origin,
     pub(super) overlap: PlaceRelation,
     pub(super) checked: Option<CheckedCooccurrence>,
 }
 
 struct ObservedConflict {
     loan: Loan,
+    carrier: Origin,
     overlap: PlaceRelation,
     checked: Option<CheckedCooccurrence>,
 }
@@ -842,12 +861,12 @@ fn refine_conflicts(
                     (!probe.needs_exclusive || site.mode == ScalarReferenceMutability::Mutable)
                         && !solver.can_reissue(site.creation)
                 )).then_some(loan);
-            return Some(ObservedConflict { loan, overlap,
+            return Some(ObservedConflict { loan, carrier: origins[0], overlap,
                 checked: Some(CheckedCooccurrence { operand, accompanying, direct_authority }) });
         }
-        origins.into_iter().any(|origin|
+        origins.into_iter().find(|&origin|
             solver.resolve(Candidate { point: probe.point, origin, loan }) == OriginVerdict::ReachesPoint
-        ).then_some(ObservedConflict { loan, overlap, checked: None })
+        ).map(|carrier| ObservedConflict { loan, carrier, overlap, checked: None })
     }).collect()
 
 }
@@ -1011,7 +1030,8 @@ pub(super) fn observe_body(
             excludes: Some(issued.loan), needs_exclusive: issued.mode == ScalarReferenceMutability::Mutable };
         let candidates = refine_conflicts(facts, &mut solver, probe, &mut compare_indexes);
         borrow_candidates.extend(candidates.into_iter().map(|row| PotentialBorrowConflict {
-            issuer: issued.loan, existing: row.loan, location: issued.creation, overlap: row.overlap,
+            issuer: issued.loan, existing: row.loan, carrier: row.carrier,
+            location: issued.creation, overlap: row.overlap,
             checked: row.checked,
         }));
     }
@@ -1026,7 +1046,7 @@ pub(super) fn observe_body(
         let probe = Probe { point: facts.points[&row.point], place: &row.place, excludes: None, needs_exclusive };
         let candidates = refine_conflicts(facts, &mut solver, probe, &mut compare_indexes);
         access_candidates.extend(candidates.into_iter().map(|row| PotentialAccessConflict {
-            observation, active: row.loan, overlap: row.overlap, checked: row.checked,
+            observation, active: row.loan, carrier: row.carrier, overlap: row.overlap, checked: row.checked,
         }));
     }
     let returns = returned_loan_candidates(facts, &mut solver);
@@ -1254,6 +1274,25 @@ u8() inspect = fn {
         let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
         assert!(observed.access_candidates.iter().any(|row|
             row.checked.as_ref().is_some_and(|checked| checked.direct_authority == Some(site.loan))));
+    }
+
+    #[test]
+    fn an_instantiated_parameter_has_its_concrete_reference_ownership_policy() {
+        let (prepared, root) = prepare(r#"
+generic T;
+T(T) inspect = fn(value) { value };
+"#);
+        let SemanticExecutionAddress::Callable(template) = &root else { panic!("expected template"); };
+        let selected = template.instance(vec![SemanticType::CheckedReference {
+            mutability: ScalarReferenceMutability::Shared,
+            inner: Box::new(SemanticType::Primitive(super::super::SemanticPrimitive::U8)),
+        }]).expect("concrete instance");
+        let mut query = prepared.semantic_queries();
+        let facts = lower_origins_in_context(&mut query, &root, Some(&selected)).expect("same typed template");
+        assert_eq!(facts.context.instance.as_ref(), Some(&selected));
+        let [input] = facts.incoming_loans.as_slice() else { panic!("expected the concrete reference port"); };
+        let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        assert_eq!(observed.returns, BTreeMap::from([(0, vec![input.loan])]));
     }
 
     #[test]
