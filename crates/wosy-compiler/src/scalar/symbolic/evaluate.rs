@@ -2831,7 +2831,7 @@ impl PreparedExecution<'_> {
                         frame.selected.get(&occurrence), Some(Selected::Core { operation: CoreOperationId::ArrayLen, .. })) =>
                         Some(occurrence),
                     Point::Leave(Node::Expression(occurrence)) if selected_access =>
-                        match self.is_checked_value_field_index(root, occurrence) {
+                        match self.is_checked_access_expression_leave(root, occurrence) {
                             Some(true) => Some(occurrence),
                             Some(false) => None,
                             None => {
@@ -4886,7 +4886,7 @@ impl PreparedExecution<'_> {
                     Point::Leave(Node::Expression(occurrence)) | Point::Execute(Node::Place(occurrence))
                         if self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some() =>
                     {
-                        if matches!(point, Point::Leave(_)) && !self.is_checked_value_field_index(&root, occurrence)? {
+                        if matches!(point, Point::Leave(_)) && !self.is_checked_access_expression_leave(&root, occurrence)? {
                             continue;
                         }
                         match self.checked_access_site(&root, occurrence, arguments) {
@@ -5333,7 +5333,7 @@ impl PreparedExecution<'_> {
                     | CoreOperationId::FloatFloor | CoreOperationId::FloatCeil | CoreOperationId::FloatRoundNearest)));
         match point {
             Point::Leave(Node::Expression(occurrence)) if (self.requires_checked_access_policy
-                || self.prepared.checked_access_policy().is_some()) && self.is_checked_value_field_index(root, occurrence) != Some(false) => false,
+                || self.prepared.checked_access_policy().is_some()) && self.is_checked_access_expression_leave(root, occurrence) != Some(false) => false,
             Point::Leave(Node::Place(occurrence)) if self.requires_checked_access_policy
                 || self.prepared.checked_access_policy().is_some() =>
             {
@@ -6217,7 +6217,7 @@ fn checked_access_arguments(
 ) -> Option<Vec<Value>> {
     use super::super::SemanticCheckedAccessSite as Access;
     match site {
-        Access::NonNull { pointer } | Access::ArrayLengthNonNull { pointer } => match one(&frame.values, pointer)? {
+        Access::NonNull { pointer } | Access::ArrayLengthNonNull { pointer } | Access::MatchNonNull { pointer } => match one(&frame.values, pointer)? {
             observed @ (Value::Null | Value::Place(_) | Value::OpaqueCheckedReference(_)) =>
                 Some(vec![observed.clone()]),
             _ => None,

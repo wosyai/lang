@@ -296,6 +296,7 @@ pub struct SemanticOperand {
 pub(super) struct SemanticOperandCache {
     rows: std::sync::OnceLock<BTreeMap<SemanticNode, Vec<SemanticOperand>>>,
     assignment_places: std::sync::OnceLock<std::collections::BTreeSet<usize>>,
+    match_scrutinees: std::sync::OnceLock<std::collections::BTreeSet<usize>>,
     value_field_indices: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize)>>>,
 }
 
@@ -344,6 +345,15 @@ fn assignment_places(structure: &reference::OccurrenceStructure) -> &std::collec
         structure.edges.iter().filter_map(|((_, role), child)| match (role, child) {
             (SemanticOperandRole::AssignmentDestination { .. } | SemanticOperandRole::AssignmentExpressionDestination(_),
              reference::OccurrenceNode::Place(place)) => Some(place.0),
+            _ => None,
+        }).collect()
+    })
+}
+
+fn match_scrutinees(structure: &reference::OccurrenceStructure) -> &std::collections::BTreeSet<usize> {
+    structure.semantic_operands.match_scrutinees.get_or_init(|| {
+        structure.edges.iter().filter_map(|((_, role), child)| match (role, child) {
+            (SemanticOperandRole::MatchScrutinee, reference::OccurrenceNode::Expression(ordinal)) => Some(ordinal.0),
             _ => None,
         }).collect()
     })

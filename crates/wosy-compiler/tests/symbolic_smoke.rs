@@ -456,6 +456,66 @@ fn fixed_aggregate_assignment_uses_its_declared_extent_and_the_selected_std_body
 }
 
 #[test]
+fn borrowed_match_invokes_the_selected_null_guard_before_dispatch() {
+    use wosy_compiler::{SemanticCheckedAccessSite, StdlibPolicySource};
+    use wosy_compiler::symbolic::ObservedCallSite;
+    for (setup, scrutinee, payload, guard, invalid) in [
+        ("", "item", "payload", false, false),
+        ("", "&item", "*payload", true, false),
+        ("*Mark ptr = null; item;", "ptr", "*payload", true, true),
+    ] {
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "match-null-guard.w".into(), "r1".into());
+        let authored = format!(r#"%%start
+            enum Mark {{ low(u8); high(u8); }}
+            u8() probe = fn {{
+                Mark item = Mark::high(7);
+                {setup}
+                match ({scrutinee}) {{
+                    low(payload) {{ {payload} }}
+                    high(payload) {{ {payload} }}
+                }}
+            }};
+            probe();
+        %%end"#);
+        let parsed = parse_source(source.clone(), authored.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+            text: include_str!("../../../stdlib/src/checked_access.w")
+                .replace("checked access through null", "selected match null obligation"),
+            comment_categories: Vec::new(), used: Default::default(),
+        }).expect("actual std policy");
+        let mut engine = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+            else { panic!("selected main flow"); };
+        let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+        assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+        let count = run.calls.iter().filter(|call| {
+            let ObservedCallSite::CheckedAccess { occurrence } = call.site else { return false; };
+            matches!(prepared.semantic_queries().read(SemanticQuery::CheckedAccessSite {
+                root: call.caller.clone(), occurrence, type_arguments: Vec::new(),
+            }), SemanticLookup::Found(SemanticFact::CheckedAccessSite(SemanticCheckedAccessSite::MatchNonNull { .. })))
+        }).count();
+        assert_eq!(count, usize::from(guard));
+        if invalid {
+            let Some(ClosedContracts::FirstViolation(output)) = engine.finish_closed_contracts(&roots).unwrap()
+                else { panic!("selected null obligation"); };
+            assert_eq!(output.stderr, "selected match null obligation");
+        } else {
+            assert!(run.contract_failures.is_empty());
+            let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+                target.template.function.name == "probe")).expect("actual call");
+            assert!(run.call_returns.iter().any(|row| &row.activation == probe.activation.id()
+                && matches!(&row.outputs[..], [Value::Integer(value)] if *value == Term::constant(7))));
+        }
+    }
+}
+
+#[test]
 fn array_length_uses_the_evaluated_checked_reference_before_loading_extent() {
     use wosy_compiler::{SemanticCheckedAccessSite, StdlibPolicySource};
     use wosy_compiler::symbolic::ObservedCallSite;

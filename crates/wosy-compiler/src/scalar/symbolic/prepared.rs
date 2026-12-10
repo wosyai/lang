@@ -27,7 +27,7 @@ pub struct PreparedExecution<'p> {
     pub(super) graphs: HashMap<SemanticExecutionAddress, Arc<super::ExecutionGraph>>,
     pub(super) prepared: &'p PreparedScalarProject,
     pub(super) requires_checked_access_policy: bool,
-    checked_value_field_indices: HashMap<SemanticExecutionAddress, Arc<[usize]>>,
+    checked_access_expression_leaves: HashMap<SemanticExecutionAddress, Arc<[usize]>>,
 }
 
 fn module_of(root: &SemanticExecutionAddress) -> Option<&SemanticModuleId> {
@@ -44,7 +44,7 @@ fn module_of(root: &SemanticExecutionAddress) -> Option<&SemanticModuleId> {
 impl<'p> PreparedExecution<'p> {
     pub fn new(project: &'p PreparedScalarProject) -> Self {
         Self { reads: project.semantic_queries(), graphs: HashMap::new(), prepared: project,
-            requires_checked_access_policy: false, checked_value_field_indices: HashMap::new() }
+            requires_checked_access_policy: false, checked_access_expression_leaves: HashMap::new() }
     }
 
     /// Opt in only in the Check driver and its proof subregions. Runtime
@@ -52,7 +52,7 @@ impl<'p> PreparedExecution<'p> {
     pub(crate) fn use_check_policy_scope(&mut self) {
         if self.reads.begin_check() {
             self.graphs.clear();
-            self.checked_value_field_indices.clear();
+            self.checked_access_expression_leaves.clear();
             let _previous = self.reads.drain();
         }
     }
@@ -62,7 +62,7 @@ impl<'p> PreparedExecution<'p> {
     pub(crate) fn take_reads(&mut self) -> super::super::SemanticReads {
         // The next receipt session must observe its own Flow dependencies.
         self.graphs.clear();
-        self.checked_value_field_indices.clear();
+        self.checked_access_expression_leaves.clear();
         self.reads.drain()
     }
 
@@ -119,14 +119,14 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
-    pub(super) fn is_checked_value_field_index(&mut self, root: &SemanticExecutionAddress, ordinal: usize) -> Option<bool> {
-        if let Some(indices) = self.checked_value_field_indices.get(root) {
+    pub(super) fn is_checked_access_expression_leave(&mut self, root: &SemanticExecutionAddress, ordinal: usize) -> Option<bool> {
+        if let Some(indices) = self.checked_access_expression_leaves.get(root) {
             return Some(indices.binary_search(&ordinal).is_ok());
         }
-        let SemanticLookup::Found(SemanticFact::CheckedValueFieldIndices(indices)) =
-            self.reads.read(SemanticQuery::CheckedValueFieldIndices(root.clone())) else { return None; };
+        let SemanticLookup::Found(SemanticFact::CheckedAccessExpressionLeaves(indices)) =
+            self.reads.read(SemanticQuery::CheckedAccessExpressionLeaves(root.clone())) else { return None; };
         let selected = indices.binary_search(&ordinal).is_ok();
-        self.checked_value_field_indices.insert(root.clone(), indices.into());
+        self.checked_access_expression_leaves.insert(root.clone(), indices.into());
         Some(selected)
     }
 
