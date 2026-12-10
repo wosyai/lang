@@ -965,6 +965,27 @@ impl PreparedExecution<'_> {
         inputs: Arc<[RegionInput]>, memory: &Memory<Value>, observations: &PlaceObservations,
         ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<ExecutionPartition> {
+        self.partition_concrete_context(EvalPurpose::SnapshotObservation, execution, instance, path,
+            inputs, memory, observations, ids, resolver)
+    }
+
+    /// The analogous concrete specialization for a proof-conditioned
+    /// derivation. Its result is marked conditional and cannot be
+    /// published as the ordinary return of an executable activation.
+    pub fn partition_proof_context_instance(
+        &mut self, execution: &ExecutionPartition, instance: &SemanticInstanceId, path: PathCondition,
+        inputs: Arc<[RegionInput]>, memory: &Memory<Value>, observations: &PlaceObservations,
+        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
+        self.partition_concrete_context(EvalPurpose::ProofConditioned, execution, instance, path,
+            inputs, memory, observations, ids, resolver)
+    }
+
+    fn partition_concrete_context(
+        &mut self, purpose: EvalPurpose, execution: &ExecutionPartition, instance: &SemanticInstanceId, path: PathCondition,
+        inputs: Arc<[RegionInput]>, memory: &Memory<Value>, observations: &PlaceObservations,
+        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
         if !execution.matches_prepared(self.prepared) { return SemanticLookup::Unavailable; }
         let root = Root::Callable(instance.template.clone());
         let Some(parameters) = concrete_root_parameters(&root, Some(instance)) else {
@@ -973,7 +994,7 @@ impl PreparedExecution<'_> {
         if inputs.len() != parameters.len() || inputs.iter().any(|input| input.ready().is_none()) {
             return SemanticLookup::Unavailable;
         }
-        self.evaluate_core(EvalPurpose::SnapshotObservation, &root, path, inputs, ids,
+        self.evaluate_core(purpose, &root, path, inputs, ids,
             memory.clone(), observations.clone(), resolver, Some(instance), Arc::from([]), None)
     }
 

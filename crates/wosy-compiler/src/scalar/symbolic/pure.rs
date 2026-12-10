@@ -80,6 +80,8 @@ impl PureOp {
                     Some(checked(ty, path, right.translate(exact(path, left)?)))
                 }
             }
+            (AddChecked(ty), [left, right]) =>
+                Some(checked_difference(ty, path, sum(path, left, right)?)),
             (SubChecked(ty), [left, right]) =>
                 Some(checked_difference(ty, path, difference(path, left, right)?)),
             (AddWrapping(ty), [Value::Integer(left), Value::Integer(right)]) => {
@@ -90,27 +92,17 @@ impl PureOp {
                 };
                 Some(wrapping(added))
             }
-            (AddWrapping(ty), [left, right]) => {
-                let summed = if let Some(offset) = exact_integer_value(path, right) {
-                    as_difference(left)?.translate(offset)
-                } else {
-                    as_difference(right)?.translate(exact_integer_value(path, left)?)
-                };
-                wrap_difference(ty, path, summed)
-            }
+            (AddWrapping(ty), [left, right]) => wrap_difference(ty, path, sum(path, left, right)?),
             (SubWrapping(ty), [left, right]) =>
                 wrap_difference(ty, path, difference(path, left, right)?),
-            (MulWrapping(ty), [Value::Integer(left), Value::Integer(right)]) => {
-                let factor = exact(path, left).map(|factor| (factor, right))
-                    .or_else(|| exact(path, right).map(|factor| (factor, left)))?;
-                let (factor, other) = factor;
-                if factor == BigInt::from(0) {
-                    return one(Value::Integer(Term::constant(0)));
-                }
-                if factor == BigInt::from(1) {
-                    return one(Value::Integer(other.clone()));
-                }
-                let result = factor * exact(path, other)?;
+            (MulWrapping(ty), [left, right]) => {
+                let (factor, other) = exact_integer_value(path, left).map(|factor| (factor, right))
+                    .or_else(|| exact_integer_value(path, right).map(|factor| (factor, left)))?;
+                let other_difference = as_difference(other)?;
+                if factor == BigInt::ZERO { return one(Value::Integer(Term::constant(0))); }
+                if factor == BigInt::from(1) { return one(other.clone()); }
+                if factor == BigInt::from(-1) { return wrap_difference(ty, path, other_difference.negate()); }
+                let result = factor * exact_integer_value(path, other)?;
                 one(Value::Integer(wrap_constant(ty, result)))
             }
             (DivTrunc(ty) | Remainder(ty), [Value::Integer(left), Value::Integer(right)]) => {
@@ -128,14 +120,17 @@ impl PureOp {
                 let result = if matches!(self, DivTrunc(_)) { left / right } else { left % right };
                 one(Value::Integer(Term::constant(result)))
             }
-            (IntExtend(ty) | IntTrunc(ty), [Value::Integer(input)]) => {
-                let bounds = path.integers().bounds(input);
+            (IntExtend(ty) | IntTrunc(ty), [input]) => {
+                let bounds = integer_bounds(path, input)?;
                 if bounds.low.as_ref()? >= ty.low() && bounds.high.as_ref()? <= ty.high() {
-                    return one(Value::Integer(input.clone()));
+                    return one(input.clone());
                 }
-                // Exact finite-width conversion of a singleton. Checked
-                // casts are still stdlib authority, never inserted here.
-                one(Value::Integer(wrap_constant(ty, exact(path, input)?)))
+                // A singleton can be reduced across arbitrary width ratios;
+                // nearby symbolic ranges keep their exact wrap partitions.
+                if let Some(exact) = exact_integer_value(path, input) {
+                    return one(Value::Integer(wrap_constant(ty, exact)));
+                }
+                wrap_difference(ty, path, as_difference(input)?)
             }
             _ => None,
         }
@@ -162,6 +157,12 @@ pub(super) fn exact_integer_value(path: &PathCondition, value: &Value) -> Option
     let bounds = integer_bounds(path, value)?;
     let low = bounds.low?;
     (bounds.high? == low).then_some(low)
+}
+
+fn sum(path: &PathCondition, left: &Value, right: &Value) -> Option<Difference> {
+    // Reuse the same exact cancellation and DBM relation as subtraction
+    // rather than de-correlating two interval endpoints.
+    difference(path, left, &Value::IntegerDifference(as_difference(right)?.negate()))
 }
 
 fn difference(path: &PathCondition, left: &Value, right: &Value) -> Option<Difference> {
@@ -340,6 +341,25 @@ mod numeric_tests {
             }
         }
         assert!(saw_wrap && saw_direct);
+    }
+
+    #[test]
+    fn wrapping_subtraction_then_readdition_keeps_the_original_u128_input() {
+        use crate::symbolic::{ConditionFact, Variable};
+        let ty = IntegerType::from_primitive(SemanticPrimitive::U128).unwrap();
+        let (path, x) = ty.constrain_input(&PathCondition::default(), Variable(0)).unwrap();
+        let (path, y) = ty.constrain_input(&path, Variable(1)).unwrap();
+        let (x, y) = (Value::Integer(x), Value::Integer(y));
+        let sub = PureOp::SubWrapping(ty.clone()).transfer(&path, &[x.clone(), y.clone()]).unwrap();
+        assert_eq!(sub.values.len(), 2);
+        for (path, difference) in sub.values {
+            let sum = PureOp::AddWrapping(ty.clone()).transfer(&path, &[difference, y.clone()]).unwrap();
+            assert_eq!(sum.values.len(), 1);
+            let (state, value) = &sum.values[0];
+            let compare = PureOp::CompareIntegers(Relation::Eq).transfer(state, &[value.clone(), x.clone()]).unwrap();
+            let [(_, Value::Bool(formula))] = compare.values.as_slice() else { panic!("integer equality"); };
+            assert_eq!(state.fact(formula), ConditionFact::AlwaysTrue);
+        }
     }
 
     #[test]
