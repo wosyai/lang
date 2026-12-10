@@ -4303,6 +4303,8 @@ pub(crate) mod specialization_graph;
 #[cfg(test)]
 mod ownership_contexts;
 #[cfg(test)]
+mod ownership_effects;
+#[cfg(test)]
 mod ownership_flow;
 #[cfg(test)]
 mod ownership_origins;
