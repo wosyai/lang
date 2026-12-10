@@ -320,8 +320,8 @@ impl GraphStore {
     pub async fn read(&self, id: SnapshotId) -> Result<Option<GraphRead<'_>>, Error> {
         let access = self.publication.read().await;
         let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
-        if read_root(&tx, id)?.is_none() { return Ok(None); }
-        Ok(Some(GraphRead { tx, root: id.0, _access: access }))
+        let Some(snapshot) = read_snapshot_async(&tx, id).await? else { return Ok(None); };
+        Ok(Some(GraphRead { tx, root: id.0, snapshot, _access: access }))
     }
 
     /// A wire root does not itself authorize traversal. Both lookup and
@@ -333,11 +333,13 @@ impl GraphStore {
         now_unix_millis: u64,
     ) -> Result<Option<(SnapshotId, GraphRead<'_>)>, Error> {
         let id = SnapshotId(NodeId(root.0));
-        let Some(read) = self.read(id).await? else { return Ok(None); };
-        if !retention::has_authority(&read.tx, id, principal, now_unix_millis)? {
+        let access = self.publication.read().await;
+        let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+        if !retention::has_authority(&tx, id, principal, now_unix_millis)? {
             return Ok(None);
         }
-        Ok(Some((id, read)))
+        let Some(snapshot) = read_snapshot_async(&tx, id).await? else { return Ok(None); };
+        Ok(Some((id, GraphRead { tx, root: id.0, snapshot, _access: access })))
     }
 
     /// Server-side reverse dependency index, not exposed on the client transport.
@@ -385,23 +387,28 @@ pub struct GraphRead<'a> {
     _access: tokio::sync::RwLockReadGuard<'a, ()>,
     tx: Transaction,
     root: NodeId,
+    snapshot: Snapshot,
 }
 
 impl GraphRead<'_> {
     pub fn selected_snapshot(&self) -> Result<Snapshot, Error> {
-        let root = load(&self.tx, self.root)?;
-        if root.kind() != NodeKind::Snapshot {
-            return Err(Error::Invalid("selected capability does not name a snapshot"));
-        }
-        Ok(serde_json::from_slice(root.data())?)
+        Ok(self.snapshot.clone())
     }
 
     /// Access a typed component of this capability without depending on
     /// the position of optional components in the serialized root.
     pub fn component(&self, role: RootKind) -> Result<Option<Node>, Error> {
-        let snapshot = self.selected_snapshot()?;
-        let Some(&id) = snapshot.roots.get(&role) else { return Ok(None); };
+        let Some(&id) = self.snapshot.roots.get(&role) else { return Ok(None); };
         let node = load(&self.tx, id)?;
+        if !root_matches(role, node.kind()) {
+            return Err(Error::Invalid("stored root disagrees with selected component"));
+        }
+        Ok(Some(node))
+    }
+
+    pub(crate) async fn component_async(&self, role: RootKind) -> Result<Option<Node>, Error> {
+        let Some(&id) = self.snapshot.roots.get(&role) else { return Ok(None); };
+        let node = load_async(&self.tx, id).await?;
         if !root_matches(role, node.kind()) {
             return Err(Error::Invalid("stored root disagrees with selected component"));
         }
@@ -413,14 +420,13 @@ impl GraphRead<'_> {
             .map(|edge| load(&self.tx, edge.to)).collect()
     }
 
-    pub(crate) fn selected_child(
-        &self, role: RootKind, wire: wosy_protocol::Identity,
+    pub(crate) async fn selected_child_async(
+        &self, parent: &Node, wire: wosy_protocol::Identity,
     ) -> Result<Option<Node>, Error> {
-        let Some(parent) = self.component(role)? else { return Ok(None); };
         let Some(edge) = parent.edges().iter().find(|edge|
             edge.kind == EdgeKind::Contains && edge.to.wire() == wire)
         else { return Ok(None); };
-        Ok(Some(load(&self.tx, edge.to)?))
+        Ok(Some(load_async(&self.tx, edge.to).await?))
     }
 
     /// Keep a producer result and its evidence in one read transaction of
@@ -516,6 +522,20 @@ fn load(tx: &Transaction, id: NodeId) -> Result<Node, Error> {
     let stored = tx.get(key(NODE, id))?.ok_or(Error::Missing(id))?;
     if wire::hash(&stored) != id { return Err(Error::Invalid("node identity mismatch")); }
     wire::decode(&stored)
+}
+
+async fn load_async(tx: &Transaction, id: NodeId) -> Result<Node, Error> {
+    let stored = tx.get_async(key(NODE, id)).await?.ok_or(Error::Missing(id))?;
+    if wire::hash(&stored) != id { return Err(Error::Invalid("node identity mismatch")); }
+    wire::decode(&stored)
+}
+
+async fn read_snapshot_async(tx: &Transaction, id: SnapshotId) -> Result<Option<Snapshot>, Error> {
+    let Some(value) = tx.get_async(key(ROOT, id.0)).await? else { return Ok(None); };
+    if value.as_slice() != (id.0).0 { return Err(Error::Invalid("root index mismatch")); }
+    let root = load_async(tx, id.0).await?;
+    if root.kind != NodeKind::Snapshot { return Err(Error::Invalid("root is not a snapshot")); }
+    Ok(Some(serde_json::from_slice(root.data())?))
 }
 
 fn blob_prefix(blob: BlobId) -> Vec<u8> {

@@ -38,13 +38,13 @@ pub(crate) async fn read(
     cas.check_owner(store)?;
     let Some((_, read)) = store.read_authorized(selected.root, principal, now).await?
         else { return Ok(Response::MissingBase); };
-    let Some(build) = read.component(RootKind::Build)? else { return Ok(Response::MissingBase); };
-    let (producer, build): (Producer, BuildRecord) = serde_json::from_slice(build.data())?;
+    let Some(build_node) = read.component_async(RootKind::Build).await? else { return Ok(Response::MissingBase); };
+    let (producer, build): (Producer, BuildRecord) = serde_json::from_slice(build_node.data())?;
     let Producer::Build { version } = producer else { return Err(Error::Invalid("artifact root is not a Build")); };
     if !build.artifacts.iter().any(|entry| entry.key == selected.artifact && entry.partition == selected.partition) {
         return Err(Error::Invalid("artifact partition is not selected by this Build"));
     }
-    let node = read.selected_child(RootKind::Build, selected.partition)?
+    let node = read.selected_child_async(&build_node, selected.partition).await?
         .ok_or(Error::Invalid("Build could not locate its retained partition"))?;
     if node.kind() != NodeKind::ArtifactPartition || selected.bytes == 0 {
         return Err(Error::Invalid("invalid partition selection"));

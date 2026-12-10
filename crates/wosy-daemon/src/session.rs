@@ -208,7 +208,7 @@ impl<P: CompilerProducers> Session<P> {
                 match projection {
                     Projection::Parse => unreachable!("Parse is not a derived projection"),
                     Projection::Build => {
-                        let Some(component) = authorized.component(RootKind::Build)? else {
+                        let Some(component) = authorized.component_async(RootKind::Build).await? else {
                             return Err(Error::Invalid("producer did not publish Build"));
                         };
                         let (_, record): (Producer, BuildRecord) = serde_json::from_slice(component.data())?;
@@ -223,7 +223,7 @@ impl<P: CompilerProducers> Session<P> {
                         }
                     }
                     Projection::Check => {
-                        let Some(component) = authorized.component(RootKind::Check)? else {
+                        let Some(component) = authorized.component_async(RootKind::Check).await? else {
                             return Err(Error::Invalid("producer did not publish Check"));
                         };
                         let (_, record): (Producer, CheckRecord) = serde_json::from_slice(component.data())?;
