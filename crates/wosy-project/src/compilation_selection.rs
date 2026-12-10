@@ -19,6 +19,7 @@ pub struct Selection {
     pub parameter_overrides: BTreeMap<String, String>,
     pub compile_parameters: compile_parameters::Parameters,
     pub project_configuration: [u8; 32],
+    manifest_digest: [u8; 32],
     pub dependency_inputs: [u8; 32],
     pub profile_inputs: [u8; 32],
     /// Stable within one local workspace; the revision is a separate event.
@@ -71,8 +72,34 @@ impl Selection {
         package_sources.insert((root_name.to_owned(), project.package.clone()), local_package);
         Ok(Self { project, configuration, target, profile, target_layout, check_dependency: None, runtime_permissions, runtime_mounts, statement_limit,
             parameter_overrides: overrides.clone(), compile_parameters, project_configuration, dependency_inputs,
-            profile_inputs, local_package, package_sources })
+            manifest_digest: metadata.manifest, profile_inputs, local_package, package_sources })
     }
+    /// Resolve only the watch rules of the actual owning package plus the
+    /// consumer's qualified additions. All file content is still observed
+    /// by the client before running the evaluator, not by the daemon.
+    pub fn comptime_watches(
+        &self, binding: Option<&str>, identifier: &str,
+    ) -> Result<crate::comptime_watch::SelectedWatches, String> {
+        use crate::comptime_watch::{SelectedWatches, WatchRules};
+        let root = &self.project.root;
+        let snapshot = crate::packages::ProjectSnapshot::reader(root)?;
+        let consumer = snapshot.manifest()?;
+        if *blake3::hash(consumer.as_bytes()).as_bytes() != self.manifest_digest {
+            return Err("consuming manifest changed during comptime watch selection".into());
+        }
+        let consumer = toml_edit::ImDocument::parse(consumer).map_err(|error| error.to_string())?;
+        let (owner, rules) = if let Some(binding) = binding {
+            let package = self.configuration.resolved_packages.get(binding)
+                .ok_or_else(|| format!("comptime watch owner {binding:?} is not resolved"))?;
+            let manifest = crate::dependency_checks::manifest(package)?;
+            let manifest = toml_edit::ImDocument::parse(manifest).map_err(|error| error.to_string())?;
+            (package.project_root.clone(), WatchRules::selected(manifest.as_table(), consumer.as_table(), Some(binding), identifier)?)
+        } else {
+            (root.clone(), WatchRules::selected(consumer.as_table(), consumer.as_table(), None, identifier)?)
+        };
+        Ok(SelectedWatches::new(owner, root.clone(), rules))
+    }
+
     /// Compare the exact manifest of the independent dependency selected by
     /// the reader. A move to another manifest requires an actual re-observation.
     pub fn check_dependency(mut self, binding: &str, manifest: [u8; 32]) -> Result<Option<Self>, String> {

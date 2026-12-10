@@ -37,6 +37,26 @@ impl WatchRules {
     }
 }
 
+/// Watch roots come from the consuming project's installed selection, not
+/// from an evaluator's fragment or a package's declarations.
+pub struct SelectedWatches {
+    owner_root: PathBuf,
+    consumer_root: PathBuf,
+    rules: WatchRules,
+}
+
+impl SelectedWatches {
+    pub(crate) fn new(owner_root: PathBuf, consumer_root: PathBuf, rules: WatchRules) -> Self {
+        Self { owner_root, consumer_root, rules }
+    }
+
+    pub fn rules(&self) -> &WatchRules { &self.rules }
+
+    pub fn observe(&self) -> io::Result<WatchObservation> {
+        self.rules.observe(&self.owner_root, &self.consumer_root)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct WatchObservation {
     pub owner: BTreeMap<String, [u8; 32]>,
@@ -208,6 +228,28 @@ fn digest(path: PathBuf) -> io::Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watches_belong_to_the_exact_selected_project_manifest() {
+        struct Temp(PathBuf);
+        impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let temporary = Temp(std::env::temp_dir().join(format!("wosy-watch-profile-{}", std::process::id())));
+        let root = &temporary.0;
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("data/input.json"), b"watch content").unwrap();
+        fs::write(root.join("tests/smoke.w"), b"%%start\n%%end").unwrap();
+        let manifest = format!("{}\n[comptime.schemas]\nwatch = ['data/input.json']\n",
+            include_str!("../../../stdlib/wosy.toml"));
+        fs::write(root.join("wosy.toml"), &manifest).unwrap();
+        let selected = crate::compilation_selection::Selection::load(root, None, None, &BTreeMap::new()).unwrap();
+        let watch = selected.comptime_watches(None, "schemas").unwrap();
+        let observed = watch.observe().unwrap();
+        assert_eq!(observed.owner["data/input.json"], *blake3::hash(b"watch content").as_bytes());
+        assert!(observed.consumer.is_empty());
+        fs::write(root.join("wosy.toml"), format!("{manifest}# changed after selection\n")).unwrap();
+        assert!(selected.comptime_watches(None, "schemas").is_err());
+    }
 
     #[test]
     fn watch_and_watch_add_resolve_against_separate_roots_and_notice_new_matches() {

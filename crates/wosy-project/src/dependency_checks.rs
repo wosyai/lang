@@ -56,7 +56,7 @@ impl PrimaryCheck {
 
 }
 
-fn manifest(package: &ResolvedPackage) -> Result<String, String> {
+pub(crate) fn manifest(package: &ResolvedPackage) -> Result<String, String> {
     let path = Path::new("wosy.toml");
     if let Some(checkout) = &package.git_checkout {
         checkout.read_text(path)?.ok_or_else(|| "selected patched checkout has no package manifest".into())
