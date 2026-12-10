@@ -1032,6 +1032,12 @@ impl OwnershipDerivation {
         let (index, binding) = local.bindings.iter().enumerate()
             .find(|(_, site)| site.install == receiver.commit && &site.storage == storage)
             .ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        // The callee has already handed out a live region. A fallible
+        // receiving storage attempt would need an explicit failure-edge
+        // owner; simply not acquiring at that edge would lose it.
+        if binding.failure_edge.is_some() || binding.success_edge.is_some() || binding.allocator.is_some() {
+            return Err(OpenReleaseSchedule::Route(PendingRoute::UnknownPlacement));
+        }
         let receiver_version = AllocatorVersion { binding: index, installed_at: binding.install };
         let receive = local.resource_ports().bindings.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
         let got = *local.points.get(&call.execution).ok_or(OpenReleaseSchedule::MissingAnchor)?;
@@ -1039,8 +1045,8 @@ impl OwnershipDerivation {
         if topology.reachable_avoiding(local.graph.entry, binding.install, &[got]) {
             return Err(OpenReleaseSchedule::NoBranchPartition);
         }
-        let receiver_edges = local.graph.edges.iter().enumerate().filter(|(i, edge)|
-            edge.from == binding.install && binding.success_edge.is_none_or(|success| success == *i))
+        let receiver_edges = local.graph.edges.iter().enumerate().filter(|(_, edge)|
+            edge.from == binding.install)
             .map(|(i, _)| i).collect::<Vec<_>>();
         let installed_at = receiver_edges.iter().map(|&i| edge_anchor(local, i)).collect::<Result<Vec<_>, _>>()?;
         if installed_at.is_empty() { return Err(OpenReleaseSchedule::MissingAnchor); }

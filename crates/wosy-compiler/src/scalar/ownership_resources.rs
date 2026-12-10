@@ -1810,6 +1810,24 @@ mod tests {
     }
 
     #[test]
+    fn received_region_keeps_the_exported_obligation_without_rematerialization() {
+        let topology = Topology::from_edges(4, Point(0), [
+            (Point(0), Point(1)), (Point(1), Point(2)), (Point(2), Point(3)),
+        ].into_iter());
+        let recipient = Holder(2);
+        let body = BTreeMap::from([
+            (0, vec![RegionTransition::Receive(recipient)]),
+            (1, vec![RegionTransition::ObserveMember]),
+            (2, vec![RegionTransition::Discharge(recipient)]),
+        ]);
+        let analysis = region_obligations(&topology, false, State::Unmaterialized, &[Point(3)], &body);
+        assert!(analysis.edge_issues.is_empty() && analysis.exit_issues.is_empty());
+        assert_eq!(analysis.at[&Point(1)], BTreeSet::from([State::Owned(recipient)]));
+        assert_eq!(analysis.at[&Point(3)], BTreeSet::from([State::Discharged]));
+        assert!(analysis.handoffs.is_empty() && analysis.release.is_empty());
+    }
+
+    #[test]
     fn one_release_point_can_cover_members_on_alternative_paths() {
         // Structural coverage inside this activation, not a requirement
         // that either optional acquisition occur on every path.
