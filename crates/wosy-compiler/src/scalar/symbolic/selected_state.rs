@@ -196,9 +196,14 @@ impl PreparedExecution<'_> {
                             null |= fact != ConditionFact::AlwaysTrue;
                             address |= fact != ConditionFact::AlwaysFalse;
                         }
-                        Value::Null if matches!(ty, SemanticType::RawPointer(_)) => null = true,
+                        Value::OpaqueCheckedReference(reference) if reference.ty() == ty => {
+                            let fact = path.fact(&reference.presence());
+                            null |= fact != ConditionFact::AlwaysTrue;
+                            address |= fact != ConditionFact::AlwaysFalse;
+                        }
+                        Value::Null => null = true,
                         Value::Place(place) if place.has_address() => address = true,
-                        _ => return None, // No checked address fact, no invented value.
+                        _ => return None, // No observation, no invented value.
                     }
                 }
                 SelectedValue::Pointer { null, address }

@@ -159,8 +159,9 @@ fn authored_state_exports_a_typed_null_without_a_runtime_address() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
         *?u8 pointer = null;
+        *u8 checked = null;
         core.require(false, {.stdout = ""; .stderr = ""; .code = 1;
-            .files = [{.path = "selected.json"; .state = {.selected = pointer;};}];});
+            .files = [{.path = "selected.json"; .state = {.selected = pointer; .checked = checked;};}];});
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -176,6 +177,8 @@ fn authored_state_exports_a_typed_null_without_a_runtime_address() {
     let AuthoredFileContent::State(state) = &output.files[0].content else { panic!("typed state"); };
     assert_eq!(state["value"]["selected"]["type"]["kind"], "raw_pointer");
     assert_eq!(state["value"]["selected"]["type"]["target"]["kind"], "u8");
+    assert_eq!(state["value"]["checked"]["type"]["kind"], "checked_reference");
+    assert!(state["value"]["checked"]["value"].is_null());
     assert!(state["value"]["selected"].get("value").unwrap().is_null());
 }
 
@@ -3511,6 +3514,14 @@ fn supplied_checked_references_transport_without_a_guessed_address_or_nullness()
     let [(_, Value::Bool(test))] = rows.values.as_slice() else { panic!("nullable binder has an exact presence symbol"); };
     let present = path.refine(test, false).pop().unwrap();
     assert!(present.mentions_input_since(&boundary));
+    let null = path.refine(test, true).pop().unwrap();
+    use wosy_compiler::symbolic::SelectedValue;
+    assert!(matches!(evaluator.select_state(incoming.ty(), &[(path.clone(), value.clone())]).unwrap().value,
+        SelectedValue::Pointer { null: true, address: true }));
+    assert!(matches!(evaluator.select_state(incoming.ty(), &[(present.clone(), value.clone())]).unwrap().value,
+        SelectedValue::Pointer { null: false, address: true }));
+    assert!(matches!(evaluator.select_state(incoming.ty(), &[(null, value.clone())]).unwrap().value,
+        SelectedValue::Pointer { null: true, address: false }));
     let (without, _) = wosy_compiler::symbolic::PlaceObservations::default()
         .project_quantified_input_out(&present, value, &boundary).unwrap();
     assert!(!without.mentions_input_since(&boundary));
