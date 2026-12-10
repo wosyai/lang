@@ -1397,7 +1397,7 @@ fn emit_project_llvm_inner<'a>(
     #[cfg(test)] projected_definitions: &[&'a owner_receipt::ProjectedProducerDefinition<'a>],
 ) -> Result<LlvmPartition, String> {
     #[cfg(test)]
-    let projected = owner_receipt::ProjectedPartition::new(project, projected_definitions)?;
+    let mut projected = owner_receipt::ProjectedPartition::new(project, projected_definitions)?;
     let mut module_ordinals = HashMap::with_capacity(project.modules.len());
     for (ordinal, module) in project.modules.iter().enumerate() {
         module_ordinals.entry(&module.source).or_insert(ordinal);
@@ -1641,7 +1641,7 @@ fn emit_project_llvm_inner<'a>(
                 let ty = if let Some(selected) = projected.named((module_ordinal, item_ordinal)) {
                     authored_function_type_with_owner_slots(&context, &function.signature,
                         target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1))?
-                } else if let Some(lanes) = projected.callers((module_ordinal, item_ordinal)).iter().copied()
+                } else if let Some(lanes) = projected.callers((module_ordinal, item_ordinal)).iter()
                     .find_map(owner_receipt::ProjectedCallerCase::relay_lanes)
                 {
                     authored_function_type_with_owner_slots(&context, &function.signature,
@@ -1683,11 +1683,19 @@ fn emit_project_llvm_inner<'a>(
                 substitutions,
             } = specialization;
             let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
-            let value = module.add_function(
-                &name,
-                definition_function_type(&context, &function, cfg, target_layout, &inline_results, &layouts)?,
-                None,
-            );
+            #[cfg(test)]
+            let projected_type = projected.reserve_specialization(
+                (module_ordinal, item_ordinal), arm_index, &substitutions, &name,
+            )?.map(|selected| authored_function_type_with_owner_slots(
+                &context, &function.signature, target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1),
+            )).transpose()?;
+            #[cfg(not(test))]
+            let projected_type: Option<inkwell::types::FunctionType<'_>> = None;
+            let ty = match projected_type {
+                Some(ty) => ty,
+                None => definition_function_type(&context, &function, cfg, target_layout, &inline_results, &layouts)?,
+            };
+            let value = module.add_function(&name, ty, None);
             for (index, parameter) in function.parameters.iter().enumerate() {
                 if let Some(argument) = value.get_nth_param(index as u32) {
                     argument.set_name(parameter);
@@ -1744,6 +1752,8 @@ fn emit_project_llvm_inner<'a>(
             ));
         }
     }
+    #[cfg(test)]
+    projected.finish_specialization_reservations()?;
     functions.insert(
         "main".into(),
         module.add_function("main", context.i32_type().fn_type(&[], false), None),
@@ -1867,7 +1877,7 @@ fn emit_project_llvm_inner<'a>(
             None,
             #[cfg(test)]
             (
-                (original && arm.is_none()).then(|| projected.named((ordinal, item))).flatten(),
+                if original && arm.is_none() { projected.named((ordinal, item)) } else { projected.specialized(name) },
                 if original && arm.is_none() { projected.callers((ordinal, item)).to_vec() } else { Vec::new() },
             ),
             &context,
@@ -4037,7 +4047,7 @@ fn emit_project_function<'ctx, 'module>(
     #[cfg(test)]
     let (projected_definition, projected_cases) = projected;
     #[cfg(test)]
-    let relay_lanes = projected_cases.iter().copied().find_map(owner_receipt::ProjectedCallerCase::relay_lanes);
+    let relay_lanes = projected_cases.iter().find_map(owner_receipt::ProjectedCallerCase::relay_lanes);
     let emitted_signature = if let (Some(_), Some(substitutions)) = (lexical_frame, generic_substitutions) {
         Cow::Owned(crate::scalar::substitute_type(function.signature, substitutions))
     } else {
@@ -4545,7 +4555,7 @@ fn initialize_project_module<'ctx, 'module>(
     aggregate_transfer::initializer_namespace_edge(state)?;
     #[cfg(test)]
     let previous_projected = std::mem::replace(&mut state.projected_callers,
-        owner_receipt::ProjectedBodyRoutes::bind(projected_startup.get(&module.source).into_iter().flatten().copied())?);
+        owner_receipt::ProjectedBodyRoutes::bind(projected_startup.get(&module.source).into_iter().flatten().cloned())?);
     let previous_aggregate = std::mem::replace(&mut state.initializer_aggregate,
         aggregates.initializer(&module.source).map(aggregate_transfer::InitializerEmitter::new));
     let previous_nodes = state.initializer_nodes;

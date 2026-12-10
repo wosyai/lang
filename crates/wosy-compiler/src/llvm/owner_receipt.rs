@@ -670,21 +670,23 @@ impl ProjectedCallUse<'_> {
 
     fn scope_retirement(
         &self, prepared: &crate::PreparedScalarProject, producer: &crate::SemanticExecutionAddress,
+        instance: Option<&crate::SemanticInstanceId>,
     ) -> Option<crate::SemanticFlowPoint> {
         match self {
             Self::Discard(_) => None,
-            Self::Retain(row) => row.ordinary_binding(prepared, producer).map(|(_, _, leave)| leave),
-            Self::Relay(row) => row.ordinary_return(prepared, producer).map(|(_, leave)| leave),
+            Self::Retain(row) => row.exact_binding(prepared, producer, None, instance).map(|(_, _, leave)| leave),
+            Self::Relay(row) => row.exact_return(prepared, producer, None, instance).map(|(_, leave)| leave),
         }
     }
 
     fn ordinary_event(
         &self, prepared: &crate::PreparedScalarProject, producer: &crate::SemanticExecutionAddress,
+        instance: Option<&crate::SemanticInstanceId>,
     ) -> Option<(crate::SemanticFlowPoint, crate::SemanticFlowPoint)> {
         match self {
-            Self::Discard(row) => row.ordinary_binding(prepared, producer).map(|(executed, edge)| (executed, edge.from)),
-            Self::Retain(row) => row.ordinary_binding(prepared, producer).map(|(executed, install, _)| (executed, install)),
-            Self::Relay(row) => row.ordinary_return(prepared, producer),
+            Self::Discard(row) => row.exact_binding(prepared, producer, None, instance).map(|(executed, edge)| (executed, edge.from)),
+            Self::Retain(row) => row.exact_binding(prepared, producer, None, instance).map(|(executed, install, _)| (executed, install)),
+            Self::Relay(row) => row.exact_return(prepared, producer, None, instance),
         }
     }
 }
@@ -694,6 +696,7 @@ pub(super) struct ProjectedProducerDefinition<'p> {
     pub(super) prepared: &'p crate::PreparedScalarProject,
     pub(super) definition: (usize, usize),
     pub(super) scope: &'p crate::SemanticExecutionAddress,
+    pub(super) instance: Option<&'p crate::SemanticInstanceId>,
     pub(super) lanes: Vec<(usize, crate::scalar::OwnerResultSlot)>,
     pub(super) sites: Vec<crate::scalar::ProjectedOwnerSite<'p>>,
     pub(super) ordinary_callers: Vec<(ProjectedCallerDefinition, ProjectedCallUse<'p>)>,
@@ -711,7 +714,13 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 template == candidate && path.len() == 1,
             _ => false,
         });
-        if !std::ptr::eq(self.prepared.project(), project) || !matches {
+        let concrete = template.as_ref().is_some_and(|template| match self.instance {
+            Some(instance) if self.is_named() && template.generic_arity != 0 =>
+                template.instance(instance.type_arguments.clone()).as_ref() == Some(instance),
+            None => template.generic_arity == 0,
+            _ => false,
+        });
+        if !std::ptr::eq(self.prepared.project(), project) || !matches || !concrete {
             return Err("projected producer does not belong to this exact Prepare definition".into());
         }
         let lanes: BTreeSet<_> = self.lanes.iter().filter_map(|&(lane, shape)|
@@ -726,9 +735,9 @@ impl<'p> ProjectedProducerDefinition<'p> {
         let mut scope_retirements = HashSet::new();
         for &(caller, ref authorization) in &self.ordinary_callers {
             use crate::SemanticExecutionAddress as Scope;
-            let (executed, retirement) = authorization.ordinary_event(self.prepared, self.scope)
+            let (executed, retirement) = authorization.ordinary_event(self.prepared, self.scope, self.instance)
                 .ok_or("projected call lacks an exact execution and retirement edge")?;
-            let scope_conflict = authorization.scope_retirement(self.prepared, self.scope)
+            let scope_conflict = authorization.scope_retirement(self.prepared, self.scope, self.instance)
                 .is_some_and(|endpoint| !scope_retirements.insert((caller, endpoint)));
             let layout = placements.entry((caller, executed)).or_insert_with(|| (retirement, BTreeSet::new()));
             let discard_conflict = matches!(authorization, ProjectedCallUse::Discard(_))
@@ -783,7 +792,7 @@ impl<'p> ProjectedProducerDefinition<'p> {
         for &(address, ref use_site) in &self.ordinary_callers {
             if let ProjectedCallerDefinition::Startup(module) = address {
                 result.entry(self.prepared.project().modules[module].source.clone())
-                    .or_default().push(ProjectedCallerCase { definition: self, use_site });
+                    .or_default().push(ProjectedCallerCase { definition: self, use_site, specialized_symbol: None });
             }
         }
         result
@@ -792,7 +801,7 @@ impl<'p> ProjectedProducerDefinition<'p> {
     pub(super) fn bind_body<'ctx>(
         &self, nodes: &CallableBodyCallNodes<'_>, body: &ScalarBlock,
     ) -> Result<ProjectedProducer<'ctx, 'p>, String> {
-        bind_projected_producer_body(self.prepared, self.scope, None, &self.sites, nodes, body)
+        bind_projected_producer_body(self.prepared, self.scope, self.instance, &self.sites, nodes, body)
     }
 }
 
@@ -851,6 +860,9 @@ fn bind_projected_producer_body<'ctx, 'p>(
 #[cfg(test)]
 pub(super) struct ProjectedPartition<'p> {
     named: HashMap<(usize, usize), &'p ProjectedProducerDefinition<'p>>,
+    generic: HashMap<(usize, usize), BTreeMap<&'p crate::SemanticInstanceId, &'p ProjectedProducerDefinition<'p>>>,
+    specialized: HashMap<String, &'p ProjectedProducerDefinition<'p>>,
+    declared: HashMap<(&'p crate::SemanticExecutionAddress, &'p crate::SemanticInstanceId), std::sync::Arc<str>>,
     lexical: HashMap<(usize, usize), Vec<&'p ProjectedProducerDefinition<'p>>>,
     callers: HashMap<(usize, usize), Vec<ProjectedCallerCase<'p>>>,
     pub(super) startup: HashMap<wosy_syntax::SourceIdentity, Vec<ProjectedCallerCase<'p>>>,
@@ -861,22 +873,24 @@ impl<'p> ProjectedPartition<'p> {
     pub(super) fn new(
         project: &ScalarProject, definitions: &[&'p ProjectedProducerDefinition<'p>],
     ) -> Result<Self, String> {
-        let mut rows = Self { named: HashMap::new(), lexical: HashMap::new(),
-            callers: HashMap::new(), startup: HashMap::new() };
+        let mut rows = Self { named: HashMap::new(), generic: HashMap::new(), specialized: HashMap::new(),
+            declared: HashMap::new(), lexical: HashMap::new(), callers: HashMap::new(), startup: HashMap::new() };
         let mut scopes = HashSet::new();
         for &definition in definitions {
             definition.validate(project)?;
-            if !scopes.insert(definition.scope) {
+            if !scopes.insert((definition.scope, definition.instance)) {
                 return Err("multiple projected producers target the same prepared execution scope".into());
             }
-            if definition.is_named() {
+            if let Some(instance) = definition.instance {
+                rows.generic.entry(definition.definition).or_default().insert(instance, definition);
+            } else if definition.is_named() {
                 rows.named.insert(definition.definition, definition);
             } else {
                 rows.lexical.entry(definition.definition).or_default().push(definition);
             }
             for &(caller, ref use_site) in &definition.ordinary_callers {
                 if let ProjectedCallerDefinition::Callable(module, item) = caller {
-                    rows.callers.entry((module, item)).or_default().push(ProjectedCallerCase { definition, use_site });
+                    rows.callers.entry((module, item)).or_default().push(ProjectedCallerCase { definition, use_site, specialized_symbol: None });
                 }
             }
             for (source, cases) in definition.startup_cases() {
@@ -884,7 +898,7 @@ impl<'p> ProjectedPartition<'p> {
             }
         }
         for (&body, cases) in &rows.callers {
-            let mut relays = cases.iter().copied().filter_map(ProjectedCallerCase::relay_lanes);
+            let mut relays = cases.iter().filter_map(ProjectedCallerCase::relay_lanes);
             if relays.next().is_some() && (rows.named.contains_key(&body) || relays.next().is_some()) {
                 return Err("multiple returned ownership groups require a composed destination ABI".into());
             }
@@ -894,6 +908,41 @@ impl<'p> ProjectedPartition<'p> {
 
     pub(super) fn named(&self, site: (usize, usize)) -> Option<&'p ProjectedProducerDefinition<'p>> {
         self.named.get(&site).copied()
+    }
+
+    pub(super) fn reserve_specialization(
+        &mut self, site: (usize, usize), arm: Option<usize>,
+        substitutions: &BTreeMap<String, ScalarType>, emitted: &str,
+    ) -> Result<Option<&'p ProjectedProducerDefinition<'p>>, String> {
+        if arm.is_some() { return Ok(None); }
+        let Some(variants) = self.generic.get(&site) else { return Ok(None); };
+        let Some(prepared) = variants.values().next().map(|plan| plan.prepared) else { return Ok(None); };
+        let active = prepared.bind_emission_instance(site.0, site.1, arm, substitutions)
+            .ok_or("emitted generic substitutions do not bind to the exact Prepare template")?;
+        let Some((&instance, &plan)) = variants.get_key_value(&active) else { return Ok(None); };
+        if self.specialized.insert(emitted.to_owned(), plan).is_some()
+            || self.declared.insert((plan.scope, instance), emitted.into()).is_some()
+        {
+            return Err("duplicate emitted definition for one Ownership specialization".into());
+        }
+        Ok(Some(plan))
+    }
+
+    pub(super) fn finish_specialization_reservations(&mut self) -> Result<(), String> {
+        if self.generic.values().map(BTreeMap::len).sum::<usize>() != self.declared.len() {
+            return Err("required projected specialization has no authorized emitted definition".into());
+        }
+        for case in self.callers.values_mut().chain(self.startup.values_mut()).flatten() {
+            if let Some(instance) = case.definition.instance {
+                case.specialized_symbol = Some(self.declared.get(&(case.definition.scope, instance))
+                    .ok_or("projected call has no matching specialized LLVM entry")?.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn specialized(&self, emitted: &str) -> Option<&'p ProjectedProducerDefinition<'p>> {
+        self.specialized.get(emitted).copied()
     }
 
     pub(super) fn callers(&self, site: (usize, usize)) -> &[ProjectedCallerCase<'p>] {
@@ -925,6 +974,7 @@ pub(super) struct ProjectedCaller<'ctx, 'p> {
     pub(super) staged: BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
     prepared: &'p crate::PreparedScalarProject,
     producer: &'p crate::SemanticExecutionAddress,
+    producer_instance: Option<&'p crate::SemanticInstanceId>,
     authorization: &'p ProjectedCallUse<'p>,
     discard_alongside_retained: Option<&'p crate::scalar::ProjectedDiscardEdge<'p>>,
     install: crate::SemanticFlowPoint,
@@ -932,15 +982,16 @@ pub(super) struct ProjectedCaller<'ctx, 'p> {
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct ProjectedCallerCase<'p> {
     definition: &'p ProjectedProducerDefinition<'p>,
     use_site: &'p ProjectedCallUse<'p>,
+    specialized_symbol: Option<std::sync::Arc<str>>,
 }
 
 #[cfg(test)]
 impl<'p> ProjectedCallerCase<'p> {
-    pub(super) fn relay_lanes(self) -> Option<Vec<(usize, crate::scalar::OwnerResultSlot)>> {
+    pub(super) fn relay_lanes(&self) -> Option<Vec<(usize, crate::scalar::OwnerResultSlot)>> {
         let ProjectedCallUse::Relay(relay) = self.use_site else { return None; };
         Some(relay.output_layout())
     }
@@ -951,12 +1002,15 @@ impl<'p> ProjectedCallerCase<'p> {
         let crate::SemanticExecutionAddress::Callable(template) = definition.scope else {
             return ProjectedCaller::bind_descriptor_call(definition.prepared, definition.scope, &definition.lanes, authorization);
         };
-        let (executed, install) = authorization.ordinary_event(definition.prepared, definition.scope)
+        let (executed, install) = authorization.ordinary_event(definition.prepared, definition.scope, definition.instance)
             .ok_or("projected caller lacks its exact receiver installation")?;
         let (module, _) = definition.definition;
         let source = &definition.prepared.project().modules[module].source;
-        Ok(ProjectedCaller { executed, install, prepared: definition.prepared, producer: definition.scope, authorization,
-            endpoint: ProjectedCallEndpoint::Named(crate::llvm::project_function_name(source, &template.function.name)),
+        let symbol = if definition.instance.is_some() {
+            self.specialized_symbol.ok_or("missing prepared specialized producer symbol")?.to_string()
+        } else { crate::llvm::project_function_name(source, &template.function.name) };
+        Ok(ProjectedCaller { executed, install, prepared: definition.prepared, producer: definition.scope,
+            producer_instance: definition.instance, authorization, endpoint: ProjectedCallEndpoint::Named(symbol),
             lanes: &definition.lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None })
     }
 }
@@ -990,7 +1044,7 @@ impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
             if caller.relays() && routes.relay.replace(site).is_some() {
                 return Err("multiple ownership publications need a joint return ABI".into());
             }
-            if let Some(leave) = caller.authorization.scope_retirement(caller.prepared, caller.producer) {
+            if let Some(leave) = caller.authorization.scope_retirement(caller.prepared, caller.producer, caller.producer_instance) {
                 if routes.scope_exits.insert(leave, site).is_some() {
                     return Err("multiple owners on one endpoint need a joint scope-release order".into());
                 }
@@ -1052,9 +1106,10 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         if !matches!(producer, crate::SemanticExecutionAddress::Closure { .. }) {
             return Err("projected descriptor path needs its resolved lexical provider".into());
         }
-        let (executed, install) = authorization.ordinary_event(prepared, producer)
+        let (executed, install) = authorization.ordinary_event(prepared, producer, None)
             .ok_or("projected descriptor call lacks an exact matching use")?;
-        Ok(Self { executed, install, prepared, producer, authorization, endpoint: ProjectedCallEndpoint::Descriptor,
+        Ok(Self { executed, install, prepared, producer, producer_instance: None,
+            authorization, endpoint: ProjectedCallEndpoint::Descriptor,
             lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None })
     }
 
@@ -1062,6 +1117,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         if self.install != other.install || self.executed != other.executed
             || !std::ptr::eq(self.prepared, other.prepared)
             || !std::ptr::eq(self.producer, other.producer)
+            || self.producer_instance != other.producer_instance
             || !std::ptr::eq(self.lanes, other.lanes)
             || self.authorization.owner_lane() == other.authorization.owner_lane()
             || self.discard_alongside_retained.is_some()
@@ -1121,7 +1177,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         {
             return Ok(());
         }
-        let (_, release) = authorization.ordinary_binding(self.prepared, self.producer)
+        let (_, release) = authorization.exact_binding(self.prepared, self.producer, None, self.producer_instance)
             .ok_or("missing exact initializer discard edge")?;
         retire_projected_call_at(context, builder, &mut self.staged, self.prepared,
             authorization.caller(), None, self.executed, release, authorization)?;
@@ -1147,7 +1203,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         if nodes.semantic_binding_install(binding) != Some(self.install) { return Ok(()); }
         match self.authorization {
             ProjectedCallUse::Discard(authorization) => {
-                let (_, release) = authorization.ordinary_binding(self.prepared, self.producer)
+                let (_, release) = authorization.exact_binding(self.prepared, self.producer, None, self.producer_instance)
                     .ok_or("missing exact discard edge")?;
                 retire_projected_call_at(context, state.builder, &mut self.staged, self.prepared,
                     authorization.caller(), None, self.executed, release, authorization)?;
@@ -1163,7 +1219,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         // state. The single discarded group then takes the one release edge
         // here; the retained group's release is a different lexical edge.
         if let Some(discard) = self.discard_alongside_retained {
-            let (_, release) = discard.ordinary_binding(self.prepared, self.producer)
+            let (_, release) = discard.exact_binding(self.prepared, self.producer, None, self.producer_instance)
                 .ok_or("missing exact discard endpoint alongside retained backing")?;
             retire_projected_call_at(context, state.builder, &mut self.staged, self.prepared,
                 discard.caller(), None, self.executed, release, discard)?;
@@ -1182,7 +1238,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         match self.authorization {
             ProjectedCallUse::Discard(_) => Ok(()),
             ProjectedCallUse::Retain(authorization) => {
-                let (_, _, expected) = authorization.ordinary_binding(self.prepared, self.producer)
+                let (_, _, expected) = authorization.exact_binding(self.prepared, self.producer, None, self.producer_instance)
                     .ok_or("missing exact cleanup edge")?;
                 if leave != expected { return Ok(()); }
                 let parked = self.parked.take().ok_or("chosen projected scope exit has no original backing")?;
