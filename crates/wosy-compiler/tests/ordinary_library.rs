@@ -654,8 +654,11 @@ i32(i32) use_opaque = fn(input) {
             module.get_function(&symbol).unwrap().print_to_string().to_string()
         };
         let producer = function_with_suffix(&module, "manufacture");
+        let producer_ir = render("manufacture");
         let allocate = direct_calls(&module, &producer);
         assert_eq!(allocate.iter().filter(|name| *name == "__wosy_core_alloc").count(), 1);
+        assert!(producer_ir.contains("returned_owned_slot"), "{producer_ir}");
+        assert!(!producer_ir.contains("returned_owner_receipt = load"), "{producer_ir}");
         for caller in ["use_fresh", "use_mixed", "use_declared"] {
             let ir = render(caller);
             let free = ir.find("call void @__wosy_core_free").expect("missing lexical descriptor release");
