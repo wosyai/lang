@@ -1,6 +1,7 @@
 use wosy_compiler::{analyze_scalar_build, derive_scalar_declarations_from_cst, parse_source,
     prepare_scalar_project, ScalarPreparationInputs, ScalarTargetLayout};
-use wosy_compiler::emit_scalar_build_project_llvm_text;
+use wosy_compiler::{emit_scalar_build_project_llvm_text, emit_scalar_build_project_llvm_with_stdlib,
+    ResolvedStdlibPolicies, StdlibPolicySource};
 use wosy_syntax::SourceIdentity;
 
 #[test]
@@ -43,6 +44,14 @@ fn emitted_regions_use_the_same_receiving_paths_for_local_and_startup_bindings()
         include_str!("../../../tests/fixtures/build/generic_call_reservations/region-borrowed-startup.w"),
         include_str!("../../../tests/fixtures/build/generic_call_reservations/free-all-region-field-return.w"),
     ];
+    let policy = |path: &str, text: &str| StdlibPolicySource {
+        identity: SourceIdentity::new("fixture".into(), "std".into(), path.into(), "r1".into()),
+        text: text.to_owned(),
+        comment_categories: Vec::new(),
+        used: std::sync::atomic::AtomicBool::new(false),
+    };
+    let checked_access = policy("src/checked_access.w", include_str!("../../../stdlib/src/checked_access.w"));
+    let integer_modes = policy("src/integer_modes.w", include_str!("../../../stdlib/src/integer_modes.w"));
     for layout in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         for code in fixtures {
             let source = SourceIdentity::new("fixture".into(), "app".into(), "app.w".into(), "r1".into());
@@ -54,7 +63,9 @@ fn emitted_regions_use_the_same_receiving_paths_for_local_and_startup_bindings()
             ).unwrap_or_else(|err| panic!("{:?}", err.diagnostics));
             let build = analyze_scalar_build(&prepared);
             assert!(build.diagnostics().is_empty(), "{:?}", build.diagnostics());
-            emit_scalar_build_project_llvm_text(&build).expect("compile the ordinary allocator handoff");
+            emit_scalar_build_project_llvm_with_stdlib(&build, ResolvedStdlibPolicies {
+                checked_access: Some(&checked_access), integer_modes: Some(&integer_modes),
+            }).expect("compile the ordinary allocator handoff");
         }
     }
 }
