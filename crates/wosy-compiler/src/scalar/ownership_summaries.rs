@@ -35,6 +35,10 @@ pub(super) struct SummaryReturns {
 struct CallRule {
     destination: Port,
     label: Loan,
+    substitutions: Arc<CallSubstitutions>,
+}
+
+struct CallSubstitutions {
     arguments: Arc<BTreeMap<usize, Vec<Port>>>,
     captured: BTreeMap<Loan, Vec<Port>>,
     projected: BTreeMap<Loan, Vec<Port>>,
@@ -83,32 +87,35 @@ impl SummaryWorklist {
             for listener in 0..self.calls[port].len() {
                 let rule = &self.rules[self.calls[port][listener]];
                 let destination = rule.destination;
+                let label = rule.label;
                 match fact {
                     SummarySource::Formal(position) => {
                         // Activate the caller-local substitution edge only
                         // when this callee output actually depends on that
                         // formal. Keep it for later facts in recursive SCCs.
-                        let Some(arguments) = rule.arguments.get(&position).cloned() else {
-                            self.add(destination, SummarySource::PendingInvocation(rule.label));
+                        let substitutions = Arc::clone(&rule.substitutions);
+                        let Some(arguments) = substitutions.arguments.get(&position) else {
+                            self.add(destination, SummarySource::PendingInvocation(label));
                             continue;
                         };
-                        for from in arguments {
+                        for &from in arguments {
                             self.forward(from, destination);
                         }
                     }
                     SummarySource::LocalBorrow(_) | SummarySource::FromInvocation(_) =>
                         self.add(destination, SummarySource::FromInvocation(rule.label)),
                     SummarySource::Context(port) | SummarySource::ProjectedFormal(port) => {
+                        let substitutions = Arc::clone(&rule.substitutions);
                         let available = if matches!(fact, SummarySource::ProjectedFormal(_)) {
-                            &rule.projected
+                            &substitutions.projected
                         } else {
-                            &rule.captured
+                            &substitutions.captured
                         };
-                        let Some(actual) = available.get(&port).cloned() else {
-                            self.add(destination, SummarySource::PendingInvocation(rule.label));
+                        let Some(actual) = available.get(&port) else {
+                            self.add(destination, SummarySource::PendingInvocation(label));
                             continue;
                         };
-                        for from in actual {
+                        for &from in actual {
                             self.forward(from, destination);
                         }
                     }
@@ -192,7 +199,6 @@ pub(super) fn summarize_calls(
     }
     let mut state = SummaryWorklist::new(size);
     let mut outputs = BTreeMap::<Output, Vec<Port>>::new();
-    let mut actual_arguments = BTreeMap::new();
     for (body, (facts, observed)) in bodies {
         let summary = lens.ports(observed);
         let start = base[body];
@@ -220,12 +226,6 @@ pub(super) fn summarize_calls(
             let ports = loans.iter().map(|loan| start + loan.0).collect();
             outputs.insert((body.clone(), output.output, output.suffix.clone()), ports);
         }
-        for (index, ordered) in summary.arguments.iter().enumerate() {
-            let arguments = ordered.iter().map(|(&position, loans)| {
-                (position, loans.iter().map(|loan| start + loan.0).collect())
-            }).collect::<BTreeMap<_, Vec<_>>>();
-            actual_arguments.insert((body.clone(), index), Arc::new(arguments));
-        }
     }
     for (body, (facts, observed)) in bodies {
         let start = base[body];
@@ -237,41 +237,55 @@ pub(super) fn summarize_calls(
             let ports = loans.iter().map(|loan| start + loan.0).collect::<Vec<_>>();
             ((input.invocation, input.position, &input.suffix), ports)
         }).collect::<BTreeMap<_, _>>();
+        let actual_arguments = lens.ports(observed).arguments.iter().map(|ordered|
+            Arc::new(ordered.iter().map(|(&position, loans)|
+                (position, loans.iter().map(|loan| start + loan.0).collect()))
+                .collect::<BTreeMap<_, Vec<_>>>())
+        ).collect::<Vec<_>>();
+        let mut call_targets = BTreeMap::new();
+        let mut call_substitutions = BTreeMap::new();
         for loan in &facts.call_loans {
             let destination = start + loan.loan.0;
-            let (targets, mut unresolved) =
-                invocation_targets(facts, body, loan.invocation, descriptors.get(&loan.invocation).copied());
-            for target in targets {
+            let (targets, open) = call_targets.entry(loan.invocation).or_insert_with(|| {
+                invocation_targets(facts, body, loan.invocation, descriptors.get(&loan.invocation).copied())
+            });
+            let mut unresolved = *open;
+            for target in targets.iter() {
                 let Some(root) = outputs.get(&(target.clone(), loan.output, loan.projection.clone().unwrap_or_default())) else {
                     unresolved = true;
                     continue;
                 };
-                let Some((callee, _)) = bodies.get(&target) else {
+                let Some((callee, _)) = bodies.get(target) else {
                     unresolved = true;
                     continue;
                 };
-                let captures = observed.captured_call_values.iter().filter(|row|
-                    row.invocation == loan.invocation && row.origin.is_some()
-                        && !lens.captures(row).is_empty()
-                        && facts.closures[row.construction].construction.invocation_root == target.scope
-                );
-                let mut captured = BTreeMap::<Loan, Vec<Port>>::new();
-                for row in captures {
-                    for port in &callee.incoming_loans {
-                        if matches!(&port.source, IncomingSource::Capture(cell) if *cell == row.source) {
-                            captured.entry(port.loan).or_default().extend(lens.captures(row).iter().map(|loan| start + loan.0));
+                let substitutions = call_substitutions.entry((loan.invocation, target.clone())).or_insert_with(|| {
+                    let captures = observed.captured_call_values.iter().filter(|row|
+                        row.invocation == loan.invocation && row.origin.is_some()
+                            && !lens.captures(row).is_empty()
+                            && facts.closures[row.construction].construction.invocation_root == target.scope
+                    );
+                    let mut captured = BTreeMap::<Loan, Vec<Port>>::new();
+                    for row in captures {
+                        for port in &callee.incoming_loans {
+                            if matches!(&port.source, IncomingSource::Capture(cell) if *cell == row.source) {
+                                captured.entry(port.loan).or_default().extend(lens.captures(row).iter().map(|loan| start + loan.0));
+                            }
                         }
                     }
-                }
-                let projected = callee.incoming_loans.iter().filter_map(|port| {
-                    let IncomingSource::ProjectedParameter(input) = &port.source else { return None; };
-                    let actual = projected_arguments.get(&(loan.invocation, input.position, &input.suffix))?;
-                    Some((port.loan, actual.clone()))
-                }).collect();
+                    let projected = callee.incoming_loans.iter().filter_map(|port| {
+                        let IncomingSource::ProjectedParameter(input) = &port.source else { return None; };
+                        let actual = projected_arguments.get(&(loan.invocation, input.position, &input.suffix))?;
+                        Some((port.loan, actual.clone()))
+                    }).collect();
+                    Arc::new(CallSubstitutions {
+                        arguments: Arc::clone(&actual_arguments[loan.invocation]),
+                        captured, projected,
+                    })
+                });
                 let index = state.rules.len();
                 state.rules.push(CallRule {
-                    destination, label: loan.loan, arguments: actual_arguments[&(body.clone(), loan.invocation)].clone(),
-                    captured, projected,
+                    destination, label: loan.loan, substitutions: Arc::clone(substitutions),
                 });
                 for &port in root {
                     state.calls[port].push(index);
