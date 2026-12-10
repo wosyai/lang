@@ -97,6 +97,7 @@ pub enum NodeKind {
     Recording,
     Provenance,
     ReadReceipt,
+    PreparedFact,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -347,14 +348,21 @@ impl GraphRead<'_> {
     /// the same graph capability. A transport never supplies these addresses.
     pub(crate) fn selected_evidence(
         &self, role: RootKind, path: &[(EdgeKind, u32)],
-    ) -> Result<Option<(Node, Vec<Node>)>, Error> {
+    ) -> Result<Option<(Node, Vec<(Node, Option<Node>)>)>, Error> {
         let Some(mut parent) = self.component(role)? else { return Ok(None); };
         for &(kind, slot) in path {
             let Some(link) = parent.edges().iter().find(|edge| edge.kind == kind && edge.slot == slot)
                 else { return Ok(None); };
             parent = load(&self.tx, link.to)?;
         }
-        let evidence = self.children(&parent, EdgeKind::Uses)?;
+        let evidence = self.children(&parent, EdgeKind::Uses)?.into_iter().map(|receipt| {
+            let value = match receipt.edges() {
+                [] => None,
+                [Edge { kind: EdgeKind::DerivedFrom, slot: 0, to }] => Some(load(&self.tx, *to)?),
+                _ => return Err(Error::Invalid("invalid stored value edge of read receipt")),
+            };
+            Ok((receipt, value))
+        }).collect::<Result<_, Error>>()?;
         Ok(Some((parent, evidence)))
     }
 

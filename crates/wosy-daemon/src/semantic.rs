@@ -4,7 +4,7 @@
 use crate::graph::{Edge, EdgeKind, Error, Node, NodeKind};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use wosy_compiler::{
-    PreparedScalarProject, SemanticInstanceId, SemanticLookup, SemanticOccurrenceId, SemanticQuery,
+    PreparedScalarProject, SemanticFact, SemanticInstanceId, SemanticLookup, SemanticOccurrenceId, SemanticQuery,
     SemanticReads, SemanticReceipt, SemanticTemplateId, SEMANTIC_QUERY_CONTRACT,
 };
 
@@ -19,6 +19,13 @@ pub enum Subject {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Observation {
     read: SemanticReceipt,
+    site: Option<SemanticOccurrenceId>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReadIdentity {
+    query: SemanticQuery,
+    contract: u32,
     site: Option<SemanticOccurrenceId>,
 }
 
@@ -59,8 +66,35 @@ impl Observation {
             && self.read == current.read
     }
 
-    pub fn as_node(&self) -> Result<Node, Error> {
-        Node::new(NodeKind::ReadReceipt, serde_json::to_vec(self)?, Vec::new())
+    fn graph_nodes(&self) -> Result<(Node, Option<Node>), Error> {
+        let identity = ReadIdentity {
+            query: self.read.query.clone(), contract: self.read.contract, site: self.site.clone(),
+        };
+        let fact = match &self.read.result {
+            SemanticLookup::Found(value) => Some(Node::new(
+                NodeKind::PreparedFact, serde_json::to_vec(value)?, Vec::new(),
+            )?),
+            SemanticLookup::Absent => None,
+            _ => return Err(Error::Invalid("cannot persist an unavailable semantic result")),
+        };
+        let edges = fact.as_ref().map(|node| -> Result<_, Error> {
+            Ok(Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: node.id()? })
+        }).transpose()?.into_iter().collect();
+        Ok((Node::new(NodeKind::ReadReceipt, serde_json::to_vec(&identity)?, edges)?, fact))
+    }
+
+    fn from_graph(receipt: &Node, fact: Option<&Node>) -> Result<Self, Error> {
+        let identity: ReadIdentity = serde_json::from_slice(receipt.data())?;
+        let result = match (receipt.edges(), fact) {
+            ([], None) => SemanticLookup::Absent,
+            ([Edge { kind: EdgeKind::DerivedFrom, slot: 0, to }], Some(fact))
+                if fact.kind() == NodeKind::PreparedFact && fact.id()? == *to =>
+            {
+                SemanticLookup::Found(serde_json::from_slice::<SemanticFact>(fact.data())?)
+            }
+            _ => return Err(Error::Invalid("typed semantic receipt value is not its own graph dependency")),
+        };
+        Self::new(SemanticReceipt { contract: identity.contract, query: identity.query, result }, identity.site)
     }
 }
 
@@ -119,7 +153,7 @@ struct Derivation<T> {
 /// agree. The caller supplies only nodes from the authorized previous root.
 pub fn reusable_value<T: PersistedCompilerValue>(
     previous: &Node,
-    receipt_nodes: &[Node],
+    receipt_nodes: &[(Node, Option<Node>)],
     producer: [u8; 32],
     subject: &Subject,
     mut current_dependencies: Vec<Edge>,
@@ -149,11 +183,11 @@ pub fn reusable_value<T: PersistedCompilerValue>(
     let stored_reads: Vec<_> = previous.edges().iter().filter(|edge| edge.kind == EdgeKind::Uses).collect();
     if stored_reads.len() != receipt_nodes.len() { return Ok(None); }
     let mut observations = Vec::new();
-    for (receipt, edge) in receipt_nodes.iter().zip(stored_reads) {
+    for ((receipt, fact), edge) in receipt_nodes.iter().zip(stored_reads) {
         if receipt.kind() != NodeKind::ReadReceipt || receipt.id()? != edge.to {
             return Ok(None);
         }
-        observations.push(serde_json::from_slice(receipt.data())?);
+        observations.push(Observation::from_graph(receipt, fact.as_ref())?);
     }
     if !revalidate(prepared, &observations, locate)? { return Ok(None); }
     let verified: Derivation<T> = serde_json::from_slice(previous.data())?;
@@ -193,9 +227,10 @@ pub fn encode_derivation<T: PersistedCompilerValue>(
     let mut nodes = Vec::new();
     for (slot, observation) in observations.iter().enumerate() {
         let slot = u32::try_from(slot).map_err(|_| Error::Invalid("dependency index exceeds format"))?;
-        let node = observation.as_node()?;
-        dependencies.push(Edge { kind: EdgeKind::Uses, slot, to: node.id()? });
-        nodes.push(node);
+        let (receipt, fact) = observation.graph_nodes()?;
+        dependencies.push(Edge { kind: EdgeKind::Uses, slot, to: receipt.id()? });
+        nodes.push(receipt);
+        nodes.extend(fact);
     }
     let data = serde_json::to_vec(&Derivation {
         schema: T::SCHEMA.to_owned(), producer, subject: subject.clone(), value,
