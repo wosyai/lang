@@ -5,6 +5,7 @@ use surrealkv::{Durability, LSMIterator, Mode, Transaction};
 
 pub(super) const LEASE: u8 = 8;
 pub(super) const PIN: u8 = 9;
+const AUTHORITY: u8 = 12;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct BlobId(pub(super) [u8; 32]);
@@ -169,6 +170,27 @@ fn retained_key(namespace: u8, owner: Retainer, name: &[u8]) -> Vec<u8> {
     key
 }
 
+fn authority_prefix(principal: Retainer, root: SnapshotId) -> Vec<u8> {
+    let mut key = owner_prefix(AUTHORITY, principal);
+    key.extend_from_slice(&(root.0).0);
+    key
+}
+
+fn authority_key(principal: Retainer, root: SnapshotId, namespace: u8, name: &[u8]) -> Vec<u8> {
+    let mut key = authority_prefix(principal, root);
+    key.push(namespace);
+    key.extend_from_slice(name);
+    key
+}
+
+pub(super) fn recorded_authority(root: SnapshotId, record_key: &[u8]) -> Result<Vec<u8>, Error> {
+    let principal = Retainer(record_key.get(1..33).and_then(|bytes| bytes.try_into().ok())
+        .ok_or(Error::Invalid("invalid retention owner index"))?);
+    let namespace = record_key[0];
+    if !matches!(namespace, LEASE | PIN) { return Err(Error::Invalid("invalid retention namespace")); }
+    Ok(authority_key(principal, root, namespace, &record_key[33..]))
+}
+
 pub(super) fn write_lease(tx: &mut Transaction, grant: LeaseGrant, root: SnapshotId) -> Result<(), Error> {
     let key = retained_key(LEASE, grant.principal, &grant.lease.0);
     let mut expires_unix_millis = grant.expires_unix_millis;
@@ -178,28 +200,29 @@ pub(super) fn write_lease(tx: &mut Transaction, grant: LeaseGrant, root: Snapsho
         expires_unix_millis = expires_unix_millis.max(recorded.expires_unix_millis);
     }
     tx.set(key, serde_json::to_vec(&Lease { root, expires_unix_millis })?)?;
+    tx.set(authority_key(grant.principal, root, LEASE, &grant.lease.0), expires_unix_millis.to_be_bytes().to_vec())?;
     Ok(())
 }
 
 pub(super) fn has_authority(
     tx: &Transaction, root: SnapshotId, principal: Retainer, now_unix_millis: u64,
 ) -> Result<bool, Error> {
-    for namespace in [LEASE, PIN] {
-        let start = owner_prefix(namespace, principal);
-        let end = super::prefix_end(&start);
-        let mut scan = tx.range(start, end)?;
-        scan.seek_first()?;
-        while scan.valid() {
-            let value = scan.value()?;
-            let valid = if namespace == LEASE {
-                let row: Lease = serde_json::from_slice(&value)?;
-                row.root == root && row.expires_unix_millis > now_unix_millis
-            } else {
-                serde_json::from_slice::<SnapshotId>(&value)? == root
-            };
-            if valid { return Ok(true); }
-            scan.next()?;
+    let start = authority_prefix(principal, root);
+    let end = super::prefix_end(&start);
+    let mut scan = tx.range(start, end)?;
+    scan.seek_first()?;
+    while scan.valid() {
+        let key = scan.key().user_key();
+        match key.get(65) {
+            Some(&PIN) => return Ok(true),
+            Some(&LEASE) => {
+                let deadline = u64::from_be_bytes(scan.value()?.try_into()
+                    .map_err(|_| Error::Invalid("invalid lease expiration index"))?);
+                if deadline > now_unix_millis { return Ok(true); }
+            }
+            _ => return Err(Error::Invalid("invalid root authority index")),
         }
+        scan.next()?;
     }
     Ok(false)
 }
@@ -248,7 +271,7 @@ impl GraphStore {
                 return Ok(false);
             }
             let expires_unix_millis = expires.max(active.expires_unix_millis);
-            tx.set(key.clone(), serde_json::to_vec(&Lease { root, expires_unix_millis })?)?;
+            write_lease(&mut tx, LeaseGrant { principal, lease, expires_unix_millis }, root)?;
             match tx.commit().await {
                 Ok(()) => return Ok(true),
                 Err(surrealkv::Error::TransactionWriteConflict | surrealkv::Error::TransactionRetry) => continue,
@@ -296,8 +319,12 @@ impl GraphStore {
             for &blob in &blobs { cas.verify(blob, true)?; }
             if !blobs.is_empty() { cas.sync_directory()?; }
             self.tree.flush_wal(true)?;
-            tx.get_for_update(&key)?;
+            if let Some(bytes) = tx.get_for_update(&key)? {
+                let previous: SnapshotId = serde_json::from_slice(&bytes)?;
+                if previous != root { tx.delete(authority_key(principal, previous, PIN, name.as_bytes()))?; }
+            }
             tx.set(key.clone(), serde_json::to_vec(&root)?)?;
+            tx.set(authority_key(principal, root, PIN, name.as_bytes()), Vec::new())?;
             match tx.commit().await {
                 Ok(()) => return Ok(true),
                 Err(surrealkv::Error::TransactionWriteConflict | surrealkv::Error::TransactionRetry) => continue,
@@ -311,7 +338,10 @@ impl GraphStore {
         let key = retained_key(PIN, principal, name.as_bytes());
         loop {
             let mut tx = self.tree.begin()?.with_durability(Durability::Immediate);
-            tx.get_for_update(&key)?;
+            if let Some(bytes) = tx.get_for_update(&key)? {
+                let previous: SnapshotId = serde_json::from_slice(&bytes)?;
+                tx.delete(authority_key(principal, previous, PIN, name.as_bytes()))?;
+            }
             tx.delete(key.clone())?;
             match tx.commit().await {
                 Ok(()) => return Ok(()),

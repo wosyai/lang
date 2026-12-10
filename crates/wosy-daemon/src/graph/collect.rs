@@ -6,7 +6,7 @@ use super::{
     IN, INTERN, NODE, OUT, ROOT,
 };
 use super::jobs::{priority_key, Job, JobStatus, JOB};
-use super::retention::{CasStore, Lease, LEASE, PIN};
+use super::retention::{recorded_authority, CasStore, Lease, LEASE, PIN};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use surrealkv::{Durability, LSMIterator, Mode, Transaction};
 
@@ -37,7 +37,10 @@ impl GraphStore {
         for (key, bytes) in leases {
             let lease: Lease = serde_json::from_slice(&bytes)?;
             if lease.expires_unix_millis > now_unix_millis { roots.insert(lease.root.0); }
-            else { metadata.push(key); }
+            else {
+                metadata.push(recorded_authority(lease.root, &key)?);
+                metadata.push(key);
+            }
         }
         let mut retained_jobs = Vec::new();
         let jobs = jobs.into_iter().map(|(key, bytes)| {
