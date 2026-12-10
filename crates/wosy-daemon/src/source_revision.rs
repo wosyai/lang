@@ -22,6 +22,17 @@ struct Configuration {
     lowering: Identity,
 }
 
+#[cfg(feature = "compiler-kernel")]
+pub(crate) fn matches_resolution(
+    selected: &GraphRead<'_>, expected: &crate::prepare::ResolutionIdentity,
+) -> Result<bool, Error> {
+    let Some(config) = selected.component(RootKind::ProjectConfig)? else { return Ok(false); };
+    let Some(dependencies) = selected.component(RootKind::Dependencies)? else { return Ok(false); };
+    let config: Configuration = serde_json::from_slice(config.data())?;
+    Ok(config.project_config == expected.project_config && config.profile == expected.profile
+        && dependencies.data() == expected.dependencies.0)
+}
+
 pub(crate) fn recorded_schema(node: &Node) -> Result<ProducerSchema, Error> {
     if node.kind() != NodeKind::ProjectConfig { return Err(Error::Invalid("snapshot has no canonical project configuration")); }
     let record: Configuration = serde_json::from_slice(node.data())?;

@@ -56,6 +56,9 @@ impl CommandPlan {
         &self, selected: &crate::graph::GraphRead<'_>,
     ) -> Result<(&str, crate::graph::Node), Error> {
         use crate::graph::{Edge, EdgeKind, Node, NodeKind, RootKind};
+        if !crate::source_revision::matches_resolution(selected, &self.identities())? {
+            return Err(Error::ObservationChanged);
+        }
         let snapshot = selected.selected_snapshot()?;
         let name = self.primary_artifact_name()?;
         let (package, target, profile) = self.selection.check_dependency.as_ref().map_or(
