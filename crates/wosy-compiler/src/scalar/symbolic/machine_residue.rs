@@ -70,6 +70,27 @@ impl MachineResidue {
         Self { basis, step, phase, low, high, modulus }
     }
 
+    /// Exact remainder carrier. Its range is that of the operation on
+    /// this row, not a replacement for the declared machine ABI.
+    pub(super) fn remainder(input: &Value, modulus: &BigInt, negative: bool) -> Option<Self> {
+        if modulus <= &BigInt::from(1) { return None; }
+        let (basis, step, phase) = match input {
+            Value::MachineResidue(value) if &value.modulus % modulus == BigInt::ZERO =>
+                (Arc::clone(&value.basis), value.step.clone(), value.phase.clone()),
+            Value::ScaledInteger(value) =>
+                (Arc::new(ResidueBasis::Difference(value.term.clone())), value.scale.clone(), value.bias.clone()),
+            Value::IntegerQuotient(value) => {
+                let (base, step, phase) = value.affine_parts();
+                (Arc::new(ResidueBasis::Quotient(base)), step.clone(), phase.clone())
+            }
+            _ => (Arc::new(ResidueBasis::Difference(super::pure::as_difference(input)?)),
+                BigInt::from(1), BigInt::ZERO),
+        };
+        let span = modulus - 1_u8;
+        let (low, high) = if negative { (-span, BigInt::ZERO) } else { (BigInt::ZERO, span) };
+        Some(Self { basis, step, phase, low, high, modulus: modulus.clone() })
+    }
+
     pub(super) fn same_type(&self, ty: &IntegerType) -> bool {
         &self.low == ty.low() && &self.high == ty.high()
     }

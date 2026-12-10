@@ -329,7 +329,7 @@ impl PureOp {
                 if compare(right, &zero, Relation::Ne)? != super::ConditionFact::AlwaysTrue {
                     return None;
                 }
-                if compare(left, &zero, Relation::Eq)? == super::ConditionFact::AlwaysTrue {
+                if compare(left, &zero, Relation::Eq) == Some(super::ConditionFact::AlwaysTrue) {
                     return one(zero);
                 }
                 if compare(left, right, Relation::Eq) == Some(super::ConditionFact::AlwaysTrue) {
@@ -372,6 +372,28 @@ impl PureOp {
                     if remainder && value.step() % &modulus == BigInt::ZERO {
                         let negative = value.against_constant(&BigInt::ZERO, Relation::Lt);
                         return Some(fixed_residue_remainder(path, value.offset(), &modulus, &negative));
+                    }
+                }
+                if remainder {
+                    let modulus = BigInt::from(right.magnitude().clone());
+                    let negative = integer_comparison(path, left, &zero, Relation::Lt);
+                    let limits = integer_bounds(path, left)?;
+                    // Keep the short affine quotient case: it supplies stronger
+                    // relations to the original coordinate than its periodic image.
+                    let spans_multiple_quotients = limits.low.as_ref()
+                        .zip(limits.high.as_ref()).is_none_or(|(low, high)| low / &right != high / &right);
+                    if spans_multiple_quotients {
+                        if let Some(negative) = negative {
+                            let positive_lanes = super::MachineResidue::remainder(left, &modulus, false);
+                            let negative_lanes = super::MachineResidue::remainder(left, &modulus, true);
+                            if let (Some(positive_lanes), Some(negative_lanes)) = (positive_lanes, negative_lanes) {
+                                let values = [(false, positive_lanes), (true, negative_lanes)].into_iter()
+                                    .flat_map(|(sign, lanes)| path.refine(&negative, sign).into_iter()
+                                        .map(move |row| (row, Value::MachineResidue(lanes.clone()))))
+                                    .collect();
+                                return Some(PurePartition { values, arithmetic_violation: vec![] });
+                            }
+                        }
                     }
                 }
                 if !remainder {

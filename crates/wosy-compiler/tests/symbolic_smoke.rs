@@ -5728,3 +5728,39 @@ fn a_later_guard_reduces_a_wrapped_value_to_its_actual_monotone_band() {
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn remainder_keeps_the_dividend_sign_across_unboundedly_many_quotients() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "wide-remainder.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i128) signed_residual = fn(input) {
+            i128 by_positive = core.rem<i128>(input, 5);
+            i128 by_negative = core.rem<i128>(input, -5);
+            if (input < 0) {
+                by_positive == by_negative && by_positive <= 0 && by_positive > -5
+            } else {
+                by_positive == by_negative && by_positive >= 0 && by_positive < 5
+            }
+        };
+        bool(u128) unsigned_residual = fn(input) {
+            u128 remainder = core.rem<u128>(input, 5);
+            remainder < 5
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut execution = PreparedExecution::new(&prepared);
+    for name in ["signed_residual", "unsigned_residual"] {
+        let id = SemanticBodyId { module: (&source).into(), name: name.into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("{name}: typed body"); };
+        let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("{name}: symbolic body"); };
+        assert!(run.pending.is_empty(), "{name}: {} pending", run.pending.len());
+        assert!(!run.returns.is_empty());
+        assert!(run.returns.iter().all(|row|
+            matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)), "{name}");
+    }
+}
