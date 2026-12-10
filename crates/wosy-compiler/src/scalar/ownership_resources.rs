@@ -124,6 +124,16 @@ impl Topology {
         &self.outgoing[self.offsets[point.0]..self.offsets[point.0 + 1]]
     }
 
+    fn reachable_points(&self) -> Vec<bool> {
+        let mut reached = vec![false; self.offsets.len() - 1];
+        let mut queue = vec![self.entry];
+        while let Some(point) = queue.pop() {
+            if std::mem::replace(&mut reached[point.0], true) { continue; }
+            queue.extend(self.outgoing(point).iter().map(|&edge| self.destinations[edge]));
+        }
+        reached
+    }
+
     fn reachable_avoiding(&self, from: Point, to: Point, cut: &[Point]) -> bool {
         let mut queue = VecDeque::from([from]);
         let mut reached = BTreeSet::new();
@@ -642,7 +652,9 @@ pub(super) fn matching_region_owners(
         }
     }
     let mut matches = Vec::new();
+    let reachable = topology.reachable_points();
     for (operation, event) in facts.resource_observations.iter().enumerate() {
+        if !reachable[event.point.0] { continue; }
         let Some(selector) = event.region_selection.and_then(|index| facts.region_releases.get(index)) else {
             continue;
         };
@@ -681,9 +693,11 @@ pub(super) fn local_region_lifetime(
     for &edge in acquisitions {
         overlay.entry(edge).or_default().push(RegionTransition::Acquire(holder));
     }
+    let topology = Topology::prepared(&facts.graph);
+    let reachable = topology.reachable_points();
     let mut discharges = BTreeSet::new();
     for (index, event) in facts.resource_observations.iter().enumerate() {
-        if !matches!(event.intent, ResourceIntent::ReleaseAll { .. }) {
+        if !reachable[event.point.0] || !matches!(event.intent, ResourceIntent::ReleaseAll { .. }) {
             continue;
         }
         // An unresolved selector may be this same region. In this local
@@ -711,7 +725,6 @@ pub(super) fn local_region_lifetime(
             overlay.entry(edge).or_default().push(RegionTransition::EndOwner(holder));
         }
     }
-    let topology = Topology::prepared(&facts.graph);
     let endpoints = std::iter::once(facts.completion).chain(facts.terminal).collect::<Vec<_>>();
     Ok(region_obligations(&topology, false, State::Unmaterialized, &endpoints, &overlay))
 }
@@ -810,6 +823,7 @@ pub(super) fn local_release_route(
         start_actions.entry(put).or_default().push(Effect::ProjectMove { from: staged, to: Holder(to) });
     }
     for (operation, (event, trace)) in observed.resources.iter().enumerate() {
+        if !solver.is_reachable(event.point) { continue; }
         let reference = match event.intent {
             ResourceIntent::ReleaseChecked { reference } | ResourceIntent::Invalidate { reference }
             | ResourceIntent::Rebind { reference, .. } => reference,

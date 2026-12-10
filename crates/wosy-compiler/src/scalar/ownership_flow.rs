@@ -1054,12 +1054,15 @@ fn resource_continuations(
     }
     let mut endpoints = HashMap::<_, Vec<_>>::new();
     for (index, edge) in facts.graph.edges.iter().enumerate() {
-        endpoints.entry(edge.from).or_default().push((index, edge.to));
+        if !facts.graph.impossible.contains(&index) {
+            endpoints.entry(edge.from).or_default().push((index, edge.to));
+        }
     }
     let mut result = Vec::new();
     let roots = binding_root_index(facts);
     let mut resolved = BTreeMap::new();
     for (operation, (event, trace)) in resources.iter().enumerate() {
+        if !solver.is_reachable(event.point) { continue; }
         let mut bindings = BTreeSet::new();
         let change = match event.intent {
             ResourceIntent::AllocateRaw { .. } => continue,
