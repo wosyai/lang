@@ -13,6 +13,7 @@ use super::super::{
     SemanticInvocationTarget, SemanticLookup, SemanticMaterialization, SemanticModuleId, SemanticNode,
     SemanticReads, SemanticType,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +48,7 @@ pub struct RuntimeArtifactObservation {
     selection: RuntimeArtifactSelection,
     pub outcome: RuntimeArtifactDiscovery,
     parameter_defaults: Vec<RuntimeResolvedParameterDefault>,
+    package_defaults: Vec<RuntimeResolvedParameterDefault>,
     prepared: Arc<()>,
     pub reads: SemanticReads,
 }
@@ -62,6 +64,7 @@ pub struct CompileParameterDefaultSite<'a> {
 pub struct CompiledParameterDefaultReceipt {
     selection: RuntimeArtifactSelection,
     observed: RuntimeResolvedParameterDefault,
+    artifact_scoped: bool,
     prepared: Arc<()>,
 }
 
@@ -69,10 +72,10 @@ impl CompiledParameterDefaultReceipt {
     pub fn selection(&self) -> &RuntimeArtifactSelection { &self.selection }
 
     pub(super) fn resolve(self, project: &PreparedScalarProject, site: CompileParameterDefaultSite<'_>,
-        current_artifact: &str) -> Option<CompileParameterValue>
+        current_artifact: Option<&str>) -> Option<CompileParameterValue>
     {
         (Arc::ptr_eq(&self.prepared, project.live_snapshot_token())
-            && self.selection.artifact.as_ref() == current_artifact
+            && self.artifact_scoped.then_some(self.selection.artifact.as_ref()) == current_artifact
             && matches_default(&self.observed, &site))
             .then_some(self.observed.outcome)
     }
@@ -105,7 +108,20 @@ impl RuntimeArtifactObservation {
         // declaration may still block publishing the Build inventory.
         let observed = self.parameter_defaults.iter().find(|row| matches_default(row, &site))?;
         Some(CompiledParameterDefaultReceipt {
-            selection: self.selection.clone(), observed: observed.clone(), prepared: Arc::clone(&self.prepared),
+            selection: self.selection.clone(), observed: observed.clone(), artifact_scoped: true,
+            prepared: Arc::clone(&self.prepared),
+        })
+    }
+
+    /// The fallback roots have the same authenticated target/profile
+    /// startup, but do not stand for one artifact when they execute.
+    pub fn package_parameter_default_at(&self, site: CompileParameterDefaultSite<'_>)
+        -> Option<CompiledParameterDefaultReceipt>
+    {
+        let observed = self.package_defaults.iter().find(|row| matches_default(row, &site))?;
+        Some(CompiledParameterDefaultReceipt {
+            selection: self.selection.clone(), observed: observed.clone(), artifact_scoped: false,
+            prepared: Arc::clone(&self.prepared),
         })
     }
 }
@@ -118,7 +134,7 @@ pub trait RuntimeArtifactInputs {
 }
 
 struct SelectedRuntimeInputs<'a> {
-    artifact: Arc<str>,
+    artifact: Option<Arc<str>>,
     parameters: &'a mut dyn RuntimeArtifactInputs,
 }
 
@@ -136,7 +152,7 @@ impl RegionInputs for SelectedRuntimeInputs<'_> {
     }
 
     fn current_artifact(&mut self, _: PreparedSourceSite<'_>) -> Option<Arc<str>> {
-        Some(Arc::clone(&self.artifact))
+        self.artifact.clone()
     }
 }
 
@@ -147,8 +163,25 @@ pub fn observe_runtime_base_artifacts(
     prepared: &PreparedScalarProject, selection: RuntimeArtifactSelection,
     parameters: &mut dyn RuntimeArtifactInputs,
 ) -> SemanticLookup<RuntimeArtifactObservation> {
+    observe_runtime_base(prepared, selection, parameters, false)
+}
+
+/// Reuse the ordinary startup snapshots to observe defaults across the
+/// selected package's independent root domain, without passing Check
+/// assumptions or lending those roots the primary artifact identity.
+pub fn observe_runtime_base_artifacts_and_package_defaults(
+    prepared: &PreparedScalarProject, selection: RuntimeArtifactSelection,
+    parameters: &mut dyn RuntimeArtifactInputs,
+) -> SemanticLookup<RuntimeArtifactObservation> {
+    observe_runtime_base(prepared, selection, parameters, true)
+}
+
+fn observe_runtime_base(
+    prepared: &PreparedScalarProject, selection: RuntimeArtifactSelection,
+    parameters: &mut dyn RuntimeArtifactInputs, package_defaults_requested: bool,
+) -> SemanticLookup<RuntimeArtifactObservation> {
     let mut evaluator = PreparedExecution::new(prepared);
-    let mut resolver = SelectedRuntimeInputs { artifact: Arc::clone(&selection.artifact), parameters };
+    let mut resolver = SelectedRuntimeInputs { artifact: Some(Arc::clone(&selection.artifact)), parameters };
     let entry = SemanticExecutionAddress::ModuleInitialization(selection.root.clone());
     let mut ids = EvaluationIds::default();
     let mut execution = match evaluator.evaluate_with_purpose(
@@ -160,6 +193,13 @@ pub fn observe_runtime_base_artifacts(
         SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
         SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
     };
+    let package_defaults = if package_defaults_requested && execution.pending.is_empty()
+        && execution.parameter_diagnostics.is_empty() && !execution.returns.is_empty()
+    {
+        resolver.artifact = None;
+        observe_package_defaults(&mut evaluator, &selection.root, &execution, &mut ids, &mut resolver)
+            .unwrap_or_default()
+    } else { Vec::new() };
     let (complete_artifact_cone, complete_default_cone) =
         if execution.pending.is_empty() { (true, true) }
         else { projection_closure_beyond_pending(&mut evaluator, &entry, &execution) };
@@ -188,8 +228,55 @@ pub fn observe_runtime_base_artifacts(
     {
         execution.resolved_parameter_defaults.into_values().flatten().collect()
     } else { Vec::new() };
-    SemanticLookup::Found(RuntimeArtifactObservation { selection, outcome, parameter_defaults,
+    SemanticLookup::Found(RuntimeArtifactObservation { selection, outcome, parameter_defaults, package_defaults,
         prepared: Arc::clone(prepared.live_snapshot_token()), reads: evaluator.take_reads() })
+}
+
+fn observe_package_defaults(
+    evaluator: &mut PreparedExecution<'_>, root: &SemanticModuleId, startup: &ExecutionPartition,
+    ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+) -> Option<Vec<RuntimeResolvedParameterDefault>> {
+    let SemanticLookup::Found(bodies) = evaluator.package_callables(root) else { return None; };
+    let SemanticLookup::Found(bindings) = evaluator.package_callable_bindings(root) else { return None; };
+    let mut templates = Vec::new();
+    for body in bodies {
+        let SemanticLookup::Found(variants) = evaluator.callable_templates(body) else { return None; };
+        templates.extend(variants);
+    }
+    // Do not eliminate a single root based on which calls were reached
+    // by startup or another ordinary root. The narrower Check analysis
+    // may select that fallback context, and differing calls must agree
+    // before we issue an unqualified site receipt.
+    let mut sites = BTreeMap::new();
+    let mut accept = |evaluator: &mut PreparedExecution<'_>, result| {
+        let SemanticLookup::Found(partitions): SemanticLookup<Vec<ExecutionPartition>> = result else { return None; };
+        for run in partitions {
+            if !run.parameter_diagnostics.is_empty() { return None; }
+            if !run.pending.is_empty() {
+                let entry = run.root_call.as_ref()?.activation.target.root();
+                if !projection_closure_beyond_pending(evaluator, &entry, &run).1 { return None; }
+            }
+            for (key, value) in run.resolved_parameter_defaults {
+                sites.entry(key).and_modify(|previous| {
+                    if *previous != value { *previous = None; }
+                }).or_insert(value);
+            }
+        }
+        Some(())
+    };
+    for row in &startup.returns {
+        for template in &templates {
+            let runs = evaluator.partition_template_domains(EvalPurpose::RuntimeObservation, template,
+                Some(row), ids, resolver);
+            accept(evaluator, runs)?;
+        }
+        for (symbol, ty) in &bindings {
+            let runs = evaluator.partition_binding_domains(EvalPurpose::RuntimeObservation, symbol, ty,
+                row, ids, resolver);
+            accept(evaluator, runs)?;
+        }
+    }
+    Some(sites.into_values().flatten().collect())
 }
 
 /// Independently classify the artifact/default producers in the shared

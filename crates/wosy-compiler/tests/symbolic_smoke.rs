@@ -8082,6 +8082,87 @@ fn an_open_artifact_declaration_does_not_erase_a_closed_parameter_default_observ
 }
 
 #[test]
+fn an_unused_package_root_reads_the_runtime_startup_default_without_check_assumptions() {
+    use wosy_compiler::symbolic::{
+        CompileParameterDefaultSite, CompiledParameterDefaultReceipt, RuntimeArtifactInputs,
+        RuntimeArtifactObservation, RuntimeArtifactSelection, observe_runtime_base_artifacts_and_package_defaults,
+    };
+    struct Missing;
+    impl RuntimeArtifactInputs for Missing {
+        fn compile_parameter(&mut self, _: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
+            Some(CompileParameterSelection::Absent)
+        }
+    }
+    struct CheckHost<'a> { runtime: &'a RuntimeArtifactObservation, offer: bool }
+    impl RegionInputs for CheckHost<'_> {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn compile_parameter(&mut self, _: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
+            Some(CompileParameterSelection::Absent)
+        }
+        fn compiled_parameter_default(&mut self, site: CompileParameterDefaultSite<'_>)
+            -> Option<CompiledParameterDefaultReceipt> {
+            if self.offer { self.runtime.package_parameter_default_at(site) } else { None }
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "package-default.w".into(), "r1".into());
+    for (expression, available) in [
+        ("core.add_wrapping<u8>(initial, 10)", true),
+        ("core.add_wrapping<u8>(input, initial)", false),
+    ] {
+        let authored = format!(r#"%%start
+            std = namespace std "bootstrap.w";
+            u8 initial = 9;
+            u8(u8) observe = fn(input) {{
+                core.narrow(input == 10, {{.stdout = ""; .stderr = ""; .code = 0; .files = [];}});
+                core.comp_param("value", {expression})
+            }};
+        %%end"#);
+        let parsed = parse_source(source.clone(), authored.into(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
+        let selection = RuntimeArtifactSelection { root: (&source).into(), target: "app".into(),
+            profile: "dev".into(), artifact: "Primary".into() };
+        let SemanticLookup::Found(runtime) = observe_runtime_base_artifacts_and_package_defaults(
+            &prepared, selection, &mut Missing,
+        ) else { panic!("the ordinary startup is available"); };
+        assert!(runtime.parameter_defaults().is_empty(), "this is not an emitted startup default");
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: "observe".into(),
+        }).result else { panic!("prepared unused ordinary callable"); };
+        let root = Root::Callable(body.template_id().unwrap().clone());
+        let mut inspection = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = inspection.flow(&root) else { panic!("prepared callable flow"); };
+        let (ordinal, parameter) = flow.edges.iter().filter_map(|edge| match edge.from {
+            SemanticFlowPoint::SelectInvocation { occurrence } => inspection.prepared_compile_parameter(&root,
+                occurrence, &[]).map(|parameter| (occurrence, parameter)),
+            _ => None,
+        }).find(|(_, parameter)| parameter.name == "value").expect("authored default occurrence");
+        let site = || CompileParameterDefaultSite { root: &root, occurrence: ordinal, type_arguments: &[],
+            expected: &parameter.expected, location: &parameter.location };
+        assert!(runtime.parameter_default_at(site()).is_none());
+        assert_eq!(runtime.package_parameter_default_at(site()).is_some(), available);
+        for offer in [false, true] {
+            let mut check = PreparedExecution::new(&prepared);
+            let SemanticLookup::Found(roots) = check.check_roots(&(&source).into(), RootCoverage::Package,
+                &mut CheckHost { runtime: &runtime, offer }) else { panic!("typed Check root"); };
+            let root = roots.additional.iter().find(|root| root.template.function.name == "observe").unwrap();
+            let mut returns = 0;
+            let mut pending = 0;
+            for context in &root.contexts {
+                let SemanticLookup::Found(run) = &context.execution else { panic!("actual selected domain"); };
+                pending += run.pending.len();
+                for row in &run.returns {
+                    assert!(matches!(&row.outputs[..], [Value::Integer(value)] if value == &Term::constant(19)));
+                    returns += 1;
+                }
+            }
+            assert_eq!(returns != 0 && pending == 0, available && offer, "{expression}: {offer}");
+        }
+    }
+}
+
+#[test]
 fn a_check_narrow_is_not_a_compile_time_default_input() {
     struct Missing;
     impl RegionInputs for Missing {

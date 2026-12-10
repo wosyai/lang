@@ -1944,6 +1944,16 @@ impl PreparedExecution<'_> {
         resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<Vec<ExecutionPartition>> {
         let purpose = if template.generic_arity == 0 { EvalPurpose::Check } else { EvalPurpose::ParametricRoot };
+        self.partition_template_domains(purpose, template, startup, ids, resolver)
+    }
+
+    pub(super) fn partition_template_domains(
+        &mut self, purpose: EvalPurpose, template: &SemanticTemplateId, startup: Option<&ClosedReturn>,
+        ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<Vec<ExecutionPartition>> {
+        if purpose == EvalPurpose::RuntimeObservation && template.generic_arity != 0 {
+            return SemanticLookup::Unavailable;
+        }
         let SemanticType::Callable { parameters, .. } = &template.signature
             else { return SemanticLookup::Unavailable; };
         let (path, memory, observations) = match startup {
@@ -1982,6 +1992,13 @@ impl PreparedExecution<'_> {
         &mut self, symbol: &SemanticSymbolId, ty: &SemanticType, startup: &ClosedReturn,
         ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<Vec<ExecutionPartition>> {
+        self.partition_binding_domains(EvalPurpose::Check, symbol, ty, startup, ids, resolver)
+    }
+
+    pub(super) fn partition_binding_domains(
+        &mut self, purpose: EvalPurpose, symbol: &SemanticSymbolId, ty: &SemanticType,
+        startup: &ClosedReturn, ids: &mut EvaluationIds, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<Vec<ExecutionPartition>> {
         let SemanticType::Callable { parameters, .. } = ty else { return SemanticLookup::Unavailable; };
         let Some(target) = self.observed_binding_target(symbol, ty, startup) else {
             return SemanticLookup::Unavailable;
@@ -1998,7 +2015,7 @@ impl PreparedExecution<'_> {
         let mut contexts = Vec::with_capacity(inputs.len());
         for (path, arguments) in inputs {
             match self.evaluate_core(
-                EvalPurpose::Check, &root, path, ready_inputs(&arguments), ids,
+                purpose, &root, path, ready_inputs(&arguments), ids,
                 startup.memory.clone(), startup.observations.clone(), resolver,
                 None, Some((target.clone(), symbol.clone())), Arc::clone(&captures), None,
             ) {
@@ -3455,18 +3472,20 @@ impl PreparedExecution<'_> {
                                                 StaticDefaultScope::IndependentContinuation,
                                             EvalPurpose::Check | EvalPurpose::ParametricRoot
                                             | EvalPurpose::SnapshotObservation | EvalPurpose::ProofConditioned => {
-                                                if let Some(current) = resolver.current_artifact(PreparedSourceSite {
+                                                let current = resolver.current_artifact(PreparedSourceSite {
                                                     root, occurrence, canonical: &prepared.location,
-                                                }) {
-                                                    let site = || CompileParameterDefaultSite {
-                                                        root, occurrence, type_arguments: substitutions, expected: &prepared.expected,
-                                                        location: &prepared.location,
-                                                    };
-                                                    let receipt = resolver.compiled_parameter_default(site())?;
-                                                    let value = receipt.resolve(self.prepared, site(), &current)?;
-                                                    return compile_parameter_value(&prepared.expected, value);
+                                                });
+                                                let site = || CompileParameterDefaultSite {
+                                                    root, occurrence, type_arguments: substitutions, expected: &prepared.expected,
+                                                    location: &prepared.location,
+                                                };
+                                                if current.is_some() || !matches!(root, Root::ModuleInitialization(_)) {
+                                                    if let Some(receipt) = resolver.compiled_parameter_default(site()) {
+                                                        let value = receipt.resolve(self.prepared, site(), current.as_deref())?;
+                                                        return compile_parameter_value(&prepared.expected, value);
+                                                    }
                                                 }
-                                                if matches!(root, Root::ModuleInitialization(_)) { return None; }
+                                                if current.is_some() || matches!(root, Root::ModuleInitialization(_)) { return None; }
                                                 StaticDefaultScope::Independent
                                             }
                                             _ => return None,

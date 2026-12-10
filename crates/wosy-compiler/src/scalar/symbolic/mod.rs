@@ -97,7 +97,7 @@ pub use selected_state::{ConcreteCompileLiteral, ConcreteCompileValue, Generated
 mod artifact_inventory;
 pub use artifact_inventory::{
     CompileParameterDefaultSite, CompiledParameterDefaultReceipt, RuntimeArtifactDeclaration, RuntimeArtifactDiscovery, RuntimeArtifactInputs, RuntimeArtifactObservation,
-    RuntimeArtifactSelection, observe_runtime_base_artifacts,
+    RuntimeArtifactSelection, observe_runtime_base_artifacts, observe_runtime_base_artifacts_and_package_defaults,
 };
 mod check_roots;
 pub(crate) use check_roots::TargetMainSelection;
