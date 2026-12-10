@@ -352,6 +352,7 @@ pub(super) fn validate_anchored(
 #[derive(Clone, Copy)]
 pub(super) enum RegionTransition {
     Acquire(Holder),
+    Receive(Holder),
     ObserveMember,
     Move { from: Holder, to: Holder },
     EndOwner(Holder),
@@ -369,6 +370,7 @@ pub(super) fn region_obligations(
     let actions = anchored.iter().map(|(&edge, transitions)| {
         let effects = transitions.iter().map(|transition| match *transition {
             RegionTransition::Acquire(holder) => Effect::Materialize(holder),
+            RegionTransition::Receive(holder) => Effect::AcquireTransferred(holder),
             RegionTransition::ObserveMember => Effect::ObserveOwnedInstance,
             RegionTransition::Move { from, to } => Effect::Move { from, to },
             RegionTransition::EndOwner(holder) => Effect::EndScope(holder),
@@ -881,6 +883,7 @@ pub(super) fn local_region_lifetime(
     inventory: &RegionInventory,
     placements: LocalRegionPlacements<'_>,
     publication: Option<&RegionPublication>,
+    verified_import: bool,
 ) -> Result<LocalRegionRoute, PendingRoute> {
     let LocalRegionPlacements { acquisitions, members, fields, value_only } = placements;
     let region = inventory.demands.get(&instance).ok_or(PendingRoute::UnknownHolder)?;
@@ -896,12 +899,15 @@ pub(super) fn local_region_lifetime(
     let mut overlay = BTreeMap::<usize, Vec<RegionTransition>>::new();
     let holder = Holder(instance.binding);
     for &edge in acquisitions {
-        overlay.entry(edge).or_default().push(RegionTransition::Acquire(holder));
+        let acquire = if verified_import { RegionTransition::Receive(holder) } else { RegionTransition::Acquire(holder) };
+        overlay.entry(edge).or_default().push(acquire);
     }
     let topology = Topology::prepared(&facts.graph);
-    let initializer = site.initializer_construction.ok_or(PendingRoute::UnknownPlacement)?;
-    if topology.reachable_avoiding(facts.graph.entry, site.install, &[initializer]) {
-        return Err(PendingRoute::UnknownPlacement);
+    if !verified_import {
+        let initializer = site.initializer_construction.ok_or(PendingRoute::UnknownPlacement)?;
+        if topology.reachable_avoiding(facts.graph.entry, site.install, &[initializer]) {
+            return Err(PendingRoute::UnknownPlacement);
+        }
     }
     let reachable = topology.reachable_points();
     if publication.is_some_and(|publish| topology.reachable_avoiding(

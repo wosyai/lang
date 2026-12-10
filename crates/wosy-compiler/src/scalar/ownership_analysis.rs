@@ -951,7 +951,7 @@ pub(super) fn local_region_proof(
     let route = ownership_resources::local_region_lifetime(
         local, observed, instance, inventory, ownership_resources::LocalRegionPlacements {
             acquisitions, members, fields, value_only: scalar_placements,
-        }, published).map_err(OpenReleaseSchedule::Route)?;
+        }, published, false).map_err(OpenReleaseSchedule::Route)?;
     require_no_violations(local, &route.obligations)?;
     let ports = local.resource_ports();
     let owner = ports.bindings.get(instance.binding).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
@@ -985,7 +985,8 @@ pub(super) struct BoundOwnedRegionReturn {
     pub(super) executed: SemanticFlowPoint,
     pub(super) published_at: Vec<SemanticFlowEdge>,
     pub(super) receiver: ResourcePort,
-    pub(super) receiver_version: AllocatorVersion,
+    receiver_version: AllocatorVersion,
+    receiver_edges: Vec<usize>,
     pub(super) installed_at: Vec<SemanticFlowEdge>,
     pub(super) member_outputs: Vec<usize>,
 }
@@ -1037,13 +1038,43 @@ impl OwnershipDerivation {
         if topology.reachable_avoiding(local.graph.entry, binding.install, &[got]) {
             return Err(OpenReleaseSchedule::NoBranchPartition);
         }
-        let installed_at = local.graph.edges.iter().enumerate().filter(|(i, edge)|
+        let receiver_edges = local.graph.edges.iter().enumerate().filter(|(i, edge)|
             edge.from == binding.install && binding.success_edge.is_none_or(|success| success == *i))
-            .map(|(i, _)| edge_anchor(local, i)).collect::<Result<Vec<_>, _>>()?;
+            .map(|(i, _)| i).collect::<Vec<_>>();
+        let installed_at = receiver_edges.iter().map(|&i| edge_anchor(local, i)).collect::<Result<Vec<_>, _>>()?;
         if installed_at.is_empty() { return Err(OpenReleaseSchedule::MissingAnchor); }
         Ok(BoundOwnedRegionReturn { callee, selected, executed: call.execution, published_at,
-            receiver: receive, receiver_version, installed_at, member_outputs: publication.returned_checked.keys().copied().collect() })
+            receiver: receive, receiver_version, receiver_edges, installed_at, member_outputs: publication.returned_checked.keys().copied().collect() })
     }
+
+    pub(super) fn discharge_received_region(
+        &self,
+        caller: &Context,
+        selected: SemanticFlowPoint,
+        version: AllocatorVersion,
+        callee_placements: ownership_resources::LocalRegionPlacements<'_>,
+        caller_members: &[Placement],
+        caller_fields: &[ownership_resources::FieldPlacement],
+    ) -> Result<(BoundOwnedRegionReturn, Vec<SemanticFlowEdge>), OpenReleaseSchedule> {
+        let handoff = self.bind_owned_region_return(caller, selected, version, callee_placements)?;
+        // Exported checked values need their bound caller dependents
+        // at the discharge edges, not merely a complete owner route.
+        if !handoff.member_outputs.is_empty() {
+            return Err(OpenReleaseSchedule::Route(PendingRoute::UnresolvedTransport));
+        }
+        let Some(BodyDerivation::Observed { local, observed, regions, scalar_placements, .. }) =
+            self.bodies.get(caller) else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let plan = ownership_resources::local_region_lifetime(
+            local, observed, handoff.receiver_version, regions, ownership_resources::LocalRegionPlacements {
+                acquisitions: &handoff.receiver_edges, members: caller_members,
+                fields: caller_fields, value_only: scalar_placements,
+            }, None, true).map_err(OpenReleaseSchedule::Route)?;
+        require_no_violations(local, &plan.obligations)?;
+        let authored = plan.discharges.into_iter().map(|edge| edge_anchor(local, edge))
+            .collect::<Result<_, _>>()?;
+        Ok((handoff, authored))
+    }
+
 }
 
 fn require_no_violations(
