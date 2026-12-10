@@ -4998,6 +4998,19 @@ impl PreparedExecution<'_> {
             },
             Op::Unary(operator @ (UnaryOperator::BitwiseNot | UnaryOperator::Negate)) => {
                 let value = one(&state.values, child(Role::UnaryOperand)?)?;
+                if operator == UnaryOperator::Negate {
+                    if let SemanticType::Primitive(primitive) = op.ty {
+                        if let Some(ty) = IntegerType::from_primitive(primitive) {
+                            // This is only the common exact numerical
+                            // result. Do not decide overflow policy here.
+                            let partition = PureOp::SubChecked(ty).transfer(path,
+                                &[Value::Integer(Term::constant(0)), value.clone()])?;
+                            if !partition.arithmetic_violation.is_empty() { return None; }
+                            let [(covered, result)] = partition.values.as_slice() else { return None; };
+                            return covered.covers(path).then(|| vec![result.clone()]);
+                        }
+                    }
+                }
                 let operation = match (operator, &op.ty) {
                     (UnaryOperator::BitwiseNot, SemanticType::Primitive(primitive)) =>
                         PureOp::BitwiseNot(IntegerType::from_primitive(*primitive)?),

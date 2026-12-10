@@ -3919,3 +3919,28 @@ fn unwritten_checked_array_slots_have_a_nullable_value_without_a_referent() {
     let witness = eval.select_state(ty, &[(first.path.clone(), a.clone()), (second.path.clone(), b.clone())]).unwrap();
     assert!(matches!(witness.value, wosy_compiler::symbolic::SelectedValue::Pointer { null: true, address: true }));
 }
+
+#[test]
+fn typed_integer_negation_preserves_the_range_proof_without_selecting_overflow_policy() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "typed-negation.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i32) exact_negation = fn(input) {
+            if (input != -2147483648) { (-input >= -3) == (input <= 3) } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "exact_negation".into(),
+    }).result else { panic!("typed integer negation"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(execution) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual typed root"); };
+    assert!(execution.pending.is_empty(), "{:?}", execution.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(!execution.returns.is_empty());
+    assert!(execution.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
