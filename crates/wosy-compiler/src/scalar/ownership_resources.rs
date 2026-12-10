@@ -1996,7 +1996,21 @@ fn route_owner(
                 (Some(OwnerDeparture::ThroughReference(output)), Some(returned))
                     if output == position && returned.loan == loan)))
         || observed.call_ports.arguments.iter().flat_map(|args| args.values().flatten()).copied().any(refers_to_route)
-        || facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress))
+        || facts.places.iter().any(|row| {
+            if row.intent != AccessIntent::ExposeRawAddress
+                || !solver.is_reachable(facts.points[&row.point]) {
+                return false;
+            }
+            match &row.place.root {
+                // Taking the address of an unrelated declared scalar slot is
+                // not an escape of this allocation. Unknown/indirect roots or
+                // projected places may still reach the backing, so stay open.
+                PlaceRoot::Storage(storage @ SemanticStorageFact::Local(_))
+                    if row.place.steps.is_empty() && matches!(row.place.ty, super::SemanticType::Primitive(_))
+                    => binding(storage).is_none_or(|holder| reached_holders.contains(&holder)),
+                _ => true,
+            }
+        })
         || observed.environment_cells.iter().any(|cell|
             cell.cell.owner == facts.root && binding(&cell.cell.storage).is_some_and(|index| reached_holders.contains(&index))
                 && observed.environment_cell_may_escape(facts, cell))
