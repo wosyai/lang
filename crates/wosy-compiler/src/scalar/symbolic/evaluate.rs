@@ -2893,7 +2893,11 @@ impl PreparedExecution<'_> {
                         if value == field.authored_initializer { frame.qualified_array_commits.remove(&value); }
                     }
                 }
-                let selected_access = self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some();
+                // A Build receipt cannot observe a guardless preview of a
+                // reached checked operation. The source may be absent in a
+                // standalone snapshot; keep only that guarded path open.
+                let selected_access = purpose.erases_analysis_contracts()
+                    || self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some();
                 let checked_at = match point {
                     Point::Leave(Node::Place(occurrence)) | Point::Execute(Node::Place(occurrence)) => Some(occurrence),
                     Point::Execute(Node::Expression(occurrence)) if selected_access && matches!(
@@ -4609,7 +4613,7 @@ impl PreparedExecution<'_> {
                                 {
                                     let group = repeated_cycle_groups.entry(callee.clone()).or_insert_with(||
                                         self.readonly_template_applications(
-                                            (callee.template.clone(), callee.type_arguments.clone()), false, false, true,
+                                            (callee.template.clone(), callee.type_arguments.clone()), false, false, true, selected_access,
                                         )).as_ref()?;
                                     (matches!(purpose, EvalPurpose::RuntimeObservation | EvalPurpose::SnapshotObservation)
                                         || resolver.permits_proven_nonreturn(group))
@@ -4621,7 +4625,7 @@ impl PreparedExecution<'_> {
                                 {
                                     let key = (template.clone(), type_arguments.to_vec());
                                     let group = repeated_parametric_groups.entry(key.clone()).or_insert_with(||
-                                        self.readonly_template_applications(key, false, true, true)).as_ref()?;
+                                        self.readonly_template_applications(key, false, true, true, selected_access)).as_ref()?;
                                     (purpose == EvalPurpose::SnapshotObservation || resolver.permits_proven_nonreturn(group))
                                         .then(|| TraceStep::ParametricNonReturn {
                                         caller: root.clone(), occurrence: ordinal, template: template.clone(),
@@ -5201,12 +5205,13 @@ impl PreparedExecution<'_> {
     fn readonly_instances(
         &mut self, initial: SemanticInstanceId, observation: bool,
     ) -> Option<Vec<SemanticTemplateId>> {
-        self.readonly_template_applications((initial.template, initial.type_arguments), observation, false, false)
+        let selected_access = self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some();
+        self.readonly_template_applications((initial.template, initial.type_arguments), observation, false, false, selected_access)
     }
 
     fn readonly_template_applications(
         &mut self, initial: (SemanticTemplateId, Vec<SemanticType>),
-        observation: bool, parametric: bool, observed_repeat: bool,
+        observation: bool, parametric: bool, observed_repeat: bool, selected_access: bool,
     ) -> Option<Vec<SemanticTemplateId>> {
         enum Visit { Enter(SemanticTemplateId, Vec<SemanticType>), Leave(SemanticTemplateId) }
         let mut work = vec![Visit::Enter(initial.0, initial.1)];
@@ -5264,7 +5269,7 @@ impl PreparedExecution<'_> {
                             SemanticInvocationTarget::Core(CoreOperationId::SystemPanic)
                                 if observed_repeat && !observation => {},
                             SemanticInvocationTarget::Core(CoreOperationId::ArrayLen)
-                                if self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some() =>
+                                if selected_access =>
                             {
                                 match self.checked_access_site(&root, occurrence, arguments) {
                                     SemanticLookup::Found(access) => {
@@ -5318,7 +5323,7 @@ impl PreparedExecution<'_> {
                         }
                     }
                     Point::Leave(Node::Expression(occurrence)) | Point::Execute(Node::Place(occurrence))
-                        if self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some() =>
+                        if selected_access =>
                     {
                         if matches!(point, Point::Leave(_)) && !self.is_checked_access_expression_leave(&root, occurrence)? {
                             continue;
@@ -5865,9 +5870,8 @@ impl PreparedExecution<'_> {
                     | CoreOperationId::FloatToSintTrunc | CoreOperationId::FloatToUintTrunc
                     | CoreOperationId::FloatTrunc | CoreOperationId::FloatExtend
                     | CoreOperationId::FloatFloor | CoreOperationId::FloatCeil | CoreOperationId::FloatRoundNearest)));
-        let selected_access = self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some();
         match point {
-            Point::Leave(Node::Expression(occurrence)) if selected_access =>
+            Point::Leave(Node::Expression(occurrence)) =>
                 match self.is_checked_access_expression_leave(root, occurrence) {
                     Some(false) => true,
                     Some(true) => matches!(self.checked_access_site(root, occurrence, &[]), SemanticLookup::Absent),
@@ -5880,7 +5884,6 @@ impl PreparedExecution<'_> {
                 if !matches!(self.operation(root, occurrence), SemanticLookup::Found(operation)
                     if matches!(operation.operation, Op::NamedPlace | Op::FieldPlace | Op::IndexedPlace
                         | Op::IndirectPlace { .. })) { return false; }
-                if !selected_access { return true; }
                 match self.checked_access_site(root, occurrence, &[]) {
                     SemanticLookup::Absent => true,
                     SemanticLookup::Found(access) => access.continuation(occurrence) != point,

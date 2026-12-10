@@ -804,7 +804,7 @@ fn a_qualified_match_acquires_backing_only_for_its_selected_output() {
 #[test]
 fn runtime_edge_evidence_executes_the_selected_fixed_guard_and_keeps_unknown_effects_open() {
     use wosy_compiler::{SemanticFlowGuard, StdlibPolicySource};
-    for (variant, expected) in [("stock", [false, true]), ("trap", [true, true]), ("foreign", [false, false])] {
+    for (variant, expected) in [("stock", [false, true]), ("trap", [true, true]), ("foreign", [false, false]), ("missing", [false, false])] {
         let source = SourceIdentity::new("project".into(), "fixture".into(), "runtime-selected-fixed-guard.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), r#"%%start
             bool() probe = fn {
@@ -831,10 +831,10 @@ fn runtime_edge_evidence_executes_the_selected_fixed_guard_and_keeps_unknown_eff
             "#, 1),
             _ => stock.to_owned(),
         };
-        let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+        let prepared = if variant == "missing" { prepared } else { prepared.with_effective_checked_access_policy(&StdlibPolicySource {
             identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
             text, comment_categories: Vec::new(), used: Default::default(),
-        }).expect("exact selected std policy");
+        }).expect("exact selected std policy") };
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: "probe".into(),
         }).result else { panic!("typed caller"); };
