@@ -623,6 +623,19 @@ proof law for pick(input) -> (out) ensures (true) {}
     }
 
     #[test]
+    fn a_transparent_block_keeps_the_existing_existential_goal_type() {
+        let prepared = prepare_text(r#"%%start
+u8() caller = fn { 7 };
+proof selected for caller() -> (out)
+ensures ({ exists (u8 candidate) { candidate == out } }) { core.witness(7); }
+%%end"#).unwrap();
+        let [binding] = prepared.proof_plans(0) else { panic!("expected the caller plan"); };
+        let [step] = binding.plan.as_ref().unwrap().steps.as_slice() else { panic!("expected witness"); };
+        let PreparedProofRule::Witness(term) = step.rule else { panic!("expected witness"); };
+        assert_eq!(binding.terms[term].ty, ScalarType::U8);
+    }
+
+    #[test]
     fn incompatible_family_arm_cannot_borrow_a_different_plan() {
         let prepared = prepare_text(r#"%%start
 pick = overload {

@@ -129,6 +129,22 @@ pub struct ProofTypedNode {
     pub form: ProofTypedForm,
 }
 
+impl ProofTypedNode {
+    /// An unadorned block with one final expression changes neither the
+    /// proof goal nor its lexical inputs. Do not skip an instruction,
+    /// unsafe boundary, or a branch selection while exposing the goal.
+    pub(in crate::scalar) fn transparent_goal(&self) -> &Self {
+        let mut goal = self;
+        loop {
+            let ProofTypedForm::ExpressionBlock { unsafe_context: false, terminated, expressions } = &goal.form
+                else { return goal; };
+            let ([false], [expression]) = (terminated.as_slice(), expressions.as_slice())
+                else { return goal; };
+            goal = expression;
+        }
+    }
+}
+
 /// Occurrence identity used only for structural proof rewriting. Actual
 /// evaluation of the invocation goes through the prepared invocation query.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -605,7 +621,11 @@ fn check_one(
     }).collect();
     check.expression(&proof.conclusion, &exit, &entry, Some(&ScalarType::Bool));
     let conclusion = check.last_term();
-    let witness_type = existential_type(&proof.conclusion, &mut check);
+    let witness_type = check.terms.get(conclusion).and_then(|term|
+        match &term.graph.transparent_goal().form {
+            ProofTypedForm::Logical(ProofLogicalBinding::Existential { ty, .. }) => Some(ty.clone()),
+            _ => None,
+        });
     let steps = check.steps(&proof.steps, &exit, &entry, witness_type.as_ref());
     binding.plan = Some(PreparedProofPlan {
         applicability, universal_domains, conclusion, decreases, steps,
@@ -613,25 +633,6 @@ fn check_one(
     binding.terms = check.terms;
     binding.uses = check.uses;
     (check.diagnostics, check.regions)
-}
-
-fn existential_type(goal: &ProofFormattedNode, checker: &mut Checker<'_>) -> Option<ScalarType> {
-    let mut node = goal.syntax();
-    loop {
-        match node.kind() {
-            SyntaxKind::ProofExists => {
-                return Some(checker.binding_type(&child(&node, SyntaxKind::TypeSpec), goal.span().start));
-            }
-            SyntaxKind::Expression | SyntaxKind::Primary | SyntaxKind::Parenthesized | SyntaxKind::Unary => {
-                if node.children_with_tokens().any(|item| item.kind() == SyntaxKind::Operator) {
-                    return None;
-                }
-                let next = node.children().next()?;
-                node = next;
-            }
-            _ => return None,
-        }
-    }
 }
 
 fn module_scope(module: &ScalarModule) -> Scope {
