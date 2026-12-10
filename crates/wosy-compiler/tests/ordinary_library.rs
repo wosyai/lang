@@ -58,12 +58,9 @@ fn source(package: &str, path: &str) -> SourceIdentity {
 }
 
 fn emit_scalar_build_project_llvm(build: &ScalarBuildValidation<'_>) -> Result<LlvmPartition, String> {
-    let fixture = |path, text: &str| StdlibPolicySource {
-        identity: source("std", path),
-        text: text.to_owned(),
-        comment_categories: Vec::new(),
-        used: std::sync::atomic::AtomicBool::new(false),
-    };
+    let fixture = |path, text: &str| StdlibPolicySource::new(
+        source("std", path), text.to_owned(), Vec::new(),
+    );
     let checked_access = fixture("src/checked_access.w", include_str!("../../../stdlib/src/checked_access.w"));
     let integer_modes = fixture("src/integer_modes.w", include_str!("../../../stdlib/src/integer_modes.w"));
     emit_scalar_build_project_llvm_with_stdlib(build, ResolvedStdlibPolicies {
