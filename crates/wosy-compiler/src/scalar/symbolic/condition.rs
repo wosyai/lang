@@ -142,6 +142,9 @@ impl PathCondition {
             super::Value::Bool(Condition::Generated(id)) | super::Value::OpaqueRawPointer(id) => {
                 projected.booleans.remove(&BooleanName::Generated(id.clone()));
             },
+            super::Value::OpaqueCheckedReference(reference) => {
+                projected.booleans.remove(&BooleanName::Generated(reference.origin().clone()));
+            },
             super::Value::Integer(term) | super::Value::OrderedScalar { rank: term, .. } => {
                 projected.integers = self.integers.project_input_out(term)?;
             },

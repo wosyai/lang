@@ -429,7 +429,9 @@ impl PathCondition {
             (ArtifactId(left), ArtifactId(right)) => Some(Condition::Constant(left == right)),
             (Place(left), Place(right)) => left.observed_address_identity(right, self),
             (OpaqueRawPointer(_), Null | OpaqueRawPointer(_) | Place(_))
-            | (Null | Place(_), OpaqueRawPointer(_)) => {
+            | (Null | Place(_), OpaqueRawPointer(_))
+            | (OpaqueCheckedReference(_), Null | OpaqueCheckedReference(_) | Place(_))
+            | (Null | Place(_), OpaqueCheckedReference(_)) => {
                 let rows = PureOp::ComparePointers(Relation::Eq).transfer(self, &[left.clone(), right.clone()])?;
                 match rows.values.as_slice() { [(_, Bool(test))] => Some(test.clone()), _ => None }
             }
@@ -453,6 +455,8 @@ impl PathCondition {
                     if ty == other && a == b => (),
                 (OpaqueRawPointer(_), Null | OpaqueRawPointer(_) | Place(_))
                 | (Null | Place(_), OpaqueRawPointer(_))
+                | (OpaqueCheckedReference(_), Null | OpaqueCheckedReference(_) | Place(_))
+                | (Null | Place(_), OpaqueCheckedReference(_))
                     if entails(PureOp::ComparePointers(Relation::Eq), left, right) => (),
                 (Text(left), Text(right)) if Arc::ptr_eq(left, right) => (),
                 (ArtifactId(left), ArtifactId(right)) if left == right => (),
@@ -599,6 +603,11 @@ pub struct OpaqueCheckedReference {
 
 impl OpaqueCheckedReference {
     pub fn ty(&self) -> &SemanticType { &self.ty }
+
+    /// Presence is a fresh Boolean of this supplied value. The positive
+    /// branch is not an address, allocation epoch, or validity receipt.
+    pub(super) fn presence(&self) -> Condition { Condition::Generated(self.origin.clone()) }
+    pub(super) fn origin(&self) -> &GeneratedSymbol { &self.origin }
 }
 
 #[derive(Clone, Copy)]
@@ -5040,8 +5049,8 @@ impl PreparedExecution<'_> {
                     (Value::Bool(_), Value::Bool(_)) => PureOp::CompareBooleans(relation),
                     (left, right) if FiniteOrder::of(left).is_some() && FiniteOrder::of(right).is_some() =>
                         PureOp::CompareScalars(relation),
-                    (Value::Null | Value::Place(_) | Value::OpaqueRawPointer(_),
-                     Value::Null | Value::Place(_) | Value::OpaqueRawPointer(_))
+                    (Value::Null | Value::Place(_) | Value::OpaqueRawPointer(_) | Value::OpaqueCheckedReference(_),
+                     Value::Null | Value::Place(_) | Value::OpaqueRawPointer(_) | Value::OpaqueCheckedReference(_))
                         if observed_pointer_operand(left, memory) && observed_pointer_operand(right, memory) =>
                         PureOp::ComparePointers(relation),
                     _ => return None,
@@ -5601,7 +5610,9 @@ fn observed_pointer_operand(value: &Value, memory: &Memory<Value>) -> bool {
             SymbolicPlace::Unbound(_) => false,
         }
     }
-    match value { Value::Null | Value::OpaqueRawPointer(_) => true, Value::Place(place) => live(place, memory), _ => false }
+    // Opaque operands only enable the comparison, not address use.
+    match value { Value::Null | Value::OpaqueRawPointer(_) | Value::OpaqueCheckedReference(_) => true,
+        Value::Place(place) => live(place, memory), _ => false }
 }
 
 fn observe_place<'a>(place: &SymbolicPlace, memory: &'a Memory<Value>) -> Option<&'a Value> {
@@ -5751,7 +5762,8 @@ impl PlaceObservations {
                 // this says nothing about whether the type is inhabited.
                 Value::Parametric { origin, .. } if boundary.includes(origin) => (),
                 Value::OpaqueCallable(callable) if boundary.includes(&callable.origin) => (),
-                Value::OpaqueCheckedReference(reference) if boundary.includes(&reference.origin) => (),
+                Value::OpaqueCheckedReference(reference) if boundary.includes(reference.origin()) =>
+                    projected = projected.project_input_out(value)?,
                 Value::Bool(Condition::Generated(symbol)) if boundary.includes(symbol) =>
                     projected = projected.project_input_out(value)?,
                 Value::Integer(term) | Value::OrderedScalar { rank: term, .. }

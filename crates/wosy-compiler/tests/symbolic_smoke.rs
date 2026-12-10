@@ -3206,8 +3206,13 @@ fn a_callable_input_can_be_transported_without_supposing_its_body() {
         .expect("a complete arbitrary supplied callable");
     let [(_, value)] = &supplied[..] else { panic!("one opaque input domain"); };
     assert!(!path.same_observed_value(value, incoming), "different origins are not known equal");
-    assert!(wosy_compiler::symbolic::PlaceObservations::default()
-        .project_quantified_input_out(&path, value, &boundary).is_some());
+    let rows = PureOp::ComparePointers(Relation::Eq).transfer(&path, &[value.clone(), Value::Null]).unwrap();
+    let [(_, Value::Bool(test))] = rows.values.as_slice() else { panic!("nullable binder has an exact presence symbol"); };
+    let present = path.refine(test, false).pop().unwrap();
+    assert!(present.mentions_input_since(&boundary));
+    let (without, _) = wosy_compiler::symbolic::PlaceObservations::default()
+        .project_quantified_input_out(&present, value, &boundary).unwrap();
+    assert!(!without.mentions_input_since(&boundary));
 }
 
 #[test]
@@ -3460,6 +3465,9 @@ fn supplied_checked_references_transport_without_a_guessed_address_or_nullness()
     let parsed = parse_source(source.clone(), r#"%%start
         *u8(*u8) relay = fn(input) { input };
         bool(*u8) tests_null = fn(input) { input == null };
+        bool(*u8, *u8) maybe_alias = fn(left, right) {
+            if (left != null && right != null) { left == right } else { false }
+        };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -3486,8 +3494,12 @@ fn supplied_checked_references_transport_without_a_guessed_address_or_nullness()
 
     let SemanticLookup::Found(null_test) = evaluator.partition_symbolic_callable(&extract("tests_null".into()))
         else { panic!("typed comparison must be represented but not guessed"); };
-    assert!(!null_test.pending.is_empty());
-    assert!(null_test.returns.is_empty() && null_test.contract_failures.is_empty());
+    assert!(null_test.pending.is_empty() && null_test.contract_failures.is_empty());
+    assert!(matches!(&null_test.returns[..], [row] if matches!(&row.outputs[..],
+        [Value::Bool(test)] if row.path.fact(test) == ConditionFact::BothPossible)));
+    let SemanticLookup::Found(alias) = evaluator.partition_symbolic_callable(&extract("maybe_alias".into()))
+        else { panic!("distinct argument origins do not establish distinct addresses"); };
+    assert!(!alias.pending.is_empty() && alias.contract_failures.is_empty());
 
     let mut ids = EvaluationIds::default();
     let path = PathCondition::default();
@@ -3495,8 +3507,13 @@ fn supplied_checked_references_transport_without_a_guessed_address_or_nullness()
     let boundary = ids.input_boundary();
     let supplied = evaluator.typed_value_partitions(incoming.ty(), &path, &mut ids).unwrap();
     let [(_, value)] = &supplied[..] else { panic!("one symbolic reference carrier"); };
-    assert!(wosy_compiler::symbolic::PlaceObservations::default()
-        .project_quantified_input_out(&path, value, &boundary).is_some());
+    let rows = PureOp::ComparePointers(Relation::Eq).transfer(&path, &[value.clone(), Value::Null]).unwrap();
+    let [(_, Value::Bool(test))] = rows.values.as_slice() else { panic!("nullable binder has an exact presence symbol"); };
+    let present = path.refine(test, false).pop().unwrap();
+    assert!(present.mentions_input_since(&boundary));
+    let (without, _) = wosy_compiler::symbolic::PlaceObservations::default()
+        .project_quantified_input_out(&present, value, &boundary).unwrap();
+    assert!(!without.mentions_input_since(&boundary));
 }
 
 #[test]

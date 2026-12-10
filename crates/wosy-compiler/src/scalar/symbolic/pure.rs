@@ -134,6 +134,21 @@ impl PureOp {
                     | (Value::Place(place), Value::OpaqueRawPointer(pointer))
                         if place.has_address() && path.fact(&Condition::Generated(pointer.clone())) == super::ConditionFact::AlwaysFalse =>
                         Condition::Constant(false),
+                    (Value::OpaqueCheckedReference(reference), Value::Null)
+                    | (Value::Null, Value::OpaqueCheckedReference(reference)) =>
+                        Condition::Not(Box::new(reference.presence())),
+                    (Value::OpaqueCheckedReference(a), Value::OpaqueCheckedReference(b)) if a.ty() == b.ty() => {
+                        if a.origin() == b.origin() { Condition::Constant(true) }
+                        else if path.fact(&a.presence()) == super::ConditionFact::AlwaysFalse {
+                            Condition::Not(Box::new(b.presence()))
+                        } else if path.fact(&b.presence()) == super::ConditionFact::AlwaysFalse {
+                            Condition::Not(Box::new(a.presence()))
+                        } else { return None; } // Distinct nonnull carriers may alias.
+                    }
+                    (Value::OpaqueCheckedReference(reference), Value::Place(place))
+                    | (Value::Place(place), Value::OpaqueCheckedReference(reference))
+                        if place.has_address() && path.fact(&reference.presence()) == super::ConditionFact::AlwaysFalse =>
+                        Condition::Constant(false),
                     (Value::Null, Value::Place(place)) | (Value::Place(place), Value::Null) if place.has_address() =>
                         Condition::Constant(false),
                     (Value::Place(a), Value::Place(b)) if a.same_observed_address(b, path) => Condition::Constant(true),
