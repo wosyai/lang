@@ -696,14 +696,11 @@ impl DependentLayout {
     /// concrete size or a guessed alignment for the type parameter.
     pub(super) fn comparison_bounds(&self) -> super::IntegerBounds {
         let original_alignment = self.operation == CoreOperationId::AlignOf && self.wrapping_offset == 0;
-        let high = if original_alignment {
-            super::super::layout::ordinary_abi_alignment_limit(self.target).unwrap_or(u64::MAX)
-        } else {
-            u64::MAX
-        };
+        let alignment_limit = original_alignment.then(||
+            super::super::layout::ordinary_abi_alignment_limit(self.target)).flatten();
         super::IntegerBounds {
-            low: Some(num_bigint::BigInt::from(u64::from(original_alignment))),
-            high: Some(num_bigint::BigInt::from(high)),
+            low: Some(num_bigint::BigInt::from(u64::from(alignment_limit.is_some()))),
+            high: Some(num_bigint::BigInt::from(alignment_limit.unwrap_or(u64::MAX))),
         }
     }
 }
