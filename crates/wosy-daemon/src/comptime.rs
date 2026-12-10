@@ -414,6 +414,40 @@ pub fn accept_results(
     result_root(verified)
 }
 
+/// Retain evaluator results under the exact authenticated draft that
+/// requested them. This is only a compilation input: no Prepare, Build or
+/// Check root is published by this transaction.
+#[cfg(feature = "compiler-kernel")]
+pub async fn retain_draft_results(
+    store: &crate::graph::GraphStore,
+    draft: crate::graph::SnapshotId,
+    expected: Vec<ExpectedInvocation>,
+    submitted: Vec<wosy_protocol::ComptimeResult>,
+    retention: crate::graph::LeaseGrant,
+    now: u64,
+    validate: impl FnMut(&ExpectedInvocation, &ComptimeValue) -> Result<(), Error>,
+) -> Result<crate::graph::SnapshotId, Error> {
+    use crate::graph::RootKind;
+    if retention.expires_unix_millis <= now {
+        return Err(Error::Invalid("comptime result retention is already expired"));
+    }
+    let (_, scope) = store.read_authorized(draft.wire(), retention.principal, now).await?
+        .ok_or(Error::Invalid("comptime input does not name a retained authorized draft"))?;
+    let mut snapshot = scope.selected_snapshot()?;
+    if scope.component_async(RootKind::ComptimeDraft).await?.is_none()
+        || [RootKind::Preparation, RootKind::Comptime, RootKind::Build, RootKind::Check]
+            .into_iter().any(|role| snapshot.roots.contains_key(&role))
+    {
+        return Err(Error::Invalid("evaluator results must descend from an unevaluated draft"));
+    }
+    drop(scope);
+    let (result, mut nodes) = accept_results(draft.wire(), expected, submitted, validate)?;
+    let root = result.id()?;
+    snapshot.roots.insert(RootKind::Comptime, root);
+    nodes.push(result);
+    store.publish_with_lease(&snapshot, nodes, Some(retention)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
