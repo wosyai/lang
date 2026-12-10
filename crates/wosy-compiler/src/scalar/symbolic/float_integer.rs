@@ -36,6 +36,9 @@ impl FloatIntegerProjection {
         match &self.source {
             Source::Ranked { order, rank } => Some((*order, super::pure::integer_bounds(path, rank)?)),
             Source::Projected(image) => {
+                if let Some(bounds) = image.widened_f32_bounds(path) {
+                    return Some((FiniteOrder::F32, bounds));
+                }
                 let (low, high) = image.rank_bounds(path)?;
                 // Narrowing attains all ranks. Integral rounding only
                 // omits fractions between exact central integers; those

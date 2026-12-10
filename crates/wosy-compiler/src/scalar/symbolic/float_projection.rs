@@ -21,6 +21,7 @@ impl FloatProjection {
         use CoreOperationId::*;
         let valid = match operation {
             FloatTrunc => (source, result) == (FiniteOrder::F64, FiniteOrder::F32),
+            FloatExtend => (source, result) == (FiniteOrder::F32, FiniteOrder::F64),
             FloatFloor | FloatCeil | FloatRoundNearest =>
                 source == result && matches!(source, FiniteOrder::F32 | FiniteOrder::F64),
             _ => false,
@@ -32,7 +33,22 @@ impl FloatProjection {
     }
 
     pub(super) fn order(&self) -> FiniteOrder { self.result }
-    pub(super) fn is_integral_round(&self) -> bool { self.operation != CoreOperationId::FloatTrunc }
+    pub(super) fn is_integral_round(&self) -> bool {
+        matches!(self.operation, CoreOperationId::FloatFloor | CoreOperationId::FloatCeil | CoreOperationId::FloatRoundNearest)
+    }
+
+    pub(super) fn widened_f32_bounds(&self, path: &PathCondition) -> Option<super::IntegerBounds> {
+        if self.operation != CoreOperationId::FloatExtend { return None; }
+        super::pure::integer_bounds(path, self.coordinate())
+    }
+
+    /// An IEEE F32 value is represented exactly by its F64 embedding,
+    /// including signed zeros and subnormals. Narrowing that exact
+    /// embedding gives back the original rank, not a new input.
+    pub(super) fn restored_f32(&self, path: &PathCondition) -> Option<Value> {
+        if self.operation != CoreOperationId::FloatExtend { return None; }
+        FiniteOrder::F32.from_rank_difference(path, &super::pure::as_difference(self.coordinate())?)
+    }
 
     pub(super) fn coordinate(&self) -> &Value { &self.source_rank }
 
@@ -75,6 +91,12 @@ impl FloatProjection {
         let (image, other, relation) = match (left, right) {
             (Value::FloatProjection(a), Value::FloatProjection(b))
                 if a.same_mapping(b) => {
+                if a.operation == CoreOperationId::FloatExtend {
+                    let left = a.restored_f32(path)?;
+                    let right = b.restored_f32(path)?;
+                    return if representation { FiniteOrder::same_representation(path, &left, &right) }
+                        else { FiniteOrder::compare(path, &left, &right, relation) };
+                }
                 if super::pure::integer_comparison(path, &a.source_rank, &b.source_rank, Relation::Eq)
                     .is_some_and(|condition| path.fact(&condition) == super::ConditionFact::AlwaysTrue)
                 {

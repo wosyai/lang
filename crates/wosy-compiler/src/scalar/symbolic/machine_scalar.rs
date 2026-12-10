@@ -296,7 +296,12 @@ pub(super) fn transfer(
             _ => None,
         };
     }
-    if matches!(operation, FloatTrunc | FloatFloor | FloatCeil | FloatRoundNearest) {
+    if operation == FloatTrunc && *primitive == P::F32 {
+        if let Value::FloatProjection(image) = value {
+            if let Some(original) = image.restored_f32(path) { return Some(original); }
+        }
+    }
+    if matches!(operation, FloatTrunc | FloatExtend | FloatFloor | FloatCeil | FloatRoundNearest) {
         if let Some(image) = super::FloatProjection::new(path, value, operation, float_order(*primitive)?) {
             return Some(Value::FloatProjection(image));
         }

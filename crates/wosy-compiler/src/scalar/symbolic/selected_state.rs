@@ -33,6 +33,13 @@ pub enum SelectedValue {
     /// Ranked intervals union exact, integer-valued IEEE progressions.
     /// Fractional values between progression points are not feasible.
     FloatProgressions { order: FiniteOrder, intervals: Vec<IntegerInterval>, strides: Vec<IntegerProgression> },
+    /// An exact union in the declared F64 type. F32-origin ranges use the
+    /// embedded F32 lattice, not all F64 values between the endpoints.
+    WidenedF32 {
+        f64_intervals: Vec<IntegerInterval>,
+        integer_strides: Vec<IntegerProgression>,
+        f32_intervals: Vec<IntegerInterval>,
+    },
     Text(Vec<String>),
     ArtifactId(Vec<String>),
     Enumeration(Vec<SelectedVariant>),
@@ -300,7 +307,7 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
         // No runtime address/token becomes a compile-time identity.
         // A non-singleton IEEE image is diagnostic state, not a concrete
         // compile-argument value. Singleton paths were already projected to bits.
-        SelectedValue::FloatProgressions { .. } | SelectedValue::Pointer { .. } => return None,
+        SelectedValue::FloatProgressions { .. } | SelectedValue::WidenedF32 { .. } | SelectedValue::Pointer { .. } => return None,
     };
     Some(ConcreteCompileValue { ty, value })
 }
@@ -309,6 +316,7 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
 fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Option<SelectedValue> {
     let mut intervals = Vec::new();
     let mut strides = BTreeSet::new();
+    let mut embedded_f32 = Vec::new();
     for (path, value) in values {
         if let Value::IntegerFloat(image) = value {
             if image.order() != order { return None; }
@@ -344,6 +352,10 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
             }
         } else if let Value::FloatProjection(image) = value {
             if image.order() != order { return None; }
+            if let Some(bounds) = image.widened_f32_bounds(path) {
+                embedded_f32.push(IntegerInterval { low: bounds.low?, high: bounds.high? });
+                continue;
+            }
             let (low, high) = image.rank_bounds(path)?;
             if image.is_integral_round() {
                 let (ranked, exact) = integral_rank_image(order, low, high)?;
@@ -360,6 +372,10 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
         }
     }
     let intervals = disjoint(intervals);
+    if !embedded_f32.is_empty() {
+        return Some(SelectedValue::WidenedF32 { f64_intervals: intervals,
+            integer_strides: strides.into_iter().collect(), f32_intervals: disjoint(embedded_f32) });
+    }
     Some(if strides.is_empty() { SelectedValue::FiniteScalar { order, intervals } }
         else { SelectedValue::FloatProgressions { order, intervals, strides: strides.into_iter().collect() } })
 }

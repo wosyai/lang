@@ -3755,3 +3755,57 @@ fn finite_binary_float_operations_use_the_actual_width_and_zero_representation()
     assert!(checked.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn widened_binary32_witness_keeps_its_original_lattice_inside_f64() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "ieee-embedding.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        env = extern wasm "env" { f32() sample; };
+        f64(f32) widen = fn(input) { core.float_extend<f64>(input) };
+        f32(f32) restored = fn(input) { core.float_trunc<f32>(widen(input)) };
+        bool(f32, f32) preserves_order = fn(left, right) {
+            ((widen(left) < widen(right)) == (left < right))
+                && ((widen(left) == widen(right)) == (left == right))
+        };
+        f64 sampled = widen(env.sample());
+        core.require(false, {.stdout = ""; .stderr = ""; .code = 1;
+            .files = [{.path = "selected.json"; .state = {.sampled = sampled;};}];});
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed float root {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roundtrip) = eval.partition_symbolic_callable(&root("restored"))
+        else { panic!("actual declared original domain"); };
+    let [original] = roundtrip.root_call.as_ref().unwrap().activation.arguments.as_slice()
+        else { panic!("actual float rank"); };
+    assert!(roundtrip.pending.is_empty());
+    assert!(matches!(&roundtrip.returns[..], [row] if matches!(&row.outputs[..], [result]
+        if row.path.same_observed_value(original, result))));
+
+    let SemanticLookup::Found(order) = eval.partition_symbolic_callable(&root("preserves_order"))
+        else { panic!("same inputs with exact order relation"); };
+    assert!(order.pending.is_empty() && !order.returns.is_empty());
+    assert!(order.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+
+    let SemanticLookup::Found(roots) = eval.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("typed startup"); };
+    let Some(ClosedContracts::FirstViolation(output)) = eval.finish_closed_contracts(&roots).unwrap()
+        else { panic!("actual authored report"); };
+    let AuthoredFileContent::State(state) = &output.files[0].content else { panic!("typed state"); };
+    let selected = &state["value"]["sampled"];
+    assert_eq!(selected["type"]["kind"], "f64");
+    assert_eq!(selected["value"]["kind"], "float_embedding");
+    assert_eq!(selected["value"]["source"], "f32");
+    assert_eq!(selected["value"]["values"]["minimum"].as_f64(), Some(f64::from(f32::MIN)));
+    assert_eq!(selected["value"]["values"]["maximum"].as_f64(), Some(f64::from(f32::MAX)));
+}
