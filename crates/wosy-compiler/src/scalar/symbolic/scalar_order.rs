@@ -80,6 +80,9 @@ impl RoundedIntegerFloat {
         Some(Self { order, integer: Arc::new(integer.clone()) })
     }
 
+    pub(super) fn order(&self) -> FiniteOrder { self.order }
+    pub(super) fn integer(&self) -> &Value { &self.integer }
+
     pub(super) fn exact(&self, path: &PathCondition) -> Option<Value> {
         let bounds = super::pure::integer_bounds(path, &self.integer)?;
         let first = float_from_integer(self.order, &bounds.low?)?;

@@ -3401,6 +3401,13 @@ fn rounded_float_cuts_keep_exact_ties_on_the_whole_intermediate_integer_domain()
     let [Value::Integer(input)] = &root.activation.arguments[..] else { panic!("actual integer coordinate"); };
     let [row] = &projected.returns[..] else { panic!("one finite monotone image"); };
     let [image @ Value::RoundedIntegerFloat(_)] = &row.outputs[..] else { panic!("retain wide integer conversion"); };
+    let complete = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F32),
+        &[(row.path.clone(), image.clone())]).expect("exact dense rounded witness");
+    assert!(matches!(complete.value, wosy_compiler::symbolic::SelectedValue::FloatProgressions { intervals, strides, .. }
+        if matches!(&intervals[..], [ranks] if ranks.low == num_bigint::BigInt::from(0xcb80_0000_u32)
+            && ranks.high == num_bigint::BigInt::from(0xcf80_0000_u32))
+        && matches!(&strides[..], [exact] if exact.low == num_bigint::BigInt::ZERO
+            && exact.high == num_bigint::BigInt::from(16_777_216) && exact.step == num_bigint::BigInt::from(1))));
     let collapsed = row.path.constrain_integer(input, 16777216, 16777217).unwrap();
     let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F32),
         &[(collapsed, image.clone())]).unwrap();

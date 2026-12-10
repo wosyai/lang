@@ -325,6 +325,11 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
                 let bounds = super::pure::integer_bounds(&path, integer)?;
                 strides.insert(IntegerProgression { low: bounds.low?, high: bounds.high?, step: step.clone() });
             }
+        } else if let Value::RoundedIntegerFloat(image) = value {
+            if image.order() != order { return None; }
+            let (ranked, integral) = project_dense_rounded_image(order, image.integer(), path)?;
+            intervals.extend(ranked);
+            strides.extend(integral);
         } else {
             let (actual, rank) = FiniteOrder::rank_expression(value)?;
             if actual != order { return None; }
@@ -335,6 +340,44 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
     let intervals = disjoint(intervals);
     Some(if strides.is_empty() { SelectedValue::FiniteScalar { order, intervals } }
         else { SelectedValue::FloatProgressions { order, intervals, strides: strides.into_iter().collect() } })
+}
+
+/// On a dense integer interval the exactly representable central
+/// part is a numeric progression; outside it, each IEEE value is
+/// itself an integer and all intermediate float ranks are attained.
+fn project_dense_rounded_image(
+    order: FiniteOrder, integer: &Value, path: &PathCondition,
+) -> Option<(Vec<IntegerInterval>, Option<IntegerProgression>)> {
+    let dense = match integer {
+        Value::Integer(_) | Value::IntegerDifference(_) => true,
+        Value::ScaledInteger(value) => value.scale == BigInt::from(1) || value.scale == BigInt::from(-1),
+        _ => false,
+    };
+    if !dense { return None; }
+    let bounds = super::pure::integer_bounds(path, integer)?;
+    let low = bounds.low?;
+    let high = bounds.high?;
+    let digits = match order { FiniteOrder::F32 => 24_usize, FiniteOrder::F64 => 53, FiniteOrder::Char => return None };
+    let central_max = BigInt::from(1) << digits;
+    let central_min = -&central_max;
+    let mut ranked = Vec::new();
+    let mut append_ranked = |lo: BigInt, hi: BigInt| {
+        if lo > hi { return Some(()); }
+        let (_, low) = FiniteOrder::observe(&super::scalar_order::float_from_integer(order, &lo)?)?;
+        let (_, high) = FiniteOrder::observe(&super::scalar_order::float_from_integer(order, &hi)?)?;
+        ranked.push(IntegerInterval { low: low.exact_constant()?.clone(), high: high.exact_constant()?.clone() });
+        Some(())
+    };
+    if low < central_min {
+        append_ranked(low.clone(), high.clone().min(&central_min - 1_u8))?;
+    }
+    if high > central_max {
+        append_ranked(low.clone().max(&central_max + 1_u8), high.clone())?;
+    }
+    let minimum = low.max(central_min);
+    let maximum = high.min(central_max);
+    let integral = (minimum <= maximum).then_some(IntegerProgression { low: minimum, high: maximum, step: BigInt::from(1) });
+    Some((ranked, integral))
 }
 
 fn exact_float_cells<T: Ord>(
