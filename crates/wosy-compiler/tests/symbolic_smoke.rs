@@ -5,7 +5,7 @@ use wosy_compiler::{
     ScalarTargetLayout, SemanticBodyId, SemanticExecutionAddress as Root, SemanticInstanceId, SemanticInvocationTarget, SemanticLookup, SemanticPrimitive, SemanticType,
 };
 use wosy_compiler::symbolic::{
-    AuthoredFileContent, ClosedContracts, CompileParameterInput, CompileParameterSelection, CompileParameterSite,
+    AuthoredFileContent, CheckRoots, ClosedContracts, CompileParameterInput, CompileParameterSelection, CompileParameterSite,
     CompileParameterValue, Condition, ConditionFact, EvaluationIds, IntegerType, PathCondition, PureOp, Relation, Variable, PreparedExecution, PreparedSourceSite, RegionDemand, RegionInputOutcome,
     RegionInput, RegionInputs, RootCoverage, StaticSourceMetadata, Term, TraceStep, Value,
 };
@@ -196,6 +196,11 @@ fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
             u64[] generated = [factory; count];
             if (count > 1) { generated[1] } else { 3 }
         };
+        unit(u64) report = fn(count) {
+            u64[] generated = [factory; count];
+            core.require(count == 0, {.stdout = ""; .stderr = ""; .code = 1;
+                .files = [{.path = "selected.json"; .state = {.selected_count = core.array_len(&generated);};}];});
+        };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -216,4 +221,16 @@ fn symbolic_extent_uses_exact_factory_index_without_enumerating_invocations() {
         && matches!(row.outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(1))));
     assert!(run.returns.iter().any(|row|
         matches!(row.outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(3))));
+
+    let body = SemanticBodyId { module: (&source).into(), name: "report".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&body).result else { panic!("typed reporter"); };
+    let root: Root = body.template_id().unwrap().clone().into();
+    let (path, extent) = ty.constrain_input(&PathCondition::default(), Variable(0)).unwrap();
+    let main = execution.partition_callable_with_inputs(&root, path,
+        Arc::from([RegionInput::Ready(Value::Integer(extent))]), &mut FactoryGate);
+    let roots = CheckRoots { main, additional: vec![], missing_templates: vec![] };
+    let Some(ClosedContracts::FirstViolation(witness)) = execution.finish_closed_contracts(&roots).unwrap()
+        else { panic!("one selected structural call count"); };
+    let AuthoredFileContent::State(state) = &witness.files[0].content else { panic!("typed witness"); };
+    assert_eq!(state["value"]["selected_count"]["value"], 1);
 }
