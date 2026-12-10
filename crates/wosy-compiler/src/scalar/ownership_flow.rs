@@ -78,6 +78,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) projected_call_outputs: Vec<super::ownership_subplaces::ProjectedOutput>,
     pub(super) projected_formal_inputs: Vec<super::ownership_subplaces::ProjectedInput>,
     pub(super) checked_returns: Vec<(usize, Point, Origin)>,
+    pub(super) projected_returns: Vec<(ProjectedReturnDemand, Point, Origin)>,
     pub(super) resource_observations: Vec<ResourceObservation>,
     pub(super) region_releases: Vec<ownership_prepare::AllocatorSelection>,
     pub(super) completion: Point,
@@ -331,6 +332,22 @@ pub(super) fn lower_origins_in_context(
     root: &SemanticExecutionAddress,
     instance: Option<&super::SemanticInstanceId>,
 ) -> Result<LocalOriginFacts, LoweringError> {
+    lower_origins_with_demand(session, root, instance, &[])
+}
+
+/// A concrete caller asks only for the leaves it actually consumes.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct ProjectedReturnDemand {
+    pub(super) output: usize,
+    pub(super) suffix: Vec<super::ownership_subplaces::Segment>,
+}
+
+pub(super) fn lower_origins_with_demand(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    instance: Option<&super::SemanticInstanceId>,
+    projected_outputs: &[ProjectedReturnDemand],
+) -> Result<LocalOriginFacts, LoweringError> {
     use SemanticFlowPoint as Flow;
     let context = Context::validated(root, instance)?;
     let mut access = ownership_prepare::place_accesses(session, root)?;
@@ -415,7 +432,34 @@ pub(super) fn lower_origins_in_context(
     }
 
     let transports = transfer_uses(session, root, &access, &points)?;
-    let subplaces = super::ownership_subplaces::plan(session, root, &access, &transports, &context, &ordered_points, &points)?;
+    let projected_returns = if projected_outputs.is_empty() {
+        Vec::new()
+    } else {
+        let Flow::Leave(SemanticNode::Block(block)) = access.flow.completion else {
+            return Err(LoweringError::InvalidPoint);
+        };
+        let SemanticFact::PublishedOutputs(outputs) = ownership_prepare::read(session,
+            SemanticQuery::PublishedOutputs { root: root.clone(), block })? else {
+            return Err(LoweringError::InvalidPoint);
+        };
+        projected_outputs.iter().map(|demand| {
+            if demand.suffix.is_empty() {
+                return Err(LoweringError::InvalidPoint);
+            }
+            let Some(producer) = outputs.iter().find(|row| row.position == demand.output) else {
+                return Err(LoweringError::UnsupportedReferenceTransport);
+            };
+            let SemanticNode::Expression(occurrence) = producer.producer else {
+                return Err(LoweringError::InvalidPoint);
+            };
+            let path = super::ownership_subplaces::Path::selected_output(
+                occurrence, producer.projection, &demand.suffix,
+            );
+            Ok((demand.clone(), path))
+        }).collect::<Result<Vec<_>, _>>()?
+    };
+    let subplaces = super::ownership_subplaces::plan(session, root, &access, &transports, &context,
+        &ordered_points, &points, projected_returns.iter().map(|(_, path)| path.clone()))?;
     for (timing, destination, source) in subplaces.transfers {
         use super::ownership_subplaces::Timing;
         let value = lower.origin(source);
@@ -615,6 +659,11 @@ pub(super) fn lower_origins_in_context(
     }).collect::<Result<_, _>>()?;
     let checked_returns = retain_return_origins(session, root, &access.flow, &context, &mut lower)?
         .into_iter().map(|(position, point, origin)| (position, points[&point], origin)).collect();
+    let projected_returns = projected_returns.into_iter().map(|(demand, path)| {
+        let origin = lower.origin(path.origin());
+        lower.uses.insert((access.flow.completion, origin));
+        (demand, completion, origin)
+    }).collect();
     let produced = lower.effects.values().flat_map(|effects| &effects.assignments)
         .chain(lower.edge_copies.values().flatten())
         .map(|assignment| assignment.destination)
@@ -651,7 +700,7 @@ pub(super) fn lower_origins_in_context(
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     Ok(LocalOriginFacts {
         root: root.clone(), context, graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
-        projected_call_outputs, projected_formal_inputs, checked_returns, resource_observations,
+        projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
         completion, bindings, qualified_fields, value_sources: access.value_sources, transfers: transports, closures,
     })

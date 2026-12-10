@@ -34,6 +34,12 @@ impl Path {
         Self { root: PathRoot::Value { occurrence, output }, segments: Vec::new() }
     }
 
+    pub(super) fn selected_output(occurrence: usize, output: usize, suffix: &[Segment]) -> Self {
+        let mut path = Self::value(occurrence, output);
+        path.segments.extend_from_slice(suffix);
+        path
+    }
+
     fn stored(storage: &SemanticStorageFact) -> Self {
         Self { root: PathRoot::Storage(storage.clone()), segments: Vec::new() }
     }
@@ -138,9 +144,10 @@ pub(super) fn plan(
     context: &Context,
     points: &[SemanticFlowPoint],
     coordinates: &HashMap<SemanticFlowPoint, Point>,
+    external_demand: impl IntoIterator<Item = Path>,
 ) -> Result<SubplacePlan, LoweringError> {
     let mut plan = SubplacePlan { reads: BTreeMap::new(), transfers: Vec::new(), missing: Vec::new(), call_outputs: Vec::new(), formal_inputs: Vec::new() };
-    let mut demand = VecDeque::new();
+    let mut demand = external_demand.into_iter().collect::<VecDeque<_>>();
     let mut rules = Rules::new();
     for value in &accesses.value_sources {
         let Some(source) = source_path(&value.source) else { continue; };
