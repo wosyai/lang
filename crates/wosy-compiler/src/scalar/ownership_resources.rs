@@ -775,6 +775,7 @@ pub(super) fn local_region_lifetime(
 pub(super) struct LocalReleaseRoute {
     pub(super) holders: BTreeSet<usize>,
     pub(super) published: Option<usize>,
+    pub(super) argument: Option<ArgumentDeparture>,
     pub(super) obligations: Obligations,
     /// Domain states seen on a real Prepare transfer to Terminal. Do not
     /// merge a terminal call with an ordinary published return or invent a
@@ -824,6 +825,19 @@ impl<'a> ReleaseInputs<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ArgumentDeparture {
+    pub(super) selection: Point,
+    pub(super) execution: Point,
+    pub(super) position: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OwnerDeparture {
+    Return(usize),
+    Argument(ArgumentDeparture),
+}
+
 #[derive(Clone, Copy)]
 enum OwnerEntry {
     Binding(Placement),
@@ -853,7 +867,7 @@ pub(super) fn standard_owner_handoff(
     placement: Placement,
     output: usize,
 ) -> Result<LocalReleaseRoute, PendingRoute> {
-    route_owner(input, OwnerEntry::Binding(placement), Some(output))
+    route_owner(input, OwnerEntry::Binding(placement), Some(OwnerDeparture::Return(output)))
 }
 
 /// The caller has already transferred this standard backing into the
@@ -863,13 +877,23 @@ pub(super) fn standard_formal_route(
     position: usize,
     publish: Option<usize>,
 ) -> Result<LocalReleaseRoute, PendingRoute> {
-    route_owner(input, OwnerEntry::StandardFormal(position), publish)
+    route_owner(input, OwnerEntry::StandardFormal(position), publish.map(OwnerDeparture::Return))
+}
+
+/// Candidate transfer through a known value-call boundary. The callee
+/// needs an independent entry obligation for this same selected formal.
+pub(super) fn standard_argument_handoff(
+    input: &mut ReleaseInputs<'_>,
+    placement: Placement,
+    departure: ArgumentDeparture,
+) -> Result<LocalReleaseRoute, PendingRoute> {
+    route_owner(input, OwnerEntry::Binding(placement), Some(OwnerDeparture::Argument(departure)))
 }
 
 fn route_owner(
     input: &mut ReleaseInputs<'_>,
     entry: OwnerEntry,
-    publish: Option<usize>,
+    departure: Option<OwnerDeparture>,
 ) -> Result<LocalReleaseRoute, PendingRoute> {
     let facts = input.facts;
     let observed = input.observed;
@@ -890,7 +914,7 @@ fn route_owner(
             if birth.success_edge.map_or(edge.from != birth.install, |edge| edge != placement.materialization) {
                 return Err(PendingRoute::UnknownPlacement);
             }
-            if publish.is_some() && birth.allocator.is_some() {
+            if departure.is_some() && birth.allocator.is_some() {
                 return Err(PendingRoute::Escape);
             }
             let policy = match birth.allocator.as_ref().map(|allocator| &allocator.protocol) {
@@ -931,15 +955,20 @@ fn route_owner(
                     forwarded.push((entry.at, transfer.commit, index, destination));
                     work.push(destination);
                 }
-                TransferTarget::Published { output, .. } if transfer.commit == facts.completion && Some(*output) == publish =>
-                    publications.push((entry.at, index)),
+                TransferTarget::Published { output, .. } if transfer.commit == facts.completion
+                    && departure == Some(OwnerDeparture::Return(*output)) =>
+                    publications.push((entry.at, index, None)),
+                TransferTarget::Argument { selection, position }
+                    if departure == Some(OwnerDeparture::Argument(ArgumentDeparture {
+                        selection: *selection, execution: transfer.commit, position: *position,
+                    })) => publications.push((entry.at, index, Some(transfer.commit))),
                 TransferTarget::Published { .. } if transfer.commit == facts.completion => return Err(PendingRoute::Escape),
                 _ => return Err(PendingRoute::UnresolvedTransport),
             }
         }
     }
 
-    if publish.is_some() && publications.is_empty() {
+    if departure.is_some() && publications.is_empty() {
         return Err(PendingRoute::UnresolvedTransport);
     }
     if facts.dynamic_writes.iter().any(|write| observed.reachable_dynamic_writes.contains(&write.at)
@@ -978,11 +1007,16 @@ fn route_owner(
         start_actions.entry(put).or_default().push(Effect::ProjectMove { from: staged, to: Holder(to) });
     }
     let mut handoffs = Vec::new();
+    let mut call_handoffs = BTreeMap::<Point, Vec<Effect>>::new();
     let publication_base = base + start_actions.values().map(Vec::len).sum::<usize>();
-    for (index, (at, owner)) in publications.into_iter().enumerate() {
+    for (index, (at, owner, invocation)) in publications.into_iter().enumerate() {
         let staged = Holder(publication_base + index);
         start_actions.entry(at).or_default().push(Effect::ProjectMove { from: Holder(owner), to: staged });
-        handoffs.push(Effect::PublishIfOwned(staged));
+        if let Some(invocation) = invocation {
+            call_handoffs.entry(invocation).or_default().push(Effect::PublishIfOwned(staged));
+        } else {
+            handoffs.push(Effect::PublishIfOwned(staged));
+        }
     }
     for (operation, (event, trace)) in observed.resources.iter().enumerate() {
         if !solver.is_reachable(event.point) { continue; }
@@ -1075,6 +1109,9 @@ fn route_owner(
         if let Some(row) = start_actions.get(&edge.from) {
             actions.entry(index).or_default().extend(row.iter().copied());
         }
+        if let Some(call) = call_handoffs.get(&edge.from) {
+            actions.entry(index).or_default().extend(call.iter().copied());
+        }
         if edge.to == facts.completion {
             if !handoffs.is_empty() {
                 actions.entry(index).or_default().extend(handoffs.iter().copied());
@@ -1092,12 +1129,13 @@ fn route_owner(
     let obligations = validate_anchored(&input.topology, initial, policy, &[facts.completion], &actions);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    let published = publish.filter(|_| obligations.at.get(&facts.completion)
-        .is_some_and(|states| states.contains(&State::Transferred)));
-    if publish.is_some() && published.is_none() {
+    let fulfilled = !obligations.handoffs.is_empty();
+    if departure.is_some() && !fulfilled {
         return Err(PendingRoute::UnresolvedTransport);
     }
-    Ok(LocalReleaseRoute { holders: reached_holders, published, obligations, terminal_states })
+    let published = match departure { Some(OwnerDeparture::Return(output)) => Some(output), _ => None };
+    let argument = match departure { Some(OwnerDeparture::Argument(site)) => Some(site), _ => None };
+    Ok(LocalReleaseRoute { holders: reached_holders, published, argument, obligations, terminal_states })
 }
 
 #[cfg(test)]
