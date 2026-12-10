@@ -108,7 +108,62 @@ pub struct SemanticInstanceId {
     pub type_arguments: Vec<SemanticType>,
 }
 
+/// A typed input ABI can rule out a template without supplying an
+/// output-only binder. The latter is not license to select a sibling.
+pub(in crate::scalar) enum SemanticArgumentInference {
+    Exact(Vec<SemanticType>),
+    NoMatch,
+    Underdetermined,
+}
+
 impl SemanticTemplateId {
+    pub(in crate::scalar) fn infer_arguments_from_inputs(
+        &self, actual: &[SemanticType],
+    ) -> SemanticArgumentInference {
+        use SemanticArgumentInference::{Exact, NoMatch, Underdetermined};
+        use SemanticType as Ty;
+        let Ty::Callable { parameters, .. } = &self.signature else { return NoMatch; };
+        if parameters.len() != actual.len() { return NoMatch; }
+        let mut pending: Vec<_> = parameters.iter().zip(actual).map(|(a, b)| (a, b, true)).collect();
+        let mut bindings = vec![None; self.generic_arity];
+        let mut uncertain = false;
+        while let Some((formal, value, is_formal)) = pending.pop() {
+            match (formal, value) {
+                (Ty::TypeParameter(slot), value) if is_formal => {
+                    let Some(binding) = bindings.get_mut(*slot) else { return NoMatch; };
+                    if let Some(previous) = *binding {
+                        // Distinct abstract slots may describe the same
+                        // concrete type on some instantiations. Require
+                        // equality for all, not just a possible match.
+                        pending.push((previous, value, false));
+                    } else { *binding = Some(value); }
+                }
+                (Ty::TypeParameter(_), _) | (_, Ty::TypeParameter(_)) =>
+                    uncertain |= formal != value,
+                (Ty::RawPointer(a), Ty::RawPointer(b))
+                | (Ty::RuntimeArray { element: a }, Ty::RuntimeArray { element: b }) =>
+                    pending.push((a, b, is_formal)),
+                (Ty::CheckedReference { mutability: am, inner: a },
+                    Ty::CheckedReference { mutability: bm, inner: b }) if am == bm =>
+                    pending.push((a, b, is_formal)),
+                (Ty::Array { element: a, length: an }, Ty::Array { element: b, length: bn }) if an == bn =>
+                    pending.push((a, b, is_formal)),
+                (Ty::Callable { outputs: ao, parameters: ap }, Ty::Callable { outputs: bo, parameters: bp })
+                    if ao.len() == bo.len() && ap.len() == bp.len() =>
+                {
+                    pending.extend(ap.iter().zip(bp).map(|(a, b)| (a, b, is_formal)));
+                    pending.extend(ao.iter().zip(bo).map(|(a, b)| (a, b, is_formal)));
+                }
+                (a, b) if a == b => {},
+                _ => return NoMatch,
+            }
+        }
+        if uncertain { return Underdetermined; }
+        bindings.into_iter().map(|binding| binding.cloned()).collect::<Option<Vec<_>>>()
+            .map_or(Underdetermined, Exact)
+
+    }
+
     /// Identity of a concrete specialization. A symbolic parameter anywhere
     /// inside an argument makes it a template, not a concrete instance.
     pub fn instance(&self, type_arguments: Vec<SemanticType>) -> Option<SemanticInstanceId> {

@@ -254,6 +254,33 @@ pub(in crate::scalar) fn logical_candidates(
     SemanticLookup::Found(candidates)
 }
 
+/// Canonical typed candidate recipes for a logical proof citation. This
+/// selects no value and executes no code. An output-only binder can
+/// still make the family ambiguous, so it is never silently skipped.
+pub(in crate::scalar) fn logical_template_candidates(
+    prepared: &PreparedScalarProject, ordinal: usize, actual: &[SemanticType],
+) -> SemanticLookup<Vec<(SemanticTemplateId, Vec<SemanticType>)>> {
+    use super::super::semantic::SemanticArgumentInference;
+    let Some(selector) = prepared.proof_binding_selector(ordinal) else { return SemanticLookup::Absent; };
+    if selector.external.is_some() { return SemanticLookup::Absent; }
+    let id = SemanticBodyId { module: (&selector.module).into(), name: selector.member.clone() };
+    let templates = match prepared.semantic_templates(&id).result {
+        SemanticLookup::Found(rows) => rows,
+        SemanticLookup::Absent => return SemanticLookup::Absent,
+        SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
+        SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
+    };
+    let mut found = Vec::new();
+    for row in templates {
+        match row.id.infer_arguments_from_inputs(actual) {
+            SemanticArgumentInference::Exact(arguments) => found.push((row.id, arguments)),
+            SemanticArgumentInference::Underdetermined => return SemanticLookup::Unavailable,
+            SemanticArgumentInference::NoMatch => {},
+        }
+    }
+    SemanticLookup::Found(found)
+}
+
 fn scalar_type(
     symbols: &SemanticModuleIndex, project: &ScalarProject, ty: &SemanticType, span: ByteSpan,
 ) -> Option<ScalarType> {

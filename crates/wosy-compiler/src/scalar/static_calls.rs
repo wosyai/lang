@@ -375,6 +375,12 @@ impl PreparedScalarProject {
         }
     }
 
+    pub(in crate::scalar) fn semantic_proof_logical_template_candidates(
+        &self, declaration: usize, inputs: &[SemanticType],
+    ) -> SemanticLookup<Vec<(SemanticTemplateId, Vec<SemanticType>)>> {
+        proof::logical_template_candidates(self, declaration, inputs)
+    }
+
     pub(super) fn instantiated_proof_region_owner(
         &self, module: &SemanticModuleId, proof: &str, instance: &SemanticInstanceId,
     ) -> Option<std::sync::Arc<proof::PreparedProofInstance>> {

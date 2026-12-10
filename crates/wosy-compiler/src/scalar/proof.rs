@@ -3,7 +3,7 @@ mod typing;
 mod region;
 mod specializations;
 mod instantiation;
-pub(super) use instantiation::logical_candidates;
+pub(super) use instantiation::{logical_candidates, logical_template_candidates};
 pub(super) use instantiation::ProofInstantiations;
 pub use instantiation::{PreparedProofInstance, PreparedProofInstantiationError};
 pub(super) use region::{PreparedProofCaptures, PreparedProofRegion, PreparedProofRegions, ProofRegionSeed, ProofRegionSeeds};
@@ -551,6 +551,27 @@ proof mixed for local(a, b) -> (out) ensures (out || !out) {
         let Err(error) = prepare_text(text) else { panic!("mixed positions acquired a proof signature"); };
         assert!(error.diagnostics.iter().any(|diagnostic|
             diagnostic.message == "core.use arguments do not match any prepared proof signature"));
+    }
+
+    #[test]
+    fn logical_template_inference_distinguishes_exact_mismatch_and_abstract_overlap() {
+        use crate::{SemanticLookup, SemanticPrimitive, SemanticType};
+        let prepared = prepare_text(r#"%%start
+generic T;
+T(T,T) choose = fn(first, second) { second; first };
+proof same_type for choose(first, second) -> (out) ensures (true) {}
+%%end"#).unwrap();
+        let a = SemanticType::TypeParameter(7);
+        let b = SemanticType::TypeParameter(3);
+        let SemanticLookup::Found(rows) = prepared.semantic_proof_logical_template_candidates(0, &[a.clone(), a.clone()])
+        else { panic!("expected the exact shared type slot"); };
+        let [(_, arguments)] = rows.as_slice() else { panic!("expected one template"); };
+        assert_eq!(arguments, &[a.clone()]);
+        assert!(matches!(prepared.semantic_proof_logical_template_candidates(0, &[a, b]),
+            SemanticLookup::Unavailable));
+        assert!(matches!(prepared.semantic_proof_logical_template_candidates(0, &[
+            SemanticType::Primitive(SemanticPrimitive::U8), SemanticType::Primitive(SemanticPrimitive::U16)]),
+            SemanticLookup::Found(rows) if rows.is_empty()));
     }
 
     #[test]
