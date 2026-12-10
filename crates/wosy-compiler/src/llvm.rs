@@ -4307,6 +4307,8 @@ fn emit_project_function<'ctx, 'module>(
     {
         return Ok(returned);
     }
+    #[cfg(test)]
+    if let Some(caller) = state.projected_caller.as_ref() { caller.verify_consumed()?; }
     emit_return(context, &mut state, result, outputs)
 }
 
@@ -4428,6 +4430,8 @@ fn emit_project_main<'ctx, 'module>(
         startup_entries,
         &mut vec![false; modules.len()],
     )?;
+    #[cfg(test)]
+    if let Some(caller) = state.projected_caller.as_ref() { caller.verify_consumed()?; }
     if let Some(lifetime) = &mut state.capture_lifetimes {
         lifetime.leave_external_scope(context, builder)?;
     }

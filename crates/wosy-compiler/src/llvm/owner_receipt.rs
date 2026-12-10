@@ -769,6 +769,14 @@ impl<'p> ProjectedProducerDefinition<'p> {
 
 #[cfg(test)]
 impl<'ctx> ProjectedCaller<'ctx, '_> {
+    pub(super) fn verify_consumed(&self) -> Result<(), String> {
+        if self.staged.is_empty() && self.parked.is_none() {
+            Ok(())
+        } else {
+            Err("prepared caller reached its endpoint with an undischarged projected receipt".into())
+        }
+    }
+
     pub(super) fn relays_output(&self, output: usize) -> bool {
         matches!(self.authorization, ProjectedCallUse::Relay(relay) if relay.publishes(output))
     }
