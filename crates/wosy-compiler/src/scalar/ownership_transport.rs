@@ -197,6 +197,72 @@ pub(super) struct PossibleMovedUse {
     pub(super) overlap: PlaceRelation,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct InstalledBackingMove {
+    pub(super) taken: Point,
+    pub(super) installed: Point,
+    pub(super) from: super::ownership_subplaces::Path,
+    pub(super) to: super::ownership_subplaces::Path,
+}
+
+#[derive(Debug)]
+pub(super) struct BackingMoves {
+    pub(super) holders: Vec<super::ownership_subplaces::Path>,
+    pub(super) installed: Vec<InstalledBackingMove>,
+    /// Sites that require an assignment, escaped return, indirect
+    /// qualifier, or call-boundary proof before deallocation can be
+    /// planned through them.
+    pub(super) unresolved: BTreeSet<usize>,
+}
+
+/// The resource's path is transported independently of its aggregate
+/// container and the storage of neighboring fields. Keep actual take
+/// and install points for D-0028; this is not a runtime copy.
+pub(super) fn installed_backing_moves(
+    initial: super::ownership_subplaces::Path,
+    facts: &LocalOriginFacts,
+    moves: &[MoveCandidate],
+    uncertain: &BTreeSet<usize>,
+) -> BackingMoves {
+    use super::ownership_subplaces::{place_path, Path};
+    let mut by_storage = HashMap::<_, Vec<_>>::new();
+    let mut opaque = BTreeSet::new();
+    for (index, row) in moves.iter().enumerate() {
+        match &row.place.root {
+            PlaceRoot::Storage(storage) => by_storage.entry(storage).or_default().push((index, row)),
+            _ => { opaque.insert(index); }
+        }
+    }
+    let mut result = BackingMoves { holders: Vec::new(), installed: Vec::new(), unresolved: opaque };
+    let mut work = vec![initial];
+    let mut seen = HashSet::new();
+    while let Some(path) = work.pop() {
+        if !seen.insert(path.clone()) { continue; }
+        result.holders.push(path.clone());
+        let Some(storage) = path.storage_root() else { continue; };
+        for &(index, row) in by_storage.get(storage).into_iter().flatten() {
+            let Some(source) = place_path(&row.place) else { result.unresolved.insert(index); continue; };
+            if !path.overlaps(&source) { continue; }
+            let mut destinations = row.destinations.iter();
+            let Some(channel) = destinations.next().and_then(|&id| facts.transfers.get(id))
+                else { result.unresolved.insert(index); continue; };
+            if destinations.next().is_some() || uncertain.contains(&index) {
+                result.unresolved.insert(index);
+                continue;
+            }
+            let TransferTarget::Binding(receiver) = &channel.target else {
+                if path.relocated(&source, Path::stored(storage)).is_some() { result.unresolved.insert(index); }
+                continue;
+            };
+            let Some(target) = path.relocated(&source, Path::stored(receiver)) else { continue; };
+            result.installed.push(InstalledBackingMove { taken: row.at, installed: channel.commit,
+                from: path.clone(), to: target.clone() });
+            work.push(target);
+        }
+    }
+    result
+}
+
 /// Movement changes a logical storage slot, not its backing address.
 /// A new owner can reuse the old allocation without becoming a use of a
 /// moved slot. Pointer-relative roots still need explicit origin resolution.

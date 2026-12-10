@@ -749,7 +749,8 @@ pub(super) fn local_qualified_field_schedule(
                 let partition = proof.obligations.release_predecessors.get(row).ok_or(OpenReleaseSchedule::NoBranchPartition)?;
                 Some(partition.iter().map(|&edge| edge_anchor(local, edge)).collect::<Result<Vec<_>, _>>()?)
             } else { None };
-            Ok(AnchoredFieldRelease { field: field.clone(), storage: proof.storage.clone(),
+            let storage = proof.holders.get(row.holder.0).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
+            Ok(AnchoredFieldRelease { field: field.clone(), storage,
                 edge: edge_anchor(local, row.edge)?, order: row.action, predecessor_partition })
         }).collect::<Result<Vec<_>, _>>()
     }).collect()

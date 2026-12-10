@@ -985,7 +985,7 @@ impl<'a> ReleaseInputs<'a> {
 /// lifetime determines its endpoint; the field's own allocator still
 /// determines its release operation.
 pub(super) struct LocalFieldRelease {
-    pub(super) storage: Path,
+    pub(super) holders: Vec<Path>,
     pub(super) obligations: Obligations,
     pub(super) live_terminal_owner: bool,
 }
@@ -1014,57 +1014,138 @@ pub(super) fn local_qualified_field_release(
     if container.install != destination.commit || container.success_edge.is_some() {
         return Err(PendingRoute::UnresolvedTransport);
     }
-    let endpoint = container.lexical_exit.ok_or(PendingRoute::UnknownHolder)?;
+    let transfers = super::ownership_transport::installed_backing_moves(
+        path.clone(), facts, &observed.moved_storage, &input.uncertain_moves);
+    if !transfers.unresolved.is_empty() { return Err(PendingRoute::UnresolvedTransport); }
+    let holders = transfers.holders.iter().enumerate().map(|(index, path)| (path, Holder(index)))
+        .collect::<HashMap<_, _>>();
+    let binding = |path: &Path| input.bindings.get(path.storage_root()?).copied().flatten()
+        .and_then(|index| facts.bindings.get(index));
+    let mut endpoints = BTreeMap::<Point, Vec<Holder>>::new();
+    for path in &transfers.holders {
+        let site = binding(path).ok_or(PendingRoute::UnknownHolder)?;
+        let end = site.lexical_exit.ok_or(PendingRoute::UnknownHolder)?;
+        endpoints.entry(end).or_default().push(holders[path]);
+    }
     let overlaps = |place: &super::ownership_prepare::PreparedPlace| match &place.root {
-        PlaceRoot::Storage(candidate) if candidate == storage =>
-            place_path(place).is_none_or(|other| path.overlaps(&other)),
+        PlaceRoot::Storage(candidate) => {
+            let selected = place_path(place);
+            transfers.holders.iter().filter(|path| path.storage_root() == Some(candidate))
+                .any(|path| selected.as_ref().is_none_or(|other| path.overlaps(other)))
+        }
         _ => false,
     };
     let dependent = |loan: super::ownership_origins::Loan| facts.sites.get(loan.0)
         .is_some_and(|borrow| overlaps(&borrow.place));
-    if observed.moved_storage.iter().any(|moved| overlaps(&moved.place))
-        || facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress | AccessIntent::Write)
+    if facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress | AccessIntent::Write)
             && overlaps(&row.place) && input.solver.is_reachable(facts.points[&row.point]))
         || observed.returns.values().flatten().copied().any(dependent)
         || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).copied().any(dependent)
         || observed.call_ports.projected_arguments.iter()
             .flat_map(|(_, loans)| loans).copied().any(dependent)
         || observed.call_ports.projected_outputs.iter().flat_map(|(_, loans)| loans).copied().any(dependent)
+        || observed.captured_call_values.iter().flat_map(|row| &row.possible_loans).copied().any(dependent)
         || observed.captured_publications.iter().flat_map(|row| &row.possible_loans).copied().any(dependent)
-        || observed.environment_cells.iter().any(|row| row.cell.owner == facts.root && &row.cell.storage == storage)
+        || observed.environment_cells.iter().any(|row| row.cell.owner == facts.root
+            && transfers.holders.iter().any(|path| path.storage_root() == Some(&row.cell.storage)))
+        || observed.referent_uses.iter().any(|row|
+            row.mode == super::ownership_flow::ReferentIntent::RawAddress
+                && reaching_loans(&mut input.solver, row.at, row.origin).into_iter().any(dependent))
     {
         return Err(PendingRoute::Escape);
     }
-    if observed.resources.iter().any(|(event, trace)| input.solver.is_reachable(event.point)
-        && !matches!(event.intent, ResourceIntent::AllocateRaw { .. })
-        && trace.as_ref().is_none_or(|trace| trace.incomplete || !trace.external.is_empty()
-            || trace.roots.iter().copied().any(dependent)))
-    {
-        return Err(PendingRoute::UnresolvedRelease);
+    let temporary = Holder(holders.len());
+    let installed_member = holders[path];
+    let mut stage = BTreeMap::<Point, Vec<Effect>>::new();
+    stage.entry(destination.commit).or_default().push(Effect::ProjectMove { from: temporary, to: installed_member });
+    for (operation, (event, trace)) in observed.resources.iter().enumerate() {
+        if !input.solver.is_reachable(event.point) { continue; }
+        let operand = match event.intent {
+            ResourceIntent::ReleaseChecked { reference } | ResourceIntent::Invalidate { reference }
+            | ResourceIntent::Rebind { reference, .. } => reference,
+            ResourceIntent::AllocateRaw { .. } => continue,
+            _ => return Err(PendingRoute::UnresolvedRelease),
+        };
+        let trace = trace.as_ref().filter(|row| !row.incomplete && row.external.is_empty())
+            .ok_or(PendingRoute::UnresolvedRelease)?;
+        let mut targets = Vec::with_capacity(trace.roots.len());
+        for &loan in &trace.roots {
+            let target = if let Some(path) = trace.projected_roots.get(&loan) {
+                path.clone()
+            } else if let Some(binding) = trace.exact_binding_roots.get(&loan) {
+                Path::stored(&facts.bindings[*binding].storage)
+            } else { return Err(PendingRoute::UnresolvedRelease); };
+            if transfers.holders.iter().any(|path| path.overlaps(&target)) {
+                targets.push((loan, target));
+            }
+        }
+        if targets.is_empty() && !trace.roots.is_empty() { continue; }
+        let [(loan, target)] = targets.as_slice() else { return Err(PendingRoute::UnresolvedRelease); };
+        let holder = *holders.get(target).ok_or(PendingRoute::UnresolvedRelease)?;
+        let direct = facts.points.get(&SemanticFlowPoint::Execute(operand)).copied()
+            .ok_or(PendingRoute::UnresolvedRelease)?;
+        if trace.roots.len() != 1 || trace.operand != [*loan] ||
+            facts.sites.get(loan.0).is_none_or(|site| site.creation != direct)
+            || input.topology.reachable_avoiding(facts.graph.entry, event.point, &[birth.from])
+        {
+            return Err(PendingRoute::UnresolvedRelease);
+        }
+        let mut continuations = observed.resource_continuations.iter().filter(|row| row.operation == operation);
+        let Some(first) = continuations.next() else { return Err(PendingRoute::UnresolvedRelease); };
+        if std::iter::once(first).chain(continuations).any(|row| row.live_after.iter().copied().any(|loan|
+            dependent(loan) || super::ownership_conflicts::resolved_loan_place(facts, &mut input.solver, loan)
+                .and_then(|place| place_path(&place)).is_none_or(|other|
+                    transfers.holders.iter().any(|path| path.overlaps(&other)))))
+        {
+            return Err(PendingRoute::DependentLoan);
+        }
+        let effect = match event.intent {
+            ResourceIntent::ReleaseChecked { .. } => Effect::ExplicitRelease(holder),
+            ResourceIntent::Invalidate { .. } => Effect::Invalidate(holder),
+            ResourceIntent::Rebind { .. } => Effect::Rebind { owner: holder, at: event.point },
+            _ => unreachable!("checked operation selected above"),
+        };
+        stage.entry(event.point).or_default().push(effect);
     }
-    let temporary = Holder(0);
-    let final_member = Holder(1);
+    for (index, movement) in transfers.installed.iter().enumerate() {
+        let receiving = binding(&movement.to).ok_or(PendingRoute::UnknownHolder)?;
+        if receiving.install != movement.installed || receiving.success_edge.is_some() {
+            return Err(PendingRoute::UnresolvedTransport);
+        }
+        let handoff = Holder(temporary.0 + index + 1);
+        stage.entry(movement.taken).or_default().push(Effect::ProjectMove {
+            from: holders[&movement.from], to: handoff,
+        });
+        stage.entry(movement.installed).or_default().push(Effect::ProjectMove {
+            from: handoff, to: holders[&movement.to],
+        });
+    }
     let mut effects = BTreeMap::<usize, Vec<Effect>>::new();
     effects.entry(placement.materialization).or_default().push(Effect::Materialize(temporary));
     for (edge, step) in facts.graph.edges.iter().enumerate() {
         if facts.graph.impossible.contains(&edge) { continue; }
-        if step.from == destination.commit {
-            effects.entry(edge).or_default().push(Effect::ProjectMove { from: temporary, to: final_member });
+        if let Some(moves) = stage.get(&step.from) {
+            effects.entry(edge).or_default().extend(moves.iter().copied());
         }
-        if step.to == endpoint {
-            let candidates = input.solver.candidates_at(endpoint).filter(|(loan, _)| dependent(*loan))
-                .collect::<Vec<_>>();
-            if candidates.into_iter().any(|(loan, origin)| input.solver.reaches_via(edge, origin, loan)) {
-                return Err(PendingRoute::DependentLoan);
-            }
-            effects.entry(edge).or_default().push(Effect::EndScope(final_member));
+        if let Some(ends) = endpoints.get(&step.to) {
+            effects.entry(edge).or_default().extend(ends.iter().copied().map(Effect::EndScope));
         }
     }
     let obligations = validate_anchored(&input.topology, State::Unmaterialized, ReleasePolicy::Individual,
         &[facts.completion], &effects);
+    // Check dependent loans only at an actual release of this backing.
+    // An earlier lexical scope that no longer owns it cannot discharge it.
+    for action in &obligations.release {
+        let edge = &facts.graph.edges[action.edge];
+        let candidates = input.solver.candidates_at(edge.to).filter(|(loan, _)| dependent(*loan))
+            .collect::<Vec<_>>();
+        if candidates.into_iter().any(|(loan, origin)| input.solver.reaches_via(action.edge, origin, loan)) {
+            return Err(PendingRoute::DependentLoan);
+        }
+    }
     let live_terminal_owner = facts.terminal.and_then(|point| obligations.at.get(&point))
         .is_some_and(|rows| rows.iter().any(|state| state.owner().is_some()));
-    Ok(LocalFieldRelease { storage: path.clone(), obligations, live_terminal_owner })
+    Ok(LocalFieldRelease { holders: transfers.holders, obligations, live_terminal_owner })
 }
 
 /// Schedule one already-materialized backing received into an exact

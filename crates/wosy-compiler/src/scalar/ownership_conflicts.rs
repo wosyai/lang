@@ -79,7 +79,11 @@ fn unique_grant_parent(
 /// activation, and unresolved projected inputs still need substitution.
 fn formal_entry_grant(facts: &LocalOriginFacts, loan: Loan) -> bool {
     facts.incoming_loans.binary_search_by_key(&loan, |row| row.loan).ok()
-        .is_some_and(|index| matches!(&facts.incoming_loans[index].source, IncomingSource::Parameter { .. }))
+        .is_some_and(|index| match &facts.incoming_loans[index].source {
+            IncomingSource::Parameter { .. } => true,
+            IncomingSource::ProjectedParameter(port) => matches!(port.ty, Some(SemanticType::CheckedReference { .. })),
+            _ => false,
+        })
 }
 
 fn descends_from(facts: &LocalOriginFacts, solver: &mut Origins<'_>, mut child: Loan, ancestor: Loan) -> bool {
@@ -145,7 +149,7 @@ fn loan_mutability(facts: &LocalOriginFacts, loan: Loan) -> Option<ScalarReferen
         match &input.source {
             IncomingSource::Parameter { ty, .. } | IncomingSource::Module { ty, .. } => ty,
             IncomingSource::Capture(capture) => &capture.ty,
-            IncomingSource::ProjectedParameter(_) => return None,
+            IncomingSource::ProjectedParameter(port) => port.ty.as_ref()?,
         }
     };
     match ty {

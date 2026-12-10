@@ -56,6 +56,16 @@ impl Path {
             || other.segments.starts_with(&self.segments))
     }
 
+    /// Move a physical subplace only when the consumed place covers
+    /// its complete storage path. Moving one field never moves its
+    /// parent backing or a sibling.
+    pub(super) fn relocated(&self, taken: &Self, mut receiving: Self) -> Option<Self> {
+        if self.root != taken.root { return None; }
+        let tail = self.segments.strip_prefix(taken.segments.as_slice())?;
+        receiving.segments.extend_from_slice(tail);
+        Some(receiving)
+    }
+
     pub(super) fn origin(&self) -> OriginKey {
         if self.segments.is_empty() {
             match &self.root {
@@ -137,6 +147,7 @@ pub(super) struct ProjectedOutput {
 pub(super) struct ProjectedInput {
     pub(super) position: usize,
     pub(super) suffix: Vec<Segment>,
+    pub(super) ty: Option<SemanticType>,
     pub(super) origin: OriginKey,
 }
 
@@ -393,6 +404,37 @@ pub(super) fn route_qualified_fields(
     Ok(result)
 }
 
+/// Discover only the demanded formal leaf's type. The current template
+/// supplies its concrete root; each segment comes from a prepared
+/// nominal definition or array element type. A leaf type is not an
+/// index-validity proof and never supplies a lifeline for an open path.
+fn projected_formal_type(
+    session: &mut SemanticQuerySession<'_>,
+    root: &SemanticExecutionAddress,
+    context: &Context,
+    position: usize,
+    suffix: &[Segment],
+) -> Option<SemanticType> {
+    let SemanticExecutionAddress::Callable(template) = root else { return None; };
+    let SemanticType::Callable { parameters, .. } = &template.signature else { return None; };
+    let mut ty = parameters.get(position)?.clone();
+    context.instantiate(&mut ty).ok()?;
+    for segment in suffix {
+        ty = match (segment, ty) {
+            (Segment::Field { owner, name }, SemanticType::Struct { module, name: nominal })
+                if module == owner.module && nominal == owner.name => {
+                let SemanticLookup::Found(SemanticFact::Definition(super::SemanticDefinition::Struct { fields, .. })) =
+                    session.read(SemanticQuery::NominalDefinition(owner.clone())) else { return None; };
+                fields.into_iter().find(|field| field.name == *name)?.ty
+            }
+            (Segment::Index(_), SemanticType::Array { element, .. } | SemanticType::RuntimeArray { element }) => *element,
+            _ => return None,
+        };
+        context.instantiate(&mut ty).ok()?;
+    }
+    matches!(ty, SemanticType::CheckedReference { .. }).then_some(ty)
+}
+
 pub(super) fn plan(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
@@ -541,6 +583,7 @@ pub(super) fn plan(
             plan.formal_inputs.push(ProjectedInput {
                 position: *position,
                 suffix: target.segments.clone(),
+                ty: projected_formal_type(session, root, context, *position, &target.segments),
                 origin: target.origin(),
             });
             defined = true;
