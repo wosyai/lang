@@ -483,15 +483,23 @@ pub async fn prepare_revision(
             struct StoredProducer { producer: [u8; 32] }
             let stored: StoredProducer = serde_json::from_slice(root.data()).map_err(Error::from)?;
             if stored.producer == prepare_producer {
-                snapshot.roots.insert(RootKind::Preparation, root.id()?);
-                let snapshot = store.publish_with_lease(&snapshot, [], Some(prepared)).await?;
-                // Same compiler root, different source event if there was a
-                // rejected revision or new observation in between.
-                return Ok(PreparationResponse::Prepared(PreparedRevision {
-                    snapshot, occurrence_context, prepared: OnceLock::new(),
-                    files_rederived: 0, changed_items_derived: 0, changed_items_reused: 0,
-                    files_reused: root.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).count(),
-                }));
+                let retained = root.id()?;
+                snapshot.roots.insert(RootKind::Preparation, retained);
+                match store.publish_with_lease(&snapshot, [], Some(prepared)).await {
+                    Ok(snapshot) => {
+                        // Same compiler root, different source event if
+                        // there was a rejected revision in between.
+                        return Ok(PreparationResponse::Prepared(PreparedRevision {
+                            snapshot, occurrence_context, prepared: OnceLock::new(),
+                            files_rederived: 0, changed_items_derived: 0, changed_items_reused: 0,
+                            files_reused: root.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).count(),
+                        }));
+                    }
+                    // The old base may expire after reading its metadata.
+                    // Reuse is not evidence if its selected graph retired.
+                    Err(Error::Missing(node)) if node == retained => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
     }
