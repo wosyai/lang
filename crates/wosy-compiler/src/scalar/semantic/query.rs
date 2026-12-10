@@ -49,6 +49,7 @@ pub enum SemanticQuery {
     CheckedAccessSite { root: SemanticExecutionAddress, occurrence: usize, type_arguments: Vec<SemanticType> },
     CheckedAccessExpressionLeaves(SemanticExecutionAddress),
     AuthoredIndexedPlace { root: SemanticExecutionAddress, ordinal: usize },
+    QualifiedArrayField { root: SemanticExecutionAddress, value: usize, type_arguments: Vec<SemanticType> },
 }
 
 impl SemanticQuery {
@@ -62,7 +63,7 @@ impl SemanticQuery {
             | Q::Operands { root, .. } | Q::Flow(root) | Q::Capture { root, .. }
             | Q::LocalClosureBinding { root, .. } | Q::AssignmentGroup { root, .. } | Q::ExpressionAssignment { root, .. }
             | Q::BindingInstall { root, .. } | Q::PublishedOutputs { root, .. } | Q::AnalysisContainer { root, .. }
-            | Q::AuthoredIndexedPlace { root, .. } | Q::GeneratorMaterialization { root, .. } | Q::CheckedAccessSite { root, .. } | Q::CheckedAccessExpressionLeaves(root) => root,
+            | Q::QualifiedArrayField { root, .. } | Q::AuthoredIndexedPlace { root, .. } | Q::GeneratorMaterialization { root, .. } | Q::CheckedAccessSite { root, .. } | Q::CheckedAccessExpressionLeaves(root) => root,
             Q::OrdinaryBody(body) | Q::CallableTemplates(body) => return Some(&body.module),
             Q::ModuleMember { module, .. } | Q::ModuleInitialization(module) | Q::InitializationSteps(module)
             | Q::NamespaceTarget { module, .. } | Q::TargetLayout(module) | Q::TypeLayout { module, .. }
@@ -156,6 +157,7 @@ pub enum SemanticFact {
     CheckedAccessSite(SemanticCheckedAccessSite),
     CheckedAccessExpressionLeaves(Vec<usize>),
     AuthoredIndexedPlace(SemanticAuthoredIndexedPlace),
+    QualifiedArrayField(SemanticQualifiedArrayField),
 }
 
 /// The exact ordinary source role that traverses an indexed place.
@@ -174,6 +176,18 @@ pub enum SemanticAuthoredIndexUse {
 pub struct SemanticAuthoredIndexedPlace {
     pub outer_place: usize,
     pub origin: SemanticAuthoredIndexUse,
+}
+
+/// A contextual runtime-array field uses the authored qualifier at
+/// this exact initializer occurrence. No backing/region/lifetime is implied.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticQualifiedArrayField {
+    pub literal: usize,
+    pub position: usize,
+    pub allocator: SemanticNode,
+    pub allocator_type: SemanticType,
+    pub projection: SemanticProjection,
+    pub element: SemanticType,
 }
 
 /// A guard demanded by this exact prepared place, independent of its
@@ -683,6 +697,36 @@ impl<'a> Execution<'a> {
         }
     }
 
+    fn qualified_array_field(
+        &self, prepared: &PreparedScalarProject, value: usize, arguments: &[SemanticType],
+    ) -> SemanticLookup<SemanticQualifiedArrayField> {
+        let (structure, occurrences) = self.structure();
+        if occurrences.get(value).is_none() { return SemanticLookup::Unavailable; }
+        let Some(selected) = super::qualified_array_fields(structure).get(&value) else { return SemanticLookup::Absent; };
+        let Some((literal, position, allocator)) = *selected else { return SemanticLookup::Unavailable; };
+        if occurrences.get(literal).is_none_or(|row| row.operation != SemanticOperation::ConstructStruct) {
+            return SemanticLookup::Unavailable;
+        }
+        let Some(projection @ SemanticProjection::Field { bits: None, raw_receiver: false, .. }) =
+            self.literal_field(value) else { return SemanticLookup::Unavailable; };
+        let SemanticProjection::Field { owner, name, .. } = &projection else { unreachable!() };
+        let SemanticLookup::Found(SemanticDefinition::Struct { fields, .. }) = prepared.semantic_definition(owner)
+            else { return SemanticLookup::Unavailable; };
+        let Some(SemanticType::RuntimeArray { element }) = fields.into_iter()
+            .find(|field| &field.name == name).and_then(|field| field.ty.substitute_arguments(arguments))
+            else { return SemanticLookup::Unavailable; };
+        let Some(allocator_type) = self.ty(allocator).and_then(|ty| ty.substitute_arguments(arguments))
+            else { return SemanticLookup::Unavailable; };
+        let callable_owner = match &allocator_type { SemanticType::CheckedReference { inner, .. } => inner.as_ref(), ty => ty };
+        let SemanticType::Struct { module, name } = callable_owner else { return SemanticLookup::Unavailable; };
+        let owner = SemanticNominalId { module: module.clone(), name: name.clone(), kind: super::SemanticNominalKind::Struct };
+        if !matches!(prepared.semantic_allocator_protocol(&owner), SemanticLookup::Found(_)) {
+            return SemanticLookup::Unavailable;
+        }
+        SemanticLookup::Found(SemanticQualifiedArrayField { literal, position, allocator: SemanticNode::Expression(allocator),
+            allocator_type, projection, element: *element })
+    }
+
     fn checked_access_site(
         &self, prepared: &PreparedScalarProject, ordinal: usize, arguments: &[SemanticType],
     ) -> SemanticLookup<SemanticCheckedAccessSite> {
@@ -997,6 +1041,8 @@ fn compare_query(
     let prepared = prepared.checked_access_policy().and_then(|policy|
         query.exact_module().and_then(|module| policy.companion_for(module))).unwrap_or(prepared);
     match query {
+        SemanticQuery::QualifiedArrayField { root, value, type_arguments } => execution(prepared, root)
+            .bind(|body| body.qualified_array_field(prepared, *value, type_arguments).map(SemanticFact::QualifiedArrayField)),
         SemanticQuery::AuthoredIndexedPlace { root, ordinal } => execution(prepared, root).bind(|body| {
             let (structure, occurrences) = body.structure();
             if occurrences.get(*ordinal).is_none() { return SemanticLookup::Unavailable; }

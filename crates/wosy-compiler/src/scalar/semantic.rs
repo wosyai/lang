@@ -25,7 +25,7 @@ pub use nominal::{
 };
 pub use projection::SemanticProjection;
 pub use query::{
-    SemanticAuthoredIndexedPlace, SemanticAuthoredIndexUse, SemanticCaptureFact, SemanticPublishedOutput, SemanticCheckedAccessPolicy, SemanticCheckedAccessSite, SemanticFact, SemanticLookup, SemanticQuery, SemanticQuerySession, SemanticRead, SemanticReads,
+    SemanticAuthoredIndexedPlace, SemanticAuthoredIndexUse, SemanticQualifiedArrayField, SemanticCaptureFact, SemanticPublishedOutput, SemanticCheckedAccessPolicy, SemanticCheckedAccessSite, SemanticFact, SemanticLookup, SemanticQuery, SemanticQuerySession, SemanticRead, SemanticReads,
     SemanticReceipt, SemanticStorageFact, SemanticExecutionAddress, SemanticLexicalRoot, SEMANTIC_QUERY_CONTRACT,
 };
 pub use roots::{SemanticClosureSnapshot, SemanticInitializationSnapshot};
@@ -296,6 +296,7 @@ pub struct SemanticOperand {
 pub(super) struct SemanticOperandCache {
     rows: std::sync::OnceLock<BTreeMap<SemanticNode, Vec<SemanticOperand>>>,
     assignment_places: std::sync::OnceLock<std::collections::BTreeSet<usize>>,
+    qualified_array_fields: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
     authored_indexed_places: std::sync::OnceLock<BTreeMap<usize, Option<SemanticAuthoredIndexedPlace>>>,
     binding_allocator_sites: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
     match_scrutinees: std::sync::OnceLock<std::collections::BTreeSet<usize>>,
@@ -349,6 +350,25 @@ fn assignment_places(structure: &reference::OccurrenceStructure) -> &std::collec
              reference::OccurrenceNode::Place(place)) => Some(place.0),
             _ => None,
         }).collect()
+    })
+}
+
+fn qualified_array_fields(structure: &reference::OccurrenceStructure) -> &BTreeMap<usize, Option<(usize, usize, usize)>> {
+    use reference::{OccurrenceNode as N, OccurrenceParent as P};
+    use SemanticOperandRole as Role;
+    structure.semantic_operands.qualified_array_fields.get_or_init(|| {
+        let mut index = BTreeMap::new();
+        for ((parent, role), child) in &structure.edges {
+            if let (P::Expression(literal), Role::AggregateFieldAllocator(position), N::Expression(allocator)) =
+                (parent, role, child)
+            {
+                if let Some(N::Expression(value)) = structure.edges.get(&(*parent, Role::AggregateField(*position))) {
+                    index.entry(value.0).and_modify(|entry| *entry = None)
+                        .or_insert(Some((literal.0, *position, allocator.0)));
+                }
+            }
+        }
+        index
     })
 }
 
