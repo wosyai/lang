@@ -9,7 +9,7 @@ use super::ownership_effects::{self, EffectSummaries};
 use super::ownership_environment::{self, LexicalOwnerPlan};
 use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginFacts, LoweringError,
     ProjectedArgumentDemand, ProjectedReturnDemand, TransferTarget};
-use super::ownership_index::{IndexResolutions, LiteralIndexComparison};
+use super::ownership_index::{CapturedIndex, IndexResolutions};
 use super::ownership_origins::{Candidate, Loan, Origins, WitnessBirth};
 use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, ResourceIntent};
 use super::ownership_region_effects::{BorrowedDischargeBoundary, RegionEffectMemo};
@@ -1533,9 +1533,9 @@ pub(super) fn derive_from_roots(
     prepared: &PreparedScalarProject,
     roots: impl IntoIterator<Item = Context>,
     compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
-    compare_literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
+    exact_index: impl FnMut(&Context, CapturedIndex) -> Option<BigInt>,
 ) -> Result<OwnershipFromRoots<'_>, SelectionError> {
-    derive_from_roots_with_runtime_facts(prepared, roots, runtime_observer(compare_indexes, compare_literal, |_, _| EdgeEvidence::Unresolved))
+    derive_from_roots_with_runtime_facts(prepared, roots, runtime_observer(compare_indexes, exact_index, |_, _| EdgeEvidence::Unresolved))
 }
 
 pub(super) fn derive_from_roots_with_runtime_facts(
@@ -1612,7 +1612,7 @@ pub(super) struct RuntimeEdgeObservation {
 /// No method accepts, runs, or consumes a wosy check verdict.
 pub(super) trait RuntimeFacts {
     fn compare_indexes(&mut self, context: &Context, row: IndexComparison<SemanticFlowPoint>) -> IndexRelation;
-    fn compare_literal(&mut self, context: &Context, row: LiteralIndexComparison<'_>) -> IndexRelation;
+    fn exact_index(&mut self, _context: &Context, _row: CapturedIndex) -> Option<BigInt> { None }
 
     fn edge(&mut self, _context: &Context, _edge: SemanticFlowEdge) -> EdgeEvidence {
         EdgeEvidence::Unresolved
@@ -1645,8 +1645,7 @@ pub(super) trait RuntimeFacts {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum RuntimeEvidence {
     Indexes { query: IndexComparison<SemanticFlowPoint>, relation: IndexRelation },
-    Literal { at: SemanticFlowPoint, captured: (SemanticFlowPoint, SemanticNode),
-        value: BigInt, relation: IndexRelation },
+    CapturedIndex { query: CapturedIndex, value: Option<BigInt> },
     Edge { query: SemanticFlowEdge, relation: EdgeEvidence },
 }
 
@@ -1660,7 +1659,6 @@ pub(super) struct RuntimeObservation {
 struct RuntimeBodyReads {
     rows: Vec<RuntimeObservation>,
     pair: HashMap<IndexComparison<SemanticFlowPoint>, IndexRelation>,
-    literal: HashMap<(SemanticFlowPoint, (SemanticFlowPoint, SemanticNode), BigInt), IndexRelation>,
 }
 
 struct ObservedRuntime<R> {
@@ -1681,16 +1679,13 @@ impl<R: RuntimeFacts> RuntimeFacts for ObservedRuntime<R> {
         relation
     }
 
-    fn compare_literal(&mut self, context: &Context, query: LiteralIndexComparison<'_>) -> IndexRelation {
-        let reads = self.bodies.entry(context.clone()).or_default();
-        let key = (query.at, query.captured, query.literal.clone());
-        if let Some(&relation) = reads.literal.get(&key) { return relation; }
-        let relation = self.runtime.compare_literal(context, query);
-        let (at, captured, value) = key.clone();
-        reads.literal.insert(key, relation);
-        reads.rows.push(RuntimeObservation { result: RuntimeEvidence::Literal { at, captured, value, relation },
-            reads: self.runtime.take_prepared_reads().map(Arc::new) });
-        relation
+    fn exact_index(&mut self, context: &Context, query: CapturedIndex) -> Option<BigInt> {
+        let value = self.runtime.exact_index(context, query);
+        let reads = self.runtime.take_prepared_reads().map(Arc::new);
+        self.bodies.entry(context.clone()).or_default().rows.push(RuntimeObservation {
+            result: RuntimeEvidence::CapturedIndex { query, value: value.clone() }, reads,
+        });
+        value
     }
 
     fn observe_edges(&mut self, context: &Context, queries: &[SemanticFlowEdge])
@@ -1713,30 +1708,30 @@ impl<R: RuntimeFacts> RuntimeFacts for ObservedRuntime<R> {
 /// without importing its check engine or the backend into Ownership.
 pub(super) fn runtime_observer(
     indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
-    literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
+    exact_index: impl FnMut(&Context, CapturedIndex) -> Option<BigInt>,
     edge: impl FnMut(&Context, SemanticFlowEdge) -> EdgeEvidence,
 ) -> impl RuntimeFacts {
-    RuntimeObserver { indexes, literal, edge }
+    RuntimeObserver { indexes, exact_index, edge }
 }
 
 struct RuntimeObserver<I, L, E> {
     indexes: I,
-    literal: L,
+    exact_index: L,
     edge: E,
 }
 
 impl<I, L, E> RuntimeFacts for RuntimeObserver<I, L, E>
 where
     I: FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
-    L: FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
+    L: FnMut(&Context, CapturedIndex) -> Option<BigInt>,
     E: FnMut(&Context, SemanticFlowEdge) -> EdgeEvidence,
 {
     fn compare_indexes(&mut self, context: &Context, row: IndexComparison<SemanticFlowPoint>) -> IndexRelation {
         (self.indexes)(context, row)
     }
 
-    fn compare_literal(&mut self, context: &Context, row: LiteralIndexComparison<'_>) -> IndexRelation {
-        (self.literal)(context, row)
+    fn exact_index(&mut self, context: &Context, row: CapturedIndex) -> Option<BigInt> {
+        (self.exact_index)(context, row)
     }
 
     fn edge(&mut self, context: &Context, edge: SemanticFlowEdge) -> EdgeEvidence {
@@ -1752,16 +1747,16 @@ pub(super) fn derive(
     selected: impl IntoIterator<Item = Context>,
     compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
 ) -> OwnershipDerivation<'_> {
-    derive_with_index_literals(prepared, selected, compare_indexes, |_, _| IndexRelation::Unknown)
+    derive_with_exact_indices(prepared, selected, compare_indexes, |_, _| None)
 }
 
-pub(super) fn derive_with_index_literals(
+pub(super) fn derive_with_exact_indices(
     prepared: &PreparedScalarProject,
     selected: impl IntoIterator<Item = Context>,
     compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
-    compare_literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
+    exact_index: impl FnMut(&Context, CapturedIndex) -> Option<BigInt>,
 ) -> OwnershipDerivation<'_> {
-    derive_with_runtime_facts(prepared, selected, runtime_observer(compare_indexes, compare_literal, |_, _| EdgeEvidence::Unresolved))
+    derive_with_runtime_facts(prepared, selected, runtime_observer(compare_indexes, exact_index, |_, _| EdgeEvidence::Unresolved))
 }
 
 pub(super) fn derive_with_runtime_facts(
@@ -1821,7 +1816,7 @@ pub(super) fn derive_with_runtime_facts(
             if !excluded.is_empty() {
                 std::sync::Arc::make_mut(&mut local.graph.impossible).extend(excluded.iter().copied());
             }
-            if indexes.refine(local, |query| runtime.compare_literal(&context, query)) {
+            if indexes.refine(local, |query| runtime.exact_index(&context, query)) {
                 pending.insert(context.clone());
             }
             // A lexical construction is part of an already-selected

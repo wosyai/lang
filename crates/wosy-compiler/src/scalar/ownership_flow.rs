@@ -1634,7 +1634,7 @@ u8() inspect = fn {{
             let (prepared, root) = prepare(&declarations);
             let caller = Context::validated(&root, None).unwrap();
             let result = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown,
-                |_, _| IndexRelation::Unknown).expect("closed typed descriptors");
+                |_, _| None).expect("closed typed descriptors");
             let Some(BodyDerivation::Observed { environments, .. }) = result.analysis.bodies.get(&caller)
                 else { panic!("expected caller body"); };
             let [environment] = environments.as_slice() else { panic!("one captured local cell"); };
@@ -1718,9 +1718,6 @@ i32(i32)(i32) inspect = fn(amount) {
             fn compare_indexes(&mut self, _: &Context, _: IndexComparison<SemanticFlowPoint>) -> IndexRelation {
                 IndexRelation::Unknown
             }
-            fn compare_literal(&mut self, _: &Context, _: super::super::ownership_index::LiteralIndexComparison<'_>) -> IndexRelation {
-                IndexRelation::Unknown
-            }
             fn observe_edges(&mut self, _: &Context, edges: &[super::super::SemanticFlowEdge])
                 -> Vec<RuntimeEdgeObservation>
             {
@@ -1748,9 +1745,6 @@ i32(i32)(i32) inspect = fn(amount) {
         struct KnownAlways;
         impl RuntimeFacts for KnownAlways {
             fn compare_indexes(&mut self, _: &Context, _: IndexComparison<SemanticFlowPoint>) -> IndexRelation {
-                IndexRelation::Unknown
-            }
-            fn compare_literal(&mut self, _: &Context, _: super::super::ownership_index::LiteralIndexComparison<'_>) -> IndexRelation {
                 IndexRelation::Unknown
             }
             fn edge(&mut self, _: &Context, edge: super::super::SemanticFlowEdge) -> EdgeEvidence {
@@ -1791,7 +1785,7 @@ U(U) outer = fn(value) { inner(value) };
 "#);
         let context = Context::validated(&root, None).unwrap();
         let result = super::super::ownership_analysis::derive_from_roots(&prepared, [context.clone()],
-            |_, _| IndexRelation::Unknown, |_, _| IndexRelation::Unknown).expect("finite exact specialization closure");
+            |_, _| IndexRelation::Unknown, |_, _| None).expect("finite exact specialization closure");
         assert!(result.opaque_calls.is_empty());
         let names = result.analysis.bodies.keys().filter_map(|context| match &context.scope {
             SemanticExecutionAddress::Callable(id) => Some(id.function.name.as_str()),
@@ -1973,7 +1967,7 @@ u8() inspect = fn {
 "#);
         let caller = Context::validated(&root, None).unwrap();
         let result = super::super::ownership_analysis::derive_from_roots(&prepared, [caller.clone()],
-            |_, _| IndexRelation::Unknown, |_, _| IndexRelation::Unknown).expect("prepared direct call");
+            |_, _| IndexRelation::Unknown, |_, _| None).expect("prepared direct call");
         let super::super::ownership_analysis::BodyDerivation::Observed { local, .. } = &result.analysis.bodies[&caller]
             else { panic!("prepared caller"); };
         let moved = result.analysis.direct_owner_call(&caller, local.calls[0].invocation.selection, 0)

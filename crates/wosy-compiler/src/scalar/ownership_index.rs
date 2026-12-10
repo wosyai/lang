@@ -2,7 +2,7 @@
 //! replace a prepared expression with a made-up source occurrence.
 
 use super::ownership_flow::{LocalOriginFacts, TransferTarget};
-use super::ownership_prepare::{IndexRelation, PlaceStep, PreparedAccesses, PreparedPlace, ValueSource};
+use super::ownership_prepare::{PlaceStep, PreparedAccesses, PreparedPlace, ValueSource};
 use super::{SemanticConstant, SemanticFlowPoint, SemanticNode, SemanticOperandRole};
 use num_bigint::BigInt;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -13,17 +13,17 @@ pub(super) struct IndexResolutions {
     known: HashMap<(SemanticFlowPoint, SemanticNode), BigInt>,
 }
 
-pub(super) struct LiteralIndexComparison<'a> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CapturedIndex {
     pub(super) at: SemanticFlowPoint,
     pub(super) captured: (SemanticFlowPoint, SemanticNode),
-    pub(super) literal: &'a BigInt,
 }
 
 impl IndexResolutions {
     pub(super) fn refine(
         &mut self,
         local: &LocalOriginFacts,
-        mut query: impl FnMut(LiteralIndexComparison<'_>) -> IndexRelation,
+        mut query: impl FnMut(CapturedIndex) -> Option<BigInt>,
     ) -> bool {
         if local.dynamic_references.is_empty() && local.dynamic_writes.is_empty() {
             return false;
@@ -55,11 +55,10 @@ impl IndexResolutions {
                 {
                     continue;
                 }
-                let mut equal = literals.iter().filter(|literal|
-                    query(LiteralIndexComparison { at, captured: (captured, index), literal }) == IndexRelation::Same);
-                let Some(value) = equal.next() else { continue; };
-                if equal.next().is_none() {
-                    self.known.insert((at, index), value.clone());
+                if let Some(value) = query(CapturedIndex { at, captured: (captured, index) })
+                    .filter(|value| literals.contains(value))
+                {
+                    self.known.insert((at, index), value);
                     changed = true;
                 }
             }
