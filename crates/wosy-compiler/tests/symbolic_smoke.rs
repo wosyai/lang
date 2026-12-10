@@ -3865,3 +3865,57 @@ fn finite_float_arithmetic_preserves_exact_integer_images_and_strides() {
         if intervals.is_empty() && matches!(&strides[..], [exact] if exact.low == 1.into()
             && exact.high == 196606.into() && exact.step == 3.into())));
 }
+
+#[test]
+fn unwritten_checked_array_slots_have_a_nullable_value_without_a_referent() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "opaque-array-leaf.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64) stable = fn(index) {
+            *u8[2] slots;
+            if (index < 2) {
+                bool earlier = slots[index] == null;
+                earlier == (slots[index] == null)
+            } else { true }
+        };
+        bool() refined = fn() {
+            *u8[2] slots;
+            slots[0] = null;
+            slots[0] == null
+        };
+        *u8(bool) same_leaf = fn(choose) {
+            *u8[2] slots;
+            if (choose) { slots[0] } else { slots[0] }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed array root {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut eval = PreparedExecution::new(&prepared);
+    for name in ["stable", "refined"] {
+        let SemanticLookup::Found(checked) = eval.partition_symbolic_callable(&root(name))
+            else { panic!("typed array root is available"); };
+        assert!(checked.pending.is_empty(), "{name}: {:?}", checked.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(!checked.returns.is_empty() && checked.contract_failures.is_empty());
+        assert!(checked.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
+
+    let SemanticLookup::Found(leaf) = eval.partition_symbolic_callable(&root("same_leaf"))
+        else { panic!("exact original slot of the actual array"); };
+    assert!(leaf.pending.is_empty() && leaf.contract_failures.is_empty());
+    let [first, second] = leaf.returns.as_slice() else { panic!("two branches keep their slot identity"); };
+    let [a @ Value::OpaqueCheckedReference(_)] = first.outputs.as_slice() else { panic!("not a fabricated address"); };
+    let [b @ Value::OpaqueCheckedReference(_)] = second.outputs.as_slice() else { panic!("same kind of typed value"); };
+    assert!(first.path.same_observed_value(a, b));
+    let ty = match a { Value::OpaqueCheckedReference(reference) => reference.ty(), _ => unreachable!() };
+    let witness = eval.select_state(ty, &[(first.path.clone(), a.clone()), (second.path.clone(), b.clone())]).unwrap();
+    assert!(matches!(witness.value, wosy_compiler::symbolic::SelectedValue::Pointer { null: true, address: true }));
+}

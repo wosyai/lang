@@ -67,12 +67,18 @@ pub struct ActivationId(Arc<GeneratedSymbol>);
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct OperandObservationId(GeneratedSymbol);
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum InitialLeaf {
+    Primitive(SemanticPrimitive),
+    CheckedReference,
+}
+
 /// One fresh name space. Cloning a symbolic state does not clone this source.
 #[derive(Debug)]
 pub struct EvaluationIds {
     scope: EvaluationScope,
     sequence: EvaluationSequence,
-    initial_symbols: Arc<Mutex<BTreeMap<(ArrayInstance, Term, SemanticPrimitive), GeneratedSymbol>>>,
+    initial_symbols: Arc<Mutex<BTreeMap<(ArrayInstance, Term, InitialLeaf), GeneratedSymbol>>>,
 }
 
 #[derive(Debug)]
@@ -139,7 +145,15 @@ impl EvaluationIds {
     pub(super) fn initial_scalar_symbol(&mut self, array: &ArrayInstance, index: &Term,
         primitive: SemanticPrimitive) -> GeneratedSymbol
     {
-        let key = (array.clone(), index.clone(), primitive);
+        self.initial_leaf_symbol(array, index, InitialLeaf::Primitive(primitive))
+    }
+
+    pub(super) fn initial_checked_symbol(&mut self, array: &ArrayInstance, index: &Term) -> GeneratedSymbol {
+        self.initial_leaf_symbol(array, index, InitialLeaf::CheckedReference)
+    }
+
+    fn initial_leaf_symbol(&mut self, array: &ArrayInstance, index: &Term, domain: InitialLeaf) -> GeneratedSymbol {
+        let key = (array.clone(), index.clone(), domain);
         if let Some(symbol) = self.initial_symbols.lock().expect("live identity source").get(&key) {
             return symbol.clone();
         }

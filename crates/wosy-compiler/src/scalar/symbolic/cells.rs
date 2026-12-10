@@ -284,6 +284,9 @@ impl InitialCells {
                         SemanticType::Primitive(primitive) => vec![super::evaluate::bind_scalar(
                             *primitive, &path, || ids.initial_scalar_symbol(&instance, &index, *primitive),
                         )?],
+                        SemanticType::CheckedReference { .. } => vec![(path.clone(),
+                            Value::OpaqueCheckedReference(Arc::new(super::OpaqueCheckedReference::new(
+                                &element, ids.initial_checked_symbol(&instance, &index))?)))],
                         _ => complete(&element, &path, ids)?,
                     };
                     for (path, value) in values {

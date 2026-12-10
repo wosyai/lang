@@ -602,9 +602,13 @@ pub struct OpaqueCheckedReference {
 }
 
 impl OpaqueCheckedReference {
+    pub(super) fn new(ty: &SemanticType, origin: GeneratedSymbol) -> Option<Self> {
+        matches!(ty, SemanticType::CheckedReference { .. }).then(|| Self { ty: ty.clone(), origin })
+    }
+
     pub fn ty(&self) -> &SemanticType { &self.ty }
 
-    /// Presence is a fresh Boolean of this supplied value. The positive
+    /// Presence is a fresh Boolean of this typed value. The positive
     /// branch is not an address, allocation epoch, or validity receipt.
     pub(super) fn presence(&self) -> Condition { Condition::Generated(self.origin.clone()) }
     pub(super) fn origin(&self) -> &GeneratedSymbol { &self.origin }
@@ -1664,10 +1668,11 @@ impl PreparedExecution<'_> {
                 Some(vec![(path.clone(), Value::OpaqueCallable(OpaqueCallable {
                     signature: Arc::new(ty.clone()), origin: ids.next(),
                 }))]),
-            SemanticType::CheckedReference { .. } if matches!(domain, ValueDomain::Supplied) =>
-                Some(vec![(path.clone(), Value::OpaqueCheckedReference(Arc::new(OpaqueCheckedReference {
-                    ty: ty.clone(), origin: ids.next(),
-                })))]),
+            // An unwritten ordinary array leaf has its value domain,
+            // not a fabricated referent, address or loan.
+            SemanticType::CheckedReference { .. } =>
+                Some(vec![(path.clone(), Value::OpaqueCheckedReference(Arc::new(
+                    OpaqueCheckedReference::new(ty, ids.next())?)))]),
             _ => Some(vec![fresh_typed(ty, path, ids)?]),
         }
     }
