@@ -3,6 +3,7 @@
 //! the backing, and an opaque target is never treated as transparent.
 
 use super::ownership_closures::DescriptorDemand;
+use super::ownership_descriptor_summary::{DescriptorPort, Provider};
 use super::ownership_flow::{BodyObservations, IncomingLoan, IncomingSource, LocalOriginFacts, ReferentIntent};
 use super::ownership_origins::Loan;
 use super::ownership_specialization::Context;
@@ -106,11 +107,16 @@ fn incoming(port: &IncomingLoan) -> EffectSource {
 
 type Bodies<'a> = BTreeMap<Context, (&'a LocalOriginFacts, &'a BodyObservations)>;
 
-pub(super) fn summarize(bodies: &Bodies<'_>, invoked: &SummaryReturns) -> EffectSummaries {
+pub(super) fn summarize(
+    bodies: &Bodies<'_>,
+    invoked: &SummaryReturns,
+    providers: &BTreeMap<DescriptorPort, BTreeSet<Provider>>,
+) -> EffectSummaries {
     let mut summaries = EffectSummaries { bodies: BTreeMap::new(), opaque_calls: BTreeSet::new(), applied: BTreeMap::new() };
     let mut pending = VecDeque::new();
     let mut source_cache = BTreeMap::new();
     let mut reverse = BTreeMap::<Context, BTreeSet<(Context, usize)>>::new();
+    let mut foreign_environments = BTreeSet::new();
     for (body, (facts, observed)) in bodies {
         let effects = summaries.bodies.entry(body.clone()).or_default();
         for demand in &observed.referent_uses {
@@ -131,7 +137,20 @@ pub(super) fn summarize(bodies: &Bodies<'_>, invoked: &SummaryReturns) -> Effect
             }
             let descriptor = observed.descriptors.iter().find(|row| matches!(row.demand,
                 DescriptorDemand::Invocation { index: selected } if selected == index));
-            let (targets, open) = invocation_targets(facts, body, index, descriptor);
+            let (mut targets, open) = invocation_targets(facts, body, index, descriptor);
+            for provider in providers.get(&DescriptorPort::Invocation { caller: body.clone(), index })
+                .into_iter().flatten()
+            {
+                let Some(selected) = provider.selected_body(bodies) else { continue; };
+                if matches!(provider, Provider::Lexical { body: creator, .. } if creator != body) {
+                    foreign_environments.insert((body.clone(), index, selected.clone()));
+                }
+                if !targets.contains(&selected) {
+                    targets.push(selected);
+                }
+            }
+            // Code identity can refine possible effects without proving
+            // that no opaque dispatch or unknown captured value remains.
             if open || targets.iter().any(|target| !bodies.contains_key(target)) {
                 summaries.opaque_calls.insert((body.clone(), index));
             }
@@ -169,14 +188,19 @@ pub(super) fn summarize(bodies: &Bodies<'_>, invoked: &SummaryReturns) -> Effect
             if actuals.as_ref().is_some_and(Vec::is_empty) {
                 actuals = None;
             }
+            let capture_open = matches!(effect.referent, EffectSource::Captured(_))
+                && foreign_environments.contains(&(caller.clone(), *invocation, callee.clone()));
             let applied = summaries.applied.entry((caller.clone(), *invocation)).or_default();
             match &actuals {
                 Some(loans) => applied.extend(loans.iter().map(|&grant| AppliedEffect { mode: effect.mode, grant: Some(grant) })),
                 None => { applied.insert(AppliedEffect { mode: effect.mode, grant: None }); }
             }
+            if capture_open {
+                applied.insert(AppliedEffect { mode: effect.mode, grant: None });
+            }
             let effects = actuals.iter().flatten().flat_map(|&loan| source_cache.entry((caller.clone(), loan))
                 .or_insert_with(|| sources(facts, observed, invoked, loan)).clone())
-                .chain(actuals.is_none().then_some(EffectSource::Open));
+                .chain((actuals.is_none() || capture_open).then_some(EffectSource::Open));
             for referent in effects {
                 let row = Effect { referent, mode: effect.mode };
                 if summaries.bodies.entry(caller.clone()).or_default().insert(row.clone()) {

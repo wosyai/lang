@@ -23,7 +23,7 @@ pub(super) enum Provider {
 }
 
 impl Provider {
-    fn selected_body(&self, bodies: &Bodies<'_>) -> Option<Context> {
+    pub(super) fn selected_body(&self, bodies: &Bodies<'_>) -> Option<Context> {
         match self {
             Self::Declaration(body) => Some(body.clone()),
             Self::Formal { .. } => None,
