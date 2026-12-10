@@ -362,6 +362,13 @@ impl IntegerSpace {
         }
     }
 
+    pub(super) fn difference_floor(&self, difference: &Difference) -> Option<BigInt> {
+        let Difference { left, right } = difference;
+        let offset = &left.offset - &right.offset;
+        if left.variable == right.variable { return Some(offset); }
+        self.shortest(&left.variable, &right.variable).map(|edge| offset - edge)
+    }
+
     pub fn difference_bounds(&self, difference: &Difference) -> IntegerBounds {
         let Difference { left, right } = difference;
         let offset = &left.offset - &right.offset;

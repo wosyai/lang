@@ -414,14 +414,26 @@ impl DivisorRemainder {
         let divisor = self.quotient.denominator.bounds(path);
         let (input_low, bound, divisor_high) = (magnitude.low?, divisor.low?, divisor.high?);
         if input_low < BigInt::ZERO || bound <= BigInt::ZERO { return None; }
-        let mut smallest = input_low / divisor_high;
+        let mut smallest = &input_low / &divisor_high;
         if smallest == BigInt::ZERO {
             let nonzero = self.quotient.compare_constant(path, &BigInt::ZERO, Relation::Ne);
             if nonzero.is_some_and(|condition| path.fact(&condition) == ConditionFact::AlwaysTrue) {
                 smallest = 1_u8.into();
             }
         }
-        let lower = smallest * bound;
+        // The remainder is an integer in [0, |d|-1]; consequently
+        // |q*d| is also at least |n|-|d|+1. Keep the correlation when
+        // both limbs are exact affine observations of live DBM terms.
+        let negative_divisor_high = -divisor_high;
+        let mut lower = (smallest * bound).max(&input_low + &negative_divisor_high + 1_u8);
+        if let Numerator::Affine(numerator) = &self.quotient.numerator {
+            let negative_divisor = self.quotient.denominator.negated();
+            if let Some(minimum) = super::scaled_integer::crossed_floor(
+                path, numerator, &negative_divisor, &input_low, &negative_divisor_high,
+            ) {
+                lower = lower.max(minimum + 1_u8);
+            }
+        }
         let upper = magnitude.high?;
         Some(if self.numerator_negative { IntegerBounds { low: Some(-upper), high: Some(-lower) } }
             else { IntegerBounds { low: Some(lower), high: Some(upper) } })

@@ -48,6 +48,35 @@ impl ScaledInteger {
     }
 }
 
+/// Refine a sum's already-known independent lower bound by crossing the
+/// endpoints of two scaled differences. The decompositions denote the same
+/// quantity. Move the smaller weight once, without enumerating its values
+/// or searching for endpoint bounds that are already known.
+pub(super) fn crossed_floor(
+    path: &PathCondition, left: &ScaledInteger, right: &ScaledInteger,
+    left_floor: &BigInt, right_floor: &BigInt,
+) -> Option<BigInt> {
+    let positive = |value: &ScaledInteger| {
+        if value.scale < BigInt::ZERO { (value.term.negate(), -&value.scale) }
+        else { (value.term.clone(), value.scale.clone()) }
+    };
+    let (lhs, a) = positive(left);
+    let (rhs, b) = positive(right);
+    let moved = (&a).min(&b);
+    if moved == &BigInt::ZERO { return None; }
+    let a_remainder = &a - moved;
+    let b_remainder = &b - moved;
+    let crossed_left = Difference::new(lhs.left.clone(), rhs.right.clone());
+    let crossed_right = Difference::new(rhs.left.clone(), lhs.right.clone());
+    let cut = path.integers().difference_floor(&crossed_left)?
+        + path.integers().difference_floor(&crossed_right)?;
+    let lhs_unmoved = if a_remainder == BigInt::ZERO { BigInt::ZERO }
+        else { ((left_floor - &left.bias) / &a) * a_remainder };
+    let rhs_unmoved = if b_remainder == BigInt::ZERO { BigInt::ZERO }
+        else { ((right_floor - &right.bias) / &b) * b_remainder };
+    Some(cut * moved + lhs_unmoved + rhs_unmoved + &left.bias + &right.bias)
+}
+
 /// Turn an exact strided coordinate into a true constraint on the operand;
 /// equality with a point outside its residue class is provably impossible.
 pub(super) fn compare_scaled(term: Difference, step: BigInt, bias: BigInt, relation: Relation) -> Condition {
