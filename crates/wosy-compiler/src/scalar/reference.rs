@@ -10949,8 +10949,15 @@ pub(super) fn analyze_project_references_with_call_points(
     call_sites: &ProjectCallSiteResults,
     capture_call_points: bool,
 ) -> ProjectReferenceResults {
+    analyze_project_references_for_transport(modules, call_sites, capture_call_points, &HashSet::new())
+}
+
+pub(super) fn analyze_project_references_for_transport(
+    modules: &[ScalarModule], call_sites: &ProjectCallSiteResults, capture_call_points: bool,
+    transported: &HashSet<(SourceIdentity, ByteSpan, usize)>,
+) -> ProjectReferenceResults {
     let (mut updates, mut errors, inventory, mut startup_lexical) =
-        derive_and_converge_project_references(modules, call_sites, capture_call_points);
+        derive_and_converge_project_references(modules, call_sites, capture_call_points, transported);
     if errors.is_empty() && !modules.is_empty() {
         let (structs, enums) =
             inventory.expect("successful module call lookup built aggregate inventory");
@@ -10992,6 +10999,7 @@ fn derive_and_converge_project_references(
     modules: &[ScalarModule],
     call_sites: &ProjectCallSiteResults,
     capture_call_points: bool,
+    transported: &HashSet<(SourceIdentity, ByteSpan, usize)>,
 ) -> (
     Vec<(usize, Vec<(usize, FunctionReferenceResult)>)>,
     Vec<ReferenceAnalysisError>,
@@ -11017,8 +11025,8 @@ fn derive_and_converge_project_references(
                 results,
             })
             .collect::<Vec<_>>();
-        errors.extend(resolve_reference_output_contracts(
-            &mut views, &startup.values().map(Vec::as_slice).collect::<Vec<_>>(),
+        errors.extend(resolve_reference_output_contracts_for_transport(
+            &mut views, &startup.values().map(Vec::as_slice).collect::<Vec<_>>(), transported,
         ));
     }
     (updates, errors, inventory, startup)
@@ -11078,6 +11086,7 @@ struct ModuleReferenceView<'a> {
 enum ReferenceCallableBody {
     Declaration,
     Overload(usize),
+    Lexical,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -11126,7 +11135,13 @@ impl<'a> ReferenceOutputContracts<'a> {
             ConcreteCallSelection::Declaration => ReferenceCallableBody::Declaration,
             ConcreteCallSelection::Overload(arm) => ReferenceCallableBody::Overload(arm.arm_index),
         };
-        let found = self.by_source.get(source)?.get(&(declaration_span, body, output))?;
+        self.find_body(source, declaration_span, body, output)
+    }
+
+    fn find_body(
+        &self, source: &SourceIdentity, span: ByteSpan, body: ReferenceCallableBody, output: usize,
+    ) -> Option<(&ReferenceOutputContract<'a>, bool)> {
+        let found = self.by_source.get(source)?.get(&(span, body, output))?;
         Some((&self.rows[found.first], found.unique))
     }
 }
@@ -11142,13 +11157,13 @@ fn indirect_output_origins(
 ) -> Option<Vec<ReferenceOrigin>> {
     let mut facts = Vec::new();
     for provider in providers.known()? {
-        let callable_provenance::CallableProvider::Declared { declaration, selection } = provider else {
-            // The closure's own finalized capture contract is required
-            // before its lexically inherited origins can cross the call.
-            return None;
+        let matched = match provider {
+            callable_provenance::CallableProvider::Declared { declaration, selection } =>
+                contracts.find(&declaration.source, declaration.range, selection, output),
+            callable_provenance::CallableProvider::Lexical(body) =>
+                contracts.find_body(&body.source, body.range, ReferenceCallableBody::Lexical, output),
         };
-        let (contract, true) = contracts.find(&declaration.source, declaration.range, selection, output)?
-        else { return None };
+        let (contract, true) = matched? else { return None; };
         if contract.origins.is_empty() {
             return None;
         }
@@ -11993,13 +12008,83 @@ fn resolve_region_obligations(
     errors
 }
 
+/// A local descriptor may publish storage genuinely owned by its own
+/// checked lexical body. This does not export inherited captures as fresh
+/// storage. Every checked output path must supply real origins; nothing
+/// is inferred from its type, closure name or an absent contract.
+fn collect_lexical_owned_output_contracts<'a>(
+    source: &'a SourceIdentity, roots: &[PreparedLexicalFlow], contracts: &mut Vec<ReferenceOutputContract<'a>>,
+    transported: &HashSet<(SourceIdentity, ByteSpan, usize)>,
+) {
+    let mut work = roots.iter().rev().collect::<Vec<_>>();
+    while let Some(body) = work.pop() {
+        work.extend(body.children.iter().rev());
+        let mut lanes = BTreeMap::<usize, Option<Vec<ReferenceOrigin>>>::new();
+        for point in &body.cfg.points {
+            let CfgPointKind::ReturnOutput { output, checked: true, .. } = point.kind else { continue; };
+            if !transported.contains(&(source.clone(), body.span, output)) { continue; }
+            let lane = lanes.entry(output).or_insert_with(|| Some(Vec::new()));
+            let Some(selected) = lane.as_mut() else { continue; };
+            let valid = point.possible_origins.as_ref().filter(|rows| !rows.is_empty()).is_some_and(|origins| {
+                origins.iter().all(|origin| match body.cfg.facts.get(origin.0) {
+                    Some(ReferenceOrigin::Fresh { allocation, loan }) =>
+                        allocation.source == *source && allocation.function_span == body.span
+                        && loan.origin_place.binding.source == *source
+                        && loan.origin_place.binding.function_span == body.span
+                        && loan.origin_place.binding.kind == ReferenceBindingKind::Declared,
+                    Some(ReferenceOrigin::Null { .. }) => true,
+                    _ => false,
+                }) && {
+                    for &origin in origins {
+                        let origin = &body.cfg.facts[origin.0];
+                        if !selected.contains(origin) { selected.push(origin.clone()); }
+                    }
+                    true
+                }
+            });
+            if !valid { *lane = None; }
+        }
+        contracts.extend(lanes.into_iter().filter_map(|(output, origins)| {
+            let origins = origins?;
+            if !origins.iter().any(|origin| matches!(origin, ReferenceOrigin::Fresh { .. })) { return None; }
+            Some(ReferenceOutputContract {
+                source, declaration_span: body.span, body: ReferenceCallableBody::Lexical,
+                output, origins, independent_static: false,
+            })
+        }));
+    }
+}
+
+fn collect_function_lexical_owned_outputs<'a>(
+    source: &'a SourceIdentity, result: &FunctionReferenceResult, contracts: &mut Vec<ReferenceOutputContract<'a>>,
+    transported: &HashSet<(SourceIdentity, ByteSpan, usize)>,
+) {
+    collect_lexical_owned_output_contracts(source, &result.lexical, contracts, transported);
+    for arm in &result.arms { collect_function_lexical_owned_outputs(source, arm, contracts, transported); }
+}
+
 fn resolve_reference_output_contracts(
     modules: &mut [ModuleReferenceView<'_>], startup: &[&[PreparedLexicalFlow]],
 ) -> Vec<ReferenceAnalysisError> {
+    resolve_reference_output_contracts_for_transport(modules, startup, &HashSet::new())
+}
+
+fn resolve_reference_output_contracts_for_transport(
+    modules: &mut [ModuleReferenceView<'_>], startup: &[&[PreparedLexicalFlow]],
+    transported: &HashSet<(SourceIdentity, ByteSpan, usize)>,
+) -> Vec<ReferenceAnalysisError> {
     #[cfg(test)]
     stage_observations::record_output_contracts();
+    let mut lexical = Vec::new();
+    if !transported.is_empty() {
+        for module in modules.iter() {
+            for (_, result) in module.results.iter() {
+                collect_function_lexical_owned_outputs(module.source, result, &mut lexical, transported);
+            }
+        }
+    }
     let mut previous = ReferenceOutputContracts::default();
-    let mut contracts = ReferenceOutputContracts::default();
+    let mut contracts = ReferenceOutputContracts::new(lexical.clone());
     let mut replays = Vec::new();
     let module_retirements = ModuleRetirementEffects::collect(modules, startup);
     loop {
@@ -12014,7 +12099,7 @@ fn resolve_reference_output_contracts(
             }
         }
         drop(inputs);
-        let mut next = Vec::new();
+        let mut next = lexical.clone();
         for module in modules.iter_mut() {
             for (index, result) in module.results.iter_mut() {
                 let ScalarItem::Function(function) = &module.items[*index] else {

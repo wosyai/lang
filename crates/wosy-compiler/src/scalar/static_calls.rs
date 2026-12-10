@@ -528,6 +528,7 @@ pub struct ScalarBuildValidation<'a> {
     prepared: &'a PreparedScalarProject,
     results: reference::ProjectReferenceResults,
     diagnostics: Vec<Diagnostic>,
+    owner_transport_only: bool,
 }
 
 impl<'a> ScalarBuildValidation<'a> {
@@ -543,6 +544,8 @@ impl<'a> ScalarBuildValidation<'a> {
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
+
+    pub(crate) fn owner_transport_only(&self) -> bool { self.owner_transport_only }
 
     pub(crate) fn checked_self_tail_forwarding(
         &self,
@@ -646,10 +649,15 @@ impl<'a> ScalarBuildValidation<'a> {
 }
 
 pub fn analyze_scalar_build(prepared: &PreparedScalarProject) -> ScalarBuildValidation<'_> {
-    let results = reference::analyze_project_references_with_call_points(
-        &prepared.project.modules,
-        &prepared.calls,
-        true,
+    analyze_scalar_build_for_owner_transport(prepared, &std::collections::HashSet::new())
+}
+
+pub(crate) fn analyze_scalar_build_for_owner_transport<'p>(
+    prepared: &'p PreparedScalarProject,
+    transported: &std::collections::HashSet<(SourceIdentity, ByteSpan, usize)>,
+) -> ScalarBuildValidation<'p> {
+    let results = reference::analyze_project_references_for_transport(
+        &prepared.project.modules, &prepared.calls, true, transported,
     );
     let diagnostics = results
         .errors()
@@ -660,6 +668,7 @@ pub fn analyze_scalar_build(prepared: &PreparedScalarProject) -> ScalarBuildVali
         prepared,
         results,
         diagnostics,
+        owner_transport_only: !transported.is_empty(),
     }
 }
 

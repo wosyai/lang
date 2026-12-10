@@ -107,7 +107,7 @@ impl FootprintResolver<'_> {
                 }
             }
             ScalarType::Named { .. } | ScalarType::Qualified { .. } | ScalarType::Error =>
-                return Err("owned capture requires a resolved storage type".into()),
+                return Err(format!("owned capture requires a resolved storage type: {ty:?}")),
             _ => Shape::None,
         })
     }

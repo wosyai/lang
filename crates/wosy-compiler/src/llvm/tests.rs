@@ -125,9 +125,9 @@ if (inspect() != 7) { core.system_panic(); };
         let policies = super::test_stdlib_policies();
         let policies = super::ResolvedStdlibPolicies { checked_access: Some(policies.0), integer_modes: Some(policies.1) };
         let other = prepare_initializer_test(source, target);
-        assert!(super::emit_prepared_owner_transport(&analyze_scalar_build(&other), &transport, policies, None).is_err(),
+        assert!(super::emit_prepared_owner_transport(&other, &transport, policies, None).is_err(),
             "even equal text does not authorize a receipt from another live snapshot");
-        let ir = super::emit_prepared_owner_transport(&validation, &transport, policies, None)
+        let ir = super::emit_prepared_owner_transport(&prepared, &transport, policies, None)
             .unwrap_or_else(|failure| panic!("{target:?}: {failure}")).into_text();
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
         assert!(!ir.contains("store i1 false, ptr %returned_owned_slot"),
@@ -470,7 +470,7 @@ if (inspect() != 7 || retired != 1) { core.system_panic(); };
         let validation = analyze_scalar_build(&prepared);
         assert!(validation.diagnostics().is_empty(), "{target:?}: {:?}", validation.diagnostics());
         let (checked_access, integer_modes) = super::test_stdlib_policies();
-        let ir = super::emit_prepared_owner_transport(&validation, &transport,
+        let ir = super::emit_prepared_owner_transport(&prepared, &transport,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
             None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
         assert!(!ir.contains("object_still_owned"), "{target:?}: {ir}");
@@ -517,11 +517,145 @@ if (inspect() != 7 || retired != 1) { core.system_panic(); };
         let validation = analyze_scalar_build(&prepared);
         assert!(validation.diagnostics().is_empty(), "{target:?}: {:?}", validation.diagnostics());
         let (checked_access, integer_modes) = super::test_stdlib_policies();
-        let ir = super::emit_prepared_owner_transport(&validation, &transport,
+        let ir = super::emit_prepared_owner_transport(&prepared, &transport,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
             None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
         assert!(!ir.contains("object_still_owned"), "{target:?}: {ir}");
         run_linked_ownership_fixture("named-retirement-keeps-original-allocator", target, &ir);
+    }
+}
+
+#[test]
+fn prepared_projected_named_fallible_scope_reuses_the_actual_materialization_receipt() {
+    let source = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Packet { u8 value; }
+u8 retired = 0;
+unit(bool) inspect = fn(enabled) {
+    Heap heap = {
+        .alloc = fn(size, align) {
+            if (enabled) { unsafe { core.alloc(size, align, core.global_region()) } } else { null }
+        };
+        .free = fn(address) {
+            retired = core.add_wrapping<u8>(retired, 1);
+            unsafe { core.free(address, core.global_region()); };
+        };
+    };
+    $heap Packet packet =? { .value = 7; };
+    &packet;
+};
+inspect(true);
+if (retired != 1) { core.system_panic(); };
+inspect(false);
+if (retired != 1) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let row = transport.named_scope_retirements().find(|(scope, _, _)|
+            matches!(scope, crate::SemanticExecutionAddress::Callable(template) if template.function.name == "inspect"))
+            .map(|(_, _, row)| row).expect("named fallible retirement");
+        assert!(matches!(row.guard, crate::scalar::NamedRetirementGuard::ExistingMaterialized { birth }
+            if matches!(birth.guard, crate::SemanticFlowGuard::Materialized { success: true })));
+        let validation = analyze_scalar_build(&prepared);
+        assert!(validation.diagnostics().is_empty(), "{target:?}: {:?}", validation.diagnostics());
+        let (checked_access, integer_modes) = super::test_stdlib_policies();
+        let ir = super::emit_prepared_owner_transport(&prepared, &transport,
+            super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
+        assert!(ir.contains("object_still_owned"), "{target:?}: {ir}");
+        run_linked_ownership_fixture("fallible-named-scope-retirement", target, &ir);
+    }
+}
+
+#[test]
+fn prepared_projected_named_fallible_scope_keeps_success_without_a_capture_requirement() {
+    let source = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Packet { u8 value; }
+u8 retired = 0;
+bool enabled = true;
+unit() inspect = fn {
+    Heap heap = {
+        .alloc = fn(size, align) {
+            if (enabled) { unsafe { core.alloc(size, align, core.global_region()) } } else { null }
+        };
+        .free = fn(address) {
+            retired = core.add_wrapping<u8>(retired, 1);
+            unsafe { core.free(address, core.global_region()); };
+        };
+    };
+    $heap Packet packet =? { .value = 7; };
+    &packet;
+};
+inspect();
+if (retired != 1) { core.system_panic(); };
+enabled = false;
+inspect();
+if (retired != 1) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let row = transport.named_scope_retirements().find(|(scope, _, _)|
+            matches!(scope, crate::SemanticExecutionAddress::Callable(template) if template.function.name == "inspect"))
+            .map(|(_, _, row)| row).expect("named fallible retirement");
+        assert!(matches!(row.guard, crate::scalar::NamedRetirementGuard::ExistingMaterialized { birth }
+            if matches!(birth.guard, crate::SemanticFlowGuard::Materialized { success: true })));
+        let validation = analyze_scalar_build(&prepared);
+        assert!(validation.diagnostics().is_empty(), "{target:?}: {:?}", validation.diagnostics());
+        let (checked_access, integer_modes) = super::test_stdlib_policies();
+        let ir = super::emit_prepared_owner_transport(&prepared, &transport,
+            super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
+        assert!(ir.contains("object_still_owned"), "{target:?}: {ir}");
+        run_linked_ownership_fixture("fallible-named-scope-global-switch", target, &ir);
+    }
+}
+
+#[test]
+fn prepared_projected_lexical_descriptor_carries_the_original_allocated_field() {
+    let source = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Packet { u8[] body; u8[] sibling; }
+u8() inspect = fn {
+    *u8() make = fn {
+        Heap heap = {
+            .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+            .free = fn(address) { unsafe { core.free(address, core.global_region()); } };
+        };
+        Packet packet = { $heap .body = [7, 9]; .sibling = [1, 2]; };
+        &packet.body[0]
+    };
+    *u8 item = make();
+    if (item != null) { *item } else { 0 }
+};
+if (inspect() != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let [row] = rows.as_slice() else { panic!("{target:?}: one exact allocated lexical producer"); };
+        assert!(matches!(row.scope, crate::SemanticExecutionAddress::Closure { .. }));
+        assert_eq!(row.layout.projected_fields.len(), 1, "{target:?}");
+        let (checked_access, integer_modes) = super::test_stdlib_policies();
+        let ordinary = analyze_scalar_build(&prepared);
+        assert!(ordinary.diagnostics().iter().any(|row|
+            row.code == "B0003" && row.message == "missing checked-reference origin"),
+            "ordinary validation cannot assume the nonstandard transport: {target:?}");
+        let ir = super::emit_prepared_owner_transport(&prepared, &transport,
+            super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
+        assert!(ir.contains("exported_field_descriptor"), "{target:?}: {ir}");
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        run_linked_ownership_fixture("allocated-field-lexical-provider", target, &ir);
     }
 }
 
@@ -734,7 +868,7 @@ if (inspect() != 7) { core.system_panic(); };
                 && instance.is_none() && backing == crate::scalar::PreparedLocalBacking::ValueOnly), "{target:?}");
         let build = analyze_scalar_build(&prepared);
         let (checked_access, integer_modes) = super::test_stdlib_policies();
-        let ir = super::emit_prepared_owner_transport(&build, &plan,
+        let ir = super::emit_prepared_owner_transport(&prepared, &plan,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
             None).unwrap_or_else(|failure| panic!("{target:?}: {failure}")).into_text();
         assert!(!ir.contains("allocation_instance = call"), "{target:?}: {ir}");
@@ -767,7 +901,7 @@ if (inspect() != 7) { core.system_panic(); };
                 && instance.is_none() && backing == crate::scalar::PreparedLocalBacking::FrameSlot), "{target:?}");
         let build = analyze_scalar_build(&prepared);
         let (checked_access, integer_modes) = super::test_stdlib_policies();
-        let ir = super::emit_prepared_owner_transport(&build, &plan,
+        let ir = super::emit_prepared_owner_transport(&prepared, &plan,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
             None).unwrap_or_else(|failure| panic!("{target:?}: {failure}")).into_text();
         assert!(!ir.contains("allocation_instance = call"), "{target:?}: {ir}");
@@ -831,7 +965,7 @@ u32() inspect = fn {
     let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared).unwrap();
     let build = analyze_scalar_build(&prepared);
     let policies = super::test_stdlib_policies();
-    let artifact = super::emit_prepared_owner_transport(&build, &transport,
+    let artifact = super::emit_prepared_owner_transport(&prepared, &transport,
         super::ResolvedStdlibPolicies { checked_access: Some(policies.0), integer_modes: Some(policies.1) },
         Some((source, &requested))).unwrap();
     let ir = artifact.into_text();
