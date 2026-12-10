@@ -326,10 +326,16 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
                 strides.insert(IntegerProgression { low: bounds.low?, high: bounds.high?, step: step.clone() });
             }
         } else if let Value::RoundedIntegerFloat(image) = value {
-            if image.order() != order || image.lattice() != order { return None; }
-            let (ranked, integral) = project_dense_rounded_image(order, image, path)?;
-            intervals.extend(ranked);
+            if image.order() != order { return None; }
+            let (ranked, integral) = project_dense_rounded_image(image, path)?;
             strides.extend(integral);
+            if image.lattice() == order {
+                intervals.extend(ranked);
+            } else {
+                // Widening F32 to F64 does not fill in its extra ranks.
+                // Preserve the original exponent-band strides instead.
+                for interval in ranked { strides.extend(widened_integer_bands(&interval)?); }
+            }
         } else {
             let (actual, rank) = FiniteOrder::rank_expression(value)?;
             if actual != order { return None; }
@@ -346,8 +352,9 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
 /// part is a numeric progression; outside it, each IEEE value is
 /// itself an integer and all intermediate float ranks are attained.
 fn project_dense_rounded_image(
-    order: FiniteOrder, image: &super::RoundedIntegerFloat, path: &PathCondition,
+    image: &super::RoundedIntegerFloat, path: &PathCondition,
 ) -> Option<(Vec<IntegerInterval>, Option<IntegerProgression>)> {
+    let order = image.lattice();
     let integer = image.integer();
     let dense = match integer {
         Value::Integer(_) | Value::IntegerDifference(_) => true,
@@ -364,8 +371,8 @@ fn project_dense_rounded_image(
     let mut ranked = Vec::new();
     let mut append_ranked = |lo: BigInt, hi: BigInt| {
         if lo > hi { return Some(()); }
-        let (_, low) = FiniteOrder::observe(&image.at(&lo)?)?;
-        let (_, high) = FiniteOrder::observe(&image.at(&hi)?)?;
+        let (_, low) = FiniteOrder::observe(&image.at_lattice(&lo)?)?;
+        let (_, high) = FiniteOrder::observe(&image.at_lattice(&hi)?)?;
         ranked.push(IntegerInterval { low: low.exact_constant()?.clone(), high: high.exact_constant()?.clone() });
         Some(())
     };
@@ -379,6 +386,30 @@ fn project_dense_rounded_image(
     let maximum = high.min(central_max);
     let integral = (minimum <= maximum).then_some(IntegerProgression { low: minimum, high: maximum, step: BigInt::from(1) });
     Some((ranked, integral))
+}
+
+/// Each F32 exponent band has a fixed dyadic step. These ranks are
+/// already beyond the integer-exact central band (including its tie).
+fn widened_integer_bands(interval: &IntegerInterval) -> Option<Vec<IntegerProgression>> {
+    let mut start = u32::try_from(&interval.low).ok()?;
+    let high = u32::try_from(&interval.high).ok()?;
+    let decode = |rank: u32| match FiniteOrder::F32.value_at(u64::from(rank))? {
+        Value::Float32(bits) => Some(bits), _ => None,
+    };
+    let mut bands = Vec::new();
+    while start <= high {
+        let first = decode(start)?;
+        let same_exponent_end = if first & 0x8000_0000 == 0 { (first | 0x007f_ffff) ^ 0x8000_0000 }
+            else { !(first & 0xff80_0000) };
+        let end = high.min(same_exponent_end);
+        let last = decode(end)?;
+        let integer = |bits| super::machine_scalar::trunc_integer(f64::from(f32::from_bits(bits)));
+        let exponent = ((first >> 23) & 0xff).checked_sub(150)?;
+        bands.push(IntegerProgression { low: integer(first), high: integer(last), step: BigInt::from(1) << exponent });
+        if end == high { break; }
+        start = end + 1;
+    }
+    Some(bands)
 }
 
 fn exact_float_cells<T: Ord>(

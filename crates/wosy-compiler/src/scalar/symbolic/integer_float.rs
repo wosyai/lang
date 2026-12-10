@@ -103,18 +103,20 @@ impl RoundedIntegerFloat {
         image.finite_on(path).then_some(image)
     }
 
-    pub(super) fn at(&self, integer: &BigInt) -> Option<Value> {
-        let rounded = match self.rounding {
-            IntegerRounding::F32 => float_from_integer(FiniteOrder::F32, integer)?,
-            IntegerRounding::F64 => float_from_integer(FiniteOrder::F64, integer)?,
+    pub(super) fn at_lattice(&self, integer: &BigInt) -> Option<Value> {
+        match self.rounding {
+            IntegerRounding::F32 => float_from_integer(FiniteOrder::F32, integer),
+            IntegerRounding::F64 => float_from_integer(FiniteOrder::F64, integer),
             IntegerRounding::F64ThenF32 => {
                 let Value::Float64(bits) = float_from_integer(FiniteOrder::F64, integer)? else { return None; };
                 let result = f64::from_bits(bits) as f32;
-                if !result.is_finite() { return None; }
-                Value::Float32(result.to_bits())
+                result.is_finite().then(|| Value::Float32(result.to_bits()))
             }
-        };
-        match (self.order, rounded) {
+        }
+    }
+
+    pub(super) fn at(&self, integer: &BigInt) -> Option<Value> {
+        match (self.order, self.at_lattice(integer)?) {
             (FiniteOrder::F64, Value::Float32(bits)) =>
                 Some(Value::Float64(f64::from(f32::from_bits(bits)).to_bits())),
             (FiniteOrder::F32, value @ Value::Float32(_)) | (FiniteOrder::F64, value @ Value::Float64(_)) => Some(value),

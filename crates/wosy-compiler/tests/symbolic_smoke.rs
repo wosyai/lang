@@ -3372,8 +3372,9 @@ fn rounded_float_cuts_keep_exact_ties_on_the_whole_intermediate_integer_domain()
                 widened(left) <= widened(right) && !(widened(left) > widened(right))
             } else { true }
         };
+        f64(u32) extended_projection = fn(input) { core.float_extend<f64>(widened(input)) };
         bool(u32) extended_cut = fn(input) {
-            f64 extended = core.float_extend<f64>(widened(input));
+            f64 extended = extended_projection(input);
             (extended == 16777216.0) == (input >= 16777216 && input <= 16777217)
         };
         bool(u64) double_rounds = fn(input) {
@@ -3428,6 +3429,18 @@ fn rounded_float_cuts_keep_exact_ties_on_the_whole_intermediate_integer_domain()
         &[(collapsed, image.clone())]).unwrap();
     assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::Float32(bits)
         if bits == vec![16_777_216.0f32.to_bits()]));
+
+    let SemanticLookup::Found(extended) = evaluator.partition_symbolic_callable(&extract("extended_projection".into()))
+        else { panic!("widen the real F32 lattice"); };
+    let [group] = extended.returns.as_slice() else { panic!("one widened image"); };
+    let [value] = &group.outputs[..] else { panic!("selected widened output"); };
+    let widened_state = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F64),
+        &[(group.path.clone(), value.clone())]).expect("sparse exact F64 witness");
+    assert!(matches!(widened_state.value, wosy_compiler::symbolic::SelectedValue::FloatProgressions {
+        order: wosy_compiler::symbolic::FiniteOrder::F64, intervals, strides,
+    } if intervals.is_empty() && strides.iter().any(|band|
+        band.low == num_bigint::BigInt::from(16_777_216_u32)
+        && band.high == num_bigint::BigInt::from(33_554_430_u32) && band.step == num_bigint::BigInt::from(2))));
 }
 
 #[test]
