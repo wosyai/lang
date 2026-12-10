@@ -499,7 +499,7 @@ fn load_stdlib_policy(
     let source = ProjectSourceIdentity::new(project, module.package.to_owned(), module.path.into_owned());
     let identity = compiler_source_identity(&source, &revision);
     let comment_categories = module.dependency.map_or(root_categories, |package| &package.comment_categories).to_vec();
-    let policy = StdlibPolicySource { identity, text, comment_categories, used: std::sync::atomic::AtomicBool::new(false) };
+    let policy = StdlibPolicySource::new(identity, text, comment_categories);
     Ok(Some((policy, SourceObservation { source, content_revision: revision })))
 }
 

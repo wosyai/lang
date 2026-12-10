@@ -505,6 +505,31 @@ pub struct StdlibPolicySource {
     pub text: String,
     pub comment_categories: Vec<String>,
     pub used: std::sync::atomic::AtomicBool,
+    canonical: Option<wosy_syntax::CanonicalCstRoot>,
+}
+
+impl StdlibPolicySource {
+    pub fn new(identity: wosy_syntax::SourceIdentity, text: String, comment_categories: Vec<String>) -> Self {
+        Self { identity, text, comment_categories, used: std::sync::atomic::AtomicBool::new(false), canonical: None }
+    }
+
+    /// The incremental daemon has already validated and reconstructed this
+    /// file from its selected source graph. Do not run the source parser
+    /// again merely because an LLVM partition needs a std policy.
+    pub fn from_canonical(canonical: wosy_syntax::CanonicalCstRoot) -> Self {
+        Self { identity: canonical.source.clone(), text: canonical.root.text().to_string(),
+            comment_categories: Vec::new(), used: std::sync::atomic::AtomicBool::new(false),
+            canonical: Some(canonical) }
+    }
+
+    fn canonical(&self, policy: &str) -> Result<std::borrow::Cow<'_, wosy_syntax::CanonicalCstRoot>, String> {
+        if let Some(canonical) = &self.canonical { return Ok(std::borrow::Cow::Borrowed(canonical)); }
+        let parsed = crate::parse_source(self.identity.clone(), self.text.clone(), &self.comment_categories);
+        if let Some(diagnostic) = parsed.diagnostics.first() {
+            return Err(format!("{}: invalid {policy} policy: {diagnostic:?}", self.identity.path));
+        }
+        Ok(std::borrow::Cow::Owned(parsed.result.canonical_root))
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -567,15 +592,11 @@ fn test_stdlib_policies() -> (&'static StdlibPolicySource, &'static StdlibPolicy
     static SOURCES: std::sync::OnceLock<(StdlibPolicySource, StdlibPolicySource)> =
         std::sync::OnceLock::new();
     let (checked, integers) = SOURCES.get_or_init(|| {
-        let fixture = |path: &str, text: &str| StdlibPolicySource {
-            identity: wosy_syntax::SourceIdentity::new(
-                "wosy-toolchain".into(), "stdlib".into(), path.into(),
-                env!("CARGO_PKG_VERSION").into(),
-            ),
-            text: text.to_owned(),
-            comment_categories: Vec::new(),
-            used: std::sync::atomic::AtomicBool::new(false),
-        };
+        let fixture = |path: &str, text: &str| StdlibPolicySource::new(
+            wosy_syntax::SourceIdentity::new("wosy-toolchain".into(), "stdlib".into(), path.into(),
+                env!("CARGO_PKG_VERSION").into()),
+            text.to_owned(), Vec::new(),
+        );
         (
             fixture("src/checked_access.w", include_str!("../../../stdlib/src/checked_access.w")),
             fixture("src/integer_modes.w", include_str!("../../../stdlib/src/integer_modes.w")),
@@ -6966,11 +6987,8 @@ fn link_checked_access_stdlib<'ctx>(
         "checked access requires checked_access.w in the project's resolved std package",
     )?;
     policy.used.store(true, std::sync::atomic::Ordering::Relaxed);
-    let parsed = crate::parse_source(policy.identity.clone(), policy.text.clone(), &policy.comment_categories);
-    if let Some(diagnostic) = parsed.diagnostics.first() {
-        return Err(format!("{}: invalid checked-access policy: {diagnostic:?}", policy.identity.path));
-    }
-    let helper = crate::derive_scalar_program_with_layout(&parsed.result, target);
+    let canonical = policy.canonical("checked-access")?;
+    let helper = crate::derive_scalar_program_from_cst_with_layout(&canonical, target);
     let ir = emit_scalar_llvm_with_metadata(&helper, metadata.nested_text())?.into_text();
     let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
         ir.as_bytes(), "checked-access",

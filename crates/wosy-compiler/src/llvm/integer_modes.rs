@@ -125,11 +125,8 @@ pub(super) fn link<'ctx>(
         "integer modes require integer_modes.w in the project's resolved std package",
     )?;
     policy.used.store(true, std::sync::atomic::Ordering::Relaxed);
-    let templates = crate::parse_source(policy.identity.clone(), policy.text.clone(), &policy.comment_categories);
-    if let Some(diagnostic) = templates.diagnostics.first() {
-        return Err(format!("{}: invalid integer-mode policy: {diagnostic:?}", policy.identity.path));
-    }
-    let templates = crate::derive_scalar_declarations_from_cst(templates.result.canonical_cst());
+    let canonical = policy.canonical("integer-mode")?;
+    let templates = crate::derive_scalar_declarations_from_cst(&canonical);
     if let Some(diagnostic) = templates.diagnostics().first() {
         return Err(format!("{}: invalid integer-mode declaration: {diagnostic:?}", policy.identity.path));
     }
