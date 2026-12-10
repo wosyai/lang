@@ -45,6 +45,7 @@ pub enum SemanticQuery {
     PackageCallables { project: String, package: String },
     PackageCallableBindings { project: String, package: String },
     GeneratorMaterialization { root: SemanticExecutionAddress, ordinal: usize },
+    EffectiveCheckedAccessPolicy,
 }
 
 impl SemanticQuery {
@@ -64,7 +65,7 @@ impl SemanticQuery {
             | Q::NamespaceTarget { module, .. } | Q::TargetLayout(module) | Q::TypeLayout { module, .. }
             | Q::InitializationDispatch { module, .. } => return Some(module),
             Q::AllocatorProtocol(id) | Q::NominalDefinition(id) | Q::NominalLayout(id) => return Some(&id.module),
-            Q::PackageCallables { .. } | Q::PackageCallableBindings { .. } | Q::EffectiveIntegerPolicySource => return None,
+            Q::PackageCallables { .. } | Q::PackageCallableBindings { .. } | Q::EffectiveIntegerPolicySource | Q::EffectiveCheckedAccessPolicy => return None,
         };
         Some(match root {
             SemanticExecutionAddress::Callable(template) |
@@ -148,6 +149,14 @@ pub enum SemanticFact {
     PackageCallableBindings(Vec<(SemanticSymbolId, SemanticType)>),
     AnalysisContainer(AnalysisContainer),
     GeneratorMaterialization { block: usize, item: usize },
+    EffectiveCheckedAccessPolicy(SemanticCheckedAccessPolicy),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticCheckedAccessPolicy {
+    pub source: wosy_syntax::SourceIdentity,
+    pub non_null: SemanticInstanceId,
+    pub in_extent: SemanticInstanceId,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -789,7 +798,12 @@ pub(in crate::scalar) fn integer_policy_request(
 fn compare_query(
     prepared: &PreparedScalarProject, query: &SemanticQuery,
 ) -> SemanticLookup<SemanticFact> {
+    let prepared = prepared.checked_access_policy().and_then(|policy|
+        query.exact_module().and_then(|module| policy.companion_for(module))).unwrap_or(prepared);
     match query {
+        SemanticQuery::EffectiveCheckedAccessPolicy =>
+            prepared.checked_access_policy().map_or(SemanticLookup::Absent, |policy|
+                SemanticLookup::Found(SemanticFact::EffectiveCheckedAccessPolicy(policy.selected().clone()))),
         SemanticQuery::EffectiveIntegerPolicySource => prepared.check_integer_policies()
             .map_or(SemanticLookup::Absent, |scope|
                 SemanticLookup::Found(SemanticFact::EffectiveIntegerPolicySource(scope.source().clone()))),

@@ -180,6 +180,7 @@ pub struct PreparedScalarProject {
     calls: reference::ProjectCallSiteResults,
     integer_mode_bindings: Option<BTreeMap<String, super::integer_mode_policy::PreparedIntegerMode>>,
     check_integer_policies: Option<super::integer_mode_policy::CheckIntegerPolicies>,
+    checked_access_policy: Option<super::checked_access_policy::CheckedAccessPolicy>,
 }
 
 /// Rejected preparation with read-only `project` and `diagnostics` inspection.
@@ -285,7 +286,7 @@ impl PreparedScalarProject {
             });
         }
         Ok(Self { project, calls, semantic_modules: std::sync::OnceLock::new(), live_snapshot: std::sync::Arc::new(()),
-            integer_mode_bindings: None, check_integer_policies: None })
+            integer_mode_bindings: None, check_integer_policies: None, checked_access_policy: None })
     }
 
     pub(super) fn install_integer_mode_bindings(
@@ -301,6 +302,22 @@ impl PreparedScalarProject {
     }
 
     pub(super) fn has_integer_mode_bindings(&self) -> bool { self.integer_mode_bindings.is_some() }
+
+    /// Bind the checked-access bodies from the already selected std input.
+    /// This neither changes a user module's callable inventory nor makes
+    /// a check verdict part of Build preparation.
+    pub fn with_effective_checked_access_policy(mut self, source: &crate::StdlibPolicySource) -> Result<Self, String> {
+        if self.checked_access_policy.is_some() {
+            return Err("effective checked-access policy already selected for this Prepare".into());
+        }
+        self.checked_access_policy = Some(super::checked_access_policy::CheckedAccessPolicy::bind(&self, source)?);
+        self.live_snapshot = std::sync::Arc::new(());
+        Ok(self)
+    }
+
+    pub(super) fn checked_access_policy(&self) -> Option<&super::checked_access_policy::CheckedAccessPolicy> {
+        self.checked_access_policy.as_ref()
+    }
 
     /// Bind the project's already-resolved std source using the mode
     /// requests in this exact accepted Prepare. The caller isn't typed again.

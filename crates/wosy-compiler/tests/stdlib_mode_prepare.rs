@@ -8,6 +8,46 @@ use wosy_compiler::{
 use wosy_syntax::SourceIdentity;
 
 #[test]
+fn checked_access_binds_selected_authored_bodies_without_joining_package_startup() {
+    use wosy_compiler::{CoreOperationId, SemanticExecutionAddress, SemanticFact, SemanticFlowPoint,
+        SemanticInvocationTarget, SemanticLookup, SemanticQuery};
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let user = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "user".into());
+        let input = parse_source(user.clone(), "%%start
+i32 value = 3; value;
+%%end".into(), &[]);
+        assert!(input.diagnostics.is_empty(), "{:?}", input.diagnostics);
+        let caller = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(input.result.canonical_cst()), vec![])],
+            vec![user], ScalarPreparationInputs { target_layout: target },
+        ).unwrap();
+        let selected = StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+            text: include_str!("../../../stdlib/src/checked_access.w").into(),
+            comment_categories: Vec::new(), used: AtomicBool::new(false),
+        };
+        let callers = caller.project().modules.len();
+        let caller = caller.with_effective_checked_access_policy(&selected).expect("the effective checked-access ABI");
+        assert!(selected.used.load(Ordering::Relaxed));
+        assert_eq!(caller.project().modules.len(), callers, "no synthetic ordinary startup");
+        let mut queries = caller.semantic_queries();
+        let SemanticLookup::Found(SemanticFact::EffectiveCheckedAccessPolicy(actual)) =
+            queries.read(SemanticQuery::EffectiveCheckedAccessPolicy) else { panic!("typed selected policy receipt"); };
+        assert_eq!(actual.source, selected.identity);
+        for instance in [actual.non_null, actual.in_extent] {
+            let root = SemanticExecutionAddress::Callable(instance.template);
+            let SemanticLookup::Found(SemanticFact::Flow(flow)) = queries.read(SemanticQuery::Flow(root.clone()))
+                else { panic!("actual policy CFG"); };
+            let gates = flow.edges.iter().filter_map(|edge| match edge.from {
+                SemanticFlowPoint::AnalysisGate { occurrence, .. } => Some(occurrence), _ => None,
+            }).collect::<std::collections::BTreeSet<_>>();
+            assert!(gates.into_iter().any(|ordinal| matches!(queries.read(SemanticQuery::Invocation { root: root.clone(), ordinal }),
+                SemanticLookup::Found(SemanticFact::Invocation(call)) if call.target == SemanticInvocationTarget::Core(CoreOperationId::Require))));
+        }
+    }
+}
+
+#[test]
 fn build_uses_the_prepared_effective_std_body_on_both_target_layouts() {
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
         let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "fixture".into());
