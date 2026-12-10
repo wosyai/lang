@@ -318,7 +318,19 @@ impl RawAllocation {
                             open.push(path);
                         }
                     }
-                    state.refine(&same, false)
+                    let different = state.refine(&same, false);
+                    if layout.size != 0
+                        && offset.aligned(&state, layout.size)
+                        && write.offset.aligned(&state, layout.size)
+                    {
+                        // Distinct starts on this width's common byte grid
+                        // cannot overlap. The two lanes need not have a fixed
+                        // order on the path (e.g. adjacent periodic lanes).
+                        older.extend(different);
+                        Vec::new()
+                    } else {
+                        different
+                    }
                 } else { vec![state] };
                 for state in unknown {
                     let before = offset.translated(layout.size).compare(write.offset, &state, Relation::Le);
