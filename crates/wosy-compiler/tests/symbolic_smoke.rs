@@ -3282,3 +3282,43 @@ fn an_exact_integer_float_image_keeps_the_full_integer_domain_and_real_zero_bits
         && matches!(&strides[..], [nonzero] if nonzero.low == num_bigint::BigInt::from(-65535)
             && nonzero.high == num_bigint::BigInt::from(-1) && nonzero.step == num_bigint::BigInt::from(1))));
 }
+
+#[test]
+fn only_pending_corridors_that_can_reach_the_same_narrow_gate_delay_its_failure() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "narrow-and-pending.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        bool(T, bool) disjoint = fn(ignored, chose_gate) {
+            if (chose_gate) {
+                core.narrow(false, {.stdout = ""; .stderr = "empty reachable gate"; .code = 1; .files = [];});
+                true
+            } else { core.size_of<T>() == 1 }
+        };
+        generic T;
+        bool(T, bool) alternative = fn(ignored, already_false) {
+            core.narrow(if (already_false) { false } else { core.size_of<T>() == 1 },
+                {.stdout = ""; .stderr = "arrival still open"; .code = 1; .files = [];});
+            true
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let extract = |name| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name,
+        }).result else { panic!("typed narrow root"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(disjoint) = evaluator.partition_symbolic_callable(&extract("disjoint".into()))
+        else { panic!("root with the disjoint corridor"); };
+    assert!(!disjoint.pending.is_empty());
+    assert!(matches!(&disjoint.contract_failures[..], [failure] if failure.kind == wosy_compiler::symbolic::Contract::Narrow));
+    let SemanticLookup::Found(alternative) = evaluator.partition_symbolic_callable(&extract("alternative".into()))
+        else { panic!("root with the still-open input to the same gate"); };
+    assert!(!alternative.pending.is_empty());
+    assert!(alternative.contract_failures.is_empty());
+}

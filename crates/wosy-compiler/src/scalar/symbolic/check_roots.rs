@@ -395,20 +395,7 @@ impl PreparedExecution<'_> {
         let SemanticLookup::Found(flow) = self.flow(&root) else { return false; };
         let mut seen = std::collections::HashSet::new();
         flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).chain([flow.entry, flow.completion])
-            .filter(|point| seen.insert(*point)).all(|point| match point {
-            SemanticFlowPoint::Enter(_) | SemanticFlowPoint::Leave(_) | SemanticFlowPoint::Item { .. }
-            | SemanticFlowPoint::Terminal => true,
-            SemanticFlowPoint::SelectInvocation { occurrence } =>
-                matches!(self.invocation(&root, occurrence), SemanticLookup::Found(invocation)
-                    if matches!(invocation.target, SemanticInvocationTarget::Core(CoreOperationId::SizeOf | CoreOperationId::AlignOf))),
-            SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) =>
-                matches!(self.operation(&root, ordinal), SemanticLookup::Found(operation)
-                    if !matches!(operation.operation, SemanticOperation::Assign(_)
-                            | SemanticOperation::ConstructCallable | SemanticOperation::GenerateArray)
-                        && !matches!(operation.operation, SemanticOperation::Binary(operator)
-                            if crate::scalar::integer_mode_policy::binary_policy(operator).is_some())),
-            _ => false,
-        })
+            .filter(|point| seen.insert(*point)).all(|point| self.flow_point_stays_in_frame(&root, point))
     }
 
     fn root_order(

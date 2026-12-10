@@ -2055,19 +2055,28 @@ impl PreparedExecution<'_> {
         let mut narrowed_away = Vec::<(ContractScope, Point, Arrival)>::new();
         loop {
             let Some((point, mut state)) = work.next() else {
-                // Narrow may discard an arrival without a diagnostic if
-                // another arrival at this same dynamic gate survives.
-                // An open state space cannot certify a wholly empty gate.
-                if !result.pending.is_empty() || narrowed_away.is_empty() { break; }
+                // An empty gate is reportable once every arrival of
+                // this activation is accounted for. Pending states on a
+                // different, proven-disjoint corridor do not suppress it.
+                if narrowed_away.is_empty() { break; }
                 let mut scheduled = false;
+                let mut blocked = Vec::new();
+                let mut gate_closed = HashMap::new();
                 for (scope, point, mut candidate) in narrowed_away.drain(..) {
                     if narrowed_through.contains(&scope) { continue; }
+                    if !*gate_closed.entry(scope.clone()).or_insert_with(||
+                        self.narrow_cannot_receive_pending(&result, &scope))
+                    {
+                        blocked.push((scope, point, candidate));
+                        continue;
+                    }
                     let mut frame = candidate.frames.pop().expect("narrow output frame");
                     frame.returns_to = None;
                     candidate.frames = vec![frame];
                     work.schedule((point, candidate), None);
                     scheduled = true;
                 }
+                narrowed_away = blocked;
                 if scheduled { continue; }
                 break;
             };
@@ -4290,6 +4299,56 @@ impl PreparedExecution<'_> {
         let SemanticProjection::Field { owner, name, bits: None, raw_receiver: false } = projection else { return None; };
         let callback = instance.field(&owner, &name)?;
         callable_value(callback, &SemanticType::Callable { parameters, outputs })
+    }
+
+    /// The exact common flow supplies a reachability proof for a narrow
+    /// gate only within its same live root activation. Unknown dispatch,
+    /// other frames and implicit lifecycle operations are not local edges.
+    fn narrow_cannot_receive_pending(&mut self, execution: &ExecutionPartition, scope: &ContractScope) -> bool {
+        if execution.pending.is_empty() { return true; }
+        let (root, occurrence, activation) = scope;
+        let Some(call) = execution.root_call.as_ref() else { return false; };
+        if call.activation.target.root() != *root || activation.as_ref() != Some(call.activation.id())
+            || !execution.calls.is_empty() || !execution.deferred_cycles.is_empty()
+            || execution.pending.iter().any(|pending| pending.root != *root)
+        { return false; }
+        let SemanticLookup::Found(graph) = self.graph(root) else { return false; };
+        let mut work = execution.pending.iter().map(|pending| pending.point).collect::<Vec<_>>();
+        let mut visited = HashSet::new();
+        while let Some(point) = work.pop() {
+            if !visited.insert(point) { continue; }
+            if matches!(point, Point::AnalysisGate { occurrence: gate, .. } if gate == *occurrence) {
+                return false;
+            }
+            if !self.flow_point_stays_in_frame(root, point) { return false; }
+            let successors = graph.successors(point);
+            if successors.is_empty() && point != graph.completion() && point != Point::Terminal {
+                return false;
+            }
+            work.extend(successors.iter().map(|edge| edge.to));
+        }
+        true
+    }
+
+    pub(super) fn flow_point_stays_in_frame(&mut self, root: &Root, point: Point) -> bool {
+        let local_core = |this: &mut Self, occurrence| matches!(this.invocation(root, occurrence),
+            SemanticLookup::Found(invocation) if matches!(invocation.target,
+                SemanticInvocationTarget::Core(CoreOperationId::SizeOf | CoreOperationId::AlignOf)));
+        match point {
+            Point::Enter(_) | Point::Leave(_) | Point::Item { .. } | Point::Terminal
+            | Point::AnalysisGate { .. } | Point::AnalysisReport { .. } => true,
+            Point::SelectInvocation { occurrence } => local_core(self, occurrence),
+            Point::Execute(Node::Expression(ordinal)) => {
+                let SemanticLookup::Found(operation) = self.operation(root, ordinal) else { return false; };
+                match operation.operation {
+                    Op::Binary(operator) if crate::scalar::integer_mode_policy::binary_policy(operator).is_some() => false,
+                    Op::InvokeName | Op::InvokePlace => local_core(self, ordinal),
+                    Op::Assign(_) | Op::ConstructCallable | Op::GenerateArray => false,
+                    _ => true,
+                }
+            }
+            _ => false,
+        }
     }
 
     fn observed_callable(
