@@ -313,51 +313,64 @@ impl<'a> NamespacePackages<'a> {
     }
 }
 
+/// Keep source-provider failures distinct from authored import diagnostics.
+#[derive(Debug)]
+pub enum SourceGraphReadError<E> {
+    Graph(GraphLoadError),
+    Provider(E),
+}
+impl<E> From<GraphLoadError> for SourceGraphReadError<E> {
+    fn from(error: GraphLoadError) -> Self { Self::Graph(error) }
+}
+
 pub fn load_reachable_source_graph(
     packages: &NamespacePackages<'_>,
     root: SourceNodeInput,
     available: Vec<SourceNodeInput>,
 ) -> Result<SourceGraph, GraphLoadError> {
-    let root_key = source_key(&root.source);
-    let root_span = SourceSpan {
-        source: root.source.clone(),
-        range: ByteSpan::new(0, 0),
-    };
+    let entry = root.source.clone();
     let mut sources = BTreeMap::new();
-    sources.insert(root_key.clone(), root);
-    for source in available {
-        sources.insert(source_key(&source.source), source);
+    sources.insert(source_key(&entry), root);
+    for source in available { sources.insert(source_key(&source.source), source); }
+    match load_reachable_source_graph_from(packages, entry, |project, package, path|
+        Ok::<_, std::convert::Infallible>(
+            sources.get(&source_key_parts(project, package, path.clone())).map(Cow::Borrowed)
+        )
+    ) {
+        Ok(graph) => Ok(graph),
+        Err(SourceGraphReadError::Graph(error)) => Err(error),
+        Err(SourceGraphReadError::Provider(impossible)) => match impossible {},
     }
+}
 
-    let mut graph = SourceGraph {
-        nodes: Vec::new(),
-        initialization_order: Vec::new(),
-    };
+/// The canonical DFS also accepts a lazy source lookup, e.g. the daemon's
+/// rooted CST/AST catalog. Only genuinely reached modules are requested.
+pub fn load_reachable_source_graph_from<'data, E>(
+    packages: &NamespacePackages<'_>,
+    entry: SourceIdentity,
+    mut read: impl FnMut(&str, &str, &PackageRelativePath) -> Result<Option<Cow<'data, SourceNodeInput>>, E>,
+) -> Result<SourceGraph, SourceGraphReadError<E>> {
+    let root_key = source_key(&entry);
+    let root_span = SourceSpan { source: entry, range: ByteSpan::new(0, 0) };
+    let mut graph = SourceGraph { nodes: Vec::new(), initialization_order: Vec::new() };
     let mut node_by_path = HashMap::new();
     let mut stack = Vec::new();
     visit_source(
-        packages,
-        &root_key,
-        &sources,
-        &mut graph,
-        &mut node_by_path,
-        &mut stack,
-        &root_span,
-        &root_key.2,
+        packages, &root_key, &mut read, &mut graph, &mut node_by_path, &mut stack, &root_span, &root_key.2,
     )?;
     Ok(graph)
 }
 
-fn visit_source(
+fn visit_source<'data, E>(
     packages: &NamespacePackages<'_>,
     key: &(String, String, PackageRelativePath),
-    sources: &BTreeMap<(String, String, PackageRelativePath), SourceNodeInput>,
+    read: &mut impl FnMut(&str, &str, &PackageRelativePath) -> Result<Option<Cow<'data, SourceNodeInput>>, E>,
     graph: &mut SourceGraph,
     node_by_path: &mut HashMap<(String, String, PackageRelativePath), SourceNodeId>,
     stack: &mut Vec<SourceNodeId>,
     incoming: &SourceSpan,
     requested_path: &PackageRelativePath,
-) -> Result<SourceNodeId, GraphLoadError> {
+) -> Result<SourceNodeId, SourceGraphReadError<E>> {
     if let Some(id) = node_by_path.get(key) {
         if graph.nodes[id.0].dfs_state == DfsState::Visiting {
             let cycle = stack
@@ -376,12 +389,12 @@ fn visit_source(
                     span: incoming.clone(),
                 },
                 cycle,
-            ));
+            ).into());
         }
         return Ok(*id);
     }
 
-    let source = sources.get(key).ok_or_else(|| {
+    let source = read(&key.0, &key.1, &key.2).map_err(SourceGraphReadError::Provider)?.ok_or_else(|| {
         GraphLoadError::missing(
             &NamespaceEdgeInput {
                 origin: key.1.clone(),
@@ -419,7 +432,7 @@ fn visit_source(
         let target = visit_source(
             packages,
             &target_key,
-            sources,
+            read,
             graph,
             node_by_path,
             stack,
@@ -1944,6 +1957,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "local-client")]
 pub mod incremental_state;
 
 pub mod comptime_config;

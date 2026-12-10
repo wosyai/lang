@@ -213,7 +213,7 @@ mod tests {
     fn watch_and_watch_add_resolve_against_separate_roots_and_notice_new_matches() {
         struct Temp(PathBuf);
         impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
-        let temporary = Temp(std::env::temp_dir().join(format!("wosy-watch-{}", uuid::Uuid::now_v7())));
+        let temporary = Temp(std::env::temp_dir().join(format!("wosy-watch-{}", std::process::id())));
         let owner = temporary.0.join("dep");
         let consumer = temporary.0.join("workspace");
         fs::create_dir_all(owner.join("data/nested")).unwrap();
