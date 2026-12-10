@@ -95,7 +95,7 @@ pub struct ConditionedReturn {
     pub outcome: ReturningState<Value>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum SelectedCallee {
     Nominal(SemanticInstanceId),
     Lexical(Arc<SymbolicClosure>),
@@ -110,7 +110,7 @@ impl SelectedCallee {
     }
 }
 
-enum AllocatorField { Allocate, FreeAll }
+enum AllocatorField { Allocate, Free, FreeAll }
 
 #[derive(Clone, Debug)]
 struct CapturedCell {
@@ -237,6 +237,7 @@ pub struct ReboundArray {
     layout: super::super::ScalarLayout,
     allocation: CellId,
     address: super::RawByteAddress,
+    release: Option<SelectedCallee>,
 }
 
 fn live_array_element(value: &Value) -> Option<&SemanticType> {
@@ -929,6 +930,8 @@ struct Frame {
     materialized: BTreeMap<(usize, usize), bool>,
     allocator_returns: BTreeMap<(usize, usize), Value>,
     raw_array_initializers: BTreeMap<(usize, usize), RawArrayInitialization>,
+    allocator_release: BTreeMap<(usize, usize), SelectedCallee>,
+    release_on_return: BTreeMap<usize, (CellId, super::ArrayInstance)>,
     match_views: HashMap<usize, SymbolicEnum>,
     generations: HashMap<usize, Generation>,
     selected: HashMap<usize, Selected>,
@@ -942,7 +945,7 @@ struct Frame {
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>, demand_authority: Arc<()>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
+        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), allocator_release: BTreeMap::new(), release_on_return: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
     }
 
     fn attach_captures(&mut self, captures: Arc<[CapturedCell]>) {
@@ -2304,8 +2307,9 @@ impl PreparedExecution<'_> {
                     };
                     if let Some(operand) = allocator_operand {
                         match frame.allocator_returns.remove(&(block, item)) {
-                            Some(Value::Null) => (),
+                            Some(Value::Null) => { frame.allocator_release.remove(&(block, item)); }
                             Some(Value::Place(SymbolicPlace::Raw { allocation, offset })) if widens => {
+                                let release = frame.allocator_release.remove(&(block, item));
                                 let backing = (|| {
                                     let SemanticType::Array { element, length } = &payload else { return None; };
                                     let extent = Term::constant(*length);
@@ -2317,7 +2321,7 @@ impl PreparedExecution<'_> {
                                     Some(RawArrayInitialization {
                                         view: ReboundArray {
                                             generation: ids.array_instance(), extent, element: (**element).clone(),
-                                            layout: element_layout, allocation, address: offset,
+                                            layout: element_layout, allocation, address: offset, release,
                                         },
                                         payload, layout,
                                     })
@@ -2335,14 +2339,22 @@ impl PreparedExecution<'_> {
                             // A successful callback needs a typed view of
                             // its actual raw backing, never a fresh cell.
                             Some(_) => {
+                                frame.allocator_release.remove(&(block, item));
                                 result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                 break 'step;
                             }
                             None => {
-                                let Some(callee) = self.selected_allocator_callback(root, operand, frame, &state.memory) else {
+                                let Some((ty, value)) = self.selected_allocator_value(root, operand, frame, &state.memory) else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
+                                let Some(callee) = self.allocator_callback(&ty, value, AllocatorField::Allocate) else {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                    break 'step;
+                                };
+                                if let Some(release) = self.allocator_callback(&ty, value, AllocatorField::Free) {
+                                    frame.allocator_release.insert((block, item), release);
+                                }
                                 let target = callee.target();
                                 let SemanticLookup::Found(callee_graph) = self.graph(&target.root()) else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
@@ -2668,6 +2680,18 @@ impl PreparedExecution<'_> {
                                     parked, usize::from(!in_analysis_argument), in_analysis_argument));
                                 break 'step;
                             }
+                            Selected::Core { operation: CoreOperationId::Free, .. }
+                                if purpose != EvalPurpose::SnapshotObservation && has_owned_array_view(&args, &state.memory) =>
+                            {
+                                let Some((release, raw, descriptor)) = owned_array_release(&args, &state.memory) else {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                    break 'step;
+                                };
+                                frame.release_on_return.insert(ordinal, descriptor);
+                                args = vec![Value::Place(raw)];
+                                (release, SemanticInvocationTarget::Core(CoreOperationId::Free),
+                                    vec![SemanticType::Primitive(SemanticPrimitive::Unit)])
+                            }
                             Selected::Core { operation: CoreOperationId::FreeAll, inputs, .. }
                                 if purpose != EvalPurpose::SnapshotObservation =>
                             {
@@ -2843,7 +2867,7 @@ impl PreparedExecution<'_> {
                                         next.path = path;
                                         let value = Value::ReboundArray(Arc::new(ReboundArray {
                                             generation: ids.array_instance(), extent: extent.clone(), element: element.clone(), layout: layout.clone(),
-                                            allocation: allocation.clone(), address: address.clone(),
+                                            allocation: allocation.clone(), address: address.clone(), release: None,
                                         }));
                                         let frame = next.frames.last_mut().expect("rebind frame");
                                         let installed = match &place {
@@ -3198,6 +3222,15 @@ impl PreparedExecution<'_> {
                         });
                         let node = Node::Expression(ordinal);
                         let parent = state.frames.last_mut().expect("caller frame");
+                        if let Some((cell, generation)) = parent.release_on_return.remove(&ordinal) {
+                            let still_current = matches!(initialized_cell(&cell, &state.memory),
+                                Some(Value::ReboundArray(array)) if array.generation == generation);
+                            if still_current && !state.memory.release(ids, &cell) {
+                                result.pending.push(PendingExecution { root: parent.graph.root().clone(),
+                                    point: Point::Leave(node), trace: state.trace, path: state.path });
+                                break 'step;
+                            }
+                        }
                         state.trace.push(TraceStep::Return { caller: parent.graph.root().clone(), occurrence: ordinal });
                         let destination = if let Some(generation) = parent.generations.get_mut(&ordinal) {
                             let [value] = outputs.as_slice() else {
@@ -3715,16 +3748,16 @@ impl PreparedExecution<'_> {
         candidates.next().is_none().then_some(instance)
     }
 
-    fn selected_allocator_callback(
-        &mut self, root: &Root, operand: usize, frame: &Frame, memory: &Memory<Value>,
-    ) -> Option<SelectedCallee> {
+    fn selected_allocator_value<'a>(
+        &mut self, root: &Root, operand: usize, frame: &'a Frame, memory: &'a Memory<Value>,
+    ) -> Option<(SemanticType, &'a Value)> {
         let value = one(&frame.values, Node::Expression(operand))?;
         let value = match value { Value::Place(place) => observe_place(place, memory)?, value => value };
         let SemanticLookup::Found(operation) = self.operation(root, operand) else { return None; };
         let args = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
-        let ty = operation.ty.substitute_arguments(args)?;
-        let ty = if let SemanticType::CheckedReference { inner, .. } = &ty { inner.as_ref() } else { &ty };
-        self.allocator_callback(ty, value, AllocatorField::Allocate)
+        let mut ty = operation.ty.substitute_arguments(args)?;
+        if let SemanticType::CheckedReference { inner, .. } = ty { ty = *inner; }
+        Some((ty, value))
     }
 
     fn observed_free_all(&mut self, inputs: &[SemanticType], arguments: &[Value]) -> Option<SelectedCallee> {
@@ -3741,6 +3774,11 @@ impl PreparedExecution<'_> {
             AllocatorField::Allocate => (
                 protocol.allocate, vec![SemanticType::Primitive(SemanticPrimitive::U64); 2],
                 vec![SemanticType::RawPointer(Box::new(SemanticType::Primitive(SemanticPrimitive::U8)))],
+            ),
+            AllocatorField::Free => (
+                protocol.free?,
+                vec![SemanticType::RawPointer(Box::new(SemanticType::Primitive(SemanticPrimitive::U8)))],
+                vec![SemanticType::Primitive(SemanticPrimitive::Unit)],
             ),
             AllocatorField::FreeAll => (protocol.free_all?, vec![], vec![SemanticType::Primitive(SemanticPrimitive::Unit)]),
         };
@@ -4546,6 +4584,22 @@ pub(super) fn bind_scalar(
             Some((path, Value::Integer(value)))
         }
     }
+}
+
+fn has_owned_array_view(arguments: &[Value], memory: &Memory<Value>) -> bool {
+    matches!(arguments, [Value::Place(place)] if
+        matches!(observe_place(place, memory), Some(Value::ReboundArray(array)) if array.release.is_some()))
+}
+
+fn owned_array_release(
+    arguments: &[Value], memory: &Memory<Value>,
+) -> Option<(SelectedCallee, SymbolicPlace, (CellId, super::ArrayInstance))> {
+    let [Value::Place(place @ SymbolicPlace::ArrayView { source, .. })] = arguments else { return None; };
+    let SymbolicPlace::Cell(cell) = source.as_ref() else { return None; };
+    let Some(Value::ReboundArray(array)) = observe_place(place, memory) else { return None; };
+    let release = array.release.as_ref()?.clone();
+    let raw = SymbolicPlace::Raw { allocation: array.allocation.clone(), offset: array.address.clone() };
+    Some((release, raw, (cell.clone(), array.generation.clone())))
 }
 
 fn mechanical_core(

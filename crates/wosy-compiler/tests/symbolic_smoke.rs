@@ -2431,3 +2431,45 @@ fn successful_custom_array_initialization_uses_returned_backing_bytes() {
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn a_checked_free_uses_the_allocator_owner_frozen_at_materialization() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-rebind.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit(*?u8) free; }
+        bool() trial = fn {
+            u8 released_by = 0;
+            Allocator heap = {
+                .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } },
+                .free = fn(pointer) {
+                    released_by = 7;
+                    unsafe { core.free(pointer, core.global_region()); };
+                },
+            };
+            $heap u8[] bytes =? [4, 9];
+            if (&bytes == null) { released_by == 0 } else {
+                heap = {
+                    .alloc = fn(_, _) { null },
+                    .free = fn(pointer) { pointer; released_by = 19; },
+                };
+                unsafe { core.free(&bytes); };
+                released_by == 7
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+        ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "trial".into(),
+    }).result else { panic!("typed allocator fixture"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual trial flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 2);
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}
