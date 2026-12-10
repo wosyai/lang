@@ -5,6 +5,7 @@ use crate::{
     artifact_selection::{self, LocalArtifact, Selection},
     daemon_client::{copy_partition, DaemonClient},
     incremental_project::Completed,
+    target_manifest::{self, ExecutionPlan},
 };
 use std::{
     collections::BTreeMap, ffi::OsStr, fs::{self, File, OpenOptions}, future::Future, io::{self, Read}, path::{Component, Path, PathBuf},
@@ -20,6 +21,11 @@ pub struct Materialized {
     pub rebuilt: bool,
 }
 
+pub struct VariantOutput<'a> {
+    pub executable_name: &'a OsStr,
+    pub plan: ExecutionPlan,
+}
+
 pub struct BranchRetention<'a> {
     pub branch: &'a str,
     /// Read when this Build starts; a concurrent newer pin is not ours
@@ -31,7 +37,8 @@ pub struct BuildOutput<'a> {
     pub project: &'a Path,
     pub worktree: &'a str,
     /// Canonical executable name for each declared reachable variant.
-    pub variants: BTreeMap<Identity, &'a OsStr>,
+    pub variants: BTreeMap<Identity, VariantOutput<'a>>,
+    pub target: wosy_protocol::CommandTarget,
     pub transfer_chunk: u32,
     pub maximum_ir_bytes: u64,
     /// Chosen below the host lease and idle deadlines. External builders
@@ -66,7 +73,7 @@ where
     if expected.is_empty() || expected.len() != variants.len() || !expected.iter().eq(selected.variants.keys()) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "client does not have exactly the Build artifact set"));
     }
-    for name in selected.variants.values() { validate_name(name)?; }
+    for variant in selected.variants.values() { validate_name(variant.executable_name)?; }
     let mut state = ClientState::open(selected.project).map_err(io::Error::other)?;
     if !state.current_build_candidate(selected.worktree, &completed.revision, completed.result.snapshot.0)
         .map_err(io::Error::other)?
@@ -75,12 +82,27 @@ where
     }
     let mut artifacts = Vec::with_capacity(variants.len());
     for artifact in variants {
-        let name = selected.variants[&artifact.variant];
+        let name = selected.variants[&artifact.variant].executable_name;
         artifacts.push(materialize_variant(daemon, &selected, completed, artifact, name, &state,
             |ir, output| build(artifact.variant, ir, output)).await?);
     }
+    let mut published = Vec::with_capacity(artifacts.len());
+    for (requested, built) in variants.iter().zip(&artifacts) {
+        let execution = &selected.variants[&built.variant];
+        let executable = built.executable.strip_prefix(selected.project).map_err(io::Error::other)?.to_path_buf();
+        published.push(target_manifest::Binary {
+            variant: built.variant, recipe: requested.key, codegen: requested.codegen,
+            partition: requested.partition, digest: built.digest, executable, plan: execution.plan.clone(),
+        });
+    }
+    published.sort_by_key(|entry| entry.variant);
+    let manifest = target_manifest::stage(selected.project, &target_manifest::Manifest {
+        target: selected.target.clone(), build_root: completed.result.snapshot, event: Identity(completed.revision.event_id()),
+        input: Identity(completed.revision.roots.input), executable_source: Identity(completed.revision.roots.executable),
+        variants: published,
+    })?;
     artifact_selection::remember(&mut state, selected.worktree, &completed.revision,
-        completed.result.snapshot, variants.iter().zip(&artifacts).map(|(requested, built)| (requested, built.digest)))?;
+        completed.result.snapshot, variants.iter().zip(&artifacts).map(|(requested, built)| (requested, built.digest)), manifest)?;
     retain_branch(daemon, &mut state, &selected, completed).await?;
     Ok(artifacts)
 }

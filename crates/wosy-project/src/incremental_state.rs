@@ -740,10 +740,10 @@ mod tests {
         let prior = state.current("working").unwrap().unwrap();
         assert!(state.acknowledge_files("working", &prior, [5; 32], &[], &[], [7; 32],
             BuildAcknowledgement::Preserve).unwrap());
-        assert!(!state.remember_artifacts_and_manifest("working", &observed, [4; 32], &built[..1], Some([14; 32])).unwrap());
+        assert!(!state.remember_artifacts_and_manifest("working", &observed, [4; 32], &built[..1], [14; 32]).unwrap());
         assert!(state.runnable_manifest("working", &observed).unwrap().is_none());
         assert!(state.runnable_artifact("working", &observed, built[0].variant).unwrap().is_none());
-        assert!(state.remember_artifacts_and_manifest("working", &observed, [4; 32], &built, [16; 32]).unwrap());
+        assert!(state.remember_artifacts_and_manifest("working", &observed, [4; 32], &built, [15; 32]).unwrap());
         assert_eq!(state.runnable_artifact("working", &observed, built[0].variant).unwrap(), Some(built[0].clone()));
         let mut edited = input;
         edited.input = [8; 32];

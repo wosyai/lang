@@ -58,7 +58,7 @@ pub struct Manifest {
     pub event: Identity,
     pub input: Identity,
     pub executable_source: Identity,
-    pub variants: BTreeMap<Identity, Binary>,
+    pub variants: Vec<Binary>,
 }
 
 const SCHEMA: &str = "wosy-incremental-target-manifest-v1";
@@ -86,7 +86,7 @@ fn location(project: &Path, id: Identity) -> PathBuf {
 /// cannot replace a current selection even across concurrent processes.
 pub fn stage(project: &Path, manifest: &Manifest) -> io::Result<Identity> {
     if manifest.variants.is_empty()
-        || manifest.variants.iter().any(|(variant, binary)| variant != &binary.variant)
+        || manifest.variants.windows(2).any(|pair| pair[0].variant >= pair[1].variant)
         || manifest.target.dependency_check.is_some()
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "manifest does not contain a complete Build target"));
@@ -129,4 +129,40 @@ pub fn load(project: &Path, id: Identity) -> io::Result<(PathBuf, Manifest)> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "target manifest has another format"));
     }
     Ok((path, archived.manifest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stages_one_addressed_document_for_the_whole_target() {
+        let project = std::env::temp_dir().join(format!("wosy-target-manifest-{}", std::process::id()));
+        fs::create_dir(&project).unwrap();
+        struct Remove(PathBuf);
+        impl Drop for Remove { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let _remove = Remove(project.clone());
+        let variant = |n| Binary {
+            variant: Identity([n; 32]), recipe: Identity([3; 32]), codegen: Identity([4; 32]),
+            partition: Identity([5; 32]), digest: Identity([6; 32]), executable: ".wosy/bin/app".into(),
+            plan: ExecutionPlan {
+                backend: "llvm".into(), output: "native".into(), builder_identity: "fixture".into(),
+                runner: RunnerConfig { command: vec!["run-local".into()], args: vec![], argv_transport: None },
+                permissions: vec![], mounts: vec![], parameters: BTreeMap::new(),
+            },
+        };
+        let mut built = Manifest {
+            target: CommandTarget { target: "app".into(), profile: "release".into(), dependency_check: None },
+            build_root: Identity([7; 32]), event: Identity([8; 32]), input: Identity([9; 32]),
+            executable_source: Identity([10; 32]), variants: vec![variant(1), variant(2)],
+        };
+        let key = stage(&project, &built).unwrap();
+        assert_eq!(stage(&project, &built).unwrap(), key);
+        let (path, selected) = load(&project, key).unwrap();
+        assert_eq!(selected, built);
+        built.variants.swap(0, 1);
+        assert!(stage(&project, &built).is_err());
+        fs::write(path, b"unselected version").unwrap();
+        assert!(load(&project, key).is_err());
+    }
 }
