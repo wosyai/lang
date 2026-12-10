@@ -4,11 +4,11 @@
 use super::ownership_analysis::{self, AnchoredFieldRelease, AnchoredRegionProof, AnchoredRelease, BodyDerivation, DiscardedReferenceBoundary,
     OpenArgumentHandoff, OpenReleaseSchedule, OwnershipDerivation, PlannedArgumentHandoff, ResourcePort, ReturnedReferenceBoundary};
 use super::ownership_flow::LocalOriginFacts;
-use super::ownership_prepare::AllocatorSelection;
+use super::ownership_prepare::{AllocatorSelection, PlaceRoot, ResourceIntent};
 use super::ownership_resources::{AllocatorVersion, FieldPlacement, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticNode, SemanticProjection};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 impl LocalOriginFacts {
     fn find_emission_edge(&self, edge: SemanticFlowEdge) -> Result<usize, OpenReleaseSchedule> {
@@ -189,6 +189,7 @@ pub(super) struct LocalEmissionPlan<'p> {
     storage: Vec<LocalStoragePlan>,
     allocators: Vec<(ResourcePort, AllocatorReceipt)>,
     unique_scope_edges: HashMap<SemanticFlowPoint, SemanticFlowEdge>,
+    receipt_guarded: HashSet<(SemanticFlowPoint, usize)>,
     releases: HashMap<(SemanticFlowPoint, SemanticFlowPoint), Vec<AnchoredRelease>>,
 }
 
@@ -213,7 +214,7 @@ impl<'p> LocalEmissionPlan<'p> {
 }
 
 /// The ordinary named-object bridge can retire a locally installed
-/// backing without a second owner lookup or runtime branch partition.
+/// backing without a second owner lookup or invented branch condition.
 /// A source transfer or a conditional proof requires the full plan, not
 /// treatment as another ordinary scope release.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -221,6 +222,15 @@ pub(super) struct NamedRetirement {
     pub(super) installed: SemanticFlowPoint,
     pub(super) receiver: usize,
     pub(super) endpoint: SemanticFlowEdge,
+    pub(super) guard: NamedRetirementGuard,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum NamedRetirementGuard {
+    ProvenLive,
+    /// The allocator success bit already stored by this declaration,
+    /// not a new null/access test or a lexical guess about the owner.
+    ExistingMaterialized,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -246,13 +256,21 @@ impl BoundLocalEmission<'_, '_> {
         if request.placement == LocalPlacement::Value { return Ok(NamedDisposition::ValueOnly); }
         let mut releases = self.plan.releases.values().flatten().filter(|row| &row.allocation == resource);
         let Some(action) = releases.next() else { return Ok(NamedDisposition::NoImplicitRetirement); };
-        if releases.next().is_some() || action.predecessor_partition.is_some() ||
+        if releases.next().is_some() ||
             &action.holder != resource || action.edge.guard != SemanticFlowGuard::Next
             || self.plan.unique_scope_edges.get(&action.edge.to) != Some(&action.edge)
         {
             return Err(NoBranchPartition);
         }
-        Ok(NamedDisposition::Retire(NamedRetirement { installed: *installed, receiver: *receiver, endpoint: action.edge }))
+        let guard = if action.predecessor_partition.is_none() {
+            NamedRetirementGuard::ProvenLive
+        } else if self.plan.receipt_guarded.contains(&(*installed, *receiver)) {
+            NamedRetirementGuard::ExistingMaterialized
+        } else {
+            return Err(NoBranchPartition);
+        };
+        Ok(NamedDisposition::Retire(NamedRetirement { installed: *installed, receiver: *receiver,
+            endpoint: action.edge, guard }))
     }
 
     pub(super) fn captured_allocators(&self) -> &[(ResourcePort, AllocatorReceipt)] {
@@ -424,6 +442,10 @@ impl<'p> OwnershipDerivation<'p> {
         let mut selected = BTreeSet::new();
         let mut storage = Vec::with_capacity(input.len());
         let mut allocators = Vec::new();
+        let guard_is_only_birth = !observed.resources.iter().any(|(operation, _)|
+            !matches!(operation.intent, ResourceIntent::AllocateRaw { .. })
+            && local.topology().reachable_points()[operation.point.0]);
+        let mut receipt_guarded = HashSet::new();
         for request in input {
             let ResourcePort::Binding { installed, receiver, .. } = &request.receiver else { return Err(open()); };
             let &receiver = by_install.get(&(*installed, *receiver)).ok_or_else(open)?;
@@ -437,6 +459,13 @@ impl<'p> OwnershipDerivation<'p> {
                     let materialization = local.find_emission_edge(edge)?;
                     if let Some(allocator) = &site.allocator {
                         allocators.push((request.receiver.clone(), local.capture_allocator(allocator, edge, materialization)?));
+                    }
+                    if guard_is_only_birth && site.success_edge == Some(materialization)
+                        && !observed.moved_storage.iter().any(|movement|
+                            matches!(&movement.place.root, PlaceRoot::Storage(root) if root == &site.storage))
+                    {
+                        let ResourcePort::Binding { installed, receiver, .. } = port else { return Err(open()); };
+                        receipt_guarded.insert((*installed, *receiver));
                     }
                     selected.insert(Placement { receiver, materialization });
                 }
@@ -457,6 +486,6 @@ impl<'p> OwnershipDerivation<'p> {
             (local.find_emission_edge(edge).ok() == Some(incoming)).then_some((edge.to, edge))
         }).collect();
         Ok(LocalEmissionPlan { prepared: self.prepared, context: context.clone(), storage, allocators,
-            unique_scope_edges, releases })
+            unique_scope_edges, receipt_guarded, releases })
     }
 }
