@@ -37,6 +37,7 @@ pub enum Value {
     BackedStorage(Arc<BackedStorage>),
     Integer(Term),
     IntegerDifference(super::Difference),
+    IntegerQuotient(super::IntegerQuotient),
     ScaledInteger(super::ScaledInteger),
     Char(char),
     Float32(u32),
@@ -672,7 +673,7 @@ impl Value {
     /// Recognition of an integer observation without exposing its internal
     /// term representation to a Proof or Build consumer.
     pub fn is_integer(&self) -> bool {
-        matches!(self, Self::Integer(_) | Self::IntegerDifference(_) | Self::ScaledInteger(_) | Self::DependentLayout(_) | Self::FloatIntegerProjection(_))
+        matches!(self, Self::Integer(_) | Self::IntegerDifference(_) | Self::IntegerQuotient(_) | Self::ScaledInteger(_) | Self::DependentLayout(_) | Self::FloatIntegerProjection(_))
     }
 
     pub fn input_bool(input: BooleanInput) -> Self { Self::Bool(Condition::Input(input)) }

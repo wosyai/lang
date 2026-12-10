@@ -297,6 +297,16 @@ impl PureOp {
                 if let Value::ScaledInteger(value) = left {
                     if let Some(affine) = divide_affine(path, value, &right, remainder) { return Some(affine); }
                 }
+                if !remainder {
+                    if let Some(quotient) = as_difference(left)
+                        .and_then(|numerator| super::IntegerQuotient::new(numerator, right.clone()))
+                    {
+                        let bounds = quotient.bounds(path);
+                        if &bounds.low? >= ty.low() && &bounds.high? <= ty.high() {
+                            return one(Value::IntegerQuotient(quotient));
+                        }
+                    }
+                }
                 let limits = integer_bounds(path, left)?;
                 let first = limits.low? / &right;
                 let last = limits.high? / &right;
@@ -387,6 +397,9 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
 pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
     -> Option<Condition>
 {
+    if matches!(left, Value::IntegerQuotient(_)) || matches!(right, Value::IntegerQuotient(_)) {
+        return super::IntegerQuotient::compare(path, left, right, relation);
+    }
     if matches!(left, Value::FloatIntegerProjection(_)) || matches!(right, Value::FloatIntegerProjection(_)) {
         return super::FloatIntegerProjection::compare(path, left, right, relation);
     }
@@ -529,6 +542,7 @@ pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<supe
     match value {
         Value::Integer(term) => Some(path.integers().bounds(term)),
         Value::IntegerDifference(term) => Some(path.integers().difference_bounds(term)),
+        Value::IntegerQuotient(value) => Some(value.bounds(path)),
         Value::ScaledInteger(value) => Some(value.bounds(path)),
         Value::FloatIntegerProjection(value) => value.bounds(path),
         _ => None,

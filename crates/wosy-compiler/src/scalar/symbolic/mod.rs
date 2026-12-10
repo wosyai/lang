@@ -53,6 +53,9 @@ pub use integer_float::{IntegerFloat, RoundedIntegerFloat};
 pub use float_projection::FloatProjection;
 pub use float_integer::FloatIntegerProjection;
 
+mod integer_quotient;
+pub use integer_quotient::IntegerQuotient;
+
 mod pure;
 
 pub use pure::{PureOp, PurePartition};
