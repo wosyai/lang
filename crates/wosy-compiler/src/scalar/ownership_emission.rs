@@ -188,6 +188,7 @@ pub(super) struct LocalEmissionPlan<'p> {
     context: Context,
     storage: Vec<LocalStoragePlan>,
     allocators: Vec<(ResourcePort, AllocatorReceipt)>,
+    unique_scope_edges: HashMap<SemanticFlowPoint, SemanticFlowEdge>,
     releases: HashMap<(SemanticFlowPoint, SemanticFlowPoint), Vec<AnchoredRelease>>,
 }
 
@@ -247,7 +248,7 @@ impl BoundLocalEmission<'_, '_> {
         let Some(action) = releases.next() else { return Ok(NamedDisposition::NoImplicitRetirement); };
         if releases.next().is_some() || action.predecessor_partition.is_some() ||
             &action.holder != resource || action.edge.guard != SemanticFlowGuard::Next
-            || !matches!(action.edge.to, SemanticFlowPoint::Leave(SemanticNode::Block(_)))
+            || self.plan.unique_scope_edges.get(&action.edge.to) != Some(&action.edge)
         {
             return Err(NoBranchPartition);
         }
@@ -448,6 +449,14 @@ impl<'p> OwnershipDerivation<'p> {
                 releases.entry((row.edge.from, row.edge.to)).or_default().push(row);
             }
         }
-        Ok(LocalEmissionPlan { prepared: self.prepared, context: context.clone(), storage, allocators, releases })
+        let unique_scope_edges = releases.values().flatten().filter_map(|action| {
+            let edge = action.edge;
+            if !matches!(edge.to, SemanticFlowPoint::Leave(SemanticNode::Block(_))) { return None; }
+            let &target = local.points.get(&edge.to)?;
+            let incoming = local.topology().only_reachable_incoming(target)?;
+            (local.find_emission_edge(edge).ok() == Some(incoming)).then_some((edge.to, edge))
+        }).collect();
+        Ok(LocalEmissionPlan { prepared: self.prepared, context: context.clone(), storage, allocators,
+            unique_scope_edges, releases })
     }
 }

@@ -200,6 +200,13 @@ impl Topology {
         })
     }
 
+    pub(super) fn only_reachable_incoming(&self, to: Point) -> Option<usize> {
+        let reaches = self.reachable_points();
+        let mut incoming = self.incoming().at(to).iter().filter(|(_, source)| reaches[source.0]);
+        let &(edge, _) = incoming.next()?;
+        incoming.next().is_none().then_some(edge)
+    }
+
     fn predecessors_avoiding(incoming: &IncomingTopology, to: Point, cut: &[Point]) -> Vec<bool> {
         let mut reached = vec![false; incoming.offsets.len() - 1];
         let mut queue = vec![to];
