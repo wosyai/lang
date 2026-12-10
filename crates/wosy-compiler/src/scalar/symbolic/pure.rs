@@ -140,6 +140,9 @@ impl PureOp {
                         // different allocations or typed zero-sized fields.
                         p.compare(q, path, Relation::Eq)?
                     }
+                    (Value::Place(SymbolicPlace::StaticUtf8 { text: a, offset: p }),
+                     Value::Place(SymbolicPlace::StaticUtf8 { text: b, offset: q })) if std::sync::Arc::ptr_eq(a, b) =>
+                        p.compare(q, path, Relation::Eq)?,
                     _ => return None,
                 };
                 one(Value::Bool(if *op == Relation::Eq { same } else { Condition::Not(Box::new(same)) }))

@@ -1397,7 +1397,7 @@ fn signed_symbolic_displacement_keeps_word_alignment_and_the_same_value() {
         matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
 }
 
-fn prepare_artifact_fixture(source: &SourceIdentity, cst: &wosy_syntax::CanonicalCstRoot)
+fn prepare_utf8_fixture(source: &SourceIdentity, cst: &wosy_syntax::CanonicalCstRoot)
     -> wosy_compiler::PreparedScalarProject
 {
     let std_source = SourceIdentity::new("project".into(), "std".into(), "bootstrap.w".into(), "r1".into());
@@ -1438,7 +1438,7 @@ fn artifact_names_are_logical_and_declarations_must_be_uniform_over_arrivals() {
         };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-    let prepared = prepare_artifact_fixture(&source, parsed.result.canonical_cst());
+    let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
     let mut engine = PreparedExecution::new(&prepared);
     for (name, uniform) in [("selected", true), ("varying", false)] {
         let id = SemanticBodyId { module: (&source).into(), name: name.into() };
@@ -1473,7 +1473,7 @@ fn a_declaration_name_conflict_can_be_between_two_independent_package_roots() {
         artifact_id() second = fn { identify("Second") };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-    let prepared = prepare_artifact_fixture(&source, parsed.result.canonical_cst());
+    let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
     let mut engine = PreparedExecution::new(&prepared);
     let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
         else { panic!("prepared package"); };
@@ -1729,6 +1729,85 @@ fn explicit_invalidation_keeps_only_the_binding_needed_for_fresh_rebind() {
 }
 
 #[test]
+fn literal_utf8_length_is_the_byte_count_of_the_selected_ordinary_struct() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "text.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        std = namespace std "bootstrap.w";
+        u64() measured = fn {
+            std.utf8 text = "é😀";
+            text.length
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
+    let id = SemanticBodyId { module: (&source).into(), name: "measured".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let [row] = run.returns.as_slice() else { panic!("one byte length"); };
+    assert!(matches!(&row.outputs[..], [Value::Integer(value)] if value == &Term::constant(6)));
+}
+
+#[test]
+fn ordinary_utf8_data_observes_literal_bytes_without_a_runtime_allocation() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "text.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        std = namespace std "bootstrap.w";
+        bool() measured = fn {
+            std.utf8 text = "é😀";
+            unsafe {
+                *?u8 data = text.data;
+                *?u8 second = core.offset<u8>(data, 1);
+                data == text.data && data != second && data != null &&
+                core.load<u8>(data) == 195 && core.load<u8>(second) == 169 &&
+                text.length == 6
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
+    let id = SemanticBodyId { module: (&source).into(), name: "measured".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let [row] = run.returns.as_slice() else { panic!("one byte sequence"); };
+    assert!(matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue));
+}
+
+#[test]
+fn a_symbolic_offset_reads_only_its_corresponding_literal_byte() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "text.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        std = namespace std "bootstrap.w";
+        bool(i64) measured = fn(i) {
+            std.utf8 text = "é";
+            if (i >= 0 && i < 2) {
+                unsafe {
+                    *?u8 pointer = core.offset<u8>(text.data, i);
+                    u8 actual = core.load<u8>(pointer);
+                    (i == 0 && actual == 195) || (i == 1 && actual == 169)
+                }
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
+    let id = SemanticBodyId { module: (&source).into(), name: "measured".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 4);
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(condition)] if row.path.fact(condition) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn runtime_exact_index_observes_only_the_frozen_operand_on_every_arrival() {
     use wosy_compiler::{SemanticConstant, SemanticOperation};
     let source = SourceIdentity::new("project".into(), "fixture".into(), "index.w".into(), "r1".into());
@@ -1761,4 +1840,29 @@ fn runtime_exact_index_observes_only_the_frozen_operand_on_every_arrival() {
     let captured = captured.expect("evaluated read");
     assert_eq!(engine.runtime_exact_index(&root, None, exact.expect("true return"), captured), Some(7.into()));
     assert_eq!(engine.runtime_exact_index(&root, None, broad.expect("false return"), captured), None);
+}
+
+#[test]
+fn an_artifact_name_can_be_an_ordinary_utf8_slice_with_a_proved_static_value() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "text.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        std = namespace std "bootstrap.w";
+        artifact_id() declared = fn {
+            std.utf8 text = "preWorker";
+            unsafe {
+                std.utf8 name = {.data = core.offset<u8>(text.data, 3); .length = 6;};
+                core.declare_artifact(name)
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
+    let id = SemanticBodyId { module: (&source).into(), name: "declared".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = engine.partition_symbolic_callable(body.template_id().expect("template"))
+        else { panic!("typed root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let [row] = run.returns.as_slice() else { panic!("one static name"); };
+    assert!(matches!(&row.outputs[..], [Value::ArtifactId(name)] if name.as_ref() == "Worker"));
 }

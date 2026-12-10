@@ -215,6 +215,9 @@ pub enum SymbolicPlace {
     Cell(CellId),
     ArrayView { source: Box<SymbolicPlace>, generation: super::ArrayInstance },
     Raw { allocation: CellId, offset: super::RawByteAddress },
+    /// An ordinary literal's immutable static backing, not an allocator
+    /// transaction. The Arc retains only actually shared observations.
+    StaticUtf8 { text: Arc<str>, offset: super::RawByteAddress },
     Field { source: Box<SymbolicPlace>, owner: SemanticNominalId, name: String },
     Unbound(SemanticStorageFact),
     Index { source: Box<SymbolicPlace>, index: Term },
@@ -369,7 +372,8 @@ impl PathCondition {
                 (OpaqueRawPointer(_), Null | OpaqueRawPointer(_) | Place(_))
                 | (Null | Place(_), OpaqueRawPointer(_))
                     if entails(PureOp::ComparePointers(Relation::Eq), left, right) => (),
-                (Text(left), Text(right)) | (ArtifactId(left), ArtifactId(right)) if left == right => (),
+                (Text(left), Text(right)) if Arc::ptr_eq(left, right) => (),
+                (ArtifactId(left), ArtifactId(right)) if left == right => (),
                 (Bool(_), Bool(_)) if entails(PureOp::CompareBooleans(Relation::Eq), left, right) => (),
                 (Integer(_) | IntegerDifference(_), Integer(_) | IntegerDifference(_))
                     if entails(PureOp::CompareIntegers(Relation::Eq), left, right) => (),
@@ -443,6 +447,7 @@ impl SymbolicPlace {
             // Existence of the base address alone does not close a
             // projection through a potentially out-of-extent index.
             Self::Raw { .. } => true,
+            Self::StaticUtf8 { text, .. } => !text.is_empty(),
             Self::Field { source, .. } | Self::Payload { source, .. } | Self::ArrayView { source, .. } =>
                 source.has_address(),
             Self::Index { .. } | Self::Unbound(_) => false,
@@ -466,6 +471,8 @@ impl SymbolicPlace {
             (Self::ArrayView { source: left, generation: before }, Self::ArrayView { source: right, generation: after }) =>
                 before == after && source(left, right),
             (Self::Raw { allocation: a, offset: p }, Self::Raw { allocation: b, offset: q }) => a == b && raw_eq(p, q),
+            (Self::StaticUtf8 { text: a, offset: p }, Self::StaticUtf8 { text: b, offset: q }) =>
+                Arc::ptr_eq(a, b) && raw_eq(p, q),
             (Self::Field { source: a, owner: a_owner, name: a_name },
              Self::Field { source: b, owner: b_owner, name: b_name }) =>
                 a_owner == b_owner && a_name == b_name && source(a, b),
@@ -2447,11 +2454,17 @@ impl PreparedExecution<'_> {
                                 }
                                 if matches!(operation, CoreOperationId::ThisArtifactId | CoreOperationId::DeclareArtifact) {
                                     let name = match (operation, args.as_slice()) {
-                                        (CoreOperationId::DeclareArtifact, [Value::Text(name)]) => {
-                                            result.declared_artifacts.entry((root.clone(), ordinal)).and_modify(|known| {
-                                                if known.as_ref().is_some_and(|before| before != name) { *known = None; }
-                                            }).or_insert_with(|| Some(Arc::clone(name)));
-                                            Some(Arc::clone(name))
+                                        (CoreOperationId::DeclareArtifact, [value]) => {
+                                            let name = match inputs.as_slice() {
+                                                [ty] => self.observed_utf8_text(ty, value, &state.path),
+                                                _ => None,
+                                            };
+                                            name.map(|name| {
+                                                result.declared_artifacts.entry((root.clone(), ordinal)).and_modify(|known| {
+                                                    if known.as_ref().is_some_and(|before| before != &name) { *known = None; }
+                                                }).or_insert_with(|| Some(Arc::clone(&name)));
+                                                name
+                                            })
                                         }
                                         (CoreOperationId::ThisArtifactId, []) => match self.location(root, ordinal) {
                                             SemanticLookup::Found(location) => resolver.current_artifact(PreparedSourceSite {
@@ -3776,6 +3789,32 @@ impl PreparedExecution<'_> {
         }
     }
 
+    fn observed_utf8_text(&mut self, ty: &SemanticType, value: &Value, path: &PathCondition)
+        -> Option<Arc<str>>
+    {
+        let SemanticType::Struct { module, name } = ty else { return None; };
+        let owner = SemanticNominalId { module: module.clone(), name: name.clone(),
+            kind: super::super::SemanticNominalKind::Struct };
+        if !self.is_utf8_literal_layout(&owner) { return None; }
+        let record = match value {
+            Value::Text(text) => return Some(Arc::clone(text)),
+            Value::Record(record) => record,
+            _ => return None,
+        };
+        let length = usize::try_from(super::pure::exact_integer_value(path, record.field(&owner, "length")?)?).ok()?;
+        let (text, offset) = match record.field(&owner, "data")? {
+            Value::Null if length == 0 => return Some(Arc::from("")),
+            Value::Place(SymbolicPlace::StaticUtf8 { text, offset }) => (text, offset),
+            // A pointer to other storage does not itself prove its bytes.
+            _ => return None,
+        };
+        let bounds = offset.difference_bounds(&super::RawByteAddress::zero(), path);
+        let start = bounds.low.filter(|value| Some(value) == bounds.high.as_ref())?;
+        let start = usize::try_from(start).ok()?;
+        let bytes = text.as_bytes().get(start..start.checked_add(length)?)?;
+        Some(std::str::from_utf8(bytes).ok()?.into())
+    }
+
     fn shift_transfer(&mut self, root: &Root, node: Node, operation: &ObservedOperation,
         frame: &Frame, path: &PathCondition,
     ) -> Option<super::PurePartition> {
@@ -3869,14 +3908,24 @@ impl PreparedExecution<'_> {
             if op.operation == Op::ReadName { return Some(vec![value.clone()]); }
             return match self.value_projection(root, ordinal) {
                 SemanticLookup::Found(SemanticProjection::Field { owner, name, raw_receiver: false, .. }) => {
-                    let record = match value {
-                        Value::Record(record) => record,
-                        Value::Place(place) => match observe_place(place, memory)? {
-                            Value::Record(record) => record, _ => return None,
-                        },
-                        _ => return None,
+                    let receiver = match value {
+                        Value::Place(place) => observe_place(place, memory)?,
+                        value => value,
                     };
-                    Some(vec![record.field(&owner, &name)?.clone()])
+                    match receiver {
+                        Value::Record(record) => Some(vec![record.field(&owner, &name)?.clone()]),
+                        Value::Text(text) if self.is_utf8_literal_layout(&owner) => match name.as_str() {
+                            "length" if op.ty == SemanticType::Primitive(SemanticPrimitive::U64) =>
+                                Some(vec![Value::Integer(Term::constant(u64::try_from(text.len()).ok()?))]),
+                            "data" if matches!(&op.ty, SemanticType::RawPointer(inner)
+                                if **inner == SemanticType::Primitive(SemanticPrimitive::U8)) =>
+                                Some(vec![Value::Place(SymbolicPlace::StaticUtf8 {
+                                    text: Arc::clone(text), offset: super::RawByteAddress::zero(),
+                                })]),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
                 }
                 // A qualified ordinary module value is not a field projection.
                 SemanticLookup::Absent if matches!(&storage, SemanticStorageFact::Module(_)) => Some(vec![value.clone()]),
@@ -4266,7 +4315,8 @@ fn update_place(
             }
         },
         SymbolicPlace::Unbound(_) | SymbolicPlace::Field { .. } | SymbolicPlace::Index { .. }
-        | SymbolicPlace::Payload { .. } | SymbolicPlace::Raw { .. } | SymbolicPlace::ArrayView { .. } => return false,
+        | SymbolicPlace::Payload { .. } | SymbolicPlace::Raw { .. } | SymbolicPlace::ArrayView { .. }
+        | SymbolicPlace::StaticUtf8 { .. } => return false,
     };
     if memory.observe(&cell).is_some_and(|row| matches!(
         row.state, CellState::Initialized(Value::InvalidatedArray(_))))
@@ -4413,6 +4463,7 @@ fn observed_pointer_operand(value: &Value, memory: &Memory<Value>) -> bool {
             SymbolicPlace::Field { source, .. } | SymbolicPlace::Payload { source, .. }
             | SymbolicPlace::Index { source, .. } => live(source, memory),
             SymbolicPlace::ArrayView { .. } => observe_place(place, memory).is_some(),
+            SymbolicPlace::StaticUtf8 { .. } => true,
             SymbolicPlace::Unbound(_) => false,
         }
     }
@@ -4435,7 +4486,8 @@ fn observe_place<'a>(place: &SymbolicPlace, memory: &'a Memory<Value>) -> Option
             if &value.owner != owner || value.tag != *tag { return None; }
             value.payload.get(*position)
         }
-        SymbolicPlace::Unbound(_) | SymbolicPlace::Index { .. } | SymbolicPlace::Raw { .. } => None,
+        SymbolicPlace::Unbound(_) | SymbolicPlace::Index { .. } | SymbolicPlace::Raw { .. }
+        | SymbolicPlace::StaticUtf8 { .. } => None,
     }
 }
 

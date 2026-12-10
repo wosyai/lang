@@ -258,6 +258,23 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
+    /// Check the ordinary selected std definition used to construct a
+    /// literal, not a replacement type inferred from a field spelling.
+    pub(crate) fn is_utf8_literal_layout(&mut self, owner: &SemanticNominalId) -> bool {
+        use super::super::{SemanticNominalKind, SemanticPrimitive};
+        if owner.kind != SemanticNominalKind::Struct || owner.module.package != "std" || owner.name != "utf8" {
+            return false;
+        }
+        let SemanticLookup::Found(SemanticDefinition::Struct { fields, bit_backing: None, .. }) =
+            self.nominal_definition(owner) else { return false; };
+        let [data, length] = fields.as_slice() else { return false; };
+        let byte_pointer = matches!(&data.ty, SemanticType::RawPointer(inner)
+            if **inner == SemanticType::Primitive(SemanticPrimitive::U8));
+        data.name == "data" && data.bits.is_none() && byte_pointer
+            && length.name == "length" && length.bits.is_none()
+            && length.ty == SemanticType::Primitive(SemanticPrimitive::U64)
+    }
+
     pub(super) fn nominal_definition(&mut self, id: &SemanticNominalId) -> SemanticLookup<SemanticDefinition> {
         only(self.reads.read(SemanticQuery::NominalDefinition(id.clone())), |fact| match fact {
             SemanticFact::Definition(definition) => Some(definition), _ => None,

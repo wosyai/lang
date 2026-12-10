@@ -294,6 +294,29 @@ pub(super) fn transfer(
             result
         }
         (Core::Alloc, _) => open(),
+        (Core::Load, [Value::Place(SymbolicPlace::StaticUtf8 { text, offset })])
+            if *output == SemanticType::Primitive(SemanticPrimitive::U8) =>
+        {
+            let Some((values, pending)) = read_literal_bytes(text, offset, path) else { return Some(open()); };
+            RawTransfer { values: values.into_iter().map(|(path, value)| (path, value, memory.clone())).collect(),
+                open: pending }
+        }
+        (Core::Offset, [Value::Place(SymbolicPlace::StaticUtf8 { text, offset }), index])
+            if type_arguments == [SemanticType::Primitive(SemanticPrimitive::U8)] =>
+        {
+            let Some(address) = offset.index(path, index, 1) else { return Some(open()); };
+            let end = RawByteAddress::at(Term::constant(u64::try_from(text.len()).ok()?));
+            let (Some(nonnegative), Some(within)) = (
+                address.compare(&RawByteAddress::zero(), path, Relation::Ge),
+                address.compare(&end, path, Relation::Le),
+            ) else { return Some(open()); };
+            let valid = Condition::And(Box::new(nonnegative), Box::new(within));
+            let result = Value::Place(SymbolicPlace::StaticUtf8 { text: Arc::clone(text), offset: address });
+            RawTransfer {
+                values: path.refine(&valid, true).into_iter().map(|path| (path, result.clone(), memory.clone())).collect(),
+                open: path.refine(&valid, false),
+            }
+        }
         (Core::Load, [Value::Place(SymbolicPlace::Raw { allocation, offset })]) => {
             let Some(data) = current(allocation) else { return Some(open()); };
             let SemanticLookup::Found(layout) = evaluator.type_layout(root, output) else { return Some(open()); };
@@ -347,6 +370,44 @@ pub(super) fn transfer(
         (Core::Offset, _) => open(),
         _ => return None,
     })
+}
+
+/// Read only bytes that actually occur in the literal. An interval with one
+/// repeated byte contributes one symbolic lane rather than one lane per index.
+fn read_literal_bytes(
+    text: &str, position: &RawByteAddress, path: &PathCondition,
+) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
+    let bytes = text.as_bytes();
+    let bounds = position.difference_bounds(&RawByteAddress::zero(), path);
+    if let Some(index) = bounds.low.as_ref().filter(|low| Some(*low) == bounds.high.as_ref()) {
+        let byte = usize::try_from(index.clone()).ok().and_then(|index| bytes.get(index));
+        return Some(match byte {
+            Some(byte) => (vec![(path.clone(), Value::Integer(Term::constant(*byte)))], Vec::new()),
+            None => (Vec::new(), vec![path.clone()]),
+        });
+    }
+    let span = |start: usize, end: usize| -> Option<Condition> {
+        let start = RawByteAddress::at(Term::constant(u64::try_from(start).ok()?));
+        let end = RawByteAddress::at(Term::constant(u64::try_from(end).ok()?));
+        Some(Condition::And(Box::new(position.compare(&start, path, Relation::Ge)?),
+            Box::new(position.compare(&end, path, Relation::Lt)?)))
+    };
+    let valid = span(0, bytes.len())?;
+    let outside = path.refine(&valid, false);
+    if path.fact(&valid) == super::ConditionFact::AlwaysFalse { return Some((Vec::new(), outside)); }
+    let start = bounds.low.and_then(|x| usize::try_from(x).ok()).unwrap_or(0).min(bytes.len());
+    let end = bounds.high.and_then(|x| usize::try_from(x).ok()).and_then(|x| x.checked_add(1))
+        .unwrap_or(bytes.len()).min(bytes.len());
+    let mut at = start;
+    let mut values = Vec::new();
+    for run in bytes.get(start..end)?.chunk_by(|a, b| a == b) {
+        let next = at + run.len();
+        let lane = span(at, next)?;
+        values.extend(path.refine(&lane, true).into_iter()
+            .map(|path| (path, Value::Integer(Term::constant(run[0])))));
+        at = next;
+    }
+    Some((values, outside))
 }
 
 fn prepared_record_geometry(
