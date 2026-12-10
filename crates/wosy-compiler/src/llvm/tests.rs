@@ -654,13 +654,13 @@ if (inspect() != 7) { core.system_panic(); };
 fn prepared_projected_structural_gate_accepts_disjoint_fixed_array_writes() {
     let source = r#"%%start
 u8() inspect = fn {
-    u8[2] cells = [1, 2];
+    u8[3] cells = [1, 2, 3];
     *!u8 writer = &!cells[1];
-    cells[0] = 8;
+    cells[0], cells[2] = 8, 6;
     *writer = 10;
-    cells[0] + cells[1]
+    cells[0] + cells[1] + cells[2]
 };
-if (inspect() != 18) { core.system_panic(); };
+if (inspect() != 24) { core.system_panic(); };
 %%end
 "#;
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
