@@ -53,6 +53,24 @@ pub struct SemanticFlow {
     pub edges: Vec<SemanticFlowEdge>,
 }
 
+/// Exact association used by both Prepare's flow edges and the consumer
+/// that observes the actual destination and allocation protocol.
+pub(super) fn generator_materializations(structure: &reference::OccurrenceStructure)
+    -> impl Iterator<Item = (usize, usize, usize)> + '_
+{
+    use control::BindingMaterialization as Storage;
+    structure.blocks.iter().enumerate().flat_map(move |(block, region)| {
+        region.items.iter().filter_map(move |item| {
+            let control::BlockItemKind::Binding(binding) = &item.kind else { return None; };
+            if binding.materialization != Storage::GeneratedArray { return None; }
+            let key = (reference::OccurrenceParent::Block(reference::BlockOrdinal(block)),
+                SemanticOperandRole::BindingRoot { item: item.position, output: 0 });
+            let reference::OccurrenceNode::Expression(generator) = structure.edges.get(&key)? else { return None; };
+            Some((generator.0, block, item.position))
+        })
+    })
+}
+
 /// A structural CFG of authored execution, scoped to one prepared body.
 /// Dispatch takes place at its authored module position; its target is
 /// retrieved from the initializer query. Unknown call effects stay unknown.
@@ -78,16 +96,8 @@ pub(super) fn graph(
             Node::Block(ordinal) => ordinal,
         }
     }
-    let fallible_generators = structure.blocks.iter().enumerate().flat_map(|(block, region)| {
-        region.items.iter().filter_map(move |item| {
-            let control::BlockItemKind::Binding(binding) = &item.kind else { return None; };
-            if binding.materialization != Storage::GeneratedArray { return None; }
-            let key = (reference::OccurrenceParent::Block(reference::BlockOrdinal(block)),
-                Role::BindingRoot { item: item.position, output: 0 });
-            let reference::OccurrenceNode::Expression(generator) = structure.edges.get(&key)? else { return None; };
-            Some(generator.0)
-        })
-    }).collect::<HashSet<_>>();
+    let fallible_generators = generator_materializations(structure)
+        .map(|(generator, _, _)| generator).collect::<HashSet<_>>();
     let mut edges = Vec::new();
     let mut push = |from, to, guard| edges.push(SemanticFlowEdge { from, to, guard });
     for (ordinal, row) in occurrences.iter().enumerate() {

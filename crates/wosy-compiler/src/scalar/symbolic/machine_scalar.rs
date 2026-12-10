@@ -223,6 +223,37 @@ fn float_order(primitive: P) -> Option<FiniteOrder> {
 pub(super) fn transfer(
     operation: CoreOperationId, path: &PathCondition, output: &SemanticType, value: &Value,
 ) -> Option<Value> {
+    if let Some(result) = transfer_singleton(operation, path, output, value) {
+        return Some(result);
+    }
+    use CoreOperationId::*;
+    // For monotonically ordered IEEE and integer conversions, identical
+    // *representations* at the endpoints certify every value in between.
+    // The exact transfer still owns poison/range checks; this does not
+    // round, sample, or replace the input domain.
+    let endpoints = match operation {
+        UintToFloat | SintToFloat => {
+            let bounds = super::pure::integer_bounds(path, value)?;
+            (Value::Integer(Term::constant(bounds.low?)), Value::Integer(Term::constant(bounds.high?)))
+        }
+        FloatToSintTrunc | FloatToUintTrunc | FloatTrunc | FloatExtend
+        | FloatFloor | FloatCeil | FloatRoundNearest => {
+            let (order, rank) = FiniteOrder::observe(value)?;
+            if !matches!(order, FiniteOrder::F32 | FiniteOrder::F64) { return None; }
+            let bounds = path.integers().bounds(&rank);
+            (order.value_at(u64::try_from(bounds.low?).ok()?)?,
+             order.value_at(u64::try_from(bounds.high?).ok()?)?)
+        }
+        _ => return None,
+    };
+    let first = transfer_singleton(operation, path, output, &endpoints.0)?;
+    let last = transfer_singleton(operation, path, output, &endpoints.1)?;
+    path.same_observed_value(&first, &last).then_some(first)
+}
+
+fn transfer_singleton(
+    operation: CoreOperationId, path: &PathCondition, output: &SemanticType, value: &Value,
+) -> Option<Value> {
     use CoreOperationId::*;
     let SemanticType::Primitive(output_primitive) = output else { return None; };
     match operation {

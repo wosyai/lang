@@ -277,13 +277,30 @@ pub(super) fn transfer(
     })
 }
 
+// Exact limits of the standard allocator protocol, not analysis quotas.
+pub(super) const STANDARD_ALLOCATION_BYTE_LIMIT: u64 = u32::MAX as u64;
+const STANDARD_ALLOCATION_MAX_ALIGNMENT: u64 = 0x8000_0000;
+
+pub(super) fn allocation_array_success(
+    path: &PathCondition, extent: &Term, element: &ScalarLayout,
+) -> Vec<PathCondition> {
+    if !element.alignment.is_power_of_two() || element.alignment > STANDARD_ALLOCATION_MAX_ALIGNMENT {
+        return Vec::new();
+    }
+    let bound = STANDARD_ALLOCATION_BYTE_LIMIT.checked_div(element.size).unwrap_or(u64::MAX);
+    path.refine(&Condition::And(
+        Box::new(compare(extent.clone(), Term::constant(0), Relation::Ge)),
+        Box::new(compare(extent.clone(), Term::constant(bound), Relation::Le)),
+    ), true)
+}
+
 pub(super) fn allocation_requests(path: &PathCondition, extent: &Term, align: &Value)
     -> Option<Vec<(PathCondition, u64)>>
 {
     let ty = IntegerType::from_primitive(SemanticPrimitive::U64).expect("typed byte extent");
     let valid_size = Condition::And(
         Box::new(compare(extent.clone(), Term::constant(0), Relation::Ge)),
-        Box::new(compare(extent.clone(), Term::constant(u64::from(u32::MAX)), Relation::Le)),
+        Box::new(compare(extent.clone(), Term::constant(STANDARD_ALLOCATION_BYTE_LIMIT), Relation::Le)),
     );
     let mut outcomes = Vec::new();
     for state in path.refine(&valid_size, true) {

@@ -19,8 +19,12 @@ pub struct ObservedOperation {
     pub constant: Option<SemanticConstant>,
 }
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 pub struct PreparedExecution<'p> {
     reads: SemanticQuerySession<'p>,
+    pub(super) graphs: HashMap<SemanticExecutionAddress, Arc<super::ExecutionGraph>>,
     pub(super) prepared: &'p PreparedScalarProject,
 }
 
@@ -37,11 +41,25 @@ fn module_of(root: &SemanticExecutionAddress) -> Option<&SemanticModuleId> {
 
 impl<'p> PreparedExecution<'p> {
     pub fn new(project: &'p PreparedScalarProject) -> Self {
-        Self { reads: project.semantic_queries(), prepared: project }
+        Self { reads: project.semantic_queries(), graphs: HashMap::new(), prepared: project }
     }
 
     pub(crate) fn take_reads(&mut self) -> super::super::SemanticReads {
+        // The next receipt session must observe its own Flow dependencies.
+        self.graphs.clear();
         std::mem::replace(&mut self.reads, self.prepared.semantic_queries()).finish()
+    }
+
+    pub(super) fn generator_materialization(
+        &mut self, root: &SemanticExecutionAddress, ordinal: usize,
+    ) -> SemanticLookup<SemanticBindingInstall> {
+        match self.reads.read(SemanticQuery::GeneratorMaterialization { root: root.clone(), ordinal }) {
+            SemanticLookup::Found(SemanticFact::GeneratorMaterialization { block, item }) =>
+                self.binding_install(root, block, item),
+            SemanticLookup::Absent => SemanticLookup::Absent,
+            SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,
+            _ => SemanticLookup::Unavailable,
+        }
     }
 
     pub(super) fn target_layout(&mut self, root: &SemanticExecutionAddress)

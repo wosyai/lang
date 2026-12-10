@@ -38,6 +38,7 @@ pub enum SemanticQuery {
     AnalysisContainer { root: SemanticExecutionAddress, ordinal: usize },
     PackageCallables { project: String, package: String },
     PackageCallableBindings { project: String, package: String },
+    GeneratorMaterialization { root: SemanticExecutionAddress, ordinal: usize },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -108,6 +109,7 @@ pub enum SemanticFact {
     PackageCallables(Vec<SemanticBodyId>),
     PackageCallableBindings(Vec<(SemanticSymbolId, SemanticType)>),
     AnalysisContainer(AnalysisContainer),
+    GeneratorMaterialization { block: usize, item: usize },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -786,6 +788,15 @@ fn compare_query(
         SemanticQuery::ExpressionAssignment { root, ordinal } => execution(prepared, root)
             .bind(|scope| scope.structure().0.expression_assignments.get(&reference::OccurrenceOrdinal(*ordinal))
                 .cloned().map_or(SemanticLookup::Absent, |row| SemanticLookup::Found(SemanticFact::ExpressionAssignment(row)))),
+        SemanticQuery::GeneratorMaterialization { root, ordinal } => execution(prepared, root)
+            .bind(|scope| {
+                let (structure, _) = scope.structure();
+                let mut bindings = super::flow::generator_materializations(structure)
+                    .filter(|(generator, _, _)| generator == ordinal);
+                let Some((_, block, item)) = bindings.next() else { return SemanticLookup::Absent; };
+                if bindings.next().is_some() { return SemanticLookup::Unavailable; }
+                SemanticLookup::Found(SemanticFact::GeneratorMaterialization { block, item })
+            }),
         SemanticQuery::BindingInstall { root, block, item } => execution(prepared, root)
             .bind(|scope| scope.binding_install(*block, *item).map(SemanticFact::BindingInstall)),
         SemanticQuery::PublishedOutputs { root, block } => execution(prepared, root)

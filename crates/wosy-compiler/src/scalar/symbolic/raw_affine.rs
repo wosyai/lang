@@ -30,8 +30,16 @@ impl RawByteAddress {
             return Some(self.translated(count * stride));
         }
         let Value::Integer(index) = index else { return None; };
-        let offset = self.exact(path)?;
-        Some(Self { input: index.clone(), stride, bias: offset })
+        if let Some(offset) = self.exact(path) {
+            return Some(Self { input: index.clone(), stride, bias: offset });
+        }
+        // If the two coordinates differ by a proved constant, keep their
+        // combined exact scale instead of inventing an unrelated byte offset.
+        let delta = singleton(path.integers().difference_bounds(&Difference::new(index.clone(), self.input.clone())))?;
+        Some(Self {
+            input: self.input.clone(), stride: self.stride.checked_add(stride)?,
+            bias: &self.bias + delta * stride,
+        })
     }
 
     pub(super) fn aligned(&self, path: &PathCondition, alignment: u64) -> bool {
@@ -132,4 +140,30 @@ fn singleton(bounds: IntegerBounds) -> Option<BigInt> {
 fn floor_quotient(numerator: BigInt, divisor: &BigInt) -> BigInt {
     let (integral, remainder) = (&numerator / divisor, &numerator % divisor);
     if remainder < BigInt::ZERO { integral - 1_u8 } else { integral }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbolic::{ConditionFact, EvaluationIds};
+
+    #[test]
+    fn chained_offsets_keep_a_proved_symbolic_displacement() {
+        let mut ids = EvaluationIds::default();
+        let first = Term::generated(ids.next());
+        let second = Term::generated(ids.next());
+        let path = PathCondition::default().constrain_integer(&first, 0, 63).unwrap();
+        let displaced = Condition::Compare(
+            Difference::new(second.clone(), first.clone()).translate(-BigInt::from(1)),
+            Relation::Eq,
+        );
+        let [path] = path.refine(&displaced, true).try_into().expect("one affine guard");
+        let origin = RawByteAddress::zero();
+        let gap = origin.index(&path, &Value::Integer(first.clone()), 4).unwrap()
+            .index(&path, &Value::Integer(second), 4).unwrap();
+        let exact = origin.index(&path, &Value::Integer(first), 8).unwrap().translated(4);
+        assert_eq!(path.fact(&gap.compare(&exact, &path, Relation::Eq).unwrap()), ConditionFact::AlwaysTrue);
+        assert!(gap.aligned(&path, 4));
+        assert!(!gap.aligned(&path, 8));
+    }
 }

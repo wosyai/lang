@@ -7,6 +7,7 @@ use super::super::{
     SemanticFlowPoint, SemanticLookup,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub struct ExecutionGraph {
     root: SemanticExecutionAddress,
@@ -65,9 +66,16 @@ pub enum EdgePath {
 impl super::PreparedExecution<'_> {
     /// Reading a graph records the same typed flow observation relied on by
     /// its consumers. The graph's adjacency index contains no extra facts.
-    pub fn graph(&mut self, root: &SemanticExecutionAddress) -> SemanticLookup<ExecutionGraph> {
+    pub fn graph(&mut self, root: &SemanticExecutionAddress) -> SemanticLookup<Arc<ExecutionGraph>> {
+        if let Some(graph) = self.graphs.get(root) {
+            return SemanticLookup::Found(Arc::clone(graph));
+        }
         match self.flow(root) {
-            SemanticLookup::Found(flow) => SemanticLookup::Found(ExecutionGraph::from_prepared(root.clone(), flow)),
+            SemanticLookup::Found(flow) => {
+                let graph = Arc::new(ExecutionGraph::from_prepared(root.clone(), flow));
+                self.graphs.insert(root.clone(), Arc::clone(&graph));
+                SemanticLookup::Found(graph)
+            },
             SemanticLookup::Absent => SemanticLookup::Absent,
             SemanticLookup::AmbiguousModule => SemanticLookup::AmbiguousModule,
             SemanticLookup::Unavailable => SemanticLookup::Unavailable,
@@ -79,6 +87,30 @@ impl super::PreparedExecution<'_> {
 mod tests {
     use super::*;
     use crate::SemanticModuleId;
+
+    #[test]
+    fn graph_receipts_are_shared_only_inside_one_observation_session() {
+        use crate::{derive_scalar_declarations_from_cst, parse_source, prepare_scalar_project,
+                    ScalarPreparationInputs, ScalarTargetLayout, SemanticQuery};
+        let source = wosy_syntax::SourceIdentity::new("p".into(), "p".into(), "main.w".into(), "r".into());
+        let parsed = parse_source(source.clone(), "%%start u8 initial = 1; %%end".into(), &[]);
+        assert!(parsed.diagnostics.is_empty());
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let root = SemanticExecutionAddress::ModuleInitialization((&source).into());
+        let mut execution = crate::symbolic::PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(first) = execution.graph(&root) else { panic!("prepared graph"); };
+        let SemanticLookup::Found(second) = execution.graph(&root) else { panic!("same graph"); };
+        assert!(Arc::ptr_eq(&first, &second));
+        let receipt = execution.take_reads();
+        assert_eq!(receipt.receipts().filter(|receipt| receipt.query == SemanticQuery::Flow(root.clone())).count(), 1);
+        let SemanticLookup::Found(fresh) = execution.graph(&root) else { panic!("next observation"); };
+        assert!(!Arc::ptr_eq(&first, &fresh));
+        assert_eq!(execution.take_reads().receipts().filter(|receipt|
+            receipt.query == SemanticQuery::Flow(root.clone())).count(), 1);
+    }
 
     #[test]
     fn unrefined_guard_survives_as_deferred_not_a_possible_certificate() {

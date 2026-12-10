@@ -24,6 +24,9 @@ pub enum Value {
     /// particular address, distinct allocation, or permission to read it.
     OpaqueRawPointer(GeneratedSymbol),
     GlobalRegion,
+    /// A binding with an explicitly fallible allocation did not get any
+    /// storage. Address observation is null; there is no readable value.
+    NoAllocation,
     RawAllocation(super::RawAllocation),
     Integer(Term),
     IntegerDifference(super::Difference),
@@ -723,6 +726,7 @@ struct Frame {
     demand_count: usize,
     values: HashMap<Node, Vec<Value>>,
     expression_install: Option<FrozenAssignment>,
+    materialized: BTreeMap<(usize, usize), bool>,
     match_views: HashMap<usize, SymbolicEnum>,
     generations: HashMap<usize, Generation>,
     selected: HashMap<usize, Selected>,
@@ -735,7 +739,7 @@ struct Frame {
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>, demand_authority: Arc<()>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default() }
+        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, materialized: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default() }
     }
 
     fn attach_captures(&mut self, captures: Arc<[CapturedCell]>) {
@@ -1373,7 +1377,6 @@ impl PreparedExecution<'_> {
             SemanticLookup::AmbiguousModule => return SemanticLookup::AmbiguousModule,
             SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
         };
-        let graph = Arc::new(graph);
         let select_root = match (root, binding_entry) {
             (_, Some((target, symbol))) if target.root() == *root =>
                 Some((target, Some(SemanticInvocationTarget::Symbol(symbol)))),
@@ -1393,7 +1396,6 @@ impl PreparedExecution<'_> {
         let mut root_frame = Frame::new(Arc::clone(&graph), arguments, None, Arc::clone(&demand_authority));
         root_frame.instance = root_call.as_ref().map(|call| call.activation.target.clone());
         root_frame.attach_captures(root_captures);
-        let mut graphs = HashMap::from([(root.clone(), Arc::clone(&graph))]);
         let mut initialized = observations.initialized;
         if let Root::ModuleInitialization(module) = root {
             if !initialized.contains(module) { Arc::make_mut(&mut initialized).insert(module.clone()); }
@@ -1614,6 +1616,45 @@ impl PreparedExecution<'_> {
                     }
                     break 'step;
                 }
+                if let Point::MaterializeGenerator { occurrence } = point {
+                    if purpose == EvalPurpose::SnapshotObservation {
+                        result.observation_effects.push(ObservationEffect {
+                            root: root.clone(), point, trace: state.trace.clone(), path: state.path.clone(),
+                            kind: ObservationEffectKind::Explicit(CoreOperationId::Alloc),
+                        });
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    }
+                    let request = (|| {
+                        let SemanticLookup::Found(binding) = self.generator_materialization(root, occurrence) else { return None; };
+                        let [receiver] = binding.receivers.as_slice() else { return None; };
+                        if binding.materialization != SemanticMaterialization::GeneratedArray || receiver.allocator.is_some()
+                            || !matches!(binding.initialization, SemanticBindingStep::Values { primary, .. } if primary == occurrence)
+                        { return None; }
+                        let input = self.generation_inputs(root, occurrence, frame, &state.path)?;
+                        let SemanticLookup::Found(layout) = self.type_layout(root, &input.element) else { return None; };
+                        let edges = graph.successors(point);
+                        let success = *edges.iter().find(|edge| edge.guard == Guard::Materialized { success: true })?;
+                        let failure = *edges.iter().find(|edge| edge.guard == Guard::Materialized { success: false })?;
+                        if edges.len() != 2 { return None; }
+                        Some((success, failure, super::raw::allocation_array_success(&state.path, &input.extent, &layout)))
+                    })();
+                    let Some((success, failure, accepted)) = request else {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    };
+                    for path in accepted {
+                        let mut next = state.clone();
+                        next.path = path;
+                        next.trace.push(TraceStep::Branch { root: root.clone(), edge: success });
+                        work.schedule((success.to, next), current_activation.as_ref());
+                    }
+                    state.trace.push(TraceStep::Branch { root: root.clone(), edge: failure });
+                    state.frames.last_mut().expect("materialization failure frame")
+                        .values.insert(Node::Expression(occurrence), vec![Value::NoAllocation]);
+                    work.schedule((failure.to, state), current_activation.as_ref());
+                    break 'step;
+                }
                 if let Point::Iterate { generator } = point {
                     if !frame.generations.contains_key(&generator) {
                         let Some(input) = self.generation_inputs(root, generator, frame, &state.path) else {
@@ -1723,17 +1764,9 @@ impl PreparedExecution<'_> {
                     if !state.initialized.contains(&target) {
                         Arc::make_mut(&mut state.initialized).insert(target.clone());
                         let address = Root::ModuleInitialization(target.clone());
-                        let scope = match graphs.get(&address) {
-                            Some(scope) => Arc::clone(scope),
-                            None => {
-                                let SemanticLookup::Found(scope) = self.graph(&address) else {
-                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
-                                    break 'step;
-                                };
-                                let scope = Arc::new(scope);
-                                graphs.insert(address, Arc::clone(&scope));
-                                scope
-                            }
+                        let SemanticLookup::Found(scope) = self.graph(&address) else {
+                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                            break 'step;
                         };
                         let start = scope.entry();
                         state.trace.push(TraceStep::Dispatch { from: module.clone(), item, into: target });
@@ -1742,6 +1775,76 @@ impl PreparedExecution<'_> {
                     } else {
                         work.schedule((edge.to, state), current_activation.as_ref());
                     }
+                    break 'step;
+                }
+                if let Point::MaterializeBinding { block, item } = point {
+                    if purpose == EvalPurpose::SnapshotObservation {
+                        result.observation_effects.push(ObservationEffect {
+                            root: root.clone(), point, trace: state.trace.clone(), path: state.path.clone(),
+                            kind: ObservationEffectKind::Explicit(CoreOperationId::Alloc),
+                        });
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    }
+                    // These are Prepare's pre-initializer edges, not guards
+                    // added to running code. Other ownership/materialization
+                    // protocols must execute their actual callbacks.
+                    let request = (|| {
+                        let SemanticLookup::Found(binding) = self.binding_install(root, block, item) else { return None; };
+                        let [receiver] = binding.receivers.as_slice() else { return None; };
+                        let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+                        let ty = receiver.ty.substitute_arguments(arguments)?;
+                        if binding.materialization != SemanticMaterialization::BeforeInitializer || receiver.allocator.is_some() {
+                            return None;
+                        }
+                        let physical_type = match ty {
+                            SemanticType::RuntimeArray { element } => {
+                                // Widening a fixed literal does not allocate
+                                // the size of a runtime array descriptor.
+                                let SemanticBindingStep::Values { primary, .. } = binding.initialization else { return None; };
+                                let SemanticLookup::Found(source) = self.operation(root, primary) else { return None; };
+                                if source.operation != Op::ConstructArray { return None; }
+                                let literal = source.ty.substitute_arguments(arguments)?;
+                                if !matches!(&literal, SemanticType::Array { element: actual, .. } if actual == &element) {
+                                    return None;
+                                }
+                                literal
+                            }
+                            ty @ (SemanticType::Struct { .. } | SemanticType::Array { .. }) => ty,
+                            _ => return None,
+                        };
+                        let SemanticLookup::Found(layout) = self.type_layout(root, &physical_type) else { return None; };
+                        let [first, second] = graph.successors(point) else { return None; };
+                        let (success, failure) = match (first.guard, second.guard) {
+                            (Guard::Materialized { success: true }, Guard::Materialized { success: false }) => (*first, *second),
+                            (Guard::Materialized { success: false }, Guard::Materialized { success: true }) => (*second, *first),
+                            _ => return None,
+                        };
+                        let size = Term::constant(layout.size);
+                        let align = Value::Integer(Term::constant(layout.alignment));
+                        let accepted = super::raw::allocation_requests(&state.path, &size, &align)?;
+                        Some((receiver.storage.clone(), success, failure, accepted))
+                    })();
+                    let Some((storage, success, failure, accepted)) = request else {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    };
+                    for (path, _) in accepted {
+                        let mut next = state.clone();
+                        next.path = path;
+                        next.trace.push(TraceStep::Branch { root: root.clone(), edge: success });
+                        next.frames.last_mut().expect("materialization frame").materialized.insert((block, item), true);
+                        work.schedule((success.to, next), current_activation.as_ref());
+                    }
+                    let slot = SymbolicPlace::Unbound(storage);
+                    let frame = state.frames.last_mut().expect("materialization failure frame");
+                    if !update_place(slot, Value::NoAllocation, frame, &mut state.modules, &mut state.memory, &state.path, ids) {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    };
+                    frame.materialized.insert((block, item), false);
+                    state.trace.push(TraceStep::Branch { root: root.clone(), edge: failure });
+                    work.schedule((failure.to, state), current_activation.as_ref());
                     break 'step;
                 }
                 if let Point::AnalysisGate { occurrence, condition } = point {
@@ -2340,17 +2443,9 @@ impl PreparedExecution<'_> {
                             result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                             break 'step;
                         }
-                        let callee_graph = match graphs.get(&target) {
-                            Some(graph) => Arc::clone(graph),
-                            None => {
-                                let SemanticLookup::Found(flow) = self.graph(&target) else {
-                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
-                                    break 'step;
-                                };
-                                let flow = Arc::new(flow);
-                                graphs.insert(target, Arc::clone(&flow));
-                                flow
-                            }
+                        let SemanticLookup::Found(callee_graph) = self.graph(&target) else {
+                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                            break 'step;
                         };
                         let start = callee_graph.entry();
                         state.trace.push(match &selected_target {
@@ -2961,6 +3056,7 @@ impl PreparedExecution<'_> {
     ) -> bool {
         match point {
             Point::Enter(_) => true,
+            Point::MaterializationFailed { block, item } => state.materialized.get(&(block, item)) == Some(&false),
             Point::Item { block, item } => {
                 let (slot, signature) = match self.local_closure_binding(root, block, item) {
                     SemanticLookup::Found(row) => row,
@@ -3028,9 +3124,20 @@ impl PreparedExecution<'_> {
                 let SemanticLookup::Found(binding) = self.binding_install(root, block, item) else {
                     return false;
                 };
-                if binding.materialization != SemanticMaterialization::Infallible
-                    || binding.receivers.iter().any(|r| r.allocator.is_some())
-                { return false; }
+                match binding.materialization {
+                    SemanticMaterialization::Infallible => (),
+                    SemanticMaterialization::BeforeInitializer => match state.materialized.remove(&(block, item)) {
+                        Some(true) => (),
+                        Some(false) => return true, // no initializer executed on this edge
+                        None => return false,
+                    },
+                    SemanticMaterialization::GeneratedArray => {
+                        let SemanticBindingStep::Values { primary, .. } = binding.initialization else { return false; };
+                        let Some(Value::SparseArray(_) | Value::NoAllocation) =
+                            one(&state.values, Node::Expression(primary)) else { return false; };
+                    }
+                }
+                if binding.receivers.iter().any(|r| r.allocator.is_some()) { return false; }
                 for receiver in binding.receivers {
                     let initial = match &binding.initialization {
                         SemanticBindingStep::Uninitialized => None,
@@ -3417,6 +3524,11 @@ impl PreparedExecution<'_> {
             Op::CheckedAddress(_) | Op::RawAddress => {
                 let Value::Place(place) = one(&state.values, child(Role::ExpressionPlace)?)?
                     else { return None; };
+                if let SymbolicPlace::Cell(cell) = place {
+                    if matches!(memory.observe(cell)?.state, CellState::Initialized(Value::NoAllocation)) {
+                        return Some(vec![Value::Null]);
+                    }
+                }
                 let place = if matches!(op.operation, Op::CheckedAddress(_)) {
                     freeze_array_place(place, memory)
                 } else if contains_array_view(place) {
@@ -3752,6 +3864,7 @@ fn stored_value<'a>(
 
 fn initialized_cell<'m>(cell: &CellId, memory: &'m Memory<Value>) -> Option<&'m Value> {
     match memory.observe(cell)?.state {
+        CellState::Initialized(Value::NoAllocation) => None,
         CellState::Initialized(value) => Some(value), _ => None,
     }
 }
