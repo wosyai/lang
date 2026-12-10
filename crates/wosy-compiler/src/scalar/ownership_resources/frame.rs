@@ -8,6 +8,7 @@ pub(in crate::scalar) struct FrameStorageInputs<'a> {
     observable_loans: BTreeSet<Loan>,
     issued: HashMap<&'a SemanticStorageFact, Vec<Loan>>,
     captured: std::collections::HashSet<&'a SemanticStorageFact>,
+    owner_mutations: BTreeSet<usize>,
     opaque_storage_effect: bool,
 }
 
@@ -31,8 +32,27 @@ impl<'a> FrameStorageInputs<'a> {
         let captured = facts.closures.iter().filter(|row| reachable[row.at.0])
             .flat_map(|row| &row.construction.cells).filter(|cell| cell.owner == facts.root)
             .map(|cell| &cell.storage).collect();
-        let opaque_storage_effect = observed.resources.iter().any(|(operation, _)|
-            reachable[operation.point.0] && !matches!(operation.intent, ResourceIntent::AllocateRaw { .. }))
+        let mut owner_mutations = BTreeSet::new();
+        let mut unresolved_mutation = false;
+        for (operation, source) in &observed.resources {
+            if !reachable[operation.point.0] { continue; }
+            match operation.intent {
+                ResourceIntent::AllocateRaw { .. } => {}
+                ResourceIntent::ReleaseChecked { .. } | ResourceIntent::Invalidate { .. } => {
+                    if let Some(source) = source.as_ref().filter(|source|
+                        !source.incomplete && source.external.is_empty() && !source.roots.is_empty()
+                            && source.roots.iter().all(|loan| source.exact_binding_roots.contains_key(loan)))
+                    {
+                        owner_mutations.extend(source.exact_binding_roots.values().copied());
+                    } else {
+                        unresolved_mutation = true;
+                        break;
+                    }
+                }
+                _ => { unresolved_mutation = true; break; }
+            }
+        }
+        let opaque_storage_effect = unresolved_mutation
             || facts.places.iter().any(|row| reachable[facts.points[&row.point].0]
                 && (row.intent == AccessIntent::ExposeRawAddress
                     || row.intent == AccessIntent::Write
@@ -42,12 +62,12 @@ impl<'a> FrameStorageInputs<'a> {
             || facts.transfers.iter().any(|row| reachable[row.commit.0] && matches!(&row.target,
                 TransferTarget::Binding(storage) if !matches!(storage, SemanticStorageFact::Local(_))));
         Self { facts, reborrows: ReborrowIndex::new(&observed.reborrow_grants),
-            observable_loans, issued, captured, opaque_storage_effect }
+            observable_loans, issued, captured, owner_mutations, opaque_storage_effect }
     }
 
     pub(in crate::scalar) fn permits(&self, index: usize) -> bool {
         let Some(site) = self.facts.bindings.get(index) else { return false; };
-        if self.opaque_storage_effect || self.captured.contains(&site.storage)
+        if self.opaque_storage_effect || self.owner_mutations.contains(&index) || self.captured.contains(&site.storage)
             || site.allocator.is_some() || site.success_edge.is_some() || site.lexical_exit.is_none()
             || !site.initializes_value || !matches!(site.storage, SemanticStorageFact::Local(_))
             || !matches!(site.ty, SemanticType::Primitive(_))
