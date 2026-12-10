@@ -11,6 +11,7 @@ struct FrameStorageInputs<'a> {
     observable_backing: std::collections::HashSet<&'a SemanticStorageFact>,
     captured: std::collections::HashSet<&'a SemanticStorageFact>,
     owner_mutations: BTreeSet<usize>,
+    may_reach_unknown_transfer: Vec<bool>,
     opaque_storage_effect: bool,
 }
 
@@ -62,29 +63,36 @@ impl<'a> FrameStorageInputs<'a> {
                     || row.intent == AccessIntent::Write
                         && !matches!(row.place.ty, SemanticType::Primitive(_))
                         && !matches!(row.place.root, PlaceRoot::Storage(SemanticStorageFact::Local(_)))))
-            || !observed.unresolved_transfers.is_empty() && {
-                // Only actual checked-address issuance into a local
-                // binding is accounted for by the loan family instead
-                // of an unresolved ownership transfer. Call/return or
-                // unknown origins are still not a placement proof.
-                let borrows = facts.sites.iter().filter_map(|site| match facts.point_anchors[site.creation.0] {
-                    SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) => Some(ordinal),
-                    _ => None,
-                }).collect::<std::collections::HashSet<_>>();
-                observed.unresolved_transfers.iter().any(|&index| {
-                    let transfer = &facts.transfers[index];
-                    !(transfer.projection == 0 && borrows.contains(&transfer.producer)
-                        && matches!(&transfer.target, TransferTarget::Binding(SemanticStorageFact::Local(_))))
-                })
-            }
             || facts.transfers.iter().any(|row| reachable[row.commit.0] && matches!(&row.target,
                 TransferTarget::Binding(storage) if !matches!(storage, SemanticStorageFact::Local(_))));
-        Self { facts, observable_backing, captured, owner_mutations, opaque_storage_effect }
+        // A transfer can carry this backing only after the exact slot
+        // is installed. One reverse traversal checks this for all slots,
+        // including earlier textual transfers reachable through a loop.
+        let may_reach_unknown_transfer = if observed.unresolved_transfers.is_empty() {
+            Vec::new()
+        } else {
+            // Storing an actual checked-address result in a local slot
+            // is accounted for by the loan family above.
+            let borrows = facts.sites.iter().filter_map(|site| match facts.point_anchors[site.creation.0] {
+                SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) => Some(ordinal),
+                _ => None,
+            }).collect::<std::collections::HashSet<_>>();
+            let unknown = observed.unresolved_transfers.iter().filter_map(|&index| {
+                let transfer = &facts.transfers[index];
+                let local_borrow = transfer.projection == 0 && borrows.contains(&transfer.producer)
+                    && matches!(&transfer.target, TransferTarget::Binding(SemanticStorageFact::Local(_)));
+                (!local_borrow).then_some(transfer.commit)
+            }).collect::<Vec<_>>();
+            if unknown.is_empty() { Vec::new() }
+            else { Topology::predecessors_of_any(topology.incoming(), unknown, &[]) }
+        };
+        Self { facts, observable_backing, captured, owner_mutations, may_reach_unknown_transfer, opaque_storage_effect }
     }
 
     fn permits(&self, index: usize) -> bool {
         let Some(site) = self.facts.bindings.get(index) else { return false; };
-        if self.opaque_storage_effect || self.owner_mutations.contains(&index) || self.captured.contains(&site.storage)
+        if self.opaque_storage_effect || self.may_reach_unknown_transfer.get(site.install.0) == Some(&true)
+            || self.owner_mutations.contains(&index) || self.captured.contains(&site.storage)
             || site.success_edge.is_some() || site.lexical_exit.is_none()
             || !site.initializes_value || !matches!(site.storage, SemanticStorageFact::Local(_))
             || !supports_type(&site.ty)

@@ -223,8 +223,11 @@ impl Topology {
     }
 
     fn predecessors_avoiding(incoming: &IncomingTopology, to: Point, cut: &[Point]) -> Vec<bool> {
+        Self::predecessors_of_any(incoming, vec![to], cut)
+    }
+
+    fn predecessors_of_any(incoming: &IncomingTopology, mut queue: Vec<Point>, cut: &[Point]) -> Vec<bool> {
         let mut reached = vec![false; incoming.offsets.len() - 1];
-        let mut queue = vec![to];
         while let Some(point) = queue.pop() {
             if cut.contains(&point) || std::mem::replace(&mut reached[point.0], true) { continue; }
             queue.extend(incoming.at(point).iter().map(|&(_, source)| source));
