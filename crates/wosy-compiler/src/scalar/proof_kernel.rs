@@ -108,6 +108,15 @@ pub trait ProofEngine {
         Ok(vec![state])
     }
 
+    /// Continue a derivation on exact rows that establish the proposition.
+    /// Deferred rows keep the enclosing derivation open. They never supply
+    /// an assumption to the surviving rows or a reusable certificate.
+    fn establish_partition(
+        &mut self, state: Self::State, proposition: &Self::Goal,
+    ) -> Result<(Vec<Self::State>, Option<Self::Failure>), Self::Failure> {
+        self.establish_states(state, proposition).map(|states| (states, None))
+    }
+
     /// Insert a verified proposition into the local derivation context.
     fn with_established(&mut self, state: Self::State, proposition: &Self::Goal) -> Self::State;
 
@@ -228,6 +237,20 @@ fn record_rule_failure<E: ProofEngine>(
     Ok(())
 }
 
+fn demand_established<E: ProofEngine>(
+    engine: &mut E, state: E::State, proposition: &E::Goal, span: ByteSpan,
+    pending: &mut Option<ProofFailure<E::Failure>>,
+) -> Result<Vec<E::State>, ProofFailure<E::Failure>> {
+    let failure = |reason| ProofFailure { span, reason: ProofFailureKind::Goal(reason) };
+    let (states, deferred) = engine.establish_partition(state, proposition).map_err(failure)?;
+    if let Some(reason) = deferred {
+        pending.get_or_insert_with(|| failure(reason));
+    } else if states.is_empty() {
+        return Err(missing_partition(span));
+    }
+    Ok(states)
+}
+
 fn run<E: ProofEngine>(
     engine: &mut E,
     branch: Branch<E::State, E::Goal>,
@@ -244,8 +267,7 @@ fn run<E: ProofEngine>(
                 let failure = |reason| ProofFailure { span: step.span, reason: ProofFailureKind::Goal(reason) };
                 match &step.rule {
                     ProofRule::Show(proposition) => {
-                        let states = engine.establish_states(state, proposition).map_err(failure)?;
-                        if states.is_empty() { return Err(missing_partition(step.span).into()); }
+                        let states = demand_established(engine, state, proposition, step.span, pending)?;
                         for state in states {
                             let updated = engine.with_established_states(state, proposition);
                             if updated.is_empty() { return Err(missing_partition(step.span).into()); }
@@ -265,8 +287,7 @@ fn run<E: ProofEngine>(
                         next.extend(specialized.into_iter().map(|state| Branch { state, goal: goal.clone() }));
                     }
                     ProofRule::Rewrite { equality, occurrence } => {
-                        let states = engine.establish_states(state, equality).map_err(failure)?;
-                        if states.is_empty() { return Err(missing_partition(step.span).into()); }
+                        let states = demand_established(engine, state, equality, step.span, pending)?;
                         let GoalState::Open(current) = goal else {
                             return Err(ProofFailure { span: step.span, reason: ProofFailureKind::NoOutstandingGoal }.into());
                         };
@@ -287,11 +308,9 @@ fn run<E: ProofEngine>(
                         let cases = engine.witness_cases(state, current, value).map_err(failure)?;
                         if cases.is_empty() { return Err(missing_partition(step.span).into()); }
                         for (state, domain, predicate) in cases {
-                            let scoped = engine.establish_states(state, &domain).map_err(failure)?;
-                            if scoped.is_empty() { return Err(missing_partition(step.span).into()); }
+                            let scoped = demand_established(engine, state, &domain, step.span, pending)?;
                             for state in scoped {
-                                let closes = engine.establish_states(state, &predicate).map_err(failure)?;
-                                if closes.is_empty() { return Err(missing_partition(step.span).into()); }
+                                let closes = demand_established(engine, state, &predicate, step.span, pending)?;
                                 next.extend(closes.into_iter().map(|state| Branch { state, goal: GoalState::Established }));
                             }
                         }
@@ -355,14 +374,11 @@ pub fn verify_returning_states<E: ProofEngine>(
         for Branch { state, goal } in branches {
             let unresolved = engine.unresolved_refutation(&state);
             let closed = match goal {
-                GoalState::Open(goal) => match engine.establish_states(state, &goal) {
-                    Ok(closed) if !closed.is_empty() => closed,
-                    Ok(_) => {
-                        record_rule_failure(engine, unresolved, missing_partition(goal_span), &mut pending_refutation)?;
-                        continue;
-                    }
-                    Err(reason) => {
-                        let failure = ProofFailure { span: goal_span, reason: ProofFailureKind::Goal(reason) };
+                GoalState::Open(goal) => match demand_established(engine, state, &goal, goal_span,
+                    &mut pending_refutation)
+                {
+                    Ok(closed) => closed,
+                    Err(failure) => {
                         record_rule_failure(engine, unresolved, failure, &mut pending_refutation)?;
                         continue;
                     }
@@ -409,6 +425,15 @@ mod tests {
 
         fn establish(&mut self, state: &Self::State, proposition: &Self::Goal) -> Result<(), Self::Failure> {
             state.contains(proposition).then_some(()).ok_or(*proposition)
+        }
+
+        fn establish_partition(
+            &mut self, state: Self::State, proposition: &Self::Goal,
+        ) -> Result<(Vec<Self::State>, Option<Self::Failure>), Self::Failure> {
+            match *proposition {
+                "partly known" => Ok((vec![state], Some("still open"))),
+                _ => self.establish_states(state, proposition).map(|states| (states, None)),
+            }
         }
 
         fn with_established(&mut self, mut state: Self::State, proposition: &Self::Goal) -> Self::State {
@@ -478,6 +503,19 @@ mod tests {
         assert_eq!(verify_returning_states(&mut Facts, [(state.clone(), "goal")], GOAL, &make_cases("false")),
             Err(ProofFailure { span: GOAL, reason: ProofFailureKind::Goal("false") }));
         assert_eq!(verify_returning_states(&mut Facts, [(state, "goal")], GOAL, &make_cases("goal")),
+            Err(ProofFailure { span: STEP, reason: ProofFailureKind::Goal("still open") }));
+    }
+
+    #[test]
+    fn known_rows_can_refute_a_later_step_without_clearing_pending_establishment() {
+        let state = BTreeSet::from(["goal"]);
+        let steps = |later| [
+            ProofStep { span: STEP, rule: ProofRule::Show("partly known") },
+            ProofStep { span: GOAL, rule: ProofRule::Show(later) },
+        ];
+        assert_eq!(verify_returning_states(&mut Facts, [(state.clone(), "goal")], GOAL, &steps("false")),
+            Err(ProofFailure { span: GOAL, reason: ProofFailureKind::Goal("false") }));
+        assert_eq!(verify_returning_states(&mut Facts, [(state, "goal")], GOAL, &steps("goal")),
             Err(ProofFailure { span: STEP, reason: ProofFailureKind::Goal("still open") }));
     }
 
