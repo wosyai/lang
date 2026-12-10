@@ -1572,10 +1572,47 @@ struct Packet { u8 prefix; u32 payload; }
             Placement { receiver: 0, materialization: *materialization }, 0)
             .expect("exact projected address and parent receipt");
         assert!(result.requires_original_base());
+        let base = result.original_backing.as_ref().expect("parent placement is carried");
+        assert_eq!(base.resource, result.returned_owner[0].allocation);
+        assert_eq!(base.ty, local.bindings[0].ty);
+        assert_ne!(base.acquired, result.returned_owner[0].edge);
         let address = result.returned_address.as_ref().unwrap();
         assert_eq!(address.storage_root(), Some(&local.bindings[0].storage));
         assert!(matches!(address.suffix(), [Segment::Field { name, .. }] if name == "payload"));
         assert_eq!(result.returned_owner[0].guard, ReleaseGuard::ProvenLive);
+    }
+
+    #[test]
+    fn returning_custom_storage_keeps_the_selected_individual_callback() {
+        use super::super::ownership_analysis::{derive, local_reference_owner_handoff, BodyDerivation};
+        use super::super::ownership_resources::Placement;
+        let (prepared, root) = prepare(r#"
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Packet { u8 payload; }
+*Packet() inspect = fn {
+    Heap heap = {
+        .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+        .free = fn(address) { unsafe { core.free(address, core.global_region()); } };
+    };
+    $heap Packet packet = { .payload = 7; };
+    &packet
+};
+"#);
+        let context = Context::validated(&root, None).expect("prepared root");
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let BodyDerivation::Observed { local, observed, .. } = &analysis.bodies[&context]
+            else { panic!("typed owner"); };
+        let receiver = 1;
+        let binding = &local.bindings[receiver];
+        let [materialization] = local.topology().outgoing(binding.install)
+            else { panic!("known installation edge"); };
+        let result = local_reference_owner_handoff(local, observed,
+            Placement { receiver, materialization: *materialization }, 0)
+            .expect("exact individual allocator selection");
+        let receipt = result.returned_allocator.as_ref().expect("custom owner has a captured callback");
+        assert_eq!(receipt.acquired, super::super::ownership_analysis::edge_anchor(local, *materialization).unwrap());
+        assert_ne!(receipt.acquired, result.returned_owner[0].edge);
+        assert!(!result.requires_original_base());
     }
 
     #[test]

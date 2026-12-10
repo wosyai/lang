@@ -1052,6 +1052,13 @@ pub(super) struct AnchoredHandoff {
     pub(super) output: usize,
 }
 
+/// Identify the allocation before projecting the returned checked address.
+pub(super) struct OriginalBacking {
+    pub(super) resource: ResourcePort,
+    pub(super) acquired: SemanticFlowEdge,
+    pub(super) ty: SemanticType,
+}
+
 pub(super) struct PlannedOwnerHandoff {
     /// A receipt must not materialize ownership on a normal return
     /// where the producing body never transferred the backing.
@@ -1061,6 +1068,7 @@ pub(super) struct PlannedOwnerHandoff {
     /// The callee's actual checked address; when interior, the stored
     /// receipt must supply the original allocation base separately.
     pub(super) returned_address: Option<super::ownership_subplaces::Path>,
+    pub(super) original_backing: Option<OriginalBacking>,
     /// An individual custom backing retains this exact callback and its
     /// environment; it never silently becomes a standard allocation.
     pub(super) returned_allocator: Option<super::ownership_emission::AllocatorReceipt>,
@@ -1108,8 +1116,13 @@ pub(super) fn local_reference_owner_handoff(
     let binding = &local.bindings[placement.receiver];
     let birth = binding.success_edge.filter(|&edge| edge == placement.materialization);
     let mut plan = anchor_owner_handoff(local, ports, allocation, route, birth)?;
+    let acquired = edge_anchor(local, placement.materialization)?;
+    if plan.requires_original_base() {
+        plan.original_backing = Some(OriginalBacking {
+            resource: allocation.clone(), acquired, ty: binding.ty.clone(),
+        });
+    }
     if let Some(allocator) = &binding.allocator {
-        let acquired = edge_anchor(local, placement.materialization)?;
         plan.returned_allocator = Some(local.capture_allocator(allocator, acquired, placement.materialization)?);
     }
     Ok(plan)
@@ -1156,7 +1169,7 @@ fn anchor_owner_handoff(
         Some(&BTreeSet::from([ownership_resources::State::Transferred]));
     let local_releases = anchor_release_schedule(local, ports, allocation, route)?;
     Ok(PlannedOwnerHandoff { owns_on_all_normal_returns, local_releases, returned_owner,
-        returned_address, returned_allocator: None })
+        returned_address, original_backing: None, returned_allocator: None })
 }
 
 pub(super) fn edge_anchor(local: &LocalOriginFacts, index: usize) -> Result<SemanticFlowEdge, OpenReleaseSchedule> {
