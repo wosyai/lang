@@ -1124,6 +1124,7 @@ pub(super) struct ResourceContinuation {
     /// still needs version/lifetime proof before it identifies an instance.
     pub(super) bindings: BTreeSet<usize>,
     pub(super) projected: Vec<super::ownership_subplaces::Path>,
+    pub(super) unknown_selector: bool,
     /// Loans actually live past this transition. The operand's final use
     /// at the resource operation itself does not create a continuation.
     pub(super) live_after: BTreeSet<Loan>,
@@ -1179,6 +1180,14 @@ fn resource_continuations(
             }
         }
         let projected = trace.iter().flat_map(|row| row.projected_roots.values().cloned()).collect::<Vec<_>>();
+        bindings.extend(projected.iter().filter_map(|path|
+            path.storage_root().and_then(|root| roots.get(root).copied().flatten())));
+        let unknown_selector = match event.intent {
+            // Raw/region identity is not implied by a slot or nominal type.
+            ResourceIntent::ReleaseRaw { .. } | ResourceIntent::ReleaseAll { .. } => true,
+            _ => !trace.as_ref().is_some_and(|trace| !trace.incomplete && trace.external.is_empty()
+                && trace.roots.len() == trace.exact_binding_roots.len() + trace.projected_roots.len()),
+        };
         for &(edge, successor) in endpoints.get(&event.point).into_iter().flatten() {
             let reachable = solver.candidates_at(successor).collect::<Vec<_>>();
             let live_after = reachable.into_iter().filter_map(|(loan, origin)|
@@ -1191,12 +1200,13 @@ fn resource_continuations(
                     Some(PlaceRoot::Storage(storage)) if roots.get(storage).copied().flatten()
                         .is_some_and(|binding| bindings.contains(&binding))
                         => { candidates_for_changed_owner.insert(loan); }
-                    Some(PlaceRoot::Storage(storage)) if roots.get(storage).copied().flatten().is_some() => (),
+                    Some(PlaceRoot::Storage(storage))
+                        if !unknown_selector && roots.get(storage).copied().flatten().is_some() => (),
                     _ => { unknown_live_origins.insert(loan); }
                 }
             }
             result.push(ResourceContinuation { operation, edge, change, bindings: bindings.clone(),
-                projected: projected.clone(), live_after, candidates_for_changed_owner, unknown_live_origins });
+                projected: projected.clone(), unknown_selector, live_after, candidates_for_changed_owner, unknown_live_origins });
         }
     }
     result

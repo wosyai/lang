@@ -44,6 +44,13 @@ impl Path {
         Self { root: PathRoot::Storage(storage.clone()), segments: Vec::new() }
     }
 
+    pub(super) fn storage_root(&self) -> Option<&SemanticStorageFact> {
+        match &self.root {
+            PathRoot::Storage(storage) => Some(storage),
+            PathRoot::Value { .. } => None,
+        }
+    }
+
     pub(super) fn origin(&self) -> OriginKey {
         if self.segments.is_empty() {
             match &self.root {
