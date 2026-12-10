@@ -96,6 +96,17 @@ pub(super) fn retire_returned_storage<'ctx, 'module>(
 ) -> Result<(), String> {
     let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
         .ok_or("returned allocation release outside a function")?;
+    let standard_release = |state: &EmitState<'ctx, 'module>| -> Result<(), String> {
+        declare_core_runtime(context, state.module);
+        let routine = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing standard owner retirement")?;
+        state.builder.build_call(routine, &[address.into()], "return_result_release").map_err(builder_error)?;
+        Ok(())
+    };
+    // A statically standard receipt needs no allocator dispatch. This
+    // inspects an LLVM constant, not the program's pointer at runtime.
+    if release.drop_view == context.ptr_type(AddressSpace::default()).const_null() {
+        return standard_release(state);
+    }
     let selected = context.append_basic_block(function, "returned.storage.selected");
     let standard = context.append_basic_block(function, "returned.storage.standard");
     let resume = context.append_basic_block(function, "returned.storage.retired");
@@ -107,9 +118,7 @@ pub(super) fn retire_returned_storage<'ctx, 'module>(
     runtime_array::call_captured_release(context, state, address, release)?;
     state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
     state.builder.position_at_end(standard);
-    declare_core_runtime(context, state.module);
-    let routine = state.module.get_function(CORE_FREE_SYMBOL).ok_or("missing standard owner retirement")?;
-    state.builder.build_call(routine, &[address.into()], "return_result_release").map_err(builder_error)?;
+    standard_release(state)?;
     state.builder.build_unconditional_branch(resume).map_err(builder_error)?;
     state.builder.position_at_end(resume);
     Ok(())
