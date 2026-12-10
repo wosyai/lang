@@ -171,6 +171,26 @@ impl PureOp {
                     return one(right.clone());
                 }
 
+                if wraps && is_layout_u64() {
+                    // Translation in Z/(2^64) is exact for every
+                    // admissible layout and preserves later cancellation.
+                    let singleton = |value| exact_integer_value(path, value)
+                        .and_then(|x| u64::try_from(x).ok());
+                    match (left, right) {
+                        (Value::DependentLayout(layout), other) => {
+                            if let Some(delta) = singleton(other) {
+                                return one(Value::DependentLayout(layout.wrapping_add(delta, subtract)));
+                            }
+                        }
+                        (other, Value::DependentLayout(layout)) if !subtract => {
+                            if let Some(delta) = singleton(other) {
+                                return one(Value::DependentLayout(layout.wrapping_add(delta, false)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
                 let ordinary = if subtract { difference(path, left, right) } else { sum(path, left, right) };
                 if let Some(arithmetic) = ordinary {
                     return if wraps { wrap_difference(ty, path, arithmetic) }
@@ -348,6 +368,12 @@ pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Val
     if matches!(left, Value::DependentLayout(_)) || matches!(right, Value::DependentLayout(_)) {
         if matches!((left, right), (Value::DependentLayout(a), Value::DependentLayout(b)) if a == b) {
             return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+        }
+        if let (Value::DependentLayout(a), Value::DependentLayout(b)) = (left, right) {
+            if a.shares_observation(b) && matches!(relation, Relation::Eq | Relation::Ne) {
+                // Distinct modular offsets of one value can never coincide.
+                return Some(Condition::Constant(relation == Relation::Ne));
+            }
         }
         let bounds = |value: &Value| match value {
             Value::DependentLayout(layout) => Some(layout.comparison_bounds()),

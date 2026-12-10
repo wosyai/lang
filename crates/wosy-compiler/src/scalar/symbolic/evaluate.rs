@@ -567,14 +567,29 @@ pub struct DependentLayout {
     target: crate::ScalarTargetLayout,
     parameter: usize,
     operation: CoreOperationId,
+    /// Canonical offset in the U64 wrapping arithmetic domain.
+    wrapping_offset: u64,
 }
 
 impl DependentLayout {
-    /// The ABI query returns U64; an actual alignment is nonzero. These
+    pub(super) fn shares_observation(&self, other: &Self) -> bool {
+        self.scope == other.scope && self.target == other.target
+            && self.parameter == other.parameter && self.operation == other.operation
+    }
+
+    pub(super) fn wrapping_add(&self, delta: u64, subtract: bool) -> Self {
+        Self {
+            wrapping_offset: if subtract { self.wrapping_offset.wrapping_sub(delta) }
+                else { self.wrapping_offset.wrapping_add(delta) },
+            ..self.clone()
+        }
+    }
+
+    /// The ABI query returns U64; an unshifted actual alignment is nonzero. These
     /// are universal decision bounds, never a chosen or published layout.
     pub(super) fn comparison_bounds(&self) -> super::IntegerBounds {
         super::IntegerBounds {
-            low: Some(num_bigint::BigInt::from(u64::from(self.operation == CoreOperationId::AlignOf))),
+            low: Some(num_bigint::BigInt::from(u64::from(self.operation == CoreOperationId::AlignOf && self.wrapping_offset == 0))),
             high: Some(num_bigint::BigInt::from(u64::MAX)),
         }
     }
@@ -3229,7 +3244,7 @@ impl PreparedExecution<'_> {
                                                     let scope = state.layout_scope.as_ref()?.clone();
                                                     let SemanticLookup::Found(target) = self.target_layout(root) else { return None; };
                                                     Some(Value::DependentLayout(DependentLayout {
-                                                        scope, target, parameter: *parameter, operation,
+                                                        scope, target, parameter: *parameter, operation, wrapping_offset: 0,
                                                     }))
                                                 })(),
                                                 _ => None,
