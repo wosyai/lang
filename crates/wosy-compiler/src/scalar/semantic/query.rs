@@ -27,6 +27,7 @@ pub enum SemanticQuery {
     BindingInstall { root: SemanticExecutionAddress, block: usize, item: usize },
     PublishedOutputs { root: SemanticExecutionAddress, block: usize },
     AllocatorProtocol(SemanticNominalId),
+    TransferPolicy { root: SemanticExecutionAddress, ordinal: usize },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -87,6 +88,7 @@ pub enum SemanticFact {
     BindingInstall(SemanticBindingInstall),
     PublishedOutputs(Vec<SemanticPublishedOutput>),
     AllocatorProtocol(SemanticAllocatorProtocol),
+    TransferPolicy(CopyPolicy),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -397,6 +399,40 @@ impl<'a> Execution<'a> {
         }
     }
 
+    fn transfer_policy(&self, ordinal: usize) -> SemanticLookup<CopyPolicy> {
+        let (structure, rows) = self.structure();
+        let Some(row) = rows.get(ordinal) else { return SemanticLookup::Absent; };
+        let (_, ty) = checked_occurrence_type(structure, row.role, reference::OccurrenceOrdinal(ordinal));
+        let Some(ty) = ty else { return SemanticLookup::Unavailable; };
+        let (symbols, project, binders): (_, _, &[ScalarGenericParameter]) = match self {
+            Self::Body(body) => (body.symbols, body.project, &body.prepared.boundary.generics),
+            Self::Initialization(init) => (init.symbols, init.project, &[]),
+            Self::Closure(closure) => (closure.symbols, closure.project, &closure.body.boundary.generics),
+        };
+        let generics = binders.iter().map(|parameter| parameter.name.clone()).collect();
+        let result = copy_policy_with(ty, &generics,
+            &mut |id| {
+                let module = symbols.module(project, &SemanticModuleId::from(&id.source));
+                match module {
+                    SemanticLookup::Found(module) if module.source == id.source =>
+                        module.structs.iter().find(|row| row.id == *id).map(|row| row.copy_policy),
+                    _ => None,
+                }
+            },
+            &mut |id| {
+                let module = symbols.module(project, &SemanticModuleId::from(&id.source));
+                match module {
+                    SemanticLookup::Found(module) if module.source == id.source =>
+                        module.enums.iter().find(|row| row.id == *id).map(|row| row.copy_policy),
+                    _ => None,
+                }
+            });
+        match result {
+            Ok(policy) => SemanticLookup::Found(policy),
+            Err(_) => SemanticLookup::Unavailable,
+        }
+    }
+
     fn flow(&self) -> SemanticFlow {
         match self {
             Self::Body(body) => body.flow(),
@@ -567,6 +603,8 @@ fn compare_query(
             .bind(|scope| scope.published_outputs(*block).map(SemanticFact::PublishedOutputs)),
         SemanticQuery::AllocatorProtocol(id) =>
             prepared.semantic_allocator_protocol(id).map(SemanticFact::AllocatorProtocol),
+        SemanticQuery::TransferPolicy { root, ordinal } => execution(prepared, root)
+            .bind(|scope| scope.transfer_policy(*ordinal).map(SemanticFact::TransferPolicy)),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.
         SemanticQuery::ModuleInitialization(_) | SemanticQuery::OrdinaryBody(_) =>
