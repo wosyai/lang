@@ -91,6 +91,16 @@ impl CommandPlan {
         })
     }
 
+    /// Use the original locked and patched dependency package as the root
+    /// of each independent dependency Check, not the consumer's machine layout.
+    pub fn dependency_checks(&self, options: wosy_protocol::CheckOptions)
+        -> Result<Vec<wosy_project::dependency_checks::PrimaryCheck>, Error>
+    {
+        if !options.dependencies { return Ok(Vec::new()); }
+        wosy_project::dependency_checks::PrimaryCheck::from_selection(&self.selection)
+            .map_err(|message| std::io::Error::other(message).into())
+    }
+
     pub fn source_metadata<'read, 'graph>(
         &'read self, selected: &'read crate::graph::GraphRead<'graph>,
         authority: &'read crate::source_metadata::LanguageAuthority,
