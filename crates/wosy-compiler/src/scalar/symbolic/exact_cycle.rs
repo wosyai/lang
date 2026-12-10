@@ -4,7 +4,7 @@
 
 use super::evaluate::{arbitrary_scalars, ready_inputs, EvalPurpose, NoDemands};
 use super::{
-    Condition, ConditionFact, DeferredCycle, Difference, EvaluationIds, ExecutionPartition, IntegerType, Memory,
+    Condition, ConditionFact, DeferredCycle, Difference, EvaluationIds, ExecutionPartition, FiniteOrder, IntegerType, Memory,
     PathCondition, PlaceObservations, PreparedExecution, RegionDemand, RegionInputOutcome,
     RegionInputs, Relation, ReturnFacts, ReturningState, Term, Value,
 };
@@ -326,6 +326,13 @@ fn descends(
                 if !bounded(before) || !bounded(after) { return false; }
                 measures.push(Difference::new(after.clone(), before.clone()));
             }
+            // A payload of exact finite scalar type is checked in the
+            // base and inductive steps, but does not have to decrease.
+            // The ranking obligation remains strict on the ordered tuple
+            // of the verified bounded integer coordinates.
+            (SemanticType::Primitive(primitive), before, after)
+                if FiniteOrder::for_primitive(*primitive).is_some_and(|order|
+                    FiniteOrder::of(before) == Some(order) && FiniteOrder::of(after) == Some(order)) => {},
             _ => return false,
         }
     }

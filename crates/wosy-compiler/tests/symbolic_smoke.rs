@@ -7091,6 +7091,48 @@ fn exact_recursive_translation_uses_the_wider_destination_abi() {
 }
 
 #[test]
+fn counted_recursion_can_transport_a_finite_float_without_using_it_as_a_rank() {
+    struct AllowKeep;
+    impl RegionInputs for AllowKeep {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_cycle_summary(&self, templates: &[wosy_compiler::SemanticTemplateId]) -> bool {
+            templates.iter().all(|template| template.function.name == "keep")
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "recursive-finite-payload.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f64(u64, f64) keep = fn(depth, payload) {
+            if (depth == 0) { payload }
+            else { keep(core.sub_wrapping<u64>(depth, 1), payload) }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "keep".into(),
+    }).result else { panic!("typed finite recurrence"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let (path, depth) = IntegerType::from_primitive(SemanticPrimitive::U64).unwrap()
+        .constrain_input(&PathCondition::default(), Variable(39)).unwrap();
+    let mut inputs = evaluator.typed_value_partitions(&SemanticType::Primitive(SemanticPrimitive::F64), &path,
+        &mut EvaluationIds::default()).unwrap();
+    let (path, payload) = inputs.pop().unwrap();
+    let SemanticLookup::Found(run) = evaluator.partition_callable_with_inputs(
+        &body.template_id().unwrap().clone().into(), path,
+        Arc::from([RegionInput::Ready(Value::Integer(depth)), RegionInput::Ready(payload.clone())]), &mut AllowKeep)
+        else { panic!("real finite payload recurrence"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(run.returns.iter().any(|row| row.trace.steps().iter().any(|step|
+        matches!(step, TraceStep::ExactInduction { repeat_count: Some(_), .. }))));
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [output]
+        if row.path.same_observed_value(output, &payload))));
+}
+
+#[test]
 fn repeated_or_complementary_boolean_facts_do_not_partition_the_same_observation() {
     let path = PathCondition::default();
     let present = Condition::Input(wosy_compiler::symbolic::BooleanInput(4));

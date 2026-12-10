@@ -10,6 +10,16 @@ use num_bigint::BigInt;
 pub enum FiniteOrder { Char, F32, F64 }
 
 impl FiniteOrder {
+    pub(super) fn for_primitive(primitive: super::super::SemanticPrimitive) -> Option<Self> {
+        use super::super::SemanticPrimitive;
+        Some(match primitive {
+            SemanticPrimitive::Char => Self::Char,
+            SemanticPrimitive::F32 => Self::F32,
+            SemanticPrimitive::F64 => Self::F64,
+            _ => return None,
+        })
+    }
+
     pub fn of(value: &Value) -> Option<Self> {
         match value {
             Value::Char(_) => Some(Self::Char),

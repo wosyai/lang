@@ -6060,10 +6060,8 @@ pub(super) fn fresh_typed(ty: &SemanticType, path: &PathCondition, ids: &mut Eva
 pub(super) fn bind_scalar(
     primitive: SemanticPrimitive, path: &PathCondition, symbol: impl FnOnce() -> GeneratedSymbol,
 ) -> Option<(PathCondition, Value)> {
+    if let Some(order) = FiniteOrder::for_primitive(primitive) { return order.bind(path, symbol()); }
     match primitive {
-        SemanticPrimitive::Char => FiniteOrder::Char.bind(path, symbol()),
-        SemanticPrimitive::F32 => FiniteOrder::F32.bind(path, symbol()),
-        SemanticPrimitive::F64 => FiniteOrder::F64.bind(path, symbol()),
         SemanticPrimitive::Bool => Some((path.clone(), Value::Bool(Condition::Generated(symbol())))),
         SemanticPrimitive::Unit => Some((path.clone(), Value::Unit)),
         _ => {
