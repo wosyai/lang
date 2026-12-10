@@ -328,6 +328,23 @@ impl PureOp {
                 if let Value::ScaledInteger(value) = left {
                     if let Some(affine) = divide_affine(path, value, &right, remainder) { return Some(affine); }
                 }
+                if let Value::IntegerQuotient(value) = left {
+                    let modulus = BigInt::from(right.magnitude().clone());
+                    if remainder && value.step() % &modulus == BigInt::ZERO {
+                        let positive = ((value.offset() % &modulus) + &modulus) % &modulus;
+                        if positive == BigInt::ZERO { return one(zero); }
+                        // A signed remainder retains the sign of its
+                        // dividend; the residue is otherwise fixed.
+                        let negative = value.against_constant(&BigInt::ZERO, Relation::Lt);
+                        let mut values = Vec::new();
+                        for sign in [false, true] {
+                            let value = if sign { &positive - &modulus } else { positive.clone() };
+                            values.extend(path.refine(&negative, sign).into_iter().map(|path|
+                                (path, Value::Integer(Term::constant(value.clone())))));
+                        }
+                        return Some(PurePartition { values, arithmetic_violation: Vec::new() });
+                    }
+                }
                 if !remainder {
                     let observed = match left {
                         Value::IntegerQuotient(inner) => inner.divided(right.clone()),

@@ -5280,3 +5280,64 @@ fn exact_float_conversion_keeps_the_stride_of_a_scaled_integer_quotient() {
         if matches!(&strides[..], [band] if band.low == 0.into() && band.high == 76.into() && band.step == 4.into())),
         "not all intermediate floats are attainable: {:?}", selected.value);
 }
+
+#[test]
+fn signed_remainder_of_a_divided_stride_follows_the_dividend_and_not_the_divisor() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "quotient-signed-residue.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64) observe = fn(input) {
+            if (input >= -100 && input <= 100) {
+                i64 index = core.div_trunc<i64>(input, 3);
+                i64 strided = core.add_wrapping<i64>(core.mul_wrapping<i64>(index, 4), 2);
+                i64 positive_divisor = core.rem<i64>(strided, 4);
+                i64 negative_divisor = core.rem<i64>(strided, -4);
+                (positive_divisor == negative_divisor) &&
+                    ((positive_divisor == 2) == (input >= -2)) &&
+                    ((positive_divisor == -2) == (input <= -3))
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed signed residues"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared conditioned remainder"); };
+    assert!(run.pending.is_empty() && !run.returns.is_empty());
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn a_divided_index_is_proved_below_its_original_sparse_extent() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "original-extent-quotient-index.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64) observe = fn(input) {
+            if (input > 0 && input <= 1000000000000000) {
+                u64 index = core.div_trunc<u64>(input, 2);
+                u8[input] sparse;
+                sparse[index] = 17;
+                index < input && sparse[index] == 17
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed original extent"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared large sparse extent without enumeration"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}

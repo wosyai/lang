@@ -129,16 +129,20 @@ impl IntegerQuotient {
 
     pub(super) fn bounds(&self, path: &PathCondition) -> IntegerBounds {
         let bounds = path.integers().difference_bounds(&self.numerator);
-        let round = |value: BigInt| {
-            let truncated = &value / &self.divisor;
-            let correction = match self.rounding {
-                QuotientRounding::Floor if value < BigInt::ZERO && &value % &self.divisor != BigInt::ZERO => -1_i8,
-                QuotientRounding::Ceil if value > BigInt::ZERO && &value % &self.divisor != BigInt::ZERO => 1_i8,
-                _ => 0,
-            };
-            (truncated + correction) * &self.step + &self.offset
+        IntegerBounds {
+            low: bounds.low.as_ref().map(|value| self.value_at(value)),
+            high: bounds.high.as_ref().map(|value| self.value_at(value)),
+        }
+    }
+
+    fn value_at(&self, value: &BigInt) -> BigInt {
+        let truncated = value / &self.divisor;
+        let correction = match self.rounding {
+            QuotientRounding::Floor if value < &BigInt::ZERO && value % &self.divisor != BigInt::ZERO => -1_i8,
+            QuotientRounding::Ceil if value > &BigInt::ZERO && value % &self.divisor != BigInt::ZERO => 1_i8,
+            _ => 0,
         };
-        IntegerBounds { low: bounds.low.map(round), high: bounds.high.map(round) }
+        (truncated + correction) * &self.step + &self.offset
     }
 
     fn at_least(&self, quotient: &BigInt) -> Condition {
@@ -171,6 +175,34 @@ impl IntegerQuotient {
             Gt => next(),
             Ge => self.at_least(point),
         }
+    }
+
+    fn against_input_coordinate(&self, path: &PathCondition, other: &Value, relation: Relation)
+        -> Option<Condition>
+    {
+        use super::scalar_order::{compare_monotone_cuts, first_monotone_cut, reverse_relation};
+        let source = Value::IntegerDifference(self.numerator.clone());
+        let (input, step, bias) = match other {
+            Value::Integer(_) | Value::IntegerDifference(_) => (other.clone(), BigInt::from(1), BigInt::ZERO),
+            Value::ScaledInteger(value) =>
+                (Value::IntegerDifference(value.term.clone()), value.scale.clone(), value.bias.clone()),
+            _ => return None,
+        };
+        // For consecutive source integers the quotient increases by at
+        // most one. A corresponding affine value with at least this step
+        // makes (affine - quotient) monotone across the whole signed domain.
+        if step < self.step { return None; }
+        let displacement = super::pure::integer_separation(path, &input, &source)?;
+        let offset = displacement.low?;
+        if displacement.high? != offset { return None; }
+        let bias = bias + offset * &step;
+        compare_monotone_cuts(reverse_relation(relation), |strict, sense| {
+            let cut = first_monotone_cut(path, &source, |original| {
+                let delta = original * &step + &bias - self.value_at(original);
+                Some(if strict { delta > BigInt::ZERO } else { delta >= BigInt::ZERO })
+            })?;
+            Some(Condition::Compare(self.numerator.translate(-cut), sense))
+        })
     }
 
     pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
@@ -237,11 +269,14 @@ impl IntegerQuotient {
             if let Some(point) = super::pure::exact_integer_value(path, right) {
                 return Some(a.against_constant(&point, relation));
             }
+            if let Some(condition) = a.against_input_coordinate(path, right, relation) { return Some(condition); }
         }
         if let Value::IntegerQuotient(b) = right {
+            let reverse = super::scalar_order::reverse_relation(relation);
             if let Some(point) = super::pure::exact_integer_value(path, left) {
-                return Some(b.against_constant(&point, super::scalar_order::reverse_relation(relation)));
+                return Some(b.against_constant(&point, reverse));
             }
+            if let Some(condition) = b.against_input_coordinate(path, left, reverse) { return Some(condition); }
         }
         let a = super::pure::integer_bounds(path, left)?;
         let b = super::pure::integer_bounds(path, right)?;
