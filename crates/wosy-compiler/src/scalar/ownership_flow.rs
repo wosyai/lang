@@ -947,6 +947,33 @@ fn resolved_loan_place(
     None
 }
 
+/// Mutability is already part of Prepare's type. Inbound loans with no
+/// exact source still conservatively overlap, but a typed shared port
+/// cannot independently impose exclusivity on another shared access.
+fn loan_mutability(facts: &LocalOriginFacts, loan: Loan) -> Option<ScalarReferenceMutability> {
+    if let Some(site) = facts.sites.get(loan.0) {
+        return Some(site.mode);
+    }
+    let offset = loan.0 - facts.sites.len();
+    let ty = if let Some(result) = facts.call_loans.get(offset) {
+        if result.projection.is_some() {
+            return None;
+        }
+        facts.calls[result.invocation].invocation.call.signature.outputs.get(result.output)?
+    } else {
+        let input = facts.incoming_loans.get(offset - facts.call_loans.len())?;
+        match &input.source {
+            IncomingSource::Parameter { ty, .. } | IncomingSource::Module { ty, .. } => ty,
+            IncomingSource::Capture(capture) => &capture.ty,
+            IncomingSource::ProjectedParameter(_) => return None,
+        }
+    };
+    match ty {
+        SemanticType::CheckedReference { mutability, .. } => Some(*mutability),
+        _ => None,
+    }
+}
+
 fn refine_conflicts(
     facts: &LocalOriginFacts,
     solver: &mut Origins<'_>,
@@ -955,8 +982,8 @@ fn refine_conflicts(
 ) -> Vec<ObservedConflict> {
     let mut candidates = BTreeMap::<Loan, Vec<Origin>>::new();
     for (loan, origin) in solver.candidates_at(probe.point) {
-        if Some(loan) != probe.excludes && facts.sites.get(loan.0).is_none_or(|active|
-            probe.needs_exclusive || active.mode == ScalarReferenceMutability::Mutable)
+        if Some(loan) != probe.excludes
+            && (probe.needs_exclusive || loan_mutability(facts, loan) != Some(ScalarReferenceMutability::Shared))
         {
             candidates.entry(loan).or_default().push(origin);
         }
