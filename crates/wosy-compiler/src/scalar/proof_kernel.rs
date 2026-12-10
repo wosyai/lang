@@ -34,6 +34,7 @@ pub struct ProofStep<G, U, R, V> {
 /// reusable summary or an inter-proof dependency.
 pub enum ProofUse<G, K> {
     Verified { conclusion: G, dependency: K },
+    VerifiedPartition { conclusion: G, dependencies: BTreeSet<K> },
     Induction { conclusion: G },
 }
 
@@ -173,6 +174,10 @@ fn run<E: ProofEngine>(
                     let conclusion = match engine.apply(&state, application).map_err(failure)? {
                         ProofUse::Verified { conclusion, dependency } => {
                             dependencies.insert(dependency);
+                            conclusion
+                        }
+                        ProofUse::VerifiedPartition { conclusion, dependencies: selected } => {
+                            dependencies.extend(selected);
                             conclusion
                         }
                         ProofUse::Induction { conclusion } => conclusion,
@@ -543,6 +548,29 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
             .map_err(ProofAuthorityError::Derivation)?
             .ok_or(ProofAuthorityError::OutsideApplicability)?;
         Ok(ProofUse::Verified { conclusion, dependency: context.clone() })
+    }
+
+    /// Authorize a conclusion assembled from several exact verified
+    /// contexts. The assembler must verify that their eligible partitions
+    /// cover the application space and record only the contexts it used.
+    pub fn apply_partitioned<G, E>(
+        &self,
+        contexts: BTreeSet<ProofContext<P, C>>,
+        assemble: impl FnOnce() -> Result<Option<G>, E>,
+    ) -> Result<ProofUse<G, ProofContext<P, C>>, ProofAuthorityError<E>> {
+        if contexts.is_empty() {
+            return Err(ProofAuthorityError::UnverifiedDependency);
+        }
+        for context in &contexts {
+            match self.status(context).map_err(|_| ProofAuthorityError::DependencyCycle)? {
+                ProofVerificationStatus::Verified => {}
+                ProofVerificationStatus::NoApplicableStates => return Err(ProofAuthorityError::OutsideApplicability),
+                ProofVerificationStatus::NotVerified => return Err(ProofAuthorityError::UnverifiedDependency),
+            }
+        }
+        let conclusion = assemble().map_err(ProofAuthorityError::Derivation)?
+            .ok_or(ProofAuthorityError::OutsideApplicability)?;
+        Ok(ProofUse::VerifiedPartition { conclusion, dependencies: contexts })
     }
 
     /// Checks the identity of the current induction, asks the shared symbolic
