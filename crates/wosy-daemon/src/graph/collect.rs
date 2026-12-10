@@ -127,6 +127,13 @@ impl GraphStore {
         }
         Ok(Collection::Swept { roots_evicted: unretained.len(), nodes_reclaimed: reclaimed })
     }
+    /// Explicit low-priority maintenance for logical deletions. The LSM
+    /// engine controls versions still visible to live snapshot readers.
+    pub(crate) fn compact_retired_records(&self) -> Result<(), Error> {
+        self.tree.compact_range(None, None, &surrealkv::CompactRangeOptions::default())?;
+        Ok(())
+    }
+
     /// A candidate is selected only from its exact canonical CAS filename,
     /// outside any upload lease. Its reverse index is maintained atomically
     /// with graph retention, so this does not scan or load compiler nodes.

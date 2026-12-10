@@ -2,10 +2,10 @@
 //! endpoint and session credential policy. This opens and reconciles storage
 //! before the first request; no old process's job leases are carried forward.
 use crate::{
-    graph::{CasStore, Error, GraphStore},
+    graph::{CasStore, Collection, Error, GraphStore},
     resources::{Limits, StoragePool},
 };
-use std::{io, path::Path, sync::Arc};
+use std::{io, path::Path, sync::Arc, time::{Duration, Instant}};
 
 pub struct Settings {
     pub block_cache_bytes: u64,
@@ -21,7 +21,48 @@ pub struct LocalCache {
     pub restored_job_changes: usize,
 }
 
+pub struct MaintenancePolicy {
+    pub now_unix_millis: u64,
+    pub graph_record_budget: usize,
+    pub blob_deletion_budget: usize,
+    pub worker_budget_bytes: usize,
+    /// The host has checked space for temporary LSM output. Do not schedule
+    /// this as an ordinary foreground compilation step.
+    pub permit_physical_compaction: bool,
+}
+
+pub struct MaintenanceReport {
+    pub graph: Collection,
+    pub blobs_reclaimed: usize,
+    pub compacted: bool,
+    pub elapsed: Duration,
+}
+
 impl LocalCache {
+    pub async fn try_maintenance(&self, policy: MaintenancePolicy) -> Result<Option<MaintenanceReport>, Error> {
+        if self.storage.admitted()?.jobs > 0 { return Ok(None); }
+        let graph = Arc::clone(&self.graph);
+        let cas = Arc::clone(&self.cas);
+        let mut held = None;
+        let Some(task) = self.storage.submit(policy.worker_budget_bytes, &mut held, move || async move {
+            let started = Instant::now();
+            let completed = async {
+                let collected = graph.collect_graph(policy.now_unix_millis, policy.graph_record_budget).await?;
+                let blobs_reclaimed = graph.collect_cas(&cas, policy.blob_deletion_budget).await?.unwrap_or(0);
+                let compacted = policy.permit_physical_compaction && matches!(
+                    collected, Collection::Swept { nodes_reclaimed: 1.., .. },
+                );
+                if compacted { graph.compact_retired_records()?; }
+                Ok::<_, Error>(MaintenanceReport {
+                    graph: collected, blobs_reclaimed, compacted, elapsed: started.elapsed(),
+                })
+            }.await;
+            (completed, false)
+        })? else { return Ok(None); };
+        let (result, _) = task.await;
+        result.map(Some)
+    }
+
     pub async fn start(root: &Path, settings: Settings, now_unix_millis: u64) -> Result<Self, Error> {
         if !root.is_absolute() {
             return Err(Error::Invalid("local daemon cache directory must be resolved"));
