@@ -537,6 +537,7 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
 }
 
 pub(super) struct CheckedLexicalBody<'ctx, 'body> {
+    pub(super) projected_producer: Option<&'body owner_receipt::ProjectedProducerDefinition<'body>>,
     pub(super) runtime_branches: Option<&'body PreparedBodyView>,
     pub(super) occurrence: crate::scalar::control::AuthoredLexicalOccurrence<'body>,
     pub(super) nodes: CallableBodyCallNodes<'body>,
@@ -618,7 +619,6 @@ pub(super) struct LexicalReservation<'ctx, 'body, 'outer> {
     pub(super) layouts: &'outer crate::scalar::layout::ScalarLayoutIndex<'outer>,
     pub(super) target: ScalarTargetLayout,
     pub(super) substitutions: Option<&'outer BTreeMap<String, ScalarType>>,
-    pub(super) projected_children: Option<&'outer HashMap<*const ScalarBlock, &'body owner_receipt::ProjectedProducerDefinition<'body>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -630,6 +630,7 @@ pub(super) enum LexicalReservationOwner {
 type RuntimeLexicalBinding<'query, 'body> = (
     &'query dyn Fn(crate::scalar::control::AuthoredLexicalOccurrence<'body>) -> Option<crate::SemanticClosureSite>,
     &'query dyn Fn(&[crate::SemanticClosureSite]) -> Option<&'body PreparedBodyView>,
+    &'query dyn Fn(&[crate::SemanticClosureSite]) -> Option<&'body owner_receipt::ProjectedProducerDefinition<'body>>,
 );
 
 impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
@@ -692,23 +693,23 @@ impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
                     promotions.record(cell)?;
                 }
             }
+            let semantic_site = runtime.and_then(|(site, _, _)| site(occurrence));
+            if let Some(site) = semantic_site { semantic_path.push(site); }
+            let projected_producer = semantic_site.and_then(|_| runtime.and_then(|(_, _, provider)| provider(semantic_path)));
             let input = entries.declare(
                 self.context, self.llvm, self.source, occurrence, cfg, cells, &signature, view_confined,
-                self.structs, self.layouts, self.target,
-                self.projected_children.and_then(|plans| plans.get(&std::ptr::from_ref(occurrence.body())))
-                    .map(|plan| plan.lanes.as_slice()),
+                self.structs, self.layouts, self.target, projected_producer.map(|plan| plan.lanes.as_slice()),
             )?;
             let child_name = input.entry.get_name().to_str().map_err(|error| error.to_string())?;
-            let semantic_site = runtime.and_then(|(site, _)| site(occurrence));
-            if let Some(site) = semantic_site { semantic_path.push(site); }
             let child_site = |child| bound.nodes.semantic_closure_site(child);
-            let nested_runtime: Option<RuntimeLexicalBinding<'_, 'body>> = runtime.and_then(|(_, query)|
-                semantic_site.map(|_| (&child_site as &dyn Fn(_) -> _, query)));
-            let runtime_branches = nested_runtime.and_then(|(_, query)| query(semantic_path));
+            let nested_runtime: Option<RuntimeLexicalBinding<'_, 'body>> = runtime.and_then(|(_, query, provider)|
+                semantic_site.map(|_| (&child_site as &dyn Fn(_) -> _, query, provider)));
+            let runtime_branches = nested_runtime.and_then(|(_, query, _)| query(semantic_path));
             let children = self.reserve_inner(child_name, bound.nodes.lexical_constructions(), path, bodies, promotions,
                 nested_runtime, semantic_path)?;
             if semantic_site.is_some() { semantic_path.pop(); }
             bodies.push(CheckedLexicalBody {
+                projected_producer,
                 runtime_branches,
                 occurrence,
                 nodes: bound.nodes,

@@ -1069,24 +1069,6 @@ impl<'p> ProjectedProducerDefinition<'p> {
         matches!(self.scope, crate::SemanticExecutionAddress::Callable(_))
     }
 
-    pub(super) fn lexical_child<'body>(
-        &self, nodes: &CallableBodyCallNodes<'body>,
-    ) -> Result<Option<&'body ScalarBlock>, String> {
-        self.exact_lexical_child(nodes.lexical_constructions(), |child| nodes.semantic_closure_site(child))
-    }
-
-    fn exact_lexical_child<'body>(
-        &self, roots: &[crate::scalar::control::AuthoredLexicalOccurrence<'body>],
-        semantic_site: impl Fn(crate::scalar::control::AuthoredLexicalOccurrence<'body>) -> Option<crate::SemanticClosureSite>,
-    ) -> Result<Option<&'body ScalarBlock>, String> {
-        let crate::SemanticExecutionAddress::Closure { path, .. } = self.scope else { return Ok(None); };
-        let [site] = path.as_slice() else { return Err("expected one prepared lexical construction".into()); };
-        let mut matches = roots.iter().filter(|&&occurrence| semantic_site(occurrence) == Some(*site));
-        let child = matches.next().ok_or("missing exact projected lexical provider")?;
-        if matches.next().is_some() { return Err("duplicate prepared projected lexical provider".into()); }
-        Ok(Some(child.body()))
-    }
-
     pub(super) fn startup_cases(&'p self) -> HashMap<wosy_syntax::SourceIdentity, Vec<ProjectedCallerCase<'p>>> {
         let mut result = HashMap::<_, Vec<_>>::new();
         for &(address, ref use_site) in &self.ordinary_callers {
@@ -1376,18 +1358,8 @@ impl<'p> ProjectedPartition<'p> {
             |module| self.startup_lexical.contains_key(&module) || self.startup_providers.contains_key(&module))
     }
 
-    pub(super) fn startup_lexical_providers(
-        &self, module: usize, nodes: &InitializerCallNodes<'_>,
-    ) -> Result<HashMap<*const ScalarBlock, &'p ProjectedProducerDefinition<'p>>, String> {
-        let mut result = HashMap::new();
-        for &plan in self.startup_providers.get(&module).into_iter().flatten() {
-            let body = plan.exact_lexical_child(nodes.lexical_constructions(), |child| nodes.semantic_closure_site(child))?
-                .ok_or("missing authored startup lexical producer body")?;
-            if result.insert(std::ptr::from_ref(body), plan).is_some() {
-                return Err("duplicate projected startup lexical producer body".into());
-            }
-        }
-        Ok(result)
+    pub(super) fn startup_lexical_providers(&self, module: usize) -> Result<PreparedLexicalProviderPaths<'p>, String> {
+        PreparedLexicalProviderPaths::new(self.startup_providers.get(&module).into_iter().flatten().copied())
     }
 
     pub(super) fn startup_lexical_caller_bodies(
@@ -1458,17 +1430,52 @@ impl<'p> ProjectedPartition<'p> {
         Ok(result)
     }
 
-    pub(super) fn lexical(
-        &self, parent: (usize, usize), nodes: &CallableBodyCallNodes<'_>,
-    ) -> Result<HashMap<*const ScalarBlock, &'p ProjectedProducerDefinition<'p>>, String> {
-        let mut result = HashMap::new();
-        for &plan in self.lexical.get(&parent).into_iter().flatten() {
-            let body = plan.lexical_child(nodes)?.ok_or("missing authored lexical producer body")?;
-            if result.insert(std::ptr::from_ref(body), plan).is_some() {
-                return Err("duplicate projected lexical producer body".into());
+    pub(super) fn lexical(&self, parent: (usize, usize)) -> Result<PreparedLexicalProviderPaths<'p>, String> {
+        PreparedLexicalProviderPaths::new(self.lexical.get(&parent).into_iter().flatten().copied())
+    }
+}
+
+/// Outstanding descriptor-provider paths are bound by the same checked
+/// closure reservation pass that actually emits their entry signatures.
+#[derive(Default)]
+pub(super) struct PreparedLexicalProviderPaths<'p> {
+    by_path: HashMap<&'p [crate::SemanticClosureSite], &'p ProjectedProducerDefinition<'p>>,
+}
+
+impl<'p> PreparedLexicalProviderPaths<'p> {
+    fn new(plans: impl Iterator<Item = &'p ProjectedProducerDefinition<'p>>) -> Result<Self, String> {
+        let mut paths = HashMap::new();
+        for plan in plans {
+            let crate::SemanticExecutionAddress::Closure { path, .. } = plan.scope else {
+                return Err("projected lexical provider requires an exact Prepare closure".into());
+            };
+            if path.is_empty() || paths.insert(path.as_slice(), plan).is_some() {
+                return Err("duplicate or empty projected provider path".into());
             }
         }
-        Ok(result)
+        Ok(Self { by_path: paths })
+    }
+
+    pub(super) fn is_empty(&self) -> bool { self.by_path.is_empty() }
+
+    pub(super) fn at(&self, path: &[crate::SemanticClosureSite]) -> Option<&'p ProjectedProducerDefinition<'p>> {
+        self.by_path.get(path).copied()
+    }
+
+    pub(super) fn verify<'ctx>(&self, emitted: Option<&super::closure_cells::PreparedLexicalEmission<'ctx, 'p>>) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        for child in emitted.into_iter().flat_map(|rows| &rows.bodies) {
+            if let Some(plan) = child.projected_producer {
+                if !seen.insert(std::ptr::from_ref(plan)) {
+                    return Err("one prepared lexical producer reserved two LLVM bodies".into());
+                }
+            }
+        }
+        if self.by_path.values().all(|&plan| seen.contains(&std::ptr::from_ref(plan))) {
+            Ok(())
+        } else {
+            Err("projected lexical producer has no exact emitted body".into())
+        }
     }
 }
 

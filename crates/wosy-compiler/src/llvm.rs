@@ -1186,7 +1186,6 @@ fn emit_single_module_llvm<'a>(
                 context: &context, llvm: &module, source, generic_input: &generic_input,
                 module: 0, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &structs, layouts: &layouts, target: target_layout,
                 substitutions: substitutions_by_symbol.get(name),
-                projected_children: None,
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         emit_function(
@@ -1255,7 +1254,6 @@ fn emit_single_module_llvm<'a>(
             module: 0, owner: closure_cells::LexicalReservationOwner::Initializer,
             structs: &structs, layouts: &layouts, target: target_layout,
             substitutions: None,
-            projected_children: None,
         }.reserve("main", nodes.lexical_constructions()))
         .transpose()?;
     if let Some(prepared) = &startup {
@@ -1928,9 +1926,10 @@ fn emit_project_llvm_inner<'a>(
             }
             _ => generic_input.bind_body(ordinal, item, arm, &function.body)?,
         };
-        let projected_children = match nodes.as_ref() {
-            Some(nodes) if original && arm.is_none() => projected.lexical((ordinal, item), nodes)?,
-            _ => HashMap::new(),
+        let projected_children = if original && arm.is_none() {
+            projected.lexical((ordinal, item))?
+        } else {
+            owner_receipt::PreparedLexicalProviderPaths::default()
         };
         let runtime_activation = runtime_exclusions.and_then(|_| {
             let prepared = project_build?.prepared();
@@ -1947,15 +1946,17 @@ fn emit_project_llvm_inner<'a>(
                 root: crate::SemanticLexicalRoot::Callable(template.clone()), path: path.to_vec(),
             }, instance.clone()))
         };
+        let lexical_provider = |path: &[crate::SemanticClosureSite]| projected_children.at(path);
         let lexical = nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
             .map(|nodes| closure_cells::LexicalReservation {
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &all_structs, layouts: &layouts, target: target_layout,
                 substitutions: substitutions_by_symbol.get(name),
-                projected_children: Some(&projected_children),
-            }.reserve_with_runtime(name, nodes.lexical_constructions(), runtime_activation.as_ref()
-                .map(|_| (&lexical_site as _, &lexical_choice as _))))
+            }.reserve_with_runtime(name, nodes.lexical_constructions(),
+                (runtime_activation.is_some() || !projected_children.is_empty())
+                    .then_some((&lexical_site as _, &lexical_choice as _, &lexical_provider as _))))
             .transpose()?;
+        projected_children.verify(lexical.as_ref())?;
         let mut projected_child_callers = projected.lexical_caller_bodies(
             (ordinal, item, arm), (!(original && arm.is_none())).then_some(name.as_str()),
             nodes.as_ref(), lexical.as_ref(),
@@ -2023,7 +2024,7 @@ fn emit_project_llvm_inner<'a>(
                     None,
                     None,
                     (
-                        projected_children.get(&std::ptr::from_ref(child.occurrence.body())).copied(),
+                        child.projected_producer,
                         projected_child_callers.remove(&std::ptr::from_ref(child.occurrence.body())).unwrap_or_default(),
                     ),
                     child.runtime_branches,
@@ -2062,7 +2063,6 @@ fn emit_project_llvm_inner<'a>(
     let mut startup_promotions = closure_cells::CapturePromotionIndex::default();
     let mut startup = (0..modules.len()).map(|_| None).collect::<Vec<_>>();
     let mut startup_child_cases = (0..modules.len()).map(|_| HashMap::new()).collect::<Vec<_>>();
-    let mut startup_providers = (0..modules.len()).map(|_| HashMap::new()).collect::<Vec<_>>();
     if let Some(initializers) = initializer_nodes.as_deref() {
         for (ordinal, &position) in ordered_positions.iter().enumerate() {
             let source_module = modules[position];
@@ -2073,7 +2073,8 @@ fn emit_project_llvm_inner<'a>(
                 }
                 continue;
             }
-            startup_providers[position] = projected.startup_lexical_providers(ordinal, nodes)?;
+            let providers = projected.startup_lexical_providers(ordinal)?;
+            let provider_at = |path: &[crate::SemanticClosureSite]| providers.at(path);
             let startup_lexical_site = |child| nodes.semantic_closure_site(child);
             let startup_lexical_choice = |path: &[crate::SemanticClosureSite]| runtime_exclusions?.get(&(
                 crate::SemanticExecutionAddress::Closure {
@@ -2085,9 +2086,10 @@ fn emit_project_llvm_inner<'a>(
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Initializer,
                 structs: &all_structs, layouts: &layouts, target: target_layout,
                 substitutions: None,
-                projected_children: Some(&startup_providers[position]),
             }.reserve_with_runtime(&project_function_name(&source_module.source, "main"), nodes.lexical_constructions(),
-                runtime_exclusions.map(|_| (&startup_lexical_site as _, &startup_lexical_choice as _)))?;
+                (runtime_exclusions.is_some() || !providers.is_empty())
+                    .then_some((&startup_lexical_site as _, &startup_lexical_choice as _, &provider_at as _)))?;
+            providers.verify(Some(&prepared))?;
             startup_promotions.merge(&prepared.promotions)?;
             startup_child_cases[position] = projected.startup_lexical_caller_bodies(ordinal, nodes, &prepared)?;
             startup[position] = Some(prepared);
@@ -2101,7 +2103,7 @@ fn emit_project_llvm_inner<'a>(
         for child in &prepared.bodies {
             let name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             emit_project_function(
-                prepared_render, None, None, (startup_providers[position].remove(&std::ptr::from_ref(child.occurrence.body())),
+                prepared_render, None, None, (child.projected_producer,
                     startup_child_cases[position].remove(&std::ptr::from_ref(child.occurrence.body())).unwrap_or_default()),
                 child.runtime_branches,
                 &context, &builder, &functions, &call_targets,
@@ -2116,9 +2118,6 @@ fn emit_project_llvm_inner<'a>(
     }
     if startup_child_cases.iter().any(|cases| !cases.is_empty()) {
         return Err("projected startup lexical caller has no emitted body".into());
-    }
-    if startup_providers.iter().any(|providers| !providers.is_empty()) {
-        return Err("projected startup lexical producer has no emitted body".into());
     }
     let startup_entries = startup.iter().map(|entry| entry.as_ref().map(|prepared| &prepared.entries)).collect::<Vec<_>>();
     emit_project_main(
