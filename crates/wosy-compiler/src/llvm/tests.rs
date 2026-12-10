@@ -289,6 +289,50 @@ u8() inspect = fn {
 }
 
 #[test]
+fn prepared_projected_multiple_callers_share_one_producer_abi() {
+    let text = r#"%%start
+struct Packet { u32 first; u32 second; }
+(u8, *u32)() make = fn {
+    Packet packet = { .first = 3; .second = 7; };
+    1, &packet.second
+};
+u8() inspect = fn {
+    u8 value = make();
+    value
+};
+u8() probe = fn {
+    u8 tag, *u32 value = make();
+    if (value == null) { 0 } else { tag }
+};
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let make = definition("make");
+        let inspect = definition("inspect");
+        let probe = definition("probe");
+        let fixture = crate::scalar::ProjectedSharedProducerFixture::derive(&prepared, make, inspect, probe).unwrap();
+        let layout = fixture.layout().unwrap();
+        let plan = super::owner_receipt::ProjectedProducerDefinition {
+            prepared: &prepared, definition: make, scope: fixture.scope(),
+            lanes: layout.lanes, sites: layout.projected_sites,
+            ordinary_callers: vec![
+                (super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
+                    super::owner_receipt::ProjectedCallUse::Discard(fixture.discard().unwrap())),
+                (super::owner_receipt::ProjectedCallerDefinition::Callable(probe.0, probe.1),
+                    super::owner_receipt::ProjectedCallUse::Retain(fixture.retain().unwrap())),
+            ],
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan)
+            .unwrap_or_else(|error| panic!("{target:?}: {error}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 2, "{target:?}: {ir}");
+        assert!(ir.contains("forwarded_original_backing"), "{target:?}: {ir}");
+    }
+}
+
+#[test]
 fn callable_array_factory_contract_through_checked_llvm_lowering() {
     let cases = [
         ("returned independent runtime arrays of captured callables", include_str!("../../../../tests/fixtures/build/array_factory_order/returned-callable-arrays.w")),

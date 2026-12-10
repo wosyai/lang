@@ -240,6 +240,61 @@ impl<'p> ProjectedRelayFixture<'p> {
     }
 }
 
+pub(crate) struct ProjectedSharedProducerFixture<'p> {
+    prepared: &'p PreparedScalarProject,
+    producer: Context,
+    discard: Context,
+    retain: Context,
+    inventory: ProjectedTransportInventory<'p>,
+}
+
+impl<'p> ProjectedSharedProducerFixture<'p> {
+    pub(crate) fn derive(
+        prepared: &'p PreparedScalarProject, producer: (usize, usize),
+        discard: (usize, usize), retain: (usize, usize),
+    ) -> Result<Self, String> {
+        let context = |(module, item)| {
+            let template = prepared.bind_emission_template(module, item, None).ok_or("missing prepared callable")?;
+            Context::validated(&super::SemanticExecutionAddress::Callable(template), None)
+                .map_err(|why| format!("{why:?}"))
+        };
+        let producer = context(producer)?;
+        let discard = context(discard)?;
+        let retain = context(retain)?;
+        let roots = ownership_analysis::derive_from_roots(prepared, [discard.clone(), retain.clone()],
+            |_, _| super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
+        let inventory = roots.analysis.projected_transport_inventory();
+        if !inventory.opaque_providers.is_empty() || inventory.producers.len() != 1 || inventory.invocations.len() != 2 {
+            return Err("fixture does not have two exact callers of one producer".into());
+        }
+        Ok(Self { prepared, producer, discard, retain, inventory })
+    }
+
+    pub(crate) fn scope(&self) -> &super::SemanticExecutionAddress { &self.producer.scope }
+
+    pub(crate) fn layout(&self) -> Result<OwnerResultTransport<'_>, String> {
+        let producer = self.inventory.producers.get(&self.producer).ok_or("missing prepared producer")?
+            .as_ref().map_err(|why| format!("{why:?}"))?;
+        producer.transport(self.prepared, &self.producer).map_err(|why| format!("{why:?}"))
+    }
+
+    pub(crate) fn discard(&self) -> Result<ProjectedDiscardEdge<'_>, String> {
+        for ((context, _, _), entry) in &self.inventory.invocations {
+            let Ok(ProjectedInvocationUse::Discard(call)) = entry else { continue; };
+            if context == &self.discard { return call.single_release_edge().map_err(|why| format!("{why:?}")); }
+        }
+        Err("no exact discard in this caller".into())
+    }
+
+    pub(crate) fn retain(&self) -> Result<ProjectedRetainedReceivers<'_>, String> {
+        for ((context, _, _), entry) in &self.inventory.invocations {
+            let Ok(ProjectedInvocationUse::Retain(call)) = entry else { continue; };
+            if context == &self.retain { return Ok(call.retained_receivers()); }
+        }
+        Err("no exact retention in this caller".into())
+    }
+}
+
 fn projected_call_fixture<'p>(
     prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
 ) -> Result<(ProjectedBodyFixture<'p>, OwnershipDerivation<'p>, Context, SemanticFlowPoint), String> {
