@@ -3,7 +3,7 @@
 
 use super::super::{
     PreparedScalarProject, SemanticAssignment, SemanticBindingInstall, SemanticConstant, SemanticExecutionAddress, SemanticFact,
-    SemanticFlow, SemanticInvocation, SemanticLookup, SemanticNode, SemanticOperand,
+    SemanticFlow, SemanticInvocation, SemanticLookup, SemanticModuleId, SemanticNode, SemanticOperand,
     SemanticOperation, SemanticProjection, SemanticQuery, SemanticQuerySession,
     SemanticPublishedOutput, SemanticReads, SemanticStorageFact, SemanticType,
 };
@@ -103,6 +103,14 @@ impl<'p> PreparedExecution<'p> {
     {
         only(self.reads.read(SemanticQuery::PublishedOutputs { root: root.clone(), block }), |fact| match fact {
             SemanticFact::PublishedOutputs(outputs) => Some(outputs), _ => None,
+        })
+    }
+
+    pub fn initialization_dispatch(&mut self, module: &SemanticModuleId, item: usize)
+        -> SemanticLookup<Option<SemanticModuleId>>
+    {
+        only(self.reads.read(SemanticQuery::InitializationDispatch { module: module.clone(), item }), |fact| match fact {
+            SemanticFact::InitializationDispatch(target) => Some(target), _ => None,
         })
     }
 

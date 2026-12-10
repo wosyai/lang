@@ -19,6 +19,12 @@ struct Progress<W> {
     open: bool,
 }
 
+pub(super) struct Settled<W> {
+    pub completion: CallCompletion,
+    pub parent: Option<ActivationId>,
+    pub parked: Vec<(usize, W)>,
+}
+
 impl<W> CallScheduler<W> {
     pub(super) fn new(initial: W) -> Self {
         Self { queue: VecDeque::from([initial]), calls: HashMap::new() }
@@ -58,31 +64,26 @@ impl<W> CallScheduler<W> {
         self.calls.get_mut(id).expect("returning activation").parked.push((row, successor));
     }
 
+    /// Retire one flight. A completed activation's parent is still
+    /// parked so the consumer can inspect all returns before releasing it.
     pub(super) fn finish(
-        &mut self, mut id: Option<ActivationId>, mut open: bool, mut terminating: usize,
-        classified: &mut Vec<CallCompletion>,
-    ) {
-        while let Some(activation) = id {
-            let call = self.calls.get_mut(&activation).expect("active symbolic work");
-            call.open |= open;
-            call.terminating += terminating;
-            call.flights -= 1;
-            if call.flights != 0 { break; }
-            let call = self.calls.remove(&activation).expect("finished activation");
-            classified.push(CallCompletion {
+        &mut self, id: Option<ActivationId>, open: bool, terminating: usize,
+    ) -> Option<Settled<W>> {
+        let activation = id?;
+        let call = self.calls.get_mut(&activation).expect("active symbolic work");
+        call.open |= open;
+        call.terminating += terminating;
+        call.flights -= 1;
+        if call.flights != 0 { return None; }
+        let call = self.calls.remove(&activation).expect("finished activation");
+        Some(Settled {
+            completion: CallCompletion {
                 activation, observation: call.observation, returning: call.parked.len(),
                 return_rows: call.parked.iter().map(|(row, _)| *row).collect(),
                 terminating: call.terminating, open: call.open,
-            });
-            id = call.parent;
-            for (_, successor) in call.parked {
-                self.schedule(successor, id.as_ref());
-            }
-            open = call.open;
-            terminating = call.terminating;
-            // Retire the parent's blocked-child flight as well. No
-            // recursive host call is needed, even for a deep stack.
-        }
+            },
+            parent: call.parent, parked: call.parked,
+        })
     }
 }
 
@@ -96,22 +97,28 @@ mod tests {
         let mut ids = EvaluationIds::default();
         let child = ids.activation();
         let mut scheduler = CallScheduler::new("root");
-        let mut classified = Vec::new();
         assert_eq!(scheduler.next(), Some("root"));
         scheduler.start(child.clone(), None, 1, "start");
         assert_eq!(scheduler.next(), Some("start"));
         scheduler.schedule("state 1", Some(&child));
         scheduler.schedule("state 2", Some(&child));
-        scheduler.finish(Some(child.clone()), false, 0, &mut classified);
+        assert!(scheduler.finish(Some(child.clone()), false, 0).is_none());
         assert_eq!(scheduler.next(), Some("state 1"));
         scheduler.returned(&child, 2, "resume caller");
-        scheduler.finish(Some(child.clone()), false, 0, &mut classified);
-        assert!(classified.is_empty());
+        assert!(scheduler.finish(Some(child.clone()), false, 0).is_none());
         assert_eq!(scheduler.next(), Some("state 2"));
-        scheduler.finish(Some(child.clone()), false, 1, &mut classified);
-        assert!(matches!(&classified[..], [row] if row.activation == child
-            && row.observation == 1 && row.return_rows == [2]
-            && row.returning == 1 && row.terminating == 1 && !row.open));
+        let settled = scheduler.finish(Some(child.clone()), false, 1).unwrap();
+        let row = settled.completion;
+        assert_eq!(row.activation, child);
+        assert_eq!(row.observation, 1);
+        assert_eq!(row.return_rows, [2]);
+        assert_eq!(row.returning, 1);
+        assert_eq!(row.terminating, 1);
+        assert!(!row.open);
+        assert!(scheduler.next().is_none());
+        for (_, successor) in settled.parked {
+            scheduler.schedule(successor, settled.parent.as_ref());
+        }
         assert_eq!(scheduler.next(), Some("resume caller"));
     }
 }

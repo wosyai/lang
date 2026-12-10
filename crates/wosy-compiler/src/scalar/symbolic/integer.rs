@@ -190,6 +190,12 @@ impl IntegerSpace {
         Some(Self { edges: projected.into_iter().map(|((from, to), weight)| (from, to, weight)).collect() })
     }
 
+    pub(crate) fn mentions_input_since(&self, boundary: &super::InputBoundary) -> bool {
+        self.edges.iter().any(|(from, to, _)| [from, to].into_iter().any(|name| matches!(
+            name, Some(Symbol::Generated(symbol)) if boundary.includes(symbol)
+        )))
+    }
+
     pub fn bounds(&self, term: &Term) -> IntegerBounds {
         if term.variable.is_none() {
             return IntegerBounds { low: Some(term.offset.clone()), high: Some(term.offset.clone()) };

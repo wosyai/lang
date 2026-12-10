@@ -31,12 +31,12 @@ pub use flow::{EdgePath, ExecutionGraph};
 
 mod state;
 
-pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState, CellVersion, EvaluationIds, GeneratedSymbol, Memory, ReturningState};
+pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState, CellVersion, EvaluationIds, GeneratedSymbol, InputBoundary, Memory, ReturningState};
 
 mod scheduler;
 mod evaluate;
 
-pub use evaluate::{CallCompletion, ClosedReturn, ExecutionPartition, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, SymbolicPlace, SymbolicRecord, Value};
+pub use evaluate::{CallCompletion, ClosedReturn, ExecutionPartition, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, ReturnFacts, ReturnRefinement, RootCall, SymbolicPlace, SymbolicRecord, Value};
 
 mod pure;
 

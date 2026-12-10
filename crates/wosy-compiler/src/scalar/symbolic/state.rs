@@ -34,6 +34,19 @@ pub struct GeneratedSymbol {
     ordinal: BigUint,
 }
 
+/// Snapshot of the current allocator position, valid only in this
+/// evaluation. Not a persistent identity or an authored source position.
+pub struct InputBoundary {
+    scope: EvaluationScope,
+    through: BigUint,
+}
+
+impl InputBoundary {
+    pub(crate) fn includes(&self, symbol: &GeneratedSymbol) -> bool {
+        symbol.scope == self.scope && symbol.ordinal > self.through
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CellId(GeneratedSymbol);
 
@@ -58,6 +71,10 @@ impl EvaluationIds {
     pub(crate) fn next(&mut self) -> GeneratedSymbol {
         self.sequence += 1_u32;
         GeneratedSymbol { scope: self.scope.clone(), ordinal: self.sequence.clone() }
+    }
+
+    pub fn input_boundary(&self) -> InputBoundary {
+        InputBoundary { scope: self.scope.clone(), through: self.sequence.clone() }
     }
 
     pub fn typed_input(

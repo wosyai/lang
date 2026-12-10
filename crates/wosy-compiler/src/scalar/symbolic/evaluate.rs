@@ -4,8 +4,8 @@ use super::{ActivationId, ArrayInstance, CallActivation, CellContent, CellId, Ce
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root,
     CoreOperationId, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
-    SemanticStorageFact, SemanticPrimitive, SemanticProjection, SemanticNominalId, SemanticNominalKind, SemanticTemplateId, SemanticType, UnaryOperator};
-use std::collections::{BTreeMap, HashMap};
+    SemanticStorageFact, SemanticPrimitive, SemanticProjection, SemanticModuleId, SemanticNominalId, SemanticNominalKind, SemanticTemplateId, SemanticType, UnaryOperator};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::scheduler::CallScheduler;
 use std::sync::Arc;
 
@@ -84,16 +84,35 @@ pub struct RegionInputOutcome {
     pub observations: PlaceObservations,
 }
 
+/// The proof observer may refine individual returning rows, never their
+/// runtime outputs or memory. Each partition must preserve every state to
+/// which the verified proof was not applied (for example outside `where`).
+pub struct ReturnRefinement {
+    pub return_row: usize,
+    pub partitions: Vec<ReturnFacts>,
+}
+
+pub struct ReturnFacts {
+    pub path: PathCondition,
+    pub observations: PlaceObservations,
+}
+
 pub trait RegionInputs {
     fn demand(
         &mut self, evaluator: &mut PreparedExecution<'_>, demand: RegionDemand<'_>, ids: &mut EvaluationIds,
     ) -> Option<Vec<RegionInputOutcome>>;
 
     /// All states of a child activation are now classified. This is before
-    /// its first caller continuation is scheduled for execution. An open
+    /// its first caller continuation is released. An open
     /// activation cannot be used as a verified summary.
     fn call_completed(
         &mut self, _: &mut PreparedExecution<'_>, _: &ExecutionPartition, _: &CallCompletion, _: &mut EvaluationIds,
+    ) -> Vec<ReturnRefinement> { Vec::new() }
+
+    /// End of an ordinary callable analyzed as a root, including functions
+    /// with no execution call sites. No artificial caller is supplied.
+    fn root_completed(
+        &mut self, _: &mut PreparedExecution<'_>, _: &ExecutionPartition, _: &RootCall, _: &mut EvaluationIds,
     ) {}
 }
 
@@ -116,6 +135,12 @@ enum Selected {
 }
 
 #[derive(Clone)]
+enum Resume {
+    Call { occurrence: usize, activation: ActivationId },
+    Initialization { resume: Point },
+}
+
+#[derive(Clone)]
 struct Frame {
     graph: Arc<ExecutionGraph>,
     arguments: Arc<[RegionInput]>,
@@ -123,11 +148,11 @@ struct Frame {
     values: HashMap<Node, Vec<Value>>,
     selected: HashMap<usize, Selected>,
     locals: HashMap<SemanticLocalSlot, CellId>,
-    returns_to: Option<(usize, ActivationId)>,
+    returns_to: Option<Resume>,
 }
 
 impl Frame {
-    fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<(usize, ActivationId)>) -> Self {
+    fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
         Self { graph, arguments, demand_count, values: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), returns_to }
     }
@@ -140,11 +165,15 @@ struct Arrival {
     memory: Memory<Value>,
     modules: HashMap<SemanticSymbolId, CellId>,
     initial_arrays: InitialArrays,
+    initialized: BTreeSet<SemanticModuleId>,
     trace: PathTrace,
 }
 
 fn active_activation(state: &Arrival) -> Option<&ActivationId> {
-    state.frames.last()?.returns_to.as_ref().map(|(_, id)| id)
+    state.frames.iter().rev().find_map(|frame| match &frame.returns_to {
+        Some(Resume::Call { activation, .. }) => Some(activation),
+        _ => None,
+    })
 }
 
 pub struct ClosedReturn {
@@ -181,7 +210,13 @@ pub struct PendingExecution {
     pub path: PathCondition,
 }
 
+pub struct RootCall {
+    pub activation: CallActivation<Value, ()>,
+    pub observations: PlaceObservations,
+}
+
 pub struct ExecutionPartition {
+    pub root_call: Option<RootCall>,
     pub returns: Vec<ClosedReturn>,
     /// Entry snapshots are drawn from actual calls reached in this
     /// partition; the presence of an entry is not a verified proof summary.
@@ -201,6 +236,13 @@ impl ExecutionPartition {
     pub fn matches_prepared(&self, prepared: &PreparedScalarProject) -> bool {
         Arc::ptr_eq(&self.prepared, prepared.live_snapshot_token())
     }
+
+    pub fn root_return(&self, index: usize) -> Option<ReturningState<Value>> {
+        let root = self.root_call.as_ref()?;
+        let outcome = self.returns.get(index)?;
+        Some(ReturningState { activation: root.activation.id().clone(), outputs: outcome.outputs.clone(),
+            memory: outcome.memory.clone(), path: outcome.path.clone(), observations: outcome.observations.clone() })
+    }
 }
 
 impl PreparedExecution<'_> {
@@ -209,8 +251,28 @@ impl PreparedExecution<'_> {
     pub fn partition_callable(&mut self, root: &Root, path: PathCondition, arguments: &[Value])
         -> SemanticLookup<ExecutionPartition>
     {
-        self.evaluate(root, path, ready_inputs(arguments), &mut EvaluationIds::default(),
-            Memory::default(), PlaceObservations::default(), &mut NoDemands)
+        self.partition_callable_with_inputs(root, path, ready_inputs(arguments), &mut NoDemands)
+    }
+
+    pub fn partition_callable_with_inputs(
+        &mut self, root: &Root, path: PathCondition, inputs: Arc<[RegionInput]>, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
+        self.evaluate(root, path, inputs, &mut EvaluationIds::default(),
+            Memory::default(), PlaceObservations::default(), resolver)
+    }
+
+    /// Start the target's implicit initialization flow at its actual
+    /// prepared source root. Imports resume at their original scope point.
+    pub fn partition_target(&mut self, module: &SemanticModuleId) -> SemanticLookup<ExecutionPartition> {
+        self.partition_target_with_inputs(module, &mut NoDemands)
+    }
+
+    pub fn partition_target_with_inputs(
+        &mut self, module: &SemanticModuleId, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
+        self.evaluate(&Root::ModuleInitialization(module.clone()), PathCondition::default(),
+            Arc::from([]), &mut EvaluationIds::default(), Memory::default(),
+            PlaceObservations::default(), resolver)
     }
 
     /// Start an unused ordinary callable with typed arbitrary inputs. Types
@@ -218,6 +280,12 @@ impl PreparedExecution<'_> {
     pub fn partition_symbolic_callable(&mut self, template: &SemanticTemplateId)
         -> SemanticLookup<ExecutionPartition>
     {
+        self.partition_symbolic_callable_with_inputs(template, &mut NoDemands)
+    }
+
+    pub fn partition_symbolic_callable_with_inputs(
+        &mut self, template: &SemanticTemplateId, resolver: &mut dyn RegionInputs,
+    ) -> SemanticLookup<ExecutionPartition> {
         if template.generic_arity != 0 { return SemanticLookup::Unavailable; }
         let SemanticType::Callable { parameters, .. } = &template.signature
             else { return SemanticLookup::Unavailable; };
@@ -232,7 +300,7 @@ impl PreparedExecution<'_> {
             path = next;
         }
         self.evaluate(&Root::Callable(template.clone()), path, ready_inputs(&arguments), &mut ids,
-            Memory::default(), PlaceObservations::default(), &mut NoDemands)
+            Memory::default(), PlaceObservations::default(), resolver)
     }
 
     /// Evaluate another prepared region with the remembered memory and
@@ -267,12 +335,23 @@ impl PreparedExecution<'_> {
             SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
         };
         let graph = Arc::new(graph);
+        let root_call = if let Root::Callable(template) = root {
+            template.instance(vec![])
+                .zip(arguments.iter().map(RegionInput::ready).map(|value| value.cloned()).collect::<Option<Vec<_>>>())
+                .map(|(instance, values)| RootCall {
+                    activation: CallActivation::new(ids, instance, values, (), path.clone(), &memory),
+                    observations: observations.clone(),
+                })
+        } else { None };
         let root_frame = Frame::new(Arc::clone(&graph), arguments, None);
         let mut graphs = HashMap::from([(root.clone(), Arc::clone(&graph))]);
+        let mut initialized = observations.initialized;
+        if let Root::ModuleInitialization(module) = root { initialized.insert(module.clone()); }
         let mut work = CallScheduler::new((graph.entry(), Arrival {
-            path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays, trace: PathTrace::default(),
+            path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays, initialized, trace: PathTrace::default(),
         }));
         let mut result = ExecutionPartition {
+            root_call,
             returns: Vec::new(), calls: Vec::new(), call_returns: Vec::new(), call_completions: Vec::new(),
             terminal_paths: Vec::new(), pending: Vec::new(),
             prepared: self.prepared.live_snapshot_token().clone(),
@@ -304,6 +383,46 @@ impl PreparedExecution<'_> {
                         _ => result.pending.push(PendingExecution {
                             root: root.clone(), trace: state.trace, point, path: state.path,
                         }),
+                    }
+                    break 'step;
+                }
+                if let Point::Dispatch { item } = point {
+                    let Root::ModuleInitialization(module) = root else {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    };
+                    let SemanticLookup::Found(Some(target)) = self.initialization_dispatch(module, item) else {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    };
+                    let [edge] = graph.successors(point) else {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    };
+                    if edge.guard != Guard::Next {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    }
+                    if state.initialized.insert(target.clone()) {
+                        let address = Root::ModuleInitialization(target.clone());
+                        let scope = match graphs.get(&address) {
+                            Some(scope) => Arc::clone(scope),
+                            None => {
+                                let SemanticLookup::Found(scope) = self.graph(&address) else {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                    break 'step;
+                                };
+                                let scope = Arc::new(scope);
+                                graphs.insert(address, Arc::clone(&scope));
+                                scope
+                            }
+                        };
+                        let start = scope.entry();
+                        state.trace.push(TraceStep::Dispatch { from: module.clone(), item, into: target });
+                        state.frames.push(Frame::new(scope, Arc::from([]), Some(Resume::Initialization { resume: edge.to })));
+                        work.schedule((start, state), current_activation.as_ref());
+                    } else {
+                        work.schedule((edge.to, state), current_activation.as_ref());
                     }
                     break 'step;
                 }
@@ -386,11 +505,11 @@ impl PreparedExecution<'_> {
                         let selected = activation.id().clone();
                         let observation_row = result.calls.len();
                         result.calls.push(ObservedCall { caller: root.clone(), occurrence: ordinal, activation, selector, trace: state.trace.clone(),
-                            parent_activation: state.frames.last().and_then(|frame|
-                                frame.returns_to.as_ref().map(|(_, id)| id.clone())),
+                            parent_activation: current_activation.clone().or_else(||
+                                result.root_call.as_ref().map(|row| row.activation.id().clone())),
                             observations: PlaceObservations::capture(&state),
                         });
-                        state.frames.push(Frame::new(callee_graph, ready_inputs(&args), Some((ordinal, selected.clone()))));
+                        state.frames.push(Frame::new(callee_graph, ready_inputs(&args), Some(Resume::Call { occurrence: ordinal, activation: selected.clone() })));
                         work.start(selected, current_activation.as_ref(), observation_row, (start, state));
                         break 'step;
                     }
@@ -426,7 +545,8 @@ impl PreparedExecution<'_> {
                     let Point::Leave(node) = point else { unreachable!("Prepare completion is a leave"); };
                     let mut returned = state.frames.pop().expect("returning frame");
                     let outputs = returned.values.remove(&node).expect("successful block exit has outputs");
-                    if let Some((ordinal, activation)) = returned.returns_to {
+                    match returned.returns_to {
+                        Some(Resume::Call { occurrence: ordinal, activation }) => {
                         let return_row = result.call_returns.len();
                         result.call_returns.push(ReturningState {
                             activation: activation.clone(), outputs: outputs.clone(),
@@ -438,8 +558,15 @@ impl PreparedExecution<'_> {
                         state.trace.push(TraceStep::Return { caller: parent.graph.root().clone(), occurrence: ordinal });
                         parent.values.insert(node, outputs);
                         work.returned(&activation, return_row, (Point::Leave(node), state));
-                    } else {
-                        result.returns.push(ClosedReturn { path: state.path, outputs, memory: state.memory, trace: state.trace, observations: PlaceObservations { initial_arrays: state.initial_arrays, modules: state.modules } });
+                        }
+                        Some(Resume::Initialization { resume }) => {
+                            work.schedule((resume, state), current_activation.as_ref());
+                        }
+                        None => result.returns.push(ClosedReturn {
+                            path: state.path, outputs, memory: state.memory, trace: state.trace,
+                            observations: PlaceObservations { initial_arrays: state.initial_arrays,
+                                modules: state.modules, initialized: state.initialized },
+                        }),
                     }
                     break 'step;
                 }
@@ -478,12 +605,51 @@ impl PreparedExecution<'_> {
                     work.schedule((last.to, state), current_activation.as_ref());
                 }
             }
-            let previously_classified = result.call_completions.len();
-            work.finish(current_activation, result.pending.len() != before.0,
-                result.terminal_paths.len() - before.1, &mut result.call_completions);
-            for record in &result.call_completions[previously_classified..] {
-                resolver.call_completed(self, &result, record, ids);
+            let mut settled = work.finish(current_activation, result.pending.len() != before.0,
+                result.terminal_paths.len() - before.1);
+            while let Some(group) = settled {
+                let placement = result.call_completions.len();
+                let open = group.completion.open;
+                let terminating = group.completion.terminating;
+                result.call_completions.push(group.completion);
+                let completion = &result.call_completions[placement];
+                let refinements = resolver.call_completed(self, &result, completion, ids);
+                // Discard the whole request on a wrong row ID or duplicate;
+                // partial work must not remove a continuation by accident.
+                let mut by_row = HashMap::new();
+                if !open {
+                    for refinement in refinements {
+                        if !completion.return_rows.contains(&refinement.return_row)
+                            || by_row.insert(refinement.return_row, refinement.partitions).is_some()
+                        {
+                            by_row.clear();
+                            break;
+                        }
+                    }
+                }
+                for (row, (point, state)) in group.parked {
+                    if let Some(refined) = by_row.remove(&row).filter(|partitions| !partitions.is_empty()) {
+                        let mut any = false;
+                        for facts in refined {
+                            if let Some(path) = state.path.intersection(&facts.path) {
+                                let mut next = state.clone();
+                                next.path = path;
+                                next.initial_arrays = facts.observations.initial_arrays;
+                                work.schedule((point, next), group.parent.as_ref());
+                                any = true;
+                            }
+                        }
+                        if any { continue; }
+                    }
+                    work.schedule((point, state), group.parent.as_ref());
+                }
+                // Release the parent's parked call as a single classified
+                // flight; closing a chain never recurses on the host.
+                settled = work.finish(group.parent, open, terminating);
             }
+        }
+        if let Some(root) = &result.root_call {
+            resolver.root_completed(self, &result, root, ids);
         }
         SemanticLookup::Found(result)
     }
@@ -942,6 +1108,7 @@ type InitialArrays = HashMap<ArrayInstance, InitialCells>;
 pub struct PlaceObservations {
     initial_arrays: InitialArrays,
     modules: HashMap<SemanticSymbolId, CellId>,
+    initialized: BTreeSet<SemanticModuleId>,
 }
 
 pub struct PlaceObservation {
@@ -951,14 +1118,14 @@ pub struct PlaceObservation {
 
 impl PlaceObservations {
     fn capture(state: &Arrival) -> Self {
-        Self { initial_arrays: state.initial_arrays.clone(), modules: state.modules.clone() }
+        Self { initial_arrays: state.initial_arrays.clone(), modules: state.modules.clone(), initialized: state.initialized.clone() }
     }
 
     /// Keep the entry module bindings while sharing known initial cells
     /// from the matching feasible return path. These are observations of
     /// immutable initial data, not later program writes.
     pub fn with_initial_cells_from(&self, returning: &Self) -> Self {
-        Self { initial_arrays: returning.initial_arrays.clone(), modules: self.modules.clone() }
+        Self { initial_arrays: returning.initial_arrays.clone(), modules: self.modules.clone(), initialized: self.initialized.clone() }
     }
 
     pub fn read(
@@ -966,7 +1133,7 @@ impl PlaceObservations {
     ) -> Option<PlaceObservation> {
         let read = read_place(place, path, memory, &self.initial_arrays, ids)?;
         Some(PlaceObservation {
-            values: read.values.into_iter().map(|(path, value, initial)| (path, value, Self { initial_arrays: initial, modules: self.modules.clone() })).collect(),
+            values: read.values.into_iter().map(|(path, value, initial)| (path, value, Self { initial_arrays: initial, modules: self.modules.clone(), initialized: self.initialized.clone() })).collect(),
             outside: read.outside,
         })
     }
@@ -1119,6 +1286,9 @@ mod tests {
         assert_eq!(result.calls.len(), 1);
         assert_eq!(result.call_returns.len(), 1);
         assert_eq!(result.calls[0].activation.id(), &result.call_returns[0].activation);
+        let root_activation = result.root_call.as_ref().unwrap().activation.id();
+        assert_eq!(result.calls[0].parent_activation.as_ref(), Some(root_activation));
+        assert_eq!(&result.root_return(0).unwrap().activation, root_activation);
         let answer = &result.returns[0];
         assert_eq!(answer.path.fact(answer.outputs[0].as_bool().unwrap()), ConditionFact::AlwaysFalse);
         let call = &result.calls[0];
@@ -1171,6 +1341,34 @@ mod tests {
             assert_eq!(counter.0, usize::from(take));
             assert_eq!(result.returns.len(), 1);
         }
+    }
+
+    #[test]
+    fn target_imports_in_prepared_order_and_advances_the_same_initialized_frame() {
+        let root = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
+        let child = SourceIdentity::new("project".into(), "p".into(), "child.w".into(), "r1".into());
+        let main = parse_source(root.clone(), "%%start\na = namespace package \"child.w\"; b = namespace package \"child.w\"; bool ready = a.value && b.value;\n%%end".into(), &[]);
+        let dependency = parse_source(child.clone(), "%%start\nbool value = true;\n%%end".into(), &[]);
+        assert!(main.diagnostics.is_empty());
+        assert!(dependency.diagnostics.is_empty());
+        let main = derive_scalar_declarations_from_cst(main.result.canonical_cst());
+        let bindings = main.items.iter().filter_map(|item| {
+            let crate::ScalarItem::Namespace(ns) = item else { return None; };
+            Some(crate::ScalarNamespaceBinding { binding: ns.binding.clone(), span: ns.span, target: child.clone() })
+        }).collect();
+        let prepared = prepare_scalar_project(
+            vec![(main, bindings), (derive_scalar_declarations_from_cst(dependency.result.canonical_cst()), vec![])],
+            vec![root.clone(), child.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(result) = evaluator.partition_target(&(&root).into())
+            else { panic!("prepared target"); };
+        assert!(result.pending.is_empty());
+        let [state] = result.returns.as_slice() else { panic!("ordinary startup completion"); };
+        assert_eq!(state.trace.steps().into_iter().filter(
+            |event| matches!(event, TraceStep::Dispatch { into, .. } if *into == (&child).into())
+        ).count(), 1);
     }
 
     #[test]

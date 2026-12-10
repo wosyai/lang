@@ -27,6 +27,7 @@ pub enum SemanticQuery {
     AssignmentGroup { root: SemanticExecutionAddress, block: usize, item: usize },
     BindingInstall { root: SemanticExecutionAddress, block: usize, item: usize },
     PublishedOutputs { root: SemanticExecutionAddress, block: usize },
+    InitializationDispatch { module: SemanticModuleId, item: usize },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -86,6 +87,7 @@ pub enum SemanticFact {
     AssignmentGroup(SemanticAssignment),
     BindingInstall(SemanticBindingInstall),
     PublishedOutputs(Vec<SemanticPublishedOutput>),
+    InitializationDispatch(Option<SemanticModuleId>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -521,6 +523,14 @@ fn compare_query(
         SemanticQuery::InitializationSteps(module) =>
             prepared.semantic_initialization(module).result.map(|initialization| {
                 SemanticFact::InitializationSteps(initialization.steps().collect())
+            }),
+        SemanticQuery::InitializationDispatch { module, item } =>
+            prepared.semantic_initialization(module).result.bind(|initialization| {
+                initialization.steps().find_map(|step| match step {
+                    SemanticInitializationStep::Dispatch { item: position, target, .. } if position == *item =>
+                        Some(SemanticFact::InitializationDispatch(target)),
+                    _ => None,
+                }).map_or(SemanticLookup::Absent, SemanticLookup::Found)
             }),
         SemanticQuery::NamespaceTarget { module, binding } =>
             prepared.semantic_namespace_target(module, binding).map(SemanticFact::NamespaceTarget),

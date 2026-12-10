@@ -123,6 +123,12 @@ impl PathCondition {
         Some(projected)
     }
 
+    pub fn mentions_input_since(&self, boundary: &super::InputBoundary) -> bool {
+        self.booleans.keys().any(|name| matches!(name,
+            BooleanName::Generated(symbol) if boundary.includes(symbol)))
+            || self.integers.mentions_input_since(boundary)
+    }
+
     pub fn refine(&self, condition: &Condition, truth: bool) -> Vec<Self> {
         match condition {
             Condition::Constant(value) => (*value == truth).then_some(self.clone()).into_iter().collect(),
