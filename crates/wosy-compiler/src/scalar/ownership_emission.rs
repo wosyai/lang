@@ -821,7 +821,7 @@ impl ProjectedRetainedReceivers<'_> {
         let read = &self.use_site.effects;
         if !std::ptr::eq(self.prepared, prepared) || &read.callee.scope != producer ||
             self.caller.instance.as_ref() != caller_instance || read.callee.instance.as_ref() != producer_instance
-            || !read.single_normal_scope_ingress
+            || read.authored_release.is_some() || !read.single_normal_scope_ingress
         {
             return None;
         }
@@ -834,6 +834,36 @@ impl ProjectedRetainedReceivers<'_> {
         self.normal_scope_retirement(prepared, self.caller(), caller_instance,
             read.executed, retirement.edge.to, self.use_site.owner_lane)?;
         Some((read.executed, install?, retirement.edge.to))
+    }
+
+    /// An authored checked free takes the original owner exactly once;
+    /// this route must never masquerade as a lexical cleanup endpoint.
+    pub(crate) fn explicit_binding(
+        &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
+        caller_instance: Option<&super::SemanticInstanceId>, producer_instance: Option<&super::SemanticInstanceId>,
+    ) -> Option<(SemanticFlowPoint, SemanticFlowPoint, super::SemanticFlowEdge)> {
+        let read = &self.use_site.effects;
+        if !std::ptr::eq(self.prepared, prepared) || &read.callee.scope != producer
+            || self.caller.instance.as_ref() != caller_instance
+            || read.callee.instance.as_ref() != producer_instance
+            || self.use_site.presence != OwnerResultPresence::OnEveryNormalReturn
+        { return None; }
+        let authored = read.authored_release.as_ref()?;
+        let [retirement] = read.receiving_releases.as_slice() else { return None; };
+        if authored != retirement || retirement.allocation != read.receiving_backing
+            || retirement.guard != ownership_analysis::ReleaseGuard::ProvenLive
+            || retirement.edge.guard != SemanticFlowGuard::Next
+            || !matches!((retirement.edge.from, retirement.edge.to),
+                (SemanticFlowPoint::Execute(SemanticNode::Expression(a)),
+                 SemanticFlowPoint::Leave(SemanticNode::Expression(b))) if a == b)
+            || !read.retained_aliases.iter().any(|(_, holder)| holder == &retirement.holder)
+        { return None; }
+        let mut install = None;
+        for (_, target) in &read.retained_aliases {
+            let ResourcePort::Binding { installed, .. } = target else { return None; };
+            if install.replace(*installed).is_some_and(|old| old != *installed) { return None; }
+        }
+        Some((read.executed, install?, retirement.edge))
     }
 
     pub(crate) fn normal_scope_retirement(

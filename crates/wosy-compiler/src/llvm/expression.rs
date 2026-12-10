@@ -311,6 +311,12 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 }
                 None => (receiver.as_deref(), name.as_str()),
             };
+            #[cfg(test)]
+            if matches!(selected, Some(PreparedCall::Core(CoreOperationId::Free)))
+                && emit_anchored_checked_free(context, state, expression, arguments, None)?
+            {
+                return Ok(EmitValue::Unit);
+            }
             if uses_invalidation_event(state, &selected, *span)? {
                 return emit_core_invalidation(context, state, *span, arguments, None);
             }
@@ -774,6 +780,12 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 }
                 None => (receiver.as_deref(), name.as_str()),
             };
+            #[cfg(test)]
+            if matches!(selected, Some(PreparedCall::Core(CoreOperationId::Free)))
+                && emit_anchored_checked_free(context, state, expression, arguments, Some(ProjectCallScope { module, modules }))?
+            {
+                return Ok(EmitValue::Unit);
+            }
             if uses_invalidation_event(state, &selected, *span)? {
                 return emit_core_invalidation(
                     context,
@@ -1324,6 +1336,27 @@ fn finish_fallible_module_object<'ctx, 'module>(
         .find(|(slot, _, fallible)| *slot == global && *fallible).cloned()
         else { return Ok(false); };
     ownership::finish_module_nominal(context, state, global, &ty)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+fn emit_anchored_checked_free<'ctx>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, '_>, expression: &ScalarExpression,
+    arguments: &[ScalarExpression], project: Option<ProjectCallScope<'_>>,
+) -> Result<bool, String> {
+    use crate::{SemanticFlowPoint, SemanticNode};
+    let Some(execute) = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
+        .map(|ordinal| SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal))) else { return Ok(false); };
+    let Some(site) = state.projected_callers.authored_release_at(execute) else { return Ok(false); };
+    let [argument] = arguments else { return Err("anchored checked free has the wrong argument count".into()); };
+    // Honor evaluation at the authored call, but the public checked
+    // address is not used to reconstruct the allocation's original base.
+    let _ = take_basic(match project {
+        Some(scope) => emit_project_expression(context, state, argument, scope.module, scope.modules)?,
+        None => emit_expression(context, state, argument)?,
+    })?.into_pointer_value();
+    let owner = state.projected_callers.call_mut(site).ok_or("missing authored checked free route")?;
+    owner.finish_authored_release(context, state.builder, execute)?;
     Ok(true)
 }
 

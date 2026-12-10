@@ -870,7 +870,10 @@ impl ProjectedCallUse<'_> {
     ) -> Option<(crate::SemanticFlowPoint, crate::SemanticFlowPoint)> {
         match self {
             Self::Discard(row) => row.exact_binding(prepared, producer, self.caller_instance(), instance).map(|(executed, edge)| (executed, edge.from)),
-            Self::Retain(row) => row.exact_binding(prepared, producer, self.caller_instance(), instance).map(|(executed, install, _)| (executed, install)),
+            Self::Retain(row) => row.exact_binding(prepared, producer, self.caller_instance(), instance)
+                .map(|(executed, install, _)| (executed, install))
+                .or_else(|| row.explicit_binding(prepared, producer, self.caller_instance(), instance)
+                    .map(|(executed, install, _)| (executed, install))),
             Self::Relay(row) => row.exact_return(prepared, producer, self.caller_instance(), instance),
         }
     }
@@ -1276,13 +1279,14 @@ pub(super) struct ProjectedBodyRoutes<'ctx, 'p> {
     calls: HashMap<crate::SemanticFlowPoint, ProjectedCaller<'ctx, 'p>>,
     installs: HashMap<crate::SemanticFlowPoint, crate::SemanticFlowPoint>,
     scope_exits: HashMap<crate::SemanticFlowPoint, crate::SemanticFlowPoint>,
+    authored_releases: HashMap<crate::SemanticFlowPoint, crate::SemanticFlowPoint>,
     relay: Option<crate::SemanticFlowPoint>,
 }
 
 #[cfg(test)]
 impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
     pub(super) fn empty() -> Self {
-        Self { calls: HashMap::new(), installs: HashMap::new(), scope_exits: HashMap::new(), relay: None }
+        Self { calls: HashMap::new(), installs: HashMap::new(), scope_exits: HashMap::new(), authored_releases: HashMap::new(), relay: None }
     }
 
     pub(super) fn bind(cases: impl IntoIterator<Item = ProjectedCallerCase<'p>>) -> Result<Self, String> {
@@ -1303,6 +1307,15 @@ impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
             if let Some(leave) = caller.authorization.scope_retirement(caller.prepared, caller.producer, caller.producer_instance) {
                 if routes.scope_exits.insert(leave, site).is_some() {
                     return Err("multiple owners on one endpoint need a joint scope-release order".into());
+                }
+            }
+            if let ProjectedCallUse::Retain(authorization) = caller.authorization {
+                if let Some((_, _, edge)) = authorization.explicit_binding(
+                    caller.prepared, caller.producer, authorization.caller_instance(), caller.producer_instance)
+                {
+                    if routes.authored_releases.insert(edge.from, site).is_some() {
+                        return Err("multiple backing receipts require a joint authored release".into());
+                    }
                 }
             }
             if !caller.relays() && routes.installs.insert(caller.install, site).is_some() {
@@ -1333,6 +1346,10 @@ impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
 
     pub(super) fn leaving_at(&self, leave: crate::SemanticFlowPoint) -> Option<crate::SemanticFlowPoint> {
         self.scope_exits.get(&leave).copied()
+    }
+
+    pub(super) fn authored_release_at(&self, execute: crate::SemanticFlowPoint) -> Option<crate::SemanticFlowPoint> {
+        self.authored_releases.get(&execute).copied()
     }
 
     pub(super) fn remove(&mut self, site: crate::SemanticFlowPoint) -> Option<ProjectedCaller<'ctx, 'p>> {
@@ -1497,6 +1514,26 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             return Err("projected caller has unmatched physical transport".into());
         }
         Ok(())
+    }
+
+    pub(super) fn finish_authored_release(
+        &mut self, context: &'ctx Context, builder: &Builder<'ctx>, execute: crate::SemanticFlowPoint,
+    ) -> Result<(), String> {
+        let ProjectedCallUse::Retain(authorization) = self.authorization else {
+            return Err("authored release requires its installed receiver".into());
+        };
+        let (executed, install, edge) = authorization.explicit_binding(
+            self.prepared, self.producer, authorization.caller_instance(), self.producer_instance)
+            .ok_or("authored release lacks its original prepared edge")?;
+        if executed != self.executed || install != self.install || edge.from != execute {
+            return Err("authored release differs from the exact receiving schedule".into());
+        }
+        use crate::scalar::OwnerResultPresence;
+        let owned = self.parked.take().ok_or("authored release is missing the parked backing")?;
+        if owned.owner_lane != authorization.owner_lane() || owned.presence != OwnerResultPresence::OnEveryNormalReturn {
+            return Err("authored release requires the exact live original backing".into());
+        }
+        owned.slot.retire_unused_projected(context, builder, owned.presence)
     }
 
     pub(super) fn finish_scope(

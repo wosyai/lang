@@ -270,6 +270,33 @@ if (inspect() != 1) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_field_authored_free_consumes_one_hidden_receipt_in_ir() {
+    let text = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Packet { u8[] body; u8 other; }
+*u8() make = fn {
+    Heap heap = {
+        .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+        .free = fn(address) { unsafe { core.free(address, core.global_region()); } };
+    };
+    Packet packet = { $heap .body = [7, 9]; .other = 1; };
+    &packet.body[0]
+};
+u8() inspect = fn {
+    *u8 value = make();
+    unsafe { core.free(value); };
+    1
+};
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let (ir, _) = render_prepared_qualified_element_case(text, target, crate::scalar::OwnerResultSlot::Projected);
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        assert!(!ir.contains("returned.explicit.release") && !ir.contains("returned_has_address"), "{target:?}: {ir}");
+    }
+}
+
+#[test]
 fn prepared_projected_field_transports_extent_for_owned_elements() {
     let text = r#"%%start
 struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
