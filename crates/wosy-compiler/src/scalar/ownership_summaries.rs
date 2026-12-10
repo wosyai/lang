@@ -187,17 +187,46 @@ impl PortLens {
     }
 }
 
-pub(super) fn summarize_calls(
+/// Common structural topology, independent of which notion of loan
+/// provenance is propagated. Never rebuild target identity per output
+/// or once for each distinct analysis lens.
+pub(super) struct SummaryTopology {
+    size: usize,
+    base: BTreeMap<Context, usize>,
+    targets: BTreeMap<Context, BTreeMap<usize, (Vec<Context>, bool)>>,
+}
+
+pub(super) fn summary_topology(
     bodies: &BTreeMap<Context, (&LocalOriginFacts, &BodyObservations)>,
-    lens: PortLens,
-) -> SummaryReturns {
+) -> SummaryTopology {
     let mut size = 0;
     let mut base = BTreeMap::new();
-    for (body, (facts, _)) in bodies {
+    let mut targets = BTreeMap::new();
+    for (body, (facts, observed)) in bodies {
         base.insert(body.clone(), size);
         size += facts.sites.len() + facts.incoming_loans.len() + facts.call_loans.len() + facts.index_ports.len();
+        let descriptors = observed.descriptors.iter().filter_map(|row| match row.demand {
+            DescriptorDemand::Invocation { index } => Some((index, row)),
+            _ => None,
+        }).collect::<BTreeMap<_, _>>();
+        let mut selected = BTreeMap::new();
+        for loan in &facts.call_loans {
+            selected.entry(loan.invocation).or_insert_with(|| {
+                invocation_targets(facts, body, loan.invocation, descriptors.get(&loan.invocation).copied())
+            });
+        }
+        if !selected.is_empty() { targets.insert(body.clone(), selected); }
     }
-    let mut state = SummaryWorklist::new(size);
+    SummaryTopology { size, base, targets }
+}
+
+pub(super) fn summarize_calls(
+    bodies: &BTreeMap<Context, (&LocalOriginFacts, &BodyObservations)>,
+    topology: &SummaryTopology,
+    lens: PortLens,
+) -> SummaryReturns {
+    let SummaryTopology { size, base, targets } = topology;
+    let mut state = SummaryWorklist::new(*size);
     let mut outputs = BTreeMap::<Output, Vec<Port>>::new();
     for (body, (facts, observed)) in bodies {
         let summary = lens.ports(observed);
@@ -229,26 +258,16 @@ pub(super) fn summarize_calls(
     }
     for (body, (facts, observed)) in bodies {
         let start = base[body];
-        let descriptors = observed.descriptors.iter().filter_map(|row| match row.demand {
-            DescriptorDemand::Invocation { index } => Some((index, row)),
-            _ => None,
-        }).collect::<BTreeMap<_, _>>();
+        let Some(call_targets) = targets.get(body) else { continue; };
         let projected_arguments = lens.ports(observed).projected_arguments.iter().map(|(input, loans)| {
             let ports = loans.iter().map(|loan| start + loan.0).collect::<Vec<_>>();
             ((input.invocation, input.position, &input.suffix), ports)
         }).collect::<BTreeMap<_, _>>();
-        let actual_arguments = lens.ports(observed).arguments.iter().map(|ordered|
-            Arc::new(ordered.iter().map(|(&position, loans)|
-                (position, loans.iter().map(|loan| start + loan.0).collect()))
-                .collect::<BTreeMap<_, Vec<_>>>())
-        ).collect::<Vec<_>>();
-        let mut call_targets = BTreeMap::new();
+        let mut actual_arguments = BTreeMap::new();
         let mut call_substitutions = BTreeMap::new();
         for loan in &facts.call_loans {
             let destination = start + loan.loan.0;
-            let (targets, open) = call_targets.entry(loan.invocation).or_insert_with(|| {
-                invocation_targets(facts, body, loan.invocation, descriptors.get(&loan.invocation).copied())
-            });
+            let (targets, open) = &call_targets[&loan.invocation];
             let mut unresolved = *open;
             for target in targets.iter() {
                 let Some(root) = outputs.get(&(target.clone(), loan.output, loan.projection.clone().unwrap_or_default())) else {
@@ -278,10 +297,13 @@ pub(super) fn summarize_calls(
                         let actual = projected_arguments.get(&(loan.invocation, input.position, &input.suffix))?;
                         Some((port.loan, actual.clone()))
                     }).collect();
-                    Arc::new(CallSubstitutions {
-                        arguments: Arc::clone(&actual_arguments[loan.invocation]),
-                        captured, projected,
-                    })
+                    let arguments = actual_arguments.entry(loan.invocation).or_insert_with(|| {
+                        let ordered = &lens.ports(observed).arguments[loan.invocation];
+                        Arc::new(ordered.iter().map(|(&position, loans)|
+                            (position, loans.iter().map(|loan| start + loan.0).collect()))
+                            .collect::<BTreeMap<_, Vec<_>>>())
+                    });
+                    Arc::new(CallSubstitutions { arguments: Arc::clone(arguments), captured, projected })
                 });
                 let index = state.rules.len();
                 state.rules.push(CallRule {

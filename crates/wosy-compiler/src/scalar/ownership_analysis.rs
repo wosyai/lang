@@ -1839,8 +1839,9 @@ pub(super) fn derive_with_runtime_facts(
         BodyDerivation::Observed { local, observed, .. } => Some((context.clone(), (local, observed))),
         BodyDerivation::Open { .. } => None,
     }).collect();
-    let returns = ownership_summaries::summarize_calls(&available, PortLens::Lifetime);
-    let returned_grants = ownership_summaries::summarize_calls(&available, PortLens::Grant);
+    let topology = ownership_summaries::summary_topology(&available);
+    let returns = ownership_summaries::summarize_calls(&available, &topology, PortLens::Lifetime);
+    let returned_grants = ownership_summaries::summarize_calls(&available, &topology, PortLens::Grant);
     let reached_descriptors = ownership_descriptor_summary::reached_providers(&available);
     let referent_effects = ownership_effects::summarize(&available, &returned_grants, &reached_descriptors);
     let borrowed_region_calls = bind_borrowed_region_calls(&bodies);
