@@ -2125,6 +2125,18 @@ mod tests {
     }
 
     #[test]
+    fn named_leaf_needs_one_reachable_incoming_edge_not_one_named_scope() {
+        let edges = [(Point(0), Point(1)), (Point(0), Point(2)),
+            (Point(1), Point(3)), (Point(2), Point(3))];
+        let ordinary = Topology::from_edges(4, Point(0), edges.into_iter());
+        assert_eq!(ordinary.only_reachable_incoming(Point(3)), None);
+        // The second exit edge exists in Prepare, but its source is
+        // unreachable only after the independently resolved first edge.
+        let partitioned = Topology::from_masked_edges(4, Point(0), edges.into_iter(), &BTreeSet::from([1]));
+        assert_eq!(partitioned.only_reachable_incoming(Point(3)), Some(2));
+    }
+
+    #[test]
     fn discarded_previous_value_releases_its_saved_holder_once() {
         let topology = Topology::from_edges(5, Point(0), [
             (Point(0), Point(1)), (Point(1), Point(2)), (Point(2), Point(3)),
