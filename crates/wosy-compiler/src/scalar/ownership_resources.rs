@@ -4,8 +4,8 @@
 
 use super::ownership_flow::{reaching_loans, BodyObservations, LocalOriginFacts, TransferTarget};
 use super::ownership_origins::{Graph, Origins, Point};
-use super::ownership_prepare::{AccessIntent, PlaceRoot, ResourceIntent};
-use super::SemanticStorageFact;
+use super::ownership_prepare::{AccessIntent, AllocatorSelection, PlaceRoot, ResourceIntent};
+use super::{ScalarReferenceMutability, SemanticFlowPoint, SemanticStorageFact};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -81,6 +81,37 @@ impl Topology {
     fn outgoing(&self, point: Point) -> &[usize] {
         &self.outgoing[self.offsets[point.0]..self.offsets[point.0 + 1]]
     }
+
+    fn reachable_avoiding(&self, from: Point, to: Point, cut: &[Point]) -> bool {
+        let mut queue = VecDeque::from([from]);
+        let mut reached = BTreeSet::new();
+        while let Some(point) = queue.pop_front() {
+            if cut.contains(&point) || !reached.insert(point) { continue; }
+            if point == to { return true; }
+            queue.extend(self.outgoing(point).iter().map(|&edge| self.destinations[edge]));
+        }
+        false
+    }
+
+    fn reaches_after_cut(&self, from: Point, to: Point, cut: &[Point]) -> bool {
+        // Each state records whether this precise path crossed a version
+        // boundary after the first selection and before the second.
+        let mut queue = VecDeque::from([(from, false)]);
+        let mut reached = BTreeSet::new();
+        while let Some((point, crossed)) = queue.pop_front() {
+            if !reached.insert((point, crossed)) { continue; }
+            if point == to {
+                if crossed { return true; }
+                continue;
+            }
+            for &edge in self.outgoing(point) {
+                let next = self.destinations[edge];
+                queue.push_back((next, crossed || cut.contains(&next)));
+            }
+        }
+        false
+    }
+
 }
 
 #[cfg(test)]
@@ -317,6 +348,72 @@ pub(super) fn scalar_placement(
         }
     }
     ScalarPlacement::ValueOnly
+}
+
+/// Nominal protocol equality cannot establish instance identity. This
+/// witness pins both selections to one lexical allocator version. The
+/// release still separately needs an obligation for each live allocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct AllocatorVersion {
+    pub(super) binding: usize,
+    pub(super) installed_at: Point,
+}
+
+pub(super) fn same_lexical_allocator_version(
+    facts: &LocalOriginFacts,
+    observed: &BodyObservations,
+    topology: &Topology,
+    left: &AllocatorSelection,
+    right: &AllocatorSelection,
+) -> Option<AllocatorVersion> {
+    let direct_storage = |selection: &AllocatorSelection| {
+        if selection.via_checked_reference || selection.projection.is_some() {
+            return None;
+        }
+        match &selection.storage {
+            Some(PlaceRoot::Storage(storage @ SemanticStorageFact::Local(_))) => Some(storage.clone()),
+            _ => None,
+        }
+    };
+    let storage = direct_storage(left)?;
+    if direct_storage(right)? != storage || left.protocol != right.protocol {
+        return None;
+    }
+    let mut installations = facts.bindings.iter().enumerate().filter(|(_, binding)| binding.storage == storage);
+    let (binding, site) = installations.next()?;
+    let exit = site.lexical_exit?;
+    if installations.next().is_some() || site.success_edge.is_some() || !site.initializes_value {
+        return None;
+    }
+    let left_at = *facts.points.get(&SemanticFlowPoint::Execute(left.operand))?;
+    let right_at = *facts.points.get(&SemanticFlowPoint::Execute(right.operand))?;
+    // A write, move, escaped pointer, or shared lexical cell can replace
+    // the value supplying callable fields. Do not infer a version from
+    // the slot name in any of these cases.
+    let writes = |access: &super::ownership_prepare::AccessOccurrence| {
+        matches!(&access.place.root, PlaceRoot::Storage(candidate) if *candidate == storage)
+            && matches!(access.intent, AccessIntent::Write | AccessIntent::ExposeRawAddress
+                | AccessIntent::Borrow(ScalarReferenceMutability::Mutable))
+    };
+    if facts.places.iter().any(writes)
+        || observed.moved_storage.iter().any(|row|
+            matches!(&row.place.root, PlaceRoot::Storage(candidate) if *candidate == storage))
+        || facts.closures.iter().any(|closure| closure.construction.cells.iter()
+            .any(|cell| cell.owner == facts.root && cell.storage == storage))
+    {
+        return None;
+    }
+    // The earlier operation and the later one belong to one activation.
+    // Do not identify allocations born at the same source site in
+    // different loop iterations or across a lexical exit.
+    if topology.reachable_avoiding(topology.entry, left_at, &[site.install])
+        || topology.reachable_avoiding(topology.entry, right_at, &[left_at])
+        || !topology.reachable_avoiding(left_at, right_at, &[site.install, exit])
+        || topology.reaches_after_cut(left_at, right_at, &[site.install, exit])
+    {
+        return None;
+    }
+    Some(AllocatorVersion { binding, installed_at: site.install })
 }
 
 /// A candidate backend projection for a fully local route, still separate
