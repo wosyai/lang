@@ -7906,6 +7906,31 @@ mod tests {
     }
 
     #[test]
+    fn sparse_parent_requires_a_known_lane_on_the_entire_observed_path() {
+        let path = PathCondition::default();
+        let byte = SemanticType::Primitive(SemanticPrimitive::U8);
+        let mut ids = EvaluationIds::default();
+        let mut memory = Memory::default();
+        let cell = memory.reserve(&mut ids);
+        let mut array = SparseArray::unwritten(ids.array_instance(),
+            SemanticType::Array { element: Box::new(byte.clone()), length: 1 }, Term::constant(2));
+        let first = Value::Array(InitializedArray::from_values(vec![Value::Integer(Term::constant(7))]));
+        array.cells = array.cells.written(Term::constant(0), first.clone());
+        assert!(memory.write(&mut ids, &cell, Value::SparseArray(array)));
+        let lane = |index| SymbolicPlace::Index { source: Box::new(SymbolicPlace::Cell(cell.clone())), index };
+        assert!(observed_aggregate_ancestor(&lane(Term::constant(0).into()), &path, &memory)
+            .is_some_and(|known| path.same_observed_value(&known, &first)));
+        assert!(observed_aggregate_ancestor(&lane(Term::constant(1).into()), &path, &memory).is_none());
+        assert!(observed_aggregate_ancestor(&lane(Term::constant(2).into()), &path, &memory).is_none());
+        let (path, index) = fresh_typed(&byte, &path, &mut ids).expect("typed coordinate");
+        let index = ArrayIndex::observed(&path, &index).expect("integer coordinate");
+        let inside = index.within(&path, &Term::constant(2)).unwrap();
+        for inside in path.refine(&inside, true) {
+            assert!(observed_aggregate_ancestor(&lane(index.clone()), &inside, &memory).is_none());
+        }
+    }
+
+    #[test]
     fn runtime_array_binder_extents_are_typed_without_allocating_elements() {
         let source = SourceIdentity::new("p".into(), "pkg".into(), "main.w".into(), "r1".into());
         let parsed = parse_source(source.clone(), "%%start
