@@ -272,6 +272,30 @@ fn execution<'a>(
     }
 }
 
+impl PreparedScalarProject {
+    /// Physical source provenance for an analyzed program occurrence.
+    /// This is for diagnostics only, never a semantic or incremental key.
+    pub fn semantic_program_occurrence_provenance(
+        &self, root: &SemanticExecutionAddress, ordinal: usize,
+    ) -> SemanticLookup<SourceSpan> {
+        use SemanticExecutionAddress as Address;
+        let module = match root {
+            Address::Callable(template) => &template.function.module,
+            Address::ModuleInitialization(module) => module,
+            Address::Closure { root: SemanticLexicalRoot::Callable(template), .. } => &template.function.module,
+            Address::Closure { root: SemanticLexicalRoot::ModuleInitialization(module), .. } => module,
+            Address::Closure { root: SemanticLexicalRoot::ProofTerm { .. }, .. } | Address::ProofTerm { .. } =>
+                return SemanticLookup::Absent,
+        };
+        self.semantic_modules().module(self.project(), module).bind(|module| {
+            execution(self, root).bind(|body| body.structure().1.get(ordinal).map_or(
+                SemanticLookup::Absent,
+                |metadata| SemanticLookup::Found(SourceSpan::new(module.source.clone(), metadata.span)),
+            ))
+        })
+    }
+}
+
 impl<'a> Execution<'a> {
     fn structure(&self) -> (&reference::OccurrenceStructure, &[reference::OccurrenceMetadata]) {
         match self {
