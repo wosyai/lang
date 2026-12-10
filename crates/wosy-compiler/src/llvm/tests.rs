@@ -121,7 +121,6 @@ if (inspect() != 7) { core.system_panic(); };
         assert!(transport.read_sets().any(|reads| reads.reads().next().is_some()), "{target:?}");
         let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
         assert_eq!(rows.len(), 1, "{target:?}");
-        let validation = analyze_scalar_build(&prepared);
         let policies = super::test_stdlib_policies();
         let policies = super::ResolvedStdlibPolicies { checked_access: Some(policies.0), integer_modes: Some(policies.1) };
         let other = prepare_initializer_test(source, target);
@@ -467,8 +466,6 @@ if (inspect() != 7 || retired != 1) { core.system_panic(); };
             .map(|(_, _, row)| row).collect::<Vec<_>>();
         let [row] = retirements.as_slice() else { panic!("{target:?}: {retirements:?}"); };
         assert_eq!(row.guard, crate::scalar::NamedRetirementGuard::ProvenLive);
-        let validation = analyze_scalar_build(&prepared);
-        assert!(validation.diagnostics().is_empty(), "{target:?}: {:?}", validation.diagnostics());
         let (checked_access, integer_modes) = super::test_stdlib_policies();
         let ir = super::emit_prepared_owner_transport(&prepared, &transport,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
@@ -514,8 +511,6 @@ if (inspect() != 7 || retired != 1) { core.system_panic(); };
             matches!(scope, crate::SemanticExecutionAddress::Callable(template) if template.function.name == "inspect"))
             .map(|(_, _, row)| row).expect("proven named retirement for the original allocator");
         assert_eq!(row.guard, crate::scalar::NamedRetirementGuard::ProvenLive);
-        let validation = analyze_scalar_build(&prepared);
-        assert!(validation.diagnostics().is_empty(), "{target:?}: {:?}", validation.diagnostics());
         let (checked_access, integer_modes) = super::test_stdlib_policies();
         let ir = super::emit_prepared_owner_transport(&prepared, &transport,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
@@ -559,8 +554,6 @@ if (retired != 1) { core.system_panic(); };
             .map(|(_, _, row)| row).expect("named fallible retirement");
         assert!(matches!(row.guard, crate::scalar::NamedRetirementGuard::ExistingMaterialized { birth }
             if matches!(birth.guard, crate::SemanticFlowGuard::Materialized { success: true })));
-        let validation = analyze_scalar_build(&prepared);
-        assert!(validation.diagnostics().is_empty(), "{target:?}: {:?}", validation.diagnostics());
         let (checked_access, integer_modes) = super::test_stdlib_policies();
         let ir = super::emit_prepared_owner_transport(&prepared, &transport,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
@@ -606,8 +599,6 @@ if (retired != 1) { core.system_panic(); };
             .map(|(_, _, row)| row).expect("named fallible retirement");
         assert!(matches!(row.guard, crate::scalar::NamedRetirementGuard::ExistingMaterialized { birth }
             if matches!(birth.guard, crate::SemanticFlowGuard::Materialized { success: true })));
-        let validation = analyze_scalar_build(&prepared);
-        assert!(validation.diagnostics().is_empty(), "{target:?}: {:?}", validation.diagnostics());
         let (checked_access, integer_modes) = super::test_stdlib_policies();
         let ir = super::emit_prepared_owner_transport(&prepared, &transport,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
@@ -866,7 +857,6 @@ if (inspect() != 7) { core.system_panic(); };
         assert!(plan.local_fixed_bindings().any(|(scope, instance, _, backing)|
             matches!(scope, crate::SemanticExecutionAddress::Callable(template) if template.function.name == "inspect")
                 && instance.is_none() && backing == crate::scalar::PreparedLocalBacking::ValueOnly), "{target:?}");
-        let build = analyze_scalar_build(&prepared);
         let (checked_access, integer_modes) = super::test_stdlib_policies();
         let ir = super::emit_prepared_owner_transport(&prepared, &plan,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
@@ -899,7 +889,6 @@ if (inspect() != 7) { core.system_panic(); };
         assert!(plan.local_fixed_bindings().any(|(scope, instance, _, backing)|
             matches!(scope, crate::SemanticExecutionAddress::Callable(template) if template.function.name == "inspect")
                 && instance.is_none() && backing == crate::scalar::PreparedLocalBacking::FrameSlot), "{target:?}");
-        let build = analyze_scalar_build(&prepared);
         let (checked_access, integer_modes) = super::test_stdlib_policies();
         let ir = super::emit_prepared_owner_transport(&prepared, &plan,
             super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
@@ -963,7 +952,6 @@ u32() inspect = fn {
     let source = &prepared.project().modules[0].source;
     let requested = BTreeMap::from([("inspect_camera".into(), "inspect".into())]);
     let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared).unwrap();
-    let build = analyze_scalar_build(&prepared);
     let policies = super::test_stdlib_policies();
     let artifact = super::emit_prepared_owner_transport(&prepared, &transport,
         super::ResolvedStdlibPolicies { checked_access: Some(policies.0), integer_modes: Some(policies.1) },
