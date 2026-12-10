@@ -647,7 +647,15 @@ pub(crate) fn accept_with_source(
                 value: value.value,
             }),
             (Some(_), Some(_)) => return Err(Error::Invalid("client supplied a retained comptime invocation")),
-            (None, None) => return Err(Error::Invalid("missing comptime result for selected invocation")),
+            (None, None) => {
+                // The live scheduler only submits the first invocation for
+                // each exact cold recipe. Later independent source bindings
+                // can share its already validated immutable payload.
+                verified.get(&key.0)
+                    .filter(|(_, _, inputs, _)| source.contains_key(&invocation.0) && inputs == &request.inputs)
+                    .map(|(_, _, _, value)| std::sync::Arc::clone(value))
+                    .ok_or(Error::Invalid("missing comptime result for selected invocation"))?
+            }
         };
         if value.evaluated_key != key {
             return Err(Error::Invalid("comptime result came from a different input context"));
@@ -918,7 +926,7 @@ mod tests {
             evidence: vec![schema.clone(), dep.clone()],
         };
         let (expected, cold, staged) = plan().schedule(None).await.unwrap();
-        assert_eq!(cold.len(), 2);
+        assert_eq!(cold.len(), 1, "equal cold contexts transmit one evaluator payload");
         assert_eq!(staged.iter().filter(|node| node.kind() == NodeKind::ComptimeEvaluatorIr).count(), 1);
         assert_eq!(staged.iter().filter(|node| node.kind() == NodeKind::ComptimeSource).count(), 2);
         let prep = Identity([5; 32]);
@@ -950,6 +958,9 @@ mod tests {
             roots, event: crate::graph::RevisionEvent::from_producer_event([1; 32]),
         }, nodes).await.unwrap();
         let prior = graph.read(accepted).await.unwrap().unwrap();
+        let restored = AcceptedComptime::read(&prior).await.unwrap();
+        assert!(restored.get(first.fragment, first.specialization, &input).is_some());
+        assert!(restored.get(later.fragment, later.specialization, &input).is_some());
         let (expected, warm, _) = plan().schedule(Some(&prior)).await.unwrap();
         assert!(warm.is_empty(), "an equal verified value does not transmit evaluator IR");
         let [a, b] = expected.as_slice() else { panic!("distinct authored invocations"); };

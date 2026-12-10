@@ -58,9 +58,17 @@ impl SelectedComptime {
             bind_retained_values(prior, &mut expected).await?;
         }
         let mut missing = Vec::new();
+        let mut cold = BTreeMap::new();
         for (row, (source, evaluator)) in expected.iter().zip(binding) {
-            if row.retained.is_none() {
-                missing.push(code[&evaluator].request(&authored[&source], &row.inputs)?);
+            if row.retained.is_some() { continue; }
+            match cold.entry(row.inputs.key()?) {
+                std::collections::btree_map::Entry::Vacant(first) => {
+                    first.insert(&row.inputs);
+                    missing.push(code[&evaluator].request(&authored[&source], &row.inputs)?);
+                }
+                std::collections::btree_map::Entry::Occupied(prior) if *prior.get() == &row.inputs => {}
+                std::collections::btree_map::Entry::Occupied(_) =>
+                    return Err(Error::Invalid("equal comptime keys name different typed inputs")),
             }
         }
         for (id, evaluator) in code {
