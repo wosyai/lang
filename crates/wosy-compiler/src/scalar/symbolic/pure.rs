@@ -152,6 +152,25 @@ impl PureOp {
             (AddChecked(ty) | SubChecked(ty) | AddWrapping(ty) | SubWrapping(ty), [left, right]) => {
                 let subtract = matches!(self, SubChecked(_) | SubWrapping(_));
                 let wraps = matches!(self, AddWrapping(_) | SubWrapping(_));
+                // These identities hold in every layout of the exact
+                // formal and retain the descriptor when its size is unknown.
+                if subtract && matches!((left, right),
+                    (Value::DependentLayout(a), Value::DependentLayout(b)) if a == b)
+                {
+                    return one(Value::Integer(Term::constant(0)));
+                }
+                let is_layout_u64 = || ty.low() == &BigInt::ZERO && ty.high() == &BigInt::from(u64::MAX);
+                if matches!(left, Value::DependentLayout(_)) && is_layout_u64()
+                    && exact_integer_value(path, right) == Some(BigInt::ZERO)
+                {
+                    return one(left.clone());
+                }
+                if !subtract && matches!(right, Value::DependentLayout(_)) && is_layout_u64()
+                    && exact_integer_value(path, left) == Some(BigInt::ZERO)
+                {
+                    return one(right.clone());
+                }
+
                 let ordinary = if subtract { difference(path, left, right) } else { sum(path, left, right) };
                 if let Some(arithmetic) = ordinary {
                     return if wraps { wrap_difference(ty, path, arithmetic) }
