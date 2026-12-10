@@ -14,6 +14,8 @@ use super::super::{
     is_integer_type, validate_module_generic_type, BinaryOperator, ScalarAssignmentOwners, ScalarDeclarationEnvironment, ScalarExpression,
     ScalarGenericParameter, ScalarInferenceBuilder, ScalarItem, ScalarModuleTyping, ScalarOverloadEnvironment, ScalarTypingView, CoreOperationId, SemanticConstant, SemanticOperation, ScalarFieldReference, ScalarPlace, ScalarStructFieldId, scalar_place_target_span, span_of,
 };
+use super::super::{overload_argument_from_actual, resolve_overload_candidate, ScalarOverloadArgument};
+use super::super::overload::ScalarOverloadHeader;
 use super::super::inference::PreparationOccurrenceTyping;
 use super::super::typecheck::{match_enum_access, match_payload_type};
 use super::super::resolution::{module_nominal_types, resolve_expression_types_project, resolve_module_item_places, resolve_scoped_type_in_project};
@@ -50,6 +52,7 @@ pub(super) struct LogicalProofAbi {
     arity: usize,
     prepared: Vec<Vec<ScalarType>>,
     generic: Vec<(Vec<ScalarGenericParameter>, Vec<ScalarType>)>,
+    declared_overload: Option<ScalarOverloadHeader>,
 }
 
 pub(super) type ProofNamespace = HashMap<(SourceIdentity, String), LogicalProofAbi>;
@@ -665,7 +668,17 @@ fn namespace(
                 }
             }
         }
-        ((proof.source.clone(), proof.name.clone()), LogicalProofAbi { declaration: ordinal, arity: proof.inputs.len(), prepared, generic })
+        let declared_overload = family.filter(|function| !function.overload_arms.is_empty())
+            .map(|function| {
+                let mut header = ScalarOverloadHeader::from_function(function);
+                header.arms.retain(|arm| matches!(&arm.signature,
+                    ScalarType::Callable { parameters, outputs } if parameters.len() == proof.inputs.len()
+                    && super::proof_output_types(outputs).len() == proof.outputs.len()));
+                header
+            });
+        ((proof.source.clone(), proof.name.clone()), LogicalProofAbi {
+            declaration: ordinal, arity: proof.inputs.len(), prepared, generic, declared_overload,
+        })
     }).collect()
 }
 
@@ -1027,13 +1040,42 @@ impl Checker<'_> {
             candidates.all(|candidate| candidate.is_some_and(|ty| exact(ty, first)))
                 .then(|| first.clone())
         }).collect();
-        let mut arguments = Vec::with_capacity(abi.arity);
-        let mut argument_types = Vec::with_capacity(abi.arity);
+        // If overload arms disagree on a literal width, type the other
+        // arguments once and let the ordinary overload matcher choose the
+        // full signature. The term ordinals still bind in source order.
+        let mut arguments = vec![None; abi.arity];
+        let mut argument_types = vec![None; abi.arity];
         let diagnostics_before = self.diagnostics.len();
-        for (arg, expected) in args.iter().zip(&expected) {
-            argument_types.push(self.expression_cursor(arg, invocation.span().start, scope, entry, expected.as_ref()));
-            arguments.push(self.last_term());
+        for (position, (arg, expected)) in args.iter().zip(&expected).enumerate() {
+            if expected.is_none() && abi.declared_overload.is_some()
+                && matches!(overload_argument_from_actual(&derive_expression(arg), &ScalarType::Error),
+                    ScalarOverloadArgument::IntegerLiteral)
+            { continue; }
+            argument_types[position] = Some(self.expression_cursor(
+                arg, invocation.span().start, scope, entry, expected.as_ref()));
+            arguments[position] = Some(self.last_term());
         }
+        if argument_types.iter().any(Option::is_none) {
+            if self.diagnostics.len() != diagnostics_before { return None; }
+            let overload = abi.declared_overload.as_ref().expect("deferred literal belongs to an overload");
+            let candidates = argument_types.iter().map(|ty| ty.as_ref().map_or(
+                ScalarOverloadArgument::IntegerLiteral, |ty| ScalarOverloadArgument::Typed(ty.clone())))
+                .collect::<Vec<_>>();
+            let Ok((ScalarType::Callable { parameters, .. }, _)) =
+                resolve_overload_candidate(overload, &candidates, None)
+            else {
+                self.reject(invocation.span(), "core.use arguments do not match a unique prepared proof signature");
+                return None;
+            };
+            for (position, expected) in parameters.iter().enumerate() {
+                if argument_types[position].is_some() { continue; }
+                argument_types[position] = Some(self.expression_cursor(
+                    &args[position], invocation.span().start, scope, entry, Some(expected)));
+                arguments[position] = Some(self.last_term());
+            }
+        }
+        let arguments = arguments.into_iter().collect::<Option<Vec<_>>>()?;
+        let argument_types = argument_types.into_iter().collect::<Option<Vec<_>>>()?;
         // One whole ABI must match, not independent positions from different
         // signatures. Preserve the declaration's family when no instance is
         // known; the runtime must still obtain an exact verified activation.

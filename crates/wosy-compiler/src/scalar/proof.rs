@@ -703,6 +703,29 @@ ensures (if (true) { u16 saved = out; exists (u16 i where i == saved) { i == sav
     }
 
     #[test]
+    fn a_literal_citation_uses_the_whole_ordinary_overload_signature() {
+        const SOURCE: &str = r#"%%start
+choose = overload {
+    u8(bool, u8) => fn(flag, value) { flag; value };
+    u16(char, u16) => fn(letter, value) { letter; value };
+};
+proof unchanged for choose(selector, input) -> (out) ensures (out == input) {}
+u8() client = fn { 7 };
+proof copied for client() -> (out) ensures (out == 7) {
+    core.use(unchanged(true, 7));
+}
+%%end"#;
+        let prepared = prepare_text(SOURCE).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let [client] = prepared.proof_plans(1) else { panic!("expected the exact client proof"); };
+        let [citation] = client.uses.as_slice() else { panic!("expected one actual citation"); };
+        assert_eq!(client.terms[citation.arguments[0]].ty, ScalarType::Bool);
+        assert_eq!(client.terms[citation.arguments[1]].ty, ScalarType::U8);
+        let ambiguous = SOURCE.replace("u16(char, u16)", "u16(bool, u16)");
+        let Err(error) = prepare_text(&ambiguous) else { panic!("an integer default chose an ambiguous proof arm"); };
+        assert!(error.diagnostics.iter().any(|error| error.message.contains("unique prepared proof signature")));
+    }
+
+    #[test]
     fn a_generic_proof_citation_uses_a_type_invariant_parameter_as_literal_context() {
         const SOURCE: &str = r#"%%start
 generic T;
