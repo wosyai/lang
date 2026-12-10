@@ -65,6 +65,37 @@ impl OwnershipDerivation<'_> {
         })
     }
 
+    /// Attach locations only after reselecting this subject in the live
+    /// derivation. A potential conflict may have provenance without
+    /// establishing any definite violation.
+    pub(super) fn conflict_provenance(
+        &self, context: &Context, request: ProofRequest,
+    ) -> Option<ConflictProvenance> {
+        let BodyDerivation::Observed { local, observed, .. } = self.bodies.get(context)?
+            else { return None; };
+        let subject = conflict_subject(local, observed, request)?;
+        let query = self.prepared.semantic_queries();
+        let span = |point| {
+            let node = match point {
+                SemanticFlowPoint::Enter(node) | SemanticFlowPoint::Execute(node)
+                | SemanticFlowPoint::Leave(node) => node,
+                _ => return None,
+            };
+            match query.current_source_span(&context.scope, node) {
+                super::SemanticLookup::Found(span) => Some(span),
+                _ => None,
+            }
+        };
+        let primary = span(subject.at)?;
+        let related = match subject.active {
+            OriginPort::Borrow { issued } => span(issued).filter(|location| location != &primary),
+            OriginPort::DynamicSubplace { read_at, .. } => span(read_at).filter(|location| location != &primary),
+            OriginPort::InvocationOutput { executed, .. } => span(executed).filter(|location| location != &primary),
+            OriginPort::Formal { .. } | OriginPort::Capture(_) | OriginPort::Module(_) => None,
+        };
+        Some(ConflictProvenance { primary, related })
+    }
+
     pub(super) fn outstanding_observations(&self)
         -> impl Iterator<Item = (&Context, ProofRequest, Option<PreparedConflictSubject>)>
     {
@@ -154,6 +185,12 @@ pub(super) struct PreparedConflictSubject {
     pub(super) active: OriginPort,
     pub(super) operation: ConflictOperation,
     pub(super) overlap: super::ownership_prepare::PlaceRelation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ConflictProvenance {
+    pub(super) primary: super::SourceSpan,
+    pub(super) related: Option<super::SourceSpan>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
