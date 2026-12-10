@@ -761,12 +761,12 @@ fn a_qualified_match_acquires_backing_only_for_its_selected_output() {
         struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
         struct Packet { u8[] body; }
         bool() probe = fn {
-            Choice choice = Choice::right(9);
+            Choice picked = Choice::right(9);
             Allocator heap = {
                 .alloc = fn(size, alignment) { unsafe { core.alloc(size, alignment, core.global_region()) } };
                 .free_all = fn {};
             };
-            Packet packet = {$heap .body = match (choice) {
+            Packet packet = {$heap .body = match (picked) {
                 left(payload) {
                     core.require(false, {.stdout = ""; .stderr = "unselected output"; .code = 11; .files = [];});
                     [payload, 1]
@@ -979,15 +979,15 @@ fn a_qualified_widening_copies_an_exact_projected_fixed_field_after_mutation() {
         struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
         struct Packet { u8[] body; }
         bool() probe = fn {
-            Shelf shelf = {.fixed = [7, 9];};
+            Shelf rack = {.fixed = [7, 9];};
             Allocator heap = {
                 .alloc = fn(size, alignment) {
-                    shelf.fixed[0] = 19;
+                    rack = {.fixed = [19, 9];};
                     unsafe { core.alloc(size, alignment, core.global_region()) }
                 };
                 .free_all = fn {};
             };
-            Packet packet = {$heap .body = shelf.fixed;};
+            Packet packet = {$heap .body = rack.fixed;};
             packet.body[0] == 19 && packet.body[1] == 9
         };
         probe();
