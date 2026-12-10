@@ -33,6 +33,7 @@ pub enum Value {
     OrderedScalar { order: FiniteOrder, rank: Term },
     Array(InitializedArray),
     SparseArray(SparseArray),
+    ReboundArray(Arc<ReboundArray>),
     Record(SymbolicRecord),
     Enumeration(SymbolicEnum),
     Text(Arc<str>),
@@ -204,11 +205,32 @@ type ContractScope = (Root, usize, Option<ActivationId>);
 #[derive(Clone, Debug)]
 pub enum SymbolicPlace {
     Cell(CellId),
+    ArrayView { source: Box<SymbolicPlace>, generation: super::ArrayInstance },
     Raw { allocation: CellId, offset: super::RawByteAddress },
     Field { source: Box<SymbolicPlace>, owner: SemanticNominalId, name: String },
     Unbound(SemanticStorageFact),
     Index { source: Box<SymbolicPlace>, index: Term },
     Payload { source: Box<SymbolicPlace>, owner: SemanticNominalId, tag: u32, position: usize },
+}
+
+/// A current runtime-array generation backed by an actual raw allocation.
+/// It does not own an independent copy of any bytes.
+#[derive(Clone, Debug)]
+pub struct ReboundArray {
+    generation: super::ArrayInstance,
+    extent: Term,
+    element: SemanticType,
+    layout: super::super::ScalarLayout,
+    allocation: CellId,
+    address: super::RawByteAddress,
+}
+
+fn array_generation(value: &Value) -> Option<&super::ArrayInstance> {
+    match value {
+        Value::SparseArray(array) => Some(&array.cells.instance),
+        Value::ReboundArray(array) => Some(&array.generation),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -347,7 +369,8 @@ impl SymbolicPlace {
             // Existence of the base address alone does not close a
             // projection through a potentially out-of-extent index.
             Self::Raw { .. } => true,
-            Self::Field { source, .. } | Self::Payload { source, .. } => source.has_address(),
+            Self::Field { source, .. } | Self::Payload { source, .. } | Self::ArrayView { source, .. } =>
+                source.has_address(),
             Self::Index { .. } | Self::Unbound(_) => false,
         }
     }
@@ -357,6 +380,8 @@ impl SymbolicPlace {
     pub(super) fn same_address(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Cell(a), Self::Cell(b)) => a == b,
+            (Self::ArrayView { source: left, generation: before }, Self::ArrayView { source: right, generation: after }) =>
+                before == after && left.same_address(right),
             (Self::Raw { allocation: a, offset: p }, Self::Raw { allocation: b, offset: q }) => a == b && p == q,
             (Self::Field { source: a, owner: a_owner, name: a_name },
              Self::Field { source: b, owner: b_owner, name: b_name }) =>
@@ -2051,6 +2076,53 @@ impl PreparedExecution<'_> {
                                     }
                                     break 'step;
                                 }
+                                if operation == CoreOperationId::Rebind {
+                                    let prepared = (|| {
+                                        let [Value::Place(place @ SymbolicPlace::ArrayView { .. }),
+                                             Value::Place(SymbolicPlace::Raw { allocation, offset }),
+                                             Value::Integer(length)] = args.as_slice() else { return None; };
+                                        let [SemanticType::CheckedReference { inner, .. }, _, _] = inputs.as_slice()
+                                            else { return None; };
+                                        let SemanticType::RuntimeArray { element } = inner.as_ref() else { return None; };
+                                        let actual_element = match observe_place(place, &state.memory)? {
+                                            Value::SparseArray(array) => &array.cells.element,
+                                            Value::ReboundArray(array) => &array.element,
+                                            _ => return None,
+                                        };
+                                        if actual_element != element.as_ref() { return None; }
+                                        let Value::RawAllocation(data) = initialized_cell(allocation, &state.memory)?
+                                            else { return None; };
+                                        let SemanticLookup::Found(layout) = self.type_layout(root, element) else { return None; };
+                                        let range = data.backing_range(&state.path, offset, length, &layout)?;
+                                        Some((range, place.clone(), allocation.clone(), offset.clone(), length.clone(), element.as_ref().clone(), layout))
+                                    })();
+                                    let Some((range, place, allocation, address, extent, element, layout)) = prepared else {
+                                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                        break 'step;
+                                    };
+                                    for path in state.path.refine(&range, false) {
+                                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(), point, path });
+                                    }
+                                    for path in state.path.refine(&range, true) {
+                                        let mut next = state.clone();
+                                        next.path = path;
+                                        let value = Value::ReboundArray(Arc::new(ReboundArray {
+                                            generation: ids.array_instance(), extent: extent.clone(), element: element.clone(), layout: layout.clone(),
+                                            allocation: allocation.clone(), address: address.clone(),
+                                        }));
+                                        let frame = next.frames.last_mut().expect("rebind frame");
+                                        if update_place(place.clone(), value, frame, &mut next.modules, &mut next.memory, &next.path, ids) {
+                                            let node = Node::Expression(ordinal);
+                                            frame.values.insert(node, vec![Value::Unit]);
+                                            work.schedule((Point::Leave(node), next), current_activation.as_ref());
+                                        } else {
+                                            result.pending.push(PendingExecution {
+                                                root: root.clone(), trace: next.trace, point, path: next.path,
+                                            });
+                                        }
+                                    }
+                                    break 'step;
+                                }
                                 if matches!(operation, CoreOperationId::Store | CoreOperationId::Free
                                     | CoreOperationId::Invalidate)
                                 {
@@ -2061,6 +2133,12 @@ impl PreparedExecution<'_> {
                                         ),
                                         (CoreOperationId::Free | CoreOperationId::Invalidate, [Value::Place(SymbolicPlace::Cell(cell))]) =>
                                             state.memory.release(ids, cell),
+                                        (CoreOperationId::Free | CoreOperationId::Invalidate,
+                                            [Value::Place(place @ SymbolicPlace::ArrayView { source, .. })])
+                                            if observe_place(place, &state.memory).is_some_and(|value|
+                                                operation == CoreOperationId::Invalidate || matches!(value, Value::SparseArray(_))) => {
+                                            matches!(source.as_ref(), SymbolicPlace::Cell(cell) if state.memory.release(ids, cell))
+                                        }
                                         _ => false,
                                     };
                                     if written {
@@ -3337,9 +3415,14 @@ impl PreparedExecution<'_> {
                 Some(vec![value.clone()])
             }
             Op::CheckedAddress(_) | Op::RawAddress => {
-                let value @ Value::Place(_) = one(&state.values, child(Role::ExpressionPlace)?)?
+                let Value::Place(place) = one(&state.values, child(Role::ExpressionPlace)?)?
                     else { return None; };
-                Some(vec![value.clone()])
+                let place = if matches!(op.operation, Op::CheckedAddress(_)) {
+                    freeze_array_place(place, memory)
+                } else if contains_array_view(place) {
+                    rebound_raw_address(place, memory, path)?
+                } else { place.clone() };
+                Some(vec![Value::Place(place)])
             }
             Op::Block => {
                 let result = state.values.get(&child(Role::BlockBody)?)?;
@@ -3484,13 +3567,19 @@ fn mechanical_core(
         if matches!(address, Value::OpaqueRawPointer(_)) && !matches!(ty, SemanticType::RawPointer(_)) {
             return None;
         }
-        return Some(vec![(path.clone(), address.clone())]);
+        let selected = match address {
+            Value::Place(place) if matches!(ty, SemanticType::RawPointer(_)) && contains_array_view(place) =>
+                Value::Place(rebound_raw_address(place, memory, path)?),
+            value => value.clone(),
+        };
+        return Some(vec![(path.clone(), selected)]);
     }
     if operation == CoreOperationId::ArrayLen {
         let [Value::Place(place)] = arguments else { return None; };
         let extent = match observe_place(place, memory)? {
             Value::Array(array) => array.length(),
             Value::SparseArray(array) => array.extent.clone(),
+            Value::ReboundArray(array) => array.extent.clone(),
             _ => return None,
         };
         return Some(vec![(path.clone(), Value::Integer(extent))]);
@@ -3523,6 +3612,10 @@ fn update_place(
     place: SymbolicPlace, value: Value, frame: &mut Frame, modules: &mut ModuleCells,
     memory: &mut Memory<Value>, path: &PathCondition, ids: &mut EvaluationIds,
 ) -> bool {
+    if let SymbolicPlace::ArrayView { source, .. } = &place {
+        if observe_place(&place, memory).is_none() { return false; }
+        return update_place(source.as_ref().clone(), value, frame, modules, memory, path, ids);
+    }
     if let SymbolicPlace::Payload { source, owner, tag, position } = &place {
         let Some(Value::Enumeration(previous)) = observe_place(source, memory) else { return false; };
         if &previous.owner != owner || previous.tag != *tag { return false; }
@@ -3551,6 +3644,19 @@ fn update_place(
                     extent: array.extent.clone(), cells: array.cells.written(index.clone(), value),
                 })
             }
+            Value::ReboundArray(array) => {
+                let inside = super::array::within_length(index, array.extent.clone());
+                if path.fact(&inside) != ConditionFact::AlwaysTrue { return false; }
+                let Some(Value::RawAllocation(data)) = initialized_cell(&array.allocation, memory) else { return false; };
+                let Some(offset) = array.address.index(path, &Value::Integer(index.clone()), array.layout.size)
+                    else { return false; };
+                let Some((mut exact, open)) = data.written(path, &offset, &array.element, &array.layout, &value)
+                    else { return false; };
+                if !open.is_empty() || exact.len() != 1 { return false; }
+                let cell = array.allocation.clone();
+                let (_, data) = exact.pop().expect("one exact write");
+                return memory.write(ids, &cell, Value::RawAllocation(data));
+            }
             _ => return false,
         };
         return update_place(source.as_ref().clone(), updated, frame, modules, memory, path, ids);
@@ -3567,7 +3673,7 @@ fn update_place(
             }
         },
         SymbolicPlace::Unbound(_) | SymbolicPlace::Field { .. } | SymbolicPlace::Index { .. }
-        | SymbolicPlace::Payload { .. } | SymbolicPlace::Raw { .. } => return false,
+        | SymbolicPlace::Payload { .. } | SymbolicPlace::Raw { .. } | SymbolicPlace::ArrayView { .. } => return false,
     };
     memory.write(ids, &cell, value)
 }
@@ -3650,6 +3756,53 @@ fn initialized_cell<'m>(cell: &CellId, memory: &'m Memory<Value>) -> Option<&'m 
     }
 }
 
+fn freeze_array_place(place: &SymbolicPlace, memory: &Memory<Value>) -> SymbolicPlace {
+    let selected = match place {
+        SymbolicPlace::ArrayView { .. } => return place.clone(),
+        SymbolicPlace::Index { source, index } => SymbolicPlace::Index {
+            source: Box::new(freeze_array_place(source, memory)), index: index.clone(),
+        },
+        SymbolicPlace::Field { source, owner, name } => SymbolicPlace::Field {
+            source: Box::new(freeze_array_place(source, memory)), owner: owner.clone(), name: name.clone(),
+        },
+        SymbolicPlace::Payload { source, owner, tag, position } => SymbolicPlace::Payload {
+            source: Box::new(freeze_array_place(source, memory)), owner: owner.clone(), tag: *tag, position: *position,
+        },
+        other => other.clone(),
+    };
+    match observe_place(&selected, memory).and_then(array_generation) {
+        Some(generation) => SymbolicPlace::ArrayView { source: Box::new(selected), generation: generation.clone() },
+        None => selected,
+    }
+}
+
+fn contains_array_view(place: &SymbolicPlace) -> bool {
+    let mut current = place;
+    loop {
+        current = match current {
+            SymbolicPlace::ArrayView { .. } => return true,
+            SymbolicPlace::Field { source, .. } | SymbolicPlace::Payload { source, .. }
+            | SymbolicPlace::Index { source, .. } => source.as_ref(),
+            _ => return false,
+        };
+    }
+}
+
+fn rebound_raw_address(place: &SymbolicPlace, memory: &Memory<Value>, path: &PathCondition) -> Option<SymbolicPlace> {
+    let (storage, index) = match place {
+        SymbolicPlace::Index { source, index } => (source.as_ref(), Some(index)),
+        _ => (place, None),
+    };
+    let Value::ReboundArray(array) = observe_place(storage, memory)? else { return None; };
+    let offset = if let Some(index) = index {
+        if path.fact(&super::array::within_length(index, array.extent.clone())) != ConditionFact::AlwaysTrue {
+            return None;
+        }
+        array.address.index(path, &Value::Integer(index.clone()), array.layout.size)?
+    } else { array.address.clone() };
+    Some(SymbolicPlace::Raw { allocation: array.allocation.clone(), offset })
+}
+
 fn observed_pointer_operand(value: &Value, memory: &Memory<Value>) -> bool {
     fn live(place: &SymbolicPlace, memory: &Memory<Value>) -> bool {
         match place {
@@ -3657,6 +3810,7 @@ fn observed_pointer_operand(value: &Value, memory: &Memory<Value>) -> bool {
                 !matches!(row.state, CellState::Released)),
             SymbolicPlace::Field { source, .. } | SymbolicPlace::Payload { source, .. }
             | SymbolicPlace::Index { source, .. } => live(source, memory),
+            SymbolicPlace::ArrayView { .. } => observe_place(place, memory).is_some(),
             SymbolicPlace::Unbound(_) => false,
         }
     }
@@ -3666,6 +3820,10 @@ fn observed_pointer_operand(value: &Value, memory: &Memory<Value>) -> bool {
 fn observe_place<'a>(place: &SymbolicPlace, memory: &'a Memory<Value>) -> Option<&'a Value> {
     match place {
         SymbolicPlace::Cell(cell) => initialized_cell(cell, memory),
+        SymbolicPlace::ArrayView { source, generation } => {
+            let value = observe_place(source, memory)?;
+            (array_generation(value) == Some(generation)).then_some(value)
+        }
         SymbolicPlace::Field { source, owner, name } => {
             let Value::Record(record) = observe_place(source, memory)? else { return None; };
             record.field(owner, name)
@@ -3935,6 +4093,22 @@ fn read_place(
                     projected.values.extend(element.values.into_iter().map(
                         |(path, value)| (path, value, initial.clone())));
                     projected.outside.extend(element.outside);
+                }
+                Value::ReboundArray(array) => {
+                    let inside = super::array::within_length(index, array.extent.clone());
+                    projected.outside.extend(path.refine(&inside, false));
+                    for path in path.refine(&inside, true) {
+                        let read = match initialized_cell(&array.allocation, memory) {
+                            Some(Value::RawAllocation(data)) => array.address.index(
+                                &path, &Value::Integer(index.clone()), array.layout.size,
+                            ).and_then(|offset| data.read(&path, &offset, &array.element, &array.layout)),
+                            _ => None,
+                        };
+                        if let Some((values, open)) = read {
+                            projected.values.extend(values.into_iter().map(|(path, value)| (path, value, initial.clone())));
+                            projected.outside.extend(open);
+                        } else { projected.outside.push(path); }
+                    }
                 }
                 Value::SparseArray(array) => {
                     let inside = super::array::within_length(index, array.extent.clone());

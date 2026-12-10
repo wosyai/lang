@@ -50,6 +50,17 @@ impl RawAllocation {
         ))
     }
 
+    pub(super) fn backing_range(
+        &self, path: &PathCondition, offset: &RawByteAddress, length: &Term, layout: &ScalarLayout,
+    ) -> Option<Condition> {
+        if self.alignment < layout.alignment || !offset.aligned(path, layout.alignment) { return None; }
+        let end = offset.index(path, &Value::Integer(length.clone()), layout.size)?;
+        Some(Condition::And(
+            Box::new(offset.compare(&RawByteAddress::zero(), path, Relation::Ge)?),
+            Box::new(end.compare(&RawByteAddress::at(self.extent.clone()), path, Relation::Le)?),
+        ))
+    }
+
     pub(super) fn written(
         &self, path: &PathCondition, offset: &RawByteAddress, ty: &SemanticType, layout: &ScalarLayout, value: &Value,
     ) -> Option<(Vec<(PathCondition, Self)>, Vec<PathCondition>)> {

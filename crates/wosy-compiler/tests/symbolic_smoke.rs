@@ -866,3 +866,42 @@ fn package_coverage_includes_private_and_inferred_callable_storage() {
             Some(&SemanticInvocationTarget::Symbol(entry.symbol.clone())));
     }
 }
+
+#[test]
+fn rebind_updates_the_length_and_shares_the_observed_raw_backing() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64) relocated = fn(count) {
+            u8[count] bytes;
+            u64 before = core.array_len(&bytes);
+            unsafe {
+                *?u8 raw = core.alloc(3, 1, core.global_region());
+                if (raw == null) { before == count } else {
+                    core.rebind(&bytes, raw, 3);
+                    bytes[1] = 42;
+                    u8 via_array = bytes[1];
+                    u8 via_raw = core.load<u8>(core.offset<u8>(raw, 1));
+                    u64 after = core.array_len(&bytes);
+                    core.free(raw, core.global_region());
+                    core.invalidate(&bytes);
+                    before == count && after == 3 && via_array == 42 && via_raw == 42
+                }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "relocated".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let template = body.template_id().expect("template");
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(result) = engine.partition_symbolic_callable(template) else { panic!("typed root"); };
+    let pending = result.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>();
+    assert!(pending.is_empty(), "{pending:?}");
+    assert_eq!(result.returns.len(), 2);
+    assert!(result.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(prop)] if row.path.fact(prop) == ConditionFact::AlwaysTrue)));
+}
