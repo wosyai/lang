@@ -480,7 +480,7 @@ impl GraphRead<'_> {
     /// Select a component of an additionally authorized snapshot within
     /// the same read transaction, without recursively taking the
     /// publication lock while a writer might be waiting.
-    #[cfg(feature = "compiler-kernel")]
+    #[cfg(any(feature = "compiler-kernel", test))]
     pub(crate) fn retained_component(
         &self, root: wosy_protocol::Identity, principal: Retainer, now: u64, role: RootKind,
     ) -> Result<Option<Node>, Error> {
@@ -788,6 +788,33 @@ mod tests {
         let roots = entries.iter().map(|(k, n)| (*k, n.id().unwrap())).collect();
         let nodes = entries.into_iter().map(|(_, node)| node).collect();
         (Snapshot { event: RevisionEvent::from_producer_event([event; 32]), roots }, nodes)
+    }
+
+    #[tokio::test]
+    async fn preceding_comptime_component_uses_the_same_read_barrier_and_live_retention() {
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
+        let principal = Retainer::from_authenticated([21; 32]);
+        let (mut first, mut nodes) = seed(1);
+        let historical = leaf(NodeKind::Comptime, 31);
+        let historical_id = historical.id().unwrap();
+        first.roots.insert(RootKind::Comptime, historical_id);
+        nodes.push(historical);
+        let older = graph.publish_with_lease(&first, nodes, Some(LeaseGrant {
+            principal, lease: LeaseId([1; 32]), expires_unix_millis: 600,
+        })).await.unwrap();
+        let (second, nodes) = seed(2);
+        let next = graph.publish_with_lease(&second, nodes, Some(LeaseGrant {
+            principal, lease: LeaseId([2; 32]), expires_unix_millis: 1000,
+        })).await.unwrap();
+        let (_, read) = graph.read_authorized(next.wire(), principal, 101).await.unwrap().unwrap();
+        assert!(graph.publication.try_write().is_err());
+        assert!(read.component(RootKind::Comptime).unwrap().is_none());
+        assert_eq!(read.retained_component(older.wire(), principal, 101, RootKind::Comptime)
+            .unwrap().unwrap().id().unwrap(), historical_id);
+        assert!(read.retained_component(older.wire(), principal, 601, RootKind::Comptime).unwrap().is_none());
+        drop(read);
+        graph.close().await.unwrap();
     }
 
     #[tokio::test]
