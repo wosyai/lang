@@ -58,6 +58,11 @@ impl PathCondition {
         &self, ty: &super::super::SemanticType, value: &super::Value,
     ) -> Option<Self> {
         use super::super::{SemanticPrimitive as Primitive, SemanticType};
+        if let super::Value::OpaqueCheckedReference(reference) = value {
+            // The existing checked port has the full two-valued presence
+            // domain. It carries neither a referent nor a life certificate.
+            return (reference.ty() == ty).then(|| self.clone());
+        }
         let SemanticType::Primitive(primitive) = ty else { return None; };
         if let Some(integer) = super::IntegerType::from_primitive(*primitive) {
             let super::Value::Integer(term) = value else { return None; };

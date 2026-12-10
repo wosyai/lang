@@ -3941,6 +3941,12 @@ fn unwritten_checked_array_slots_have_a_nullable_value_without_a_referent() {
     assert!(first.observations.merge_initial_observations(&second.observations).is_some(),
         "sibling reads agree on the initial memo without conflating a different slot");
     let ty = match a { Value::OpaqueCheckedReference(reference) => reference.ty(), _ => unreachable!() };
+    let ambient = first.path.with_typed_observed_domain(ty, a).expect("same observed reference type");
+    let nullability = PureOp::ComparePointers(Relation::Eq)
+        .transfer(&ambient, &[a.clone(), Value::Null]).unwrap();
+    assert!(matches!(&nullability.values[..], [(path, Value::Bool(test))]
+        if path.fact(test) == ConditionFact::BothPossible));
+    assert!(ambient.with_typed_observed_domain(&SemanticType::Primitive(SemanticPrimitive::U8), a).is_none());
     let witness = eval.select_state(ty, &[(first.path.clone(), a.clone()), (second.path.clone(), b.clone())]).unwrap();
     assert!(matches!(witness.value, wosy_compiler::symbolic::SelectedValue::Pointer { null: true, address: true }));
 
