@@ -679,6 +679,22 @@ mod tests {
         assert_eq!((after_gap.files_rederived, after_gap.files_reused), (0, 2));
         assert!(!after_gap.typed_is_resident());
         assert_ne!(after_gap.occurrence_context, same_inputs.occurrence_context);
+        let capture = |prepared: &PreparedRevision| {
+            use wosy_compiler::{SemanticLookup, SemanticModuleId, SemanticQuery};
+            let exact = store.snapshot(prepared.snapshot).unwrap().unwrap().roots[&crate::graph::RootKind::Preparation];
+            let typed = prepared.typed(&store).unwrap();
+            let module = SemanticModuleId::from(&typed.project().modules[0].source);
+            let mut read = typed.semantic_queries();
+            assert!(matches!(read.read(SemanticQuery::TargetLayout(module.clone())), SemanticLookup::Found(_)));
+            assert!(matches!(read.read(SemanticQuery::ModuleMember { module, name: "not_declared".into() }),
+                SemanticLookup::Absent));
+            crate::semantic::live_receipts(prepared, exact, &read.finish()).unwrap()
+        };
+        let initial = capture(&same_inputs);
+        let again = capture(&after_gap);
+        assert_ne!(initial.root, again.root, "an exact fact is not continuity of a session receipt");
+        assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::PreparedFact).count(), 1);
+        assert_eq!(initial.nodes.iter().filter(|node| node.kind() == NodeKind::ReadReceipt).count(), 2);
 
         use crate::canonical_build::{BuildAttempt, PolicySources, Variant};
         use crate::graph::{CasStore, JobClaim, RootKind};

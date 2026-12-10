@@ -354,12 +354,9 @@ pub fn live_receipts(
 ) -> Result<LiveReceipts, Error> {
     let mut nodes = Vec::new();
     let mut members = vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: preparation_root }];
-    for (slot, read) in reads.receipts().enumerate() {
-        if read.contract != SEMANTIC_QUERY_CONTRACT {
-            return Err(Error::Invalid("recorded compiler query contract does not match Prepare"));
-        }
+    for (slot, (query, lookup)) in reads.reads().enumerate() {
         let mut edges = vec![Edge { kind: EdgeKind::About, slot: 0, to: preparation_root }];
-        let status = match &read.result {
+        let status = match lookup {
             SemanticLookup::Found(value) => {
                 let fact = Node::new(NodeKind::PreparedFact, serde_json::to_vec(value)?, Vec::new())?;
                 edges.push(Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: fact.id()? });
@@ -371,7 +368,7 @@ pub fn live_receipts(
             SemanticLookup::Unavailable => LiveReadStatus::Unavailable,
         };
         let receipt = Node::new(NodeKind::ReadReceipt, serde_json::to_vec(&(
-            "live-prepare-receipt-v1", prepared.occurrence_context, read.contract, read.query, status,
+            "live-prepare-receipt-v1", prepared.occurrence_context, SEMANTIC_QUERY_CONTRACT, query, status,
         ))?, edges)?;
         let slot = u32::try_from(slot).map_err(|_| Error::Invalid("read set member exceeds format"))?;
         members.push(Edge { kind: EdgeKind::Contains, slot, to: receipt.id()? });
