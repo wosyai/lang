@@ -783,6 +783,12 @@ pub(super) fn reaching_loans(solver: &mut Origins<'_>, point: Point, origin: Ori
     ).collect()
 }
 
+pub(super) fn reaching_grants(solver: &mut Origins<'_>, point: Point, origin: Origin) -> Vec<Loan> {
+    let candidates = solver.candidate_loans(point, origin).collect::<Vec<_>>();
+    candidates.into_iter().filter(|&loan|
+        solver.reaches_with_grant(point, (origin, loan), (origin, loan))).collect()
+}
+
 /// Query only the checked operands of real resource operations and follow
 /// their contributing parent loans at each issuance, not the current point.
 /// Separate unresolved boundaries from opaque raw roots; neither is local
@@ -897,15 +903,16 @@ fn call_ports(
     facts: &LocalOriginFacts,
     solver: &mut Origins<'_>,
     outputs: BTreeMap<usize, Vec<Loan>>,
+    reached: fn(&mut Origins<'_>, Point, Origin) -> Vec<Loan>,
 ) -> CallPorts {
     let arguments = facts.calls.iter().map(|row| row.arguments.iter().map(|(&position, &origin)|
-        (position, reaching_loans(solver, row.point, origin))).collect()
+        (position, reached(solver, row.point, origin))).collect()
     ).collect();
     let projected_arguments = facts.projected_arguments.iter().map(|(input, point, origin)|
-        (input.clone(), reaching_loans(solver, *point, *origin))
+        (input.clone(), reached(solver, *point, *origin))
     ).collect();
     let projected_outputs = facts.projected_returns.iter().map(|(output, point, origin)|
-        (output.clone(), reaching_loans(solver, *point, *origin))
+        (output.clone(), reached(solver, *point, *origin))
     ).collect();
     CallPorts { arguments, outputs, projected_arguments, projected_outputs }
 }
@@ -921,6 +928,7 @@ pub(super) struct CapturedCallValue {
     /// belongs to another execution or is not known from this body.
     pub(super) origin: Option<Origin>,
     pub(super) possible_loans: Vec<Loan>,
+    pub(super) possible_grants: Vec<Loan>,
 }
 
 fn captured_call_values(
@@ -942,7 +950,7 @@ fn captured_call_values(
                     facts.keys.get(&OriginKey::Slot(cell.storage.clone())).copied()).flatten();
                 captures.push(CapturedCallValue {
                     invocation: index, construction, slot, point, source: cell.clone(),
-                    origin, possible_loans: Vec::new(),
+                    origin, possible_loans: Vec::new(), possible_grants: Vec::new(),
                 });
             }
         }
@@ -951,6 +959,7 @@ fn captured_call_values(
     for value in &mut captures {
         if let Some(origin) = value.origin {
             value.possible_loans = reaching_loans(solver, value.point, origin);
+            value.possible_grants = reaching_grants(solver, value.point, origin);
         }
     }
     captures
@@ -1104,6 +1113,7 @@ fn resource_continuations(
 
 pub(super) struct BodyObservations {
     pub(super) call_ports: CallPorts,
+    pub(super) grant_ports: CallPorts,
     pub(super) descriptors: Vec<super::ownership_closures::DescriptorObservation>,
     pub(super) captured_call_values: Vec<CapturedCallValue>,
     pub(super) captured_publications: Vec<CapturedPublication>,
@@ -1167,10 +1177,14 @@ pub(super) fn observe_body_anchored(
     let returns = returned_loan_candidates(facts, &mut solver);
     let resources = resource_provenance(facts, &mut solver);
     let resource_continuations = resource_continuations(facts, &resources, &mut solver);
-    let call_ports = call_ports(facts, &mut solver, returns.clone());
+    let grant_returns = facts.checked_returns.iter().map(|&(position, point, origin)|
+        (position, reaching_grants(&mut solver, point, origin))
+    ).collect();
+    let grant_ports = call_ports(facts, &mut solver, grant_returns, reaching_grants);
+    let call_ports = call_ports(facts, &mut solver, returns.clone(), reaching_loans);
     let (moved_storage, unresolved_transfers) = move_candidates(facts);
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
-    BodyObservations { call_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
+    BodyObservations { call_ports, grant_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
         captured_call_values, captured_publications, environment_cells, resource_continuations, moved_storage, unresolved_transfers, moved_uses, stats: solver.stats() }
 }
 

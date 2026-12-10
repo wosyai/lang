@@ -157,8 +157,31 @@ pub(super) fn invocation_targets(
 /// graph and actual direct or lexically resolved targets. Every unknown target
 /// or nonlocal caller context is explicit. An empty may-source result is
 /// not evidence of non-nullness, release, or termination.
+#[derive(Clone, Copy)]
+pub(super) enum PortLens {
+    Lifetime,
+    Grant,
+}
+
+impl PortLens {
+    fn ports(self, body: &BodyObservations) -> &super::ownership_flow::CallPorts {
+        match self {
+            Self::Lifetime => &body.call_ports,
+            Self::Grant => &body.grant_ports,
+        }
+    }
+
+    fn captures(self, captured: &super::ownership_flow::CapturedCallValue) -> &[Loan] {
+        match self {
+            Self::Lifetime => &captured.possible_loans,
+            Self::Grant => &captured.possible_grants,
+        }
+    }
+}
+
 pub(super) fn summarize_calls(
     bodies: &BTreeMap<Context, (&LocalOriginFacts, &BodyObservations)>,
+    lens: PortLens,
 ) -> SummaryReturns {
     let mut size = 0;
     let mut base = BTreeMap::new();
@@ -170,7 +193,7 @@ pub(super) fn summarize_calls(
     let mut outputs = BTreeMap::<Output, Vec<Port>>::new();
     let mut actual_arguments = BTreeMap::new();
     for (body, (facts, observed)) in bodies {
-        let summary = &observed.call_ports;
+        let summary = lens.ports(observed);
         let start = base[body];
         for site in &facts.sites {
             state.add(start + site.loan.0, SummarySource::LocalBorrow(site.loan));
@@ -209,7 +232,7 @@ pub(super) fn summarize_calls(
             DescriptorDemand::Invocation { index } => Some((index, row)),
             _ => None,
         }).collect::<BTreeMap<_, _>>();
-        let projected_arguments = observed.call_ports.projected_arguments.iter().map(|(input, loans)| {
+        let projected_arguments = lens.ports(observed).projected_arguments.iter().map(|(input, loans)| {
             let ports = loans.iter().map(|loan| start + loan.0).collect::<Vec<_>>();
             ((input.invocation, input.position, &input.suffix), ports)
         }).collect::<BTreeMap<_, _>>();
@@ -228,14 +251,14 @@ pub(super) fn summarize_calls(
                 };
                 let captures = observed.captured_call_values.iter().filter(|row|
                     row.invocation == loan.invocation && row.origin.is_some()
-                        && !row.possible_loans.is_empty()
+                        && !lens.captures(row).is_empty()
                         && facts.closures[row.construction].construction.invocation_root == target.scope
                 );
                 let mut captured = BTreeMap::<Loan, Vec<Port>>::new();
                 for row in captures {
                     for port in &callee.incoming_loans {
                         if matches!(&port.source, IncomingSource::Capture(cell) if *cell == row.source) {
-                            captured.entry(port.loan).or_default().extend(row.possible_loans.iter().map(|loan| start + loan.0));
+                            captured.entry(port.loan).or_default().extend(lens.captures(row).iter().map(|loan| start + loan.0));
                         }
                     }
                 }

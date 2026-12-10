@@ -11,7 +11,7 @@ use super::ownership_origins::Loan;
 use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, ResourceIntent};
 use super::ownership_resources::{self, AllocatorVersion, PendingRoute, Placement, RegionDemand, ScalarPlacement};
 use super::ownership_specialization::Context;
-use super::ownership_summaries::{self, SummarySource};
+use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticReads, SemanticStorageFact};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +34,7 @@ pub(super) struct OwnershipDerivation {
     pub(super) bodies: BTreeMap<Context, BodyDerivation>,
     pub(super) returns: BTreeMap<(Context, usize), BTreeSet<SummarySource>>,
     pub(super) reached_descriptors: BTreeMap<DescriptorPort, BTreeSet<Provider>>,
+    pub(super) returned_grants: SummaryReturns,
     pub(super) projected_returns: BTreeMap<(Context, usize, Vec<super::ownership_subplaces::Segment>), BTreeSet<SummarySource>>,
 }
 
@@ -335,9 +336,10 @@ pub(super) fn derive_with_index_literals(
         BodyDerivation::Observed { local, observed, .. } => Some((context.clone(), (local, observed))),
         BodyDerivation::Open { .. } => None,
     }).collect();
-    let returns = ownership_summaries::summarize_calls(&available);
+    let returns = ownership_summaries::summarize_calls(&available, PortLens::Lifetime);
+    let returned_grants = ownership_summaries::summarize_calls(&available, PortLens::Grant);
     let reached_descriptors = ownership_descriptor_summary::reached_providers(&available);
-    OwnershipDerivation { bodies, returns: returns.scalar, projected_returns: returns.projected, reached_descriptors }
+    OwnershipDerivation { bodies, returns: returns.scalar, projected_returns: returns.projected, reached_descriptors, returned_grants }
 }
 
 /// These demands identify the evaluated actual argument and the callee's

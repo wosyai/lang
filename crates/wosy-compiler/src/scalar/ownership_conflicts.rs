@@ -2,7 +2,7 @@
 //! exact predecessor witnesses and actual captured index values. Unknown
 //! ancestry is not a claim of disjointness or admission.
 
-use super::ownership_flow::{reaching_loans, IncomingSource, LocalOriginFacts, OriginKey};
+use super::ownership_flow::{reaching_grants, IncomingSource, LocalOriginFacts, OriginKey};
 use super::ownership_origins::{Candidate, Loan, Origin, OriginVerdict, Origins, Point};
 use super::ownership_prepare::{self, IndexComparison, IndexRelation, PlaceRelation, PlaceRoot, PreparedPlace};
 use super::{ScalarReferenceMutability, SemanticNode, SemanticType};
@@ -68,11 +68,9 @@ fn unique_grant_parent(
         return None;
     };
     let origin = *facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 })?;
-    let choices = reaching_loans(solver, site.creation, origin);
-    let mut grants = choices.into_iter().filter(|&loan|
-        solver.reaches_with_grant(site.creation, (origin, loan), (origin, loan)));
-    let grant = grants.next()?;
-    grants.next().is_none().then_some(grant)
+    let grants = reaching_grants(solver, site.creation, origin);
+    let [grant] = grants.as_slice() else { return None; };
+    Some(*grant)
 }
 
 fn descends_from(facts: &LocalOriginFacts, solver: &mut Origins<'_>, mut child: Loan, ancestor: Loan) -> bool {
