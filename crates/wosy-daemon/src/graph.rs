@@ -321,8 +321,10 @@ impl GraphStore {
         // Previously published nodes already have closed immutable dependencies.
         let order = closed_batch(id, &batch)?;
         loop {
-            let durability = if draft.is_some() { Durability::Immediate } else { Durability::Eventual };
-            let mut tx = self.tree.begin()?.with_durability(durability);
+            // Like other recomputable intermediate compiler facts, the
+            // entire draft receipt is restartable but does not promise a
+            // confirmed pin or require a separate fsync on the hot path.
+            let mut tx = self.tree.begin()?.with_durability(Durability::Eventual);
             if let Some((draft, now)) = draft {
                 let Some(grant) = grant else { return Err(Error::Invalid("draft inputs require a retained scope")); };
                 if grant.expires_unix_millis <= now || !retention::has_authority(&tx, draft, grant.principal, now)? {
