@@ -170,12 +170,12 @@ impl Topology {
     }
 
     pub(super) fn reachable_avoiding(&self, from: Point, to: Point, cut: &[Point]) -> bool {
-        let mut queue = VecDeque::from([from]);
-        let mut reached = BTreeSet::new();
-        while let Some(point) = queue.pop_front() {
-            if cut.contains(&point) || !reached.insert(point) { continue; }
+        let mut pending = vec![from];
+        let mut seen = vec![false; self.offsets.len() - 1];
+        while let Some(point) = pending.pop() {
+            if cut.contains(&point) || std::mem::replace(&mut seen[point.0], true) { continue; }
             if point == to { return true; }
-            queue.extend(self.outgoing(point).iter().map(|&edge| self.destinations[edge]));
+            pending.extend(self.outgoing(point).iter().map(|&edge| self.destinations[edge]));
         }
         false
     }
