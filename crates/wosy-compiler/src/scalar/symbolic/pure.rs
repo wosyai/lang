@@ -116,6 +116,9 @@ impl PureOp {
             (CompareScalars(rel), [left, right]) =>
                 one(Value::Bool(super::FiniteOrder::compare(path, left, right, *rel)?)),
             (CompareBooleans(op @ (Relation::Eq | Relation::Ne)), [Value::Bool(left), Value::Bool(right)]) => {
+                if left == right || left.complements(right) {
+                    return one(Value::Bool(Condition::Constant((left == right) == (*op == Relation::Eq))));
+                }
                 let and = |a, b| Box::new(Condition::And(Box::new(a), Box::new(b)));
                 let not = |a: &Condition| Condition::Not(Box::new(a.clone()));
                 let same = Condition::Or(and(left.clone(), right.clone()), and(not(left), not(right)));

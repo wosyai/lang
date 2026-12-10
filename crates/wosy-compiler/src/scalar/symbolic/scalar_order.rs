@@ -265,8 +265,7 @@ pub(super) fn compare_monotone_cuts(relation: Relation,
             let at_least = cut(false, Relation::Ge)?;
             let before_greater = cut(true, Relation::Lt)?;
             let equal = match (at_least, before_greater) {
-                (Condition::Compare(a, Relation::Ge), Condition::Compare(b, Relation::Lt)) if a == b =>
-                    Condition::Constant(false),
+                (a, b) if a.complements(&b) => Condition::Constant(false),
                 (Condition::Constant(false), _) | (_, Condition::Constant(false)) => Condition::Constant(false),
                 (Condition::Constant(true), other) | (other, Condition::Constant(true)) => other,
                 (at_least, before_greater) => Condition::And(Box::new(at_least), Box::new(before_greater)),

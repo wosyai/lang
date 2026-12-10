@@ -1311,6 +1311,46 @@ fn typed_raw_record_load_combines_the_new_field_with_other_existing_fields() {
 }
 
 #[test]
+fn runtime_corridors_ignore_check_only_narrowing_but_keep_ordinary_type_facts() {
+    use wosy_compiler::SemanticFlowGuard as Guard;
+    use wosy_compiler::symbolic::RuntimeCorridorEvidence as Evidence;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u8) narrowed = fn(input) {
+            core.narrow(input == 0, {.stdout = ""; .stderr = ""; .code = 1; .files = [];});
+            if (input == 0) { true } else { false }
+        };
+        bool(u8) bounded = fn(input) {
+            if (input <= 255) { true } else { false }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    for (name, expected) in [("narrowed", Evidence::Observed), ("bounded", Evidence::Impossible)] {
+        let id = SemanticBodyId { module: (&source).into(), name: name.into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+        let template = body.template_id().expect("template");
+        let root = Root::from(template.clone());
+        let mut check = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(partition) = check.partition_symbolic_callable(template) else { panic!("Check partition"); };
+        assert!(partition.pending.is_empty(), "{name}: {} pending", partition.pending.len());
+        assert!(!partition.returns.is_empty(), "{name}");
+        assert!(partition.returns.iter().all(|row|
+            matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)
+        ), "{name}");
+
+        let mut runtime = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(flow) = runtime.flow(&root) else { panic!("ordinary flow"); };
+        let false_edges = flow.edges.iter().filter(|edge| matches!(edge.guard, Guard::Boolean { value: false, .. })).copied().collect::<Vec<_>>();
+        let [alternate] = false_edges.as_slice() else { panic!("{name}: expected one ordinary alternate"); };
+        assert_eq!(runtime.observe_runtime_corridor(&root, None, alternate.from, &[*alternate]), expected, "{name}");
+    }
+}
+
+#[test]
 fn runtime_corridor_preserves_correlation_between_two_reachable_branches() {
     use std::collections::{HashSet, VecDeque};
     use wosy_compiler::SemanticFlowGuard as Guard;
@@ -5562,6 +5602,7 @@ fn multi_band_machine_wrapping_preserves_its_phase_and_original_coordinate() {
                 u64 result = core.mul_wrapping<u64>(input, 9223372036854775807);
                 u64 related = core.mul_wrapping<u64>(input, 9223372036854775805);
                 ((result == 9223372036854775805) == (input == 3)) && result != 1
+                    && result < 18446744073709551615
                     && ((result == related) == (input == 0))
             } else { true }
         };
@@ -5643,4 +5684,19 @@ fn exact_recursive_translation_uses_the_wider_destination_abi() {
     assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [output]
         if row.path.same_observed_value(output, &Value::Integer(count.translate(3))))));
     assert!(run.returns.iter().any(|row| row.trace.steps().iter().any(|step| matches!(step, TraceStep::ExactInduction { .. }))));
+}
+
+#[test]
+fn repeated_or_complementary_boolean_facts_do_not_partition_the_same_observation() {
+    let path = PathCondition::default();
+    let present = Condition::Input(wosy_compiler::symbolic::BooleanInput(4));
+    let absent = Condition::Not(Box::new(present.clone()));
+    let all = Condition::Or(Box::new(present.clone()), Box::new(absent.clone()));
+    let none = Condition::And(Box::new(present.clone()), Box::new(absent.clone()));
+    assert_eq!(path.refine(&all, true).len(), 1);
+    assert_eq!(path.refine(&none, false).len(), 1);
+    assert_eq!(path.refine(&all, true)[0].fact(&present), ConditionFact::BothPossible);
+    let unequal = PureOp::CompareBooleans(Relation::Ne)
+        .transfer(&path, &[Value::Bool(present), Value::Bool(absent)]).unwrap();
+    assert!(matches!(&unequal.values[..], [(_, Value::Bool(Condition::Constant(true)))]));
 }

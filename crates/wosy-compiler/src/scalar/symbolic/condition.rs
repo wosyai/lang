@@ -29,6 +29,19 @@ pub enum Condition {
     Or(Box<Self>, Box<Self>),
 }
 
+impl Condition {
+    pub(super) fn complements(&self, other: &Self) -> bool {
+        if matches!(self, Self::Not(inside) if inside.as_ref() == other)
+            || matches!(other, Self::Not(inside) if inside.as_ref() == self)
+        { return true; }
+        match (self, other) {
+            (Self::Compare(a, lhs), Self::Compare(b, rhs)) => a == b && lhs.negate() == *rhs,
+            (Self::Constant(a), Self::Constant(b)) => a != b,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConditionFact {
     AlwaysTrue,
@@ -174,6 +187,8 @@ impl PathCondition {
                 .into_iter().map(|integers| Self { integers, booleans: self.booleans.clone() }).collect(),
             Condition::Not(inner) => self.refine(inner, !truth),
             Condition::And(left, right) => {
+                if left == right { return self.refine(left, truth); }
+                if left.complements(right) { return (!truth).then_some(self.clone()).into_iter().collect(); }
                 if truth { self.rhs(left, true, right, true) }
                 else {
                     let mut paths = self.refine(left, false);
@@ -182,6 +197,8 @@ impl PathCondition {
                 }
             }
             Condition::Or(left, right) => {
+                if left == right { return self.refine(left, truth); }
+                if left.complements(right) { return truth.then_some(self.clone()).into_iter().collect(); }
                 if !truth { self.rhs(left, false, right, false) }
                 else {
                     let mut paths = self.refine(left, true);

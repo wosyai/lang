@@ -210,12 +210,21 @@ impl MachineResidue {
                 }
             }
         }
-        let left = super::pure::integer_bounds(path, left)?;
-        let right = super::pure::integer_bounds(path, right)?;
-        IntegerBounds {
+        let order = |left: IntegerBounds, right: IntegerBounds| IntegerBounds {
             low: left.low.zip(right.high).map(|(a, b)| a - b),
             high: left.high.zip(right.low).map(|(a, b)| a - b),
-        }.decide_zero(relation).map(Condition::Constant)
+        }.decide_zero(relation);
+        let enclosure = |value: &Value| super::pure::integer_bounds(path, value);
+        if let Some(answer) = order(enclosure(left)?, enclosure(right)?) {
+            return Some(Condition::Constant(answer));
+        }
+        // Refine unresolved order queries using the real partial image,
+        // not by inventing an ordering between overlapping intervals.
+        let precise = |value: &Value| match value {
+            Value::MachineResidue(image) => image.extrema(path).or_else(|| enclosure(value)),
+            _ => enclosure(value),
+        };
+        order(precise(left)?, precise(right)?).map(Condition::Constant)
     }
 }
 
