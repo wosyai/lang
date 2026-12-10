@@ -6129,6 +6129,11 @@ fn an_allocation_literal_and_a_dynamic_length_both_have_prepared_runtime_operati
             u8[width] values;
             core.array_len(&values)
         };
+        u64(u64) keep_width = fn(input) { input };
+        u64(u64) through_call = fn(width) {
+            u8[keep_width(width)] values;
+            core.array_len(&values)
+        };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -6136,7 +6141,7 @@ fn an_allocation_literal_and_a_dynamic_length_both_have_prepared_runtime_operati
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
     let mut engine = PreparedExecution::new(&prepared);
-    for (name, literal) in [("literal", true), ("adjustable", false)] {
+    for (name, literal) in [("literal", true), ("adjustable", false), ("through_call", false)] {
         let body = SemanticBodyId { module: (&source).into(), name: name.into() };
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&body).result else { panic!("typed {name}"); };
         let root = Root::from(body.template_id().expect("template").clone());
@@ -6154,6 +6159,19 @@ fn an_allocation_literal_and_a_dynamic_length_both_have_prepared_runtime_operati
             assert!(matches!(op.constant, Some(wosy_compiler::SemanticConstant::Integer(n)) if n == 3.into()));
         } else {
             assert!(op.constant.is_none());
+        }
+        if name == "through_call" {
+            assert!(matches!(engine.invocation(&root, length),
+                SemanticLookup::Found(wosy_compiler::SemanticInvocation { target: SemanticInvocationTarget::Instance(ref callee), .. })
+                    if callee.template.function.name == "keep_width"));
+            let SemanticLookup::Found(run) = engine.partition_callable(
+                &root, PathCondition::default(), &[Value::Integer(Term::constant(5))],
+            ) else { panic!("actual length call"); };
+            assert!(run.pending.is_empty());
+            assert_eq!(run.calls.iter().filter(|call|
+                call.activation.target.nominal().is_some_and(|target| target.template.function.name == "keep_width")).count(), 1);
+            assert!(matches!(run.returns.as_slice(), [row] if matches!(&row.outputs[..], [Value::Integer(value)]
+                if *value == Term::constant(5))));
         }
     }
 }
