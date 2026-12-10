@@ -68,6 +68,9 @@ pub(super) enum Effect {
     Invalidate(Holder),
     Rebind { owner: Holder, at: Point },
     TransferToCaller(Holder),
+    /// A prepared publication carries this holder on only its
+    /// contributing paths. An absent owner does not transfer twice.
+    PublishIfOwned(Holder),
     EndScope(Holder),
     /// An arena object can leave its declaration scope while the allocator
     /// instance still retains its obligation. This is not EndScope.
@@ -269,7 +272,8 @@ fn step(
         E::Invalidate(holder) if state.owner() == Some(holder) => S::Discharged,
         E::Rebind { owner, at } if state.owner() == Some(owner) => S::Rebound { owner, at },
         E::Invalidate(_) | E::Rebind { .. } => return Err(V::BackingChangeNotOwned),
-        E::TransferToCaller(holder) => {
+        E::PublishIfOwned(holder) if state.owner() != Some(holder) => state,
+        E::TransferToCaller(holder) | E::PublishIfOwned(holder) => {
             if state.owner() != Some(holder) {
                 return Err(V::TransferNotOwned);
             }
@@ -733,6 +737,7 @@ pub(super) fn local_region_lifetime(
 /// from global ownership validation and from the necessity of allocation.
 pub(super) struct LocalReleaseRoute {
     pub(super) holders: BTreeSet<usize>,
+    pub(super) published: Option<usize>,
     pub(super) obligations: Obligations,
     /// Domain states seen on a real Prepare transfer to Terminal. Do not
     /// merge a terminal call with an ordinary published return or invent a
@@ -785,6 +790,25 @@ pub(super) fn local_release_route_with(
     input: &mut ReleaseInputs<'_>,
     placement: Placement,
 ) -> Result<LocalReleaseRoute, PendingRoute> {
+    route_owner(input, placement, None)
+}
+
+/// Candidate standard-allocator handoff through a selected by-value
+/// result. It cannot be used to prove a custom allocator/captured region
+/// survives the same publication.
+pub(super) fn standard_owner_handoff(
+    input: &mut ReleaseInputs<'_>,
+    placement: Placement,
+    output: usize,
+) -> Result<LocalReleaseRoute, PendingRoute> {
+    route_owner(input, placement, Some(output))
+}
+
+fn route_owner(
+    input: &mut ReleaseInputs<'_>,
+    placement: Placement,
+    publish: Option<usize>,
+) -> Result<LocalReleaseRoute, PendingRoute> {
     let facts = input.facts;
     let observed = input.observed;
     let binding = |storage: &SemanticStorageFact| input.bindings.get(storage).copied().flatten();
@@ -792,6 +816,9 @@ pub(super) fn local_release_route_with(
     let birth_edge = facts.graph.edges.get(placement.materialization).ok_or(PendingRoute::UnknownPlacement)?;
     if birth.success_edge.map_or(birth_edge.from != birth.install, |edge| edge != placement.materialization) {
         return Err(PendingRoute::UnknownPlacement);
+    }
+    if publish.is_some() && birth.allocator.is_some() {
+        return Err(PendingRoute::Escape);
     }
     let policy = match birth.allocator.as_ref().map(|allocator| &allocator.protocol) {
         None => ReleasePolicy::Individual,
@@ -802,6 +829,7 @@ pub(super) fn local_release_route_with(
 
     let mut reached_holders = BTreeSet::new();
     let mut forwarded = Vec::new();
+    let mut publications = Vec::new();
     let mut work = vec![placement.receiver];
     while let Some(index) = work.pop() {
         if !reached_holders.insert(index) {
@@ -815,13 +843,23 @@ pub(super) fn local_release_route_with(
                 return Err(PendingRoute::UnresolvedTransport);
             }
             let transfer = &facts.transfers[output];
-            let TransferTarget::Binding(target) = &transfer.target else { return Err(PendingRoute::UnresolvedTransport); };
-            let destination = binding(target).ok_or(PendingRoute::UnknownHolder)?;
-            forwarded.push((entry.at, transfer.commit, index, destination));
-            work.push(destination);
+            match &transfer.target {
+                TransferTarget::Binding(target) => {
+                    let destination = binding(target).ok_or(PendingRoute::UnknownHolder)?;
+                    forwarded.push((entry.at, transfer.commit, index, destination));
+                    work.push(destination);
+                }
+                TransferTarget::Published { output, .. } if transfer.commit == facts.completion && Some(*output) == publish =>
+                    publications.push((entry.at, index)),
+                TransferTarget::Published { .. } if transfer.commit == facts.completion => return Err(PendingRoute::Escape),
+                _ => return Err(PendingRoute::UnresolvedTransport),
+            }
         }
     }
 
+    if publish.is_some() && publications.is_empty() {
+        return Err(PendingRoute::UnresolvedTransport);
+    }
     if facts.dynamic_writes.iter().any(|write| observed.reachable_dynamic_writes.contains(&write.at)
         && match &write.place.root {
             PlaceRoot::Storage(storage) => !binding(storage).is_some_and(|index| !reached_holders.contains(&index)),
@@ -856,6 +894,13 @@ pub(super) fn local_release_route_with(
         let staged = Holder(facts.bindings.len() + transfer);
         start_actions.entry(take).or_default().push(Effect::ProjectMove { from: Holder(from), to: staged });
         start_actions.entry(put).or_default().push(Effect::ProjectMove { from: staged, to: Holder(to) });
+    }
+    let mut handoffs = Vec::new();
+    let publication_base = facts.bindings.len() + start_actions.values().map(Vec::len).sum::<usize>();
+    for (index, (at, owner)) in publications.into_iter().enumerate() {
+        let staged = Holder(publication_base + index);
+        start_actions.entry(at).or_default().push(Effect::ProjectMove { from: Holder(owner), to: staged });
+        handoffs.push(Effect::PublishIfOwned(staged));
     }
     for (operation, (event, trace)) in observed.resources.iter().enumerate() {
         if !solver.is_reachable(event.point) { continue; }
@@ -921,6 +966,11 @@ pub(super) fn local_release_route_with(
         if let Some(row) = start_actions.get(&edge.from) {
             actions.entry(index).or_default().extend(row.iter().copied());
         }
+        if edge.to == facts.completion {
+            if !handoffs.is_empty() {
+                actions.entry(index).or_default().extend(handoffs.iter().copied());
+            }
+        }
         if let Some(holders) = endpoints.get(&edge.to) {
             let loans = solver.candidates_at(edge.to).filter(|(loan, _)| refers_to_route(*loan))
                 .collect::<Vec<_>>();
@@ -933,7 +983,12 @@ pub(super) fn local_release_route_with(
     let obligations = validate_anchored(&input.topology, State::Unmaterialized, policy, &[facts.completion], &actions);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(LocalReleaseRoute { holders: reached_holders, obligations, terminal_states })
+    let published = publish.filter(|_| obligations.at.get(&facts.completion)
+        .is_some_and(|states| states.contains(&State::Transferred)));
+    if publish.is_some() && published.is_none() {
+        return Err(PendingRoute::UnresolvedTransport);
+    }
+    Ok(LocalReleaseRoute { holders: reached_holders, published, obligations, terminal_states })
 }
 
 #[cfg(test)]
@@ -1018,6 +1073,24 @@ mod tests {
         assert_eq!(result.release, BTreeSet::from([ScopedRelease {
             edge: 2, action: 0, holder: Holder(0),
         }]));
+    }
+
+    #[test]
+    fn published_owner_and_local_release_are_distinct_path_obligations() {
+        let flow = ResourceFlow {
+            points: 4, entry: Point(0), entry_state: State::Unmaterialized,
+            policy: ReleasePolicy::Individual, normal_exits: vec![Point(3)],
+            edges: vec![
+                edge(0, 1, vec![Effect::Materialize(Holder(0))]),
+                edge(1, 2, vec![Effect::ProjectMove { from: Holder(0), to: Holder(1) }]),
+                edge(1, 3, vec![Effect::EndScope(Holder(0))]),
+                edge(2, 3, vec![Effect::PublishIfOwned(Holder(1)), Effect::EndScope(Holder(0))]),
+            ],
+        };
+        let result = validate(&flow);
+        assert_eq!(result.at[&Point(3)], BTreeSet::from([State::Transferred, State::Discharged]));
+        assert_eq!(result.release, BTreeSet::from([ScopedRelease { edge: 2, action: 0, holder: Holder(0) }]));
+        assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
     }
 
     #[test]
