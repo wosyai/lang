@@ -976,6 +976,45 @@ fn captured_call_values(
     captures
 }
 
+/// A value can be copied/compared without reading its referent.
+/// Ownership must distinguish actual reachability of the backing from
+/// transporting the reference value or its publication obligation.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum ReferentIntent {
+    Read,
+    Write,
+    SharedReborrow,
+    ExclusiveReborrow,
+    RawAddress,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ReferentUse {
+    pub(super) at: Point,
+    pub(super) mode: ReferentIntent,
+    pub(super) origin: Origin,
+    pub(super) grants: Vec<Loan>,
+}
+
+fn referent_uses(facts: &LocalOriginFacts, solver: &mut Origins<'_>) -> Vec<ReferentUse> {
+    facts.places.iter().filter_map(|row| {
+        let PlaceRoot::CheckedReference { value: SemanticNode::Expression(occurrence), .. } = &row.place.root
+            else { return None; };
+        let at = facts.points[&row.point];
+        if !solver.is_reachable(at) { return None; }
+        let mode = match row.intent {
+            AccessIntent::Observe | AccessIntent::CallThroughPlace => ReferentIntent::Read,
+            AccessIntent::Write => ReferentIntent::Write,
+            AccessIntent::Borrow(ScalarReferenceMutability::Shared) => ReferentIntent::SharedReborrow,
+            AccessIntent::Borrow(ScalarReferenceMutability::Mutable) => ReferentIntent::ExclusiveReborrow,
+            AccessIntent::ExposeRawAddress => ReferentIntent::RawAddress,
+            AccessIntent::Snapshot => return None,
+        };
+        let origin = *facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 })?;
+        Some(ReferentUse { at, mode, origin, grants: reaching_grants(solver, at, origin) })
+    }).collect()
+}
+
 /// This is the author's requested transition, not proof it has checked
 /// authority or that the raw backend effect meets the allocator contract.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1140,6 +1179,7 @@ pub(super) struct BodyObservations {
     pub(super) returns: BTreeMap<usize, Vec<Loan>>,
     pub(super) resources: Vec<(ResourceObservation, Option<ResourceProvenance>)>,
     pub(super) resource_continuations: Vec<ResourceContinuation>,
+    pub(super) referent_uses: Vec<ReferentUse>,
     pub(super) borrow_candidates: Vec<PotentialBorrowConflict>,
     pub(super) access_candidates: Vec<PotentialAccessConflict>,
     pub(super) stats: PrecisionStats,
@@ -1191,6 +1231,7 @@ pub(super) fn observe_body_anchored(
         }));
     }
     let returns = returned_loan_candidates(facts, &mut solver);
+    let referent_uses = referent_uses(facts, &mut solver);
     let resources = resource_provenance(facts, &mut solver);
     let resource_continuations = resource_continuations(facts, &resources, &mut solver);
     let grant_returns = facts.checked_returns.iter().map(|&(position, point, origin)|
@@ -1207,7 +1248,7 @@ pub(super) fn observe_body_anchored(
         .filter(|at| solver.is_reachable(facts.points[at])).collect();
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     BodyObservations { call_ports, grant_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
-        captured_call_values, captured_publications, environment_cells, resource_continuations, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, stats: solver.stats() }
+        captured_call_values, captured_publications, environment_cells, resource_continuations, referent_uses, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, stats: solver.stats() }
 }
 
 #[cfg(test)]
