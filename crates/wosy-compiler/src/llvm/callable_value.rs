@@ -241,14 +241,21 @@ pub(super) fn projected_descriptor_entry<'ctx>(
     lanes: &[(usize, crate::scalar::OwnerResultSlot)], carries_environment: bool,
 ) -> Result<FunctionValue<'ctx>, String> {
     let descriptor_type = with_environment(context, bare);
-    if carries_environment {
-        if concrete.get_type() != descriptor_type {
-            return Err("projected lexical entry has a mismatched prepared result ABI".into());
-        }
-        return Ok(concrete);
+    let expected = if carries_environment { descriptor_type } else { bare };
+    if concrete.get_type() != expected {
+        return Err("projected descriptor provider has a mismatched prepared result ABI".into());
     }
-    if concrete.get_type() != bare {
-        return Err("projected named entry has a mismatched prepared result ABI".into());
+    let mut slots = BTreeMap::new();
+    owner_receipt::bind_owner_outputs(concrete, authored_arguments, lanes.iter().copied(), &mut slots)?;
+    let mut bound_arguments = Vec::new();
+    for slot in slots.values() {
+        slot.append_arguments(&mut bound_arguments);
+    }
+    if authored_arguments.checked_add(bound_arguments.len()) != Some(bare.count_param_types() as usize) {
+        return Err("projected descriptor lost a prepared ownership transport argument".into());
+    }
+    if carries_environment {
+        return Ok(concrete);
     }
     // Reservation is per exact prepared provider, not just LLVM type. An
     // identically typed adapter might close over a different producer.
@@ -256,7 +263,7 @@ pub(super) fn projected_descriptor_entry<'ctx>(
         return Err("projected descriptor entry was reserved more than once".into());
     }
     let adapter = module.add_function(adapter_name, descriptor_type, Some(Linkage::Private));
-    let mut slots = BTreeMap::new();
+    slots.clear();
     owner_receipt::bind_owner_outputs(adapter, authored_arguments, lanes.iter().copied(), &mut slots)?;
     let mut arguments: Vec<BasicMetadataValueEnum<'ctx>> = adapter.get_param_iter()
         .take(authored_arguments).map(Into::into).collect();
