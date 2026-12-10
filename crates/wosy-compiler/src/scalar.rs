@@ -1853,13 +1853,22 @@ fn resolve_overload_candidate_for_receivers(
     receivers: &[Option<&ScalarType>],
     receiver_shape: OverloadReceivers,
 ) -> Result<(ScalarType, ScalarOverloadSelection), &'static str> {
+    resolve_overload_candidates(overload.arms.iter().enumerate(), arguments, receivers, receiver_shape)
+}
+
+fn resolve_overload_candidates<'a>(
+    arms: impl IntoIterator<Item = (usize, &'a overload::ScalarOverloadArmHeader)>,
+    arguments: &[ScalarOverloadArgument],
+    receivers: &[Option<&ScalarType>],
+    receiver_shape: OverloadReceivers,
+) -> Result<(ScalarType, ScalarOverloadSelection), &'static str> {
     #[cfg(test)]
     overload::observations::record_candidate();
     let mut matches = Vec::new();
     let mut inconsistent = false;
     let mut output_mismatch = false;
     let mut unresolved_integer_literal = false;
-    for (arm_index, arm) in overload.arms.iter().enumerate() {
+    for (arm_index, arm) in arms {
         let ScalarType::Callable {
             outputs,
             parameters,

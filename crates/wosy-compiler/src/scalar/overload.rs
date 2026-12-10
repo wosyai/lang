@@ -13,7 +13,7 @@ pub(super) struct ScalarOverloadHeader {
 }
 
 impl ScalarOverloadHeader {
-    pub(super) fn from_function(function: &ScalarFunction) -> Self {
+    fn from_function(function: &ScalarFunction) -> Self {
         #[cfg(test)]
         observations::record_header(function);
         Self {
