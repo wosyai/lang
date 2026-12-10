@@ -282,6 +282,49 @@ mod tests {
     use wosy_syntax::SourceIdentity;
 
     #[test]
+    fn returning_one_aggregate_field_substitutes_only_that_formal_leaf() {
+        let source = SourceIdentity::new("project".into(), "pkg".into(), "main.w".into(), "r1".into());
+        let parsed = crate::parse_source(source.clone(), r#"%%start
+struct Pair {
+    *u8 left;
+    *u8 right;
+}
+Pair(Pair) carry = fn(input) { input };
+*u8(Pair) inspect = fn(input) {
+    Pair retained = carry(input);
+    retained.right
+};
+%%end"#.to_owned(), &[]);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), Vec::new())],
+            vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let selected = |name: &str| {
+            let id = SemanticBodyId { module: (&source).into(), name: name.into() };
+            let SemanticLookup::Found(templates) = prepared.semantic_templates(&id).result else {
+                panic!("missing template for {name}");
+            };
+            let [template] = templates.as_slice() else { panic!("expected one template"); };
+            Context::validated(&SemanticExecutionAddress::Callable(template.id.clone()), None).unwrap()
+        };
+        let caller = selected("inspect");
+        let callee = selected("carry");
+        let analysis = crate::scalar::ownership_analysis::derive(&prepared, [caller.clone(), callee.clone()],
+            |_, _, _, _| IndexRelation::Unknown);
+        let crate::scalar::ownership_analysis::BodyDerivation::Observed { local, .. } = &analysis.bodies[&caller]
+            else { panic!("expected caller observations"); };
+        let input = local.incoming_loans.iter().find(|port| matches!(&port.source,
+            IncomingSource::ProjectedParameter(input) if input.position == 0
+                && matches!(input.suffix.as_slice(), [Segment::Field { name, .. }] if name == "right")
+        )).expect("only the selected formal field");
+        assert_eq!(local.projected_formal_inputs.len(), 1);
+        assert_eq!(analysis.projected_returns.len(), 1);
+        assert_eq!(analysis.returns[&(caller, 0)], BTreeSet::from([SummarySource::ProjectedFormal(input.loan)]));
+    }
+
+    #[test]
     fn recursive_return_and_direct_caller_preserve_the_actual_parameter_port() {
         let source = SourceIdentity::new("project".into(), "pkg".into(), "main.w".into(), "r1".into());
         let parsed = crate::parse_source(source.clone(), r#"%%start
