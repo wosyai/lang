@@ -148,6 +148,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unknown_transfer_predecessors_use_execution_order_including_loop_backedges() {
+        let (entry, before, installed, after, later) = (Point(0), Point(1), Point(2), Point(3), Point(4));
+        let forward = [(entry, before), (before, installed), (installed, after), (after, later)];
+        let topology = Topology::from_edges(5, entry, forward.into_iter());
+        let first = Topology::predecessors_of_any(topology.incoming(), vec![before], &[]);
+        assert!(!first[installed.0], "a transfer on a strictly earlier prefix cannot carry this backing");
+        let after = Topology::predecessors_of_any(topology.incoming(), vec![before, later], &[]);
+        assert!(after[installed.0], "a later unknown transfer remains open");
+        let with_loop = forward.into_iter().chain([(later, before)]);
+        let topology = Topology::from_edges(5, entry, with_loop);
+        let repeated = Topology::predecessors_of_any(topology.incoming(), vec![before], &[]);
+        assert!(repeated[installed.0], "a textual earlier occurrence may execute after installation via a loop");
+    }
+
+    #[test]
     fn shared_reborrow_ancestry_is_walked_without_including_sibling_branches() {
         let grants = BTreeMap::from([
             (Loan(2), vec![Loan(0), Loan(1)]),
