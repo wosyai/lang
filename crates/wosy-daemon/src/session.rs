@@ -189,8 +189,16 @@ impl<P: CompilerProducers> Session<P> {
                         Err(Error::Invalid("typed comptime preparation has not been connected to evaluator scheduling"))
                     }
                     Ok(PreparationResponse::Prepared(prepared)) => {
-                        let SelectedComptime { expected, missing } = self.producers.select_comptime(&self.store, &prepared)?;
+                        let SelectedComptime { mut expected, mut missing } = self.producers.select_comptime(&self.store, &prepared)?;
                         validate_selection(&expected, &missing)?;
+                        if let Some(previous) = base.filter(|_| !missing.is_empty()) {
+                            if let Some((_, selected)) = self.store.read_authorized(
+                                previous, self.principal, scope.now_unix_millis,
+                            ).await? {
+                                crate::comptime::retain_selected_prior(&selected, &mut expected, &mut missing).await?;
+                                validate_selection(&expected, &missing)?;
+                            }
+                        }
                         let preparation = prepared.snapshot.wire();
                         self.pending = Some(Pending { prepared, invocations: expected, projection });
                         Ok(Response::Prepared { preparation, lease: prepared_lease, fragments: missing })

@@ -794,8 +794,20 @@ mod tests {
             assert_eq!(result.evaluated_key, specialized.key().unwrap());
             assert_eq!(result.value, [id]);
         }
-        let changed = ComptimeInputs { identifier: "another_table".into(), ..input };
+        let changed = ComptimeInputs { identifier: "another_table".into(), ..input.clone() };
         assert!(AcceptedComptime::rank(&read, &changed).await.unwrap().is_none());
+        let fresh = |site, inputs: ComptimeInputs| ExpectedInvocation { fragment: Identity([site; 32]), inputs, retained: None };
+        let mut expected = vec![fresh(6, input.clone()), fresh(5, changed.clone()), fresh(4, input.clone())];
+        let mut missing: Vec<_> = expected.iter().map(|request| wosy_protocol::ComptimeFragment {
+            fragment: request.fragment, declaration: request.inputs.declaration(),
+            specialization: Identity(request.inputs.specialize), evaluator_ir: vec![],
+            expected_inputs: request.inputs.key().unwrap().wire(),
+        }).collect();
+        crate::comptime::retain_selected_prior(&read, &mut expected, &mut missing).await.unwrap();
+        assert_eq!(expected[0].retained, Some(value.clone()));
+        assert_eq!(expected[1].retained, None);
+        assert_eq!(expected[2].retained, Some(value.clone()));
+        assert_eq!(missing.iter().map(|fragment| fragment.fragment).collect::<Vec<_>>(), [Identity([5; 32])]);
         assert!(accepted.get(invocations[0], specialization, &changed).is_none());
         assert!(accepted.reusable_value(&changed).unwrap().is_none());
         drop(read);

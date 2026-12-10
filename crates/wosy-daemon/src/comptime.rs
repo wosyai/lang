@@ -402,6 +402,37 @@ pub struct ExpectedInvocation {
     pub retained: Option<ComptimeValue>,
 }
 
+/// Rebind exact retained values to new requested invocations. The caller
+/// already checked that the producer's request/expected lists agree; this
+/// graph capability is the request's authenticated preceding snapshot.
+pub(crate) async fn retain_selected_prior(
+    graph: &crate::graph::GraphRead<'_>, expected: &mut [ExpectedInvocation],
+    missing: &mut Vec<wosy_protocol::ComptimeFragment>,
+) -> Result<(), Error> {
+    let mut ranks = BTreeMap::new();
+    let mut rebound = std::collections::BTreeSet::new();
+    for invocation in expected.iter_mut().filter(|row| row.retained.is_none()) {
+        use std::collections::btree_map::Entry;
+        let key = invocation.inputs.key()?;
+        let (typed_inputs, rank) = match ranks.entry(key) {
+            Entry::Occupied(found) => found.into_mut(),
+            Entry::Vacant(open) => {
+                let rank = AcceptedComptime::rank(graph, &invocation.inputs).await?;
+                open.insert((&invocation.inputs, rank))
+            }
+        };
+        if *typed_inputs != &invocation.inputs {
+            return Err(Error::Invalid("equal comptime keys name different typed inputs"));
+        }
+        if let Some(value) = rank {
+            invocation.retained = Some(value.clone());
+            rebound.insert((invocation.fragment, wosy_protocol::Identity(invocation.inputs.specialize)));
+        }
+    }
+    missing.retain(|fragment| !rebound.contains(&(fragment.fragment, fragment.specialization)));
+    Ok(())
+}
+
 pub fn accept_results(
     preparation: wosy_protocol::Identity,
     expected: Vec<ExpectedInvocation>,
