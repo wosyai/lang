@@ -11,7 +11,13 @@ pub struct FloatProjection {
     source_rank: Arc<Value>,
     source: FiniteOrder,
     result: FiniteOrder,
-    operation: CoreOperationId,
+    mapping: FloatMapping,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FloatMapping {
+    Direct(CoreOperationId),
+    NarrowThenWiden,
 }
 
 impl FloatProjection {
@@ -27,38 +33,72 @@ impl FloatProjection {
             _ => false,
         };
         if !valid { return None; }
-        let image = Self { source_rank: Arc::new(source_rank), source, result, operation };
+        let image = Self { source_rank: Arc::new(source_rank), source, result, mapping: FloatMapping::Direct(operation) };
         image.rank_bounds(path)?;
         Some(image)
     }
 
     pub(super) fn order(&self) -> FiniteOrder { self.result }
     pub(super) fn is_integral_round(&self) -> bool {
-        matches!(self.operation, CoreOperationId::FloatFloor | CoreOperationId::FloatCeil | CoreOperationId::FloatRoundNearest)
+        matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatFloor | CoreOperationId::FloatCeil
+            | CoreOperationId::FloatRoundNearest))
+    }
+
+    fn is_widening(&self) -> bool {
+        matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatExtend) | FloatMapping::NarrowThenWiden)
+    }
+
+    pub(super) fn widen_narrowed_f32(&self) -> Option<Self> {
+        (self.mapping == FloatMapping::Direct(CoreOperationId::FloatTrunc)).then(|| Self {
+            source_rank: Arc::clone(&self.source_rank), source: self.source, result: FiniteOrder::F64,
+            mapping: FloatMapping::NarrowThenWiden,
+        })
+    }
+
+    fn original_narrowing(&self) -> Option<Self> {
+        (self.mapping == FloatMapping::NarrowThenWiden).then(|| Self {
+            source_rank: Arc::clone(&self.source_rank), source: self.source, result: FiniteOrder::F32,
+            mapping: FloatMapping::Direct(CoreOperationId::FloatTrunc),
+        })
     }
 
     pub(super) fn widened_f32_bounds(&self, path: &PathCondition) -> Option<super::IntegerBounds> {
-        if self.operation != CoreOperationId::FloatExtend { return None; }
-        super::pure::integer_bounds(path, self.coordinate())
+        match self.mapping {
+            FloatMapping::Direct(CoreOperationId::FloatExtend) => super::pure::integer_bounds(path, self.coordinate()),
+            FloatMapping::NarrowThenWiden => {
+                let (low, high) = self.original_narrowing()?.rank_bounds(path)?;
+                Some(super::IntegerBounds { low: Some(low.into()), high: Some(high.into()) })
+            }
+            _ => None,
+        }
     }
 
-    /// An IEEE F32 value is represented exactly by its F64 embedding,
-    /// including signed zeros and subnormals. Narrowing that exact
-    /// embedding gives back the original rank, not a new input.
+    /// Narrowing an exact F64 embedding gives back the actual F32
+    /// value. In the two-stage case that is the rounded F32 image, not
+    /// the original F64 input.
     pub(super) fn restored_f32(&self, path: &PathCondition) -> Option<Value> {
-        if self.operation != CoreOperationId::FloatExtend { return None; }
-        FiniteOrder::F32.from_rank_difference(path, &super::pure::as_difference(self.coordinate())?)
+        match self.mapping {
+            FloatMapping::Direct(CoreOperationId::FloatExtend) =>
+                FiniteOrder::F32.from_rank_difference(path, &super::pure::as_difference(self.coordinate())?),
+            FloatMapping::NarrowThenWiden => Some(Value::FloatProjection(self.original_narrowing()?)),
+            _ => None,
+        }
     }
 
     pub(super) fn coordinate(&self) -> &Value { &self.source_rank }
 
     pub(super) fn same_mapping(&self, other: &Self) -> bool {
-        (self.source, self.result, self.operation) == (other.source, other.result, other.operation)
+        (self.source, self.result, self.mapping) == (other.source, other.result, other.mapping)
     }
 
     pub(super) fn observe_rank(&self, rank: &BigInt) -> Option<Value> {
         let input = self.source.value_at(u64::try_from(rank).ok()?)?;
-        super::machine_scalar::finite_float_operation(self.operation, self.result, &input)
+        let point = super::machine_scalar::finite_float_operation;
+        match self.mapping {
+            FloatMapping::Direct(op) => point(op, self.result, &input),
+            FloatMapping::NarrowThenWiden => point(CoreOperationId::FloatExtend, FiniteOrder::F64,
+                &point(CoreOperationId::FloatTrunc, FiniteOrder::F32, &input)?),
+        }
     }
 
     fn at(&self, rank: &BigInt) -> Option<u64> {
@@ -91,7 +131,7 @@ impl FloatProjection {
         let (image, other, relation) = match (left, right) {
             (Value::FloatProjection(a), Value::FloatProjection(b))
                 if a.same_mapping(b) => {
-                if a.operation == CoreOperationId::FloatExtend {
+                if a.is_widening() {
                     let left = a.restored_f32(path)?;
                     let right = b.restored_f32(path)?;
                     return if representation { FiniteOrder::same_representation(path, &left, &right) }

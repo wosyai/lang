@@ -3540,6 +3540,13 @@ fn finite_float_narrowing_refines_original_ranks_and_keeps_both_zero_bits() {
                 (narrowed <= 1.0) == (input <= 1.000000059604644775390625)
             } else { true }
         };
+        bool(f64) verify_reembedded = fn(input) {
+            if (input >= -2.0 && input <= 2.0) {
+                f32 narrowed = core.float_trunc<f32>(input);
+                f64 reembedded = core.float_extend<f64>(narrowed);
+                (reembedded <= 1.0) == (input <= 1.000000059604644775390625)
+            } else { true }
+        };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -3553,12 +3560,14 @@ fn finite_float_narrowing_refines_original_ranks_and_keeps_both_zero_bits() {
         body.template_id().unwrap().clone()
     };
     let mut eval = PreparedExecution::new(&prepared);
-    let SemanticLookup::Found(verified) = eval.partition_symbolic_callable(&root("verify_midpoint"))
-        else { panic!("track authored midpoint"); };
-    assert!(verified.pending.is_empty(), "{:?}", verified.pending.iter().map(|row| row.point).collect::<Vec<_>>());
-    assert!(!verified.returns.is_empty());
-    assert!(verified.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
-        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    for name in ["verify_midpoint", "verify_reembedded"] {
+        let SemanticLookup::Found(verified) = eval.partition_symbolic_callable(&root(name))
+            else { panic!("track authored midpoint"); };
+        assert!(verified.pending.is_empty(), "{:?}", verified.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(!verified.returns.is_empty());
+        assert!(verified.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
 
     let SemanticLookup::Found(projected) = eval.partition_symbolic_callable(&root("project"))
         else { panic!("project actual ranked image"); };
@@ -3583,7 +3592,7 @@ fn float_rounding_projects_integral_values_without_losing_negative_zero() {
         };
         bool(f64) verify_gates = fn(input) {
             bool floor_ok = (core.float_floor(input) <= 0.0) == (input < 1.0);
-            bool nearest_ok = (core.float_round_nearest(input) > 1.0) == (input >= 1.5);
+            bool nearest_ok = (core.float_floor(core.float_round_nearest(input)) > 1.0) == (input >= 1.5);
             bool zero_ok = if (input > -1.0 && input < 0.0) {
                 core.bitcast<u64>(core.float_ceil(input)) == 9223372036854775808
             } else { true };

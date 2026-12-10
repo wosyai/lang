@@ -296,9 +296,18 @@ pub(super) fn transfer(
             _ => None,
         };
     }
-    if operation == FloatTrunc && *primitive == P::F32 {
-        if let Value::FloatProjection(image) = value {
-            if let Some(original) = image.restored_f32(path) { return Some(original); }
+    if let Value::FloatProjection(image) = value {
+        match operation {
+            FloatTrunc if *primitive == P::F32 => {
+                if let Some(original) = image.restored_f32(path) { return Some(original); }
+            }
+            FloatExtend if *primitive == P::F64 => {
+                if let Some(widened) = image.widen_narrowed_f32() { return Some(Value::FloatProjection(widened)); }
+            }
+            FloatFloor | FloatCeil | FloatRoundNearest
+                if image.is_integral_round() && float_order(*primitive)? == image.order() =>
+                return Some(value.clone()),
+            _ => (),
         }
     }
     if matches!(operation, FloatTrunc | FloatExtend | FloatFloor | FloatCeil | FloatRoundNearest) {
