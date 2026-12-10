@@ -1755,7 +1755,11 @@ pub(super) fn local_imported_reference_release(
             && trace.roots.iter().all(|loan| !tracks(loan)
                 && trace.exact_binding_roots.get(loan).and_then(|&index| facts.bindings.get(index))
                     .is_some_and(|site| !slots.contains(&site.storage) && site.allocator.is_none()
-                        && site.initializes_value && matches!(site.ty, SemanticType::Primitive(_))));
+                        && matches!(site.storage, SemanticStorageFact::Local(_))
+                        && site.initializes_value && (matches!(site.ty, SemanticType::Primitive(_))
+                            || fixed_scalar_array(&site.ty)
+                            || matches!(&site.ty, SemanticType::RuntimeArray { element }
+                                if matches!(element.as_ref(), SemanticType::Primitive(_))))));
         if direct_standard { continue; }
         let [operand] = trace.operand.as_slice() else { return Err(PendingRoute::UnresolvedRelease); };
         if optional_owner || !tracks(operand) || !trace.roots.is_empty() || trace.external.len() != 1

@@ -1954,6 +1954,31 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn receipt_survives_independent_standard_primitive_array_release() {
+        use super::super::ownership_analysis::derive_from_roots;
+        use super::super::ownership_emission::ProjectedInvocationUse;
+        let (prepared, root) = prepare(r#"
+struct Packet { u8 pad; u8 byte; }
+*u8() make = fn {
+    Packet packet = { .pad = 1; .byte = 7; };
+    &packet.byte
+};
+u8() inspect = fn {
+    *u8 value = make();
+    u8[] scratch = [2, 3];
+    unsafe { core.free(&scratch); };
+    if (value == null) { 0 } else { *value }
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let derived = derive_from_roots(&prepared, [caller], |_, _| IndexRelation::Unknown, |_, _| None).unwrap();
+        let inventory = derived.analysis.projected_transport_inventory();
+        let mut routes = inventory.invocations.values();
+        assert!(matches!(routes.next(), Some(Ok(ProjectedInvocationUse::Retain(_)))));
+        assert!(routes.next().is_none());
+    }
+
+    #[test]
     fn ordinary_value_provider_does_not_enter_the_projected_owner_inventory() {
         use super::super::ownership_analysis::derive_from_roots;
         let (prepared, root) = prepare(r#"
