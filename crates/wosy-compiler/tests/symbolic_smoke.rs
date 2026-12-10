@@ -2181,6 +2181,34 @@ fn a_truncating_quotient_keeps_the_relation_of_two_independent_actual_inputs() {
 }
 
 #[test]
+fn an_undefined_core_division_row_cannot_erase_the_defined_rows() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "partial-division.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8(u8) observe = fn(divisor) { core.div_trunc<u8>(12, divisor) };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("one typed root"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("ordinary division"); };
+    let entry = run.root_call.as_ref().expect("a real arbitrary argument");
+    let [Value::Integer(divisor)] = entry.activation.arguments.as_slice() else { panic!("u8 divisor"); };
+    let [pending] = run.pending.as_slice() else { panic!("only the unresolved zero divisor"); };
+    assert_eq!(pending.path.integers().bounds(divisor).low, Some(0.into()));
+    assert_eq!(pending.path.integers().bounds(divisor).high, Some(0.into()));
+    assert!(run.contract_failures.is_empty() && run.terminal_paths.is_empty());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row|
+        row.path.integers().bounds(divisor).low == Some(1.into())
+        && matches!(&row.outputs[..], [Value::ReciprocalQuotient(_)])));
+}
+
+#[test]
 fn a_fixed_dividend_retains_exact_order_and_equality_cuts_of_the_varying_divisor() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "reciprocal.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
@@ -6934,7 +6962,7 @@ fn a_truncated_multiple_keeps_the_last_sparse_lane_and_its_neighbours() {
     let parsed = parse_source(source.clone(), r#"%%start
         u64(u64) factory = fn(index) { index };
         bool(u64,u64) observe = fn(numerator,width) {
-            if (width >= 2 && numerator >= width && numerator <= 500000000) {
+            if (width >= 2 && numerator >= width && numerator <= 1000000000000000) {
                 u64 quotient = core.div_trunc<u64>(numerator,width);
                 u64 count = core.mul_wrapping<u64>(quotient,width);
                 u64 last = core.sub_wrapping<u64>(count,1);
@@ -7058,7 +7086,14 @@ fn raw_byte_extent_and_tail_keep_their_common_truncated_multiple() {
     let mut execution = PreparedExecution::new(&prepared);
     let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
         else { panic!("actual backing"); };
-    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| {
+        let operation = match row.point {
+            SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) =>
+                Some(execution.invocation(&row.root, ordinal)),
+            _ => None,
+        };
+        (row.point, operation)
+    }).collect::<Vec<_>>());
     assert!(run.returns.len() >= 2);
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
         if row.path.fact(value) == ConditionFact::AlwaysTrue)));

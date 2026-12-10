@@ -3936,10 +3936,15 @@ impl PreparedExecution<'_> {
                                 } else {
                                     mechanical_core(operation, &ty, &inputs, &state.path, &args, &state.memory)
                                 };
-                                let Some(outcomes) = outcomes else {
+                                let Some((outcomes, unresolved)) = outcomes.map(|rows| (rows, Vec::new()))
+                                    .or_else(|| partition_defined_division(operation, &ty, &inputs, &state.path, &args, &state.memory))
+                                else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
+                                for path in unresolved {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(), point, path });
+                                }
                                 let node = Node::Expression(ordinal);
                                 for (path, value) in outcomes {
                                     let mut next = state.clone();
@@ -5979,6 +5984,42 @@ fn mechanical_core(
     };
     let partition = operator.transfer(path, arguments)?;
     partition.arithmetic_violation.is_empty().then_some(partition.values)
+}
+
+/// Preserve defined subpartitions of one reached mechanical division
+/// rather than losing them with an undefined part of its input domain.
+/// A zero/overflow row has no fabricated result, ordinary termination,
+/// or authored diagnostic; it remains unresolved at the same point.
+fn partition_defined_division(
+    operation: CoreOperationId, ty: &SemanticType, inputs: &[SemanticType], path: &PathCondition,
+    args: &[Value], memory: &Memory<Value>,
+) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
+    if !matches!(operation, CoreOperationId::DivTrunc | CoreOperationId::Rem) { return None; }
+    let (SemanticType::Primitive(primitive), [left, right]) = (ty, args) else { return None; };
+    let integer = IntegerType::from_primitive(*primitive)?;
+    let term = |value: num_bigint::BigInt| Value::Integer(Term::constant(value));
+    let equals = |left: &Value, right: &Value| super::pure::integer_comparison(path, left, right, Relation::Eq);
+    let zero = equals(right, &term(num_bigint::BigInt::ZERO))?;
+    let overflow = if integer.low() < &num_bigint::BigInt::ZERO {
+        let minus_one = equals(right, &term((-1_i8).into()))?;
+        if path.fact(&minus_one) == ConditionFact::AlwaysFalse { Condition::Constant(false) }
+        else {
+            let minimum = equals(left, &term(integer.low().clone()))?;
+            Condition::And(Box::new(minus_one), Box::new(minimum))
+        }
+    } else { Condition::Constant(false) };
+    let undefined = Condition::Or(Box::new(zero), Box::new(overflow));
+    let mut unresolved = path.refine(&undefined, true);
+    if unresolved.is_empty() { return None; }
+    let mut outcomes = Vec::new();
+    for permitted in path.refine(&undefined, false) {
+        if let Some(returns) = mechanical_core(operation, ty, inputs, &permitted, args, memory) {
+            outcomes.extend(returns);
+        } else {
+            unresolved.push(permitted);
+        }
+    }
+    Some((outcomes, unresolved))
 }
 
 /// These mechanical operators may return several exact arriving states.
