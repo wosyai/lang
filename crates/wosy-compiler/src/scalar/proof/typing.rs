@@ -143,7 +143,8 @@ impl ProofTypedNode {
     pub(in crate::scalar) fn witness_binders(&self) -> Option<Vec<(ByteSpan, &ScalarType)>> {
         fn collect<'a>(node: &'a ProofTypedNode, binders: &mut Vec<(ByteSpan, &'a ScalarType)>) -> bool {
             match &node.form {
-                ProofTypedForm::Logical(ProofLogicalBinding::Existential { binder, ty, .. }) => {
+                ProofTypedForm::Logical(ProofLogicalBinding::Existential { binder, ty, .. })
+                | ProofTypedForm::FilledExistential { binder, ty, .. } => {
                     binders.push((*binder, ty));
                     true
                 }
@@ -1017,8 +1018,10 @@ impl Checker<'_> {
     fn steps(
         &mut self, body: &[ProofSyntaxStep], scope: &Scope, entry: &Scope, witness_goal: Option<&ProofTypedNode>,
     ) -> Vec<PreparedProofStep> {
+        let mut rewritten_goal = None;
         let mut normalized = Vec::new();
         for step in body {
+            let witness_goal = rewritten_goal.as_ref().or(witness_goal);
             let rule = match &step.operation {
                 ProofSyntaxOperation::Show(proposition) => {
                     self.expression(proposition, scope, entry, Some(&ScalarType::Bool));
@@ -1048,7 +1051,21 @@ impl Checker<'_> {
                     let mut local = scope.clone();
                     local.insert("_".into(), hole_type, PreparedProofInput::RewriteHole);
                     self.expression(context, &local, entry, Some(&ScalarType::Bool));
-                    PreparedProofRule::Rewrite { equality: equation, context: self.last_term() }
+                    let context = self.last_term();
+                    // Structural selection only provides a possible type
+                    // context. The equality and its use are checked later.
+                    if let Some(goal) = witness_goal {
+                        if let (Some(equality_term), Some(context_term)) =
+                            (self.terms.get(equation), self.terms.get(context))
+                        {
+                            if let Ok((selected, _)) = super::rewrite::select_prepared_rewrite(
+                                goal, &equality_term.graph, &context_term.graph, &self.terms,
+                            ) {
+                                rewritten_goal = Some(selected);
+                            }
+                        }
+                    }
+                    PreparedProofRule::Rewrite { equality: equation, context }
                 }
                 ProofSyntaxOperation::If { condition, then_steps, else_steps } => {
                     self.expression(condition, scope, entry, Some(&ScalarType::Bool));

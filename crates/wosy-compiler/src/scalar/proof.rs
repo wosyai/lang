@@ -305,7 +305,10 @@ fn signature<'a>(
         None => {
             let ty = owner.items.iter().find_map(|item| match item {
                 ScalarItem::Function(func) if func.name == target.member => Some(&func.signature),
-                ScalarItem::Binding(binding) if binding.name == target.member => Some(&binding.declared_type),
+                ScalarItem::Binding(binding) => binding.receivers.iter()
+                    .find(|receiver| receiver.name == target.member).map(|receiver| &receiver.ty)
+                    .or_else(|| (binding.receivers.is_empty() && binding.name == target.member)
+                        .then_some(&binding.declared_type)),
                 _ => None,
             }).or_else(|| owner.inferred_storage.get(&target.member).map(|(_, ty)| ty))?;
             Some((&owner.source, None, ty))
