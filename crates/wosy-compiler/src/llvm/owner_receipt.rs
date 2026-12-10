@@ -925,15 +925,15 @@ impl<'p> ProjectedProducerDefinition<'p> {
             use crate::SemanticExecutionAddress as Scope;
             let (executed, retirement) = authorization.ordinary_event(self.prepared, self.scope, self.instance)
                 .ok_or("projected call lacks an exact execution and retirement edge")?;
-            let scope_conflict = authorization.scope_retirement(self.prepared, self.scope, self.instance)
-                .is_some_and(|endpoint| !scope_retirements.insert(((caller, authorization.caller_instance()), endpoint)));
+            let scope_conflict = !matches!(authorization, ProjectedCallUse::Relay(_))
+                && authorization.scope_retirement(self.prepared, self.scope, self.instance)
+                    .is_some_and(|endpoint| !scope_retirements.insert(((caller, authorization.caller_instance()), endpoint)));
             let key = (caller, authorization.caller_instance());
             let layout = placements.entry((key, executed)).or_insert_with(|| (retirement, BTreeSet::new()));
             let discard_conflict = matches!(authorization, ProjectedCallUse::Discard(_))
                 && !discards.insert((key, retirement));
             if scope_conflict || discard_conflict || layout.0 != retirement
                 || !layout.1.insert(authorization.owner_lane())
-                || (matches!(authorization, ProjectedCallUse::Relay(_)) && lanes.len() != 1)
             {
                 return Err("projected calls need distinct endpoints or an explicit joint cleanup order".into());
             }
@@ -1112,9 +1112,8 @@ impl<'p> ProjectedPartition<'p> {
             }
         }
         for (&body, cases) in &rows.callers {
-            let mut relays = cases.iter().filter_map(ProjectedCallerCase::relay_lanes);
-            if relays.next().is_some() && (rows.named.contains_key(&body) || relays.next().is_some()) {
-                return Err("multiple returned ownership groups require a composed destination ABI".into());
+            if rows.named.contains_key(&body) && compose_relay_layout(cases)?.is_some() {
+                return Err("local and forwarded results need a joint destination ABI".into());
             }
         }
         Ok(rows)
@@ -1206,6 +1205,7 @@ pub(super) struct ProjectedCaller<'ctx, 'p> {
     producer_instance: Option<&'p crate::SemanticInstanceId>,
     authorization: &'p ProjectedCallUse<'p>,
     discard_alongside_retained: Option<&'p crate::scalar::ProjectedDiscardEdge<'p>>,
+    forwarded_groups: Vec<&'p crate::scalar::ProjectedRelaySite<'p>>,
     install: crate::SemanticFlowPoint,
     parked: Option<InstalledProjectedCall<'ctx>>,
 }
@@ -1240,8 +1240,35 @@ impl<'p> ProjectedCallerCase<'p> {
         } else { crate::llvm::project_function_name(source, &template.function.name) };
         Ok(ProjectedCaller { executed, install, prepared: definition.prepared, producer: definition.scope,
             producer_instance: definition.instance, authorization, endpoint: ProjectedCallEndpoint::Named(symbol),
-            lanes: &definition.lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None })
+            lanes: &definition.lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new() })
     }
+}
+
+/// Private receipts can forward together without evaluating authored
+/// callbacks between groups. Combine only groups of the same execution
+/// and exact return edge; any conflicting destination is still open.
+#[cfg(test)]
+pub(super) fn compose_relay_layout(
+    cases: &[ProjectedCallerCase<'_>],
+) -> Result<Option<Vec<(usize, crate::scalar::OwnerResultSlot)>>, String> {
+    let mut boundary = None;
+    let mut outputs = BTreeMap::new();
+    for case in cases {
+        let Some(lanes) = case.relay_lanes() else { continue; };
+        let producer = case.definition;
+        let (execution, exit) = case.use_site.ordinary_event(producer.prepared, producer.scope, producer.instance)
+            .ok_or("no prepared return for the forwarded backing")?;
+        let anchor = (producer.scope, producer.instance, execution, exit, case.use_site.caller_instance());
+        if boundary.replace(anchor).is_some_and(|previous| previous != anchor) {
+            return Err("forwarded groups must name the same prepared execution and return edge".into());
+        }
+        for (position, shape) in lanes {
+            if outputs.insert(position, shape).is_some() {
+                return Err("forwarded ownership groups overlap at an output".into());
+            }
+        }
+    }
+    Ok(boundary.map(|_| outputs.into_iter().collect()))
 }
 
 #[cfg(test)]
@@ -1339,7 +1366,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             .ok_or("projected descriptor call lacks an exact matching use")?;
         Ok(Self { executed, install, prepared, producer, producer_instance: None,
             authorization, endpoint: ProjectedCallEndpoint::Descriptor,
-            lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None })
+            lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new() })
     }
 
     fn combine_install(&mut self, other: Self) -> Result<(), String> {
@@ -1353,6 +1380,17 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             || self.discard_alongside_retained.is_some()
         {
             return Err("multiple ownership groups do not name one exact invocation and installation".into());
+        }
+        if let (ProjectedCallUse::Relay(first), ProjectedCallUse::Relay(next)) = (self.authorization, other.authorization) {
+            let destinations: BTreeSet<_> = std::iter::once(first).chain(self.forwarded_groups.iter().copied())
+                .flat_map(|row| row.output_layout().into_iter().map(|(output, _)| output)).collect();
+            if self.forwarded_groups.iter().any(|row| row.owner_lane() == next.owner_lane())
+                || next.output_layout().into_iter().any(|(output, _)| destinations.contains(&output))
+            {
+                return Err("forwarded ownership group has a duplicate backing or destination".into());
+            }
+            self.forwarded_groups.push(next);
+            return Ok(());
         }
         let (retain, discard) = match (self.authorization, other.authorization) {
             (retain @ ProjectedCallUse::Retain(_), ProjectedCallUse::Discard(discard))
@@ -1387,6 +1425,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
 
     pub(super) fn relays_output(&self, output: usize) -> bool {
         matches!(self.authorization, ProjectedCallUse::Relay(relay) if relay.publishes(output))
+            || self.forwarded_groups.iter().any(|row| row.publishes(output))
     }
 
     pub(super) fn relays(&self) -> bool { matches!(self.authorization, ProjectedCallUse::Relay(_)) }
@@ -1477,8 +1516,10 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             }
             ProjectedCallUse::Relay(relay) => {
                 if leave != self.install { return Ok(()); }
-                relay_projected_call_at_return(context, state, &mut self.staged, self.prepared,
-                    relay.caller(), self.authorization.caller_instance(), self.executed, nodes, block, relay)?;
+                for group in std::iter::once(relay).chain(self.forwarded_groups.iter().copied()) {
+                    relay_projected_call_at_return(context, state, &mut self.staged, self.prepared,
+                        group.caller(), self.authorization.caller_instance(), self.executed, nodes, block, group)?;
+                }
                 if !self.staged.is_empty() {
                     return Err("forwarded projected call has unmatched ownership transport".into());
                 }

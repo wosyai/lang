@@ -1641,9 +1641,7 @@ fn emit_project_llvm_inner<'a>(
                 let ty = if let Some(selected) = projected.named((module_ordinal, item_ordinal)) {
                     authored_function_type_with_owner_slots(&context, &function.signature,
                         target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1))?
-                } else if let Some(lanes) = projected.callers((module_ordinal, item_ordinal)).iter()
-                    .find_map(owner_receipt::ProjectedCallerCase::relay_lanes)
-                {
+                } else if let Some(lanes) = owner_receipt::compose_relay_layout(projected.callers((module_ordinal, item_ordinal)))? {
                     authored_function_type_with_owner_slots(&context, &function.signature,
                         target_layout, &layouts, None, lanes.into_iter().map(|lane| lane.1))?
                 } else { ordinary()? };
@@ -4052,7 +4050,7 @@ fn emit_project_function<'ctx, 'module>(
     #[cfg(test)]
     let (projected_definition, projected_cases) = projected;
     #[cfg(test)]
-    let relay_lanes = projected_cases.iter().find_map(owner_receipt::ProjectedCallerCase::relay_lanes);
+    let relay_lanes = owner_receipt::compose_relay_layout(&projected_cases)?;
     let emitted_signature = if let (Some(_), Some(substitutions)) = (lexical_frame, generic_substitutions) {
         Cow::Owned(crate::scalar::substitute_type(function.signature, substitutions))
     } else {

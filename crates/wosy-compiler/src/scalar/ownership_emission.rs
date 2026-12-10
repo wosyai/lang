@@ -382,6 +382,14 @@ impl<'p> ProjectedRepeatedCallFixture<'p> {
         }).collect()
     }
 
+    pub(crate) fn relayed(&self) -> Result<Vec<ProjectedRelaySite<'_>>, String> {
+        self.inventory.invocations.iter().map(|((context, _, _), event)| {
+            let Ok(ProjectedInvocationUse::Relay(call)) = event else { return Err("expected a forwarded result".into()); };
+            if context != &self.caller { return Err("relay is not in the selected prepared caller".into()); }
+            Ok(call.relay_site())
+        }).collect()
+    }
+
     pub(crate) fn retained(&self) -> Result<Vec<ProjectedRetainedReceivers<'_>>, String> {
         self.inventory.invocations.iter().map(|((context, _, _), event)| {
             let Ok(ProjectedInvocationUse::Retain(call)) = event else { return Err("expected a retained result".into()); };

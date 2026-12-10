@@ -568,6 +568,47 @@ u8() inspect = fn {
 }
 
 #[test]
+fn prepared_projected_two_independent_groups_relay_without_premature_release() {
+    let text = r#"%%start
+struct SmallPacket { u8 first; u32 payload; }
+struct LargePacket { u16 first; u64 payload; }
+(*u32, *u64)() make = fn {
+    SmallPacket small = { .first = 3; .payload = 7; };
+    LargePacket large = { .first = 9; .payload = 12; };
+    &small.payload, &large.payload
+};
+(*u32, *u64)() relay = fn { make() };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let make = definition("make");
+        let relay = definition("relay");
+        let fixture = crate::scalar::ProjectedRepeatedCallFixture::derive(&prepared, make, relay).unwrap();
+        let layout = fixture.layout().unwrap();
+        use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
+        let plan = ProjectedProducerDefinition {
+            prepared: &prepared, definition: make, scope: fixture.scope(), instance: None,
+            lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
+            ordinary_callers: fixture.relayed().unwrap().into_iter().map(|route|
+                (ProjectedCallerDefinition::Callable(relay.0, relay.1), ProjectedCallUse::Relay(route))).collect(),
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan)
+            .unwrap_or_else(|why| panic!("{target:?}: {why}"));
+        let symbol = project_function_name(&prepared.project().modules[0].source, "relay");
+        let producer = ir.split("\ndefine ").find(|part| part.lines().next()
+            .is_some_and(|header| header.contains(&format!("@{symbol}(")))).expect("find relay");
+        let body = producer.split("\n}").next().unwrap();
+        assert_eq!(body.lines().filter(|line| line.contains("forwarded_original_backing") && line.contains(" = load ")).count(), 2,
+            "{target:?}: {body}");
+        assert!(!body.contains("returned_backing_drop") && !body.contains("call void @__wosy"),
+            "forwarding owner metadata must not destroy either backing: {target:?}: {body}");
+    }
+}
+
+#[test]
 fn prepared_projected_one_producer_preserves_two_disjoint_storage_groups() {
     let text = r#"%%start
 struct SmallPacket { u8 first; u32 payload; }
