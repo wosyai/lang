@@ -7185,7 +7185,7 @@ fn a_strict_counted_prefix_does_not_need_an_unrelated_wrapping_payload_rank() {
         fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
             -> Option<Vec<RegionInputOutcome>> { None }
         fn permits_exact_cycle_summary(&self, templates: &[wosy_compiler::SemanticTemplateId]) -> bool {
-            templates.iter().all(|template| template.function.name == "reaches")
+            templates.iter().all(|template| matches!(template.function.name.as_str(), "reaches" | "late_rank"))
         }
     }
     let source = SourceIdentity::new("project".into(), "fixture".into(), "recursive-sufficient-prefix.w".into(), "r1".into());
@@ -7197,22 +7197,28 @@ fn a_strict_counted_prefix_does_not_need_an_unrelated_wrapping_payload_rank() {
                 reaches(core.sub_wrapping<u64>(depth, 1), changed, right)
             }
         };
+        bool(u8, u64) late_rank = fn(unrelated, depth) {
+            if (depth == 0) { true }
+            else { late_rank(core.add_wrapping<u8>(unrelated, 1), core.sub_wrapping<u64>(depth, 1)) }
+        };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
-        module: (&source).into(), name: "reaches".into(),
-    }).result else { panic!("typed recurring arithmetic"); };
     let mut evaluator = PreparedExecution::new(&prepared);
-    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable_with_inputs(
-        body.template_id().unwrap(), &mut AllowReach) else { panic!("actual recurrence"); };
-    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
-    assert!(run.returns.iter().any(|row| row.trace.steps().iter().any(|step| matches!(step, TraceStep::ExactInduction { .. }))));
-    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
-        if row.path.fact(value) == ConditionFact::AlwaysTrue)));
+    for name in ["reaches", "late_rank"] {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed recurring arithmetic {name}"); };
+        let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable_with_inputs(
+            body.template_id().unwrap(), &mut AllowReach) else { panic!("actual recurrence"); };
+        assert!(run.pending.is_empty(), "{name}: {:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(run.returns.iter().any(|row| row.trace.steps().iter().any(|step| matches!(step, TraceStep::ExactInduction { .. }))));
+        assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
+            if row.path.fact(value) == ConditionFact::AlwaysTrue)));
+    }
 }
 
 #[test]

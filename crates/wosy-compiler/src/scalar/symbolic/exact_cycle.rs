@@ -131,9 +131,19 @@ pub(super) fn prove_exact_cycle(
         || base.pending.len() != base.deferred_cycles.len()
     { return None; }
     let root_entry = base.root_call.as_ref()?;
-    if !base.deferred_cycles.iter().all(|cycle| descends(template, parameters, &root_entry.activation, cycle)) {
-        return None;
-    }
+    // One ranking must work for every edge, including those only exposed
+    // in the subsequent inductive replay. Picking an unrelated decreasing
+    // slot independently for each edge would not be well founded.
+    let rankings = std::iter::once(Ranking::DeclaredLexicographic).chain(parameters.iter().enumerate()
+        .filter_map(|(position, ty)| match ty {
+            SemanticType::Primitive(primitive) if IntegerType::from_primitive(*primitive).is_some() =>
+                Some(Ranking::IntegerAt(position)),
+            _ => None,
+        }))
+        .filter(|ranking| base.deferred_cycles.iter().all(|cycle|
+            descends(template, parameters, &root_entry.activation, cycle, *ranking)))
+        .collect::<Vec<_>>();
+    if rankings.is_empty() { return None; }
     let first = base.returns.first()?;
     let base_inputs = &root_entry.activation.arguments;
     if first.outputs.len() != outputs.len() { return None; }
@@ -184,26 +194,32 @@ pub(super) fn prove_exact_cycle(
     // base rows and ABI. No value-domain enumeration and no attempt cap.
     // All output lanes belong to one hypothesis: later branch behavior
     // is allowed to depend on more than one recursive return lane.
-    let mut selection = vec![0; candidates.len()];
-    let (formulas, induction) = loop {
-        let formulas = candidates.iter().zip(&selection).map(|(row, index)| row[*index].clone()).collect::<Vec<_>>();
-        let (path, inputs) = arbitrary_scalars(parameters, &PathCondition::default(), ids)?;
-        if let SemanticLookup::Found(induction) = evaluator.evaluate_with_purpose(
-            EvalPurpose::ProofConditioned, &root, path, ready_inputs(&inputs), ids, Memory::default(),
-            PlaceObservations::default(), &mut Step { template, parameters, formulas: &formulas },
-        ) {
-            if induction.pending.is_empty() && induction.terminal_paths.is_empty()
-                && induction.contract_failures.is_empty() && induction.narrow_discards.is_empty()
-                && !induction.conditional_returns.is_empty() && !induction.returns.is_empty()
-                && induction.returns.iter().all(|row| matches_outputs(&formulas, &inputs, row))
-            {
-                break (formulas, induction);
+    let mut solved = None;
+    'ranking: for ranking in rankings {
+        let mut selection = vec![0; candidates.len()];
+        loop {
+            let formulas = candidates.iter().zip(&selection).map(|(row, index)| row[*index].clone()).collect::<Vec<_>>();
+            let (path, inputs) = arbitrary_scalars(parameters, &PathCondition::default(), ids)?;
+            if let SemanticLookup::Found(induction) = evaluator.evaluate_with_purpose(
+                EvalPurpose::ProofConditioned, &root, path, ready_inputs(&inputs), ids, Memory::default(),
+                PlaceObservations::default(), &mut Step { template, parameters, formulas: &formulas, ranking },
+            ) {
+                if induction.pending.is_empty() && induction.terminal_paths.is_empty()
+                    && induction.contract_failures.is_empty() && induction.narrow_discards.is_empty()
+                    && !induction.conditional_returns.is_empty() && !induction.returns.is_empty()
+                    && induction.returns.iter().all(|row| matches_outputs(&formulas, &inputs, row))
+                {
+                    solved = Some((formulas, induction));
+                    break 'ranking;
+                }
             }
+            let Some(next) = selection.iter().zip(&candidates).rposition(|(index, row)| index + 1 < row.len())
+                else { continue 'ranking; };
+            selection[next] += 1;
+            selection[next + 1..].fill(0);
         }
-        let next = selection.iter().zip(&candidates).rposition(|(index, row)| index + 1 < row.len())?;
-        selection[next] += 1;
-        selection[next + 1..].fill(0);
-    };
+    }
+    let (formulas, induction) = solved?;
     // Every concrete helper that contributed to the judgment matters to
     // the proof observer when compressing additional recursive activations.
     let mut templates = BTreeSet::from([template.clone()]);
@@ -270,10 +286,17 @@ fn repeated_corridor_rank(base: &ExecutionPartition, induction: &ExecutionPartit
     })
 }
 
+#[derive(Clone, Copy)]
+enum Ranking {
+    DeclaredLexicographic,
+    IntegerAt(usize),
+}
+
 struct Step<'a> {
     template: &'a SemanticTemplateId,
     parameters: &'a [SemanticType],
     formulas: &'a [ReturnFormula],
+    ranking: Ranking,
 }
 
 impl RegionInputs for Step<'_> {
@@ -285,7 +308,7 @@ impl RegionInputs for Step<'_> {
         cycle: &DeferredCycle, seed: &ReturningState<Value>, _: &mut EvaluationIds,
     ) -> Option<Vec<ReturnFacts>> {
         let parent = &execution.root_call.as_ref()?.activation;
-        if !descends(self.template, self.parameters, parent, cycle) || self.formulas.len() != seed.outputs.len() {
+        if !descends(self.template, self.parameters, parent, cycle, self.ranking) || self.formulas.len() != seed.outputs.len() {
             return None;
         }
         let mut states = vec![seed.path.clone()];
@@ -306,7 +329,7 @@ impl RegionInputs for Step<'_> {
 
 fn descends(
     template: &SemanticTemplateId, parameters: &[SemanticType],
-    parent: &super::CallActivation<Value, ()>, child: &DeferredCycle,
+    parent: &super::CallActivation<Value, ()>, child: &DeferredCycle, ranking: Ranking,
 ) -> bool {
     if child.activation.target.nominal().map(|instance| &instance.template) != Some(template) || child.previous.as_ref() != Some(parent.id())
         || parent.arguments.len() != parameters.len() || child.activation.arguments.len() != parameters.len()
@@ -316,8 +339,9 @@ fn descends(
     // next coordinate. A proved prefix does not require establishing an
     // unrelated truncated, multiplied or otherwise changing payload.
     let mut equal_prefix = vec![child.activation.entry_path.clone()];
-    for ((ty, before), after) in parameters.iter().zip(&parent.arguments).zip(&child.activation.arguments) {
+    for (position, ((ty, before), after)) in parameters.iter().zip(&parent.arguments).zip(&child.activation.arguments).enumerate() {
         if equal_prefix.is_empty() { return true; }
+        if matches!(ranking, Ranking::IntegerAt(slot) if slot != position) { continue; }
         let SemanticType::Primitive(primitive) = ty else { return false; };
         if let Some(machine) = IntegerType::from_primitive(*primitive) {
             let mut residual = Vec::new();
