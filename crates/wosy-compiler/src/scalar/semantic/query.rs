@@ -46,6 +46,7 @@ pub enum SemanticQuery {
     PackageCallableBindings { project: String, package: String },
     GeneratorMaterialization { root: SemanticExecutionAddress, ordinal: usize },
     EffectiveCheckedAccessPolicy,
+    CheckedAccessSite { root: SemanticExecutionAddress, occurrence: usize, type_arguments: Vec<SemanticType> },
 }
 
 impl SemanticQuery {
@@ -59,7 +60,7 @@ impl SemanticQuery {
             | Q::Operands { root, .. } | Q::Flow(root) | Q::Capture { root, .. }
             | Q::LocalClosureBinding { root, .. } | Q::AssignmentGroup { root, .. } | Q::ExpressionAssignment { root, .. }
             | Q::BindingInstall { root, .. } | Q::PublishedOutputs { root, .. } | Q::AnalysisContainer { root, .. }
-            | Q::GeneratorMaterialization { root, .. } => root,
+            | Q::GeneratorMaterialization { root, .. } | Q::CheckedAccessSite { root, .. } => root,
             Q::OrdinaryBody(body) | Q::CallableTemplates(body) => return Some(&body.module),
             Q::ModuleMember { module, .. } | Q::ModuleInitialization(module) | Q::InitializationSteps(module)
             | Q::NamespaceTarget { module, .. } | Q::TargetLayout(module) | Q::TypeLayout { module, .. }
@@ -150,6 +151,32 @@ pub enum SemanticFact {
     AnalysisContainer(AnalysisContainer),
     GeneratorMaterialization { block: usize, item: usize },
     EffectiveCheckedAccessPolicy(SemanticCheckedAccessPolicy),
+    CheckedAccessSite(SemanticCheckedAccessSite),
+}
+
+/// A guard demanded by this exact prepared place, independent of its
+/// current dynamic arrival and of any Build or Check verdict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SemanticCheckedAccessSite {
+    NonNull { pointer: SemanticNode },
+    RuntimeExtent { base: SemanticNode, index: SemanticNode },
+}
+
+impl SemanticCheckedAccessSite {
+    pub fn continuation(self, occurrence: usize) -> SemanticFlowPoint {
+        let place = SemanticNode::Place(occurrence);
+        match self {
+            Self::NonNull { .. } => SemanticFlowPoint::Execute(place),
+            Self::RuntimeExtent { .. } => SemanticFlowPoint::Leave(place),
+        }
+    }
+
+    pub fn target(self, policy: SemanticCheckedAccessPolicy) -> SemanticInstanceId {
+        match self {
+            Self::NonNull { .. } => policy.non_null,
+            Self::RuntimeExtent { .. } => policy.in_extent,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -626,6 +653,54 @@ impl<'a> Execution<'a> {
         }
     }
 
+    fn checked_access_site(
+        &self, ordinal: usize, arguments: &[SemanticType],
+    ) -> SemanticLookup<SemanticCheckedAccessSite> {
+        use SemanticCheckedAccessSite as Access;
+        use SemanticOperation as Op;
+        let (_, occurrences) = self.structure();
+        let Some(row) = occurrences.get(ordinal).filter(|row|
+            row.role == reference::OccurrenceRole::Place) else { return SemanticLookup::Absent; };
+        if !matches!(row.operation, Op::IndexedPlace | Op::IndirectPlace { explicit_raw: false }) {
+            return SemanticLookup::Absent;
+        }
+        let Some(operands) = self.operands(SemanticNode::Place(ordinal)) else { return SemanticLookup::Unavailable; };
+        let source = |role| operands.iter().find(|operand| operand.role == role).map(|operand| operand.child);
+        let number = |node| match node {
+            SemanticNode::Expression(ordinal) | SemanticNode::Place(ordinal) => Some(ordinal),
+            _ => None,
+        };
+        let ty = |node| self.ty(number(node)?).and_then(|ty| ty.substitute_arguments(arguments));
+        match row.operation {
+            Op::IndexedPlace => {
+                let (Some(base), Some(index)) = (source(SemanticOperandRole::PlaceBase), source(SemanticOperandRole::PlaceIndex))
+                    else { return SemanticLookup::Unavailable; };
+                match ty(base) {
+                    Some(SemanticType::RuntimeArray { .. }) => {
+                        if ty(index) != Some(SemanticType::Primitive(SemanticPrimitive::U64)) { return SemanticLookup::Unavailable; }
+                        SemanticLookup::Found(Access::RuntimeExtent { base, index })
+                    }
+                    Some(_) => SemanticLookup::Absent,
+                    None => SemanticLookup::Unavailable,
+                }
+            }
+            Op::IndirectPlace { explicit_raw: false } => {
+                let Some(pointer @ SemanticNode::Expression(ordinal)) = source(SemanticOperandRole::DereferencePointer)
+                    else { return SemanticLookup::Unavailable; };
+                let Some(producer) = occurrences.get(ordinal) else { return SemanticLookup::Unavailable; };
+                if !matches!(producer.operation, Op::ReadName | Op::InvokeName | Op::InvokePlace) {
+                    return SemanticLookup::Absent;
+                }
+                match ty(pointer) {
+                    Some(SemanticType::CheckedReference { .. }) => SemanticLookup::Found(Access::NonNull { pointer }),
+                    Some(_) => SemanticLookup::Absent,
+                    None => SemanticLookup::Unavailable,
+                }
+            }
+            _ => SemanticLookup::Absent,
+        }
+    }
+
     fn operands(&self, parent: SemanticNode) -> Option<Vec<SemanticOperand>> {
         let (structure, occurrences) = self.structure();
         let correct = match parent {
@@ -801,6 +876,8 @@ fn compare_query(
     let prepared = prepared.checked_access_policy().and_then(|policy|
         query.exact_module().and_then(|module| policy.companion_for(module))).unwrap_or(prepared);
     match query {
+        SemanticQuery::CheckedAccessSite { root, occurrence, type_arguments } => execution(prepared, root)
+            .bind(|body| body.checked_access_site(*occurrence, type_arguments).map(SemanticFact::CheckedAccessSite)),
         SemanticQuery::EffectiveCheckedAccessPolicy =>
             prepared.checked_access_policy().map_or(SemanticLookup::Absent, |policy|
                 SemanticLookup::Found(SemanticFact::EffectiveCheckedAccessPolicy(policy.selected().clone()))),

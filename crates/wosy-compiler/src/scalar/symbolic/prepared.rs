@@ -116,6 +116,16 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
+    pub(super) fn checked_access_site(&mut self, root: &SemanticExecutionAddress, occurrence: usize,
+        type_arguments: &[SemanticType]) -> SemanticLookup<super::super::SemanticCheckedAccessSite>
+    {
+        only(self.reads.read(SemanticQuery::CheckedAccessSite {
+            root: root.clone(), occurrence, type_arguments: type_arguments.to_vec(),
+        }), |fact| match fact {
+            SemanticFact::CheckedAccessSite(site) => Some(site), _ => None,
+        })
+    }
+
     pub(super) fn effective_checked_access_policy(&mut self)
         -> SemanticLookup<super::super::SemanticCheckedAccessPolicy>
     {
