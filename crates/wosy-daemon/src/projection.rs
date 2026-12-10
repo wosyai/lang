@@ -61,3 +61,45 @@ impl ProjectionPublication {
         store.publish_with_lease(&self.snapshot, self.nodes, Some(grant)).await
     }
 }
+
+/// Comptime results are active independent immutable inputs, with their own
+/// retention. The job's key never contains the edit event, annotation plane,
+/// other projection's verdict, or an unverified command string.
+pub struct ReadyProjection {
+    pub inputs: SnapshotId,
+    pub job: Option<crate::graph::JobId>,
+    pub projection: wosy_protocol::Projection,
+}
+
+pub async fn admit_projection(
+    store: &GraphStore,
+    mut snapshot: Snapshot,
+    grant: LeaseGrant,
+    projection: wosy_protocol::Projection,
+    producer_version: Option<[u8; 32]>,
+    comptime: NodeId,
+    nodes: Vec<Node>,
+) -> Result<ReadyProjection, Error> {
+    use crate::graph::{JobPhase, JobPriority, JobRequest};
+    use wosy_protocol::Projection;
+    let job = match (projection, producer_version) {
+        (Projection::Parse, None) => None,
+        (Projection::Check, Some(producer)) => Some((JobPhase::Check, producer)),
+        (Projection::Build, Some(producer)) => Some((JobPhase::Build, producer)),
+        _ => return Err(Error::Invalid("projection registration does not match the requested command")),
+    };
+    let prepare = snapshot.roots.get(&RootKind::Preparation).copied()
+        .ok_or(Error::Invalid("projection cannot be admitted without canonical Prepare"))?;
+    if snapshot.roots.insert(RootKind::Comptime, comptime) != Some(comptime) {
+        snapshot.roots.remove(&RootKind::Build);
+        snapshot.roots.remove(&RootKind::Check);
+    }
+    let inputs = store.publish_with_lease(&snapshot, nodes, Some(grant)).await?;
+    let job = if let Some((phase, producer)) = job {
+        let request = JobRequest { phase, producer, inputs: vec![prepare, comptime] };
+        Some(store.enqueue(inputs, request, JobPriority::Requested).await?)
+    } else {
+        None
+    };
+    Ok(ReadyProjection { inputs, job, projection })
+}

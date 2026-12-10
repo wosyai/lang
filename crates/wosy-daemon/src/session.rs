@@ -3,7 +3,8 @@
 //! compiler verdicts, current operands, or resolved project inputs.
 use crate::{
     comptime::{accept_results, ExpectedInvocation},
-    graph::{Error, GraphStore, LeaseGrant, Node, NodeId, Retainer, RootKind, SnapshotId},
+    graph::{Error, GraphStore, JobStatus, LeaseGrant, Retainer, RootKind, SnapshotId},
+    projection::{admit_projection, ReadyProjection},
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedInputs},
 };
 use std::collections::BTreeSet;
@@ -28,14 +29,16 @@ pub trait CompilerProducers {
 
     fn select_comptime(&mut self, prepared: &PreparedRevision) -> Result<SelectedComptime, Error>;
 
+    /// The selected engine supplies its real build/proof schema version.
+    /// Parse has no derived compiler projection job.
+    fn projection_version(&self, projection: Projection) -> Option<[u8; 32]>;
+
     fn derive(
         &mut self,
         store: &GraphStore,
         grant: LeaseGrant,
         prepared: PreparedRevision,
-        comptime_root: NodeId,
-        unpublished_comptime: Vec<Node>,
-        projection: Projection,
+        ready: &ReadyProjection,
     ) -> impl std::future::Future<Output = Result<ProjectionResult, Error>>;
 }
 
@@ -88,13 +91,12 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
         scope: PreparationScope,
         request: Request,
     ) -> Result<Response, Error> {
-        if [scope.source, scope.prepared, scope.result].iter().any(|grant|
+        let grants = [scope.source, scope.prepared, scope.derive_inputs, scope.result];
+        let distinct: BTreeSet<_> = grants.iter().map(|grant| grant.lease.0).collect();
+        if distinct.len() != grants.len() || grants.iter().any(|grant|
             grant.principal != self.principal || grant.expires_unix_millis <= scope.now_unix_millis)
-            || scope.source.lease == scope.prepared.lease
-            || scope.prepared.lease == scope.result.lease
-            || scope.result.lease == scope.source.lease
         {
-            return Err(Error::Invalid("session requires three distinct active leases of the authenticated workspace"));
+            return Err(Error::Invalid("session requires distinct active leases of the authenticated workspace"));
         }
         match request {
             Request::Prepare { base, revision, lowered } => {
@@ -138,8 +140,12 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                 let (root, mut nodes) = accept_results(preparation, pending.invocations, comptime)?;
                 let root_id = root.id()?;
                 nodes.push(root);
+                let ready = admit_projection(
+                    self.store, prepared_snapshot.clone(), scope.derive_inputs, projection,
+                    self.producers.projection_version(projection), root_id, nodes,
+                ).await?;
                 let result = self.producers.derive(
-                    self.store, scope.result, pending.prepared, root_id, nodes, projection,
+                    self.store, scope.result, pending.prepared, &ready,
                 ).await?;
                 let Some((_, authorized)) = self.store.read_authorized(
                     result.root.wire(), self.principal, scope.now_unix_millis,
@@ -163,6 +169,13 @@ impl<'graph, P: CompilerProducers> Session<'graph, P> {
                 };
                 if !matches_projection {
                     return Err(Error::Invalid("producer did not publish the requested projection"));
+                }
+                if let Some(job) = ready.job {
+                    let role = if projection == Projection::Build { RootKind::Build } else { RootKind::Check };
+                    let status = self.store.job_status(job)?;
+                    if !matches!(status, Some(JobStatus::Complete(result)) if selected.roots.get(&role) == Some(&result)) {
+                        return Err(Error::Invalid("producer did not complete the selected graph job"));
+                    }
                 }
                 Ok(Response::Published {
                     snapshot: result.root.wire(),

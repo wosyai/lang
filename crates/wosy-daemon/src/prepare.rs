@@ -230,6 +230,7 @@ pub struct PreparationRequest {
 pub struct PreparationScope {
     pub source: crate::graph::LeaseGrant,
     pub prepared: crate::graph::LeaseGrant,
+    pub derive_inputs: crate::graph::LeaseGrant,
     pub result: crate::graph::LeaseGrant,
     pub now_unix_millis: u64,
     pub schema: crate::source_revision::ProducerSchema,
@@ -347,9 +348,10 @@ mod tests {
         let schema = ProducerSchema { grammar: Identity([5; 32]), lowering: Identity([6; 32]) };
         let principal = Retainer::from_authenticated([3; 32]);
         let scope = |event: u8| PreparationScope {
-            source: LeaseGrant { principal, lease: LeaseId([event * 3; 32]), expires_unix_millis: 1000 },
-            prepared: LeaseGrant { principal, lease: LeaseId([event * 3 + 1; 32]), expires_unix_millis: 1000 },
-            result: LeaseGrant { principal, lease: LeaseId([event * 3 + 2; 32]), expires_unix_millis: 1000 },
+            source: LeaseGrant { principal, lease: LeaseId([event * 4; 32]), expires_unix_millis: 1000 },
+            prepared: LeaseGrant { principal, lease: LeaseId([event * 4 + 1; 32]), expires_unix_millis: 1000 },
+            derive_inputs: LeaseGrant { principal, lease: LeaseId([event * 4 + 2; 32]), expires_unix_millis: 1000 },
+            result: LeaseGrant { principal, lease: LeaseId([event * 4 + 3; 32]), expires_unix_millis: 1000 },
             now_unix_millis: 500,
             schema,
         };
