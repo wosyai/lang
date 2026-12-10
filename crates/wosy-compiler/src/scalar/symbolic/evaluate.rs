@@ -4268,7 +4268,7 @@ impl PreparedExecution<'_> {
                     }
                     if !self.transfer(root, point, frame, &state.path, &mut state.memory, &mut state.modules, ids) {
                         let node = Node::Expression(ordinal);
-                        if let Some((rows, unresolved)) = self.partition_opaque_pointer_nullity(root, ordinal, frame, &state.path) {
+                        if let Some((rows, unresolved)) = self.partition_opaque_pointer_nullity(root, ordinal, frame, &state.path, &state.memory) {
                             for path in unresolved {
                                 result.pending.push(PendingExecution {
                                     root: root.clone(), trace: state.trace.clone(), point, path,
@@ -5543,7 +5543,7 @@ impl PreparedExecution<'_> {
     /// Leave the residual open and never use it as an ownership or liveness
     /// fact, or replace it with a fresh independent equality Boolean.
     fn partition_opaque_pointer_nullity(
-        &mut self, root: &Root, ordinal: usize, frame: &Frame, path: &PathCondition,
+        &mut self, root: &Root, ordinal: usize, frame: &Frame, path: &PathCondition, memory: &Memory<Value>,
     ) -> Option<(Vec<(PathCondition, Value)>, Vec<PathCondition>)> {
         let SemanticLookup::Found(operation) = self.operation(root, ordinal) else { return None; };
         let relation = match operation.operation {
@@ -5552,11 +5552,17 @@ impl PreparedExecution<'_> {
             _ => return None,
         };
         let [left, right] = self.observed_binary_operands(root, Node::Expression(ordinal), frame)?;
-        if !matches!((left, right),
-            (Value::OpaqueRawPointer(_), Value::OpaqueRawPointer(_))
-            | (Value::OpaqueCheckedReference(_), Value::OpaqueCheckedReference(_)))
+        let opaque = |value: &Value| matches!(value, Value::OpaqueRawPointer(_) | Value::OpaqueCheckedReference(_));
+        if (!opaque(left) && !opaque(right))
+            || !observed_pointer_operand(left, memory) || !observed_pointer_operand(right, memory)
         { return None; }
-        let is_null = |value: &Value| path.observed_equality_condition(value, &Value::Null);
+        let is_null = |value: &Value| {
+            let rows = PureOp::ComparePointers(Relation::Eq).transfer(path, &[value.clone(), Value::Null])?;
+            match rows.values.as_slice() {
+                [(_, Value::Bool(test))] => Some(test.clone()),
+                _ => None,
+            }
+        };
         let (left_null, right_null) = (is_null(left)?, is_null(right)?);
         let args = [left.clone(), right.clone()];
         let operation = PureOp::ComparePointers(relation);

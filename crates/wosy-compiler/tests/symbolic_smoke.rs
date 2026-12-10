@@ -3674,6 +3674,10 @@ fn uncertain_pointer_aliasing_does_not_erase_the_concrete_null_paths() {
     let parsed = parse_source(source.clone(), r#"%%start
         bool(*?u8,*?u8) raw_equal = fn(a,b) { a == b };
         bool(*u8,*u8) checked_equal = fn(a,b) { a == b };
+        bool(*u8) compare_to_live_cell = fn(a) {
+            u8 cell = 7;
+            a != &cell
+        };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -3705,6 +3709,18 @@ fn uncertain_pointer_aliasing_does_not_erase_the_concrete_null_paths() {
         assert_eq!(nullity(&unresolved.path, left), ConditionFact::AlwaysFalse);
         assert_eq!(nullity(&unresolved.path, right), ConditionFact::AlwaysFalse);
     }
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "compare_to_live_cell".into(),
+    }).result else { panic!("comparison with an actual live address"); };
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual live address and an opaque pointer"); };
+    let [row] = run.returns.as_slice() else { panic!("only the known null operand returns"); };
+    assert!(matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue));
+    let [unresolved] = run.pending.as_slice() else { panic!("the nonnull operand has unknown aliasing"); };
+    let value = &run.root_call.as_ref().unwrap().activation.arguments[0];
+    let nullity = unresolved.path.observed_equality_condition(value, &Value::Null).unwrap();
+    assert_eq!(unresolved.path.fact(&nullity), ConditionFact::AlwaysFalse);
 }
 
 #[test]
