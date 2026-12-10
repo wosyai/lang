@@ -2058,6 +2058,7 @@ fn emit_project_llvm_inner<'a>(
     let mut startup_promotions = closure_cells::CapturePromotionIndex::default();
     let mut startup = (0..modules.len()).map(|_| None).collect::<Vec<_>>();
     let mut startup_child_cases = (0..modules.len()).map(|_| HashMap::new()).collect::<Vec<_>>();
+    let mut startup_providers = (0..modules.len()).map(|_| HashMap::new()).collect::<Vec<_>>();
     if let Some(initializers) = initializer_nodes.as_deref() {
         for (ordinal, &position) in ordered_positions.iter().enumerate() {
             let source_module = modules[position];
@@ -2068,6 +2069,7 @@ fn emit_project_llvm_inner<'a>(
                 }
                 continue;
             }
+            startup_providers[position] = projected.startup_lexical_providers(ordinal, nodes)?;
             let startup_lexical_site = |child| nodes.semantic_closure_site(child);
             let startup_lexical_choice = |path: &[crate::SemanticClosureSite]| runtime_exclusions?.get(&(
                 crate::SemanticExecutionAddress::Closure {
@@ -2079,7 +2081,7 @@ fn emit_project_llvm_inner<'a>(
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Initializer,
                 structs: &all_structs, layouts: &layouts, target: target_layout,
                 substitutions: None,
-                projected_children: None,
+                projected_children: Some(&startup_providers[position]),
             }.reserve_with_runtime(&project_function_name(&source_module.source, "main"), nodes.lexical_constructions(),
                 runtime_exclusions.map(|_| (&startup_lexical_site as _, &startup_lexical_choice as _)))?;
             startup_promotions.merge(&prepared.promotions)?;
@@ -2095,8 +2097,8 @@ fn emit_project_llvm_inner<'a>(
         for child in &prepared.bodies {
             let name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             emit_project_function(
-                prepared_render, None, None, (None, startup_child_cases[position]
-                    .remove(&std::ptr::from_ref(child.occurrence.body())).unwrap_or_default()),
+                prepared_render, None, None, (startup_providers[position].get(&std::ptr::from_ref(child.occurrence.body())).copied(),
+                    startup_child_cases[position].remove(&std::ptr::from_ref(child.occurrence.body())).unwrap_or_default()),
                 child.runtime_branches,
                 &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs,

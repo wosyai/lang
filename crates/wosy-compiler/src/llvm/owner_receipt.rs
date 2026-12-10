@@ -890,7 +890,7 @@ impl ProjectedCallUse<'_> {
 
 pub(super) struct ProjectedProducerDefinition<'p> {
     pub(super) prepared: &'p crate::PreparedScalarProject,
-    pub(super) definition: (usize, usize),
+    pub(super) definition: crate::scalar::PreparedProducerPosition,
     pub(super) scope: &'p crate::SemanticExecutionAddress,
     pub(super) instance: Option<&'p crate::SemanticInstanceId>,
     pub(super) lanes: Vec<(usize, crate::scalar::OwnerResultSlot)>,
@@ -927,23 +927,20 @@ impl<'p> ProjectedProducerDefinition<'p> {
 
     pub(super) fn validate(&self, project: &ScalarProject) -> Result<(), String> {
         use crate::scalar::OwnerResultSlot as Shape;
-        let (module, item) = self.definition;
-        let template = match self.scope {
-            crate::SemanticExecutionAddress::Callable(candidate) => Some(candidate),
-            crate::SemanticExecutionAddress::Closure { root: crate::SemanticLexicalRoot::Callable(candidate), path }
-                if path.len() == 1 => Some(candidate),
-            _ => None,
-        };
-        let matches = template.and_then(|candidate| self.prepared.emission_definition_slot(candidate))
-            .is_some_and(|(actual_module, actual_item, arm)| (actual_module, actual_item) == (module, item)
-                && (arm.is_none() || self.is_named()));
-        let concrete = template.is_some_and(|template| match self.instance {
-            Some(instance) if self.is_named() && template.generic_arity != 0 =>
-                template.instance(instance.type_arguments.clone()).as_ref() == Some(instance),
-            None => template.generic_arity == 0,
+        use crate::{SemanticExecutionAddress as Scope, SemanticLexicalRoot as Root};
+        use crate::scalar::PreparedProducerPosition as Positions;
+        let exact = match (self.definition, self.scope) {
+            (Positions::Callable(module, item), Scope::Callable(template)) =>
+                self.valid_nominal_position(module, item, template, true),
+            (Positions::Callable(module, item), Scope::Closure { root: Root::Callable(template), path })
+                if path.len() == 1 => self.valid_nominal_position(module, item, template, false),
+            (Positions::StartupLexical(module), Scope::Closure { root: Root::ModuleInitialization(actual), path })
+                if path.len() == 1 && self.instance.is_none() =>
+                    project.modules.get(module).is_some_and(|source|
+                        crate::SemanticModuleId::from(&source.source) == *actual),
             _ => false,
-        });
-        if !std::ptr::eq(self.prepared.project(), project) || !matches || !concrete {
+        };
+        if !std::ptr::eq(self.prepared.project(), project) || !exact {
             return Err("projected producer does not belong to this exact Prepare definition".into());
         }
         let lanes: BTreeSet<_> = self.lanes.iter().filter_map(|&(lane, shape)|
@@ -1030,8 +1027,12 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 ProjectedCallerDefinition::Startup(_) =>
                     return Err("retained startup backing requires module shutdown ownership".into()),
             };
-            if scope.as_ref() != Some(authorization.caller())
-                || (caller == ProjectedCallerDefinition::Callable(module, item)) == self.is_named()
+            let permitted_descriptor = match self.definition {
+                Positions::Callable(module, item) =>
+                    (caller == ProjectedCallerDefinition::Callable(module, item)) != self.is_named(),
+                Positions::StartupLexical(module) => caller == ProjectedCallerDefinition::Startup(module),
+            };
+            if scope.as_ref() != Some(authorization.caller()) || !permitted_descriptor
                 || (authorization.caller() == self.scope && authorization.caller_instance() == self.instance)
             {
                 return Err("projected call must belong to the exact prepared caller".into());
@@ -1043,6 +1044,20 @@ impl<'p> ProjectedProducerDefinition<'p> {
             return Err("each call must discharge all owners in the exact producer ABI".into());
         }
         Ok(())
+    }
+
+    fn valid_nominal_position(
+        &self, module: usize, item: usize, template: &crate::SemanticTemplateId, named: bool,
+    ) -> bool {
+        self.prepared.emission_definition_slot(template)
+            .is_some_and(|(actual_module, actual_item, arm)|
+                (actual_module, actual_item) == (module, item) && (arm.is_none() || named))
+            && match self.instance {
+                Some(instance) if named && template.generic_arity != 0 =>
+                    template.instance(instance.type_arguments.clone()).as_ref() == Some(instance),
+                None => template.generic_arity == 0,
+                _ => false,
+            }
     }
 
     fn overload_arm(&self) -> Option<usize> {
@@ -1057,10 +1072,16 @@ impl<'p> ProjectedProducerDefinition<'p> {
     pub(super) fn lexical_child<'body>(
         &self, nodes: &CallableBodyCallNodes<'body>,
     ) -> Result<Option<&'body ScalarBlock>, String> {
+        self.exact_lexical_child(nodes.lexical_constructions(), |child| nodes.semantic_closure_site(child))
+    }
+
+    fn exact_lexical_child<'body>(
+        &self, roots: &[crate::scalar::control::AuthoredLexicalOccurrence<'body>],
+        semantic_site: impl Fn(crate::scalar::control::AuthoredLexicalOccurrence<'body>) -> Option<crate::SemanticClosureSite>,
+    ) -> Result<Option<&'body ScalarBlock>, String> {
         let crate::SemanticExecutionAddress::Closure { path, .. } = self.scope else { return Ok(None); };
         let [site] = path.as_slice() else { return Err("expected one prepared lexical construction".into()); };
-        let mut matches = nodes.lexical_constructions().iter().filter(|&&occurrence|
-            nodes.semantic_closure_site(occurrence) == Some(*site));
+        let mut matches = roots.iter().filter(|&&occurrence| semantic_site(occurrence) == Some(*site));
         let child = matches.next().ok_or("missing exact projected lexical provider")?;
         if matches.next().is_some() { return Err("duplicate prepared projected lexical provider".into()); }
         Ok(Some(child.body()))
@@ -1166,6 +1187,7 @@ pub(super) struct ProjectedPartition<'p> {
     specialized_callers: HashMap<String, Vec<ProjectedCallerCase<'p>>>,
     pub(super) startup: HashMap<wosy_syntax::SourceIdentity, Vec<ProjectedCallerCase<'p>>>,
     startup_lexical: HashMap<usize, Vec<ProjectedCallerCase<'p>>>,
+    startup_providers: HashMap<usize, Vec<&'p ProjectedProducerDefinition<'p>>>,
 }
 
 impl<'p> ProjectedPartition<'p> {
@@ -1176,24 +1198,31 @@ impl<'p> ProjectedPartition<'p> {
             declared: HashMap::new(), lexical: HashMap::new(), lexical_callers: HashMap::new(), specialized_lexical_callers: HashMap::new(),
             callers: HashMap::new(), reserved_callers: HashMap::new(),
             specialized_callers: HashMap::new(), startup: HashMap::new(),
-            startup_lexical: HashMap::new() };
+            startup_lexical: HashMap::new(), startup_providers: HashMap::new() };
         let mut scopes = HashSet::new();
         for &definition in definitions {
             definition.validate(project)?;
             if !scopes.insert((definition.scope, definition.instance)) {
                 return Err("multiple projected producers target the same prepared execution scope".into());
             }
+            use crate::scalar::PreparedProducerPosition as Positions;
             let arm = definition.overload_arm();
-            if arm.is_some() || definition.instance.is_some() {
-                let (module, item) = definition.definition;
-                let entries = rows.reserved.entry((module, item, arm)).or_default();
-                if let Some(instance) = definition.instance {
-                    entries.generic.insert(instance, definition);
-                } else { entries.plain = Some(definition); }
-            } else if definition.is_named() {
-                rows.named.insert(definition.definition, definition);
-            } else {
-                rows.lexical.entry(definition.definition).or_default().push(definition);
+            match definition.definition {
+                Positions::Callable(module, item) if arm.is_some() || definition.instance.is_some() => {
+                    let entries = rows.reserved.entry((module, item, arm)).or_default();
+                    if let Some(instance) = definition.instance {
+                        entries.generic.insert(instance, definition);
+                    } else { entries.plain = Some(definition); }
+                }
+                Positions::Callable(module, item) if definition.is_named() => {
+                    rows.named.insert((module, item), definition);
+                }
+                Positions::Callable(module, item) => {
+                    rows.lexical.entry((module, item)).or_default().push(definition);
+                }
+                Positions::StartupLexical(module) => {
+                    rows.startup_providers.entry(module).or_default().push(definition);
+                }
             }
             for &(caller, ref use_site) in &definition.ordinary_callers {
                 let case = ProjectedCallerCase { definition, use_site, specialized_symbol: None };
@@ -1343,7 +1372,22 @@ impl<'p> ProjectedPartition<'p> {
     }
 
     pub(super) fn requires_startup_lexical(&self, module: Option<usize>) -> bool {
-        module.map_or(!self.startup_lexical.is_empty(), |module| self.startup_lexical.contains_key(&module))
+        module.map_or(!self.startup_lexical.is_empty() || !self.startup_providers.is_empty(),
+            |module| self.startup_lexical.contains_key(&module) || self.startup_providers.contains_key(&module))
+    }
+
+    pub(super) fn startup_lexical_providers(
+        &self, module: usize, nodes: &InitializerCallNodes<'_>,
+    ) -> Result<HashMap<*const ScalarBlock, &'p ProjectedProducerDefinition<'p>>, String> {
+        let mut result = HashMap::new();
+        for &plan in self.startup_providers.get(&module).into_iter().flatten() {
+            let body = plan.exact_lexical_child(nodes.lexical_constructions(), |child| nodes.semantic_closure_site(child))?
+                .ok_or("missing authored startup lexical producer body")?;
+            if result.insert(std::ptr::from_ref(body), plan).is_some() {
+                return Err("duplicate projected startup lexical producer body".into());
+            }
+        }
+        Ok(result)
     }
 
     pub(super) fn startup_lexical_caller_bodies(
@@ -1468,7 +1512,8 @@ impl<'p> ProjectedCallerCase<'p> {
         };
         let (executed, install) = authorization.ordinary_event(definition.prepared, definition.scope, definition.instance)
             .ok_or("projected caller lacks its exact receiver installation")?;
-        let (module, _) = definition.definition;
+        let crate::scalar::PreparedProducerPosition::Callable(module, _) = definition.definition
+            else { return Err("nominal projected producer requires a callable definition".into()); };
         let source = &definition.prepared.project().modules[module].source;
         let symbol = if definition.instance.is_some() || definition.overload_arm().is_some() {
             self.specialized_symbol.ok_or("missing prepared specialized producer symbol")?.to_string()

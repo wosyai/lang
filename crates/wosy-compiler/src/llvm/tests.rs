@@ -248,6 +248,41 @@ if (value != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_startup_lexical_producer_retires_after_use() {
+    let source = r#"%%start
+struct Packet { u8 pad; u8 value; }
+u8 value = if (true) {
+    *u8() make = fn {
+        Packet packet = { .pad = 2; .value = 7; };
+        &packet.value
+    };
+    *u8 item = make();
+    if (item != null) { *item } else { 0 }
+} else { 0 };
+if (value != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(rows.len(), 1, "{target:?}");
+        assert_eq!(rows[0].calls.len(), 1, "{target:?}");
+        assert!(matches!(rows[0].definition, crate::scalar::PreparedProducerPosition::StartupLexical(_)), "{target:?}");
+        assert!(matches!(rows[0].calls[0], (crate::scalar::PreparedTransportCaller::Startup(_),
+            crate::scalar::PreparedTransportUse::Retain(_))), "{target:?}");
+        let plans = rows.into_iter().map(|row|
+            super::owner_receipt::ProjectedProducerDefinition::from_prepared_row(transport.prepared(), row)).collect::<Vec<_>>();
+        let plans = plans.iter().collect::<Vec<_>>();
+        let ir = render_prepared_partition(&prepared, &plans)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        run_linked_ownership_fixture("startup-lexical-producer", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_startup_replacement_retires_at_the_authored_inner_scope() {
     let source = r#"%%start
 struct Packet { u8 pad; u8 value; }
@@ -564,7 +599,7 @@ if (inspect() != 7 || other_arm() != 2) { core.system_panic(); };
         let layout = fixture.body.resolved(&prepared).unwrap();
         use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
         let plan = ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: &fixture.body.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: layout.projected_fields,
             ordinary_callers: vec![(ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
                 ProjectedCallUse::Retain(fixture.authorization()))],
@@ -607,7 +642,7 @@ if (main_unsigned() != 7 || main_signed() != 2) { core.system_panic(); };
         let layout = fixture.body.resolved(&prepared).unwrap();
         use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
         let plan = ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: &fixture.body.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: layout.projected_fields,
             ordinary_callers: vec![(ProjectedCallerDefinition::Overload(inspect.0, inspect.1, 0),
                 ProjectedCallUse::Retain(fixture.authorization()))],
@@ -654,7 +689,7 @@ if (inspect() != 1) { core.system_panic(); };
         let layout = fixture.body.resolved(&prepared).unwrap();
         use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
         let plan = ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: producer, instance: Some(&chosen),
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: producer, instance: Some(&chosen),
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(), ordinary_callers: vec![(
                 ProjectedCallerDefinition::Callable(inspect.0, inspect.1), ProjectedCallUse::Discard(discard),
             )],
@@ -701,7 +736,7 @@ if (inspect<u8>(0) != 1 || inspect<i8>(0) != 1) { core.system_panic(); };
         use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
         let caller = ProjectedCallerDefinition::Specialized(inspect.0, inspect.1);
         let plan = ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: &first.body.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: &first.body.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(), ordinary_callers: vec![
                 (caller, ProjectedCallUse::Discard(first_use)),
                 (caller, ProjectedCallUse::Discard(second.authorization().unwrap())),
@@ -727,7 +762,7 @@ fn render_prepared_qualified_element_case(
     let layout = fixture.body.resolved(&prepared).unwrap();
     use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
     let plan = ProjectedProducerDefinition {
-        prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+        prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: &fixture.body.scope, instance: None,
         lanes: layout.lanes, sites: layout.projected_sites, field_sites: layout.projected_fields,
         ordinary_callers: vec![(ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
             ProjectedCallUse::Retain(fixture.authorization()))],
@@ -833,7 +868,7 @@ if (inspect() != 1) { core.system_panic(); };
         use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
         let caller = ProjectedCallerDefinition::Callable(inspect.0, inspect.1);
         let plan = ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: fixture.scope(), instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: fixture.scope(), instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: layout.projected_fields,
             ordinary_callers: vec![
                 (caller, ProjectedCallUse::Discard(fixture.discard().unwrap())),
@@ -908,7 +943,7 @@ u8(bool) inspect = fn(dispose) {
         assert_eq!(authorization.exact_binding(&prepared, &fixture.body.scope, None, None).is_some(), alternate.is_empty(), "{target:?}");
         use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
         let plan = ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: &fixture.body.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: layout.projected_fields,
             ordinary_callers: vec![(ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
                 ProjectedCallUse::Retain(authorization))],
@@ -981,7 +1016,7 @@ struct Packet { u8 prefix; u32 payload; }
         let layout = fixture.resolved(&prepared).unwrap();
         assert_eq!(layout.lanes, vec![(0, crate::scalar::OwnerResultSlot::Projected)]);
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: (0, item), scope: &fixture.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(0, item), scope: &fixture.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(), ordinary_callers: Vec::new(),
         };
         let ir = render_prepared_projected_case(&prepared, &plan)
@@ -1016,7 +1051,7 @@ u8() inspect = fn {
         let layout = fixture.body.resolved(&prepared).unwrap();
         assert_eq!(layout.lanes, vec![(1, crate::scalar::OwnerResultSlot::Projected)]);
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: &fixture.body.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
             ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1), super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))],
         };
@@ -1053,7 +1088,7 @@ u8() inspect = fn {
         assert_eq!(layout.lanes, vec![(0, crate::scalar::OwnerResultSlot::Projected),
             (1, crate::scalar::OwnerResultSlot::SharedAlias { owner_output: 0 })]);
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: &fixture.body.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
             ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1), super::owner_receipt::ProjectedCallUse::Retain(fixture.authorization()))],
         };
@@ -1086,7 +1121,7 @@ u8 result = make();
         let layout = fixture.body.resolved(&prepared).unwrap();
         assert_eq!(layout.lanes, vec![(1, crate::scalar::OwnerResultSlot::Projected)]);
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: (0, item), scope: &fixture.body.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(0, item), scope: &fixture.body.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
             ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Startup(0),
                 super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))],
@@ -1117,7 +1152,7 @@ u8 second = make();
         let fixture = crate::scalar::ProjectedRepeatedCallFixture::startup(&prepared, (0, item), 0).unwrap();
         let layout = fixture.layout().unwrap();
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: (0, item), scope: fixture.scope(), instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(0, item), scope: fixture.scope(), instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
             ordinary_callers: fixture.discards().unwrap().into_iter().map(|discard|(
                 super::owner_receipt::ProjectedCallerDefinition::Startup(0),
@@ -1157,7 +1192,7 @@ struct Packet { u32 data; u32 detail; }
         let relay = fixture.authorization();
         assert_eq!(relay.output_layout(), layout.lanes);
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: &fixture.body.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
             ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
                 super::owner_receipt::ProjectedCallUse::Relay(relay))],
@@ -1196,7 +1231,7 @@ struct Packet { u8 first; u8 second; }
         let relay = fixture.authorization();
         assert!(relay.local_install().is_some(), "{target:?}");
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: &fixture.body.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
             ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
                 super::owner_receipt::ProjectedCallUse::Relay(relay))],
@@ -1260,7 +1295,7 @@ u8() inspect = fn {
         assert!(site.captured_allocator);
         assert_eq!(site.presence, crate::scalar::OwnerResultPresence::SelectedByReceipt);
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: &fixture.body.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
             ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
                 super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))],
@@ -1296,7 +1331,7 @@ struct LargePacket { u16 first; u64 payload; }
         let layout = fixture.layout().unwrap();
         use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
         let plan = ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: fixture.scope(), instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: fixture.scope(), instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
             ordinary_callers: fixture.relayed().unwrap().into_iter().map(|route|
                 (ProjectedCallerDefinition::Callable(relay.0, relay.1), ProjectedCallUse::Relay(route))).collect(),
@@ -1335,7 +1370,7 @@ struct LargePacket { u16 first; u64 payload; }
         use crate::scalar::OwnerResultSlot::Projected;
         assert_eq!(layout.lanes, [(0, Projected), (1, Projected)]);
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: (0, item), scope: &fixture.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(0, item), scope: &fixture.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(), ordinary_callers: vec![],
         };
         let ir = render_prepared_projected_case(&prepared, &plan).unwrap();
@@ -1373,7 +1408,7 @@ if (inspect() != 7) { core.system_panic(); };
         use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
         let caller = ProjectedCallerDefinition::Callable(inspect.0, inspect.1);
         let plan = ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: fixture.scope(), instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: fixture.scope(), instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(), ordinary_callers: vec![
                 (caller, ProjectedCallUse::Discard(fixture.discard().unwrap())),
                 (caller, ProjectedCallUse::Retain(fixture.retain().unwrap())),
@@ -1408,7 +1443,7 @@ struct Packet { u8 first; u32 payload; }
         let layout = fixture.resolved(&prepared).unwrap();
         assert_eq!(layout.lanes, vec![(1, crate::scalar::OwnerResultSlot::Projected)]);
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: (0, item), scope: &fixture.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(0, item), scope: &fixture.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(), ordinary_callers: vec![],
         };
         let ir = render_prepared_projected_case(&prepared, &plan).unwrap();
@@ -1475,7 +1510,7 @@ if (inspect() != 1) { core.system_panic(); };
             &prepared, &parent, &parent_nodes, *selected, &bound.nodes, &fixture.body.scope, None, &layout.projected_sites,
         ).unwrap();
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: (0, item), scope: &fixture.body.scope, instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(0, item), scope: &fixture.body.scope, instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
             ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(0, item),
                 super::owner_receipt::ProjectedCallUse::Retain(fixture.authorization()))],
@@ -1512,7 +1547,7 @@ u8() inspect = fn {
         let fixture = crate::scalar::ProjectedRepeatedCallFixture::derive(&prepared, make, inspect).unwrap();
         let layout = fixture.layout().unwrap();
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: fixture.scope(), instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: fixture.scope(), instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
             ordinary_callers: fixture.discards().unwrap().into_iter().map(|discard|(
                 super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
@@ -1560,7 +1595,7 @@ u8() inspect = fn {
         let fixture = crate::scalar::ProjectedRepeatedCallFixture::derive(&prepared, make, inspect).unwrap();
         let layout = fixture.layout().unwrap();
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: fixture.scope(), instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: fixture.scope(), instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
             ordinary_callers: fixture.retained().unwrap().into_iter().map(|retained|(
                 super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
@@ -1609,7 +1644,7 @@ if (inspect() != 3) { core.system_panic(); };
         let plans = [0, 1].map(|position| {
             let layout = fixture.layout(position).unwrap();
             super::owner_receipt::ProjectedProducerDefinition {
-                prepared: &prepared, definition: producers[position], scope: fixture.scope(position), instance: None,
+                prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(producers[position].0, producers[position].1), scope: fixture.scope(position), instance: None,
                 lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
                 ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
                     super::owner_receipt::ProjectedCallUse::Discard(fixture.discard(position).unwrap()))],
@@ -1657,7 +1692,7 @@ u8() probe = fn {
         let fixture = crate::scalar::ProjectedSharedProducerFixture::derive(&prepared, make, inspect, probe).unwrap();
         let layout = fixture.layout().unwrap();
         let plan = super::owner_receipt::ProjectedProducerDefinition {
-            prepared: &prepared, definition: make, scope: fixture.scope(), instance: None,
+            prepared: &prepared, definition: crate::scalar::PreparedProducerPosition::Callable(make.0, make.1), scope: fixture.scope(), instance: None,
             lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
             ordinary_callers: vec![
                 (super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),

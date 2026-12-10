@@ -1052,10 +1052,16 @@ pub(crate) struct PreparedProjectedTransport<'p> {
     observations: BTreeMap<Context, Vec<ownership_analysis::RuntimeObservation>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PreparedProducerPosition {
+    Callable(usize, usize),
+    StartupLexical(usize),
+}
+
 pub(crate) struct PreparedTransportProducer<'a> {
     pub(crate) scope: &'a super::SemanticExecutionAddress,
     pub(crate) instance: Option<&'a super::SemanticInstanceId>,
-    pub(crate) definition: (usize, usize),
+    pub(crate) definition: PreparedProducerPosition,
     pub(crate) layout: OwnerResultTransport<'a>,
     pub(crate) calls: Vec<(PreparedTransportCaller, PreparedTransportUse<'a>)>,
 }
@@ -1258,19 +1264,27 @@ impl<'p> PreparedProjectedTransport<'p> {
                 cause: TransportIssue::Layout(context, why),
             })?;
             if layout.projected_sites.is_empty() && layout.projected_fields.is_empty() { continue; }
-            let template = match &context.scope {
-                Scope::Callable(id) => id,
-                Scope::Closure { root: SemanticLexicalRoot::Callable(id), path } if path.len() == 1 => id,
+            let nominal = |template| self.prepared.emission_definition_slot(template)
+                .map(|(module, item, _)| PreparedProducerPosition::Callable(module, item))
+                .ok_or("ownership producer has no exact emitted body");
+            let definition = match &context.scope {
+                Scope::Callable(id) => nominal(id)?,
+                Scope::Closure { root: SemanticLexicalRoot::Callable(id), path } if path.len() == 1 => nominal(id)?,
+                Scope::Closure { root: SemanticLexicalRoot::ModuleInitialization(id), path }
+                    if path.len() == 1 && context.instance.is_none() => {
+                        let module = self.prepared.project().modules.iter().position(|module|
+                            &super::SemanticModuleId::from(&module.source) == id)
+                            .ok_or("ownership producer has no exact startup module")?;
+                        PreparedProducerPosition::StartupLexical(module)
+                    }
                 _ => return Err("ownership producer has no exact emitted body".into()),
             };
-            let (module, item, _) = self.prepared.emission_definition_slot(template)
-                .ok_or("ownership producer has no exact emitted body")?;
             let calls = calls.remove(context).unwrap_or_default();
             if calls.is_empty() {
                 return Err("projected definition has no resolved ownership receiver".into());
             }
             rows.push(PreparedTransportProducer { scope: &context.scope,
-                instance: context.instance.as_ref(), definition: (module, item), layout, calls });
+                instance: context.instance.as_ref(), definition, layout, calls });
         }
         if !calls.is_empty() { return Err("orphan ownership receiver has no prepared producer".into()); }
         Ok(rows)
