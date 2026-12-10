@@ -2741,6 +2741,56 @@ fn analysis_type_fits(ty: &ScalarType, context: AnalysisValueContext, typing: Ta
     }
 }
 
+fn type_core_compile_parameter(
+    call: &ScalarExpression, expected: Option<&ScalarType>,
+    scope: &BTreeMap<String, ScalarType>, visible: &BTreeSet<String>,
+    folded: &BTreeMap<String, (String, ByteSpan)>, typing: TailConditionalTyping<'_>,
+    diagnostics: &mut Vec<Diagnostic>, unsafe_context: bool, overloads: &ScalarTypingView<'_>,
+    inference: &mut ScalarInferenceBuilder<'_>,
+) -> Option<ScalarType> {
+    let ScalarExpression::Call { receiver: Some(receiver), name, arguments, type_arguments, span, .. } = call else {
+        return None;
+    };
+    if receiver != "core" || name != "comp_param" { return None; }
+    let [parameter, defaults @ ..] = arguments.as_slice() else {
+        diagnostics.push(typing.diagnostic("B0004", "compile-time parameter needs a static name", *span));
+        return Some(ScalarType::Error);
+    };
+    if defaults.len() > 1 || !type_arguments.is_empty() {
+        diagnostics.push(typing.diagnostic("B0004", "compile-time parameter takes a name and an optional default", *span));
+        return Some(ScalarType::Error);
+    }
+    let ScalarExpression::Utf8 { value, .. } = parameter else {
+        diagnostics.push(typing.diagnostic("B0003", "compile-time parameter name must be a static UTF-8 literal",
+            expression_span(parameter)));
+        return Some(ScalarType::Error);
+    };
+    if value.is_empty() || std::str::from_utf8(value).is_err() {
+        diagnostics.push(typing.diagnostic("B0003", "invalid compile-time parameter name", expression_span(parameter)));
+        return Some(ScalarType::Error);
+    }
+    let before = diagnostics.len();
+    let mut registered_inputs = vec![ScalarType::Unit];
+    // A parameter name is an occurrence selector, not a runtime std.utf8
+    // value, even in a package with no import of the std library.
+    inference.record_expression_type(parameter, &ScalarType::Unit, true);
+    let result = if let [default] = defaults {
+        let value = typing.expression_type(default, expected, scope, visible, folded,
+            diagnostics, unsafe_context, overloads, inference);
+        if let Some(expected) = expected { typing.expect_type(expected, &value, expression_span(default), diagnostics); }
+        registered_inputs.push(value.clone());
+        value
+    } else if let Some(expected) = expected {
+        expected.clone()
+    } else {
+        diagnostics.push(typing.diagnostic("B0003", "compile-time parameter needs a contextual type or typed default", *span));
+        return Some(ScalarType::Error);
+    };
+    if diagnostics.len() != before || is_error_type(&result) { return Some(ScalarType::Error); }
+    inference.record_core_call_signature(call, registered_inputs, &result, *span);
+    Some(result)
+}
+
 fn type_core_contract(
     call: &ScalarExpression, scope: &BTreeMap<String, ScalarType>,
     visible: &BTreeSet<String>, folded: &BTreeMap<String, (String, ByteSpan)>,
@@ -5207,6 +5257,11 @@ fn check_expression_type_in_module(
             {
                 return ty;
             }
+            if let Some(ty) = type_core_compile_parameter(expression, None, scope, visible_names, folded_names,
+                TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
+            {
+                return ty;
+            }
             if let Some(ty) = type_core_contract(expression, scope, visible_names, folded_names,
                 TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
             {
@@ -5785,6 +5840,11 @@ fn check_expression_type_in_module_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let Some(ty) = type_core_compile_parameter(expression, expected, scope, visible_names, folded_names,
+        TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
+    {
+        return ty;
+    }
     if let ScalarExpression::GeneratedArray { factory, count, span } = expression {
         return check_generated_array(
             factory, count, *span, expected, scope, visible_names, folded_names,
@@ -10379,6 +10439,11 @@ fn check_expression_type(
             {
                 return ty;
             }
+            if let Some(ty) = type_core_compile_parameter(expression, None, scope, visible_names, folded_names,
+                TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
+            {
+                return ty;
+            }
             if let Some(ty) = type_core_contract(expression, scope, visible_names, folded_names,
                 TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
             {
@@ -11122,6 +11187,11 @@ fn check_expression_type_expected(
     overloads: &ScalarTypingView<'_>,
     inference: &mut ScalarInferenceBuilder<'_>,
 ) -> ScalarType {
+    if let Some(ty) = type_core_compile_parameter(expression, Some(expected), scope, visible_names, folded_names,
+        TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
+    {
+        return ty;
+    }
     if let ScalarExpression::GeneratedArray { factory, count, span } = expression {
         return check_generated_array(
             factory, count, *span, Some(expected), scope, visible_names, folded_names,

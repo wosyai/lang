@@ -1061,6 +1061,7 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         Require => "require",
         Narrow => "narrow",
         Source => "source",
+        CompParam => "comp_param",
         ThisArtifactId => "this_artifact_id",
         DeclareArtifact => "declare_artifact",
         IntTrunc => "int_trunc",

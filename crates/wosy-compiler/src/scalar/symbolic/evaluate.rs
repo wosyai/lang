@@ -422,6 +422,60 @@ impl StaticSourceMetadata {
     }
 }
 
+pub struct CompileParameterSite<'a> {
+    pub source: &'a wosy_syntax::SourceIdentity,
+    pub name: &'a str,
+    pub expected: &'a SemanticType,
+}
+
+/// The selected package may supply a configured value, or certify that
+/// its own binding is absent. A source/decoder error is neither.
+pub enum CompileParameterSelection {
+    Configured(CompileParameterValue),
+    Absent,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum CompileParameterValue {
+    Scalar(SemanticConstant),
+    Array(Vec<Self>),
+}
+
+impl CompileParameterValue {
+    /// Interpret a text override in the requested language type using the
+    /// same finite number parser as authored Wosy expressions. No coercion
+    /// from an invalid override into an absent configuration is allowed.
+    pub fn contextual_override(expected: &SemanticType, text: &str) -> Option<Self> {
+        let constant = match expected {
+            SemanticType::Primitive(SemanticPrimitive::Bool) => match text {
+                "true" => SemanticConstant::Boolean(true),
+                "false" => SemanticConstant::Boolean(false),
+                _ => return None,
+            },
+            SemanticType::Primitive(SemanticPrimitive::Char) => {
+                let mut chars = text.chars();
+                let ch = chars.next()?;
+                if chars.next().is_some() { return None; }
+                SemanticConstant::Char(ch)
+            }
+            SemanticType::Primitive(SemanticPrimitive::F32 | SemanticPrimitive::F64) =>
+                SemanticConstant::FloatBits(super::super::parse_float(text)?.to_bits()),
+            SemanticType::Primitive(primitive) if IntegerType::from_primitive(*primitive).is_some() => {
+                let value = if let Some(negative) = text.strip_prefix('-') {
+                    -super::super::parse_integer(negative)?
+                } else {
+                    super::super::parse_integer(text)?
+                };
+                SemanticConstant::Integer(value)
+            }
+            SemanticType::Struct { module, name } if module.package == "std" && name == "utf8" =>
+                SemanticConstant::Utf8(text.as_bytes().to_vec()),
+            _ => return None,
+        };
+        Some(Self::Scalar(constant))
+    }
+}
+
 pub trait RegionInputs {
     fn demand(
         &mut self, evaluator: &mut PreparedExecution<'_>, demand: RegionDemand<'_>, ids: &mut EvaluationIds,
@@ -429,6 +483,8 @@ pub trait RegionInputs {
 
     /// Supplies current original bytes and language authority from the
     /// exact prepared revision. Missing metadata cannot invent a verdict.
+    fn compile_parameter(&mut self, _: CompileParameterSite<'_>) -> Option<CompileParameterSelection> { None }
+
     fn source_metadata(&mut self, _: PreparedSourceSite<'_>) -> Option<StaticSourceMetadata> { None }
 
     fn wants_operand_observation(&self, _: &Root, _: usize) -> bool { false }
@@ -1433,6 +1489,39 @@ impl PreparedExecution<'_> {
                             };
                             Selected::External { symbol, link, inputs, outputs }
                         }
+                        SemanticInvocationTarget::Core(CoreOperationId::CompParam) => {
+                            // Compile-time inputs are selected from the
+                            // admitted package snapshot; never execute the
+                            // name/default as a runtime call argument.
+                            let resolved = (|| {
+                                let [ty] = outputs.as_slice() else { return None; };
+                                let SemanticLookup::Found(location) = self.location(root, occurrence) else { return None; };
+                                let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(occurrence)) else { return None; };
+                                let ordinal = |slot| operands.iter().find_map(|operand| match (operand.role, operand.child) {
+                                    (Role::CallArgument(index), Node::Expression(ordinal)) if index == slot => Some(ordinal),
+                                    _ => None,
+                                });
+                                let SemanticLookup::Found(ObservedOperation { constant: Some(SemanticConstant::Utf8(name)), .. }) =
+                                    self.operation(root, ordinal(0)?) else { return None; };
+                                let name = std::str::from_utf8(&name).ok()?;
+                                let constant = match resolver.compile_parameter(CompileParameterSite {
+                                    source: &location.source, name, expected: ty,
+                                })? {
+                                    CompileParameterSelection::Configured(constant) => constant,
+                                    CompileParameterSelection::Absent => self.static_parameter_literal(root, ordinal(1)?)?,
+                                };
+                                compile_parameter_value(ty, constant)
+                            })();
+                            if let Some(value) = resolved {
+                                let node = Node::Expression(occurrence);
+                                frame.values.insert(node, vec![value]);
+                                work.schedule((Point::Leave(node), state), current_activation.as_ref());
+                            } else {
+                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace,
+                                    point, path: state.path });
+                            }
+                            break 'step;
+                        }
                         SemanticInvocationTarget::Core(op @ (CoreOperationId::Require | CoreOperationId::Narrow)) => {
                             if purpose == EvalPurpose::RuntimeObservation {
                                 let node = Node::Expression(occurrence);
@@ -2335,6 +2424,24 @@ impl PreparedExecution<'_> {
         }
     }
 
+    fn static_parameter_literal(&mut self, root: &Root, occurrence: usize) -> Option<CompileParameterValue> {
+        let SemanticLookup::Found(operation) = self.operation(root, occurrence) else { return None; };
+        if let Some(scalar) = operation.constant { return Some(CompileParameterValue::Scalar(scalar)); }
+        if operation.operation != Op::ConstructArray { return None; }
+        let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(occurrence)) else { return None; };
+        let mut indexed = operands.into_iter().map(|operand| match (operand.role, operand.child) {
+            (Role::AggregateElement(position), Node::Expression(child)) => Some((position, child)),
+            _ => None,
+        }).collect::<Option<Vec<_>>>()?;
+        indexed.sort_unstable_by_key(|(position, _)| *position);
+        let mut values = Vec::with_capacity(indexed.len());
+        for (position, child) in indexed {
+            if position != values.len() { return None; }
+            values.push(self.static_parameter_literal(root, child)?);
+        }
+        Some(CompileParameterValue::Array(values))
+    }
+
     fn call_arguments(&mut self, root: &Root, ordinal: usize, frame: &Frame) -> Option<Vec<Value>> {
         let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(ordinal))
             else { return None; };
@@ -2832,6 +2939,37 @@ pub(super) fn arbitrary_scalars(
 
 /// Arbitrary values for a complete supported scalar domain. The freshness is
 /// an input to analysis, not a substitute for an unresolved operation.
+fn compile_parameter_value(ty: &SemanticType, configured: CompileParameterValue) -> Option<Value> {
+    let constant = match configured {
+        CompileParameterValue::Scalar(constant) => constant,
+        CompileParameterValue::Array(values) => {
+            let SemanticType::Array { element, length } = ty else { return None; };
+            if usize::try_from(*length).ok()? != values.len() { return None; }
+            let values = values.into_iter().map(|value| compile_parameter_value(element, value)).collect::<Option<Vec<_>>>()?;
+            return Some(Value::Array(InitializedArray::from_values(values)));
+        }
+    };
+    match (ty, constant) {
+        (SemanticType::Primitive(SemanticPrimitive::Bool), SemanticConstant::Boolean(value)) =>
+            Some(Value::Bool(Condition::Constant(value))),
+        (SemanticType::Primitive(SemanticPrimitive::Char), SemanticConstant::Char(value)) =>
+            Some(Value::Char(value)),
+        (SemanticType::Primitive(SemanticPrimitive::F32), SemanticConstant::FloatBits(bits)) => {
+            let value = f64::from_bits(bits) as f32;
+            value.is_finite().then(|| Value::Float32(value.to_bits()))
+        }
+        (SemanticType::Primitive(SemanticPrimitive::F64), SemanticConstant::FloatBits(bits)) =>
+            f64::from_bits(bits).is_finite().then_some(Value::Float64(bits)),
+        (SemanticType::Primitive(primitive), SemanticConstant::Integer(value)) => {
+            let integer = IntegerType::from_primitive(*primitive)?;
+            (integer.low() <= &value && &value <= integer.high()).then(|| Value::Integer(Term::constant(value)))
+        }
+        (SemanticType::Struct { module, name }, SemanticConstant::Utf8(text)) if module.package == "std" && name == "utf8" =>
+            Some(Value::Text(std::str::from_utf8(&text).ok()?.into())),
+        _ => None,
+    }
+}
+
 pub(super) fn fresh_typed(ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds)
     -> Option<(PathCondition, Value)>
 {
@@ -3764,6 +3902,46 @@ mod tests {
         let [result] = closed.returns.as_slice() else { panic!("exact return"); };
         assert!(matches!(result.outputs.as_slice(), [Value::Integer(value)] if value == &Term::constant(0)));
         assert!(result.trace.steps().iter().any(|step| matches!(step, TraceStep::ExactInduction { .. })));
+    }
+
+    #[test]
+    fn parsed_compile_parameter_uses_selected_value_and_only_authoritative_absence_uses_default() {
+        struct Host(Option<i32>);
+        impl RegionInputs for Host {
+            fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                -> Option<Vec<RegionInputOutcome>> { None }
+
+            fn compile_parameter(&mut self, site: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
+                assert_eq!(site.source.package, "fixture");
+                assert_eq!(site.name, "limit");
+                assert_eq!(site.expected, &SemanticType::Primitive(SemanticPrimitive::I32));
+                Some(self.0.map_or(CompileParameterSelection::Absent, |value|
+                    CompileParameterSelection::Configured(CompileParameterValue::Scalar(SemanticConstant::Integer(value.into())))))
+            }
+        }
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+        let parsed = parse_source(source.clone(), r#"%%start
+            i32 limit = core.comp_param("limit", 7);
+            core.require(limit == 7, {.stdout = ""; .stderr = "selected parameter"; .code = 1; .files = [];});
+        %%end"#.into(), &[]);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+            vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let root = (&source).into();
+        let coverage = crate::symbolic::RootCoverage::MainFlowOnly;
+        let SemanticLookup::Found(unavailable) = evaluator.check_roots(&root, coverage, &mut NoDemands)
+            else { panic!("typed parameter roots"); };
+        assert_eq!(evaluator.finish_closed_contracts(&unavailable).unwrap(), None);
+        let SemanticLookup::Found(default) = evaluator.check_roots(&root, coverage, &mut Host(None))
+            else { panic!("default roots"); };
+        assert_eq!(evaluator.finish_closed_contracts(&default).unwrap(), Some(crate::symbolic::ClosedContracts::NoViolation));
+        let SemanticLookup::Found(overridden) = evaluator.check_roots(&root, coverage, &mut Host(Some(9)))
+            else { panic!("configured roots"); };
+        assert!(matches!(evaluator.finish_closed_contracts(&overridden).unwrap(),
+            Some(crate::symbolic::ClosedContracts::FirstViolation(output)) if output.stderr == "selected parameter"));
     }
 
     #[test]
