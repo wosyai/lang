@@ -1421,6 +1421,24 @@ pub(super) struct OwnershipFromRoots<'p> {
     pub(super) analysis: OwnershipDerivation<'p>,
 }
 
+pub(super) struct OwnershipForEmission<'p> {
+    pub(super) inventory_reads: SemanticReads,
+    pub(super) from_roots: OwnershipFromRoots<'p>,
+}
+
+/// Single Prepare snapshot for ordinary bodies, authored startup, and
+/// concrete emitter roots. Runtime knowledge is queried independently;
+/// no Check verdict or second body graph supplies liveness.
+pub(super) fn derive_for_emission(
+    prepared: &PreparedScalarProject,
+    exports: impl IntoIterator<Item = Context>,
+    runtime: impl RuntimeFacts,
+) -> Result<OwnershipForEmission<'_>, SelectionError> {
+    let roots = ownership_contexts::build_roots(prepared, exports)?;
+    let from_roots = derive_from_roots_with_runtime_facts(prepared, roots.contexts, runtime)?;
+    Ok(OwnershipForEmission { inventory_reads: roots.inventory, from_roots })
+}
+
 pub(super) fn derive_from_roots(
     prepared: &PreparedScalarProject,
     roots: impl IntoIterator<Item = Context>,

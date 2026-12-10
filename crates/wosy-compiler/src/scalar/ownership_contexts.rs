@@ -28,6 +28,49 @@ pub(super) struct SelectedContexts {
     pub(super) startup: Vec<StartupDispatch>,
 }
 
+/// Body inventory selected by ordinary Build emission, not a Check
+/// default that manufactures symbolic roots for generic declarations.
+/// Explicitly selected concrete exports are supplied by the emitter.
+pub(super) struct BuildRoots {
+    pub(super) contexts: BTreeSet<Context>,
+    pub(super) inventory: SemanticReads,
+}
+
+pub(super) fn build_roots(
+    prepared: &PreparedScalarProject,
+    exports: impl IntoIterator<Item = Context>,
+) -> Result<BuildRoots, SelectionError> {
+    use super::{ScalarItem, SemanticBodyId, SemanticModuleId};
+    let mut contexts = exports.into_iter().collect::<BTreeSet<_>>();
+    let mut session = prepared.semantic_queries();
+    for module in &prepared.project().initialization_order {
+        let id = SemanticModuleId::from(module);
+        let root = Scope::ModuleInitialization(id.clone());
+        let SemanticFact::InitializationSteps(_) =
+            ownership_prepare::read(&mut session, SemanticQuery::InitializationSteps(id))?
+        else {
+            return Err(SelectionError::InvalidReceipt);
+        };
+        contexts.insert(Context::validated(&root, None).map_err(|_| SelectionError::InvalidReceipt)?);
+    }
+    for module in &prepared.project().modules {
+        for item in &module.items {
+            let ScalarItem::Function(declaration) = item else { continue; };
+            let id = SemanticBodyId { module: (&module.source).into(), name: declaration.name.clone() };
+            let SemanticFact::CallableTemplates(templates) =
+                ownership_prepare::read(&mut session, SemanticQuery::CallableTemplates(id))?
+            else {
+                return Err(SelectionError::InvalidReceipt);
+            };
+            for template in templates.into_iter().filter(|template| template.generic_arity == 0) {
+                contexts.insert(Context::validated(&Scope::Callable(template), None)
+                    .map_err(|_| SelectionError::InvalidReceipt)?);
+            }
+        }
+    }
+    Ok(BuildRoots { contexts, inventory: session.finish() })
+}
+
 #[derive(Default)]
 struct PreparedScope {
     calls: Vec<Call>,
