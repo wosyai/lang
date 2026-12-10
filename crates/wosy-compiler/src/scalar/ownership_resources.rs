@@ -839,6 +839,7 @@ impl<'a> ActualRegionArguments<'a> {
 pub(super) struct RegionInventory {
     pub(super) demands: BTreeMap<AllocatorVersion, RegionDemand>,
     pub(super) by_discharge: BTreeMap<usize, AllocatorVersion>,
+    pub(super) borrowed_discharges: BTreeMap<usize, usize>,
     pub(super) unknown_releases: BTreeSet<usize>,
     pub(super) unknown_members: BTreeSet<RegionSubject>,
     pub(super) borrowed_members: Vec<BorrowedRegionMember>,
@@ -877,9 +878,19 @@ pub(super) fn region_demands(facts: &LocalOriginFacts, observed: &BodyObservatio
     }
     for (operation, event) in facts.resource_observations.iter().enumerate() {
         if !reachable[event.point.0] || !matches!(event.intent, ResourceIntent::ReleaseAll { .. }) { continue; }
-        let Some((selector, instance)) = event.region_selection.and_then(|index| facts.region_releases.get(index))
-            .and_then(|selector| Some((selector, lexical_allocator_version(facts, &selections, &topology, selector)?)))
-            else { inventory.unknown_releases.insert(operation); continue; };
+        let Some(selector) = event.region_selection.and_then(|index| facts.region_releases.get(index)) else {
+            inventory.unknown_releases.insert(operation);
+            continue;
+        };
+        let Some(instance) = lexical_allocator_version(facts, &selections, &topology, selector) else {
+            if let Some(position) = exact_borrowed_allocator_formal(facts, &selections, selector) {
+                inventory.borrowed_discharges.insert(operation, position);
+            }
+            // A different spelling or formal slot is not itself proof of
+            // disjoint physical allocator identities.
+            inventory.unknown_releases.insert(operation);
+            continue;
+        };
         let Some(exit) = facts.bindings[instance.binding].lexical_exit
             else { inventory.unknown_releases.insert(operation); continue; };
         inventory.by_discharge.insert(operation, instance);

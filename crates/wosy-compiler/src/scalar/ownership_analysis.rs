@@ -496,6 +496,63 @@ fn bind_borrowed_region_calls(
     result
 }
 
+/// Counts of only the authored `free_all` effects proved to use this
+/// actual formal. Completion and termination cannot be conflated:
+/// caller continuation sees only completion, but final owner obligations
+/// also apply to paths that actually terminate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AnchoredBorrowedRegionEffects {
+    pub(super) formal: ResourcePort,
+    pub(super) operations: Vec<SemanticFlowEdge>,
+    pub(super) completion: BTreeSet<ownership_resources::EffectCount>,
+    pub(super) termination: BTreeSet<ownership_resources::EffectCount>,
+    pub(super) unresolved_releases: Vec<SemanticFlowPoint>,
+    pub(super) invocations_to_compose: Vec<SemanticFlowPoint>,
+}
+
+impl OwnershipDerivation {
+    pub(super) fn authored_borrowed_region_effects(
+        &self,
+        context: &Context,
+        position: usize,
+    ) -> Result<AnchoredBorrowedRegionEffects, OpenReleaseSchedule> {
+        use ownership_resources::EffectCount;
+        let Some(BodyDerivation::Observed { local, observed, regions, .. }) = self.bodies.get(context)
+            else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let formal = local.resource_ports().formals.get(position).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
+        let topology = ownership_resources::Topology::prepared(&local.graph);
+        let mut counted = BTreeMap::<usize, BTreeSet<EffectCount>>::new();
+        let mut resolved = BTreeSet::new();
+        let mut unresolved_releases = Vec::new();
+        for (&operation, &argument) in &regions.borrowed_discharges {
+            if argument != position { continue; }
+            let mut found_edge = false;
+            for continuation in observed.resource_continuations.iter().filter(|row| row.operation == operation) {
+                found_edge = true;
+                counted.entry(continuation.edge).and_modify(|rows| {
+                    *rows = rows.iter().map(|&count| count.then(EffectCount::Once)).collect();
+                }).or_insert_with(|| BTreeSet::from([EffectCount::Once]));
+            }
+            if found_edge { resolved.insert(operation); }
+        }
+        for index in regions.unknown_releases.iter().filter(|i| !resolved.contains(i)) {
+            let operation = local.resource_observations.get(*index).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+            unresolved_releases.push(local.point_anchors[operation.point.0]);
+        }
+        let invoke = observed.reachable_calls.iter().filter_map(|&i| {
+            let call = &local.calls[i].invocation;
+            (!matches!(call.call.target, SemanticInvocationTarget::Core(_))).then_some(call.execution)
+        }).collect();
+        let summary = topology.counts_by_exit(&counted,
+            &std::iter::once(local.completion).chain(local.terminal).collect::<Vec<_>>());
+        let operations = counted.keys().map(|&edge| edge_anchor(local, edge)).collect::<Result<_, _>>()?;
+        Ok(AnchoredBorrowedRegionEffects { formal, operations,
+            completion: summary.get(&local.completion).cloned().unwrap_or_default(),
+            termination: local.terminal.and_then(|point| summary.get(&point)).cloned().unwrap_or_default(),
+            unresolved_releases, invocations_to_compose: invoke })
+    }
+}
+
 /// An actual, reached invocation boundary as represented by Prepare.
 /// A grant designates the reference value that traveled to the selected
 /// callable; it does not itself clear interference or prove validity of
