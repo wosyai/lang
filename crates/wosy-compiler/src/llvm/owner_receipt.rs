@@ -591,6 +591,28 @@ mod projected_backing_tests {
     use super::*;
 
     #[test]
+    fn binds_interleaved_whole_and_projected_outputs_in_authored_order() {
+        use crate::scalar::OwnerResultSlot as Shape;
+        let context = Context::create();
+        let module = context.create_module("interleaved_owner_outputs");
+        let mut parameters = vec![context.bool_type().into()];
+        let lanes = [(0, Shape::Projected), (1, Shape::ExistingResult),
+            (2, Shape::SharedAlias { owner_output: 0 }), (3, Shape::Whole)];
+        for (_, shape) in lanes {
+            BoundOwnerResultSlot::append_parameter_types(&context, shape, &mut parameters);
+        }
+        let body = module.add_function("emit", context.void_type().fn_type(&parameters, false), None);
+        assert_eq!(parameters.len(), 4);
+        let mut slots = BTreeMap::new();
+        bind_owner_outputs(body, 1, lanes, &mut slots).unwrap();
+        assert_eq!(slots.keys().copied().collect::<Vec<_>>(), vec![0, 3]);
+        let BoundOwnerResultSlot::Projected { owner, backing } = &slots[&0] else { panic!("projected backing"); };
+        assert_eq!(*owner, body.get_nth_param(1).unwrap().into_pointer_value());
+        assert_eq!(backing.pointer(), body.get_nth_param(2).unwrap().into_pointer_value());
+        assert_eq!(slots[&3].whole().unwrap(), body.get_nth_param(3).unwrap().into_pointer_value());
+    }
+
+    #[test]
     fn producer_receives_only_the_hidden_parameters_its_shape_selected() {
         use crate::scalar::OwnerResultSlot as Shape;
         let context = Context::create();
