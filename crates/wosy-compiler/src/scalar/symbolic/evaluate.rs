@@ -5837,10 +5837,9 @@ impl PreparedExecution<'_> {
             }
             _ => return None,
         };
-        let established = match &place {
-            SymbolicPlace::Index { .. } => indexed_address_is_in_range(self, root, &place, path, memory, initial),
-            _ => place.has_address(),
-        };
+        let established = if includes_indexed_projection(&place) {
+            indexed_address_is_in_range(self, root, &place, path, memory, initial)
+        } else { place.has_address() };
         (established && observed_pointer_operand(&Value::Place(place.clone()), memory))
             .then(|| freeze_array_place(&place, memory, matches!(place, SymbolicPlace::Index { .. } | SymbolicPlace::Field { .. })))
     }
@@ -6745,7 +6744,7 @@ impl PreparedExecution<'_> {
                     }
                 }
                 let place = if matches!(op.operation, Op::CheckedAddress(_)) {
-                    freeze_array_place(place, memory, matches!(place, SymbolicPlace::Index { .. }))
+                    freeze_array_place(place, memory, includes_indexed_projection(place))
                 } else if let Some((object, _, _, offset)) = backed_place_geometry(self, root, place, path, memory) {
                     SymbolicPlace::Raw { allocation: object.allocation.clone(), offset }
                 } else if contains_array_view(place) || rebound_storage(place, memory).is_some() {
@@ -7386,6 +7385,17 @@ fn freeze_array_place(place: &SymbolicPlace, memory: &Memory<Value>, retain_reco
     }
 }
 
+fn includes_indexed_projection(mut place: &SymbolicPlace) -> bool {
+    loop {
+        place = match place {
+            SymbolicPlace::Index { .. } => return true,
+            SymbolicPlace::Field { source, .. } | SymbolicPlace::Payload { source, .. }
+            | SymbolicPlace::ArrayView { source, .. } => source,
+            _ => return false,
+        };
+    }
+}
+
 fn contains_array_view(place: &SymbolicPlace) -> bool {
     let mut current = place;
     loop {
@@ -7474,7 +7484,7 @@ fn observed_pointer_operand(value: &Value, memory: &Memory<Value>) -> bool {
 fn indexed_address_is_in_range(evaluator: &mut PreparedExecution<'_>, root: &Root,
     place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>, initial: &InitialArrays,
 ) -> bool {
-    let SymbolicPlace::Index { source, index } = place else { return false; };
+    if !includes_indexed_projection(place) { return false; }
     // A fixed field of an allocation-backed record has no separate array
     // snapshot to inspect. Use the exact nominal projection, check every
     // logical index, and require a live aligned lane in the same backing.
@@ -7483,6 +7493,14 @@ fn indexed_address_is_in_range(evaluator: &mut PreparedExecution<'_>, root: &Roo
         return raw.span(path, &address, &layout)
             .is_some_and(|inside| path.fact(&inside) == ConditionFact::AlwaysTrue);
     }
+    let (source, index) = match place {
+        SymbolicPlace::Index { source, index } => (source, index),
+        SymbolicPlace::Field { source, .. } | SymbolicPlace::Payload { source, .. }
+        | SymbolicPlace::ArrayView { source, .. } =>
+            return observed_aggregate_ancestor(place, path, memory, initial).is_some()
+                && indexed_address_is_in_range(evaluator, root, source, path, memory, initial),
+        _ => return false,
+    };
     let extent = match observed_aggregate_ancestor(source, path, memory, initial) {
         Some(Value::Array(array)) => ArrayIndex::from(array.length()),
         Some(Value::SparseArray(array)) => array.extent.clone(),
