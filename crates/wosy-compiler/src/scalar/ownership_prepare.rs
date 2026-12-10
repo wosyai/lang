@@ -574,7 +574,7 @@ pub(super) struct ClosureConstruction {
     pub(super) cells: Vec<SemanticCaptureFact>,
 }
 
-fn closure_constructions(
+pub(super) fn closure_constructions(
     session: &mut SemanticQuerySession<'_>,
     parent: &SemanticExecutionAddress,
 ) -> Result<Vec<ClosureConstruction>, MissingPlaceFact> {
