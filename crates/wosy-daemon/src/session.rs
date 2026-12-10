@@ -3,7 +3,7 @@
 //! compiler verdicts, current operands, or resolved project inputs.
 use crate::{
     comptime::{accept_with_source, bind_retained_values, ComptimeInputs, ComptimeValue, EvaluatorCode, ExpectedInvocation, FragmentAnchor, WatchEvidence},
-    graph::{Error, GraphStore, JobClaim, JobStatus, LeaseGrant, Node, Retainer, RootKind, SnapshotId},
+    graph::{EdgeKind, Error, GraphStore, JobClaim, JobStatus, LeaseGrant, Node, Retainer, RootKind, SnapshotId},
     projection::{admit_projection, restore_projection, ReadyProjection, RestoredProjection, BuildRecord, CheckRecord, Producer},
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedConfiguration, ResolvedRouting, RoutingError, SourceCatalog},
 };
