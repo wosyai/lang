@@ -118,6 +118,8 @@ pub(crate) enum OwnerResultSlot {
     /// Keep the owner receipt and independently store the backing and
     /// its typed retirement. The result pointer is not a release operand.
     Projected,
+    /// This public result shares the backing receipt of another lane.
+    SharedAlias { owner_output: usize },
 }
 
 impl OwnerResultAbi<'_> {
@@ -135,6 +137,11 @@ impl OwnerResultAbi<'_> {
         &self, prepared: &PreparedScalarProject, callee: &Context, output: usize,
     ) -> Result<ProjectedOwnerSite<'_>, OpenReleaseSchedule> {
         let lane = self.bind(prepared, callee)?.get(&output).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        if lane.returned_alias_outputs.len() != 1 {
+            return Err(OpenReleaseSchedule::SharedReturnedBacking {
+                outputs: lane.returned_alias_outputs.clone(),
+            });
+        }
         let Some(backing) = &lane.original_backing else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let ResourcePort::Binding { installed, receiver, .. } = &backing.resource
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
@@ -145,10 +152,37 @@ impl OwnerResultAbi<'_> {
         })
     }
 
+    /// The producer has one hidden obligation per backing, not per
+    /// exported reference. Caller paths must still bind the joint
+    /// lifetime before consuming this grouped layout.
+    pub(super) fn grouped_output_slot(
+        &self, prepared: &PreparedScalarProject, callee: &Context, output: usize,
+    ) -> Result<OwnerResultSlot, OpenReleaseSchedule> {
+        let lane = self.bind(prepared, callee)?.get(&output).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        if lane.returned_alias_outputs.len() == 1 {
+            return self.output_slot(prepared, callee, output);
+        }
+        let owner_output = *lane.returned_alias_outputs.first().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        if output != owner_output {
+            return Ok(OwnerResultSlot::SharedAlias { owner_output });
+        }
+        if lane.requires_original_base() {
+            if lane.original_backing.is_none() { return Err(OpenReleaseSchedule::MissingAnchor); }
+            Ok(OwnerResultSlot::Projected)
+        } else {
+            Ok(OwnerResultSlot::Whole)
+        }
+    }
+
     pub(super) fn output_slot(
         &self, prepared: &PreparedScalarProject, callee: &Context, output: usize,
     ) -> Result<OwnerResultSlot, OpenReleaseSchedule> {
         let lane = self.bind(prepared, callee)?.get(&output).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        if lane.returned_alias_outputs.len() != 1 {
+            return Err(OpenReleaseSchedule::SharedReturnedBacking {
+                outputs: lane.returned_alias_outputs.clone(),
+            });
+        }
         if lane.requires_original_base() {
             if lane.original_backing.is_none() {
                 return Err(OpenReleaseSchedule::MissingAnchor);
@@ -442,10 +476,17 @@ impl<'p> OwnershipDerivation<'p> {
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let mut outputs = BTreeMap::new();
         for row in selected {
-            let request = placement_for_binding(local, &row.allocation)?;
-            let derived = ownership_analysis::local_reference_owner_handoff(local, observed, request, row.output)?;
-            if outputs.insert(row.output, std::sync::Arc::new(derived)).is_some() {
+            if outputs.contains_key(&row.output) {
                 return Err(OpenReleaseSchedule::NoBranchPartition);
+            }
+            let request = placement_for_binding(local, &row.allocation)?;
+            let derived = std::sync::Arc::new(
+                ownership_analysis::local_reference_owner_handoff(local, observed, request, row.output)?
+            );
+            for &output in &derived.returned_alias_outputs {
+                if outputs.insert(output, derived.clone()).is_some() {
+                    return Err(OpenReleaseSchedule::NoBranchPartition);
+                }
             }
         }
         Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs })

@@ -1628,6 +1628,84 @@ struct Packet { u32 first; u32 second; }
     }
 
     #[test]
+    fn two_checked_result_lanes_share_one_original_owner_obligation() {
+        use super::super::ownership_analysis::{derive, BodyDerivation, OpenReleaseSchedule};
+        use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, OwnerResultPlacement};
+        let (prepared, root) = prepare(r#"
+struct Packet { u32 first; u32 second; }
+(*u32, *u32)() inspect = fn {
+    Packet packet = { .first = 7; .second = 11; };
+    &packet.first, &packet.second
+};
+"#);
+        let context = Context::validated(&root, None).unwrap();
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let BodyDerivation::Observed { local, .. } = &analysis.bodies[&context]
+            else { panic!("typed owner"); };
+        let [materialization] = local.topology().outgoing(local.bindings[0].install)
+            else { panic!("one materialization edge"); };
+        let materialization = super::super::ownership_analysis::edge_anchor(local, *materialization).unwrap();
+        let abi = analysis.owner_result_abi(&context, &[OwnerResultPlacement {
+            output: 1,
+            allocation: LocalStoragePlan {
+                receiver: local.resource_ports().bindings[0].clone(),
+                placement: LocalPlacement::Owned(materialization),
+            },
+        }]).expect("one proof for both aliases");
+        let lanes = abi.bind(&prepared, &context).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&lanes[&0], &lanes[&1]));
+        assert_eq!(lanes[&0].returned_alias_outputs, [0, 1]);
+        assert_eq!(lanes[&0].returned_owner.len(), 1);
+        assert_eq!(lanes[&0].returned_owner[0].output, 0);
+        assert_eq!(abi.output_slot(&prepared, &context, 1),
+            Err(OpenReleaseSchedule::SharedReturnedBacking { outputs: vec![0, 1] }));
+        use super::super::ownership_emission::OwnerResultSlot;
+        assert_eq!(abi.grouped_output_slot(&prepared, &context, 0), Ok(OwnerResultSlot::Projected));
+        assert_eq!(abi.grouped_output_slot(&prepared, &context, 1),
+            Ok(OwnerResultSlot::SharedAlias { owner_output: 0 }));
+    }
+
+    #[test]
+    fn keeping_one_of_two_result_aliases_retires_the_shared_backing_once() {
+        use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
+        use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, OwnerResultPlacement};
+        let (prepared, root) = prepare(r#"
+struct Packet { u8 payload; }
+(*Packet, *Packet)() make = fn {
+    Packet packet = { .payload = 7; };
+    &packet, &packet
+};
+u8() inspect = fn {
+    *Packet kept = make();
+    if (kept == null) { 0 } else { 1 }
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let prepared_owner = derive_from_roots(&prepared, [caller.clone()], |_, _| IndexRelation::Unknown, |_, _| None)
+            .expect("closed call");
+        let plan = &prepared_owner.analysis;
+        let BodyDerivation::Observed { local: receiver, .. } = &plan.bodies[&caller]
+            else { panic!("typed consumer"); };
+        let callee = plan.unique_observed_callee(&caller, 0).unwrap();
+        let BodyDerivation::Observed { local, .. } = &plan.bodies[&callee]
+            else { panic!("typed producer"); };
+        let [birth] = local.topology().outgoing(local.bindings[0].install) else { panic!("one acquisition"); };
+        let abi = plan.owner_result_abi(&callee, &[OwnerResultPlacement {
+            output: 0,
+            allocation: LocalStoragePlan {
+                receiver: local.resource_ports().bindings[0].clone(),
+                placement: LocalPlacement::Owned(super::super::ownership_analysis::edge_anchor(local, *birth).unwrap()),
+            },
+        }]).expect("one producer receipt");
+        let selected = receiver.calls[0].invocation.selection;
+        let retained = plan.returned_reference_from_abi(&caller, selected, 0, &abi)
+            .expect("the sibling lane was discarded at the call");
+        assert_eq!(retained.receiving_releases.len(), 1);
+        assert_eq!(retained.owner_handoff.returned_alias_outputs, [0, 1]);
+        assert!(plan.discarded_reference_from_abi(&caller, selected, 1, &abi).is_err());
+    }
+
+    #[test]
     fn locally_selected_callable_returns_its_backing_to_the_actual_caller() {
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
         let (prepared, root) = prepare(r#"

@@ -924,6 +924,8 @@ impl OwnershipDerivation<'_> {
         let reference = local.origin_ports().get(&loan.loan).cloned()
             .ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
         let owner_handoff = self.prepared_callee_handoff(&callee, position, handoff)?;
+        owner_handoff.verify_other_aliases_discarded(local, producer, position, None)
+            .map_err(Open::Caller)?;
         let optional = owner_handoff.exact_optional_result().map_err(Open::Callee)?;
         let mut input = ReleaseInputs::new(local, receives);
         let route = ownership_resources::local_imported_reference_release(&mut input, index, position, receiving, optional)
@@ -992,6 +994,8 @@ impl OwnershipDerivation<'_> {
         }
         let callee = self.unique_observed_callee(caller, index)?;
         let owner_handoff = self.prepared_callee_handoff(&callee, output, handoff)?;
+        owner_handoff.verify_other_aliases_discarded(local, producer, output, Some(use_site.commit))
+            .map_err(Open::Caller)?;
         let optional = owner_handoff.exact_optional_result().map_err(Open::Callee)?;
         let mut receives = ReleaseInputs::new(local, observed);
         let route = ownership_resources::local_discarded_reference_release(&mut receives, index, output, use_site.commit, optional)
@@ -1035,6 +1039,7 @@ pub(super) enum OpenReleaseSchedule {
     InvalidObligations(Vec<AnchoredViolation>),
     LiveTerminalOwner,
     NoBranchPartition,
+    SharedReturnedBacking { outputs: Vec<usize> },
     MissingOriginalBackingReceipt { executed: SemanticFlowPoint, output: usize },
     MissingCapturedAllocatorReceipt { executed: SemanticFlowPoint, output: usize },
     MissingAnchor,
@@ -1140,6 +1145,7 @@ pub(super) struct PlannedOwnerHandoff {
     /// The callee's actual checked address; when interior, the stored
     /// receipt must supply the original allocation base separately.
     pub(super) returned_addresses: Vec<super::ownership_subplaces::Path>,
+    pub(super) returned_alias_outputs: Vec<usize>,
     pub(super) original_backing: Option<OriginalBacking>,
     /// An individual custom backing retains this exact callback and its
     /// environment; it never silently becomes a standard allocation.
@@ -1149,6 +1155,33 @@ pub(super) struct PlannedOwnerHandoff {
 impl PlannedOwnerHandoff {
     pub(super) fn requires_original_base(&self) -> bool {
         self.returned_addresses.iter().any(|path| !path.suffix().is_empty())
+    }
+
+    /// With no live sibling, one receiver can own the backing. A
+    /// completely discarded group also has a single endpoint, provided
+    /// every lane is discarded by that exact consumer event.
+    fn verify_other_aliases_discarded(
+        &self, local: &LocalOriginFacts, producer: usize, selected: usize,
+        discarding: Option<super::ownership_origins::Point>,
+    ) -> Result<(), OpenReleaseSchedule> {
+        if self.returned_alias_outputs.as_slice() == [selected] { return Ok(()); }
+        let shared = || OpenReleaseSchedule::SharedReturnedBacking { outputs: self.returned_alias_outputs.clone() };
+        if self.returned_alias_outputs.binary_search(&selected).is_err()
+            || discarding.is_some() && self.returned_alias_outputs.first() != Some(&selected) {
+            return Err(shared());
+        }
+        let mut discarded = BTreeSet::new();
+        for row in local.transfers.iter().filter(|row| row.producer == producer && row.projection != selected
+            && self.returned_alias_outputs.binary_search(&row.projection).is_ok())
+        {
+            if !matches!(&row.target, TransferTarget::DiscardedOutput { .. })
+                || discarding.is_some_and(|endpoint| row.commit != endpoint)
+                || !discarded.insert(row.projection) {
+                return Err(shared());
+            }
+        }
+        if discarded.len() + 1 != self.returned_alias_outputs.len() { return Err(shared()); }
+        Ok(())
     }
 
     fn exact_optional_result(&self) -> Result<bool, OpenReleaseSchedule> {
@@ -1242,6 +1275,7 @@ fn anchor_owner_handoff(
     materialized_at: Option<usize>,
 ) -> Result<PlannedOwnerHandoff, OpenReleaseSchedule> {
     let returned_addresses = std::mem::take(&mut route.returned_addresses);
+    let returned_alias_outputs = std::mem::take(&mut route.returned_alias_outputs);
     let output = route.published;
     let rows = &route.obligations;
     let returned_owner = rows.handoffs.iter().map(|row| {
@@ -1261,7 +1295,7 @@ fn anchor_owner_handoff(
         Some(&BTreeSet::from([ownership_resources::State::Transferred]));
     let local_releases = anchor_release_schedule(local, ports, allocation, route)?;
     Ok(PlannedOwnerHandoff { owns_on_all_normal_returns, local_releases, returned_owner,
-        returned_addresses, original_backing: None, returned_allocator: None })
+        returned_addresses, returned_alias_outputs, original_backing: None, returned_allocator: None })
 }
 
 pub(super) fn edge_anchor(local: &LocalOriginFacts, index: usize) -> Result<SemanticFlowEdge, OpenReleaseSchedule> {

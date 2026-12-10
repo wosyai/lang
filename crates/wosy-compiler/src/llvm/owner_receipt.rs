@@ -266,7 +266,7 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         use crate::scalar::OwnerResultSlot as Shape;
         let pointer = context.ptr_type(AddressSpace::default());
         match shape {
-            Shape::ExistingResult => {}
+            Shape::ExistingResult | Shape::SharedAlias { .. } => {}
             Shape::Whole => parameters.push(pointer.into()),
             Shape::Projected => {
                 parameters.push(pointer.into());
@@ -283,7 +283,7 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         shape: crate::scalar::OwnerResultSlot, arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>,
     ) -> Result<Option<Self>, String> {
         use crate::scalar::OwnerResultSlot as Shape;
-        if shape == Shape::ExistingResult { return Ok(None); }
+        if matches!(shape, Shape::ExistingResult | Shape::SharedAlias { .. }) { return Ok(None); }
         let owner = if shape == Shape::Projected {
             OwnerReceipt::allocate_guarded_slot(context, state)?
         } else {
@@ -362,7 +362,7 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         function: FunctionValue<'ctx>, index: &mut u32, shape: crate::scalar::OwnerResultSlot,
     ) -> Result<Option<Self>, String> {
         use crate::scalar::OwnerResultSlot as Shape;
-        if shape == Shape::ExistingResult { return Ok(None); }
+        if matches!(shape, Shape::ExistingResult | Shape::SharedAlias { .. }) { return Ok(None); }
         let mut next = || {
             let param = function.get_nth_param(*index)
                 .ok_or("missing prepared ownership ABI parameter")?;

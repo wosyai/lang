@@ -1353,6 +1353,7 @@ pub(super) struct LocalReleaseRoute {
     pub(super) published: Option<usize>,
     /// Authored checked address, which is not necessarily the allocation base.
     pub(super) returned_addresses: Vec<Path>,
+    pub(super) returned_alias_outputs: Vec<usize>,
     pub(super) returned_allocator_version: Option<AllocatorVersion>,
     pub(super) argument: Option<ArgumentDeparture>,
     pub(super) obligations: Obligations,
@@ -1686,7 +1687,7 @@ pub(super) fn local_imported_reference_release(
         &[facts.completion], &overlay);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(LocalReleaseRoute { holders: BTreeSet::from([receiver]), published: None, returned_addresses: Vec::new(), returned_allocator_version: None, argument: None,
+    Ok(LocalReleaseRoute { holders: BTreeSet::from([receiver]), published: None, returned_addresses: Vec::new(), returned_alias_outputs: Vec::new(), returned_allocator_version: None, argument: None,
         obligations, terminal_states })
 }
 
@@ -1741,7 +1742,7 @@ pub(super) fn local_discarded_reference_release(
         &[facts.completion], &actions);
     let terminal_states = facts.terminal.and_then(|point| obligations.at.get(&point))
         .cloned().unwrap_or_default();
-    Ok(LocalReleaseRoute { holders: BTreeSet::from([0]), published: None, returned_addresses: Vec::new(), returned_allocator_version: None, argument: None,
+    Ok(LocalReleaseRoute { holders: BTreeSet::from([0]), published: None, returned_addresses: Vec::new(), returned_alias_outputs: Vec::new(), returned_allocator_version: None, argument: None,
         obligations, terminal_states })
 }
 
@@ -1919,7 +1920,7 @@ fn route_owner(
         }
     }
 
-    let returned_reference = if let Some(OwnerDeparture::ThroughReference(position)) = departure {
+    let mut prove_reference_output = |position| -> Result<PublishedReference, PendingRoute> {
         let mut producers = facts.checked_returns.iter().filter(|&&(index, _, _)| index == position);
         let &(_, at, origin) = producers.next().ok_or(PendingRoute::Escape)?;
         if producers.next().is_some() || at != facts.completion {
@@ -1970,10 +1971,33 @@ fn route_owner(
                 return Err(PendingRoute::Escape);
             }
         }
-        Some(PublishedReference { loans, origin, holder, optional, addresses: paths })
-    } else { None };
+        Ok(PublishedReference { loans, origin, holder, optional, addresses: paths })
+    };
+    let mut returned_references = BTreeMap::<usize, PublishedReference>::new();
+    if let Some(OwnerDeparture::ThroughReference(primary)) = departure {
+        let primary_plan = prove_reference_output(primary)?;
+        let holder = primary_plan.holder;
+        let optional = primary_plan.optional;
+        returned_references.insert(primary, primary_plan);
+        for (&output, loans) in &observed.call_ports.outputs {
+            if output == primary || !loans.iter().any(|loan| facts.sites.get(loan.0).is_some_and(|site|
+                matches!(&site.place.root, PlaceRoot::Storage(storage)
+                    if binding(storage).is_some_and(|holder| reached_holders.contains(&holder)))))
+            {
+                continue;
+            }
+            let sibling = prove_reference_output(output)?;
+            // One common backing can be published once. Different owners
+            // or a conditional missing alias need a partitioned route.
+            if sibling.holder != holder || optional || sibling.optional {
+                return Err(PendingRoute::Escape);
+            }
+            returned_references.insert(output, sibling);
+        }
+    }
+    drop(prove_reference_output);
 
-    if departure.is_some() && publications.is_empty() && returned_reference.is_none() {
+    if departure.is_some() && publications.is_empty() && returned_references.is_empty() {
         return Err(PendingRoute::UnresolvedTransport);
     }
     if facts.dynamic_writes.iter().any(|write| observed.reachable_dynamic_writes.contains(&write.at)
@@ -1997,9 +2021,8 @@ fn route_owner(
         || observed.escaping_captures().flat_map(|row| &row.possible_loans)
             .copied().any(refers_to_route)
         || observed.call_ports.outputs.iter().any(|(&position, loans)| loans.iter().copied().any(|loan|
-            refers_to_route(loan) && !matches!((departure, returned_reference.as_ref()),
-                (Some(OwnerDeparture::ThroughReference(output)), Some(returned))
-                    if output == position && returned.loans.contains(&loan))))
+            refers_to_route(loan) && !returned_references.get(&position)
+                .is_some_and(|returned| returned.loans.contains(&loan))))
         || observed.call_ports.arguments.iter().flat_map(|args| args.values().flatten()).copied().any(refers_to_route)
         || facts.places.iter().any(|row| {
             if row.intent != AccessIntent::ExposeRawAddress
@@ -2029,7 +2052,7 @@ fn route_owner(
         start_actions.entry(put).or_default().push(Effect::ProjectMove { from: staged, to: Holder(to) });
     }
     let mut handoffs = Vec::new();
-    if let Some(returned) = &returned_reference {
+    if let Some(returned) = returned_references.values().next() {
         handoffs.push(if returned.optional { Effect::PublishIfOwned(Holder(returned.holder)) }
             else { Effect::TransferToCaller(Holder(returned.holder)) });
     }
@@ -2164,7 +2187,7 @@ fn route_owner(
         let endpoint = facts.graph.edges[action.edge].to;
         let loans = examined_endpoints.entry(endpoint).or_insert_with(|| {
             solver.candidates_at(endpoint).filter(|(loan, origin)| refers_to_route(*loan)
-                && !(endpoint == facts.completion && returned_reference.as_ref().is_some_and(|returned|
+                && !(endpoint == facts.completion && returned_references.values().any(|returned|
                     returned.loans.contains(loan) && returned.origin == *origin)))
                 .collect::<Vec<_>>()
         });
@@ -2179,12 +2202,17 @@ fn route_owner(
         return Err(PendingRoute::UnresolvedTransport);
     }
     let published = match departure {
-        Some(OwnerDeparture::Return(output) | OwnerDeparture::ThroughReference(output)) => Some(output),
+        Some(OwnerDeparture::Return(output)) => Some(output),
+        Some(OwnerDeparture::ThroughReference(_)) => returned_references.keys().next().copied(),
         _ => None,
     };
     let argument = match departure { Some(OwnerDeparture::Argument(site)) => Some(site), _ => None };
+    let returned_alias_outputs = returned_references.keys().copied().collect();
+    let mut seen_addresses = HashSet::new();
+    let returned_addresses = returned_references.into_values().flat_map(|row| row.addresses)
+        .filter(|address| seen_addresses.insert(address.clone())).collect();
     Ok(LocalReleaseRoute { holders: reached_holders, published,
-        returned_addresses: returned_reference.map_or_else(Vec::new, |row| row.addresses), returned_allocator_version, argument, obligations, terminal_states })
+        returned_addresses, returned_alias_outputs, returned_allocator_version, argument, obligations, terminal_states })
 }
 
 #[cfg(test)]
