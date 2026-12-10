@@ -444,6 +444,29 @@ impl ProjectedRetainedReceivers<'_> {
 
     /// Ordinary lexical cleanup can consume the parked receipt only
     /// when the one scheduled move is on that exact scope's normal edge.
+    pub(crate) fn caller(&self) -> &super::SemanticExecutionAddress { &self.caller.scope }
+
+    pub(crate) fn ordinary_binding(
+        &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
+    ) -> Option<(SemanticFlowPoint, SemanticFlowPoint, SemanticFlowPoint)> {
+        let read = &self.use_site.effects;
+        if !std::ptr::eq(self.prepared, prepared) || &read.callee.scope != producer ||
+            self.caller.instance.is_some() || read.callee.instance.is_some()
+            || !read.single_normal_scope_successor
+        {
+            return None;
+        }
+        let mut install = None;
+        for (_, receiver) in &read.retained_aliases {
+            let ResourcePort::Binding { installed, .. } = receiver else { return None; };
+            if install.replace(*installed).is_some_and(|prior| prior != *installed) { return None; }
+        }
+        let [retirement] = read.receiving_releases.as_slice() else { return None; };
+        self.normal_scope_retirement(prepared, self.caller(), None,
+            read.executed, retirement.edge.from, self.use_site.owner_lane)?;
+        Some((read.executed, install?, retirement.edge.from))
+    }
+
     pub(crate) fn normal_scope_retirement(
         &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
         instance: Option<&super::SemanticInstanceId>, executed: SemanticFlowPoint,
@@ -456,6 +479,7 @@ impl ProjectedRetainedReceivers<'_> {
         {
             return None;
         }
+        if !self.use_site.effects.single_normal_scope_successor { return None; }
         let [retirement] = self.use_site.effects.receiving_releases.as_slice() else { return None; };
         let bound_owner = &self.use_site.effects.receiving_backing;
         let expected = match self.use_site.presence {

@@ -843,6 +843,7 @@ pub(super) struct ReturnedReferenceBoundary {
     pub(super) receiving_backing: ResourcePort,
     pub(super) owner_handoff: Arc<PlannedOwnerHandoff>,
     pub(super) receiving_releases: Vec<AnchoredRelease>,
+    pub(super) single_normal_scope_successor: bool,
 }
 
 enum CalleeHandoff<'a, 'p> {
@@ -938,10 +939,14 @@ impl OwnershipDerivation<'_> {
         let receiving_releases = anchor_release_schedule_with_receipt(
             local, local.resource_ports(), &receiving_backing, route, original_receipt)
             .map_err(Open::Caller)?;
+        let single_normal_scope_successor = if let [release] = receiving_releases.as_slice() {
+            let leave = local.points.get(&release.edge.from).copied().ok_or(Open::Caller(OpenReleaseSchedule::MissingAnchor))?;
+            sole_release_edge(local, leave, &receiving_releases).map_err(Open::Caller)?
+        } else { false };
         let retained_aliases = receivers.into_iter().map(|(output, receiver)|
             (output, local.resource_ports().bindings[receiver].clone())).collect();
         Ok(ReturnedReferenceBoundary { caller: caller.clone(), callee, executed,
-            reference, receiving_binding, retained_aliases, receiving_backing, owner_handoff, receiving_releases })
+            reference, receiving_binding, retained_aliases, receiving_backing, owner_handoff, receiving_releases, single_normal_scope_successor })
     }
 }
 
@@ -1011,12 +1016,19 @@ impl OwnershipDerivation<'_> {
         let receipt = optional.then_some((&allocation, ReleaseGuard::ReturnedOwner { executed: call.execution, output }));
         let caller_releases = anchor_release_schedule_with_receipt(local, &ports, &allocation, route, receipt)
             .map_err(Open::Caller)?;
-        let single_commit_successor = match (local.topology().outgoing(use_site.commit), caller_releases.as_slice()) {
-            ([successor], [release]) => edge_anchor(local, *successor).map_err(Open::Caller)? == release.edge,
-            _ => false,
-        };
+        let single_commit_successor = sole_release_edge(local, use_site.commit, &caller_releases)
+            .map_err(Open::Caller)?;
         Ok(DiscardedReferenceBoundary { callee, executed: call.execution, output,
             owner_handoff, caller_releases, single_commit_successor })
+    }
+}
+
+fn sole_release_edge(
+    local: &LocalOriginFacts, point: super::ownership_origins::Point, releases: &[AnchoredRelease],
+) -> Result<bool, OpenReleaseSchedule> {
+    match (local.topology().outgoing(point), releases) {
+        ([successor], [release]) => Ok(edge_anchor(local, *successor)? == release.edge),
+        _ => Ok(false),
     }
 }
 
