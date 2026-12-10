@@ -529,6 +529,7 @@ pub enum ProofVerificationStatus {
 /// authority's responsibility.
 pub struct ProofAuthority<P, C> {
     stack: Vec<ProofContext<P, C>>,
+    active_declarations: BTreeSet<P>,
     focused: bool,
     verified: BTreeMap<ProofContext<P, C>, VerifiedDerivation<ProofContext<P, C>>>,
     dependents: BTreeMap<ProofContext<P, C>, BTreeSet<ProofContext<P, C>>>,
@@ -540,6 +541,7 @@ impl<P, C> Default for ProofAuthority<P, C> {
     fn default() -> Self {
         Self {
             stack: Vec::new(),
+            active_declarations: BTreeSet::new(),
             focused: false,
             verified: BTreeMap::new(),
             dependents: BTreeMap::new(),
@@ -581,20 +583,29 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         }
     }
 
-    fn has_declaration_path(&self, start: &P, target: &P) -> bool {
+    fn reaches_declaration(&self, start: &P, mut target: impl FnMut(&P) -> bool) -> bool {
         let mut visited = BTreeSet::new();
         let mut work = vec![start];
         while let Some(now) = work.pop() {
-            if now == target {
-                return true;
-            }
-            if visited.insert(now) {
-                if let Some(edges) = self.declaration_edges.get(now) {
-                    work.extend(edges.keys());
-                }
+            if !visited.insert(now) { continue; }
+            if target(now) { return true; }
+            if let Some(edges) = self.declaration_edges.get(now) {
+                work.extend(edges.keys());
             }
         }
         false
+    }
+
+    fn enter(&mut self, context: &ProofContext<P, C>) {
+        let inserted = self.active_declarations.insert(context.declaration.clone());
+        debug_assert!(inserted);
+        self.stack.push(context.clone());
+    }
+
+    fn leave(&mut self) {
+        let departed = self.stack.pop().expect("active proof declaration");
+        let was_active = self.active_declarations.remove(&departed.declaration);
+        debug_assert!(was_active);
     }
 
     /// Before passing a fact into a still-running ancestor, check both its
@@ -602,8 +613,9 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
     /// depending on it. A scheduler must retain the original state whenever
     /// the certificate may not refine it.
     pub fn allows_ordinary_dependency(&self, consumer: &P, proof: &ProofContext<P, C>) -> bool {
-        matches!(self.status(proof), Ok(ProofVerificationStatus::Verified))
-            && !self.has_declaration_path(&proof.declaration, consumer)
+        self.verified.contains_key(proof)
+            && !self.reaches_declaration(&proof.declaration, |declaration|
+                declaration == consumer || self.active_declarations.contains(declaration))
     }
 
     /// Run the same authority checks in an isolated induction. No focused
@@ -614,16 +626,16 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         &mut self, context: ProofContext<P, C>,
         derive: impl FnOnce(&mut Self) -> Result<Option<VerifiedDerivation<ProofContext<P, C>>>, E>,
     ) -> Result<Option<ReturningInduction<ProofContext<P, C>>>, ProofAuthorityError<E>> {
-        if self.stack.iter().any(|active| active.declaration == context.declaration) {
+        if self.active_declarations.contains(&context.declaration) {
             return Err(ProofAuthorityError::DependencyCycle);
         }
         // Share the read-only dependency registry rather than cloning it.
         // Neither verify nor invalidate can publish or retire a certificate
         // during this nested hypothetical execution.
         let previous_focus = std::mem::replace(&mut self.focused, true);
-        self.stack.push(context.clone());
+        self.enter(&context);
         let result = derive(self);
-        self.stack.pop();
+        self.leave();
         self.focused = previous_focus;
         let Some(derivation) = result.map_err(ProofAuthorityError::Derivation)? else { return Ok(None); };
         self.validate_dependencies(&context, &derivation)?;
@@ -647,8 +659,12 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
     fn validate_dependencies<E>(
         &self, context: &ProofContext<P, C>, summary: &VerifiedDerivation<ProofContext<P, C>>,
     ) -> Result<(), ProofAuthorityError<E>> {
+        let mut checked_declarations = BTreeSet::new();
         for dependency in &summary.dependencies {
-            if self.has_declaration_path(&dependency.declaration, &context.declaration) {
+            if checked_declarations.insert(&dependency.declaration)
+                && self.reaches_declaration(&dependency.declaration, |declaration|
+                    declaration == &context.declaration)
+            {
                 return Err(ProofAuthorityError::DependencyCycle);
             }
             if !self.verified.contains_key(dependency) {
@@ -667,13 +683,13 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         derive: impl FnOnce(&mut Self) -> Result<Option<VerifiedDerivation<ProofContext<P, C>>>, E>,
     ) -> Result<(), ProofAuthorityError<E>> {
         if self.focused { return Err(ProofAuthorityError::UnverifiedDependency); }
-        if self.stack.iter().any(|active| active.declaration == context.declaration) {
+        if self.active_declarations.contains(&context.declaration) {
             return Err(ProofAuthorityError::DependencyCycle);
         }
         self.invalidate(&context);
-        self.stack.push(context.clone());
+        self.enter(&context);
         let result = derive(self);
-        self.stack.pop();
+        self.leave();
         if let Some(summary) = result.map_err(ProofAuthorityError::Derivation)? {
             self.validate_dependencies(&context, &summary)?;
             for dependency in &summary.dependencies {
@@ -695,9 +711,10 @@ impl<P: Ord + Clone, C: Ord + Clone> ProofAuthority<P, C> {
         &self,
         context: &ProofContext<P, C>,
     ) -> Result<Option<&VerifiedDerivation<ProofContext<P, C>>>, ProofAuthorityError<std::convert::Infallible>> {
-        if self.stack.iter().any(|active| {
-            self.has_declaration_path(&context.declaration, &active.declaration)
-        }) {
+        if !self.active_declarations.is_empty()
+            && self.reaches_declaration(&context.declaration, |declaration|
+                self.active_declarations.contains(declaration))
+        {
             return Err(ProofAuthorityError::DependencyCycle);
         }
         Ok(self.verified.get(context))
@@ -883,6 +900,34 @@ mod authority_tests {
             }),
             Err(ProofAuthorityError::DependencyCycle),
         );
+    }
+
+    #[test]
+    fn a_diamond_checks_each_declaration_once_and_cannot_reenter_an_older_active_proof() {
+        let mut authority = ProofAuthority::default();
+        for (declaration, dependencies) in [
+            ("base", &[][..]), ("left", &["base"][..]), ("right", &["base"][..]),
+            ("top", &["left", "right"][..]),
+        ] {
+            authority.verify(key(declaration, 1), |_| Ok::<_, ()>(Some(VerifiedDerivation {
+                dependencies: dependencies.iter().map(|declaration| key(declaration, 1)).collect(),
+            }))).unwrap();
+        }
+        let mut visited = BTreeSet::new();
+        assert!(!authority.reaches_declaration(&"top", |declaration| {
+            assert!(visited.insert(*declaration));
+            false
+        }));
+        assert_eq!(visited, BTreeSet::from(["base", "left", "right", "top"]));
+        authority.verify(key("base", 2), |outer| {
+            outer.verify(key("inner", 1), |inner| {
+                assert_eq!(inner.status(&key("top", 1)), Err(ProofAuthorityError::DependencyCycle));
+                assert!(!inner.allows_ordinary_dependency(&"unrelated", &key("top", 1)));
+                Ok::<_, ()>(None)
+            })?;
+            Ok::<_, ProofAuthorityError<()>>(None)
+        }).unwrap();
+        assert!(authority.allows_ordinary_dependency(&"unrelated", &key("top", 1)));
     }
 
     #[test]
