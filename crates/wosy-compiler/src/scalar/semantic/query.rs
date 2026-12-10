@@ -29,6 +29,7 @@ pub enum SemanticLexicalRoot {
     Callable(SemanticTemplateId),
     ModuleInitialization(SemanticModuleId),
     ProofTerm { module: SemanticModuleId, proof: String, ordinal: usize },
+    InstantiatedProofTerm { module: SemanticModuleId, proof: String, instance: SemanticInstanceId, ordinal: usize },
 }
 
 /// A selector for a live executable or check-only scope. Its relative positions are not
@@ -39,6 +40,7 @@ pub enum SemanticExecutionAddress {
     ModuleInitialization(SemanticModuleId),
     ProofTerm { module: SemanticModuleId, proof: String, ordinal: usize },
     Closure { root: SemanticLexicalRoot, path: Vec<SemanticClosureSite> },
+    InstantiatedProofTerm { module: SemanticModuleId, proof: String, instance: SemanticInstanceId, ordinal: usize },
 }
 
 impl From<SemanticTemplateId> for SemanticExecutionAddress {
@@ -242,8 +244,31 @@ enum Execution<'a> {
     },
 }
 
+fn instantiated_owner(
+    prepared: &PreparedScalarProject, root: &SemanticExecutionAddress,
+) -> Option<std::sync::Arc<PreparedProofInstance>> {
+    use SemanticExecutionAddress as Address;
+    match root {
+        Address::InstantiatedProofTerm { module, proof, instance, .. } |
+        Address::Closure { root: SemanticLexicalRoot::InstantiatedProofTerm { module, proof, instance, .. }, .. } =>
+            prepared.instantiated_proof_region_owner(module, proof, instance),
+        _ => None,
+    }
+}
+
+fn instantiated_region(
+    owner: &PreparedProofInstance, ordinal: usize,
+) -> SemanticLookup<&super::super::proof::PreparedProofRegion> {
+    match owner.regions.get(ordinal) {
+        Some(Some(region)) => SemanticLookup::Found(region),
+        Some(None) => SemanticLookup::Unavailable,
+        None => SemanticLookup::Absent,
+    }
+}
+
 fn execution<'a>(
     prepared: &'a PreparedScalarProject, subject: &SemanticExecutionAddress,
+    instantiation: Option<&'a PreparedProofInstance>,
 ) -> SemanticLookup<Execution<'a>> {
     use SemanticExecutionAddress as Address;
     match subject {
@@ -254,6 +279,13 @@ fn execution<'a>(
                 body: &region.calls, source: &declaration.source,
                 symbols: prepared.semantic_modules(), project: prepared.project(),
             }),
+        Address::InstantiatedProofTerm { ordinal, .. } => {
+            let Some(owner) = instantiation else { return SemanticLookup::Unavailable; };
+            instantiated_region(owner, *ordinal).map(|region| Execution::ProofTerm {
+                body: &region.calls, source: &owner.source,
+                symbols: prepared.semantic_modules(), project: prepared.project(),
+            })
+        }
         Address::Closure { root, path } => {
             let Some((first, rest)) = path.split_first() else { return SemanticLookup::Absent; };
             let mut result = match root {
@@ -263,6 +295,11 @@ fn execution<'a>(
                     .result.bind(|body| body.closure(*first)),
                 SemanticLexicalRoot::ProofTerm { module, proof, ordinal } => prepared.proof_region(module, proof, *ordinal)
                     .bind(|(_, region)| lexical::callable_closure(&region.calls, prepared.semantic_modules(), prepared.project(), *first)),
+                SemanticLexicalRoot::InstantiatedProofTerm { ordinal, .. } => {
+                    let Some(owner) = instantiation else { return SemanticLookup::Unavailable; };
+                    instantiated_region(owner, *ordinal).bind(|region|
+                        lexical::callable_closure(&region.calls, prepared.semantic_modules(), prepared.project(), *first))
+                }
             };
             for site in rest {
                 result = result.bind(|closure| closure.closure(*site));
@@ -284,11 +321,12 @@ impl PreparedScalarProject {
             Address::ModuleInitialization(module) => module,
             Address::Closure { root: SemanticLexicalRoot::Callable(template), .. } => &template.function.module,
             Address::Closure { root: SemanticLexicalRoot::ModuleInitialization(module), .. } => module,
-            Address::Closure { root: SemanticLexicalRoot::ProofTerm { .. }, .. } | Address::ProofTerm { .. } =>
+            Address::Closure { root: SemanticLexicalRoot::ProofTerm { .. } | SemanticLexicalRoot::InstantiatedProofTerm { .. }, .. }
+            | Address::ProofTerm { .. } | Address::InstantiatedProofTerm { .. } =>
                 return SemanticLookup::Absent,
         };
         self.semantic_modules().module(self.project(), module).bind(|module| {
-            execution(self, root).bind(|body| body.structure().1.get(ordinal).map_or(
+            execution(self, root, None).bind(|body| body.structure().1.get(ordinal).map_or(
                 SemanticLookup::Absent,
                 |metadata| SemanticLookup::Found(SourceSpan::new(module.source.clone(), metadata.span)),
             ))
@@ -376,22 +414,38 @@ impl<'a> Execution<'a> {
 
 fn capture_fact(
     prepared: &PreparedScalarProject, root: &SemanticExecutionAddress, slot: usize,
+    instantiation: Option<&PreparedProofInstance>,
 ) -> SemanticLookup<SemanticCaptureFact> {
-    if let SemanticExecutionAddress::ProofTerm { module, proof, ordinal } = root {
-        return prepared.proof_region(module, proof, *ordinal).bind(|(_, region)| {
+    use SemanticExecutionAddress as Address;
+    let proof_term = match root {
+        Address::ProofTerm { module, proof, ordinal } =>
+            Some((module, proof, None, prepared.proof_region(module, proof, *ordinal).map(|(_, region)| region))),
+        Address::InstantiatedProofTerm { module, proof, instance, ordinal } => {
+            let Some(owner) = instantiation else { return SemanticLookup::Unavailable; };
+            Some((module, proof, Some(instance), instantiated_region(owner, *ordinal)))
+        }
+        _ => None,
+    };
+    if let Some((module, proof, instance, region)) = proof_term {
+        return region.bind(|region| {
             let Some(parent) = region.captures.as_ref() else { return SemanticLookup::Absent; };
             let Some(capture) = region.calls.semantic_captures().get(slot) else { return SemanticLookup::Absent; };
             let Some(Some(storage)) = parent.sources.get(slot) else { return SemanticLookup::Unavailable; };
             let Some(ty) = prepared.semantic_modules().resolved_type(prepared.project(), &capture.ty)
                 else { return SemanticLookup::Unavailable; };
-            let parent_term = parent.parent_term;
-            let owner = if parent.closure_path.is_empty() {
-                SemanticExecutionAddress::ProofTerm { module: module.clone(), proof: proof.clone(), ordinal: parent_term }
-            } else {
-                SemanticExecutionAddress::Closure {
-                    root: SemanticLexicalRoot::ProofTerm { module: module.clone(), proof: proof.clone(), ordinal: parent_term },
+            let ordinal = parent.parent_term;
+            let module = module.clone();
+            let proof = proof.clone();
+            let owner = match (parent.closure_path.is_empty(), instance) {
+                (true, None) => Address::ProofTerm { module, proof, ordinal },
+                (true, Some(instance)) => Address::InstantiatedProofTerm { module, proof, instance: instance.clone(), ordinal },
+                (false, None) => Address::Closure {
+                    root: SemanticLexicalRoot::ProofTerm { module, proof, ordinal }, path: parent.closure_path.clone(),
+                },
+                (false, Some(instance)) => Address::Closure {
+                    root: SemanticLexicalRoot::InstantiatedProofTerm { module, proof, instance: instance.clone(), ordinal },
                     path: parent.closure_path.clone(),
-                }
+                },
             };
             SemanticLookup::Found(SemanticCaptureFact { owner, storage: storage.clone(), ty })
         });
@@ -405,8 +459,10 @@ fn capture_fact(
         SemanticLexicalRoot::ProofTerm { module, proof, ordinal } => SemanticExecutionAddress::ProofTerm {
             module: module.clone(), proof: proof.clone(), ordinal: *ordinal,
         },
+        SemanticLexicalRoot::InstantiatedProofTerm { module, proof, instance, ordinal } =>
+            Address::InstantiatedProofTerm { module: module.clone(), proof: proof.clone(), instance: instance.clone(), ordinal: *ordinal },
     };
-    let mut value = execution(prepared, &first);
+    let mut value = execution(prepared, &first, instantiation);
     let mut owners = Vec::with_capacity(path.len());
     for site in path {
         let owner = match value {
@@ -475,6 +531,14 @@ fn capture_fact(
 fn compare_query(
     prepared: &PreparedScalarProject, query: &SemanticQuery,
 ) -> SemanticLookup<SemanticFact> {
+    let instantiation = match query {
+        SemanticQuery::Operation { root, .. } | SemanticQuery::Invocation { root, .. }
+        | SemanticQuery::Projection { root, .. } | SemanticQuery::Storage { root, .. }
+        | SemanticQuery::Operands { root, .. } | SemanticQuery::Flow(root) | SemanticQuery::Capture { root, .. } =>
+            instantiated_owner(prepared, root),
+        _ => None,
+    };
+    let instantiation = instantiation.as_deref();
     match query {
         SemanticQuery::ModuleMember { module, name } =>
             prepared.semantic_module_member(module, name).result.map(SemanticFact::MemberType),
@@ -496,7 +560,7 @@ fn compare_query(
             prepared.semantic_definition(id).map(SemanticFact::Definition),
         SemanticQuery::NominalLayout(id) =>
             prepared.semantic_layout(id).map(SemanticFact::Layout),
-        SemanticQuery::Operation { root, ordinal } => execution(prepared, root)
+        SemanticQuery::Operation { root, ordinal } => execution(prepared, root, instantiation)
             .bind(|body| {
                 let (structure, occurrences) = body.structure();
                 let Some(row) = occurrences.get(*ordinal) else {
@@ -508,9 +572,9 @@ fn compare_query(
                 let constant = structure.constants.get(&reference::OccurrenceOrdinal(*ordinal)).cloned();
                 SemanticLookup::Found(SemanticFact::Operation { operation: row.operation, ty, constant })
             }),
-        SemanticQuery::Invocation { root, ordinal } => execution(prepared, root)
+        SemanticQuery::Invocation { root, ordinal } => execution(prepared, root, instantiation)
             .bind(|body| body.invocation(*ordinal).map(SemanticFact::Invocation)),
-        SemanticQuery::Projection { root, ordinal } => execution(prepared, root)
+        SemanticQuery::Projection { root, ordinal } => execution(prepared, root, instantiation)
             .bind(|body| {
                 if let Some(projection) = body.projection(*ordinal) {
                     return SemanticLookup::Found(SemanticFact::Projection(projection));
@@ -522,7 +586,7 @@ fn compare_query(
                     _ => SemanticLookup::Absent,
                 }
             }),
-        SemanticQuery::Storage { root, ordinal } => execution(prepared, root)
+        SemanticQuery::Storage { root, ordinal } => execution(prepared, root, instantiation)
             .bind(|body| {
                 let key = reference::OccurrenceOrdinal(*ordinal);
                 if let Some(storage) = body.storage(key) {
@@ -534,13 +598,13 @@ fn compare_query(
                     _ => SemanticLookup::Absent,
                 }
             }),
-        SemanticQuery::Operands { root, parent } => execution(prepared, root)
+        SemanticQuery::Operands { root, parent } => execution(prepared, root, instantiation)
             .bind(|body| body.operands(*parent)
                 .map_or(SemanticLookup::Absent, |operands| SemanticLookup::Found(SemanticFact::Operands(operands)))),
-        SemanticQuery::Flow(root) => execution(prepared, root)
+        SemanticQuery::Flow(root) => execution(prepared, root, instantiation)
             .map(|body| SemanticFact::Flow(body.flow())),
         SemanticQuery::Capture { root, slot } =>
-            capture_fact(prepared, root, *slot).map(SemanticFact::Capture),
+            capture_fact(prepared, root, *slot, instantiation).map(SemanticFact::Capture),
         // These borrowed results include provenance. An observer cannot
         // accidentally claim equivalence on those whole nodes.
         SemanticQuery::ModuleInitialization(_) | SemanticQuery::OrdinaryBody(_) =>

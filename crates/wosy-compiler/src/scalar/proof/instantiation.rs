@@ -1,0 +1,176 @@
+//! On-demand proof typing belongs to Prepare, not to symbolic execution.
+//! An instance uses the existing retained proof syntax and semantic identity
+//! of its selected callable. The resulting terms and regions are immutable.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use super::{PreparedProofRegion, TypedProofForBinding, header_plan, typing};
+use super::super::{
+    Diagnostic, PreparedProofInput, PreparedScalarProject, ScalarDeclarationEnvironment, ScalarOutput,
+    ScalarOutputSequence, ScalarOverloadEnvironment, ScalarProject, ScalarType,
+    SemanticExecutionAddress, SemanticInstanceId, SemanticLookup, SemanticModuleId, SemanticPrimitive, SemanticType,
+    reference, semantic::SemanticModuleIndex, substitute_type,
+};
+use wosy_syntax::{ByteSpan, SourceIdentity};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PreparedProofInstantiationError {
+    /// The declaration or exact callable identity is not in this snapshot.
+    WrongTarget,
+    /// Eager material already exists; use the ordinary prepared plan.
+    AlreadyPrepared,
+    /// This signature cannot bind the authored input/output positions.
+    IncompatibleHeader,
+    /// The selected executable type could not be resolved in this Prepare.
+    Unavailable,
+    Diagnostics(Vec<Diagnostic>),
+}
+
+#[derive(PartialEq)]
+pub struct PreparedProofInstance {
+    pub(in crate::scalar) module: SemanticModuleId,
+    pub(in crate::scalar) proof: String,
+    pub(in crate::scalar) source: SourceIdentity,
+    binding: TypedProofForBinding,
+    pub(in crate::scalar) regions: Vec<Option<PreparedProofRegion>>,
+}
+
+impl PreparedProofInstance {
+    pub fn binding(&self) -> &TypedProofForBinding { &self.binding }
+    pub fn address(&self, ordinal: usize) -> Option<SemanticExecutionAddress> {
+        self.regions.get(ordinal)?.as_ref()?;
+        Some(SemanticExecutionAddress::InstantiatedProofTerm {
+            module: self.module.clone(), proof: self.proof.clone(),
+            instance: self.binding.instance.as_ref()?.clone(), ordinal,
+        })
+    }
+    pub fn inputs(&self, ordinal: usize) -> Option<&[PreparedProofInput]> {
+        self.regions.get(ordinal)?.as_ref().map(|region| region.parameters.as_slice())
+    }
+}
+
+type Key = (usize, SemanticInstanceId);
+type Materialization = Result<Arc<PreparedProofInstance>, PreparedProofInstantiationError>;
+
+pub(in crate::scalar) struct ProofInstantiations {
+    declarations: ScalarDeclarationEnvironment,
+    overloads: ScalarOverloadEnvironment,
+    entries: Mutex<HashMap<Key, Materialization>>,
+}
+
+impl ProofInstantiations {
+    pub(in crate::scalar) fn new(
+        declarations: ScalarDeclarationEnvironment, overloads: ScalarOverloadEnvironment,
+    ) -> Self {
+        Self { declarations, overloads, entries: Mutex::new(HashMap::new()) }
+    }
+
+    pub(in crate::scalar) fn get(&self, ordinal: usize, instance: &SemanticInstanceId) -> Option<Arc<PreparedProofInstance>> {
+        self.entries.lock().expect("proof instance registry").get(&(ordinal, instance.clone()))
+            .and_then(|entry| entry.as_ref().ok().cloned())
+    }
+
+    pub(in crate::scalar) fn materialize(
+        &self, prepared: &PreparedScalarProject, ordinal: usize, instance: &SemanticInstanceId,
+    ) -> Materialization {
+        use PreparedProofInstantiationError as Error;
+        let proof = prepared.proof_declarations().get(ordinal).ok_or(Error::WrongTarget)?;
+        let selector = prepared.proof_binding_selector(ordinal).ok_or(Error::WrongTarget)?;
+        if selector.external.is_some() || SemanticModuleId::from(&selector.module) != instance.template.function.module
+            || selector.member != instance.template.function.name
+        { return Err(Error::WrongTarget); }
+        if prepared.proof_plans(ordinal).iter().any(|plan| plan.instance.as_ref() == Some(instance)) {
+            return Err(Error::AlreadyPrepared);
+        }
+        if selector.incompatible_instances.contains(instance) { return Err(Error::IncompatibleHeader); }
+        let key = (ordinal, instance.clone());
+        if let Some(loaded) = self.entries.lock().expect("proof instance registry").get(&key).cloned() {
+            return loaded;
+        }
+        let project = prepared.project();
+        let symbols = prepared.semantic_modules();
+        let family = symbols.indexed_function(project, &instance.template.function).ok_or(Error::WrongTarget)?;
+        let candidates = if family.overload_arms.is_empty() { std::slice::from_ref(family) } else { &family.overload_arms };
+        let mut selected = candidates.iter().filter(|arm| symbols.template_id(
+            project, &instance.template.function, arm,
+        ).as_ref() == Some(&instance.template));
+        let arm = selected.next().ok_or(Error::WrongTarget)?;
+        if selected.next().is_some() { return Err(Error::Unavailable); }
+        if instance.template.instance(instance.type_arguments.clone()).as_ref() != Some(instance) {
+            return Err(Error::WrongTarget);
+        }
+        let result = (|| {
+            let arguments = instance.type_arguments.iter().map(|ty|
+                scalar_type(symbols, project, ty, proof.target.span)
+            ).collect::<Option<Vec<_>>>().ok_or(Error::Unavailable)?;
+            let substitution = arm.generic_parameters.iter().zip(arguments)
+                .map(|(binder, argument)| (binder.name.clone(), argument)).collect();
+            let ScalarType::Callable { parameters, outputs } = substitute_type(&arm.signature, &substitution)
+                else { return Err(Error::Unavailable); };
+            let mut binding = header_plan(proof, &selector.module, &selector.external, parameters, &outputs, Some(instance.clone()))
+                .ok_or(Error::IncompatibleHeader)?;
+            let (diagnostics, seeds) = typing::check_instance(prepared, ordinal, &mut binding, &self.declarations, &self.overloads);
+            if !diagnostics.is_empty() { return Err(Error::Diagnostics(diagnostics)); }
+            let regions = reference::resolve_instantiated_proof_regions(&project.modules, proof, seeds)
+                .map_err(Error::Diagnostics)?;
+            Ok(Arc::new(PreparedProofInstance { module: (&proof.source).into(), proof: proof.name.clone(), source: proof.source.clone(), binding, regions }))
+        })();
+        // Build without the registry lock. Concurrent preparation of the same
+        // immutable key resolves to the first published owned instance.
+        use std::collections::hash_map::Entry;
+        match self.entries.lock().expect("proof instance registry").entry(key) {
+            Entry::Vacant(slot) => slot.insert(result).clone(),
+            Entry::Occupied(mut slot) => {
+                if slot.get() != &result {
+                    let _ = slot.insert(Err(Error::Unavailable));
+                }
+                slot.get().clone()
+            }
+        }
+    }
+}
+
+fn scalar_type(
+    symbols: &SemanticModuleIndex, project: &ScalarProject, ty: &SemanticType, span: ByteSpan,
+) -> Option<ScalarType> {
+    use SemanticPrimitive as P;
+    use SemanticType as S;
+    use ScalarType as T;
+    let lower = |ty: &SemanticType| scalar_type(symbols, project, ty, span);
+    Some(match ty {
+        S::Primitive(primitive) => match primitive {
+            P::Unit => T::Unit, P::Bool => T::Bool, P::Char => T::Char, P::ArtifactId => T::ArtifactId,
+            P::StorageRegion => T::StorageRegion,
+            P::I8 => T::I8, P::I16 => T::I16, P::I32 => T::I32, P::I64 => T::I64, P::I128 => T::I128,
+            P::U8 => T::U8, P::U16 => T::U16, P::U32 => T::U32, P::U64 => T::U64, P::U128 => T::U128,
+            P::F32 => T::F32, P::F64 => T::F64,
+        },
+        S::RawPointer(inner) => T::RawPointer(Box::new(lower(inner)?)),
+        S::CheckedReference { mutability, inner } => T::CheckedReference {
+            mutability: *mutability, inner: Box::new(lower(inner)?),
+        },
+        S::Callable { outputs, parameters } => T::Callable {
+            outputs: ScalarOutputSequence { span, outputs: outputs.iter().map(|ty|
+                Some(ScalarOutput { span, ty: lower(ty)? })
+            ).collect::<Option<_>>()? },
+            parameters: parameters.iter().map(lower).collect::<Option<_>>()?,
+        },
+        S::Struct { module, name } => {
+            let SemanticLookup::Found(owner) = symbols.module(project, module) else { return None; };
+            let mut candidates = owner.structs.iter().filter(|declaration| &declaration.name == name);
+            let id = candidates.next()?.id.clone();
+            if candidates.next().is_some() { return None; }
+            T::Struct(id)
+        }
+        S::Enum { module, name } => {
+            let SemanticLookup::Found(owner) = symbols.module(project, module) else { return None; };
+            let mut candidates = owner.enums.iter().filter(|declaration| &declaration.name == name);
+            let id = candidates.next()?.id.clone();
+            if candidates.next().is_some() { return None; }
+            T::Enum(id)
+        }
+        S::Array { element, length } => T::Array { element: Box::new(lower(element)?), length: *length, length_span: span, span },
+        S::RuntimeArray { element } => T::RuntimeArray { element: Box::new(lower(element)?), span },
+        S::TypeParameter(_) => return None,
+    })
+}

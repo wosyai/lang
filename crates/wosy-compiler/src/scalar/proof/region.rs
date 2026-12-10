@@ -15,12 +15,14 @@ pub enum PreparedProofInput {
     RewriteHole,
 }
 
+#[derive(PartialEq)]
 pub(in crate::scalar) struct PreparedProofRegion {
     pub(in crate::scalar) parameters: Vec<PreparedProofInput>,
     pub(in crate::scalar) calls: reference::FunctionCallSites,
     pub(in crate::scalar) captures: Option<PreparedProofCaptures>,
 }
 
+#[derive(PartialEq)]
 pub(in crate::scalar) struct PreparedProofCaptures {
     pub(in crate::scalar) parent_term: usize,
     pub(in crate::scalar) closure_path: Vec<SemanticClosureSite>,

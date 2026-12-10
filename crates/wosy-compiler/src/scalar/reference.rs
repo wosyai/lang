@@ -8518,6 +8518,16 @@ pub(super) fn resolve_proof_families(
     if errors.is_empty() { Ok(regions) } else { Err(errors) }
 }
 
+pub(super) fn resolve_instantiated_proof_regions(
+    modules: &[ScalarModule], proof: &ProofDeclaration, seeds: Vec<Option<proof::ProofRegionSeed>>,
+) -> Result<Vec<Option<proof::PreparedProofRegion>>, Vec<Diagnostic>> {
+    let views = modules.iter().map(CallResolutionModule::module).collect::<Vec<_>>();
+    let declarations = CallDeclarationIndex::new(&views);
+    let mut errors = Vec::new();
+    let regions = prepare_proof_regions(proof, seeds, &declarations, &mut errors);
+    if errors.is_empty() { Ok(regions) } else { Err(errors) }
+}
+
 fn prepare_proof_regions(
     proof: &ProofDeclaration, mut seeds: Vec<Option<proof::ProofRegionSeed>>,
     declarations: &CallDeclarationIndex<'_>, errors: &mut Vec<Diagnostic>,

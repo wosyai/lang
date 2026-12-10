@@ -504,7 +504,41 @@ pub(super) fn check(
     overloads: &ScalarOverloadEnvironment,
 ) -> (Vec<Diagnostic>, ProofRegionSeeds) {
     if proofs.is_empty() { return (Vec::new(), Vec::new()); }
-    let modules: Vec<_> = project.modules.iter().map(|module| ScalarModuleTyping {
+    let modules = modules(project);
+    let proof_signatures = namespace(proofs, |ordinal, signature| {
+        signature.extend(bindings[ordinal].iter().map(|plan| plan.inputs.clone()));
+    });
+    let mut diagnostics = Vec::new();
+    let mut regions = Vec::new();
+    for (proof, family) in proofs.iter().zip(bindings) {
+        let mut family_regions = Vec::new();
+        for binding in family {
+            let (mut errors, seeds) = check_one(project, &modules, proof, binding,
+                declarations, overloads, &proof_signatures);
+            diagnostics.append(&mut errors);
+            family_regions.push(seeds);
+        }
+        regions.push(family_regions);
+    }
+    (diagnostics, regions)
+}
+
+pub(super) fn check_instance(
+    prepared: &super::super::PreparedScalarProject, ordinal: usize, binding: &mut TypedProofForBinding,
+    declarations: &ScalarDeclarationEnvironment, overloads: &ScalarOverloadEnvironment,
+) -> (Vec<Diagnostic>, Vec<Option<ProofRegionSeed>>) {
+    let project = prepared.project();
+    let proofs = prepared.proof_declarations();
+    let proof_signatures = namespace(proofs, |index, signature| {
+        signature.extend(prepared.proof_plans(index).iter().map(|plan| plan.inputs.clone()));
+        if ordinal == index { signature.push(binding.inputs.clone()); }
+    });
+    check_one(project, &modules(project), &proofs[ordinal], binding,
+        declarations, overloads, &proof_signatures)
+}
+
+fn modules(project: &ScalarProject) -> Vec<ScalarModuleTyping<'_>> {
+    project.modules.iter().map(|module| ScalarModuleTyping {
         source: &module.source,
         members: &module.members,
         inferred_storage: &module.inferred_storage,
@@ -512,70 +546,73 @@ pub(super) fn check(
         structs: &module.structs,
         enums: &module.enums,
         target_layout: module.target_layout,
-    }).collect();
-    let proof_signatures: ProofNamespace = proofs.iter().zip(bindings.iter()).enumerate()
-        .map(|(ordinal, (proof, plans))| ((proof.source.clone(), proof.name.clone()),
-            (ordinal, proof.inputs.len(), plans.iter().map(|plan| plan.inputs.clone()).collect())))
-        .collect();
-    let mut diagnostics = Vec::new();
-    let mut regions = Vec::new();
-    for (proof, family) in proofs.iter().zip(bindings) {
-        let Some((module, owner)) = project.modules.iter().enumerate().find(|(_, module)| module.source == proof.source)
-        else { continue };
-        let mut family_regions = Vec::new();
-        for binding in family {
-            let mut check = Checker {
-                module,
-                modules: &modules,
-                declarations,
-                overloads: overloads.typing(module),
-                proof_signatures: &proof_signatures,
-                regions: Vec::new(),
-                owners: ScalarAssignmentOwners::new(&[]),
-                diagnostics: Vec::new(),
-                terms: Vec::new(),
-                uses: Vec::new(),
-            };
-            let mut entry = module_scope(owner);
-            entry.extend(&proof.inputs, &binding.inputs, PreparedProofInput::CallInput);
-            let mut exit = entry.clone();
-            exit.extend(&proof.outputs, &binding.outputs, PreparedProofInput::CallOutput);
-            let applicability = proof.where_condition.as_ref().map(|condition| {
-                check.expression(condition, &entry, &entry, Some(&ScalarType::Bool));
-                check.last_term()
-            });
-            let decreases = proof.decreases.iter().map(|measure| {
-                let ty = check.expression(measure, &entry, &entry, None);
-                if !is_integer_type(&ty) && !matches!(ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Error) {
-                    check.reject(measure.span(), "proof decrease measure must be numeric");
-                }
-                check.last_term()
-            }).collect();
-            let universal_domains = proof.quantified.iter().enumerate().map(|(index, variable)| {
-                let ty = check.binding_type(&variable.syntax_type.syntax(), variable.syntax_type.span().start);
-                entry.insert(variable.name.clone(), ty.clone(), PreparedProofInput::Universal(index));
-                exit.insert(variable.name.clone(), ty.clone(), PreparedProofInput::Universal(index));
-                binding.quantified.push(ty);
-                variable.where_condition.as_ref().map(|condition| {
-                    check.expression(condition, &exit, &entry, Some(&ScalarType::Bool));
-                    check.last_term()
-                })
-            }).collect();
-            check.expression(&proof.conclusion, &exit, &entry, Some(&ScalarType::Bool));
-            let conclusion = check.last_term();
-            let witness_type = existential_type(&proof.conclusion, &mut check);
-            let steps = check.steps(&proof.steps, &exit, &entry, witness_type.as_ref());
-            binding.plan = Some(PreparedProofPlan {
-                applicability, universal_domains, conclusion, decreases, steps,
-            });
-            binding.terms = check.terms;
-            binding.uses = check.uses;
-            diagnostics.extend(check.diagnostics);
-            family_regions.push(check.regions);
+    }).collect()
+}
+
+fn namespace(
+    proofs: &[ProofDeclaration], mut collect: impl FnMut(usize, &mut Vec<Vec<ScalarType>>),
+) -> ProofNamespace {
+    proofs.iter().enumerate().map(|(ordinal, proof)| {
+        let mut signatures = Vec::new();
+        collect(ordinal, &mut signatures);
+        ((proof.source.clone(), proof.name.clone()), (ordinal, proof.inputs.len(), signatures))
+    }).collect()
+}
+
+fn check_one(
+    project: &ScalarProject, modules: &[ScalarModuleTyping<'_>], proof: &ProofDeclaration,
+    binding: &mut TypedProofForBinding, declarations: &ScalarDeclarationEnvironment,
+    overloads: &ScalarOverloadEnvironment, proof_signatures: &ProofNamespace,
+) -> (Vec<Diagnostic>, Vec<Option<ProofRegionSeed>>) {
+    let (module, owner) = project.modules.iter().enumerate().find(|(_, module)| module.source == proof.source)
+        .expect("proof declaration was registered against the prepared module");
+    let mut check = Checker {
+        module,
+        modules,
+        declarations,
+        overloads: overloads.typing(module),
+        proof_signatures,
+        regions: Vec::new(),
+        owners: ScalarAssignmentOwners::new(&[]),
+        diagnostics: Vec::new(),
+        terms: Vec::new(),
+        uses: Vec::new(),
+    };
+    let mut entry = module_scope(owner);
+    entry.extend(&proof.inputs, &binding.inputs, PreparedProofInput::CallInput);
+    let mut exit = entry.clone();
+    exit.extend(&proof.outputs, &binding.outputs, PreparedProofInput::CallOutput);
+    let applicability = proof.where_condition.as_ref().map(|condition| {
+        check.expression(condition, &entry, &entry, Some(&ScalarType::Bool));
+        check.last_term()
+    });
+    let decreases = proof.decreases.iter().map(|measure| {
+        let ty = check.expression(measure, &entry, &entry, None);
+        if !is_integer_type(&ty) && !matches!(ty, ScalarType::F32 | ScalarType::F64 | ScalarType::Error) {
+            check.reject(measure.span(), "proof decrease measure must be numeric");
         }
-        regions.push(family_regions);
-    }
-    (diagnostics, regions)
+        check.last_term()
+    }).collect();
+    let universal_domains = proof.quantified.iter().enumerate().map(|(index, variable)| {
+        let ty = check.binding_type(&variable.syntax_type.syntax(), variable.syntax_type.span().start);
+        entry.insert(variable.name.clone(), ty.clone(), PreparedProofInput::Universal(index));
+        exit.insert(variable.name.clone(), ty.clone(), PreparedProofInput::Universal(index));
+        binding.quantified.push(ty);
+        variable.where_condition.as_ref().map(|condition| {
+            check.expression(condition, &exit, &entry, Some(&ScalarType::Bool));
+            check.last_term()
+        })
+    }).collect();
+    check.expression(&proof.conclusion, &exit, &entry, Some(&ScalarType::Bool));
+    let conclusion = check.last_term();
+    let witness_type = existential_type(&proof.conclusion, &mut check);
+    let steps = check.steps(&proof.steps, &exit, &entry, witness_type.as_ref());
+    binding.plan = Some(PreparedProofPlan {
+        applicability, universal_domains, conclusion, decreases, steps,
+    });
+    binding.terms = check.terms;
+    binding.uses = check.uses;
+    (check.diagnostics, check.regions)
 }
 
 fn existential_type(goal: &ProofFormattedNode, checker: &mut Checker<'_>) -> Option<ScalarType> {

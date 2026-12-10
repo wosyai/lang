@@ -2,6 +2,9 @@
 mod typing;
 mod region;
 mod specializations;
+mod instantiation;
+pub(super) use instantiation::ProofInstantiations;
+pub use instantiation::{PreparedProofInstance, PreparedProofInstantiationError};
 pub(super) use region::{PreparedProofCaptures, PreparedProofRegion, PreparedProofRegions, ProofRegionSeed, ProofRegionSeeds};
 pub use region::PreparedProofInput;
 
@@ -542,6 +545,47 @@ proof mixed for local(a, b) -> (out) ensures (out || !out) {
         let Err(error) = prepare_text(text) else { panic!("mixed positions acquired a proof signature"); };
         assert!(error.diagnostics.iter().any(|diagnostic|
             diagnostic.message == "core.use arguments do not match any prepared proof signature"));
+    }
+
+    #[test]
+    fn a_concrete_generic_proof_region_is_materialized_in_its_own_prepare_only() {
+        use crate::{SemanticBodyId, SemanticExecutionAddress, SemanticFact, SemanticLookup,
+            SemanticPrimitive, SemanticQuery, SemanticType};
+        let source = r#"%%start
+generic T;
+T(T) identity = fn(n) { n };
+proof captured for identity(input) -> (out)
+ensures ({ u16 saved = out; exists (u16 i where i == saved) { i == saved } }) {}
+%%end"#;
+        let prepared = prepare_text(source).unwrap();
+        let other = prepare_text(source).unwrap();
+        assert!(prepared.proof_plans(0).is_empty());
+        let module = (&prepared.proof_declarations()[0].source).into();
+        let SemanticLookup::Found(SemanticFact::CallableTemplates(templates)) = prepared.semantic_queries()
+            .read(SemanticQuery::CallableTemplates(SemanticBodyId { module, name: "identity".into() }))
+        else { panic!("missing generic semantic template"); };
+        let [template] = templates.as_slice() else { panic!("ambiguous generic template"); };
+        let instance = template.instance(vec![SemanticType::Primitive(SemanticPrimitive::U16)]).unwrap();
+        let owned = prepared.materialize_proof_instance(0, &instance).unwrap();
+        let repeated = prepared.materialize_proof_instance(0, &instance).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&owned, &repeated));
+        assert_eq!(owned.binding().inputs, [ScalarType::U16]);
+        let root = owned.address(owned.binding().plan.as_ref().unwrap().conclusion).unwrap();
+        assert!(matches!(root, SemanticExecutionAddress::InstantiatedProofTerm { .. }));
+        assert!(matches!(prepared.semantic_queries().read(SemanticQuery::Flow(root.clone())),
+            SemanticLookup::Found(SemanticFact::Flow(_))));
+        assert!(matches!(other.semantic_queries().read(SemanticQuery::Flow(root.clone())), SemanticLookup::Unavailable));
+        let captures = (0..owned.binding().terms.len()).filter_map(|ordinal| {
+            let address = owned.address(ordinal)?;
+            match prepared.semantic_queries().read(SemanticQuery::Capture { root: address, slot: 0 }) {
+                SemanticLookup::Found(SemanticFact::Capture(capture)) => Some(capture), _ => None,
+            }
+        }).collect::<Vec<_>>();
+        assert_eq!(captures.len(), 2);
+        assert!(captures.iter().all(|capture| capture.owner == root));
+        let mut forged = instance;
+        forged.template.function.name = "not_the_target".into();
+        assert!(matches!(prepared.materialize_proof_instance(0, &forged), Err(PreparedProofInstantiationError::WrongTarget)));
     }
 
     #[test]

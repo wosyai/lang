@@ -66,7 +66,7 @@ impl SemanticModuleIndex {
 
     }
 
-    pub(super) fn indexed_function<'a>(&self, project: &'a ScalarProject, id: &SemanticBodyId) -> Option<&'a ScalarFunction> {
+    pub(in crate::scalar) fn indexed_function<'a>(&self, project: &'a ScalarProject, id: &SemanticBodyId) -> Option<&'a ScalarFunction> {
         let (module, item) = self.functions.get(id).copied().flatten()?;
         let ScalarItem::Function(function) = &project.modules[module].items[item] else { return None; };
         Some(function)

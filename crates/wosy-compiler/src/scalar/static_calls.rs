@@ -180,6 +180,7 @@ pub struct PreparedScalarProject {
     proof_plans: Vec<std::ops::Range<usize>>,
     proof_selectors: Vec<proof::PreparedProofSelector>,
     proof_regions: proof::PreparedProofRegions,
+    proof_instances: Option<Box<proof::ProofInstantiations>>,
     semantic_modules: std::sync::OnceLock<semantic::SemanticModuleIndex>,
     project: ScalarProject,
     calls: reference::ProjectCallSiteResults,
@@ -319,10 +320,30 @@ impl PreparedScalarProject {
             typed_proof_bindings.extend(plans);
             start..typed_proof_bindings.len()
         }).collect();
+        let proof_instances = (!proof_declarations.is_empty()).then(||
+            Box::new(proof::ProofInstantiations::new(declarations, overloads)));
         Ok(Self {
             project, calls, proof_declarations, typed_proof_bindings, proof_plans, proof_selectors, proof_regions,
-            semantic_modules,
+            proof_instances, semantic_modules,
         })
+    }
+
+    /// Materialize a selected concrete instance against this Prepare's
+    /// canonical identities. This is typing, not evidence of reachability.
+    pub fn materialize_proof_instance(
+        &self, declaration: usize, instance: &SemanticInstanceId,
+    ) -> Result<std::sync::Arc<proof::PreparedProofInstance>, proof::PreparedProofInstantiationError> {
+        self.proof_instances.as_ref().ok_or(proof::PreparedProofInstantiationError::WrongTarget)?
+            .materialize(self, declaration, instance)
+    }
+
+    pub(super) fn instantiated_proof_region_owner(
+        &self, module: &SemanticModuleId, proof: &str, instance: &SemanticInstanceId,
+    ) -> Option<std::sync::Arc<proof::PreparedProofInstance>> {
+        let SemanticLookup::Found(owner) = self.semantic_modules().module(&self.project, module) else { return None; };
+        let index = self.proof_declarations.iter().position(|entry|
+            entry.source == owner.source && entry.name == proof)?;
+        self.proof_instances.as_ref()?.get(index, instance)
     }
 
     /// Formal slots for one prepared proof term, in its original slot order.
