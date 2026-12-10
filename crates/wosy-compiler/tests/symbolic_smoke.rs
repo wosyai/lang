@@ -2348,3 +2348,86 @@ fn unfinished_main_cannot_make_a_real_callee_a_fallback_symbolic_root() {
         "do not replace a still-possible real call with arbitrary fallback inputs");
     assert!(engine.finish_closed_contracts(&roots).unwrap().is_none());
 }
+
+#[test]
+fn a_custom_allocation_failure_uses_the_selected_closure_and_skips_initializer() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Boxed { u8 value; }
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        bool() trial = fn {
+            u64 bytes_seen = 0;
+            u64 alignment_seen = 0;
+            u8 initializer_calls = 0;
+            Allocator heap = {
+                .alloc = fn(bytes, alignment) { bytes_seen = bytes; alignment_seen = alignment; null },
+                .free_all = fn {},
+            };
+            Boxed() make = fn {
+                initializer_calls = core.add_wrapping<u8>(initializer_calls, 1);
+                {.value = 42}
+            };
+            $heap Boxed item =? make();
+            &item == null && bytes_seen == 1 && alignment_seen == 1 && initializer_calls == 0
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "trial".into(),
+    }).result else { panic!("typed allocator fixture"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual trial flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let [callback] = run.calls.as_slice() else { panic!("only the real allocator callback should run"); };
+    assert!(matches!(callback.site, wosy_compiler::symbolic::ObservedCallSite::Allocation { .. }));
+    assert!(run.completed_call(0, callback.activation.id()).is_some_and(|row| !row.open && row.returning == 1));
+    assert!(matches!(run.returns.as_slice(), [row] if matches!(&row.outputs[..],
+        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn successful_custom_array_initialization_uses_returned_backing_bytes() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "allocator-array.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
+        bool() trial = fn {
+            *?u8 backing = null;
+            Allocator heap = {
+                .alloc = fn(size, align) { unsafe {
+                    backing = core.alloc(size, align, core.global_region());
+                    backing
+                } },
+                .free_all = fn { unsafe { core.free(backing, core.global_region()); }; },
+            };
+            $heap u8[] bytes =? [4, 9];
+            bool ok = if (&bytes == null) { backing == null } else { unsafe {
+                core.store<u8>(backing, 23);
+                bool result = bytes[0] == 23 && bytes[1] == 9 && core.array_len(&bytes) == 2;
+                core.invalidate(&bytes);
+                result
+            } };
+            core.free_all(heap);
+            ok
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "trial".into(),
+    }).result else { panic!("typed allocator fixture"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual trial flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 2, "classify the actual raw allocator's null and non-null outcomes");
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}

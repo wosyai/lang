@@ -110,6 +110,8 @@ impl SelectedCallee {
     }
 }
 
+enum AllocatorField { Allocate, FreeAll }
+
 #[derive(Clone, Debug)]
 struct CapturedCell {
     origin: SemanticCaptureFact,
@@ -786,6 +788,7 @@ enum Selected {
 enum Resume {
     Call { occurrence: usize, activation: ActivationId },
     Compound { site: SemanticAssignmentSite, lane: usize, activation: ActivationId },
+    Allocation { block: usize, item: usize, activation: ActivationId },
     Initialization { resume: Point },
 }
 
@@ -906,6 +909,13 @@ struct FrozenAssignment {
 }
 
 #[derive(Clone)]
+struct RawArrayInitialization {
+    view: ReboundArray,
+    payload: SemanticType,
+    layout: super::super::ScalarLayout,
+}
+
+#[derive(Clone)]
 struct Frame {
     graph: Arc<ExecutionGraph>,
     instance: Option<ActivationTarget>,
@@ -917,6 +927,8 @@ struct Frame {
     values: HashMap<Node, Vec<Value>>,
     expression_install: Option<FrozenAssignment>,
     materialized: BTreeMap<(usize, usize), bool>,
+    allocator_returns: BTreeMap<(usize, usize), Value>,
+    raw_array_initializers: BTreeMap<(usize, usize), RawArrayInitialization>,
     match_views: HashMap<usize, SymbolicEnum>,
     generations: HashMap<usize, Generation>,
     selected: HashMap<usize, Selected>,
@@ -930,7 +942,7 @@ struct Frame {
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>, demand_authority: Arc<()>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, materialized: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
+        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
     }
 
     fn attach_captures(&mut self, captures: Arc<[CapturedCell]>) {
@@ -956,7 +968,7 @@ struct Arrival {
 
 fn active_activation(state: &Arrival) -> Option<&ActivationId> {
     state.frames.iter().rev().find_map(|frame| match &frame.returns_to {
-        Some(Resume::Call { activation, .. } | Resume::Compound { activation, .. }) => Some(activation),
+        Some(Resume::Call { activation, .. } | Resume::Compound { activation, .. } | Resume::Allocation { activation, .. }) => Some(activation),
         _ => None,
     })
 }
@@ -972,13 +984,18 @@ pub struct ClosedReturn {
 pub enum ObservedCallSite {
     Expression(usize),
     Compound { site: SemanticAssignmentSite, lane: usize, destination: usize },
+    Allocation { block: usize, item: usize, allocator_operand: usize },
 }
 
 impl ObservedCallSite {
     /// An authored source anchor; for implicit operations this is not an
     /// expression invocation selector.
     pub fn source_ordinal(self) -> usize {
-        match self { Self::Expression(occurrence) => occurrence, Self::Compound { destination, .. } => destination }
+        match self {
+            Self::Expression(occurrence) => occurrence,
+            Self::Compound { destination, .. } => destination,
+            Self::Allocation { allocator_operand, .. } => allocator_operand,
+        }
     }
 }
 
@@ -2247,9 +2264,10 @@ impl PreparedExecution<'_> {
                         let [receiver] = binding.receivers.as_slice() else { return None; };
                         let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
                         let ty = receiver.ty.substitute_arguments(arguments)?;
-                        if binding.materialization != SemanticMaterialization::BeforeInitializer || receiver.allocator.is_some() {
+                        if binding.materialization != SemanticMaterialization::BeforeInitializer {
                             return None;
                         }
+                        let widens = matches!(&ty, SemanticType::RuntimeArray { .. });
                         let physical_type = match ty {
                             SemanticType::RuntimeArray { element } => {
                                 // Widening a fixed literal does not allocate
@@ -2275,19 +2293,101 @@ impl PreparedExecution<'_> {
                         };
                         let size = Term::constant(layout.size);
                         let align = Value::Integer(Term::constant(layout.alignment));
-                        let accepted = super::raw::allocation_requests(&state.path, &size, &align)?;
-                        Some((receiver.storage.clone(), success, failure, accepted))
+                        let allocator_operand = match receiver.allocator {
+                            Some(Node::Expression(operand)) => Some(operand), None => None, _ => return None,
+                        };
+                        Some((receiver.storage.clone(), success, failure, size, align, allocator_operand, widens, physical_type, layout))
                     })();
-                    let Some((storage, success, failure, accepted)) = request else {
+                    let Some((storage, success, failure, size, align, allocator_operand, widens, payload, layout)) = request else {
                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                         break 'step;
                     };
-                    for (path, _) in accepted {
-                        let mut next = state.clone();
-                        next.path = path;
-                        next.trace.push(TraceStep::Branch { root: root.clone(), edge: success });
-                        next.frames.last_mut().expect("materialization frame").materialized.insert((block, item), true);
-                        work.schedule((success.to, next), current_activation.as_ref());
+                    if let Some(operand) = allocator_operand {
+                        match frame.allocator_returns.remove(&(block, item)) {
+                            Some(Value::Null) => (),
+                            Some(Value::Place(SymbolicPlace::Raw { allocation, offset })) if widens => {
+                                let backing = (|| {
+                                    let SemanticType::Array { element, length } = &payload else { return None; };
+                                    let extent = Term::constant(*length);
+                                    let SemanticLookup::Found(element_layout) = self.type_layout(root, element) else { return None; };
+                                    let Some(Value::RawAllocation(data)) = initialized_cell(&allocation, &state.memory)
+                                        else { return None; };
+                                    let contained = data.backing_range(&state.path, &offset, &extent, &element_layout)?;
+                                    if state.path.fact(&contained) != ConditionFact::AlwaysTrue { return None; }
+                                    Some(RawArrayInitialization {
+                                        view: ReboundArray {
+                                            generation: ids.array_instance(), extent, element: (**element).clone(),
+                                            layout: element_layout, allocation, address: offset,
+                                        },
+                                        payload, layout,
+                                    })
+                                })();
+                                let Some(backing) = backing else {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                    break 'step;
+                                };
+                                frame.raw_array_initializers.insert((block, item), backing);
+                                frame.materialized.insert((block, item), true);
+                                state.trace.push(TraceStep::Branch { root: root.clone(), edge: success });
+                                work.schedule((success.to, state), current_activation.as_ref());
+                                break 'step;
+                            }
+                            // A successful callback needs a typed view of
+                            // its actual raw backing, never a fresh cell.
+                            Some(_) => {
+                                result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                break 'step;
+                            }
+                            None => {
+                                let Some(callee) = self.selected_allocator_callback(root, operand, frame, &state.memory) else {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                    break 'step;
+                                };
+                                let target = callee.target();
+                                let SemanticLookup::Found(callee_graph) = self.graph(&target.root()) else {
+                                    result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                                    break 'step;
+                                };
+                                let args = vec![Value::Integer(size), align];
+                                let activation = CallActivation::new(ids, target.clone(), args.clone(), (), state.path.clone(), &state.memory);
+                                let id = activation.id().clone();
+                                state.trace.push(TraceStep::AllocationCall {
+                                    caller: root.clone(), block, item, target: target.root(),
+                                    type_arguments: target.type_arguments().into(),
+                                });
+                                let observation = result.calls.len();
+                                result.register_call(ObservedCall {
+                                    caller: root.clone(), site: ObservedCallSite::Allocation { block, item, allocator_operand: operand },
+                                    activation,
+                                    selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
+                                    parent_activation: current_activation.clone().or_else(||
+                                        result.root_call.as_ref().map(|row| row.activation.id().clone())),
+                                    observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
+                                });
+                                let start = callee_graph.entry();
+                                let mut child = Frame::new(callee_graph, ready_inputs(&args),
+                                    Some(Resume::Allocation { block, item, activation: id.clone() }), Arc::clone(&demand_authority));
+                                child.instance = Some(target);
+                                if let SelectedCallee::Lexical(closure) = callee {
+                                    child.attach_captures(Arc::clone(&closure.captures));
+                                }
+                                state.frames.push(child);
+                                work.start(id, current_activation.as_ref(), observation, (start, state));
+                                break 'step;
+                            }
+                        }
+                    } else {
+                        let Some(accepted) = super::raw::allocation_requests(&state.path, &size, &align) else {
+                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                            break 'step;
+                        };
+                        for (path, _) in accepted {
+                            let mut next = state.clone();
+                            next.path = path;
+                            next.trace.push(TraceStep::Branch { root: root.clone(), edge: success });
+                            next.frames.last_mut().expect("materialization frame").materialized.insert((block, item), true);
+                            work.schedule((success.to, next), current_activation.as_ref());
+                        }
                     }
                     let slot = SymbolicPlace::Unbound(storage);
                     let frame = state.frames.last_mut().expect("materialization failure frame");
@@ -2854,7 +2954,7 @@ impl PreparedExecution<'_> {
                             ancestor.instance.as_ref() == Some(&selected_target))
                         {
                             let previous = match &prior.returns_to {
-                                Some(Resume::Call { activation, .. } | Resume::Compound { activation, .. }) => Some(activation.clone()),
+                                Some(Resume::Call { activation, .. } | Resume::Compound { activation, .. } | Resume::Allocation { activation, .. }) => Some(activation.clone()),
                                 _ => result.root_call.as_ref().map(|call| call.activation.id().clone()),
                             };
                             let same_arguments = args.len() == prior.arguments.len()
@@ -3129,6 +3229,24 @@ impl PreparedExecution<'_> {
                             frozen.installs[lane].1 = value.clone();
                             frozen.completed_lanes += 1;
                             state.trace.push(TraceStep::CompoundReturn { caller: parent.graph.root().clone(), site, lane });
+                            let row = result.call_returns.len();
+                            result.call_returns.push(ReturningState {
+                                activation: activation.clone(), outputs,
+                                memory: state.memory.clone(), path: state.path.clone(),
+                                observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
+                            });
+                            work.returned(&activation, row, (destination, state));
+                        }
+                        Some(Resume::Allocation { block, item, activation }) => {
+                            let parent = state.frames.last_mut().expect("fallible allocation caller");
+                            let destination = Point::MaterializeBinding { block, item };
+                            let [value] = outputs.as_slice() else {
+                                result.pending.push(PendingExecution { root: parent.graph.root().clone(), point: destination,
+                                    trace: state.trace, path: state.path });
+                                break 'step;
+                            };
+                            parent.allocator_returns.insert((block, item), value.clone());
+                            state.trace.push(TraceStep::AllocationReturn { caller: parent.graph.root().clone(), block, item });
                             let row = result.call_returns.len();
                             result.call_returns.push(ReturningState {
                                 activation: activation.clone(), outputs,
@@ -3597,20 +3715,38 @@ impl PreparedExecution<'_> {
         candidates.next().is_none().then_some(instance)
     }
 
+    fn selected_allocator_callback(
+        &mut self, root: &Root, operand: usize, frame: &Frame, memory: &Memory<Value>,
+    ) -> Option<SelectedCallee> {
+        let value = one(&frame.values, Node::Expression(operand))?;
+        let value = match value { Value::Place(place) => observe_place(place, memory)?, value => value };
+        let SemanticLookup::Found(operation) = self.operation(root, operand) else { return None; };
+        let args = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+        let ty = operation.ty.substitute_arguments(args)?;
+        let ty = if let SemanticType::CheckedReference { inner, .. } = &ty { inner.as_ref() } else { &ty };
+        self.allocator_callback(ty, value, AllocatorField::Allocate)
+    }
+
     fn observed_free_all(&mut self, inputs: &[SemanticType], arguments: &[Value]) -> Option<SelectedCallee> {
-        let ([SemanticType::Struct { module, name }], [Value::Record(instance)]) = (inputs, arguments) else {
-            return None;
-        };
+        let ([ty], [instance]) = (inputs, arguments) else { return None; };
+        self.allocator_callback(ty, instance, AllocatorField::FreeAll)
+    }
+
+    fn allocator_callback(&mut self, ty: &SemanticType, instance: &Value, field: AllocatorField) -> Option<SelectedCallee> {
+        let (SemanticType::Struct { module, name }, Value::Record(instance)) = (ty, instance) else { return None; };
         let id = SemanticNominalId { module: module.clone(), name: name.clone(),
             kind: super::super::SemanticNominalKind::Struct };
         let SemanticLookup::Found(protocol) = self.allocator_protocol(&id) else { return None; };
-        let SemanticProjection::Field { owner, name, bits: None, raw_receiver: false } = protocol.free_all?
-            else { return None; };
-        let callback = instance.field(&owner, &name)?;
-        let signature = SemanticType::Callable {
-            parameters: vec![], outputs: vec![SemanticType::Primitive(SemanticPrimitive::Unit)],
+        let (projection, parameters, outputs) = match field {
+            AllocatorField::Allocate => (
+                protocol.allocate, vec![SemanticType::Primitive(SemanticPrimitive::U64); 2],
+                vec![SemanticType::RawPointer(Box::new(SemanticType::Primitive(SemanticPrimitive::U8)))],
+            ),
+            AllocatorField::FreeAll => (protocol.free_all?, vec![], vec![SemanticType::Primitive(SemanticPrimitive::Unit)]),
         };
-        callable_value(callback, &signature)
+        let SemanticProjection::Field { owner, name, bits: None, raw_receiver: false } = projection else { return None; };
+        let callback = instance.field(&owner, &name)?;
+        callable_value(callback, &SemanticType::Callable { parameters, outputs })
     }
 
     fn observed_callable(
@@ -3756,9 +3892,12 @@ impl PreparedExecution<'_> {
                             one(&state.values, Node::Expression(primary)) else { return false; };
                     }
                 }
-                if binding.receivers.iter().any(|r| r.allocator.is_some()) { return false; }
+                let mut raw_initializer = state.raw_array_initializers.remove(&(block, item));
+                if binding.receivers.iter().any(|r| r.allocator.is_some())
+                    && (binding.receivers.len() != 1 || raw_initializer.is_none())
+                { return false; }
                 for receiver in binding.receivers {
-                    let initial = match &binding.initialization {
+                    let mut initial = match &binding.initialization {
                         SemanticBindingStep::Uninitialized => None,
                         SemanticBindingStep::Values { primary, secondary } => {
                             let primary = Node::Expression(*primary);
@@ -3793,6 +3932,17 @@ impl PreparedExecution<'_> {
                             )))
                         },
                     };
+                    if let Some(RawArrayInitialization { view, payload, layout }) = raw_initializer.take() {
+                        let Some(initialized) = initial.as_ref() else { return false; };
+                        let Some(Value::RawAllocation(data)) = initialized_cell(&view.allocation, memory)
+                            else { return false; };
+                        let Some((mut accepted, outside)) = data.written(path, &view.address, &payload, &layout, initialized)
+                            else { return false; };
+                        if !outside.is_empty() || accepted.len() != 1 { return false; }
+                        let (_, updated) = accepted.pop().expect("exact backing write");
+                        if !memory.write(ids, &view.allocation, Value::RawAllocation(updated)) { return false; }
+                        initial = Some(Value::ReboundArray(Arc::new(view)));
+                    }
                     let old = match &receiver.storage {
                         SemanticStorageFact::Local(local) => state.locals.get(local).cloned(),
                         SemanticStorageFact::Module(symbol) => modules.get(symbol).cloned(),
