@@ -244,13 +244,10 @@ pub(super) fn projected_descriptor_entry<'ctx>(
     if concrete.get_type() != expected {
         return Err("projected descriptor provider has a mismatched prepared result ABI".into());
     }
-    let mut slots = BTreeMap::new();
-    owner_receipt::bind_owner_outputs(concrete, authored_arguments, lanes.iter().copied(), &mut slots)?;
-    let mut bound_arguments = Vec::new();
-    for slot in slots.values() {
-        slot.append_arguments(&mut bound_arguments);
-    }
-    if authored_arguments.checked_add(bound_arguments.len()) != Some(bare.count_param_types() as usize) {
+    use crate::scalar::OwnerResultSlot as Shape;
+    let sidecars = lanes.iter().filter(|(_, shape)| matches!(shape,
+        Shape::Whole | Shape::Projected | Shape::ProjectedArray)).count();
+    if authored_arguments.checked_add(sidecars) != Some(bare.count_param_types() as usize) {
         return Err("projected descriptor lost a prepared ownership transport argument".into());
     }
     if carries_environment {
@@ -262,13 +259,10 @@ pub(super) fn projected_descriptor_entry<'ctx>(
         return Err("projected descriptor entry was reserved more than once".into());
     }
     let adapter = module.add_function(adapter_name, descriptor_type, Some(Linkage::Private));
-    slots.clear();
-    owner_receipt::bind_owner_outputs(adapter, authored_arguments, lanes.iter().copied(), &mut slots)?;
-    let mut arguments: Vec<BasicMetadataValueEnum<'ctx>> = adapter.get_param_iter()
-        .take(authored_arguments).map(Into::into).collect();
-    for receipt in slots.values() {
-        receipt.append_arguments(&mut arguments);
-    }
+    // Forward each packed receipt as received. The lexical view is
+    // the last descriptor argument and is not part of this provider.
+    let arguments: Vec<BasicMetadataValueEnum<'ctx>> = adapter.get_param_iter()
+        .take(bare.count_param_types() as usize).map(Into::into).collect();
     if arguments.len() != concrete.count_params() as usize {
         return Err("projected descriptor lost a prepared ownership transport argument".into());
     }

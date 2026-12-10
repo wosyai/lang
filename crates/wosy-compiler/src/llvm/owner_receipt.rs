@@ -46,17 +46,6 @@ impl<'ctx> OwnerReceipt<'ctx> {
         Ok(slot)
     }
 
-    fn allocate_projected_slot(
-        context: &'ctx Context, state: &EmitState<'ctx, '_>,
-        presence: crate::scalar::OwnerResultPresence,
-    ) -> Result<PointerValue<'ctx>, String> {
-        let slot = entry_alloca(state, receipt_type(context).into(), "projected_owner")?;
-        if presence == crate::scalar::OwnerResultPresence::SelectedByReceipt {
-            Self::write_owned(context, state.builder, slot, context.bool_type().const_zero())?;
-        }
-        Ok(slot)
-    }
-
     fn read_owned(
         context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
     ) -> Result<inkwell::values::IntValue<'ctx>, String> {
@@ -195,22 +184,10 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
         }
     }
 
-    pub(super) fn allocate(
-        context: &'ctx Context, state: &EmitState<'ctx, '_>,
-    ) -> Result<Self, String> {
-        Self::allocate_shape(context, state, false)
-    }
-
-    fn allocate_shape(
-        context: &'ctx Context, state: &EmitState<'ctx, '_>, carries_extent: bool,
-    ) -> Result<Self, String> {
-        entry_alloca(state, Self::ty(context, carries_extent).into(), "returned_original_backing")
-            .map(|pointer| Self(pointer, carries_extent))
-    }
-
     /// The parameter was reserved from the same prepared output plan as
     /// the caller's slot; it must never be an authored checked argument.
-    pub(super) fn from_output_parameter(pointer: PointerValue<'ctx>) -> Self { Self(pointer, false) }
+    #[cfg(test)]
+    fn from_output_parameter(pointer: PointerValue<'ctx>) -> Self { Self(pointer, false) }
 
     pub(super) fn pointer(&self) -> PointerValue<'ctx> { self.0 }
 
@@ -300,7 +277,7 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
 
 pub(super) enum BoundOwnerResultSlot<'ctx> {
     Whole(PointerValue<'ctx>),
-    Projected { owner: PointerValue<'ctx>, backing: ProjectedBackingSlot<'ctx> },
+    Projected { packed: PointerValue<'ctx>, owner: PointerValue<'ctx>, backing: ProjectedBackingSlot<'ctx> },
 }
 
 impl<'ctx> BoundOwnerResultSlot<'ctx> {
@@ -316,10 +293,21 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     }
 
     pub(super) fn append_arguments(&self, arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>) {
-        arguments.push(self.ownership_record().into());
-        if let Self::Projected { backing, .. } = self {
-            arguments.push(backing.pointer().into());
-        }
+        let parameter = match self { Self::Whole(owner) => *owner, Self::Projected { packed, .. } => *packed };
+        arguments.push(parameter.into());
+    }
+
+    fn packed_type(context: &'ctx Context, extent: bool) -> StructType<'ctx> {
+        context.struct_type(&[receipt_type(context).into(), ProjectedBackingSlot::ty(context, extent).into()], false)
+    }
+
+    fn project_fields(
+        context: &'ctx Context, builder: &Builder<'ctx>, packed: PointerValue<'ctx>, extent: bool,
+    ) -> Result<Self, String> {
+        let ty = Self::packed_type(context, extent);
+        let owner = builder.build_struct_gep(ty, packed, 0, "projected_owner").map_err(builder_error)?;
+        let backing = builder.build_struct_gep(ty, packed, 1, "projected_backing").map_err(builder_error)?;
+        Ok(Self::Projected { packed, owner, backing: ProjectedBackingSlot(backing, extent) })
     }
 
     pub(super) fn append_parameter_types(
@@ -330,17 +318,13 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         let pointer = context.ptr_type(AddressSpace::default());
         match shape {
             Shape::ExistingResult | Shape::SharedAlias { .. } => {}
-            Shape::Whole => parameters.push(pointer.into()),
-            Shape::Projected | Shape::ProjectedArray => {
-                parameters.push(pointer.into());
-                parameters.push(pointer.into());
-            }
+            Shape::Whole | Shape::Projected | Shape::ProjectedArray => parameters.push(pointer.into()),
         }
     }
 
     /// Stage exactly the hidden shape declared by the producing instance.
-    /// ExistingResult carries no ABI argument. For a projected result,
-    /// both pointers follow the normal result ABI in output-lane order.
+    /// ExistingResult carries no ABI argument. A projected result
+    /// adds one packed receipt pointer in output-lane order.
     pub(super) fn stage(
         context: &'ctx Context, state: &EmitState<'ctx, '_>,
         shape: crate::scalar::OwnerResultSlot, arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>,
@@ -357,15 +341,16 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     ) -> Result<Option<Self>, String> {
         use crate::scalar::OwnerResultSlot as Shape;
         if matches!(shape, Shape::ExistingResult | Shape::SharedAlias { .. }) { return Ok(None); }
-        let owner = if matches!(shape, Shape::Projected | Shape::ProjectedArray) {
-            OwnerReceipt::allocate_projected_slot(context, state, presence)?
-        } else {
-            OwnerReceipt::allocate_slot(context, state, whole_name)?
-        };
         let slot = if matches!(shape, Shape::Projected | Shape::ProjectedArray) {
-            Self::Projected { owner, backing: ProjectedBackingSlot::allocate_shape(context, state, shape == Shape::ProjectedArray)? }
+            let extent = shape == Shape::ProjectedArray;
+            let packed = entry_alloca(state, Self::packed_type(context, extent).into(), "returned_original_backing")?;
+            let slot = Self::project_fields(context, state.builder, packed, extent)?;
+            if presence == crate::scalar::OwnerResultPresence::SelectedByReceipt {
+                OwnerReceipt::write_owned(context, state.builder, slot.ownership_record(), context.bool_type().const_zero())?;
+            }
+            slot
         } else {
-            Self::Whole(owner)
+            Self::Whole(OwnerReceipt::allocate_slot(context, state, whole_name)?)
         };
         slot.append_arguments(arguments);
         Ok(Some(slot))
@@ -385,7 +370,7 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         self, destination: &Self, context: &'ctx Context, builder: &Builder<'ctx>,
         presence: crate::scalar::OwnerResultPresence,
     ) -> Result<inkwell::values::IntValue<'ctx>, String> {
-        let (Self::Projected { owner: old, backing }, Self::Projected { owner: new, backing: next }) =
+        let (Self::Projected { owner: old, backing, .. }, Self::Projected { owner: new, backing: next, .. }) =
             (self, destination) else { return Err("projected transfer requires matching result shapes".into()); };
         let live_before_move = || match presence {
             crate::scalar::OwnerResultPresence::OnEveryNormalReturn => Ok(context.bool_type().const_int(1, false)),
@@ -428,7 +413,7 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     fn retire_at_proven_authored_event(
         &self, context: &'ctx Context, builder: &Builder<'ctx>, remains_owned_on_other_paths: bool,
     ) -> Result<(), String> {
-        let Self::Projected { owner, backing } = self else {
+        let Self::Projected { owner, backing, .. } = self else {
             return Err("authored release requires the exact hidden owner receipt".into());
         };
         let release = OwnerReceipt::read_live_release(context, builder, *owner)?;
@@ -446,7 +431,7 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         self, context: &'ctx Context, builder: &Builder<'ctx>,
         presence: crate::scalar::OwnerResultPresence,
     ) -> Result<(), String> {
-        let Self::Projected { owner, backing } = self else {
+        let Self::Projected { owner, backing, .. } = self else {
             return Err("projected retirement requires the selected backing slot".into());
         };
         if presence == crate::scalar::OwnerResultPresence::OnEveryNormalReturn {
@@ -470,44 +455,45 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     /// Bind the same shape on the producing body. An absent or mismatched
     /// hidden parameter is not a permission to use the public address.
     pub(super) fn receive(
+        context: &'ctx Context, builder: &Builder<'ctx>,
         function: FunctionValue<'ctx>, index: &mut u32, shape: crate::scalar::OwnerResultSlot,
     ) -> Result<Option<Self>, String> {
         use crate::scalar::OwnerResultSlot as Shape;
         if matches!(shape, Shape::ExistingResult | Shape::SharedAlias { .. }) { return Ok(None); }
-        let mut next = || {
-            let param = function.get_nth_param(*index)
-                .ok_or("missing prepared ownership ABI parameter")?;
-            let BasicValueEnum::PointerValue(pointer) = param
-                else { return Err("prepared ownership ABI parameter is not a pointer"); };
-            *index += 1;
-            Ok(pointer)
-        };
-        let owner = next()?;
+        let pointer = take_owner_parameter(function, index)?;
         if matches!(shape, Shape::Projected | Shape::ProjectedArray) {
-            let backing = ProjectedBackingSlot(next()?, shape == Shape::ProjectedArray);
-            Ok(Some(Self::Projected { owner, backing }))
-        } else {
-            Ok(Some(Self::Whole(owner)))
-        }
+            Ok(Some(Self::project_fields(context, builder, pointer, shape == Shape::ProjectedArray)?))
+        } else { Ok(Some(Self::Whole(pointer))) }
     }
+}
+
+fn take_owner_parameter<'ctx>(
+    function: FunctionValue<'ctx>, index: &mut u32,
+) -> Result<PointerValue<'ctx>, String> {
+    let param = function.get_nth_param(*index).ok_or("missing prepared ownership ABI parameter")?;
+    let BasicValueEnum::PointerValue(pointer) = param
+        else { return Err("prepared ownership ABI parameter is not a pointer".into()); };
+    *index += 1;
+    Ok(pointer)
 }
 
 pub(super) fn bind_whole_owner_outputs<'ctx>(
     function: FunctionValue<'ctx>, first_parameter: usize, outputs: impl IntoIterator<Item = usize>,
     slots: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
 ) -> Result<(), String> {
-    bind_owner_outputs(function, first_parameter, outputs.into_iter().map(|lane| {
-        (lane, crate::scalar::OwnerResultSlot::Whole)
-    }), slots)
+    let mut index = u32::try_from(first_parameter).map_err(|_| "owner parameters exceeded the LLVM index range")?;
+    ordered_transport_slots(outputs.into_iter().map(|lane| (lane, crate::scalar::OwnerResultSlot::Whole)),
+        slots, |_, _| take_owner_parameter(function, &mut index).map(BoundOwnerResultSlot::Whole).map(Some))
 }
 
 pub(super) fn bind_owner_outputs<'ctx>(
+    context: &'ctx Context, builder: &Builder<'ctx>,
     function: FunctionValue<'ctx>, first_parameter: usize,
     outputs: impl IntoIterator<Item = (usize, crate::scalar::OwnerResultSlot)>,
     slots: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
 ) -> Result<(), String> {
     let mut index = u32::try_from(first_parameter).map_err(|_| "owner parameters exceeded the LLVM index range")?;
-    ordered_transport_slots(outputs, slots, |_, shape| BoundOwnerResultSlot::receive(function, &mut index, shape))
+    ordered_transport_slots(outputs, slots, |_, shape| BoundOwnerResultSlot::receive(context, builder, function, &mut index, shape))
 }
 
 /// Both ends consume the same ordered rows. A shared result chooses an
@@ -773,7 +759,7 @@ pub(super) fn publish_projected_field_array<'ctx, 'module>(
     if output != installed.authorization.output() {
         return Err("field publication bound to a different output".into());
     }
-    let Some(BoundOwnerResultSlot::Projected { owner, backing }) = state.return_owner_slots.get(&output)
+    let Some(BoundOwnerResultSlot::Projected { owner, backing, .. }) = state.return_owner_slots.get(&output)
         else { return Err("field backing has no complete owner result slot".into()); };
     let (owner, backing) = (*owner, ProjectedBackingSlot(backing.0, backing.1));
     let routine = projected_field_array_retirement(context, state, &backing, &installed.element)?;
@@ -1985,7 +1971,7 @@ pub(super) fn publish_projected_owner<'ctx, 'module>(
     let BoundProjectedMaterialization {
         output, allocated: materialized, allocation_type, captured_allocator, presence,
     } = original;
-    let Some(BoundOwnerResultSlot::Projected { owner: receipt, backing: projected }) =
+    let Some(BoundOwnerResultSlot::Projected { owner: receipt, backing: projected, .. }) =
         state.return_owner_slots.get(&output)
         else { return Err("projected backing has no complete selected owner slot".into()); };
     let (receipt, projected) = (*receipt, ProjectedBackingSlot(projected.0, projected.1));
@@ -2076,11 +2062,13 @@ mod projected_backing_tests {
             BoundOwnerResultSlot::append_parameter_types(&context, shape, &mut parameters);
         }
         let body = module.add_function("emit", context.void_type().fn_type(&parameters, false), None);
-        assert_eq!(parameters.len(), 4);
+        assert_eq!(parameters.len(), 3);
+        let builder = context.create_builder();
+        builder.position_at_end(context.append_basic_block(body, "entry"));
         let mut slots = BTreeMap::new();
-        bind_owner_outputs(body, 1, lanes, &mut slots).unwrap();
+        bind_owner_outputs(&context, &builder, body, 1, lanes, &mut slots).unwrap();
         assert_eq!(slots.keys().copied().collect::<Vec<_>>(), vec![0, 3]);
-        let BoundOwnerResultSlot::Projected { owner, backing } = &slots[&0] else { panic!("projected backing"); };
+        let BoundOwnerResultSlot::Projected { owner, backing, .. } = &slots[&0] else { panic!("projected backing"); };
         assert_eq!(*owner, body.get_nth_param(1).unwrap().into_pointer_value());
         assert_eq!(backing.pointer(), body.get_nth_param(2).unwrap().into_pointer_value());
         assert_eq!(slots[&3].whole().unwrap(), body.get_nth_param(3).unwrap().into_pointer_value());
@@ -2095,22 +2083,24 @@ mod projected_backing_tests {
         for shape in [Shape::ExistingResult, Shape::Whole, Shape::Projected] {
             BoundOwnerResultSlot::append_parameter_types(&context, shape, &mut parameters);
         }
-        assert_eq!(parameters.len(), 3);
+        assert_eq!(parameters.len(), 2);
         let callable = module.add_function("selected", context.void_type().fn_type(&parameters, false), None);
+        let builder = context.create_builder();
+        builder.position_at_end(context.append_basic_block(callable, "entry"));
         let mut position = 0;
-        assert!(BoundOwnerResultSlot::receive(callable, &mut position, Shape::ExistingResult).unwrap().is_none());
+        assert!(BoundOwnerResultSlot::receive(&context, &builder, callable, &mut position, Shape::ExistingResult).unwrap().is_none());
         assert_eq!(position, 0);
         let Some(BoundOwnerResultSlot::Whole(whole)) =
-            BoundOwnerResultSlot::receive(callable, &mut position, Shape::Whole).unwrap()
+            BoundOwnerResultSlot::receive(&context, &builder, callable, &mut position, Shape::Whole).unwrap()
             else { panic!("one whole-owner pointer"); };
         assert_eq!(whole, callable.get_nth_param(0).unwrap().into_pointer_value());
-        let Some(BoundOwnerResultSlot::Projected { owner, backing }) =
-            BoundOwnerResultSlot::receive(callable, &mut position, Shape::Projected).unwrap()
+        let Some(BoundOwnerResultSlot::Projected { owner, backing, .. }) =
+            BoundOwnerResultSlot::receive(&context, &builder, callable, &mut position, Shape::Projected).unwrap()
             else { panic!("two independent projected-owner pointers"); };
         assert_eq!(owner, callable.get_nth_param(1).unwrap().into_pointer_value());
         assert_eq!(backing.pointer(), callable.get_nth_param(2).unwrap().into_pointer_value());
         assert_eq!(position, 3);
-        assert!(BoundOwnerResultSlot::receive(callable, &mut position, Shape::Whole).is_err());
+        assert!(BoundOwnerResultSlot::receive(&context, &builder, callable, &mut position, Shape::Whole).is_err());
     }
 
     #[test]
@@ -2120,11 +2110,11 @@ mod projected_backing_tests {
         let module = context.create_module("array_backing_extent");
         let builder = context.create_builder();
         let pointer = context.ptr_type(AddressSpace::default());
-        let function = module.add_function("move_array", context.void_type().fn_type(&[pointer.into(); 4], false), None);
-        let mut cursor = 0;
-        let from = BoundOwnerResultSlot::receive(function, &mut cursor, Shape::ProjectedArray).unwrap().unwrap();
-        let incompatible = BoundOwnerResultSlot::receive(function, &mut cursor, Shape::Projected).unwrap().unwrap();
+        let function = module.add_function("move_array", context.void_type().fn_type(&[pointer.into(); 2], false), None);
         builder.position_at_end(context.append_basic_block(function, "entry"));
+        let mut cursor = 0;
+        let from = BoundOwnerResultSlot::receive(&context, &builder, function, &mut cursor, Shape::ProjectedArray).unwrap().unwrap();
+        let incompatible = BoundOwnerResultSlot::receive(&context, &builder, function, &mut cursor, Shape::Projected).unwrap().unwrap();
         let BoundOwnerResultSlot::Projected { backing, .. } = &from else { panic!("array backing"); };
         let typed_drop = module.add_function("typed_array_drop", backing.retirement_type(&context), None);
         let regular_drop = module.add_function("typed_regular_drop",
@@ -2147,12 +2137,12 @@ mod projected_backing_tests {
         let module = context.create_module("ownership_move");
         let builder = context.create_builder();
         let pointer = context.ptr_type(AddressSpace::default());
-        let function = module.add_function("transfer", context.void_type().fn_type(&[pointer.into(); 4], false), None);
+        let function = module.add_function("transfer", context.void_type().fn_type(&[pointer.into(); 2], false), None);
+        builder.position_at_end(context.append_basic_block(function, "entry"));
         let mut cursor = 0;
         let shape = crate::scalar::OwnerResultSlot::Projected;
-        let source = BoundOwnerResultSlot::receive(function, &mut cursor, shape).unwrap().unwrap();
-        let receiver = BoundOwnerResultSlot::receive(function, &mut cursor, shape).unwrap().unwrap();
-        builder.position_at_end(context.append_basic_block(function, "entry"));
+        let source = BoundOwnerResultSlot::receive(&context, &builder, function, &mut cursor, shape).unwrap().unwrap();
+        let receiver = BoundOwnerResultSlot::receive(&context, &builder, function, &mut cursor, shape).unwrap().unwrap();
         source.transfer_projected_to_empty(&receiver, &context, &builder).unwrap();
         builder.build_return(None).unwrap();
         module.verify().unwrap();
@@ -2171,11 +2161,11 @@ mod projected_backing_tests {
         let module = context.create_module("ownership_discard");
         let builder = context.create_builder();
         let pointer = context.ptr_type(AddressSpace::default());
-        let function = module.add_function("discard", context.void_type().fn_type(&[pointer.into(); 2], false), None);
-        let mut cursor = 0;
-        let slot = BoundOwnerResultSlot::receive(function, &mut cursor, crate::scalar::OwnerResultSlot::Projected)
-            .unwrap().expect("projected output slot");
+        let function = module.add_function("discard", context.void_type().fn_type(&[pointer.into(); 1], false), None);
         builder.position_at_end(context.append_basic_block(function, "entry"));
+        let mut cursor = 0;
+        let slot = BoundOwnerResultSlot::receive(&context, &builder, function, &mut cursor, crate::scalar::OwnerResultSlot::Projected)
+            .unwrap().expect("projected output slot");
         slot.retire_unused_projected(&context, &builder, crate::scalar::OwnerResultPresence::SelectedByReceipt).unwrap();
         builder.build_return(None).unwrap();
         module.verify().unwrap();
@@ -2193,11 +2183,11 @@ mod projected_backing_tests {
         let module = context.create_module("unconditional_owner_discard");
         let builder = context.create_builder();
         let pointer = context.ptr_type(AddressSpace::default());
-        let function = module.add_function("discard", context.void_type().fn_type(&[pointer.into(); 2], false), None);
-        let mut cursor = 0;
-        let slot = BoundOwnerResultSlot::receive(function, &mut cursor, crate::scalar::OwnerResultSlot::Projected)
-            .unwrap().expect("projected output slot");
+        let function = module.add_function("discard", context.void_type().fn_type(&[pointer.into(); 1], false), None);
         builder.position_at_end(context.append_basic_block(function, "entry"));
+        let mut cursor = 0;
+        let slot = BoundOwnerResultSlot::receive(&context, &builder, function, &mut cursor, crate::scalar::OwnerResultSlot::Projected)
+            .unwrap().expect("projected output slot");
         slot.retire_unused_projected(&context, &builder, crate::scalar::OwnerResultPresence::OnEveryNormalReturn).unwrap();
         builder.build_return(None).unwrap();
         module.verify().unwrap();

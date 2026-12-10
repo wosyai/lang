@@ -4213,7 +4213,7 @@ fn emit_project_function<'ctx, 'module>(
             if value_entry.is_some() {
                 return Err("this projected producer needs the corresponding private entry ABI".into());
             }
-            owner_receipt::bind_owner_outputs(value, parameters.len(), lanes.iter().copied(),
+            owner_receipt::bind_owner_outputs(context, builder, value, parameters.len(), lanes.iter().copied(),
                 &mut state.return_owner_slots)?;
         } else {
             whole()?;

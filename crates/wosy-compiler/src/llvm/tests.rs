@@ -1281,9 +1281,9 @@ fn prepared_projected_descriptor_forwards_one_group_and_preserves_the_lexical_en
     let module = context.create_module("projected_descriptor");
     let pointer = context.ptr_type(inkwell::AddressSpace::default());
     let i64 = context.i64_type();
-    let bare = i64.fn_type(&[i64.into(), pointer.into(), pointer.into()], false);
+    let bare = i64.fn_type(&[i64.into(), pointer.into()], false);
     let code = module.add_function("produce", bare, None);
-    let lexical_type = i64.fn_type(&[i64.into(), pointer.into(), pointer.into(), pointer.into()], false);
+    let lexical_type = i64.fn_type(&[i64.into(), pointer.into(), pointer.into()], false);
     let lexical = module.add_function("lexical", lexical_type, None);
     let lanes = [(0, Projected), (1, SharedAlias { owner_output: 0 })];
 
@@ -1296,7 +1296,7 @@ fn prepared_projected_descriptor_forwards_one_group_and_preserves_the_lexical_en
 
     module.verify().unwrap();
     let ir = descriptor.print_to_string().to_string();
-    assert!(ir.contains("call i64 @produce(i64 %0, ptr %1, ptr %2)"), "{ir}");
+    assert!(ir.contains("call i64 @produce(i64 %0, ptr %1)"), "{ir}");
     assert!(!ir.contains("load") && !ir.contains("store"), "{ir}");
 }
 
