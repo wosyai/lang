@@ -87,7 +87,9 @@ impl PureOp {
                     }
                 }
                 if let Some((fixed, symbolic)) = a.as_ref().map(|a| (a, right)).or_else(|| b.as_ref().map(|b| (b, left))) {
-                    if let Some(result) = bitwise_same_prefix(path, *operator, ty, fixed, symbolic) {
+                    if let Some(result) = bitwise_fixed_low_lanes(path, *operator, ty, fixed, symbolic)
+                        .or_else(|| bitwise_same_prefix(path, *operator, ty, fixed, symbolic))
+                    {
                         return one(result);
                     }
                 }
@@ -378,6 +380,33 @@ impl PureOp {
             _ => None,
         }
     }
+}
+
+/// Fixed low bits are a consequence of an exact integer residue, not
+/// the endpoints of its interval. Replacing those bits only translates
+/// that carrier and never creates an independent input.
+fn bitwise_fixed_low_lanes(
+    path: &PathCondition, op: BinaryOperator, ty: &IntegerType, mask: &BigInt, source: &Value,
+) -> Option<Value> {
+    if mask < &BigInt::ZERO || mask > ty.high() { return None; }
+    let (step, bias) = match source {
+        Value::ScaledInteger(value) => (&value.scale, &value.bias),
+        Value::IntegerQuotient(value) => (value.step(), value.offset()),
+        _ => return None,
+    };
+    if mask.bits() > step.magnitude().trailing_zeros()? { return None; }
+    let selected = bias & mask;
+    let shift = match op {
+        BinaryOperator::BitAnd => return Some(Value::Integer(Term::constant(selected))),
+        BinaryOperator::BitOr => mask - selected,
+        BinaryOperator::BitXor => mask - selected * 2_u8,
+        _ => return None,
+    };
+    Some(match source {
+        Value::ScaledInteger(value) => scaled_value(path, &value.translated(shift)),
+        Value::IntegerQuotient(value) => Value::IntegerQuotient(value.translated(shift)),
+        _ => return None,
+    })
 }
 
 /// If every potentially varying bit is kept, cleared, or inverted together,

@@ -88,6 +88,7 @@ impl IntegerQuotient {
     }
 
     pub(super) fn step(&self) -> &BigInt { &self.step }
+    pub(super) fn offset(&self) -> &BigInt { &self.offset }
 
     pub(super) fn affine_parts(&self) -> (Self, &BigInt, &BigInt) {
         (Self { step: BigInt::from(1), offset: BigInt::ZERO, ..self.clone() }, &self.step, &self.offset)

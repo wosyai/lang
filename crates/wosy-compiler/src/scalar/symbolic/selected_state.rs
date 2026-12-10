@@ -142,11 +142,7 @@ impl PreparedExecution<'_> {
                     let bounds = super::pure::integer_bounds(path, value)?;
                     let low = bounds.low?;
                     let high = bounds.high?;
-                    let step = match value {
-                        Value::ScaledInteger(scaled) => Some(BigInt::from(scaled.scale.magnitude().clone())),
-                        Value::IntegerQuotient(quotient) => Some(quotient.step().clone()),
-                        _ => None,
-                    };
+                    let step = exact_integer_step(value);
                     if let Some(step) = step.filter(|step| low != high && step > &BigInt::from(1)) {
                         strides.insert(IntegerProgression { low, high, step });
                         continue;
@@ -431,11 +427,7 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
         if let Value::IntegerFloat(image) = value {
             if image.order() != order { return None; }
             let integer = image.integer();
-            let step = match integer {
-                Value::ScaledInteger(value) if value.scale < BigInt::ZERO => -&value.scale,
-                Value::ScaledInteger(value) if value.scale > BigInt::ZERO => value.scale.clone(),
-                _ => BigInt::from(1),
-            };
+            let step = exact_integer_step(integer);
             let paths = if image.negative_zero() {
                 let is_zero = super::pure::integer_comparison(path, integer,
                     &Value::Integer(Term::constant(0)), super::Relation::Eq)?;
@@ -447,7 +439,14 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
             } else { vec![path.clone()] };
             for path in paths {
                 let bounds = super::pure::integer_bounds(&path, integer)?;
-                strides.insert(IntegerProgression { low: bounds.low?, high: bounds.high?, step: step.clone() });
+                let (low, high) = (bounds.low?, bounds.high?);
+                if low == high {
+                    let (_, rank) = FiniteOrder::observe(&image.at(&low)?)?;
+                    let rank = rank.exact_constant()?.clone();
+                    intervals.push(IntegerInterval { low: rank.clone(), high: rank });
+                } else {
+                    strides.insert(IntegerProgression { low, high, step: step.as_ref()?.clone() });
+                }
             }
         } else if let Value::RoundedIntegerFloat(image) = value {
             if image.order() != order { return None; }
@@ -564,6 +563,18 @@ fn integral_rank_image(order: FiniteOrder, low: u64, high: u64)
     Some((ranked, exact))
 }
 
+/// A DBM covers a contiguous difference interval. Scaling a difference
+/// or a monotone dense quotient instead exposes an arithmetic stride,
+/// which remains observable after an exact conversion to float.
+fn exact_integer_step(value: &Value) -> Option<BigInt> {
+    Some(match value {
+        Value::Integer(_) | Value::IntegerDifference(_) => BigInt::from(1),
+        Value::ScaledInteger(value) => BigInt::from(value.scale.magnitude().clone()),
+        Value::IntegerQuotient(value) => value.step().clone(),
+        _ => return None,
+    })
+}
+
 /// On a dense integer interval the exactly representable central
 /// part is a numeric progression; outside it, each IEEE value is
 /// itself an integer and all intermediate float ranks are attained.
@@ -572,15 +583,10 @@ fn project_dense_rounded_image(
 ) -> Option<(Vec<IntegerInterval>, Option<IntegerProgression>)> {
     let order = image.lattice();
     let integer = image.integer();
-    let dense = match integer {
-        Value::Integer(_) | Value::IntegerDifference(_) => true,
-        Value::ScaledInteger(value) => value.scale == BigInt::from(1) || value.scale == BigInt::from(-1),
-        _ => false,
-    };
-    if !dense { return None; }
     let bounds = super::pure::integer_bounds(path, integer)?;
     let low = bounds.low?;
     let high = bounds.high?;
+    if low != high && exact_integer_step(integer) != Some(BigInt::from(1)) { return None; }
     let digits = match order { FiniteOrder::F32 => 24_usize, FiniteOrder::F64 => 53, FiniteOrder::Char => return None };
     let central_max = BigInt::from(1) << digits;
     let central_min = -&central_max;

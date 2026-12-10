@@ -5227,3 +5227,56 @@ fn one_integer_from_a_sparse_rounded_float_image_is_authorable_without_float_den
     assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::Integer(intervals)
         if matches!(&intervals[..], [zero] if zero.low == 0.into() && zero.high == 0.into())));
 }
+
+#[test]
+fn fixed_low_bits_of_a_scaled_quotient_preserve_the_original_integer() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U64).unwrap();
+    let (path, input) = ty.constrain_input(&PathCondition::default(), Variable(123)).unwrap();
+    let val = |v: u64| Value::Integer(Term::constant(v));
+    let apply = |operation: PureOp, a, b| {
+        let transfer = operation.transfer(&path, &[a, b]).expect("typed residue composition");
+        assert_eq!(transfer.values.len(), 1);
+        assert!(transfer.arithmetic_violation.is_empty());
+        transfer.values.into_iter().next().unwrap().1
+    };
+    let quarter = apply(PureOp::DivTrunc(ty.clone()), Value::Integer(input), val(4));
+    let at_four = apply(PureOp::MulWrapping(ty.clone()), quarter, val(4));
+    let with_two = apply(PureOp::AddWrapping(ty.clone()), at_four.clone(), val(2));
+    let mask = |op| PureOp::Bitwise(op, ty.clone());
+    assert!(matches!(apply(mask(BinaryOperator::BitAnd), with_two.clone(), val(3)),
+        Value::Integer(bits) if bits == Term::constant(2)));
+    let toggled = apply(mask(BinaryOperator::BitXor), with_two, val(3));
+    let ored = apply(mask(BinaryOperator::BitOr), at_four, val(1));
+    let same = apply(PureOp::CompareIntegers(Relation::Eq), toggled, ored);
+    assert!(matches!(same, Value::Bool(test) if path.fact(&test) == ConditionFact::AlwaysTrue));
+}
+
+#[test]
+fn exact_float_conversion_keeps_the_stride_of_a_scaled_integer_quotient() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "float-quotient-witness-stride.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f32(u64) observe = fn(input) {
+            if (input < 40) {
+                u64 index = core.div_trunc<u64>(input, 2);
+                core.uint_to_float<f32>(index << 2)
+            } else { 0.0 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed exact float conversion"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared stride-carrying float conversion"); };
+    assert!(run.pending.is_empty() && !run.returns.is_empty());
+    let rows = run.returns.into_iter().map(|row| (row.path, row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::F32), &rows).unwrap();
+    assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::FloatProgressions { strides, .. }
+        if matches!(&strides[..], [band] if band.low == 0.into() && band.high == 76.into() && band.step == 4.into())),
+        "not all intermediate floats are attainable: {:?}", selected.value);
+}
