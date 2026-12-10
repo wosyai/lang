@@ -107,7 +107,12 @@ pub fn evaluate(
     fs::remove_file(ir)?;
     fs::remove_file(manifest_path)?;
     if let Err(error) = fs::rename(&temporary.0, &destination) {
-        if read_existing(&destination, selected.max_result_bytes)?.is_none() { return Err(error); }
+        let Some(published) = read_existing(&destination, selected.max_result_bytes)? else { return Err(error); };
+        if published != bytes {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                "equal comptime inputs yielded different concurrently evaluated values"));
+        }
+        verify_inputs()?;
     }
     Ok(value(preparation, &fragment, bytes))
 }

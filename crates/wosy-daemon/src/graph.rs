@@ -804,6 +804,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn maintenance_advances_past_live_leases_with_one_entry_per_page() {
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
+        let (first, nodes) = seed(1);
+        let first_id = graph.publish(&first, nodes).await.unwrap();
+        let owner = Retainer::from_authenticated([7; 32]);
+        let shared = first.roots[&RootKind::ExecutableSource];
+        // The retention set is larger than any one maintenance page.
+        let mut keep = Vec::new();
+        let mut expire = Vec::new();
+        for event in 2..15 {
+            let (candidate, _) = seed(event);
+            let root = graph.publish(&candidate, []).await.unwrap();
+            let deadline = if event % 2 == 0 { 1800 } else { 100 };
+            graph.renew_lease(owner, LeaseId([event; 32]), root, deadline).await.unwrap();
+            if event % 2 == 0 { keep.push(root); } else { expire.push(root); }
+        }
+        let active = JobRequest { phase: JobPhase::Prepare, producer: [4; 32], inputs: vec![shared] };
+        let job = graph.enqueue(first_id, active, JobPriority::Requested).await.unwrap();
+        let claim = JobClaim { worker_event: [1; 32], expires_unix_millis: 650 };
+        assert!(graph.claim_job(job, claim, 350).await.unwrap());
+        for _ in 0..50 {
+            assert!(matches!(graph.collect_graph(500, 1).await.unwrap(), Collection::Swept { .. }));
+        }
+        assert!(graph.snapshot(first_id).unwrap().is_some(), "running work lost its selected root");
+        for root in &keep { assert!(graph.snapshot(*root).unwrap().is_some()); }
+        for root in &expire { assert!(graph.snapshot(*root).unwrap().is_none()); }
+        for _ in 0..30 { graph.collect_graph(700, 1).await.unwrap(); }
+        assert!(graph.snapshot(first_id).unwrap().is_none());
+        assert_eq!(graph.job_status(job).unwrap(), None);
+        for root in keep { assert!(graph.snapshot(root).unwrap().is_some()); }
+        graph.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn typed_comment_delta_retains_executable_forest_after_reopen() {
         use wosy_protocol::{source::FileStructure, Identity};
         use wosy_syntax::{CanonicalCstSnapshotElement as Element, CanonicalCstSnapshotNode, SyntaxKind};
