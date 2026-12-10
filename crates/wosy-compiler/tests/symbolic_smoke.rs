@@ -6024,6 +6024,43 @@ fn a_periodic_array_index_preserves_the_place_and_evaluated_write_version() {
 }
 
 #[test]
+fn raw_byte_offsets_keep_the_actual_periodic_typed_array_lane() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "periodic-array-backing.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64) observed = fn(input) {
+            unsafe {
+                *?u8 raw = core.alloc(8, 4, core.global_region());
+                if (raw == null) { true } else {
+                    *?u32[2] array = core.pointer_cast<*?u32[2]>(raw);
+                    core.store<u32[2]>(array, [17, 23]);
+                    *?u32 scalar = core.pointer_cast<*?u32>(raw);
+                    *?u32 write_lane = core.offset<u32>(scalar, input & 1);
+                    core.store<u32>(write_lane, 41);
+                    *?u32 read_lane = core.offset<u32>(scalar, input & 1);
+                    u32 observed_value = core.load<u32>(read_lane);
+                    core.free(raw, core.global_region());
+                    observed_value == 41
+                }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "observed".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed raw lane"); };
+    let mut execution = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("symbolic body"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert_eq!(run.returns.len(), 2);
+    assert!(run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn runtime_artifact_inventory_uses_selected_root_without_check_narrowing() {
     use wosy_compiler::symbolic::{
         RuntimeArtifactDiscovery, RuntimeArtifactInputs, RuntimeArtifactSelection, observe_runtime_base_artifacts,
