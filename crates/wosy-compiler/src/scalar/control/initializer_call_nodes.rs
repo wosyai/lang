@@ -328,6 +328,12 @@ impl<'a> InitializerCallNodes<'a> {
     }
 
     #[cfg(test)]
+    pub(crate) fn matches_semantic_startup(&self, scope: &super::super::SemanticExecutionAddress) -> bool {
+        let super::super::SemanticExecutionAddress::ModuleInitialization(module) = scope else { return false; };
+        module.project == self.source.project && module.package == self.source.package && module.path == self.source.path
+    }
+
+    #[cfg(test)]
     pub(crate) fn semantic_call_execution(&self, call: &ScalarExpression) -> Option<super::super::SemanticFlowPoint> {
         let (ordinal, _) = self.bound_call(call).ok()?;
         Some(super::super::SemanticFlowPoint::Execute(super::super::SemanticNode::Expression(ordinal)))

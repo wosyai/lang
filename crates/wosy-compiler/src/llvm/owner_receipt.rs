@@ -638,6 +638,13 @@ impl<'ctx> BoundProjectedMaterialization<'ctx> {
 /// lane row declares and binds the result parameters. None of these rows
 /// come from source text, names or the legacy return scanner.
 #[cfg(test)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ProjectedCallerDefinition {
+    Callable(usize, usize),
+    Startup(usize),
+}
+
+#[cfg(test)]
 pub(super) enum ProjectedCallUse<'p> {
     Discard(crate::scalar::ProjectedDiscardEdge<'p>),
     Retain(crate::scalar::ProjectedRetainedReceivers<'p>),
@@ -666,7 +673,7 @@ pub(super) struct ProjectedProducerDefinition<'p> {
     pub(super) scope: &'p crate::SemanticExecutionAddress,
     pub(super) lanes: Vec<(usize, crate::scalar::OwnerResultSlot)>,
     pub(super) sites: Vec<crate::scalar::ProjectedOwnerSite<'p>>,
-    pub(super) ordinary_caller: Option<((usize, usize), ProjectedCallUse<'p>)>,
+    pub(super) ordinary_caller: Option<(ProjectedCallerDefinition, ProjectedCallUse<'p>)>,
 }
 
 #[cfg(test)]
@@ -686,14 +693,22 @@ impl<'p> ProjectedProducerDefinition<'p> {
         {
             return Err("each projected parameter must have one backing producer".into());
         }
-        if let Some(&((module, item), ref authorization)) = self.ordinary_caller.as_ref() {
-            let caller = self.prepared.bind_emission_template(module, item, None)
-                .map(crate::SemanticExecutionAddress::Callable);
-            if caller.as_ref() != Some(authorization.caller()) || self.definition == (module, item)
+        if let Some(&(caller, ref authorization)) = self.ordinary_caller.as_ref() {
+            use crate::SemanticExecutionAddress as Scope;
+            let scope = match caller {
+                ProjectedCallerDefinition::Callable(module, item) =>
+                    self.prepared.bind_emission_template(module, item, None).map(Scope::Callable),
+                ProjectedCallerDefinition::Startup(module) if matches!(authorization, ProjectedCallUse::Discard(_)) =>
+                    self.prepared.project().modules.get(module).map(|row| Scope::ModuleInitialization((&row.source).into())),
+                ProjectedCallerDefinition::Startup(_) =>
+                    return Err("retained startup backing requires module shutdown ownership".into()),
+            };
+            if scope.as_ref() != Some(authorization.caller())
+                || caller == ProjectedCallerDefinition::Callable(self.definition.0, self.definition.1)
                 || authorization.ordinary_event(self.prepared, self.scope).is_none()
                 || self.lanes.iter().filter(|(_, shape)| matches!(shape, Shape::Whole | Shape::Projected)).count() != 1
             {
-                return Err("projected experiment requires one exact ordinary call and one owned result".into());
+                return Err("projected experiment requires one exact call and one owned result".into());
             }
         }
         Ok(())
@@ -747,6 +762,32 @@ impl<'p> ProjectedProducerDefinition<'p> {
 
 #[cfg(test)]
 impl<'ctx> ProjectedCaller<'ctx, '_> {
+    pub(super) fn startup_call_site(
+        &self, nodes: &InitializerCallNodes<'_>, expression: &ScalarExpression,
+    ) -> Option<crate::SemanticFlowPoint> {
+        nodes.matches_semantic_startup(self.authorization.caller()).then(|| nodes.semantic_call_execution(expression)).flatten()
+    }
+
+    pub(super) fn finish_startup_binding(
+        &mut self, context: &'ctx Context, builder: &Builder<'ctx>,
+        nodes: &InitializerCallNodes<'_>, binding: &crate::ScalarBinding,
+    ) -> Result<(), String> {
+        let ProjectedCallUse::Discard(authorization) = self.authorization else { return Ok(()); };
+        if !nodes.matches_semantic_startup(authorization.caller()) ||
+            nodes.semantic_binding_install(binding) != Some(self.install)
+        {
+            return Ok(());
+        }
+        let (_, release) = authorization.ordinary_binding(self.prepared, self.producer)
+            .ok_or("missing exact initializer discard edge")?;
+        retire_projected_call_at(context, builder, &mut self.staged, self.prepared,
+            authorization.caller(), None, self.executed, release, authorization)?;
+        if !self.staged.is_empty() {
+            return Err("initializer has unmatched physical ownership transport".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn owns_binding_receiver(
         &self, nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding, receiver: usize,
     ) -> bool {

@@ -1148,7 +1148,9 @@ fn emit_prepared_call<'ctx, 'module>(
     } else {
         #[cfg(test)]
         {
-            let occurrence = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression));
+            let occurrence = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
+                .map(|ordinal| crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(ordinal)))
+                .or_else(|| state.projected_caller.as_ref()?.startup_call_site(state.initializer_nodes?, expression));
             emit_call_values_inner(context, state, target, values.values, occurrence)?
         }
         #[cfg(not(test))]
@@ -3039,7 +3041,7 @@ fn emit_call_values_inner<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     name: &str,
     values: Vec<EmitValue<'ctx>>,
-    #[cfg(test)] occurrence: Option<usize>,
+    #[cfg(test)] occurrence: Option<crate::SemanticFlowPoint>,
 ) -> Result<EmitValue<'ctx>, String> {
     let function = *state
         .functions
@@ -3067,7 +3069,7 @@ fn emit_call_values_inner<'ctx, 'module>(
     };
     #[cfg(test)]
     if let Some(projected) = state.projected_caller.as_ref().filter(|caller|
-        occurrence.map(|site| crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(site))) == Some(caller.executed))
+        occurrence == Some(caller.executed))
     {
         if projected.symbol != name || !projected.staged.is_empty() {
             return Err("prepared projected call does not match its producer or still has a pending receipt".into());

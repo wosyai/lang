@@ -1859,7 +1859,8 @@ fn emit_project_llvm_inner<'a>(
             (
                 projected_definition.filter(|selected| original && arm.is_none() && selected.definition == (ordinal, item)),
                 projected_definition.filter(|selected| original && arm.is_none() &&
-                    selected.ordinary_caller.as_ref().is_some_and(|(defined, _)| *defined == (ordinal, item))),
+                    selected.ordinary_caller.as_ref().is_some_and(|(defined, _)|
+                        *defined == owner_receipt::ProjectedCallerDefinition::Callable(ordinal, item))),
             ),
             &context,
             &builder,
@@ -1977,6 +1978,9 @@ fn emit_project_llvm_inner<'a>(
     emit_project_main(
         prepared_render,
         !exports.is_empty(),
+        #[cfg(test)]
+        projected_definition.filter(|case| case.ordinary_caller.as_ref().is_some_and(|(caller, _)|
+            matches!(caller, owner_receipt::ProjectedCallerDefinition::Startup(_)))),
         uses_owned_capture_runtime.then(|| (&startup_promotions, &modules[0].source)),
         &startup_entries,
         &startup_scalar_values,
@@ -4295,6 +4299,7 @@ fn emit_project_function<'ctx, 'module>(
 fn emit_project_main<'ctx, 'module>(
     prepared_render: bool,
     keep_exported_globals: bool,
+    #[cfg(test)] projected_startup: Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     scalar_value_startup: &'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>,
@@ -4373,7 +4378,7 @@ fn emit_project_main<'ctx, 'module>(
         #[cfg(test)]
         projected_producer: None,
         #[cfg(test)]
-        projected_caller: None,
+        projected_caller: projected_startup.map(owner_receipt::ProjectedProducerDefinition::bind_caller).transpose()?,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],
@@ -4612,6 +4617,10 @@ fn initialize_project_module<'ctx, 'module>(
                     )?;
                 }
                 register_startup_region_receivers(state, binding)?;
+                #[cfg(test)]
+                if let (Some(caller), Some(nodes)) = (state.projected_caller.as_mut(), state.initializer_nodes) {
+                    caller.finish_startup_binding(context, state.builder, nodes, binding)?;
+                }
             }
             (ModuleInitializationStepKind::ExecutableItem, ScalarItem::Executable(item)) => {
                 emit_project_block_item(context, state, item, module, modules)?;

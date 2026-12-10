@@ -104,7 +104,7 @@ u8() inspect = fn {
         let plan = super::owner_receipt::ProjectedProducerDefinition {
             prepared: &prepared, definition: make, scope: &fixture.body.scope,
             lanes: layout.lanes, sites: layout.projected_sites,
-            ordinary_caller: Some((inspect, super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))),
+            ordinary_caller: Some((super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1), super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))),
         };
         let build = analyze_scalar_build(&prepared);
         let partition = super::emit_project_llvm_inner(
@@ -148,7 +148,7 @@ u8() inspect = fn {
         let plan = super::owner_receipt::ProjectedProducerDefinition {
             prepared: &prepared, definition: make, scope: &fixture.body.scope,
             lanes: layout.lanes, sites: layout.projected_sites,
-            ordinary_caller: Some((inspect, super::owner_receipt::ProjectedCallUse::Retain(fixture.authorization()))),
+            ordinary_caller: Some((super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1), super::owner_receipt::ProjectedCallUse::Retain(fixture.authorization()))),
         };
         let build = analyze_scalar_build(&prepared);
         let partition = super::emit_project_llvm_inner(
