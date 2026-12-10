@@ -177,6 +177,22 @@ pub struct RegionDemand<'a> {
     pub path: &'a PathCondition,
     pub memory: &'a Memory<Value>,
     pub observations: &'a PlaceObservations,
+    frame: &'a Frame,
+}
+
+impl RegionDemand<'_> {
+    /// Observe a lexical slot already present at this exact demand point.
+    /// This neither evaluates a pending operand nor manufactures a place.
+    pub fn ready_local(&self, slot: &SemanticLocalSlot) -> Option<&Value> {
+        stored_value(&SemanticStorageFact::Local(slot.clone()), self.frame,
+            &self.observations.modules, self.memory)
+    }
+
+    pub fn ready_local_place(&self, slot: &SemanticLocalSlot) -> Option<SymbolicPlace> {
+        let cell = self.frame.locals.get(slot)?;
+        let observed = self.memory.observe(cell)?;
+        (!matches!(observed.state, CellState::Released)).then(|| SymbolicPlace::Cell(cell.clone()))
+    }
 }
 
 pub struct RegionInputOutcome {
@@ -720,7 +736,7 @@ impl PreparedExecution<'_> {
                 })
         } else { None };
         let mut root_frame = Frame::new(Arc::clone(&graph), arguments, None);
-        root_frame.instance = root_call.as_ref().map(|call| call.activation.target.clone());
+        root_frame.instance = root_call.as_ref().and_then(|call| call.activation.target.nominal().cloned());
         let mut graphs = HashMap::from([(root.clone(), Arc::clone(&graph))]);
         let mut initialized = observations.initialized;
         if let Root::ModuleInitialization(module) = root { initialized.insert(module.clone()); }
@@ -771,7 +787,9 @@ impl PreparedExecution<'_> {
                 if let Some((position, input)) = self.demanded_parameter(root, point, frame) {
                     let observations = PlaceObservations::capture(&state);
                     let input = RegionDemand { input, root, point, path: &state.path,
-                        memory: &state.memory, observations: &observations };
+                        memory: &state.memory, observations: &observations,
+                        frame: state.frames.last().expect("demand lexical frame"),
+                    };
                     let outcomes = resolver.demand(self, input, ids);
                     match outcomes {
                         Some(outcomes) if !outcomes.is_empty() => {
@@ -2406,7 +2424,7 @@ mod tests {
         let answer = &result.returns[0];
         assert_eq!(answer.path.fact(answer.outputs[0].as_bool().unwrap()), ConditionFact::AlwaysFalse);
         let call = &result.calls[0];
-        let root = Root::Callable(call.activation.target.template.clone());
+        let root = call.activation.target.root();
         let SemanticLookup::Found(region) = evaluator.partition_region(
             &result, &root, call.activation.entry_path.clone(), &call.activation.arguments,
             call.activation.entry_memory(), &call.observations, &mut EvaluationIds::default(),

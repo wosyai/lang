@@ -4,10 +4,11 @@
 use super::{AnalysisOperand, CellContent, ConditionFact, ContractFailure, IntegerInterval, PathCondition,
     PreparedExecution, SelectedState, SelectedValue, Term, Value};
 use super::super::{SemanticDefinition, SemanticLookup, SemanticPrimitive, SemanticType};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Number, Value as Json};
 use std::{collections::BTreeSet, str::FromStr};
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AuthoredCheckOutput {
     pub stdout: String,
     pub stderr: String,
@@ -15,13 +16,13 @@ pub struct AuthoredCheckOutput {
     pub files: Vec<AuthoredFile>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AuthoredFile {
     pub path: String,
     pub content: AuthoredFileContent,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum AuthoredFileContent {
     Text(String),
     State(Json),

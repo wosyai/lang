@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use num_bigint::BigUint;
 
-use super::super::SemanticInstanceId;
+use super::super::{SemanticExecutionAddress, SemanticInstanceId, SemanticType};
 use super::{ArrayInstance, PathCondition};
 
 // Not serialized: the live execution authority is never a cross-process key.
@@ -315,11 +315,50 @@ fn insert<V>(tree: &Link<V>, id: CellId, version: CellVersion, state: Arc<CellSt
     }
 }
 
+/// Runtime selection of a prepared callable. A lexical construction has a
+/// live environment and cannot be assigned a fake nominal function name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ActivationTarget {
+    Nominal(SemanticInstanceId),
+    Lexical {
+        root: SemanticExecutionAddress,
+        type_arguments: Arc<[SemanticType]>,
+        identity: ClosureId,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClosureId(GeneratedSymbol);
+
+impl From<SemanticInstanceId> for ActivationTarget {
+    fn from(instance: SemanticInstanceId) -> Self { Self::Nominal(instance) }
+}
+
+impl ActivationTarget {
+    pub fn nominal(&self) -> Option<&SemanticInstanceId> {
+        match self { Self::Nominal(instance) => Some(instance), Self::Lexical { .. } => None }
+    }
+
+    pub fn root(&self) -> SemanticExecutionAddress {
+        match self {
+            Self::Nominal(instance) => instance.template.clone().into(),
+            Self::Lexical { root, .. } => root.clone(),
+        }
+    }
+
+    pub fn type_arguments(&self) -> &[SemanticType] {
+        match self {
+            Self::Nominal(instance) => &instance.type_arguments,
+            Self::Lexical { type_arguments, .. } => type_arguments,
+        }
+    }
+}
+
 /// Snapshot borrowed by proof consumers to observe the selected activation's
 /// entry state. A different call with equal arguments still has another ID.
 pub struct CallActivation<V, C> {
     id: ActivationId,
-    pub target: SemanticInstanceId,
+    pub target: ActivationTarget,
     pub arguments: Vec<V>,
     pub context: C,
     pub entry_path: PathCondition,
@@ -328,10 +367,10 @@ pub struct CallActivation<V, C> {
 
 impl<V, C> CallActivation<V, C> {
     pub fn new(
-        ids: &mut EvaluationIds, target: SemanticInstanceId, arguments: Vec<V>,
+        ids: &mut EvaluationIds, target: impl Into<ActivationTarget>, arguments: Vec<V>,
         context: C, entry_path: PathCondition, memory: &Memory<V>,
     ) -> Self {
-        Self { id: ids.activation(), target, arguments, context, entry_path, entry_memory: memory.clone() }
+        Self { id: ids.activation(), target: target.into(), arguments, context, entry_path, entry_memory: memory.clone() }
     }
 
     pub fn id(&self) -> &ActivationId { &self.id }

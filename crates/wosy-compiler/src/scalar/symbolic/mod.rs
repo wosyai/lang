@@ -31,7 +31,7 @@ pub use flow::{EdgePath, ExecutionGraph};
 
 mod state;
 
-pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState, CellVersion, EvaluationIds, GeneratedSymbol, InputBoundary, Memory, MemoryChange, MemoryChangeKind, RefinementEvidence, ReturningState};
+pub use state::{ActivationId, ActivationTarget, CallActivation, ClosureId, CellId, CellObservation, CellState, CellVersion, EvaluationIds, GeneratedSymbol, InputBoundary, Memory, MemoryChange, MemoryChangeKind, RefinementEvidence, ReturningState};
 
 mod scheduler;
 mod exact_cycle;

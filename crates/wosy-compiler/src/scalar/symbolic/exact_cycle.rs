@@ -104,7 +104,9 @@ pub(super) fn prove_exact_cycle(
     // Every concrete helper that contributed to the judgment matters to
     // the proof observer when compressing additional recursive activations.
     let mut templates = BTreeSet::from([template.clone()]);
-    templates.extend(induction.calls.iter().map(|call| call.activation.target.template.clone()));
+    let called = induction.calls.iter().map(|call| Some(call.activation.target.nominal()?.template.clone()))
+        .collect::<Option<Vec<_>>>()?;
+    templates.extend(called);
     Some(ExactCycleCertificate { outputs: constants.iter().map(Constant::value).collect(), templates: templates.into_iter().collect() })
 }
 
@@ -144,7 +146,7 @@ fn descends(
     template: &SemanticTemplateId, parameters: &[SemanticType],
     parent: &super::CallActivation<Value, ()>, child: &DeferredCycle,
 ) -> bool {
-    if &child.activation.target.template != template || child.previous.as_ref() != Some(parent.id())
+    if child.activation.target.nominal().map(|instance| &instance.template) != Some(template) || child.previous.as_ref() != Some(parent.id())
         || parent.arguments.len() != parameters.len() || child.activation.arguments.len() != parameters.len()
     { return false; }
     let mut measures = Vec::new();

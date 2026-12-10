@@ -181,7 +181,7 @@ impl PreparedExecution<'_> {
         };
         let main = match &result.main { SemanticLookup::Found(main) => Some(main), _ => None };
         let mut used = main.into_iter().flat_map(|run| &run.calls)
-            .map(|call| call.activation.target.template.clone()).collect::<BTreeSet<_>>();
+            .filter_map(|call| Some(call.activation.target.nominal()?.template.clone())).collect::<BTreeSet<_>>();
         let startup = main.map_or(&[][..], |run| run.returns.as_slice());
         let mut candidates = BTreeSet::new();
         for body in callables {
@@ -211,7 +211,7 @@ impl PreparedExecution<'_> {
             // selected invocation can remove a candidate's arbitrary root.
             used.extend(contexts.iter().filter_map(|ctx| match &ctx.execution {
                 SemanticLookup::Found(run) => Some(&run.calls), _ => None,
-            }).flatten().map(|call| call.activation.target.template.clone()));
+            }).flatten().filter_map(|call| Some(call.activation.target.nominal()?.template.clone())));
             result.additional.push(AdditionalRoot { template, contexts });
         }
         SemanticLookup::Found(result)
