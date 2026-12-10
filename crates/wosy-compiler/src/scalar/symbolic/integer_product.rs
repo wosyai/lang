@@ -1,5 +1,6 @@
-//! Exact multiplication when the typed path proves a single wrap band.
-//! Bounds are evidence about the retained factors, not a fresh result.
+//! Retained typed multiplication. One proven wrap band exposes a
+//! mathematical shift; wider results still own their exact factors and
+//! machine modulus, rather than becoming fresh or independent inputs.
 use super::{Condition, ConditionFact, IntegerBounds, IntegerType, PathCondition, Relation, Value};
 use num_bigint::BigInt;
 use std::{collections::{HashMap, HashSet, VecDeque}, sync::Arc};
@@ -8,23 +9,24 @@ use std::{collections::{HashMap, HashSet, VecDeque}, sync::Arc};
 pub struct IntegerProduct {
     factors: [Value; 2],
     square: bool,
-    shift: BigInt,
+    shift: Option<BigInt>,
+    ty: IntegerType,
 }
 
 impl IntegerProduct {
-    pub(super) fn in_single_wrap_band(path: &PathCondition, ty: &IntegerType, left: &Value, right: &Value)
+    pub(super) fn observed_wrapping(path: &PathCondition, ty: &IntegerType, left: &Value, right: &Value)
         -> Option<Arc<Self>>
     {
         let square = same_factor(path, left, right);
         let lhs = super::pure::integer_bounds(path, left)?;
         let bounds = if square { squared(lhs) } else { multiply(lhs, super::pure::integer_bounds(path, right)?) }?;
-        let shift = super::pure::single_machine_wrap_shift(ty, &bounds)?;
-        Some(Arc::new(Self { factors: [left.clone(), right.clone()], square, shift }))
+        let shift = super::pure::single_machine_wrap_shift(ty, &bounds);
+        Some(Arc::new(Self { factors: [left.clone(), right.clone()], square, shift, ty: ty.clone() }))
     }
 
     pub(super) fn same_product(&self, path: &PathCondition, other: &Self) -> bool {
         if std::ptr::eq(self, other) { return true; }
-        if self.shift != other.shift { return false; }
+        if self.ty != other.ty && !(self.shift.is_some() && self.shift == other.shift) { return false; }
         let same_factor = |left: &Value, right: &Value| same_factor(path, left, right);
         (same_factor(&self.factors[0], &other.factors[0]) && same_factor(&self.factors[1], &other.factors[1]))
             || (same_factor(&self.factors[0], &other.factors[1]) && same_factor(&self.factors[1], &other.factors[0]))
@@ -36,15 +38,30 @@ impl IntegerProduct {
         let [a, b] = &self.factors;
         for (fixed, variable) in [(a, b), (b, a)] {
             let Some(factor) = super::pure::exact_integer_value(path, fixed) else { continue; };
-            if factor == BigInt::ZERO { return Some(Value::Integer(super::Term::constant(-&self.shift))); }
-            return Some(Value::ScaledInteger(match variable {
+            if self.square {
+                return Some(Value::Integer(super::pure::wrap_constant(&self.ty, &factor * &factor)));
+            }
+            if let Some(other) = super::pure::exact_integer_value(path, variable) {
+                return Some(Value::Integer(super::pure::wrap_constant(&self.ty, factor * other)));
+            }
+            if factor == BigInt::ZERO { return Some(Value::Integer(super::Term::constant(0))); }
+            if let Value::MachineResidue(value) = variable {
+                return value.same_type(&self.ty).then(|| Value::MachineResidue(value.scaled(&factor)));
+            }
+            let mut affine = match variable {
                 Value::ScaledInteger(value) => super::ScaledInteger {
-                    term: value.term.clone(), scale: &value.scale * &factor, bias: &value.bias * &factor - &self.shift,
+                    term: value.term.clone(), scale: &value.scale * &factor, bias: &value.bias * &factor,
                 },
                 value => super::ScaledInteger {
-                    term: super::pure::as_difference(value)?, scale: factor, bias: -&self.shift,
+                    term: super::pure::as_difference(value)?, scale: factor, bias: BigInt::ZERO,
                 },
-            }));
+            };
+            return Some(if let Some(shift) = &self.shift {
+                affine.bias -= shift;
+                Value::ScaledInteger(affine)
+            } else {
+                Value::MachineResidue(super::MachineResidue::new(&self.ty, affine))
+            });
         }
         None
     }
@@ -52,8 +69,13 @@ impl IntegerProduct {
     /// Invert one exact square, including its already established wrap
     /// band. The two signed roots/cuts are predicates on the retained
     /// factor, not independent assumptions about the resulting value.
-    pub(super) fn square_against_constant(&self, point: &BigInt, relation: Relation) -> Option<Condition> {
+    pub(super) fn square_against_constant(
+        &self, path: &PathCondition, point: &BigInt, relation: Relation,
+    ) -> Option<Condition> {
         if !self.square { return None; }
+        if matches!(relation, Relation::Eq | Relation::Ne) && !is_square_residue(point, &self.ty) {
+            return Some(Condition::Constant(relation == Relation::Ne));
+        }
         let factor = match &self.factors[0] {
             Value::ScaledInteger(value) => value.clone(),
             value => super::ScaledInteger {
@@ -66,7 +88,10 @@ impl IntegerProduct {
             Condition::And(Box::new(factor.compare_to(&-&root, Relation::Ge)),
                 Box::new(factor.compare_to(&root, Relation::Le)))
         };
-        let limit = point + &self.shift;
+        let shift = self.shift.clone().or_else(|| super::pure::single_machine_wrap_shift(
+            &self.ty, &squared(factor.bounds(path))?,
+        ))?;
+        let limit = point + shift;
         let not = |condition| Condition::Not(Box::new(condition));
         Some(match relation {
             Relation::Lt => upper(limit - 1_u8),
@@ -92,7 +117,7 @@ impl IntegerProduct {
         // Zero distributes only through *unshifted* products. A
         // wrapped nested factor stays a real observed numeric value;
         // its underlying factors do not determine this zero predicate.
-        if self.shift != BigInt::ZERO { return None; }
+        if self.shift.as_ref() != Some(&BigInt::ZERO) { return None; }
         let mut pending = self.factors.iter().collect::<Vec<_>>();
         let mut seen = HashSet::new();
         let mut conditions = VecDeque::new();
@@ -100,7 +125,7 @@ impl IntegerProduct {
         let zero = Value::Integer(super::Term::constant(0));
         while let Some(factor) = pending.pop() {
             if let Value::IntegerProduct(nested) = factor {
-                if nested.shift == BigInt::ZERO {
+                if nested.shift.as_ref() == Some(&BigInt::ZERO) {
                     if seen.insert(Arc::as_ptr(nested)) { pending.extend(nested.factors.iter()); }
                     continue;
                 }
@@ -123,7 +148,11 @@ impl IntegerProduct {
     }
 
     fn in_machine_band(&self, bounds: IntegerBounds) -> IntegerBounds {
-        IntegerBounds { low: bounds.low.map(|x| x - &self.shift), high: bounds.high.map(|x| x - &self.shift) }
+        let shift = self.shift.clone().or_else(|| super::pure::single_machine_wrap_shift(&self.ty, &bounds));
+        match shift {
+            Some(shift) => IntegerBounds { low: bounds.low.map(|x| x - &shift), high: bounds.high.map(|x| x - &shift) },
+            None => IntegerBounds { low: Some(self.ty.low().clone()), high: Some(self.ty.high().clone()) },
+        }
     }
 
     pub(super) fn bounds(&self, path: &PathCondition) -> Option<IntegerBounds> {
@@ -160,6 +189,22 @@ impl IntegerProduct {
         }
         observed.remove(&std::ptr::from_ref(self))
     }
+}
+
+/// A nonzero residue modulo 2^w is a square only if it has an even
+/// number of trailing zero bits and its odd part is 1 mod 8 (or mod
+/// 2/4 when fewer modulus bits remain). This excludes impossible
+/// constants across all wrap bands without unfolding them.
+fn is_square_residue(point: &BigInt, ty: &IntegerType) -> bool {
+    if point < ty.low() || point > ty.high() { return false; }
+    if point == &BigInt::ZERO { return true; }
+    let modulus = ty.high() - ty.low() + 1_u8;
+    let encoded = if point < &BigInt::ZERO { point + &modulus } else { point.clone() };
+    let valuation = encoded.magnitude().trailing_zeros().expect("nonzero machine residue");
+    if valuation % 2 != 0 { return false; }
+    let remaining = modulus.bits() - 1 - valuation;
+    let period = BigInt::from(1_u8) << remaining.min(3);
+    (&encoded >> valuation) % period == BigInt::from(1_u8)
 }
 
 fn same_factor(path: &PathCondition, left: &Value, right: &Value) -> bool {

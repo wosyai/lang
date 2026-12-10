@@ -2035,6 +2035,21 @@ fn square_relations_invert_real_signed_roots_and_a_retained_machine_band() {
                 (wrapped <= 33) == (small <= 17) && wrapped != 1
             } else { true }
         };
+        bool(u64) wide_unsigned_square = fn(factor) {
+            u64 square = core.mul_wrapping<u64>(factor,factor);
+            if (factor == 4294967296) { square == 0 } else { square != 3 && square != 2 }
+        };
+        bool(i64) wide_signed_square = fn(factor) {
+            i64 square = core.mul_wrapping<i64>(factor,factor);
+            square != core.sub_wrapping<i64>(0,2)
+        };
+        bool(u64,u64) wide_product = fn(first,second) {
+            u64 forward = core.mul_wrapping<u64>(first,second);
+            u64 backwards = core.mul_wrapping<u64>(second,first);
+            if (first == 2) {
+                if (second == 9223372036854775808) { forward == 0 } else { forward != 3 }
+            } else { forward == backwards }
+        };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
@@ -2042,13 +2057,13 @@ fn square_relations_invert_real_signed_roots_and_a_retained_machine_band() {
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
     let mut evaluator = PreparedExecution::new(&prepared);
-    for name in ["signed_square", "wrapped_square"] {
+    for name in ["signed_square", "wrapped_square", "wide_unsigned_square", "wide_signed_square", "wide_product"] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("typed square {name}"); };
         let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
             else { panic!("actual square factors"); };
-        assert!(run.pending.is_empty() && run.returns.len() >= 2, "{name}");
+        assert!(run.pending.is_empty() && !run.returns.is_empty(), "{name}");
         assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
             if row.path.fact(test) == ConditionFact::AlwaysTrue)), "{name}");
     }
