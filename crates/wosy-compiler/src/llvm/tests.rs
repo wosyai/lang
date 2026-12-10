@@ -75,7 +75,7 @@ struct Packet { u8 prefix; u32 payload; }
         assert_eq!(layout.lanes, vec![(0, crate::scalar::OwnerResultSlot::Projected)]);
         let plan = super::owner_receipt::ProjectedProducerDefinition {
             prepared: &prepared, definition: (0, item), scope: &fixture.scope,
-            lanes: layout.lanes, sites: layout.projected_sites, ordinary_caller: None,
+            lanes: layout.lanes, sites: layout.projected_sites, ordinary_callers: Vec::new(),
         };
         let ir = render_prepared_projected_case(&prepared, &plan)
             .unwrap_or_else(|error| panic!("{target:?}: {error}"));
@@ -111,7 +111,7 @@ u8() inspect = fn {
         let plan = super::owner_receipt::ProjectedProducerDefinition {
             prepared: &prepared, definition: make, scope: &fixture.body.scope,
             lanes: layout.lanes, sites: layout.projected_sites,
-            ordinary_caller: Some((super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1), super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))),
+            ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1), super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))],
         };
         let ir = render_prepared_projected_case(&prepared, &plan)
             .unwrap_or_else(|error| panic!("{target:?}: {error}"));
@@ -148,7 +148,7 @@ u8() inspect = fn {
         let plan = super::owner_receipt::ProjectedProducerDefinition {
             prepared: &prepared, definition: make, scope: &fixture.body.scope,
             lanes: layout.lanes, sites: layout.projected_sites,
-            ordinary_caller: Some((super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1), super::owner_receipt::ProjectedCallUse::Retain(fixture.authorization()))),
+            ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1), super::owner_receipt::ProjectedCallUse::Retain(fixture.authorization()))],
         };
         let ir = render_prepared_projected_case(&prepared, &plan)
             .unwrap_or_else(|error| panic!("{target:?}: {error}"));
@@ -179,8 +179,8 @@ u8 result = make();
         let plan = super::owner_receipt::ProjectedProducerDefinition {
             prepared: &prepared, definition: (0, item), scope: &fixture.body.scope,
             lanes: layout.lanes, sites: layout.projected_sites,
-            ordinary_caller: Some((super::owner_receipt::ProjectedCallerDefinition::Startup(0),
-                super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))),
+            ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Startup(0),
+                super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))],
         };
         let ir = render_prepared_projected_case(&prepared, &plan)
             .unwrap_or_else(|error| panic!("{target:?}: {error}"));
@@ -213,8 +213,8 @@ struct Packet { u32 data; u32 detail; }
         let plan = super::owner_receipt::ProjectedProducerDefinition {
             prepared: &prepared, definition: make, scope: &fixture.body.scope,
             lanes: layout.lanes, sites: layout.projected_sites,
-            ordinary_caller: Some((super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
-                super::owner_receipt::ProjectedCallUse::Relay(relay))),
+            ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
+                super::owner_receipt::ProjectedCallUse::Relay(relay))],
         };
         let ir = render_prepared_projected_case(&prepared, &plan)
             .unwrap_or_else(|error| panic!("{target:?}: {error}"));
@@ -277,8 +277,8 @@ u8() inspect = fn {
         let plan = super::owner_receipt::ProjectedProducerDefinition {
             prepared: &prepared, definition: make, scope: &fixture.body.scope,
             lanes: layout.lanes, sites: layout.projected_sites,
-            ordinary_caller: Some((super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
-                super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))),
+            ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
+                super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))],
         };
         let ir = render_prepared_projected_case(&prepared, &plan)
             .unwrap_or_else(|error| panic!("{target:?}: {error}"));

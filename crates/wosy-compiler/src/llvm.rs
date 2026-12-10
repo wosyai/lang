@@ -1641,10 +1641,9 @@ fn emit_project_llvm_inner<'a>(
                 let ty = if let Some(selected) = projected_definition.filter(|selected| selected.definition == (module_ordinal, item_ordinal)) {
                     authored_function_type_with_owner_slots(&context, &function.signature,
                         target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1))?
-                } else if let Some(lanes) = projected_definition.filter(|selected|
-                    selected.ordinary_caller.as_ref().is_some_and(|(r, _)| *r ==
-                        owner_receipt::ProjectedCallerDefinition::Callable(module_ordinal, item_ordinal)))
-                    .and_then(owner_receipt::ProjectedProducerDefinition::relay_lanes)
+                } else if let Some(lanes) = projected_definition
+                    .and_then(|selected| selected.callable_case(module_ordinal, item_ordinal))
+                    .and_then(owner_receipt::ProjectedCallerCase::relay_lanes)
                 {
                     authored_function_type_with_owner_slots(&context, &function.signature,
                         target_layout, &layouts, None, lanes.into_iter().map(|lane| lane.1))?
@@ -1864,9 +1863,8 @@ fn emit_project_llvm_inner<'a>(
             #[cfg(test)]
             (
                 projected_definition.filter(|selected| original && arm.is_none() && selected.definition == (ordinal, item)),
-                projected_definition.filter(|selected| original && arm.is_none() &&
-                    selected.ordinary_caller.as_ref().is_some_and(|(defined, _)|
-                        *defined == owner_receipt::ProjectedCallerDefinition::Callable(ordinal, item))),
+                projected_definition.filter(|_| original && arm.is_none())
+                    .and_then(|definition| definition.callable_case(ordinal, item)),
             ),
             &context,
             &builder,
@@ -1985,8 +1983,7 @@ fn emit_project_llvm_inner<'a>(
         prepared_render,
         !exports.is_empty(),
         #[cfg(test)]
-        projected_definition.filter(|case| case.ordinary_caller.as_ref().is_some_and(|(caller, _)|
-            matches!(caller, owner_receipt::ProjectedCallerDefinition::Startup(_)))),
+        projected_definition.and_then(owner_receipt::ProjectedProducerDefinition::startup_case),
         uses_owned_capture_runtime.then(|| (&startup_promotions, &modules[0].source)),
         &startup_entries,
         &startup_scalar_values,
@@ -3998,7 +3995,7 @@ fn emit_project_function<'ctx, 'module>(
     value_entry: Option<(FunctionValue<'ctx>, Option<(usize, FunctionValue<'ctx>)>)>,
     #[cfg(test)] projected: (
         Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
-        Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
+        Option<owner_receipt::ProjectedCallerCase<'module>>,
     ),
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
@@ -4029,7 +4026,7 @@ fn emit_project_function<'ctx, 'module>(
     #[cfg(test)]
     let (projected_definition, projected_caller_case) = projected;
     #[cfg(test)]
-    let relay_lanes = projected_caller_case.and_then(owner_receipt::ProjectedProducerDefinition::relay_lanes);
+    let relay_lanes = projected_caller_case.and_then(owner_receipt::ProjectedCallerCase::relay_lanes);
     let emitted_signature = if let (Some(_), Some(substitutions)) = (lexical_frame, generic_substitutions) {
         Cow::Owned(crate::scalar::substitute_type(function.signature, substitutions))
     } else {
@@ -4115,7 +4112,7 @@ fn emit_project_function<'ctx, 'module>(
             body_call_nodes.ok_or("projected producer has no prepared body nodes")?, function.body,
         )).transpose()?,
         #[cfg(test)]
-        projected_caller: projected_caller_case.map(owner_receipt::ProjectedProducerDefinition::bind_caller).transpose()?,
+        projected_caller: projected_caller_case.map(owner_receipt::ProjectedCallerCase::bind_caller).transpose()?,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
         regional_borrowed_pairs: &reference_cfg.regional_borrowed_pairs,
@@ -4315,7 +4312,7 @@ fn emit_project_function<'ctx, 'module>(
 fn emit_project_main<'ctx, 'module>(
     prepared_render: bool,
     keep_exported_globals: bool,
-    #[cfg(test)] projected_startup: Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
+    #[cfg(test)] projected_startup: Option<owner_receipt::ProjectedCallerCase<'module>>,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     scalar_value_startup: &'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>,
@@ -4394,7 +4391,7 @@ fn emit_project_main<'ctx, 'module>(
         #[cfg(test)]
         projected_producer: None,
         #[cfg(test)]
-        projected_caller: projected_startup.map(owner_receipt::ProjectedProducerDefinition::bind_caller).transpose()?,
+        projected_caller: projected_startup.map(owner_receipt::ProjectedCallerCase::bind_caller).transpose()?,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],

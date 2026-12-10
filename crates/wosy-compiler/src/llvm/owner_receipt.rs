@@ -638,7 +638,7 @@ impl<'ctx> BoundProjectedMaterialization<'ctx> {
 /// lane row declares and binds the result parameters. None of these rows
 /// come from source text, names or the legacy return scanner.
 #[cfg(test)]
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(super) enum ProjectedCallerDefinition {
     Callable(usize, usize),
     Startup(usize),
@@ -675,7 +675,7 @@ pub(super) struct ProjectedProducerDefinition<'p> {
     pub(super) scope: &'p crate::SemanticExecutionAddress,
     pub(super) lanes: Vec<(usize, crate::scalar::OwnerResultSlot)>,
     pub(super) sites: Vec<crate::scalar::ProjectedOwnerSite<'p>>,
-    pub(super) ordinary_caller: Option<(ProjectedCallerDefinition, ProjectedCallUse<'p>)>,
+    pub(super) ordinary_callers: Vec<(ProjectedCallerDefinition, ProjectedCallUse<'p>)>,
 }
 
 #[cfg(test)]
@@ -695,13 +695,19 @@ impl<'p> ProjectedProducerDefinition<'p> {
         {
             return Err("each projected parameter must have one backing producer".into());
         }
-        if let Some(&(caller, ref authorization)) = self.ordinary_caller.as_ref() {
+        let mut callers = HashSet::new();
+        let mut starts = 0;
+        for &(caller, ref authorization) in &self.ordinary_callers {
             use crate::SemanticExecutionAddress as Scope;
+            if !callers.insert(caller) { return Err("projected call site assigned more than once to one body".into()); }
             let scope = match caller {
                 ProjectedCallerDefinition::Callable(module, item) =>
                     self.prepared.bind_emission_template(module, item, None).map(Scope::Callable),
-                ProjectedCallerDefinition::Startup(module) if matches!(authorization, ProjectedCallUse::Discard(_)) =>
-                    self.prepared.project().modules.get(module).map(|row| Scope::ModuleInitialization((&row.source).into())),
+                ProjectedCallerDefinition::Startup(module) if matches!(authorization, ProjectedCallUse::Discard(_)) => {
+                    starts += 1;
+                    if starts > 1 { return Err("multiple initializer call plans need a module-specific emitter table".into()); }
+                    self.prepared.project().modules.get(module).map(|row| Scope::ModuleInitialization((&row.source).into()))
+                }
                 ProjectedCallerDefinition::Startup(_) =>
                     return Err("retained startup backing requires module shutdown ownership".into()),
             };
@@ -716,9 +722,15 @@ impl<'p> ProjectedProducerDefinition<'p> {
         Ok(())
     }
 
-    pub(super) fn relay_lanes(&self) -> Option<Vec<(usize, crate::scalar::OwnerResultSlot)>> {
-        let (_, ProjectedCallUse::Relay(relay)) = self.ordinary_caller.as_ref()? else { return None; };
-        Some(relay.output_layout())
+    pub(super) fn callable_case(&'p self, module: usize, item: usize) -> Option<ProjectedCallerCase<'p>> {
+        self.ordinary_callers.iter().find_map(|(address, use_site)|
+            (*address == ProjectedCallerDefinition::Callable(module, item))
+                .then_some(ProjectedCallerCase { definition: self, use_site }))
+    }
+
+    pub(super) fn startup_case(&'p self) -> Option<ProjectedCallerCase<'p>> {
+        self.ordinary_callers.iter().find_map(|(address, use_site)| matches!(address, ProjectedCallerDefinition::Startup(_))
+            .then_some(ProjectedCallerCase { definition: self, use_site }))
     }
 
     pub(super) fn bind_body<'ctx>(
@@ -751,19 +763,32 @@ pub(super) struct ProjectedCaller<'ctx, 'p> {
 }
 
 #[cfg(test)]
-impl<'p> ProjectedProducerDefinition<'p> {
-    pub(super) fn bind_caller<'ctx>(&'p self) -> Result<ProjectedCaller<'ctx, 'p>, String> {
-        let Some((_, authorization)) = &self.ordinary_caller else { return Err("missing prepared caller".into()); };
-        let crate::SemanticExecutionAddress::Callable(template) = self.scope else {
+#[derive(Clone, Copy)]
+pub(super) struct ProjectedCallerCase<'p> {
+    definition: &'p ProjectedProducerDefinition<'p>,
+    use_site: &'p ProjectedCallUse<'p>,
+}
+
+#[cfg(test)]
+impl<'p> ProjectedCallerCase<'p> {
+    pub(super) fn relay_lanes(self) -> Option<Vec<(usize, crate::scalar::OwnerResultSlot)>> {
+        let ProjectedCallUse::Relay(relay) = self.use_site else { return None; };
+        Some(relay.output_layout())
+    }
+
+    pub(super) fn bind_caller<'ctx>(self) -> Result<ProjectedCaller<'ctx, 'p>, String> {
+        let definition = self.definition;
+        let authorization = self.use_site;
+        let crate::SemanticExecutionAddress::Callable(template) = definition.scope else {
             return Err("projected call needs a resolved ordinary producer".into());
         };
-        let (executed, install) = authorization.ordinary_event(self.prepared, self.scope)
+        let (executed, install) = authorization.ordinary_event(definition.prepared, definition.scope)
             .ok_or("projected caller lacks its exact receiver installation")?;
-        let (module, _) = self.definition;
-        let source = &self.prepared.project().modules[module].source;
-        Ok(ProjectedCaller { executed, install, prepared: self.prepared, producer: self.scope, authorization,
+        let (module, _) = definition.definition;
+        let source = &definition.prepared.project().modules[module].source;
+        Ok(ProjectedCaller { executed, install, prepared: definition.prepared, producer: definition.scope, authorization,
             symbol: crate::llvm::project_function_name(source, &template.function.name),
-            lanes: &self.lanes, staged: BTreeMap::new(), parked: None })
+            lanes: &definition.lanes, staged: BTreeMap::new(), parked: None })
     }
 }
 
