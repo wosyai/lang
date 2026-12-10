@@ -207,3 +207,39 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_watches_are_detected_before_emitting_or_running_the_evaluator() {
+        let project = std::env::current_dir().unwrap();
+        // Neither command may run; only the received request and a changed
+        // watch identity are needed to exercise this cancellation.
+        let builder = BuilderConfig { command: vec![], args: vec![], toolchain_identity: "fixture".into() };
+        let runner = RunnerConfig { command: vec![], args: vec![], argv_transport: None };
+        let leaf = Identity([2; 32]);
+        let input = EffectiveComptimeInputs {
+            package: [1; 32], identifier: "compiler_bundle".into(), dependency_binding: None,
+            fragment_ir: leaf, result_schema: leaf, specialize: [3; 32], consumed_values: leaf,
+            target_and_profile: leaf, runner_and_toolchain: leaf, compile_parameters: leaf,
+            build_permissions: leaf, comptime_builder: leaf, watch_rules: leaf,
+            matching_files: [("owner/watched.txt".into(), leaf)].into(),
+        };
+        let fragment = ComptimeFragment {
+            declaration: input.declaration(), fragment: Identity([4; 32]), specialization: Identity(input.specialize),
+            evaluator_ir: vec![1], expected_inputs: input.identity().unwrap(),
+        };
+        let selection = SelectedEnvironment {
+            root: &project, builder: &builder, runner: &runner, permissions: &[], mounts: &[],
+            parameters: &BTreeMap::new(), effective_inputs: &input, max_result_bytes: 64,
+        };
+        let mut changed = input.clone();
+        changed.matching_files.insert("owner/watched.txt".into(), Identity([5; 32]));
+        let result = evaluate(&selection, Identity([6; 32]), fragment,
+            |_| panic!("compiler ran for superseded evaluator inputs"), || Ok(changed.clone()),
+            |_| panic!("no evaluator result exists for superseded inputs"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+}
