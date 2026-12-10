@@ -184,7 +184,7 @@ impl<'p> OwnershipDerivation<'p> {
         context: &Context,
         input: &[LocalStoragePlan],
     ) -> Result<LocalEmissionPlan<'p>, OpenReleaseSchedule> {
-        let Some(BodyDerivation::Observed { local, observed, scalar_placements, .. }) = self.bodies.get(context)
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(context)
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let ports = local.resource_ports();
         let open = || OpenReleaseSchedule::Route(PendingRoute::UnknownPlacement);
@@ -212,7 +212,7 @@ impl<'p> OwnershipDerivation<'p> {
             if port != &request.receiver || !seen.insert(receiver) { return Err(open()); }
             let site = local.bindings.get(receiver).ok_or_else(open)?;
             match request.placement {
-                LocalPlacement::Value if scalar_placements.get(receiver) == Some(&ScalarPlacement::ValueOnly) => {},
+                LocalPlacement::Value if observed.scalar_placements.get(receiver) == Some(&ScalarPlacement::ValueOnly) => {},
                 LocalPlacement::Value => return Err(open()),
                 LocalPlacement::Owned(edge) => {
                     if site.allocator.is_some() { return Err(open()); }

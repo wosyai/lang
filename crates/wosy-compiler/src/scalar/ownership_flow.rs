@@ -1259,6 +1259,7 @@ pub(super) struct BodyObservations {
     pub(super) reborrow_grants: BTreeMap<Loan, Vec<Loan>>,
     pub(super) borrow_candidates: Vec<PotentialBorrowConflict>,
     pub(super) access_candidates: Vec<PotentialAccessConflict>,
+    pub(super) scalar_placements: Vec<super::ownership_resources::ScalarPlacement>,
     pub(super) stats: PrecisionStats,
 }
 
@@ -1354,8 +1355,9 @@ pub(super) fn observe_body_anchored(
     let reachable_dynamic_writes = facts.dynamic_writes.iter().map(|row| row.at)
         .filter(|at| solver.is_reachable(facts.points[at])).collect();
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
+    let scalar_placements = super::ownership_resources::scalar_placements(facts, &mut solver);
     BodyObservations { call_ports, grant_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
-        captured_call_values, captured_publications, confined_passes: Vec::new(), environment_cells, resource_continuations, reachable_calls, reachable_qualified_fields, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, stats: solver.stats() }
+        captured_call_values, captured_publications, confined_passes: Vec::new(), environment_cells, resource_continuations, reachable_calls, reachable_qualified_fields, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, scalar_placements, stats: solver.stats() }
 }
 
 #[cfg(test)]
@@ -2163,7 +2165,7 @@ u8() inspect = fn {
 
     #[test]
     fn unused_scalar_address_is_distinct_from_an_observed_address() {
-        use super::super::ownership_resources::{scalar_placements, ScalarPlacement};
+        use super::super::ownership_resources::ScalarPlacement;
         let (prepared, root) = prepare(r#"
 u8() inspect = fn {
     u8 unused =? 4;
@@ -2179,7 +2181,7 @@ u8() inspect = fn {
         let [unused, live, _] = facts.bindings.as_slice() else { panic!("expected three bindings"); };
         assert!(unused.success_edge.is_some());
         assert!(live.success_edge.is_none());
-        let placements = scalar_placements(&facts, &observed);
+        let placements = &observed.scalar_placements;
         assert_eq!(placements[0], ScalarPlacement::ValueOnly);
         assert_eq!(placements[1], ScalarPlacement::NeedsStorageProof);
     }

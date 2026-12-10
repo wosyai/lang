@@ -611,7 +611,7 @@ pub(super) enum ScalarPlacement {
 /// does not make memory materialize; its initializer is still evaluated.
 pub(super) fn scalar_placements(
     facts: &LocalOriginFacts,
-    observed: &BodyObservations,
+    solver: &mut Origins<'_>,
 ) -> Vec<ScalarPlacement> {
     let mut placements = facts.bindings.iter().map(|binding| {
         if matches!(binding.ty, super::SemanticType::Primitive(_))
@@ -629,13 +629,14 @@ pub(super) fn scalar_placements(
         PlaceRoot::Storage(storage) => bindings.get(storage).copied(),
         _ => None,
     };
-    for access in facts.places.iter().filter(|access| access.intent == AccessIntent::ExposeRawAddress) {
+    for access in facts.places.iter().filter(|access| access.intent == AccessIntent::ExposeRawAddress
+        && solver.is_reachable(facts.points[&access.point])) {
         if let Some(index) = binding(&access.place.root) {
             placements[index] = ScalarPlacement::NeedsStorageProof;
         }
     }
-    for cell in observed.environment_cells.iter().map(|cell| &cell.cell)
-        .chain(facts.closures.iter().flat_map(|row| &row.construction.cells))
+    for cell in facts.closures.iter().filter(|row| solver.is_reachable(row.at))
+        .flat_map(|row| &row.construction.cells)
     {
         if cell.owner == facts.root {
             if let Some(&index) = bindings.get(&cell.storage) {
@@ -648,7 +649,6 @@ pub(super) fn scalar_placements(
         (placements[index] == ScalarPlacement::ValueOnly).then_some((site.loan, index))
     }).collect::<HashMap<_, _>>();
     if !physical.is_empty() {
-        let mut solver = Origins::new(&facts.graph);
         for &(point, origin) in &facts.graph.uses {
             let candidates = solver.candidate_loans(point, origin).filter_map(|loan|
                 physical.get(&loan).map(|&index| (loan, index))).collect::<Vec<_>>();

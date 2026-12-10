@@ -25,7 +25,6 @@ pub(super) enum BodyDerivation {
         reads: SemanticReads,
         local: LocalOriginFacts,
         observed: BodyObservations,
-        scalar_placements: Vec<ScalarPlacement>,
         regions: RegionInventory,
         borrowed_region_returns: Vec<BorrowedRegionReturn>,
         ownership_transfers: Vec<OwnerTransfer>,
@@ -1256,12 +1255,12 @@ impl OwnershipDerivation<'_> {
         caller_fields: &[ownership_resources::FieldPlacement],
     ) -> Result<(BoundOwnedRegionReturn, Vec<SemanticFlowEdge>), OpenReleaseSchedule> {
         let handoff = self.bind_owned_region_return(caller, selected, version, callee_placements)?;
-        let Some(BodyDerivation::Observed { local, observed, regions, scalar_placements, .. }) =
+        let Some(BodyDerivation::Observed { local, observed, regions, .. }) =
             self.bodies.get(caller) else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let plan = ownership_resources::local_region_lifetime(
             local, observed, handoff.receiver_version, regions, ownership_resources::LocalRegionPlacements {
                 acquisitions: &handoff.receiver_edges, members: caller_members,
-                fields: caller_fields, value_only: scalar_placements,
+                fields: caller_fields, value_only: &observed.scalar_placements,
             }, None, Some(&handoff.member_loans), &BTreeSet::new()).map_err(OpenReleaseSchedule::Route)?;
         require_no_violations(local, &plan.obligations)?;
         let authored = plan.discharges.into_iter().map(|edge| edge_anchor(local, edge))
@@ -1653,13 +1652,12 @@ pub(super) fn derive_with_runtime_facts(
                     // storage denoted by the original index expression.
                     runtime.compare_indexes(&context, IndexComparison { at, left, right })
                 });
-                let scalar_placements = ownership_resources::scalar_placements(&local, &observed);
                 let regions = ownership_resources::region_demands(&local, &observed);
                 let ownership_transfers = ownership_transfers(&local, &observed);
                 let environments = ownership_environment::ownership_environments(&local, &observed);
                 let borrowed_region_returns = borrowed_region_returns(&local, &observed, &regions, &ownership_transfers);
                 let (proof_requests, satisfied_access_authority) = proof_requests(&local, &observed, &regions);
-                BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, borrowed_region_returns, ownership_transfers, environments, proof_requests, satisfied_access_authority }
+                BodyDerivation::Observed { reads, local, observed, regions, borrowed_region_returns, ownership_transfers, environments, proof_requests, satisfied_access_authority }
             }
             Err(missing) => BodyDerivation::Open { reads, missing },
         };
