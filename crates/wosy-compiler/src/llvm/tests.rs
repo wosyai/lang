@@ -243,6 +243,52 @@ u8 first, u8 second = relay();
 }
 
 #[test]
+fn prepared_projected_optional_custom_storage_passes_its_saved_release_only_when_live() {
+    let text = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Packet { u8 first; u32 payload; }
+(u8, *u32)() make = fn {
+    Heap heap = {
+        .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+        .free = fn(address) { unsafe { core.free(address, core.global_region()); } };
+    };
+    $heap Packet packet =? { .first = 3; .payload = 7; };
+    u8 code = 1;
+    *u32 value = if (&packet == null) { null } else { &packet.payload };
+    code, value
+};
+u8() inspect = fn {
+    u8 result = make();
+    result
+};
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let make = definition("make");
+        let inspect = definition("inspect");
+        let fixture = crate::scalar::ProjectedDiscardFixture::derive(&prepared, make, inspect, 1).unwrap();
+        let layout = fixture.body.resolved(&prepared).unwrap();
+        let [site] = layout.projected_sites.as_slice() else { panic!("one qualified backing"); };
+        assert!(site.captured_allocator);
+        assert_eq!(site.presence, crate::scalar::OwnerResultPresence::SelectedByReceipt);
+        let plan = super::owner_receipt::ProjectedProducerDefinition {
+            prepared: &prepared, definition: make, scope: &fixture.body.scope,
+            lanes: layout.lanes, sites: layout.projected_sites,
+            ordinary_caller: Some((super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
+                super::owner_receipt::ProjectedCallUse::Discard(fixture.authorization().unwrap()))),
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan)
+            .unwrap_or_else(|error| panic!("{target:?}: {error}"));
+        assert!(ir.contains("published_backing_live") && ir.contains("projected_discard.live"), "{target:?}: {ir}");
+        assert!(ir.contains("selected_free_code") && ir.contains("returned_allocation_base"), "{target:?}: {ir}");
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+    }
+}
+
+#[test]
 fn callable_array_factory_contract_through_checked_llvm_lowering() {
     let cases = [
         ("returned independent runtime arrays of captured callables", include_str!("../../../../tests/fixtures/build/array_factory_order/returned-callable-arrays.w")),
