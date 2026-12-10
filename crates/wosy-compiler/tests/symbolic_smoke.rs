@@ -2331,8 +2331,8 @@ fn unfinished_main_cannot_make_a_real_callee_a_fallback_symbolic_root() {
         };
         u8 left = env.read();
         u8 right = env.read();
-        u8 value = core.mul_wrapping<u8>(left, right);
-        later(value);
+        u8 candidate_result = core.mul_wrapping<u8>(left, right);
+        later(candidate_result);
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_scalar_project(
