@@ -55,6 +55,10 @@ impl Path {
         &self.segments
     }
 
+    pub(super) fn contains(&self, other: &Self) -> bool {
+        self.root == other.root && other.segments.starts_with(&self.segments)
+    }
+
     pub(super) fn overlaps(&self, other: &Self) -> bool {
         self.root == other.root && (self.segments.starts_with(&other.segments)
             || other.segments.starts_with(&self.segments))
