@@ -93,6 +93,18 @@ pub(super) struct Topology {
     offsets: Vec<usize>,
     outgoing: Vec<usize>,
     destinations: Vec<Point>,
+    predecessors: std::sync::OnceLock<IncomingTopology>,
+}
+
+struct IncomingTopology {
+    offsets: Vec<usize>,
+    rows: Vec<(usize, Point)>,
+}
+
+impl IncomingTopology {
+    fn at(&self, point: Point) -> &[(usize, Point)] {
+        &self.rows[self.offsets[point.0]..self.offsets[point.0 + 1]]
+    }
 }
 
 impl LocalOriginFacts {
@@ -136,7 +148,7 @@ impl Topology {
             }
             destinations.push(destination);
         }
-        Self { entry, offsets, outgoing, destinations }
+        Self { entry, offsets, outgoing, destinations, predecessors: std::sync::OnceLock::new() }
     }
 
     pub(super) fn outgoing(&self, point: Point) -> &[usize] {
@@ -164,22 +176,32 @@ impl Topology {
         false
     }
 
-    fn incoming(&self) -> Vec<Vec<Point>> {
-        let mut incoming = vec![Vec::new(); self.offsets.len() - 1];
-        for (index, incoming_range) in self.offsets.windows(2).enumerate() {
-            for &edge in &self.outgoing[incoming_range[0]..incoming_range[1]] {
-                incoming[self.destinations[edge].0].push(Point(index));
+    fn incoming(&self) -> &IncomingTopology {
+        self.predecessors.get_or_init(|| {
+            let mut offsets = vec![0; self.offsets.len()];
+            for &edge in &self.outgoing {
+                offsets[self.destinations[edge].0 + 1] += 1;
             }
-        }
-        incoming
+            for index in 1..offsets.len() { offsets[index] += offsets[index - 1]; }
+            let mut rows = vec![(0, self.entry); self.outgoing.len()];
+            let mut cursor = offsets[..offsets.len() - 1].to_vec();
+            for (source, range) in self.offsets.windows(2).enumerate() {
+                for &edge in &self.outgoing[range[0]..range[1]] {
+                    let position = &mut cursor[self.destinations[edge].0];
+                    rows[*position] = (edge, Point(source));
+                    *position += 1;
+                }
+            }
+            IncomingTopology { offsets, rows }
+        })
     }
 
-    fn predecessors_avoiding(incoming: &[Vec<Point>], to: Point, cut: &[Point]) -> Vec<bool> {
-        let mut reached = vec![false; incoming.len()];
+    fn predecessors_avoiding(incoming: &IncomingTopology, to: Point, cut: &[Point]) -> Vec<bool> {
+        let mut reached = vec![false; incoming.offsets.len() - 1];
         let mut queue = vec![to];
         while let Some(point) = queue.pop() {
             if cut.contains(&point) || std::mem::replace(&mut reached[point.0], true) { continue; }
-            queue.extend(incoming[point.0].iter().copied());
+            queue.extend(incoming.at(point).iter().map(|&(_, source)| source));
         }
         reached
     }
@@ -538,29 +560,18 @@ fn validate_with<'a>(
         .chain(facts.conditional_handoffs.iter().map(|row| (row.edge, row.action, row.holder, true)))
         .collect::<Vec<_>>();
     if !transitions.is_empty() {
-        let conditioned = transitions.iter().map(|row| row.0).collect::<BTreeSet<_>>();
-        let mut inbound = BTreeMap::<Point, Vec<(usize, Point)>>::new();
-        for source in (0..topology.offsets.len() - 1).map(Point) {
-            if topology.outgoing(source).iter().any(|edge| conditioned.contains(edge)) && source != topology.entry {
-                inbound.insert(source, Vec::new());
-            }
-        }
-        for source in (0..topology.offsets.len() - 1).map(Point) {
-            for &edge in topology.outgoing(source) {
-                if let Some(rows) = inbound.get_mut(&topology.destinations[edge]) {
-                    rows.push((edge, source));
-                }
-            }
-        }
+        let mut conditioned = BTreeMap::<usize, Vec<_>>::new();
+        for row in transitions { conditioned.entry(row.0).or_default().push(row); }
+        let incoming = topology.incoming();
         let advance = |state, effects: &[Effect]| effects.iter().try_fold(state, |state, &effect|
             step(policy, state, effect).map(|(next, _)| next).ok());
-        for (source, incoming) in inbound {
-            for &(edge, action, holder, publish) in transitions.iter()
-                .filter(|row| topology.outgoing(source).contains(&row.0))
+        for source in (0..topology.offsets.len() - 1).map(Point).filter(|&source| source != topology.entry) {
+            for &(edge, action, holder, publish) in topology.outgoing(source).iter()
+                .flat_map(|edge| conditioned.get(edge).into_iter().flatten())
             {
                 let mut partition = BTreeSet::new();
                 let mut exact = true;
-                for &(predecessor, from) in &incoming {
+                for &(predecessor, from) in incoming.at(source) {
                     let mut states = facts.at.get(&from).into_iter().flatten().copied().filter_map(|state| {
                         let entered = advance(state, actions(predecessor))?;
                         let prior = advance(entered, &actions(edge)[..action])?;
@@ -682,13 +693,13 @@ pub(super) struct AllocatorVersion {
 struct AllocatorSelections<'a> {
     installs: HashMap<&'a SemanticStorageFact, Option<usize>>,
     changes: HashMap<&'a SemanticStorageFact, BTreeSet<Point>>,
-    incoming: Vec<Vec<Point>>,
+    incoming: &'a IncomingTopology,
     reachable: Vec<bool>,
     exact_checked: HashMap<Point, Option<&'a SemanticStorageFact>>,
 }
 
 impl<'a> AllocatorSelections<'a> {
-    fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations, topology: &Topology) -> Self {
+    fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations, topology: &'a Topology) -> Self {
         let mut installs = HashMap::new();
         for (index, site) in facts.bindings.iter().enumerate() {
             installs.entry(&site.storage).and_modify(|old| *old = None).or_insert(Some(index));
@@ -727,7 +738,7 @@ impl<'a> AllocatorSelections<'a> {
     fn stable_at(&self, storage: &SemanticStorageFact, at: Point, epoch: &[Point]) -> bool {
         if !self.reachable[at.0] { return false; }
         let Some(changes) = self.changes.get(storage) else { return true; };
-        let predecessors = Topology::predecessors_avoiding(&self.incoming, at, epoch);
+        let predecessors = Topology::predecessors_avoiding(self.incoming, at, epoch);
         !changes.iter().any(|point| self.reachable[point.0] && predecessors[point.0])
     }
 }
@@ -943,7 +954,7 @@ pub(super) fn region_demands(facts: &LocalOriginFacts, observed: &BodyObservatio
         let version_boundary = [instance.installed_at, exit];
         let members = demand.members_by_discharge.entry(operation).or_default();
         if let Some(sites) = acquisitions.get(&instance) {
-            let predecessors = Topology::predecessors_avoiding(&selections.incoming, event.point, &version_boundary);
+            let predecessors = Topology::predecessors_avoiding(selections.incoming, event.point, &version_boundary);
             // The member need not dominate free_all. A path where the
             // other arm allocated nothing still discharges this owner.
             members.extend(sites.iter().filter_map(|&(subject, at)| predecessors[at.0].then_some(subject)));
@@ -2143,7 +2154,7 @@ mod tests {
             (Point(2), Point(4)), (Point(3), Point(4)), (Point(4), Point(5)),
             (Point(5), Point(6)), (Point(6), Point(1)),
         ].into_iter());
-        let selected = Topology::predecessors_avoiding(&topology.incoming(), Point(4), &[Point(1), Point(5)]);
+        let selected = Topology::predecessors_avoiding(topology.incoming(), Point(4), &[Point(1), Point(5)]);
         assert!(selected[2] && selected[3]);
         assert!(!selected[0] && !selected[5] && !selected[6]);
     }
