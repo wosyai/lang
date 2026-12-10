@@ -99,8 +99,28 @@ impl SelectedCallee {
 #[derive(Clone, Debug)]
 struct CapturedCell {
     origin: SemanticCaptureFact,
-    cell: CellId,
-    deferred: Option<Arc<DeferredLexicalInput>>,
+    source: CaptureSource,
+}
+
+#[derive(Clone, Debug)]
+enum CaptureSource {
+    Cell { cell: CellId, deferred: Option<Arc<DeferredLexicalInput>> },
+    /// A Ready formal may have no lexical storage yet. A proof region can
+    /// borrow the actual already-evaluated value, not invent its address.
+    ObservedFormal(Value),
+}
+
+impl CapturedCell {
+    fn cell(&self) -> Option<&CellId> {
+        match &self.source { CaptureSource::Cell { cell, .. } => Some(cell), _ => None }
+    }
+
+    fn known<'a>(&'a self, memory: &'a Memory<Value>) -> Option<&'a Value> {
+        match &self.source {
+            CaptureSource::Cell { cell, .. } => initialized_cell(cell, memory),
+            CaptureSource::ObservedFormal(value) => Some(value),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -387,30 +407,36 @@ impl RegionDemand<'_> {
         (!matches!(observed.state, CellState::Released)).then(|| SymbolicPlace::Cell(cell.clone()))
     }
 
-    /// Borrow the original typed lexical cell. Reaching a deferred capture
-    /// in another proof region does not change the key or its owner.
-    fn capture_cell(&self, origin: &SemanticCaptureFact) -> Option<CapturedCell> {
-        let (cell, deferred) = match &origin.storage {
+    /// Borrow the original typed lexical storage or its observed Ready
+    /// formal value. A capture never changes the origin of a deferred key.
+    fn captured_input(&self, origin: &SemanticCaptureFact) -> Option<CapturedCell> {
+        let cell = match &origin.storage {
             SemanticStorageFact::Local(slot) if &origin.owner == self.lexical.owner => {
-                let cell = self.lexical.locals.get(slot)?;
-                let deferred = match slot {
-                    SemanticLocalSlot::Parameter { position } => match self.lexical.arguments.get(*position)? {
-                        RegionInput::Demand(key) => Some(self.lexical.retain(*key)),
-                        RegionInput::Ready(_) => None,
-                    },
+                let input = match slot {
+                    SemanticLocalSlot::Parameter { position } => self.lexical.arguments.get(*position),
                     _ => None,
                 };
-                (cell, deferred)
+                let Some(cell) = self.lexical.locals.get(slot) else {
+                    return Some(CapturedCell { origin: origin.clone(),
+                        source: CaptureSource::ObservedFormal(input?.ready()?.clone()) });
+                };
+                let deferred = match input {
+                    Some(RegionInput::Demand(key)) => Some(self.lexical.retain(*key)),
+                    _ => None,
+                };
+                CaptureSource::Cell { cell: cell.clone(), deferred }
             }
-            SemanticStorageFact::Module(symbol) => (self.observations.modules.get(symbol)?, None),
-            SemanticStorageFact::Local(_) => {
-                let retained = self.lexical.captures.iter().find(|capture| &capture.origin == origin)?;
-                (&retained.cell, retained.deferred.clone())
-            }
+            SemanticStorageFact::Module(symbol) => CaptureSource::Cell {
+                cell: self.observations.modules.get(symbol)?.clone(), deferred: None,
+            },
+            SemanticStorageFact::Local(_) => self.lexical.captures.iter()
+                .find(|capture| &capture.origin == origin)?.source.clone(),
             _ => return None,
         };
-        if matches!(self.memory.observe(cell)?.state, CellState::Released) { return None; }
-        Some(CapturedCell { origin: origin.clone(), cell: cell.clone(), deferred })
+        if let CaptureSource::Cell { cell, .. } = &cell {
+            if matches!(self.memory.observe(cell)?.state, CellState::Released) { return None; }
+        }
+        Some(CapturedCell { origin: origin.clone(), source: cell })
     }
 }
 
@@ -654,7 +680,8 @@ impl Frame {
     }
 
     fn attach_captures(&mut self, captures: Arc<[CapturedCell]>) {
-        self.has_capture_demands = captures.iter().any(|capture| capture.deferred.is_some());
+        self.has_capture_demands = captures.iter().any(|capture|
+            matches!(&capture.source, CaptureSource::Cell { deferred: Some(_), .. }));
         self.captures = captures;
     }
 }
@@ -1023,7 +1050,7 @@ impl PreparedExecution<'_> {
         loop {
             match self.capture(root, captures.len()) {
                 SemanticLookup::Found(origin) => {
-                    let Some(binding) = demand.capture_cell(&origin) else { return SemanticLookup::Unavailable; };
+                    let Some(binding) = demand.captured_input(&origin) else { return SemanticLookup::Unavailable; };
                     captures.push(binding);
                 }
                 SemanticLookup::Absent => break,
@@ -2435,10 +2462,10 @@ impl PreparedExecution<'_> {
             }
             SemanticStorageFact::Capture { slot } => {
                 let capture = frame.captures.get(slot)?;
-                if !matches!(memory.observe(&capture.cell)?.state, CellState::Unwritten) { return None; }
-                let lexical = capture.deferred.as_ref()?;
+                let CaptureSource::Cell { cell, deferred: Some(lexical) } = &capture.source else { return None; };
+                if !matches!(memory.observe(cell)?.state, CellState::Unwritten) { return None; }
                 if !Arc::ptr_eq(&lexical.authority, &frame.demand_authority) { return None; }
-                Some(DemandedInput::Capture { lexical: Arc::clone(lexical), cell: capture.cell.clone() })
+                Some(DemandedInput::Capture { lexical: Arc::clone(lexical), cell: cell.clone() })
             }
             _ => None,
         }
@@ -2822,8 +2849,8 @@ impl PreparedExecution<'_> {
                 SemanticLookup::Absent => break,
                 SemanticLookup::Unavailable | SemanticLookup::AmbiguousModule => return None,
             };
-            let (cell, deferred) = match &origin.storage {
-                SemanticStorageFact::Module(symbol) => (modules.get(symbol)?.clone(), None),
+            let source = match &origin.storage {
+                SemanticStorageFact::Module(symbol) => CaptureSource::Cell { cell: modules.get(symbol)?.clone(), deferred: None },
                 SemanticStorageFact::Local(slot) if &origin.owner == owner => {
                     let cell = match parent.locals.get(slot) {
                         Some(cell) => cell.clone(),
@@ -2846,24 +2873,24 @@ impl PreparedExecution<'_> {
                         },
                         _ => None,
                     };
-                    (cell, deferred)
+                    CaptureSource::Cell { cell, deferred }
                 }
                 SemanticStorageFact::Local(_) => {
                     let inherited = parent.captures.iter().find(|capture|
                         capture.origin.owner == origin.owner && capture.origin.storage == origin.storage)?;
-                    (inherited.cell.clone(), inherited.deferred.clone())
+                    inherited.source.clone()
                 }
                 _ => return None,
             };
-            captures.push(CapturedCell { origin, cell, deferred });
+            captures.push(CapturedCell { origin, source });
         }
         // Capturing several parameters may reserve several cells.
         // Snapshot their final common lexical descriptors, not the partial
         // map seen while visiting an earlier capture in isolation.
         for capture in &mut captures {
             if &capture.origin.owner == owner {
-                if let Some(prior) = &capture.deferred {
-                    capture.deferred = Some(LexicalInputs::live(owner, parent).retain(prior.key));
+                if let CaptureSource::Cell { deferred: Some(prior), .. } = &mut capture.source {
+                    *prior = LexicalInputs::live(owner, parent).retain(prior.key);
                 }
             }
         }
@@ -2898,7 +2925,7 @@ impl PreparedExecution<'_> {
                     SymbolicPlace::Unbound(SemanticStorageFact::Local(local))
                 }
             }
-            SemanticStorageFact::Capture { slot } => SymbolicPlace::Cell(frame.captures.get(slot)?.cell.clone()),
+            SemanticStorageFact::Capture { slot } => SymbolicPlace::Cell(frame.captures.get(slot)?.cell()?.clone()),
             SemanticStorageFact::Module(symbol) => modules.get(&symbol).cloned().map_or_else(
                 || SymbolicPlace::Unbound(SemanticStorageFact::Module(symbol)), SymbolicPlace::Cell,
             ),
@@ -3372,7 +3399,7 @@ fn stored_value<'a>(
             }
         },
         SemanticStorageFact::Module(symbol) => initialized_cell(modules.get(symbol)?, memory),
-        SemanticStorageFact::Capture { slot } => initialized_cell(&frame.captures.get(*slot)?.cell, memory),
+        SemanticStorageFact::Capture { slot } => frame.captures.get(*slot)?.known(memory),
         _ => None,
     }
 }
