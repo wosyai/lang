@@ -1223,6 +1223,26 @@ struct Arrival {
     trace: PathTrace,
 }
 
+/// A new local arbitrary cell is a new choice on every activation, even
+/// when read without producing an integer/Bool constraint. Stable first
+/// reads of pre-entry storage keep their authorized original memo.
+fn repeat_inputs_are_stable(state: &Arrival, activation: &ActivationId) -> bool {
+    let entry = activation.input_boundary();
+    if state.initial_arrays.iter().any(|(instance, memo)|
+        entry.includes(&instance.0) && memo.reads().next().is_some()) { return false; }
+    if !state.path.mentions_input_since(&entry) { return true; }
+    let stable: BTreeSet<_> = state.initial_arrays.values()
+        .flat_map(|memo| memo.independent_reads(&entry))
+        .filter_map(|read| match read.value {
+            Value::Bool(Condition::Generated(symbol)) | Value::OpaqueRawPointer(symbol) => Some(symbol),
+            Value::OpaqueCheckedReference(reference) => Some(reference.origin()),
+            Value::Integer(term) | Value::OrderedScalar { rank: term, .. } => term.generated_binder(),
+            _ => None,
+        })
+        .collect();
+    !state.path.mentions_generated_input(|symbol| entry.includes(symbol) && !stable.contains(symbol))
+}
+
 fn active_activation(state: &Arrival) -> Option<&ActivationId> {
     state.frames.iter().rev().find_map(|frame| match &frame.returns_to {
         Some(Resume::Call { activation, .. } | Resume::Compound { activation, .. } | Resume::Allocation { activation, .. }) => Some(activation),
@@ -2341,7 +2361,7 @@ impl PreparedExecution<'_> {
         // Its semantic reads use this run's ledger; permission from the
         // proof resolver is never memoized and is checked per activation.
         let mut generator_families = BTreeMap::<(SemanticInstanceId, SemanticType), Option<ArrayInitial>>::new();
-        let mut repeated_cycle_groups = HashMap::<SemanticTemplateId, Option<Vec<SemanticTemplateId>>>::new();
+        let mut repeated_cycle_groups = HashMap::<SemanticInstanceId, Option<Vec<SemanticTemplateId>>>::new();
         let mut repeated_parametric_groups =
             HashMap::<(SemanticTemplateId, Vec<SemanticType>), Option<Vec<SemanticTemplateId>>>::new();
         let mut exact_cycles = HashMap::<SemanticTemplateId, Option<ExactCycleCertificate>>::new();
@@ -3741,7 +3761,8 @@ impl PreparedExecution<'_> {
                                 result.root_call.as_ref().map(|call| &call.activation)
                                     .filter(|activation| activation.id() == previous)
                                     .or_else(|| result.observed_call(previous).map(|(_, call)| &call.activation))
-                            }).is_some_and(|earlier| state.memory.preserves_entry_cells(earlier.entry_memory()));
+                            }).is_some_and(|earlier| state.memory.preserves_entry_cells(earlier.entry_memory())
+                                && repeat_inputs_are_stable(&state, earlier.id()));
                             let cycle = DeferredCycle {
                                 caller: root.clone(), occurrence: ordinal,
                                 caller_activation: current_activation.clone().or_else(||
@@ -3756,8 +3777,10 @@ impl PreparedExecution<'_> {
                                     if matches!(purpose, EvalPurpose::Check | EvalPurpose::RuntimeObservation)
                                         && matches!(&cycle.selector, SemanticInvocationTarget::Instance(original) if original == callee) =>
                                 {
-                                    let group = repeated_cycle_groups.entry(callee.template.clone()).or_insert_with(||
-                                        self.readonly_template_group(&callee.template)).as_ref()?;
+                                    let group = repeated_cycle_groups.entry(callee.clone()).or_insert_with(||
+                                        self.readonly_template_applications(
+                                            (callee.template.clone(), callee.type_arguments.clone()), false, false, true,
+                                        )).as_ref()?;
                                     (purpose == EvalPurpose::RuntimeObservation || resolver.permits_proven_nonreturn(group))
                                         .then(|| TraceStep::ProvenNonReturn { caller: root.clone(), occurrence: ordinal, target: callee.clone() })
                                 }
@@ -3767,7 +3790,7 @@ impl PreparedExecution<'_> {
                                 {
                                     let key = (template.clone(), type_arguments.to_vec());
                                     let group = repeated_parametric_groups.entry(key.clone()).or_insert_with(||
-                                        self.readonly_template_applications(key, false, true)).as_ref()?;
+                                        self.readonly_template_applications(key, false, true, true)).as_ref()?;
                                     resolver.permits_proven_nonreturn(group).then(|| TraceStep::ParametricNonReturn {
                                         caller: root.clone(), occurrence: ordinal, template: template.clone(),
                                         type_arguments: Arc::clone(type_arguments),
@@ -4276,11 +4299,12 @@ impl PreparedExecution<'_> {
     fn readonly_instances(
         &mut self, initial: SemanticInstanceId, observation: bool,
     ) -> Option<Vec<SemanticTemplateId>> {
-        self.readonly_template_applications((initial.template, initial.type_arguments), observation, false)
+        self.readonly_template_applications((initial.template, initial.type_arguments), observation, false, false)
     }
 
     fn readonly_template_applications(
-        &mut self, initial: (SemanticTemplateId, Vec<SemanticType>), observation: bool, parametric: bool,
+        &mut self, initial: (SemanticTemplateId, Vec<SemanticType>),
+        observation: bool, parametric: bool, observed_repeat: bool,
     ) -> Option<Vec<SemanticTemplateId>> {
         enum Visit { Enter(SemanticTemplateId, Vec<SemanticType>), Leave(SemanticTemplateId) }
         let mut work = vec![Visit::Enter(initial.0, initial.1)];
@@ -4336,6 +4360,8 @@ impl PreparedExecution<'_> {
                     Point::Install { block, item } => {
                         let SemanticLookup::Found(binding) = self.binding_install(&root, block, item) else { return None; };
                         if binding.materialization != SemanticMaterialization::Infallible
+                            || (!observation && !observed_repeat
+                                && !matches!(binding.initialization, SemanticBindingStep::Values { .. }))
                             || binding.receivers.iter().any(|receiver| receiver.allocator.is_some()
                                 || !matches!(receiver.storage, SemanticStorageFact::Local(_))) { return None; }
                     }

@@ -6157,3 +6157,43 @@ fn an_allocation_literal_and_a_dynamic_length_both_have_prepared_runtime_operati
         }
     }
 }
+
+#[test]
+fn repeated_readonly_calls_distinguish_dormant_storage_from_a_fresh_input() {
+    struct MechanicalOnly;
+    impl RegionInputs for MechanicalOnly {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_proven_nonreturn(&self, _: &[wosy_compiler::SemanticTemplateId]) -> bool { true }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "repeat-freshness.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8(bool) dormant = fn(looping) {
+            u8[1] scratch;
+            scratch;
+            if (looping) { dormant(looping) } else { 7 }
+        };
+        u8(bool) fresh = fn(looping) {
+            u8[1] scratch;
+            if (looping && scratch[0] == 0) { fresh(looping) } else { 7 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    for (name, nonreturn) in [("dormant", true), ("fresh", false)] {
+        let body = SemanticBodyId { module: (&source).into(), name: name.into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&body).result else { panic!("typed {name}"); };
+        let mut execution = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(run) = execution.partition_symbolic_callable_with_inputs(
+            body.template_id().unwrap(), &mut MechanicalOnly,
+        ) else { panic!("live {name}"); };
+        assert!(!run.returns.is_empty(), "{name}: the false branch still returns");
+        let reached = run.terminal_paths.iter().any(|(_, trace)|
+            trace.steps().iter().any(|step| matches!(step, TraceStep::ProvenNonReturn { .. })));
+        assert_eq!(reached, nonreturn, "{name}");
+        assert_eq!(run.pending.is_empty(), nonreturn, "{name}");
+    }
+}

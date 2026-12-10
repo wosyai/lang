@@ -44,6 +44,13 @@ impl Term {
         self.variable.is_none().then_some(&self.offset)
     }
 
+    pub(super) fn generated_binder(&self) -> Option<&GeneratedSymbol> {
+        match &self.variable {
+            Some(Symbol::Generated(symbol)) if self.offset == BigInt::ZERO => Some(symbol),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_binder_since(&self, boundary: &super::InputBoundary) -> bool {
         self.offset == BigInt::ZERO && matches!(&self.variable,
             Some(Symbol::Generated(symbol)) if boundary.includes(symbol))
@@ -339,9 +346,9 @@ impl IntegerSpace {
         Some(Self { edges: projected.into_iter().map(|((from, to), weight)| (from, to, weight)).collect() })
     }
 
-    pub(crate) fn mentions_input_since(&self, boundary: &super::InputBoundary) -> bool {
+    pub(super) fn mentions_generated_input(&self, mut select: impl FnMut(&GeneratedSymbol) -> bool) -> bool {
         self.edges.iter().any(|(from, to, _)| [from, to].into_iter().any(|name| matches!(
-            name, Some(Symbol::Generated(symbol)) if boundary.includes(symbol)
+            name, Some(Symbol::Generated(symbol)) if select(symbol)
         )))
     }
 

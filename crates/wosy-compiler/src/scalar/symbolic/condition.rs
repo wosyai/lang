@@ -172,9 +172,13 @@ impl PathCondition {
     }
 
     pub fn mentions_input_since(&self, boundary: &super::InputBoundary) -> bool {
+        self.mentions_generated_input(|symbol| boundary.includes(symbol))
+    }
+
+    pub(super) fn mentions_generated_input(&self, mut select: impl FnMut(&GeneratedSymbol) -> bool) -> bool {
         self.booleans.keys().any(|name| matches!(name,
-            BooleanName::Generated(symbol) if boundary.includes(symbol)))
-            || self.integers.mentions_input_since(boundary)
+            BooleanName::Generated(symbol) if select(symbol)))
+            || self.integers.mentions_generated_input(select)
     }
 
     pub fn refine(&self, condition: &Condition, truth: bool) -> Vec<Self> {

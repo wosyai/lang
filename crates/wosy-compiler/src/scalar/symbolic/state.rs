@@ -64,6 +64,14 @@ pub struct CellVersion(GeneratedSymbol);
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ActivationId(Arc<GeneratedSymbol>);
 
+impl ActivationId {
+    /// Use the actual entry ordinal from the live identity source, not a
+    /// new clock reading taken after the candidate repeated corridor.
+    pub(super) fn input_boundary(&self) -> InputBoundary {
+        InputBoundary { scope: self.0.scope.clone(), through: self.0.ordinal.clone() }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct OperandObservationId(GeneratedSymbol);
 
