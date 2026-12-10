@@ -57,6 +57,8 @@ impl PureOp {
                 one(match operand {
                     Value::ScaledInteger(value) => scaled_value(path, &value.negated().translated(bias)),
                     Value::IntegerQuotient(value) => Value::IntegerQuotient(value.negated().translated(bias)),
+                    Value::ReciprocalQuotient(value) => Value::ReciprocalQuotient(std::sync::Arc::new(
+                        value.affine_image(&BigInt::from(-1_i8), &bias)?)),
                     Value::MachineResidue(value) if value.same_type(ty) =>
                         Value::MachineResidue(value.scaled(&BigInt::from(-1)).translated(bias)),
                     _ => difference_value(path, &as_difference(operand)?.negate().translate(bias)),
@@ -558,6 +560,7 @@ impl PureOp {
                 match input {
                     Value::ScaledInteger(value) => wrap_scaled(ty, path, value.clone()),
                     Value::IntegerQuotient(value) => wrap_quotient(ty, path, value.clone()),
+                    Value::ReciprocalQuotient(value) => reciprocal_arithmetic(ty, path, value.as_ref().clone(), true),
                     Value::MachineResidue(value) => one(Value::MachineResidue(value.cast(ty)?)),
                     _ => wrap_difference(ty, path, as_difference(input)?),
                 }
@@ -842,9 +845,14 @@ fn known_magnitude(path: &PathCondition, value: &Value) -> Option<Value> {
 fn first_unit_remainder(path: &PathCondition, left: &Value, right: &Value) -> Option<PurePartition> {
     let lhs = integer_bounds(path, left)?;
     let rhs = integer_bounds(path, right)?;
-    let floor = rhs.low?;
-    if lhs.low? < BigInt::ZERO || floor <= BigInt::ZERO || lhs.high? >= floor * 2_u8 { return None; }
-    let unit = integer_comparison(path, left, right, Relation::Ge)?;
+    let (lhs_low, lhs_high, rhs_low, rhs_high) = (lhs.low?, lhs.high?, rhs.low?, rhs.high?);
+    let (max_dividend, min_divisor, ordering) = if lhs_low >= BigInt::ZERO && rhs_low > BigInt::ZERO {
+        (lhs_high, rhs_low, Relation::Ge)
+    } else if lhs_high < BigInt::ZERO && rhs_high < BigInt::ZERO {
+        (-lhs_low, -rhs_high, Relation::Le)
+    } else { return None; };
+    if max_dividend >= min_divisor * 2_u8 { return None; }
+    let unit = integer_comparison(path, left, right, ordering)?;
     let mut values: Vec<_> = path.refine(&unit, false).into_iter().map(|row| (row, left.clone())).collect();
     for row in path.refine(&unit, true) {
         let rest = difference(&row, left, right).map(|diff| difference_value(&row, &diff))

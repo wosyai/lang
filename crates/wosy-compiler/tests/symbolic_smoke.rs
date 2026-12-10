@@ -2051,6 +2051,13 @@ fn a_fixed_dividend_retains_exact_order_and_equality_cuts_of_the_varying_divisor
                 twice > quotient && core.sub_wrapping<u64>(twice, quotient) == quotient
             } else { true }
         };
+        bool(i8) bitcast_band = fn(divisor) {
+            if (divisor > 0 && divisor <= 10) {
+                i8 quotient = core.div_trunc<i8>(-100, divisor);
+                u8 bits = core.bitcast<u8>(quotient);
+                core.bitcast<i8>(bits) == quotient
+            } else { true }
+        };
         bool(u64) selects = fn(divisor) {
             if (divisor >= 334) {
                 u16[3] values = [17, 19, 23];
@@ -2066,7 +2073,7 @@ fn a_fixed_dividend_retains_exact_order_and_equality_cuts_of_the_varying_divisor
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    for name in ["unsigned", "signed", "selects", "monotone", "unsigned_square", "signed_square", "scaled"] {
+    for name in ["unsigned", "signed", "selects", "monotone", "unsigned_square", "signed_square", "scaled", "bitcast_band"] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("typed {name}"); };
@@ -2111,6 +2118,13 @@ fn varying_division_partitions_the_original_zero_and_unit_quotient_corridors() {
                 else { remainder == left }
             } else { true }
         };
+        bool(i8, i8) negative_remainders = fn(left, right) {
+            if (left >= -15 && left < 0 && right <= -8) {
+                i8 remainder = core.rem<i8>(left, right);
+                if (left <= right) { remainder == core.sub_wrapping<i8>(left, right) }
+                else { remainder == left }
+            } else { true }
+        };
         bool(i128) negative_three = fn(right) {
             i128 left = -24;
             if (right >= 7 && right <= 8) {
@@ -2134,7 +2148,7 @@ fn varying_division_partitions_the_original_zero_and_unit_quotient_corridors() {
         vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
         vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
     ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
-    for name in ["unsigned", "signed", "negative_three", "affine", "affine_negative", "remainder_pair"] {
+    for name in ["unsigned", "signed", "negative_three", "affine", "affine_negative", "remainder_pair", "negative_remainders"] {
         let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
             module: (&source).into(), name: name.into(),
         }).result else { panic!("typed {name}"); };

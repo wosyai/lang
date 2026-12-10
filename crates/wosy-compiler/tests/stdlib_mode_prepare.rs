@@ -522,3 +522,57 @@ fn checked_multiply_closes_a_range_of_actual_varying_factors_via_the_authored_po
     assert_eq!(execution.finish_closed_contracts(&roots).unwrap(), Some(ClosedContracts::NoViolation));
     assert!(roots.additional.iter().any(|entry| entry.template.function.name == "safe" && !entry.contexts.is_empty()));
 }
+
+#[test]
+fn regular_division_retains_both_actual_symbolic_inputs_and_the_selected_guard() {
+    use wosy_compiler::{SemanticLookup, symbolic::{ClosedContracts, ConditionFact, EvaluationIds, PreparedExecution,
+        RegionDemand, RegionInputOutcome, RegionInputs, RootCoverage, Value}};
+    struct NoDemands;
+    impl RegionInputs for NoDemands {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "div-domain.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64, u64) observed = fn(numerator, divisor) {
+            if (divisor != 0) {
+                u64 quotient = numerator / divisor;
+                (quotient == 0) == (numerator < divisor)
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let effective = include_str!("../../../stdlib/src/integer_modes.w");
+    let original = "checked_div_unsigned = fn(left, right) {\n    core.require(right != 0, {";
+    let patched = effective.replace(original, "checked_div_unsigned = fn(left, right) {\n    core.require(right > 1, {");
+    assert_ne!(effective, patched);
+    for (text, succeeds) in [(effective, true), (patched.as_str(), false)] {
+        let policy = StdlibPolicySource {
+            identity: SourceIdentity::new("project".into(), "std".into(), "src/integer_modes.w".into(), "div-domain".into()),
+            text: text.into(), comment_categories: Vec::new(), used: AtomicBool::new(false),
+        };
+        let prepared = prepare_scalar_project(vec![
+            (derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])
+        ], vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 })
+            .unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
+            .with_effective_integer_policy(&policy).expect("exact selected authored division");
+        let mut execution = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = execution.check_roots(
+            &(&source).into(), RootCoverage::Package, &mut NoDemands,
+        ) else { panic!("actual package-root coverage"); };
+        if succeeds {
+            assert_eq!(execution.finish_closed_contracts(&roots).unwrap(), Some(ClosedContracts::NoViolation));
+            let entry = roots.additional.iter().find(|entry| entry.template.function.name == "observed")
+                .expect("actual symbolic root");
+            let [context] = entry.contexts.as_slice() else { panic!("one selected startup context"); };
+            let SemanticLookup::Found(run) = &context.execution else { panic!("actual symbolic divisor inputs"); };
+            assert!(!run.returns.is_empty());
+            assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+                if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+        } else {
+            let verdict = execution.finish_closed_contracts(&roots).unwrap();
+            let Some(ClosedContracts::FirstViolation(output)) = verdict else { panic!("{verdict:?}"); };
+            assert_eq!(output.stderr, "integer division by zero");
+        }
+    }
+}
