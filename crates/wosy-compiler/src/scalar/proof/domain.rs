@@ -15,11 +15,12 @@ pub trait ProofDomainEngine {
     type State;
     type Failure;
 
-    /// Fresh arbitrary *typed* value, not an assumed predicate or enumeration.
+    /// Complete typed binding partitions, not an assumed predicate or
+    /// enumeration of numeric values. Sum types can have distinct variants.
     /// The binding's ordinal is local to this declaration.
     fn bind_universal(
         &mut self, state: Self::State, ordinal: usize, ty: &ScalarType,
-    ) -> Result<Self::State, Self::Failure>;
+    ) -> Result<Vec<Self::State>, Self::Failure>;
 
     /// Return every feasible state satisfying a typed Boolean. An empty
     /// result asserts the engine proved the domain impossible; unresolved
@@ -60,15 +61,17 @@ fn restrict_plan<E: ProofDomainEngine>(
     for (ordinal, (ty, condition)) in quantifiers.iter().zip(&plan.universal_domains).enumerate() {
         let mut partition = Vec::new();
         for state in states {
-            let symbolic = engine.bind_universal(state, ordinal, ty)
+            let bound = engine.bind_universal(state, ordinal, ty)
                 .map_err(|failure| ProofDomainFailure::Engine { term: None, failure })?;
-            if let Some(condition) = *condition {
-                partition.extend(
-                    engine.restrict(symbolic, condition, ProofReadPhase::CallReturn)
-                        .map_err(|failure| ProofDomainFailure::Engine { term: Some(condition), failure })?,
-                );
-            } else {
-                partition.push(symbolic);
+            for symbolic in bound {
+                if let Some(condition) = *condition {
+                    partition.extend(
+                        engine.restrict(symbolic, condition, ProofReadPhase::CallReturn)
+                            .map_err(|failure| ProofDomainFailure::Engine { term: Some(condition), failure })?,
+                    );
+                } else {
+                    partition.push(symbolic);
+                }
             }
         }
         states = partition;
@@ -87,15 +90,15 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Probe { events: Vec<Event>, reject_entry: bool, broken_term: Option<usize> }
+    struct Probe { events: Vec<Event>, reject_entry: bool, broken_term: Option<usize>, split_binding: bool }
 
     impl ProofDomainEngine for Probe {
         type State = ();
         type Failure = ();
 
-        fn bind_universal(&mut self, _: (), ordinal: usize, ty: &ScalarType) -> Result<(), ()> {
+        fn bind_universal(&mut self, _: (), ordinal: usize, ty: &ScalarType) -> Result<Vec<()>, ()> {
             self.events.push(Event::Binding(ordinal, ty.clone()));
-            Ok(())
+            Ok(if self.split_binding { vec![(), ()] } else { vec![()] })
         }
 
         fn restrict(&mut self, _: (), condition: usize, phase: ProofReadPhase) -> Result<Vec<()>, ()> {
@@ -104,6 +107,21 @@ mod tests {
             if self.reject_entry && phase == ProofReadPhase::CallEntry { Ok(vec![]) }
             else { Ok(vec![()]) }
         }
+    }
+
+    #[test]
+    fn every_typed_binding_partition_applies_its_own_quantified_domain() {
+        let plan = PreparedProofPlan {
+            applicability: None, universal_domains: vec![Some(6)], conclusion: 7,
+            decreases: Vec::new(), steps: Vec::new(),
+        };
+        let mut probe = Probe { split_binding: true, ..Probe::default() };
+        assert_eq!(restrict_plan(&mut probe, &plan, &[ScalarType::Bool], ()), Ok(vec![(), ()]));
+        assert_eq!(probe.events, [
+            Event::Binding(0, ScalarType::Bool),
+            Event::Domain(6, ProofReadPhase::CallReturn),
+            Event::Domain(6, ProofReadPhase::CallReturn),
+        ]);
     }
 
     #[test]
