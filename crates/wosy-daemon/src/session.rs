@@ -35,30 +35,41 @@ impl SelectedComptime {
             staged.entry(id).or_insert(node);
         }
         let mut expected = Vec::with_capacity(self.invocations.len());
-        let mut code = Vec::with_capacity(self.invocations.len());
+        let mut code = BTreeMap::new();
+        let mut authored = BTreeMap::new();
+        let mut binding = Vec::with_capacity(self.invocations.len());
         let mut distinct = BTreeSet::new();
         for row in self.invocations {
             row.code.validate_selection(&row.authored, &row.inputs)?;
             if row.inputs.watch_fingerprints.is_none() {
                 return Err(Error::Invalid("comptime selection lacks client watch observations"));
             }
-            let authored = row.authored.node().id()?;
-            if !distinct.insert((authored, row.inputs.specialize)) {
+            let source_id = row.authored.node().id()?;
+            let code_id = row.code.id();
+            if !distinct.insert((source_id, row.inputs.specialize)) {
                 return Err(Error::Invalid("Prepare selected one comptime invocation more than once"));
             }
-            staged.entry(authored).or_insert_with(|| row.authored.node().clone());
-            staged.entry(row.code.id()).or_insert_with(|| row.code.node().clone());
-            expected.push(ExpectedInvocation { fragment: authored.wire(), inputs: row.inputs, retained: None });
-            code.push((row.authored, row.code));
+            authored.entry(source_id).or_insert(row.authored);
+            code.entry(code_id).or_insert(row.code);
+            expected.push(ExpectedInvocation { fragment: source_id.wire(), inputs: row.inputs, retained: None });
+            binding.push((source_id, code_id));
         }
         if let Some(prior) = prior {
             bind_retained_values(prior, &mut expected).await?;
         }
         let mut missing = Vec::new();
-        for (position, (authored, code)) in code.into_iter().enumerate() {
-            if expected[position].retained.is_none() {
-                missing.push(code.request(&authored, &expected[position].inputs)?);
+        for (row, (source, evaluator)) in expected.iter().zip(binding) {
+            if row.retained.is_none() {
+                missing.push(code[&evaluator].request(&authored[&source], &row.inputs)?);
             }
+        }
+        for (id, evaluator) in code {
+            staged.entry(id).or_insert_with(|| std::sync::Arc::try_unwrap(evaluator)
+                .map_or_else(|read| read.node().clone(), EvaluatorCode::into_node));
+        }
+        for (id, source) in authored {
+            staged.entry(id).or_insert_with(|| std::sync::Arc::try_unwrap(source)
+                .map_or_else(|read| read.node().clone(), FragmentAnchor::into_node));
         }
         Ok((expected, missing, staged.into_values().collect()))
     }
