@@ -91,6 +91,7 @@ pub struct SelectedGeneratedArray {
 pub enum GeneratedArrayBasis {
     Constant(Box<SelectedState>),
     Index,
+    IndexQuotient(std::num::NonZeroU64),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -327,6 +328,8 @@ impl PreparedExecution<'_> {
                 )),
                 ArrayInitial::Index if element == &SemanticType::Primitive(SemanticPrimitive::U64) =>
                     GeneratedArrayBasis::Index,
+                ArrayInitial::IndexQuotient(divisor) if element == &SemanticType::Primitive(SemanticPrimitive::U64) =>
+                    GeneratedArrayBasis::IndexQuotient(*divisor),
                 _ => return None,
             };
             let mut overrides = BTreeMap::new();

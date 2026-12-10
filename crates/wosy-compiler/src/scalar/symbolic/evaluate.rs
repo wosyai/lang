@@ -4279,19 +4279,33 @@ impl PreparedExecution<'_> {
         let [output] = outputs.as_slice() else { return None; };
         let Node::Expression(ordinal) = output.producer else { return None; };
         if output.position != 0 || output.projection != 0 { return None; }
+        let quotient = if expected == &index_type {
+            self.generator_index_quotient(&root, ordinal, &index_type)
+        } else { None };
 
         // Entire reachable corridor, not a pattern on a function's last
-        // expression. No effect, call, branch, gate, loop or other value may
-        // be discarded by replacing its evaluation with the family fact.
+        // expression. No effect, authored call, branch, gate, loop or other
+        // value may be discarded by replacing its evaluation with the
+        // family fact. A mechanically total Core operation is permitted
+        // only as the identified result and argument instructions.
         let mut visited = HashSet::new();
         let mut point = graph.entry();
         let mut evaluated = false;
+        let mut selected_core = false;
+        let mut evaluated_arguments = [false; 2];
         while point != graph.completion() {
             if !visited.insert(point) { return None; }
             match point {
                 Point::Enter(_) | Point::Leave(_) => (),
                 Point::Item { block, item } if matches!(self.local_closure_binding(&root, block, item), SemanticLookup::Absent) => (),
                 Point::Execute(Node::Expression(value)) if value == ordinal && !evaluated => evaluated = true,
+                Point::SelectInvocation { occurrence } if occurrence == ordinal && quotient.is_some() && !selected_core =>
+                    selected_core = true,
+                Point::Execute(Node::Expression(argument)) if quotient.is_some() => {
+                    let (_, arguments) = quotient.as_ref()?;
+                    let slot = arguments.iter().position(|ordinal| *ordinal == argument)?;
+                    if std::mem::replace(&mut evaluated_arguments[slot], true) { return None; }
+                }
                 _ => return None,
             }
             let [edge] = graph.successors(point) else { return None; };
@@ -4301,6 +4315,10 @@ impl PreparedExecution<'_> {
         if !evaluated { return None; }
         let SemanticLookup::Found(operation) = self.operation(&root, ordinal) else { return None; };
         if &operation.ty.substitute_arguments(&instance.type_arguments)? != expected { return None; }
+        if let Some((divisor, _)) = quotient {
+            if !selected_core || !evaluated_arguments.iter().all(|evaluated| *evaluated) { return None; }
+            return Some(ArrayInitial::IndexQuotient(divisor));
+        }
         if let Some(constant) = operation.constant {
             let value = compile_parameter_value(expected, CompileParameterValue::Scalar(constant))?;
             return Some(ArrayInitial::Constant(Arc::new(value)));
@@ -4309,6 +4327,35 @@ impl PreparedExecution<'_> {
             && matches!(self.storage(&root, ordinal), SemanticLookup::Found(
                 SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position: 0 })
             ))).then_some(ArrayInitial::Index)
+    }
+
+    fn generator_index_quotient(
+        &mut self, root: &Root, output: usize, index_type: &SemanticType,
+    ) -> Option<(std::num::NonZeroU64, [usize; 2])> {
+        let SemanticLookup::Found(invocation) = self.invocation(root, output) else { return None; };
+        if invocation.target != SemanticInvocationTarget::Core(CoreOperationId::DivTrunc)
+            || invocation.signature.inputs.as_slice() != [index_type.clone(), index_type.clone()]
+            || invocation.signature.outputs.as_slice() != [index_type.clone()]
+        { return None; }
+        let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(output)) else { return None; };
+        let mut args = [None; 2];
+        for operand in operands {
+            let (Role::CallArgument(slot), Node::Expression(argument)) = (operand.role, operand.child)
+                else { return None; };
+            let cell = args.get_mut(slot)?;
+            if cell.replace(argument).is_some() { return None; }
+        }
+        let [Some(index), Some(divisor)] = args else { return None; };
+        let SemanticLookup::Found(index_op) = self.operation(root, index) else { return None; };
+        if index_op.operation != Op::ReadName || index_op.ty != *index_type ||
+            !matches!(self.storage(root, index), SemanticLookup::Found(
+                SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position: 0 })
+            ))
+        { return None; }
+        let SemanticLookup::Found(divisor_op) = self.operation(root, divisor) else { return None; };
+        if divisor_op.ty != *index_type || divisor_op.operation != Op::Integer { return None; }
+        let Some(SemanticConstant::Integer(value)) = divisor_op.constant else { return None; };
+        Some((std::num::NonZeroU64::new(u64::try_from(value).ok()?)?, [index, divisor]))
     }
 
     fn nominal_callable(&mut self, symbol: &SemanticSymbolId, signature: &SemanticType) -> Option<SemanticInstanceId> {

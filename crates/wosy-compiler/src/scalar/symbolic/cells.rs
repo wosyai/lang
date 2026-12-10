@@ -21,6 +21,7 @@ pub(super) enum ArrayInitial {
     CompleteInput,
     Constant(Arc<Value>),
     Index,
+    IndexQuotient(std::num::NonZeroU64),
 }
 
 impl ArrayInitial {
@@ -29,6 +30,7 @@ impl ArrayInitial {
             (Self::Arbitrary, Self::Arbitrary) | (Self::CompleteInput, Self::CompleteInput)
             | (Self::Index, Self::Index) => true,
             (Self::Constant(left), Self::Constant(right)) => Arc::ptr_eq(left, right),
+            (Self::IndexQuotient(left), Self::IndexQuotient(right)) => left == right,
             _ => false,
         }
     }
@@ -82,7 +84,8 @@ impl ArrayCells {
     }
 
     pub(super) fn generated_baseline(&self) -> Option<&ArrayInitial> {
-        matches!(self.initial, ArrayInitial::Index | ArrayInitial::Constant(_)).then_some(&self.initial)
+        matches!(self.initial, ArrayInitial::Index | ArrayInitial::Constant(_) | ArrayInitial::IndexQuotient(_))
+            .then_some(&self.initial)
     }
 
     /// Newest first. Only callers that retain the original coordinate and
@@ -113,13 +116,28 @@ impl ArrayCells {
     pub(super) fn read_index(&self, path: &PathCondition, index: &ArrayIndex) -> Vec<(PathCondition, CellContent)> {
         let HistoryRead { values: results, remaining, unresolved } = self.history.read(path, index);
         let mut contents: Vec<_> = results.into_iter().map(|(path, value)| (path, CellContent::Known(value))).collect();
-        contents.extend(remaining.into_iter().map(|path| (path, match &self.initial {
-            ArrayInitial::Arbitrary | ArrayInitial::CompleteInput => CellContent::Unwritten {
-                instance: self.instance.clone(), element: self.element.clone(), index: index.clone(),
-            },
-            ArrayInitial::Constant(value) => CellContent::Known(value.as_ref().clone()),
-            ArrayInitial::Index => CellContent::Known(index.value()),
-        })));
+        for path in remaining {
+            let initial = match &self.initial {
+                ArrayInitial::Arbitrary | ArrayInitial::CompleteInput => CellContent::Unwritten {
+                    instance: self.instance.clone(), element: self.element.clone(), index: index.clone(),
+                },
+                ArrayInitial::Constant(value) => CellContent::Known(value.as_ref().clone()),
+                ArrayInitial::Index => CellContent::Known(index.value()),
+                ArrayInitial::IndexQuotient(divisor) => {
+                    let ty = super::IntegerType::from_primitive(super::super::SemanticPrimitive::U64)
+                        .expect("u64 quotient operation");
+                    if let Some(rows) = super::PureOp::DivTrunc(ty).transfer(&path, &[
+                        index.value(), Value::Integer(Term::constant(divisor.get())),
+                    ]) {
+                        contents.extend(rows.values.into_iter().map(|(path, value)| (path, CellContent::Known(value))));
+                        contents.extend(rows.arithmetic_violation.into_iter().map(|path| (path, CellContent::Unresolved)));
+                        continue;
+                    }
+                    CellContent::Unresolved
+                }
+            };
+            contents.push((path, initial));
+        }
         contents.extend(unresolved.into_iter().map(|path| (path, CellContent::Unresolved)));
         contents
     }

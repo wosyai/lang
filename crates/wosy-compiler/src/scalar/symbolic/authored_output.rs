@@ -311,6 +311,7 @@ fn encode_value(value: &SelectedValue) -> Option<Json> {
             let basis = match &array.basis {
                 GeneratedArrayBasis::Constant(value) => json!({ "kind": "constant", "element": encode(value)? }),
                 GeneratedArrayBasis::Index => json!({ "kind": "index" }),
+                GeneratedArrayBasis::IndexQuotient(divisor) => json!({ "kind": "index_quotient", "divisor": divisor.get() }),
             };
             let overrides = array.overrides.iter().map(|(index, value)|
                 Some(json!({"index": integer_json(index)?, "value": encode(value)?}))).collect::<Option<Vec<_>>>()?;

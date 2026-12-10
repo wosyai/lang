@@ -5426,3 +5426,69 @@ fn real_contract_failure_authors_only_selected_sparse_numeric_placeholders() {
     assert!(bits.as_object().is_some_and(|fields| fields.len() == 3));
     assert!(state["value"].get("input").is_none() && state.get("trace").is_none());
 }
+
+#[test]
+fn an_exact_divided_index_factory_is_projected_without_enumerating_generated_lanes() {
+    struct FactoryGate;
+    impl RegionInputs for FactoryGate {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_generator(&self, target: &SemanticInstanceId, _: &SemanticInvocationTarget) -> bool {
+            target.template.function.name == "factory"
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "divided-factory.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u64(u64) factory = fn(index) { core.div_trunc<u64>(index, 3) };
+        bool(u64) observe = fn(count) {
+            if (count > 4 && count <= 1000000000000000) {
+                u64[] generated = [factory; count];
+                u64 index = core.sub_wrapping<u64>(count, 1);
+                generated[index] == core.div_trunc<u64>(index, 3)
+            } else { true }
+        };
+        unit(u64) report = fn(count) {
+            if (count == 1000000000000000) {
+                u64[] generated = [factory; count];
+                core.require(false, {
+                    .stdout = "";
+                    .stderr = "selected generated family";
+                    .code = 1;
+                    .files = [{.path = "array.json"; .state = {.selected = generated;};}];
+                });
+            };
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed generator factory result"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let root: Root = body.template_id().unwrap().clone().into();
+    let u64_type = IntegerType::from_primitive(SemanticPrimitive::U64).unwrap();
+    let (path, count) = u64_type.constrain_input(&PathCondition::default(), Variable(124)).unwrap();
+    let SemanticLookup::Found(run) = evaluator.partition_callable_with_inputs(&root, path,
+        Arc::from([RegionInput::Ready(Value::Integer(count))]), &mut FactoryGate)
+        else { panic!("prepared generator"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.calls.is_empty() && !run.returns.is_empty());
+    assert!(run.returns.iter().any(|row| row.trace.steps().iter()
+        .any(|step| matches!(step, TraceStep::ExactGenerator { .. }))));
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+
+    let SemanticLookup::Found(roots) = evaluator.check_roots(&(&source).into(), RootCoverage::Package, &mut FactoryGate)
+        else { panic!("typed report roots"); };
+    let Some(ClosedContracts::FirstViolation(output)) = evaluator.finish_closed_contracts(&roots).unwrap()
+        else { panic!("authored generated-array failure"); };
+    let [file] = output.files.as_slice() else { panic!("one authored state"); };
+    let AuthoredFileContent::State(state) = &file.content else { panic!("typed state"); };
+    let selected = &state["value"]["selected"]["value"];
+    assert_eq!(selected["length"].as_u64(), Some(1_000_000_000_000_000));
+    assert_eq!(selected["elements"]["kind"], "index_quotient");
+    assert_eq!(selected["elements"]["divisor"].as_u64(), Some(3));
+}
