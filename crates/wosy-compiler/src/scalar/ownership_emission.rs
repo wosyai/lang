@@ -5,7 +5,7 @@ use super::ownership_analysis::{self, AnchoredRelease, BodyDerivation, OpenRelea
 use super::ownership_resources::{PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::{SemanticFlowEdge, SemanticFlowPoint};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 /// An authoritative physical placement proposed for a typed receiver.
 /// Selectors address the prepared graph, not a lexical variable spelling.
@@ -43,7 +43,7 @@ impl OwnershipDerivation {
     pub(super) fn local_emission_plan(
         &self,
         context: &Context,
-        input: &BTreeMap<usize, LocalPlacement>,
+        input: &[LocalStoragePlan],
     ) -> Result<LocalEmissionPlan, OpenReleaseSchedule> {
         let Some(BodyDerivation::Observed { local, observed, scalar_placements, .. }) = self.bodies.get(context)
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
@@ -56,12 +56,23 @@ impl OwnershipDerivation {
                 to: local.point_anchors[row.to.0], guard: local.edge_guards[index] };
             edges.entry((edge.from, edge.to)).or_default().push((edge.guard, index));
         }
+        let mut by_install = HashMap::with_capacity(ports.bindings.len());
+        for (index, port) in ports.bindings.iter().enumerate() {
+            let ResourcePort::Binding { installed, receiver, .. } = port else { return Err(open()); };
+            if by_install.insert((*installed, *receiver), index).is_some() {
+                return Err(OpenReleaseSchedule::NoBranchPartition);
+            }
+        }
+        let mut seen = BTreeSet::new();
         let mut selected = BTreeSet::new();
         let mut storage = Vec::with_capacity(input.len());
-        for (&receiver, &placement) in input {
+        for request in input {
+            let ResourcePort::Binding { installed, receiver, .. } = &request.receiver else { return Err(open()); };
+            let &receiver = by_install.get(&(*installed, *receiver)).ok_or_else(open)?;
             let port = ports.bindings.get(receiver).ok_or_else(open)?;
+            if port != &request.receiver || !seen.insert(receiver) { return Err(open()); }
             let site = local.bindings.get(receiver).ok_or_else(open)?;
-            match placement {
+            match request.placement {
                 LocalPlacement::Value if scalar_placements.get(receiver) == Some(&ScalarPlacement::ValueOnly) => {},
                 LocalPlacement::Value => return Err(open()),
                 LocalPlacement::Owned(edge) => {
@@ -73,7 +84,7 @@ impl OwnershipDerivation {
                     selected.insert(Placement { receiver, materialization });
                 }
             }
-            storage.push(LocalStoragePlan { receiver: port.clone(), placement });
+            storage.push(request.clone());
         }
         let mut releases = HashMap::<_, Vec<_>>::new();
         for schedule in ownership_analysis::local_release_schedules(local, observed, selected).into_values() {
