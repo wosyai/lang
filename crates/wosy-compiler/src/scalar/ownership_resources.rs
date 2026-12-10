@@ -94,6 +94,7 @@ pub(super) struct Topology {
     outgoing: Vec<usize>,
     destinations: Vec<Point>,
     predecessors: std::sync::OnceLock<IncomingTopology>,
+    reachable: std::sync::OnceLock<Vec<bool>>,
 }
 
 struct IncomingTopology {
@@ -148,21 +149,24 @@ impl Topology {
             }
             destinations.push(destination);
         }
-        Self { entry, offsets, outgoing, destinations, predecessors: std::sync::OnceLock::new() }
+        Self { entry, offsets, outgoing, destinations, predecessors: std::sync::OnceLock::new(),
+            reachable: std::sync::OnceLock::new() }
     }
 
     pub(super) fn outgoing(&self, point: Point) -> &[usize] {
         &self.outgoing[self.offsets[point.0]..self.offsets[point.0 + 1]]
     }
 
-    pub(super) fn reachable_points(&self) -> Vec<bool> {
-        let mut reached = vec![false; self.offsets.len() - 1];
-        let mut queue = vec![self.entry];
-        while let Some(point) = queue.pop() {
-            if std::mem::replace(&mut reached[point.0], true) { continue; }
-            queue.extend(self.outgoing(point).iter().map(|&edge| self.destinations[edge]));
-        }
-        reached
+    pub(super) fn reachable_points(&self) -> &[bool] {
+        self.reachable.get_or_init(|| {
+            let mut reached = vec![false; self.offsets.len() - 1];
+            let mut queue = vec![self.entry];
+            while let Some(point) = queue.pop() {
+                if std::mem::replace(&mut reached[point.0], true) { continue; }
+                queue.extend(self.outgoing(point).iter().map(|&edge| self.destinations[edge]));
+            }
+            reached
+        })
     }
 
     pub(super) fn reachable_avoiding(&self, from: Point, to: Point, cut: &[Point]) -> bool {
@@ -694,7 +698,7 @@ struct AllocatorSelections<'a> {
     installs: HashMap<&'a SemanticStorageFact, Option<usize>>,
     changes: HashMap<&'a SemanticStorageFact, BTreeSet<Point>>,
     incoming: &'a IncomingTopology,
-    reachable: Vec<bool>,
+    reachable: &'a [bool],
     exact_checked: HashMap<Point, Option<&'a SemanticStorageFact>>,
 }
 
