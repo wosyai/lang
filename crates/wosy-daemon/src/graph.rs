@@ -286,8 +286,11 @@ impl GraphStore {
         let mut batch = BTreeMap::new();
         for node in nodes {
             let (id, bytes) = encoded(&node)?;
-            if let Some((_, previous)) = batch.insert(id, (node, bytes.clone())) {
-                if previous != bytes { return Err(Error::Invalid("content identity collision")); }
+            match batch.entry(id) {
+                std::collections::btree_map::Entry::Vacant(slot) => { slot.insert((node, bytes)); }
+                std::collections::btree_map::Entry::Occupied(prior) => {
+                    if prior.get().1 != bytes { return Err(Error::Invalid("content identity collision")); }
+                }
             }
         }
         batch.insert(id, (root, root_bytes));
