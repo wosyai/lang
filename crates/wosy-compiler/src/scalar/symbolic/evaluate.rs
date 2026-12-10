@@ -1450,18 +1450,16 @@ impl PreparedExecution<'_> {
         let purpose = if template.generic_arity == 0 { EvalPurpose::Check } else { EvalPurpose::ParametricRoot };
         let SemanticType::Callable { parameters, .. } = &template.signature
             else { return SemanticLookup::Unavailable; };
-        let (mut path, memory, observations) = match startup {
+        let (path, memory, observations) = match startup {
             Some(snapshot) => (snapshot.path.clone(), snapshot.memory.clone(), snapshot.observations.clone()),
             None => (PathCondition::default(), Memory::default(), PlaceObservations::default()),
         };
-        let mut arguments = Vec::with_capacity(parameters.len());
-        for param in parameters {
-            let Some((next, value)) = fresh_typed(param, &path, ids) else {
-                return SemanticLookup::Unavailable;
-            };
-            arguments.push(value);
-            path = next;
-        }
+        // The single-partition API uses the same fully supplied input
+        // authority as package roots. Multiple alternatives belong to
+        // partition_symbolic_domains_from instead of being picked here.
+        let Some(mut inputs) = self.complete_inputs(parameters, path, ids) else { return SemanticLookup::Unavailable; };
+        if inputs.len() != 1 { return SemanticLookup::Unavailable; }
+        let (path, arguments) = inputs.pop().expect("one input partition");
         self.evaluate_with_purpose(purpose, &Root::Callable(template.clone()), path, ready_inputs(&arguments), ids,
             memory, observations, resolver)
     }

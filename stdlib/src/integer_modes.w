@@ -85,7 +85,6 @@ i8(i8, i8, i8) checked_rem_signed = fn(left, right, minimum) {
         .code = 1;
         .files = [];
     });
-    # The remainder is representable even when the quotient is not.
     if (left == minimum && right == -1) { 0 }
     else { core.rem<i8>(left, right) }
 };

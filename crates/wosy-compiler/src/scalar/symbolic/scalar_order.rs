@@ -254,6 +254,12 @@ fn compare_integer_float(
         }),
         _ => return None,
     };
+    // Once the integer coordinate is fixed, this is an ordinary exact
+    // IEEE value even if the other operand still has the whole rank domain.
+    if let Some(bits) = image.exact(path) {
+        return if representation { FiniteOrder::same_representation(path, &bits, other) }
+            else { FiniteOrder::compare(path, &bits, other, relation) };
+    }
     let number = match (image.order, super::machine_scalar::exact_scalar(path, other)?) {
         (FiniteOrder::F32, Value::Float32(bits)) => f64::from(f32::from_bits(bits)),
         (FiniteOrder::F64, Value::Float64(bits)) => f64::from_bits(bits),

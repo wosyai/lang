@@ -3260,6 +3260,12 @@ fn an_exact_integer_float_image_keeps_the_full_integer_domain_and_real_zero_bits
     let zero = row.path.constrain_integer(input, 0, 0).expect("input zero is admissible");
     assert!(zero.same_observed_value(value, &Value::Float32(0.0f32.to_bits())));
     assert!(!zero.same_observed_value(value, &Value::Float32((-0.0f32).to_bits())));
+    let mut independent = EvaluationIds::default();
+    let (mixed, unknown) = independent.typed_input(&SemanticType::Primitive(SemanticPrimitive::F32), &zero).unwrap();
+    let claimed = mixed.observed_equality_condition(value, &unknown).expect("exact-image vs symbolic IEEE rank");
+    let literal = mixed.observed_equality_condition(&Value::Float32(0.0f32.to_bits()), &unknown).unwrap();
+    assert!(mixed.refine(&claimed, true).iter().all(|path| path.fact(&literal) == ConditionFact::AlwaysTrue));
+    assert!(mixed.refine(&literal, true).iter().all(|path| path.fact(&claimed) == ConditionFact::AlwaysTrue));
     let SemanticLookup::Found(reflection) = evaluator.partition_symbolic_callable(&extract("reflected".into()))
         else { panic!("exact reflected image"); };
     let Some(root) = reflection.root_call.as_ref() else { panic!("observed root"); };
