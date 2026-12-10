@@ -29,6 +29,7 @@ enum FloatMapping {
     PowerOfTwoScaleDown { factor: u64 },
     PowerOfTwoScaleUp { factor: u64, divide: bool, normal_band: bool },
     PositiveRoundedScale { factor: u64, divide: bool },
+    RoundedTranslation { constant: u64, subtract: bool, mirrored: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -184,6 +185,28 @@ impl FloatProjection {
         Some(image)
     }
 
+    pub(super) fn rounded_translation(
+        path: &PathCondition, input: &Value, constant: &Value, operation: BinaryOperator,
+    ) -> Option<Self> {
+        let subtract = match operation {
+            BinaryOperator::Add => false,
+            BinaryOperator::Subtract => true,
+            _ => return None,
+        };
+        let (source, source_rank) = FiniteOrder::rank_expression(input)?;
+        let constant = match (source, constant) {
+            (FiniteOrder::F32, Value::Float32(bits))
+                if f32::from_bits(*bits).is_finite() && f32::from_bits(*bits) != 0.0 => u64::from(*bits),
+            (FiniteOrder::F64, Value::Float64(bits))
+                if f64::from_bits(*bits).is_finite() && f64::from_bits(*bits) != 0.0 => *bits,
+            _ => return None,
+        };
+        let image = Self { source_rank: Arc::new(source_rank), source, result: source,
+            mapping: FloatMapping::RoundedTranslation { constant, subtract, mirrored: false }, lifted_f32: false };
+        image.rank_bounds(path)?;
+        Some(image)
+    }
+
     pub(super) fn order(&self) -> FiniteOrder { self.result }
     pub(super) fn is_integral_round(&self) -> bool {
         matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatFloor | CoreOperationId::FloatCeil
@@ -237,6 +260,8 @@ impl FloatProjection {
         let mapping = match self.mapping {
             FloatMapping::Direct(CoreOperationId::FloatFloor) => FloatMapping::Direct(CoreOperationId::FloatCeil),
             FloatMapping::Direct(CoreOperationId::FloatCeil) => FloatMapping::Direct(CoreOperationId::FloatFloor),
+            FloatMapping::RoundedTranslation { constant, subtract, mirrored } =>
+                FloatMapping::RoundedTranslation { constant, subtract, mirrored: !mirrored },
             already_odd => already_odd,
         };
         Some(Self { source_rank: Arc::new(coordinate), mapping, ..self.clone() })
@@ -257,6 +282,18 @@ impl FloatProjection {
         let format = if self.lifted_f32 { FiniteOrder::F32 } else { self.result };
         let output = match self.mapping {
             FloatMapping::Direct(op) => point(op, format, &input),
+            FloatMapping::RoundedTranslation { constant, subtract, mirrored } => {
+                let empty = PathCondition::default();
+                let constant = match self.source {
+                    FiniteOrder::F32 => Value::Float32(u32::try_from(constant).ok()?),
+                    FiniteOrder::F64 => Value::Float64(constant),
+                    FiniteOrder::Char => return None,
+                };
+                let input = if mirrored { FiniteOrder::reflect(&empty, &input)? } else { input };
+                let operation = if subtract { BinaryOperator::Subtract } else { BinaryOperator::Add };
+                let output = super::machine_scalar::finite_float_binary(&empty, operation, &input, &constant)?;
+                if mirrored { FiniteOrder::reflect(&empty, &output) } else { Some(output) }
+            }
             FloatMapping::PowerOfTwoScaleDown { factor }
             | FloatMapping::PowerOfTwoScaleUp { factor, .. }
             | FloatMapping::PositiveRoundedScale { factor, .. } => {

@@ -5078,3 +5078,38 @@ fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width
     assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn rounded_float_translation_keeps_tie_cuts_and_negative_zero_on_reflection() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-translation.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(f32) observe = fn(input) {
+            if (input >= -100.0 && input <= 100.0) {
+                u32 cut_bits = 1077936127;
+                f32 cut = core.bitcast<f32>(cut_bits);
+                f32 sum = input + 3.0;
+                f32 negated = -sum;
+                bool exact_boundary = (sum >= 6.0) == (input >= cut);
+                bool reflected_boundary = (negated <= -6.0) == (input >= cut);
+                bool zero_bits = if (input == -3.0) {
+                    core.bitcast<u32>(sum) == 0 && core.bitcast<u32>(negated) == 2147483648
+                } else { true };
+                exact_boundary && reflected_boundary && zero_bits
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed finite rounded translation"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared floating translation"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}

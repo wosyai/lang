@@ -590,6 +590,14 @@ fn finite_float_binary_at(path: &PathCondition, operation: BinaryOperator,
     if let Some(translated) = finite_rank_translation(path, operation, left, right, &exact_l, &exact_r) {
         return Some(translated);
     }
+    if matches!(operation, Add | Subtract) {
+        let image = exact_r.as_ref().and_then(|constant|
+            super::FloatProjection::rounded_translation(path, left, constant, operation))
+            .or_else(|| if operation == Add {
+                super::FloatProjection::rounded_translation(path, right, exact_l.as_ref()?, operation)
+            } else { None });
+        if let Some(image) = image { return Some(Value::FloatProjection(image)); }
+    }
     if matches!(operation, Multiply | Divide) {
         if let Some(factor) = exact_r.as_ref() {
             if let Some(image) = super::FloatProjection::scale_down(path, left, factor, operation)
