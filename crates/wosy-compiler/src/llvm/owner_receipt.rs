@@ -1273,6 +1273,7 @@ pub(super) struct ProjectedCaller<'ctx, 'p> {
     authorization: &'p ProjectedCallUse<'p>,
     discard_alongside_retained: Option<&'p crate::scalar::ProjectedDiscardEdge<'p>>,
     forwarded_groups: Vec<&'p crate::scalar::ProjectedRelaySite<'p>>,
+    relay_bound: bool,
     install: crate::SemanticFlowPoint,
     parked: Option<InstalledProjectedCall<'ctx>>,
 }
@@ -1307,7 +1308,7 @@ impl<'p> ProjectedCallerCase<'p> {
         } else { crate::llvm::project_function_name(source, &template.function.name) };
         Ok(ProjectedCaller { executed, install, prepared: definition.prepared, producer: definition.scope,
             producer_instance: definition.instance, authorization, endpoint: ProjectedCallEndpoint::Named(symbol),
-            lanes: &definition.lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new() })
+            lanes: &definition.lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new(), relay_bound: false })
     }
 }
 
@@ -1382,8 +1383,10 @@ impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
                     }
                 }
             }
-            if !caller.relays() && routes.installs.insert(caller.install, site).is_some() {
-                return Err("two owner routes name the same installation".into());
+            if let Some(installation) = caller.receiving_installation() {
+                if routes.installs.insert(installation, site).is_some() {
+                    return Err("two owner routes name the same installation".into());
+                }
             }
         }
         Ok(routes)
@@ -1447,7 +1450,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             .ok_or("projected descriptor call lacks an exact matching use")?;
         Ok(Self { executed, install, prepared, producer, producer_instance: None,
             authorization, endpoint: ProjectedCallEndpoint::Descriptor,
-            lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new() })
+            lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None, forwarded_groups: Vec::new(), relay_bound: false })
     }
 
     fn combine_install(&mut self, other: Self) -> Result<(), String> {
@@ -1466,6 +1469,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             let destinations: BTreeSet<_> = std::iter::once(first).chain(self.forwarded_groups.iter().copied())
                 .flat_map(|row| row.output_layout().into_iter().map(|(output, _)| output)).collect();
             if self.forwarded_groups.iter().any(|row| row.owner_lane() == next.owner_lane())
+                || first.local_install() != next.local_install()
                 || next.output_layout().into_iter().any(|(output, _)| destinations.contains(&output))
             {
                 return Err("forwarded ownership group has a duplicate backing or destination".into());
@@ -1509,6 +1513,12 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             || self.forwarded_groups.iter().any(|row| row.publishes(output))
     }
 
+    fn receiving_installation(&self) -> Option<crate::SemanticFlowPoint> {
+        match self.authorization {
+            ProjectedCallUse::Relay(row) => row.local_install(),
+            _ => Some(self.install),
+        }
+    }
     pub(super) fn relays(&self) -> bool { matches!(self.authorization, ProjectedCallUse::Relay(_)) }
 
     pub(super) fn startup_call_site(
@@ -1540,16 +1550,30 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
     pub(super) fn owns_binding_receiver(
         &self, nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding, receiver: usize,
     ) -> bool {
-        let ProjectedCallUse::Retain(authorization) = self.authorization else { return false; };
-        nodes.semantic_binding_install(binding).is_some_and(|installed| installed == self.install &&
-            authorization.bind_receiver(self.prepared, authorization.caller(), self.authorization.caller_instance(), self.executed,
-                installed, receiver).is_some())
+        let Some(installed) = nodes.semantic_binding_install(binding) else { return false; };
+        match self.authorization {
+            ProjectedCallUse::Retain(authorization) => installed == self.install &&
+                authorization.bind_receiver(self.prepared, authorization.caller(), self.authorization.caller_instance(), self.executed,
+                    installed, receiver).is_some(),
+            ProjectedCallUse::Relay(first) => std::iter::once(first).chain(self.forwarded_groups.iter().copied())
+                .any(|row| row.binds_local_receiver(installed, receiver)),
+            ProjectedCallUse::Discard(_) => false,
+        }
     }
 
     pub(super) fn finish_binding(
         &mut self, context: &'ctx Context, state: &EmitState<'ctx, '_>,
         nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding,
     ) -> Result<(), String> {
+        if let ProjectedCallUse::Relay(relay) = self.authorization {
+            if relay.local_install().is_some_and(|expected| nodes.semantic_binding_install(binding) == Some(expected)) {
+                if self.staged.is_empty() || self.relay_bound {
+                    return Err("a binding relay lost its unique incoming owner receipt".into());
+                }
+                self.relay_bound = true;
+            }
+            return Ok(());
+        }
         if nodes.semantic_binding_install(binding) != Some(self.install) { return Ok(()); }
         match self.authorization {
             ProjectedCallUse::Discard(authorization) => {
@@ -1617,6 +1641,9 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             }
             ProjectedCallUse::Relay(relay) => {
                 if leave != self.install { return Ok(()); }
+                if relay.local_install().is_some() && !self.relay_bound {
+                    return Err("a relay return precedes the exact authored receiving binding".into());
+                }
                 for group in std::iter::once(relay).chain(self.forwarded_groups.iter().copied()) {
                     relay_projected_call_at_return(context, state, &mut self.staged, self.prepared,
                         group.caller(), self.authorization.caller_instance(), self.executed, nodes, block, group)?;

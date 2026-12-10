@@ -992,6 +992,7 @@ pub(super) struct ProjectedRelay {
     pub(super) presence: OwnerResultPresence,
     owner_shape: OwnerResultSlot,
     pub(super) lanes: Vec<(usize, usize)>,
+    local_install: Option<(SemanticFlowPoint, BTreeSet<usize>)>,
 }
 
 pub(crate) struct ProjectedRelaySite<'p> {
@@ -1020,6 +1021,14 @@ impl ProjectedRelaySite<'_> {
         (std::ptr::eq(self.prepared, prepared) && &self.relay.callee.scope == producer
             && self.caller.instance.as_ref() == caller_instance && self.relay.callee.instance.as_ref() == producer_instance)
             .then_some((self.relay.executed, self.relay.exit))
+    }
+
+    pub(crate) fn local_install(&self) -> Option<SemanticFlowPoint> {
+        self.relay.local_install.as_ref().map(|(point, _)| *point)
+    }
+
+    pub(crate) fn binds_local_receiver(&self, installed: SemanticFlowPoint, receiver: usize) -> bool {
+        self.relay.local_install.as_ref().is_some_and(|(point, receivers)| *point == installed && receivers.contains(&receiver))
     }
 
     pub(crate) fn publishes(&self, output: usize) -> bool {
@@ -1725,7 +1734,10 @@ impl<'p> OwnershipDerivation<'p> {
         if consumed.len() != group.len() {
             return Err(Open::OpaqueCall);
         }
-        if returned == group.len() {
+        let bound_loan_is_published = retained.is_some() && local.call_loans.iter().any(|row|
+            row.invocation == index && row.projection.is_none() && group.binary_search(&row.output).is_ok()
+            && observed.call_ports.outputs.values().any(|loans| loans.contains(&row.loan)));
+        if returned == group.len() || bound_loan_is_published {
             self.projected_direct_relay(caller, selection, owner, abi).map(ProjectedInvocationUse::Relay)
         } else if returned != 0 {
             Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition))
@@ -1799,23 +1811,64 @@ impl<'p> OwnershipDerivation<'p> {
         let group = &maps.get(&from_owner_lane).ok_or(Open::OpaqueCall)?.returned_alias_outputs;
         let mut targets = BTreeSet::new();
         let mut lanes = Vec::with_capacity(group.len());
+        let mut local_install = None::<(SemanticFlowPoint, BTreeSet<usize>)>;
+        let mut relay_loans = Vec::with_capacity(group.len());
+        let mut direct = false;
         for &lane in group {
             let mut uses = local.transfers.iter().filter(|row| row.producer == producer && row.projection == lane);
             let Some(publication) = uses.next() else { return Err(Open::OpaqueCall); };
-            let TransferTarget::Published { output, .. } = publication.target else { return Err(Open::OpaqueCall); };
-            if uses.next().is_some() || publication.commit != local.completion || !targets.insert(output) {
-                return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
-            }
+            if uses.next().is_some() { return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition)); }
             let template_loan = local.call_loans.iter().find(|row|
                 row.invocation == call_index && row.output == lane && row.projection.is_none()).ok_or(Open::OpaqueCall)?;
-            let mut exits = local.checked_returns.iter().filter(|(position, _, _)| *position == output);
-            let (_, point, origin) = *exits.next().ok_or(Open::OpaqueCall)?;
-            if exits.next().is_some() || point != local.completion ||
-                !solver.always_carried_by(point, origin, &HashSet::from([template_loan.loan]))
-            {
+            relay_loans.push(template_loan.loan);
+            let allowed = HashSet::from([template_loan.loan]);
+            let mut exits = local.checked_returns.iter().filter(|&&(_, point, origin)|
+                point == local.completion && solver.always_carried_by(point, origin, &allowed));
+            let &(output, _, _) = exits.next().ok_or(Open::OpaqueCall)?;
+            if exits.next().is_some() || !targets.insert(output) {
                 return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
             }
+            match &publication.target {
+                TransferTarget::Published { output: selected, .. }
+                    if *selected == output && publication.commit == local.completion && local_install.is_none() =>
+                    { direct = true; }
+                TransferTarget::Binding(storage) if !direct => {
+                    use super::ownership_prepare::{AccessIntent, PlaceRoot};
+                    let binding = local.bindings.iter().find(|site| site.install == publication.commit && &site.storage == storage)
+                        .ok_or(Open::OpaqueCall)?;
+                    if binding.allocator.is_some() || binding.success_edge.is_some()
+                        || !matches!(binding.ty, SemanticType::CheckedReference { .. })
+                        || !matches!(storage, super::SemanticStorageFact::Local(_))
+                        || topology.reachable_avoiding(local.graph.entry, local.completion, &[binding.install])
+                        || observed.environment_cells.iter().any(|cell| cell.cell.owner == local.root && &cell.cell.storage == storage)
+                        || local.places.iter().any(|row| matches!(&row.place.root, PlaceRoot::Storage(root) if root == storage)
+                            && matches!(row.intent, AccessIntent::Write | AccessIntent::ExposeRawAddress | AccessIntent::Borrow(_))
+                            && after_call(local.points[&row.point]))
+                    {
+                        return Err(Open::Caller(OpenReleaseSchedule::Route(PendingRoute::Escape)));
+                    }
+                    let installed = local.point_anchors[binding.install.0];
+                    let (expected, receivers) = local_install.get_or_insert_with(|| (installed, BTreeSet::new()));
+                    if *expected != installed || !receivers.insert(binding.position) {
+                        return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
+                    }
+                }
+                _ => return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition)),
+            }
             lanes.push((lane, output));
+        }
+        let family = super::ownership_resources::region_loan_family(relay_loans, &observed.reborrow_grants);
+        let may_escape_through_place = local_install.is_some() && local.places.iter().any(|row|
+            matches!(row.intent, super::ownership_prepare::AccessIntent::Write |
+                super::ownership_prepare::AccessIntent::ExposeRawAddress)
+            && after_call(local.points[&row.point]));
+        if may_escape_through_place
+            || observed.referent_uses.iter().any(|row|
+                row.mode == super::ownership_flow::ReferentIntent::RawAddress && after_call(row.at))
+            || observed.escaping_captures().flat_map(|row| &row.possible_loans).any(|loan| family.contains(loan))
+            || observed.call_ports.projected_outputs(local).flat_map(|(_, loans)| loans).any(|loan| family.contains(loan))
+        {
+            return Err(Open::Caller(OpenReleaseSchedule::Route(PendingRoute::Escape)));
         }
         let to_owner_lane = *targets.first().ok_or(Open::OpaqueCall)?;
         let exit = local.point_anchors[local.completion.0];
@@ -1824,7 +1877,7 @@ impl<'p> OwnershipDerivation<'p> {
         }
         let owner_shape = abi.grouped_output_slot(self.prepared, &callee, from_owner_lane).map_err(Open::Callee)?;
         Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(), effects: ProjectedRelay {
-            executed: call.invocation.execution, exit, callee, from_owner_lane, to_owner_lane, presence, owner_shape, lanes,
+            executed: call.invocation.execution, exit, callee, from_owner_lane, to_owner_lane, presence, owner_shape, lanes, local_install,
         } })
     }
 

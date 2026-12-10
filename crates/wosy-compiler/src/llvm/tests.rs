@@ -670,6 +670,45 @@ struct Packet { u32 data; u32 detail; }
 }
 
 #[test]
+fn prepared_projected_bound_relay_preserves_the_original_receipt_in_ir() {
+    let text = r#"%%start
+struct Packet { u8 first; u8 second; }
+*u8() make = fn {
+    Packet packet = { .first = 3; .second = 7; };
+    &packet.second
+};
+*u8() inspect = fn {
+    *u8 value = make();
+    value
+};
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let make = definition("make");
+        let inspect = definition("inspect");
+        let fixture = crate::scalar::ProjectedRelayFixture::derive(&prepared, make, inspect, 0)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let layout = fixture.body.resolved(&prepared).unwrap();
+        let relay = fixture.authorization();
+        assert!(relay.local_install().is_some(), "{target:?}");
+        let plan = super::owner_receipt::ProjectedProducerDefinition {
+            prepared: &prepared, definition: make, scope: &fixture.body.scope, instance: None,
+            lanes: layout.lanes, sites: layout.projected_sites, field_sites: Vec::new(),
+            ordinary_callers: vec![(super::owner_receipt::ProjectedCallerDefinition::Callable(inspect.0, inspect.1),
+                super::owner_receipt::ProjectedCallUse::Relay(relay))],
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.lines().filter(|line| line.contains("forwarded_original_backing") && line.contains(" = load ")).count(), 1,
+            "{target:?}: {ir}");
+        assert!(!ir.contains("call void %returned_backing_drop"), "{target:?}: {ir}");
+    }
+}
+
+#[test]
 fn prepared_projected_stock_uniform_tail_call_reuses_the_existing_result_tuple() {
     let text = r#"%%start
 (u8, u8)() pair = fn { 3, 7 };
