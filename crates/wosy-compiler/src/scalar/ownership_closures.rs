@@ -41,6 +41,14 @@ pub(super) struct DescriptorObservation {
     pub(super) includes_unresolved: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CellPlacement {
+    Local,
+    Promote,
+    NeedsEscapeProof,
+    Inherited,
+}
+
 /// A cell template shared by the descriptors of one activation. Each
 /// concrete activation still owns a separate cell. Published descriptors
 /// require placement analysis; passing or embedding them is not by itself
@@ -51,6 +59,7 @@ pub(super) struct EnvironmentCell {
     pub(super) descriptors: Vec<usize>,
     pub(super) publications: Vec<usize>,
     pub(super) pending_uses: Vec<usize>,
+    pub(super) placement: CellPlacement,
 }
 
 pub(super) fn environment_cells(
@@ -66,7 +75,8 @@ pub(super) fn environment_cells(
             let position = *index.entry((&cell.owner, &cell.storage)).or_insert_with(|| {
                 let position = cells.len();
                 cells.push(EnvironmentCell { cell: cell.clone(),
-                    descriptors: Vec::new(), publications: Vec::new(), pending_uses: Vec::new() });
+                    descriptors: Vec::new(), publications: Vec::new(), pending_uses: Vec::new(),
+                    placement: CellPlacement::Local });
                 position
             });
             cells[position].descriptors.push(descriptor);
@@ -88,6 +98,17 @@ pub(super) fn environment_cells(
                 }
             }
         }
+    }
+    for cell in &mut cells {
+        cell.placement = if cell.cell.owner != facts.root {
+            CellPlacement::Inherited
+        } else if !cell.publications.is_empty() {
+            CellPlacement::Promote
+        } else if !cell.pending_uses.is_empty() {
+            CellPlacement::NeedsEscapeProof
+        } else {
+            CellPlacement::Local
+        };
     }
     cells
 }

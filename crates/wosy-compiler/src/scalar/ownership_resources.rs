@@ -716,6 +716,8 @@ pub(super) fn local_release_route(
         .any(|(point, origin)| reaching_loans(&mut solver, point, origin)
             .into_iter().any(refers_to_route));
     if passes_through_aggregate
+        || observed.captured_publications.iter().flat_map(|row| &row.possible_loans)
+            .copied().any(refers_to_route)
         || observed.returns.values().flatten().copied().any(refers_to_route)
         || observed.call_ports.arguments.iter().flat_map(|args| args.values().flatten()).copied().any(refers_to_route)
         || facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress))

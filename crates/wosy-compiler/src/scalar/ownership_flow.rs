@@ -919,6 +919,47 @@ fn captured_call_values(
 
 /// This is the author's requested transition, not proof it has checked
 /// authority or that the raw backend effect meets the allocator contract.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CapturedPublication {
+    pub(super) descriptor: usize,
+    pub(super) source: SemanticCaptureFact,
+    pub(super) point: Point,
+    pub(super) origin: Option<Origin>,
+    pub(super) possible_loans: Vec<Loan>,
+}
+
+fn captured_publications(
+    facts: &LocalOriginFacts,
+    descriptors: &[super::ownership_closures::DescriptorObservation],
+    solver: &mut Origins<'_>,
+) -> Vec<CapturedPublication> {
+    use super::ownership_closures::DescriptorDemand;
+    let mut uses = Vec::new();
+    for observed in descriptors {
+        if !matches!(observed.demand, DescriptorDemand::Publication { .. }) {
+            continue;
+        }
+        for &descriptor in &observed.constructions {
+            for cell in &facts.closures[descriptor].construction.cells {
+                if !matches!(cell.ty, SemanticType::CheckedReference { .. }) {
+                    continue;
+                }
+                let origin = (cell.owner == facts.root).then(||
+                    facts.keys.get(&OriginKey::Slot(cell.storage.clone())).copied()).flatten();
+                uses.push(CapturedPublication { descriptor, source: cell.clone(), point: observed.point,
+                    origin, possible_loans: Vec::new() });
+            }
+        }
+    }
+    solver.demand(uses.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
+    for row in &mut uses {
+        if let Some(origin) = row.origin {
+            row.possible_loans = reaching_loans(solver, row.point, origin);
+        }
+    }
+    uses
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BackingChange {
     End,
@@ -1026,6 +1067,7 @@ pub(super) struct BodyObservations {
     pub(super) call_ports: CallPorts,
     pub(super) descriptors: Vec<super::ownership_closures::DescriptorObservation>,
     pub(super) captured_call_values: Vec<CapturedCallValue>,
+    pub(super) captured_publications: Vec<CapturedPublication>,
     pub(super) environment_cells: Vec<super::ownership_closures::EnvironmentCell>,
     pub(super) moved_storage: Vec<MoveCandidate>,
     pub(super) unresolved_transfers: Vec<usize>,
@@ -1056,6 +1098,7 @@ pub(super) fn observe_body_anchored(
     let mut solver = Origins::new(&facts.graph);
     let descriptors = super::ownership_closures::observe_descriptors(facts);
     let captured_call_values = captured_call_values(facts, &descriptors, &mut solver);
+    let captured_publications = captured_publications(facts, &descriptors, &mut solver);
     let environment_cells = super::ownership_closures::environment_cells(facts, &descriptors);
     let mut borrow_candidates = Vec::new();
     for issued in &facts.sites {
@@ -1089,7 +1132,7 @@ pub(super) fn observe_body_anchored(
     let (moved_storage, unresolved_transfers) = move_candidates(facts);
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     BodyObservations { call_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
-        captured_call_values, environment_cells, resource_continuations, moved_storage, unresolved_transfers, moved_uses, stats: solver.stats() }
+        captured_call_values, captured_publications, environment_cells, resource_continuations, moved_storage, unresolved_transfers, moved_uses, stats: solver.stats() }
 }
 
 #[cfg(test)]
@@ -1161,6 +1204,7 @@ i32(i32)(i32) inspect = fn(amount) {
         assert_eq!(&environment.cell, cell);
         assert_eq!(environment.descriptors, [0]);
         assert_eq!(environment.publications.len(), 1);
+        assert_eq!(environment.placement, super::super::ownership_closures::CellPlacement::Promote);
     }
 
     #[test]
