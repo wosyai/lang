@@ -264,7 +264,9 @@ pub(super) fn record_allocation<'ctx>(
         return Ok(());
     };
     if aggregate.plan.checked_backing_producer.or(aggregate.plan.dependent_checked_backing).is_some_and(|plan| {
-        state.body_call_nodes.and_then(|nodes| nodes.binding_position(binding)) == Some(plan.allocation)
+        let (block, item) = plan.allocation;
+        state.body_call_nodes.and_then(|nodes| nodes.semantic_binding_install(binding))
+            == Some(crate::scalar::SemanticFlowPoint::Install { block, item })
     }) {
         if aggregate.plan.dependent_checked_backing.is_some() && binding.receivers.iter().any(|receiver| receiver.allocator.is_some()) {
             return Err("dependent standard backing lost default allocation provenance".into());
@@ -278,8 +280,8 @@ pub(super) fn record_allocation<'ctx>(
     };
     if state
         .body_call_nodes
-        .and_then(|nodes| nodes.binding_position(binding))
-        != Some((block, item))
+        .and_then(|nodes| nodes.semantic_binding_install(binding))
+        != Some(crate::scalar::SemanticFlowPoint::Install { block, item })
     {
         return Ok(());
     }
@@ -298,10 +300,11 @@ pub(super) fn record_failure_allocation<'ctx>(
     let Some(aggregate) = &mut state.aggregate else {
         return Ok(());
     };
-    let Some((position, _)) = aggregate.failure_site else {
+    let Some(((block, item), _)) = aggregate.failure_site else {
         return Ok(());
     };
-    if state.body_call_nodes.and_then(|nodes| nodes.binding_position(binding)) == Some(position)
+    if state.body_call_nodes.and_then(|nodes| nodes.semantic_binding_install(binding))
+        == Some(crate::scalar::SemanticFlowPoint::Install { block, item })
         && aggregate.failure_allocation.replace((receipt, live, name.to_owned())).is_some()
     {
         return Err("duplicate local array failure allocation".into());

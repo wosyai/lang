@@ -933,6 +933,14 @@ impl<'a> CallableBodyCallNodes<'a> {
             .map(|position| (position.block.0, position.item))
     }
 
+    /// Anchor the emitter's bound node to the same Install event that
+    /// Prepare exposes to Ownership. An unbound/reconstructed node does
+    /// not acquire a placement from its textual position.
+    pub(crate) fn semantic_binding_install(&self, binding: &ScalarBinding) -> Option<super::super::SemanticFlowPoint> {
+        let (block, item) = self.binding_position(binding)?;
+        Some(super::super::SemanticFlowPoint::Install { block, item })
+    }
+
     pub(in crate::scalar) fn bind(
         source: &'a SourceIdentity,
         body: &'a ScalarBlock,
