@@ -1502,20 +1502,25 @@ pub(super) struct ConflictedCorridor {
 }
 
 impl OwnershipDerivation<'_> {
-    pub(super) fn observe_conflict_corridors(
-        &self, context: &Context, request: ProofRequest, runtime: &mut impl RuntimeFacts,
-    ) -> Option<(PreparedConflictSubject, Vec<ConflictedCorridor>)> {
+    pub(super) fn conflict_observer(&self, context: &Context) -> Option<OwnershipWitnesses<'_>> {
         let BodyDerivation::Observed { local, observed, .. } = self.bodies.get(context)?
             else { return None; };
-        let subject = conflict_subject(local, observed, request)?;
-        let mut solver = OwnershipWitnesses::new(local, observed);
-        let witnesses = solver.conflict(request).into_iter().map(|witness| {
+        Some(OwnershipWitnesses::new(local, observed))
+    }
+}
+
+impl OwnershipWitnesses<'_> {
+    pub(super) fn observe_conflict_corridors(
+        &mut self, request: ProofRequest, runtime: &mut impl RuntimeFacts,
+    ) -> Option<(PreparedConflictSubject, Vec<ConflictedCorridor>)> {
+        let subject = conflict_subject(self.local, self.observed, request)?;
+        let witnesses = self.conflict(request).into_iter().map(|witness| {
             let contiguous = witness.trace.first().map_or(witness.start == subject.at, |edge|
                 edge.from == witness.start)
                 && witness.trace.last().is_none_or(|edge| edge.to == subject.at)
                 && witness.trace.windows(2).all(|edges| edges[0].to == edges[1].from);
             let (evidence, reads) = if contiguous {
-                let evidence = runtime.corridor(context, witness.start, &witness.trace);
+                let evidence = runtime.corridor(&self.local.context, witness.start, &witness.trace);
                 (evidence, runtime.take_prepared_reads())
             } else { (CorridorEvidence::Unknown, None) };
             ConflictedCorridor { witness, evidence, reads }
@@ -1596,7 +1601,9 @@ struct ObservedRuntime<R> {
 impl<R: RuntimeFacts> RuntimeFacts for ObservedRuntime<R> {
     fn compare_indexes(&mut self, context: &Context, query: IndexComparison<SemanticFlowPoint>) -> IndexRelation {
         let reads = self.bodies.entry(context.clone()).or_default();
-        if let Some(&relation) = reads.pair.get(&query) { return relation; }
+        if let Some(&relation) = reads.pair.get(&query).or_else(|| reads.pair.get(&IndexComparison {
+            at: query.at, left: query.right, right: query.left,
+        })) { return relation; }
         let relation = self.runtime.compare_indexes(context, query);
         reads.pair.insert(query, relation);
         reads.rows.push(RuntimeObservation { result: RuntimeEvidence::Indexes { query, relation },
