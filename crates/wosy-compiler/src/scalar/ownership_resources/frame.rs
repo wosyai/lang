@@ -2,6 +2,10 @@
 //! without acquiring an allocator-owned resource or inventing a release.
 use super::*;
 
+pub(in crate::scalar) fn supports_type(ty: &SemanticType) -> bool {
+    matches!(ty, SemanticType::Primitive(_)) || fixed_scalar_array(ty)
+}
+
 pub(in crate::scalar) struct FrameStorageInputs<'a> {
     facts: &'a LocalOriginFacts,
     reborrows: ReborrowIndex,
@@ -84,7 +88,7 @@ impl<'a> FrameStorageInputs<'a> {
         if self.opaque_storage_effect || self.owner_mutations.contains(&index) || self.captured.contains(&site.storage)
             || site.allocator.is_some() || site.success_edge.is_some() || site.lexical_exit.is_none()
             || !site.initializes_value || !matches!(site.storage, SemanticStorageFact::Local(_))
-            || !matches!(site.ty, SemanticType::Primitive(_))
+            || !supports_type(&site.ty)
         {
             return false;
         }

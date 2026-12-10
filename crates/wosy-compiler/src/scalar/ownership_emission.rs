@@ -2091,7 +2091,7 @@ impl<'p> OwnershipDerivation<'p> {
             }
             let exact = if observed.scalar_placements.get(index) == Some(&ScalarPlacement::ValueOnly) {
                 Some(LocalPlacement::Value)
-            } else if matches!(local.bindings[index].ty, SemanticType::Primitive(_)) {
+            } else if super::ownership_resources::frame::supports_type(&local.bindings[index].ty) {
                 let frame = frame.get_or_insert_with(|| {
                     super::ownership_resources::frame::FrameStorageInputs::new(local, observed)
                 });

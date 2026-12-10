@@ -2269,6 +2269,27 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn confined_fixed_array_element_address_uses_a_frame_slot() {
+        use super::super::ownership_analysis::{derive, BodyDerivation};
+        use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, NamedDisposition, NonAllocatingPlacement};
+        let (prepared, root) = prepare(r#"
+u8() inspect = fn {
+    u8[3] values = [2, 7, 9];
+    *u8 element = &values[1];
+    if (element == null) { 0 } else { *element }
+};
+"#);
+        let context = Context::validated(&root, None).unwrap();
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let BodyDerivation::Observed { local, .. } = &analysis.bodies[&context] else { panic!("typed body"); };
+        let receiver = &local.resource_ports().bindings[0];
+        let selected = LocalStoragePlan { receiver: receiver.clone(), placement: LocalPlacement::FrameSlot };
+        let plan = analysis.local_emission_plan(&context, &[selected.clone()]).expect("the indexed borrow stays in this frame");
+        assert_eq!(plan.bind(&prepared, &context).unwrap().named_retirement(receiver), Ok(NamedDisposition::FrameSlot));
+        assert!(analysis.prefer_nonallocating_storage(&context).unwrap().contains(&NonAllocatingPlacement::Prepared(selected)));
+    }
+
+    #[test]
     fn caller_selected_lanes_and_excess_results_have_separate_prepared_roles() {
         let (prepared, root) = prepare(r#"
 (u8, u8)() pair = fn { 3, 4 };
