@@ -4385,14 +4385,10 @@ fn emit_nominal_module_binding<'ctx, 'module>(
     let [receiver] = binding.receivers.as_slice() else { unreachable!() };
     let (global, _) = state.globals.get(&receiver.name).ok_or("materialized module binding lost storage")?;
     let anchor = global.as_pointer_value();
-    ownership::install_materialized_binding(context, state, receiver, &binding.value, path,
+    let allocation = ownership::install_materialized_binding(context, state, receiver, &binding.value, path,
         binding.fallible_allocation_span.is_some())?;
-    let (allocated, _) = state.storage.get(&receiver.name)
-        .ok_or("materialized module binding lost physical storage")?;
-    state.builder.build_store(anchor, *allocated).map_err(builder_error)?;
-    if !state.storage.region_members.iter().any(|(member, _, _)| member == allocated) {
-        let (allocation, _) = state.storage.named_object_owners.get(allocated)
-            .copied().ok_or("materialized module binding lost its exact retirement receipt")?;
+    state.builder.build_store(anchor, allocation.pointer).map_err(builder_error)?;
+    if !state.storage.region_members.iter().any(|(member, _, _)| *member == allocation.pointer) {
         ownership::store_module_nominal_release(context, state, *global, allocation.release)?;
         state.module_nominal_lifetimes.push((*global, receiver.ty.clone(),
             binding.fallible_allocation_span.is_some()));

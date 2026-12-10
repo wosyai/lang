@@ -1544,7 +1544,7 @@ pub(super) fn install_materialized_binding<'ctx, 'module>(
     value: &ScalarExpression,
     path: super::expression::ExpressionPath<'_>,
     fallible: bool,
-) -> Result<(), String> {
+) -> Result<NamedObjectStorage<'ctx>, String> {
     let selection = select_array_allocator(state, receiver.allocator.as_ref())?;
     let storage = materialize_named_object(context, state, &receiver.ty, selection, fallible)?;
     let live = storage.live_flag(context, state)?;
@@ -1590,7 +1590,7 @@ pub(super) fn install_materialized_binding<'ctx, 'module>(
         Some(receiver.name_span));
     state.storage.named_object_owners.insert(storage.pointer, (storage, live));
     associate_regional_storage(state, storage.pointer, &receiver.ty, receiver.allocator.as_ref())?;
-    Ok(())
+    Ok(storage)
 }
 
 fn emit_physical_backing<'ctx, 'module>(
