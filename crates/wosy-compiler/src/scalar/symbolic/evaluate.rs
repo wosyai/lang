@@ -4514,7 +4514,10 @@ impl PreparedExecution<'_> {
                                     }
                                     break 'step;
                                 }
-                                let outcomes = if operation == CoreOperationId::Bitcast
+                                let outcomes = if operation == CoreOperationId::ArrayLen {
+                                    self.observed_array_extent(root, &state.path, &args, &state.memory, &state.initial_arrays)
+                                        .map(|extent| vec![(state.path.clone(), extent)])
+                                } else if operation == CoreOperationId::Bitcast
                                     && (matches!(ty, SemanticType::Struct { .. }) || matches!(inputs.as_slice(), [SemanticType::Struct { .. }]))
                                 {
                                     match (inputs.as_slice(), args.as_slice()) {
@@ -5682,6 +5685,25 @@ impl PreparedExecution<'_> {
             template.generic_arity == 0 && &template.signature == signature);
         let instance = candidates.next()?.instance(vec![])?;
         candidates.next().is_none().then_some(instance)
+    }
+
+    /// Length comes from the same live descriptor or prepared layout
+    /// as the checked place. It does not read or initialize any element.
+    fn observed_array_extent(&mut self, root: &Root, path: &PathCondition, args: &[Value],
+        memory: &Memory<Value>, initial: &InitialArrays,
+    ) -> Option<Value> {
+        let [Value::Place(place)] = args else { return None; };
+        match observed_aggregate_ancestor(place, path, memory, initial) {
+            Some(Value::Array(array)) => return Some(Value::Integer(array.length())),
+            Some(Value::SparseArray(array)) => return Some(array.extent.value()),
+            Some(Value::ReboundArray(array)) => return Some(array.extent.value()),
+            _ => (),
+        }
+        let (object, SemanticType::Array { length, .. }, layout, address) =
+            backed_place_geometry(self, root, place, path, memory)? else { return None; };
+        let Some(Value::RawAllocation(raw)) = initialized_cell(&object.allocation, memory) else { return None; };
+        let inside = raw.span(path, &address, &layout)?;
+        (path.fact(&inside) == ConditionFact::AlwaysTrue).then(|| Value::Integer(Term::constant(length)))
     }
 
     fn prepare_checked_access_call(
@@ -6938,16 +6960,6 @@ fn mechanical_core(
             value => value.clone(),
         };
         return Some(vec![(path.clone(), selected)]);
-    }
-    if operation == CoreOperationId::ArrayLen {
-        let [Value::Place(place)] = arguments else { return None; };
-        let extent = match observe_place(place, memory)? {
-            Value::Array(array) => Value::Integer(array.length()),
-            Value::SparseArray(array) => array.extent.value(),
-            Value::ReboundArray(array) => array.extent.value(),
-            _ => return None,
-        };
-        return Some(vec![(path.clone(), extent)]);
     }
     if let ([input], [argument]) = (input_types, arguments) {
         if operation == CoreOperationId::Bitcast {

@@ -5110,7 +5110,8 @@ fn a_checked_address_of_a_fixed_field_uses_the_actual_record_backing() {
             $heap Boxed item =? {.flag = 4; .bytes = [7, 19];};
             if (&item == null) { backing == null } else {
                 *u8 lane = &item.bytes[1];
-                bool correct = lane != null && *lane == 19 && item.bytes[0] == 7;
+                u64 extent = core.array_len(&item.bytes);
+                bool correct = extent == 2 && lane != null && *lane == 19 && item.bytes[0] == 7;
                 core.free(&item);
                 correct
             }
