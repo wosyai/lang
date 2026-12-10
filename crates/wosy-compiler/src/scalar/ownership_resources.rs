@@ -194,6 +194,10 @@ pub(super) struct Obligations {
     /// reached state does not. These must not become unconditional
     /// release instructions or ad hoc nullable-pointer tests.
     pub(super) conditional_release: BTreeSet<ScopedRelease>,
+    /// A sparse partition where authored incoming edges already
+    /// distinguish release vs no release. Missing keys still need a
+    /// richer path proof before either optimizer or emitter may act.
+    pub(super) release_predecessors: BTreeMap<ScopedRelease, BTreeSet<usize>>,
     pub(super) edge_issues: BTreeSet<EdgeIssue>,
     pub(super) exit_issues: BTreeSet<(Point, Violation)>,
 }
@@ -274,6 +278,7 @@ fn validate_with<'a>(
         at: BTreeMap::new(),
         release: BTreeSet::new(),
         conditional_release: BTreeSet::new(),
+        release_predecessors: BTreeMap::new(),
         edge_issues: BTreeSet::new(),
         exit_issues: BTreeSet::new(),
     };
@@ -320,6 +325,46 @@ fn validate_with<'a>(
         facts.release.clear();
     }
     facts.conditional_release = facts.release.intersection(&without_release).copied().collect();
+    if !facts.conditional_release.is_empty() {
+        let conditioned = facts.conditional_release.iter().map(|release| release.edge).collect::<BTreeSet<_>>();
+        let mut inbound = BTreeMap::<Point, Vec<(usize, Point)>>::new();
+        for source in (0..topology.offsets.len() - 1).map(Point) {
+            if topology.outgoing(source).iter().any(|edge| conditioned.contains(edge)) && source != topology.entry {
+                inbound.insert(source, Vec::new());
+            }
+        }
+        for source in (0..topology.offsets.len() - 1).map(Point) {
+            for &edge in topology.outgoing(source) {
+                if let Some(rows) = inbound.get_mut(&topology.destinations[edge]) {
+                    rows.push((edge, source));
+                }
+            }
+        }
+        let advance = |state, effects: &[Effect]| effects.iter().try_fold(state, |state, &effect|
+            step(policy, state, effect).map(|(next, _)| next).ok());
+        for (source, incoming) in inbound {
+            for release in facts.conditional_release.iter().filter(|row| topology.outgoing(source).contains(&row.edge)) {
+                let mut partition = BTreeSet::new();
+                let mut exact = true;
+                for &(predecessor, from) in &incoming {
+                    let mut states = facts.at.get(&from).into_iter().flatten().copied().filter_map(|state| {
+                        let entered = advance(state, actions(predecessor))?;
+                        let prior = advance(entered, &actions(release.edge)[..release.action])?;
+                        Some(prior.owner() == Some(release.holder))
+                    });
+                    let Some(releases) = states.next() else { continue; };
+                    if states.any(|row| row != releases) {
+                        exact = false;
+                        break;
+                    }
+                    if releases { partition.insert(predecessor); }
+                }
+                if exact && !partition.is_empty() {
+                    facts.release_predecessors.insert(*release, partition);
+                }
+            }
+        }
+    }
     facts
 }
 
@@ -795,6 +840,7 @@ mod tests {
         let action = ScopedRelease { edge: 4, action: 0, holder: Holder(0) };
         assert_eq!(result.release, BTreeSet::from([action]));
         assert_eq!(result.conditional_release, BTreeSet::from([action]));
+        assert_eq!(result.release_predecessors[&action], BTreeSet::from([2]));
         assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
     }
 
