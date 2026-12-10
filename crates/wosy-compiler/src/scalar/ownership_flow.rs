@@ -223,47 +223,15 @@ impl LocalLowering {
 }
 
 fn merge_reference_output(
-    session: &mut SemanticQuerySession<'_>,
-    root: &SemanticExecutionAddress,
-    flow: &SemanticFlow,
-    incoming: &HashMap<SemanticFlowPoint, Vec<usize>>,
+    rows: &[&super::ownership_subplaces::ValueJoin],
     lower: &mut LocalLowering,
     ordinal: usize,
 ) -> Result<(), LoweringError> {
-    use SemanticNode as Node;
-    use SemanticOperandRole as Role;
-    let node = Node::Expression(ordinal);
-    let SemanticFact::Operands(operands) = ownership_prepare::read(session,
-        SemanticQuery::Operands { root: root.clone(), parent: node },
-    )? else {
-        return Err(LoweringError::InvalidPoint);
-    };
-    let mut contributed = false;
     let destination = lower.value(ordinal, 0);
-    for operand in operands {
-        if !matches!(operand.role, Role::ThenBranch | Role::ElseBranch | Role::MatchArm(_) | Role::BlockBody) {
-            continue;
-        }
-        let Node::Block(block) = operand.child else { return Err(LoweringError::InvalidPoint); };
-        let SemanticFact::PublishedOutputs(outputs) = ownership_prepare::read(session,
-            SemanticQuery::PublishedOutputs { root: root.clone(), block },
-        )? else {
-            return Err(LoweringError::InvalidPoint);
-        };
-        let Some(producer) = outputs.iter().find(|row| row.position == 0) else {
-            return Err(LoweringError::UnsupportedReferenceTransport);
-        };
-        let Node::Expression(source) = producer.producer else { return Err(LoweringError::InvalidPoint); };
-        let mut joining = incoming.get(&SemanticFlowPoint::Execute(node)).into_iter().flatten().copied()
-            .filter(|&edge| flow.edges[edge].from == SemanticFlowPoint::Leave(operand.child));
-        let Some(edge) = joining.next() else { return Err(LoweringError::InvalidPoint); };
-        if joining.next().is_some() {
-            return Err(LoweringError::InvalidPoint);
-        }
-        // The chosen branch supplies the value on its own incoming edge,
-        // not as one union assignment after all program paths have joined.
-        let value = lower.value(source, producer.projection);
-        lower.edge_copies.entry(edge).or_default().push(Assignment { destination, sources: vec![value] });
+    let mut contributed = false;
+    for row in rows.iter().filter(|row| row.output == 0) {
+        let source = lower.value(row.producer, row.projection);
+        lower.edge_copies.entry(row.edge).or_default().push(Assignment { destination, sources: vec![source] });
         contributed = true;
     }
     if !contributed {
@@ -375,10 +343,6 @@ pub(super) fn lower_origins_with_demand(
         });
     }
 
-    let mut incoming = HashMap::<_, Vec<_>>::new();
-    for (index, edge) in access.flow.edges.iter().enumerate() {
-        incoming.entry(edge.to).or_default().push(index);
-    }
     let mut lower = LocalLowering::default();
     let mut sites = Vec::new();
     for row in &access.places {
@@ -484,6 +448,10 @@ pub(super) fn lower_origins_with_demand(
     let demand = projected_returns.iter().map(|(_, path)| path.clone())
         .chain(projected_arguments.iter().map(|(_, _, path)| path.clone()));
     let value_joins = super::ownership_subplaces::collect_value_joins(session, root, &access, &ordered_points)?;
+    let mut joining = HashMap::<_, Vec<_>>::new();
+    for row in &value_joins {
+        joining.entry(row.occurrence).or_default().push(row);
+    }
     let subplaces = super::ownership_subplaces::plan(session, root, &access, &transports, &context,
         &ordered_points, &value_joins, &points, demand)?;
     for (timing, destination, source) in subplaces.transfers {
@@ -537,7 +505,7 @@ pub(super) fn lower_origins_with_demand(
         match tag {
             SemanticOperation::CheckedAddress(_) | SemanticOperation::InvokeName | SemanticOperation::InvokePlace => (),
             SemanticOperation::SelectValue | SemanticOperation::Block | SemanticOperation::Match =>
-                merge_reference_output(session, root, &access.flow, &incoming, &mut lower, ordinal)?,
+                merge_reference_output(joining.get(&ordinal).map(Vec::as_slice).unwrap_or_default(), &mut lower, ordinal)?,
             SemanticOperation::ReadName | SemanticOperation::ReadMember => {
                 if tag == SemanticOperation::ReadMember && matches!(
                     ownership_prepare::projected_member(session, root, ordinal)?,
