@@ -463,7 +463,7 @@ pub(super) fn transfer(
             // proving geometry for the distinct success alternative.
             result.values.push((path.clone(), Value::Null, memory.clone()));
             let extent = RawByteAddress::zero().index(path, size, 1);
-            let AllocationRequests { valid, open } = classify_allocation_requests(path, extent.as_ref(), Some(size), align);
+            let AllocationRequests { valid, open } = classify_allocation_requests(path, extent.as_ref(), Some(size), align, target);
             result.open = open;
             for (path, alignment) in valid {
                 // Only rows with authenticated allocator geometry are here.
@@ -671,13 +671,22 @@ fn project_stored_record(
 pub(super) const STANDARD_ALLOCATION_BYTE_LIMIT: u64 = u32::MAX as u64;
 const STANDARD_ALLOCATION_MAX_ALIGNMENT: u64 = 0x8000_0000;
 
+/// A nonnull power-of-two aligned byte address is at least the alignment.
+/// Its requested bytes must fit in the remaining address space. This is
+/// independent of allocator headers, heap placement, and available capacity.
+fn standard_success_byte_limit(target: ScalarTargetLayout, alignment: u64) -> Option<u64> {
+    if !alignment.is_power_of_two() || alignment > STANDARD_ALLOCATION_MAX_ALIGNMENT { return None; }
+    if target.pointer_size >= 8 { return Some(STANDARD_ALLOCATION_BYTE_LIMIT); }
+    let address_count = 1_u64 << (target.pointer_size * 8);
+    if alignment >= address_count { return None; }
+    Some(STANDARD_ALLOCATION_BYTE_LIMIT.min(address_count - alignment))
+}
+
 pub(super) fn allocation_array_success(
-    path: &PathCondition, extent: &super::ArrayIndex, element: &ScalarLayout,
+    path: &PathCondition, extent: &super::ArrayIndex, element: &ScalarLayout, target: ScalarTargetLayout,
 ) -> Option<Vec<PathCondition>> {
-    if !element.alignment.is_power_of_two() || element.alignment > STANDARD_ALLOCATION_MAX_ALIGNMENT {
-        return Some(Vec::new());
-    }
-    let bound = STANDARD_ALLOCATION_BYTE_LIMIT.checked_div(element.size).unwrap_or(u64::MAX);
+    let Some(limit) = standard_success_byte_limit(target, element.alignment) else { return Some(Vec::new()); };
+    let bound = limit.checked_div(element.size).unwrap_or(u64::MAX);
     Some(path.refine(&extent.bounded_by(path, &bound.into())?, true))
 }
 
@@ -687,24 +696,25 @@ struct AllocationRequests {
     open: Vec<PathCondition>,
 }
 
-pub(super) fn allocation_requests(path: &PathCondition, extent: &RawByteAddress, align: &Value)
-    -> Option<Vec<(PathCondition, u64)>>
-{
-    let result = classify_allocation_requests(path, Some(extent), None, align);
+pub(super) fn allocation_requests(
+    path: &PathCondition, extent: &RawByteAddress, align: &Value, target: ScalarTargetLayout,
+) -> Option<Vec<(PathCondition, u64)>> {
+    let result = classify_allocation_requests(path, Some(extent), None, align, target);
     result.open.is_empty().then_some(result.valid)
 }
 
-fn allocation_size(path: &PathCondition, extent: &RawByteAddress) -> Option<Condition> {
+fn allocation_size(path: &PathCondition, extent: &RawByteAddress, limit: u64) -> Option<Condition> {
     Some(Condition::And(
         Box::new(extent.compare(&RawByteAddress::zero(), path, Relation::Ge)?),
-        Box::new(extent.compare(&RawByteAddress::at(Term::constant(STANDARD_ALLOCATION_BYTE_LIMIT)), path, Relation::Le)?),
+        Box::new(extent.compare(&RawByteAddress::at(Term::constant(limit)), path, Relation::Le)?),
     ))
 }
 
 fn classify_allocation_requests(
     path: &PathCondition, extent: Option<&RawByteAddress>, size: Option<&Value>, align: &Value,
+    target: ScalarTargetLayout,
 ) -> AllocationRequests {
-    let checked_extent = extent.and_then(|extent| allocation_size(path, extent));
+    let checked_extent = extent.and_then(|extent| allocation_size(path, extent, STANDARD_ALLOCATION_BYTE_LIMIT));
     let states = match &checked_extent {
         Some(condition) => path.refine(condition, true),
         None => vec![path.clone()],
@@ -720,6 +730,7 @@ fn classify_allocation_requests(
             // This is the runtime ABI's entire admissible alignment set,
             // independent of the number of symbolic size/argument values.
             let value = 1_u64 << exponent;
+            let Some(limit) = standard_success_byte_limit(target, value) else { continue; };
             let n = num_bigint::BigInt::from(value);
             if bounds.low.as_ref().is_some_and(|low| &n < low)
                 || bounds.high.as_ref().is_some_and(|high| &n > high) { continue; }
@@ -729,12 +740,13 @@ fn classify_allocation_requests(
                 continue;
             };
             for arrived in state.refine(&equality, true) {
-                if checked_extent.is_some() { result.valid.push((arrived, value)); }
-                else if let Some(size) = extent.and_then(|extent| allocation_size(&arrived, extent)) {
+                if checked_extent.is_some() && limit == STANDARD_ALLOCATION_BYTE_LIMIT {
+                    result.valid.push((arrived, value));
+                } else if let Some(size) = extent.and_then(|extent| allocation_size(&arrived, extent, limit)) {
                     result.valid.extend(arrived.refine(&size, true).into_iter().map(|row| (row, value)));
                 } else if let (Some(_), Some(Value::DivisorMultiple(multiple))) = (extent, size) {
                     if let Some((within, outside)) = multiple.unsigned_extent_cuts(
-                        &arrived, &STANDARD_ALLOCATION_BYTE_LIMIT.into(),
+                        &arrived, &limit.into(),
                     ) {
                         result.valid.extend(arrived.refine(&within, true).into_iter().map(|row| (row, value)));
                         for row in arrived.refine(&within, false) {
@@ -785,8 +797,8 @@ mod tests {
         let path = PathCondition::default();
         let size = Term::constant(u32::MAX);
         let n = |number| Value::Integer(Term::constant(number));
-        assert!(allocation_requests(&path, &RawByteAddress::at(size.clone()), &n(3)).unwrap().is_empty());
-        assert!(allocation_requests(&path, &RawByteAddress::at(size.translate(1)), &n(8)).unwrap().is_empty());
-        assert_eq!(allocation_requests(&path, &RawByteAddress::at(size.clone()), &n(8)).unwrap()[0].1, 8);
+        assert!(allocation_requests(&path, &RawByteAddress::at(size.clone()), &n(3), ScalarTargetLayout::NATIVE64).unwrap().is_empty());
+        assert!(allocation_requests(&path, &RawByteAddress::at(size.translate(1)), &n(8), ScalarTargetLayout::NATIVE64).unwrap().is_empty());
+        assert_eq!(allocation_requests(&path, &RawByteAddress::at(size.clone()), &n(8), ScalarTargetLayout::NATIVE64).unwrap()[0].1, 8);
     }
 }

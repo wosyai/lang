@@ -2987,7 +2987,11 @@ impl PreparedExecution<'_> {
                             break 'step;
                         }
                     } else {
-                        let Some(accepted) = super::raw::allocation_array_success(&state.path, &input.extent, &layout) else {
+                        let SemanticLookup::Found(target) = self.target_layout(root) else {
+                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                            break 'step;
+                        };
+                        let Some(accepted) = super::raw::allocation_array_success(&state.path, &input.extent, &layout, target) else {
                             result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                             break 'step;
                         };
@@ -3271,7 +3275,11 @@ impl PreparedExecution<'_> {
                             }
                         }
                     } else {
-                        let Some(accepted) = super::raw::allocation_requests(&state.path, &super::RawByteAddress::at(size), &align) else {
+                        let SemanticLookup::Found(target) = self.target_layout(root) else {
+                            result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                            break 'step;
+                        };
+                        let Some(accepted) = super::raw::allocation_requests(&state.path, &super::RawByteAddress::at(size), &align, target) else {
                             result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                             break 'step;
                         };

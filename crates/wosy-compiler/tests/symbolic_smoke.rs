@@ -7228,6 +7228,37 @@ fn raw_byte_extent_and_tail_keep_their_common_truncated_multiple() {
 }
 
 #[test]
+fn an_aligned_nonnull_allocation_must_fit_the_selected_address_space() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "allocation-address-space.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8() observe = fn {
+            unsafe {
+                *?u8 raw = core.alloc(4294967295,8,core.global_region());
+                if (raw == null) { 7 } else { core.free(raw,core.global_region()); 19 }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for (target_layout, success) in [(ScalarTargetLayout::WASM32, false), (ScalarTargetLayout::NATIVE64, true)] {
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])], vec![source.clone()],
+            ScalarPreparationInputs { target_layout },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: "observe".into(),
+        }).result else { panic!("typed standard allocation"); };
+        let mut execution = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+            else { panic!("target-selected allocator invocation"); };
+        assert!(run.pending.is_empty());
+        assert!(run.returns.iter().any(|row| matches!(&row.outputs[..],
+            [Value::Integer(value)] if value == &Term::constant(7))));
+        assert_eq!(run.returns.iter().any(|row| matches!(&row.outputs[..],
+            [Value::Integer(value)] if value == &Term::constant(19))), success);
+    }
+}
+
+#[test]
 fn an_unresolved_allocation_success_keeps_the_real_null_outcome() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "open-alloc-null.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
