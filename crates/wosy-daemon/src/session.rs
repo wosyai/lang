@@ -2,12 +2,12 @@
 //! supplies the resolution and producers; the wire never provides facts,
 //! compiler verdicts, current operands, or resolved project inputs.
 use crate::{
-    comptime::{accept_results, ComptimeValue, ExpectedInvocation},
+    comptime::{accept_with_source, ComptimeValue, ExpectedInvocation},
     graph::{Error, GraphStore, JobClaim, JobStatus, LeaseGrant, Node, Retainer, RootKind, SnapshotId},
     projection::{admit_projection, restore_projection, ReadyProjection, RestoredProjection, BuildRecord, CheckRecord, Producer},
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedConfiguration, ResolvedRouting, RoutingError, SourceCatalog},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use wosy_protocol::{Artifact, ComptimeFragment, Diagnostic, Outcome, Projection, Request, Response, RootLease};
 
 /// The host lists only unresolved invocations in the client request. It
@@ -65,6 +65,7 @@ struct Pending {
     prepared: PreparedRevision,
     invocations: Vec<ExpectedInvocation>,
     evidence: Vec<Node>,
+    sources: BTreeMap<[u8; 32], crate::graph::NodeId>,
     projection: Projection,
 }
 
@@ -204,8 +205,14 @@ impl<P: CompilerProducers> Session<P> {
                                 validate_selection(&expected, &missing)?;
                             }
                         }
+                        let sources: BTreeMap<_, _> = evidence.iter()
+                            .filter(|node| node.kind() == crate::graph::NodeKind::ComptimeSource)
+                            .map(|node| node.id().map(|id| (id.0, id))).collect::<Result<_, _>>()?;
+                        if expected.iter().any(|row| !sources.contains_key(&row.fragment.0)) {
+                            return Err(Error::Invalid("comptime invocation lacks a selected authored source node"));
+                        }
                         let preparation = prepared.snapshot.wire();
-                        self.pending = Some(Pending { prepared, invocations: expected, evidence, projection });
+                        self.pending = Some(Pending { prepared, invocations: expected, evidence, sources, projection });
                         Ok(Response::Prepared { preparation, lease: prepared_lease, fragments: missing })
                     }
                     Err(crate::prepare::PrepareError::Graph(Error::ObservationChanged)) => Ok(Response::ObservationChanged),
@@ -230,7 +237,7 @@ impl<P: CompilerProducers> Session<P> {
                     ).await? else { return Ok(Response::MissingPreparation); };
                     authorized.selected_snapshot()?
                 };
-                let (root, mut nodes) = accept_results(preparation, pending.invocations, comptime,
+                let (root, mut nodes) = accept_with_source(preparation, pending.invocations, comptime, &pending.sources,
                     |requested, value| self.producers.validate_comptime(&self.store, &pending.prepared, requested, value))?;
                 let root_id = root.id()?;
                 nodes.push(root);

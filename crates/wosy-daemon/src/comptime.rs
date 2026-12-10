@@ -395,15 +395,18 @@ type Invocation = ([u8; 32], [u8; 32]);
 fn result_root(
     bindings: BTreeMap<Invocation, (ComptimeKey, NodeId)>,
     values: BTreeMap<[u8; 32], (NodeId, Node)>,
+    source: &BTreeMap<[u8; 32], NodeId>,
 ) -> Result<(Node, Vec<Node>), Error> {
     let mut edges = Vec::new();
     let mut nodes = Vec::new();
     edges.extend(rank::build(&values, &mut nodes)?);
     nodes.extend(values.into_values().map(|(_, value)| value));
     for (slot, (invocation, (key, id))) in bindings.into_iter().enumerate() {
-        let binding = Node::new(NodeKind::ComptimeInvocation,
-            serde_json::to_vec(&(invocation, key))?,
-            vec![Edge { kind: EdgeKind::Uses, slot: 0, to: id }])?;
+        let mut relations = vec![Edge { kind: EdgeKind::Uses, slot: 0, to: id }];
+        if let Some(&to) = source.get(&invocation.0) {
+            relations.push(Edge { kind: EdgeKind::AppliesTo, slot: 0, to });
+        }
+        let binding = Node::new(NodeKind::ComptimeInvocation, serde_json::to_vec(&(invocation, key))?, relations)?;
         edges.push(Edge {
             kind: EdgeKind::Contains,
             slot: u32::try_from(slot).map_err(|_| Error::Invalid("comptime result index exceeds format"))?,
@@ -443,14 +446,16 @@ impl AcceptedComptime {
             return Err(Error::Invalid("compile-time result root contains the wrong relation"));
         }
         for binding in graph.selected_children_async(&root, EdgeKind::Contains).await? {
-            if binding.kind() != NodeKind::ComptimeInvocation || binding.edges().len() != 1 {
+            if binding.kind() != NodeKind::ComptimeInvocation || binding.edges().iter()
+                .any(|edge| !matches!((edge.kind, edge.slot), (EdgeKind::Uses, 0) | (EdgeKind::AppliesTo, 0)))
+            {
                 return Err(Error::Invalid("invalid comptime invocation binding"));
             }
             let (invocation, key): (Invocation, ComptimeKey) = serde_json::from_slice(binding.data())?;
-            let [value_edge] = binding.edges() else {
+            let Some(value_edge) = binding.edge(EdgeKind::Uses, 0) else {
                 return Err(Error::Invalid("comptime binding does not have one value edge"));
             };
-            if value_edge.kind != EdgeKind::Uses || value_edge.slot != 0
+            if binding.edge(EdgeKind::AppliesTo, 0).is_some_and(|edge| edge.to.0 != invocation.0)
                 || bindings.insert(invocation, key).is_some()
             {
                 return Err(Error::Invalid("invalid comptime invocation value edge"));
@@ -540,6 +545,19 @@ pub fn accept_results(
     preparation: wosy_protocol::Identity,
     expected: Vec<ExpectedInvocation>,
     submitted: Vec<wosy_protocol::ComptimeResult>,
+    validate: impl FnMut(&ExpectedInvocation, &ComptimeValue) -> Result<(), Error>,
+) -> Result<(Node, Vec<Node>), Error> {
+    accept_with_source(preparation, expected, submitted, &BTreeMap::new(), validate)
+}
+
+/// Live producer selection supplies exact current authored source
+/// nodes separately from code and session data. Previous snapshots may
+/// omit this relation but cannot stand in for the current source binding.
+pub(crate) fn accept_with_source(
+    preparation: wosy_protocol::Identity,
+    expected: Vec<ExpectedInvocation>,
+    submitted: Vec<wosy_protocol::ComptimeResult>,
+    source: &BTreeMap<[u8; 32], NodeId>,
     mut validate: impl FnMut(&ExpectedInvocation, &ComptimeValue) -> Result<(), Error>,
 ) -> Result<(Node, Vec<Node>), Error> {
     let mut supplied = BTreeMap::new();
@@ -592,7 +610,7 @@ pub fn accept_results(
     if !supplied.is_empty() {
         return Err(Error::Invalid("client supplied an invocation that Prepare did not request"));
     }
-    result_root(bindings, verified.into_iter().map(|(key, (id, node, _, _))| (key, (id, node))).collect())
+    result_root(bindings, verified.into_iter().map(|(key, (id, node, _, _))| (key, (id, node))).collect(), source)
 }
 
 /// Retain evaluator results under the exact authenticated draft that
