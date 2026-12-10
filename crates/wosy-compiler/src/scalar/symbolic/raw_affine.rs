@@ -1,7 +1,7 @@
 //! Physical byte coordinates resolved from a typed element selection. A
 //! symbolic element coordinate remains symbolic even when its stride is not 1.
 
-use super::{ArrayIndex, Condition, Difference, IntegerBounds, IntegerQuotient, MachineResidue, PathCondition, Relation, Term, Value};
+use super::{ArrayIndex, Condition, Difference, IntegerBounds, IntegerQuotient, MachineResidue, PathCondition, Relation, ScaledInteger, Term, Value};
 use num_bigint::BigInt;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -328,13 +328,21 @@ impl RawByteAddress {
         let nonlinear = self.nonlinear_difference(other, path);
         let fixed = &nonlinear.fixed;
         if let ([], [(value, scale)]) = (nonlinear.quotients.as_slice(), nonlinear.periodics.as_slice()) {
-            if let Some(linear) = singleton(self.linear_difference_bounds(other, path)) {
-                if let Some(mapped) = value.affine_image(scale, &(linear + fixed)) {
-                    if let Some(predicate) = super::pure::integer_comparison(path,
-                        &Value::MachineResidue(mapped), &Value::Integer(Term::constant(0)), relation)
-                    {
-                        return Some(predicate);
-                    }
+            if let Ok((term, linear_scale, linear_bias)) = self.difference_or_bounds(other, path) {
+                // An originally periodic address may now be compared
+                // with an affine view from a narrow wrap band. Keep both
+                // original coordinates so the shared comparison can
+                // substitute that band instead of comparing envelopes.
+                let mapped = value.affine_image(scale, fixed)?;
+                let affine = if linear_scale == BigInt::ZERO {
+                    Value::Integer(Term::constant(-linear_bias))
+                } else {
+                    Value::ScaledInteger(ScaledInteger { term, scale: -linear_scale, bias: -linear_bias })
+                };
+                if let Some(predicate) = super::pure::integer_comparison(path,
+                    &Value::MachineResidue(mapped), &affine, relation)
+                {
+                    return Some(predicate);
                 }
             }
         }
