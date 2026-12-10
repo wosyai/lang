@@ -1352,7 +1352,7 @@ pub(super) fn derive_from_roots(
     compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
     compare_literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
 ) -> Result<OwnershipFromRoots<'_>, SelectionError> {
-    derive_from_roots_with_runtime_facts(prepared, roots, IndexFacts { indexes: compare_indexes, literal: compare_literal })
+    derive_from_roots_with_runtime_facts(prepared, roots, runtime_observer(compare_indexes, compare_literal, |_, _| EdgeEvidence::Unresolved))
 }
 
 pub(super) fn derive_from_roots_with_runtime_facts(
@@ -1434,15 +1434,27 @@ impl<R: RuntimeFacts> RuntimeFacts for ObservedRuntime<R> {
     }
 }
 
-struct IndexFacts<I, L> {
-    indexes: I,
-    literal: L,
+/// The canonical Symbolic runtime observation can supply these operations
+/// without importing its check engine or the backend into Ownership.
+pub(super) fn runtime_observer(
+    indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
+    literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
+    edge: impl FnMut(&Context, SemanticFlowEdge) -> EdgeEvidence,
+) -> impl RuntimeFacts {
+    RuntimeObserver { indexes, literal, edge }
 }
 
-impl<I, L> RuntimeFacts for IndexFacts<I, L>
+struct RuntimeObserver<I, L, E> {
+    indexes: I,
+    literal: L,
+    edge: E,
+}
+
+impl<I, L, E> RuntimeFacts for RuntimeObserver<I, L, E>
 where
     I: FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
     L: FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
+    E: FnMut(&Context, SemanticFlowEdge) -> EdgeEvidence,
 {
     fn compare_indexes(&mut self, context: &Context, row: IndexComparison<SemanticFlowPoint>) -> IndexRelation {
         (self.indexes)(context, row)
@@ -1450,6 +1462,10 @@ where
 
     fn compare_literal(&mut self, context: &Context, row: LiteralIndexComparison<'_>) -> IndexRelation {
         (self.literal)(context, row)
+    }
+
+    fn edge(&mut self, context: &Context, edge: SemanticFlowEdge) -> EdgeEvidence {
+        (self.edge)(context, edge)
     }
 }
 
@@ -1470,7 +1486,7 @@ pub(super) fn derive_with_index_literals(
     compare_indexes: impl FnMut(&Context, IndexComparison<SemanticFlowPoint>) -> IndexRelation,
     compare_literal: impl FnMut(&Context, LiteralIndexComparison<'_>) -> IndexRelation,
 ) -> OwnershipDerivation<'_> {
-    derive_with_runtime_facts(prepared, selected, IndexFacts { indexes: compare_indexes, literal: compare_literal })
+    derive_with_runtime_facts(prepared, selected, runtime_observer(compare_indexes, compare_literal, |_, _| EdgeEvidence::Unresolved))
 }
 
 pub(super) fn derive_with_runtime_facts(
