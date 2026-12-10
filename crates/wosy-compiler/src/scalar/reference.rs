@@ -7792,6 +7792,7 @@ pub(super) struct OccurrenceStructure {
     pub(super) semantic_operands: super::semantic::SemanticOperandCache,
     pub(super) checked_types: CheckedOccurrenceTypes,
     pub(super) constants: HashMap<OccurrenceOrdinal, SemanticConstant>,
+    pub(super) analysis_containers: HashMap<OccurrenceOrdinal, super::semantic::AnalysisContainer>,
     pub(super) call_type_arguments: HashMap<OccurrenceOrdinal, Vec<ScalarType>>,
     pub(super) match_arms: HashMap<OccurrenceOrdinal, Vec<Option<u32>>>,
     pub(super) binding_slots: HashMap<(ByteSpan, ByteSpan), Option<SemanticLocalSlot>>,
@@ -7836,6 +7837,7 @@ impl OccurrenceStructure {
             semantic_operands: super::semantic::SemanticOperandCache::default(),
             checked_types: CheckedOccurrenceTypes::default(),
             constants: HashMap::new(),
+            analysis_containers: HashMap::new(),
             call_type_arguments: HashMap::new(),
             match_arms: HashMap::new(),
             binding_slots: HashMap::new(),
@@ -9032,6 +9034,9 @@ impl<'a, 'typing> StructuralWalker<'a, 'typing> {
             {
                 self.structure.enum_constructors.insert(ordinal, (enumeration, tag));
             }
+        }
+        if let Some(container) = self.occurrence_typing.take_analysis_container(expression) {
+            self.structure.analysis_containers.insert(ordinal, container);
         }
         self.expression_children(expression, names, types, ordinal, initializer_statement)?;
         Ok(ordinal)

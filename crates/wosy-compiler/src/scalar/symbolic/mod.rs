@@ -36,7 +36,7 @@ pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState
 mod scheduler;
 mod evaluate;
 
-pub use evaluate::{CallCompletion, ClosedReturn, ExecutionPartition, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, ReturnFacts, ReturnRefinement, RootCall, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
+pub use evaluate::{AnalysisOperand, CallCompletion, ClosedReturn, ContractFailure, ExecutionPartition, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, ReturnFacts, ReturnRefinement, RootCall, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
 
 mod pure;
 

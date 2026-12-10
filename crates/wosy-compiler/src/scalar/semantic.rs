@@ -144,6 +144,14 @@ pub enum SemanticOccurrenceRole {
     Place,
 }
 
+/// A prepared check-only container. Its children carry the types of
+/// their authored values; the container has no runtime representation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AnalysisContainer {
+    Record(Vec<String>),
+    List,
+}
+
 /// Operation tags come from the same traversal that interns typed
 /// operands. Projections and control operators have distinct semantics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -351,7 +359,7 @@ impl SemanticOccurrence<'_> {
                 | C::FloatToSintTrunc | C::FloatToUintTrunc | C::FloatTrunc | C::FloatExtend
                 | C::Bitcast | C::Offset | C::PointerCast | C::AddWrapping | C::SubWrapping
                 | C::MulWrapping | C::DivTrunc | C::Rem | C::FloatFloor | C::FloatCeil
-                | C::FloatRoundNearest => None,
+                | C::FloatRoundNearest | C::Require | C::Narrow => None,
             };
         }
         if self.storage == Some(SemanticStorage::Null) {

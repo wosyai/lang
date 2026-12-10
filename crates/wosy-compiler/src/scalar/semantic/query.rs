@@ -30,6 +30,7 @@ pub enum SemanticQuery {
     BindingInstall { root: SemanticExecutionAddress, block: usize, item: usize },
     PublishedOutputs { root: SemanticExecutionAddress, block: usize },
     InitializationDispatch { module: SemanticModuleId, item: usize },
+    AnalysisContainer { root: SemanticExecutionAddress, ordinal: usize },
     PackageCallables { project: String, package: String },
 }
 
@@ -93,6 +94,7 @@ pub enum SemanticFact {
     MatchPayload(Vec<SemanticLocalSlot>),
     InitializationDispatch(Option<SemanticModuleId>),
     PackageCallables(Vec<SemanticBodyId>),
+    AnalysisContainer(AnalysisContainer),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -633,6 +635,9 @@ fn compare_query(
         SemanticQuery::MatchPayload { root, block } => execution(prepared, root)
             .bind(|body| body.match_payload(*block).map(SemanticFact::MatchPayload)
                 .map_or(SemanticLookup::Absent, SemanticLookup::Found)),
+        SemanticQuery::AnalysisContainer { root, ordinal } => execution(prepared, root)
+            .bind(|body| body.structure().0.analysis_containers.get(&reference::OccurrenceOrdinal(*ordinal)).cloned()
+                .map(SemanticFact::AnalysisContainer).map_or(SemanticLookup::Absent, SemanticLookup::Found)),
         SemanticQuery::Storage { root, ordinal } => execution(prepared, root)
             .bind(|body| {
                 let key = reference::OccurrenceOrdinal(*ordinal);

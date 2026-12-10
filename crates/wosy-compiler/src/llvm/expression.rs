@@ -286,6 +286,9 @@ pub(super) fn emit_expression<'ctx, 'module>(
             arguments,
             ..
         } => {
+            if receiver.as_deref() == Some("core") && matches!(name.as_str(), "require" | "narrow") {
+                return Ok(EmitValue::Unit);
+            }
             if let Some(value) =
                 aggregate_transfer::emit_call(context, state, expression, arguments, None)?
             {
@@ -745,6 +748,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             arguments,
             ..
         } => {
+            if receiver.as_deref() == Some("core") && matches!(name.as_str(), "require" | "narrow") {
+                return Ok(EmitValue::Unit);
+            }
             if let Some(value) = aggregate_transfer::emit_call(
                 context,
                 state,
@@ -1052,6 +1058,8 @@ fn initializer_core_name(operation: CoreOperationId) -> &'static str {
         Invalidate => "invalidate",
         Rebind => "rebind",
         SystemPanic => "system_panic",
+        Require => "require",
+        Narrow => "narrow",
         ThisArtifactId => "this_artifact_id",
         DeclareArtifact => "declare_artifact",
         IntTrunc => "int_trunc",

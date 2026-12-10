@@ -83,6 +83,7 @@ pub(super) struct PreparationOccurrenceTyping {
     calls: HashMap<*const ScalarExpression, CheckedCallSignature>,
     tail_conditional_outputs: HashMap<*const ScalarExpression, Vec<ScalarType>>,
     expressions: HashMap<*const ScalarExpression, CheckedExpressionType>,
+    analysis_containers: HashMap<*const ScalarExpression, super::semantic::AnalysisContainer>,
     members: HashMap<*const ScalarExpression, CheckedMember>,
     literal_fields: HashMap<*const ScalarExpression, ScalarStructFieldId>,
     value_fields: HashMap<*const ScalarExpression, ScalarStructFieldId>,
@@ -142,6 +143,12 @@ impl PreparationOccurrenceTyping {
     ) -> Option<Vec<ScalarType>> {
         self.tail_conditional_outputs
             .remove(&std::ptr::from_ref(expression))
+    }
+
+    pub(super) fn take_analysis_container(&mut self, expression: &ScalarExpression)
+        -> Option<super::semantic::AnalysisContainer>
+    {
+        self.analysis_containers.remove(&std::ptr::from_ref(expression))
     }
 
     pub(super) fn take_expression_type(
@@ -318,6 +325,16 @@ impl<'a> ScalarInferenceBuilder<'a> {
                 },
             );
         }
+    }
+
+    pub(super) fn record_analysis_container(
+        &mut self, expression: &ScalarExpression, kind: super::semantic::AnalysisContainer,
+    ) {
+        if self.suppress_checked_occurrences { return; }
+        self.occurrences.analysis_containers.insert(std::ptr::from_ref(expression), kind);
+        // Only the children produce symbolic values for the Check client.
+        // The packing operation itself has no scalar runtime result.
+        self.record_expression_type(expression, &ScalarType::Unit, true);
     }
 
     pub(super) fn record_member(&mut self, expression: &ScalarExpression, member: CheckedMember) {

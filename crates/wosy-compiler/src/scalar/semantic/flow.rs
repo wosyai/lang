@@ -18,6 +18,8 @@ pub enum SemanticFlowPoint {
     /// Resolve a direct target or capture the selected callable value before
     /// argument evaluation can mutate its binding, place, or field.
     SelectInvocation { occurrence: usize },
+    AnalysisGate { occurrence: usize, condition: usize },
+    AnalysisReport { occurrence: usize, output: usize },
     Terminal,
 }
 
@@ -34,6 +36,7 @@ pub enum SemanticFlowGuard {
     Match { scrutinee: usize, index: usize, tag: Option<u32> },
     Iteration { generator: usize, more: bool },
     Materialized { success: bool },
+    Analysis { reporting: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -148,6 +151,20 @@ pub(super) fn graph(
                     push(Point::Leave(place), selected, Guard::Next);
                 } else {
                     push(begin, selected, Guard::Next);
+                }
+                let condition = find(Role::CallArgument(0));
+                let output = find(Role::CallArgument(1));
+                if let (Some(test @ Node::Expression(condition)), Some(record @ Node::Expression(output))) = (condition, output) {
+                    if structure.analysis_containers.contains_key(&reference::OccurrenceOrdinal(output)) {
+                        let gate = Point::AnalysisGate { occurrence: ordinal, condition };
+                        let report = Point::AnalysisReport { occurrence: ordinal, output };
+                        push(selected, Point::Enter(test), Guard::Next);
+                        push(Point::Leave(test), gate, Guard::Next);
+                        push(gate, finish, Guard::Analysis { reporting: false });
+                        push(gate, Point::Enter(record), Guard::Analysis { reporting: true });
+                        push(Point::Leave(record), report, Guard::Next);
+                        continue;
+                    }
                 }
                 let mut previous = selected;
                 for argument in children.iter().filter(|row| matches!(row.role, Role::CallArgument(_))) {

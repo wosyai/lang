@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TraceStep {
+    Contract { root: SemanticExecutionAddress, occurrence: usize, kind: super::Contract },
     Dispatch { from: SemanticModuleId, item: usize, into: SemanticModuleId },
     Branch { root: SemanticExecutionAddress, edge: SemanticFlowEdge },
     Call { caller: SemanticExecutionAddress, occurrence: usize, target: SemanticInstanceId },

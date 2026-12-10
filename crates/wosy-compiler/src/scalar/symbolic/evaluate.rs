@@ -1,13 +1,16 @@
 //! Transfer of typed values over the prepared CFG. Unhandled transfer is
 //! unfinished work for the evaluator, never a public Check result.
-use super::{ActivationId, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, ReturningState, Relation, BooleanInput, Condition, ConditionFact, EdgePath, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
+use super::super::semantic::AnalysisContainer;
+use super::{ActivationId, ArrivingCondition, Contract, ContractPaths, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, ReturningState, Relation, BooleanInput, Condition, ConditionFact, EdgePath, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root,
     CoreOperationId, SemanticFlowEdge, SemanticFlowGuard as Guard, SemanticInstanceId, SemanticInvocationTarget, SemanticFlowPoint as Point, PreparedScalarProject, SemanticLocalSlot, SemanticLookup, SemanticMaterialization, SemanticSymbolId,
     SemanticNode as Node, SemanticOperandRole as Role, SemanticOperation as Op,
     SemanticStorageFact, SemanticPrimitive, SemanticProjection, SemanticModuleId, SemanticNominalId, SemanticNominalKind, SemanticTemplateId, SemanticType, UnaryOperator};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::scheduler::CallScheduler;
 use std::sync::Arc;
+
+
 
 #[derive(Clone, Debug)]
 pub enum Value {
@@ -17,9 +20,37 @@ pub enum Value {
     SparseArray(SparseArray),
     Record(SymbolicRecord),
     Enumeration(SymbolicEnum),
+    Text(Arc<str>),
+    AnalysisRecord(Arc<BTreeMap<String, AnalysisOperand>>),
+    AnalysisList(Arc<[AnalysisOperand]>),
     Place(SymbolicPlace),
     Unit,
 }
+
+#[derive(Clone, Debug)]
+pub struct AnalysisOperand {
+    pub ty: SemanticType,
+    pub value: Value,
+}
+
+pub struct ContractFailure {
+    pub root: Root,
+    pub occurrence: usize,
+    pub kind: Contract,
+    pub path: PathCondition,
+    pub trace: PathTrace,
+    pub output: AnalysisOperand,
+}
+
+#[derive(Clone)]
+struct SavedContractEntry {
+    memory: Memory<Value>,
+    modules: HashMap<SemanticSymbolId, CellId>,
+    locals: HashMap<SemanticLocalSlot, CellId>,
+    initialized: BTreeSet<SemanticModuleId>,
+}
+
+type ContractScope = (Root, usize, Option<ActivationId>);
 
 #[derive(Clone, Debug)]
 pub enum SymbolicPlace {
@@ -156,13 +187,14 @@ struct Frame {
     values: HashMap<Node, Vec<Value>>,
     selected: HashMap<usize, Selected>,
     locals: HashMap<SemanticLocalSlot, CellId>,
+    contracts: HashMap<usize, (Contract, SavedContractEntry)>,
     returns_to: Option<Resume>,
 }
 
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, arguments, demand_count, values: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), returns_to }
+        Self { graph, arguments, demand_count, values: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), contracts: HashMap::new(), returns_to }
     }
 }
 
@@ -231,6 +263,7 @@ pub struct ExecutionPartition {
     pub calls: Vec<ObservedCall>,
     pub call_returns: Vec<ReturningState<Value>>,
     pub call_completions: Vec<CallCompletion>,
+    pub contract_failures: Vec<ContractFailure>,
     /// Terminal runtime effects have no hypothetical continuation. They
     /// remain distinct from a proof failure or unresolved recursion.
     pub terminal_paths: Vec<(PathCondition, PathTrace)>,
@@ -374,11 +407,30 @@ impl PreparedExecution<'_> {
         }));
         let mut result = ExecutionPartition {
             root_call,
-            returns: Vec::new(), calls: Vec::new(), call_returns: Vec::new(), call_completions: Vec::new(),
+            returns: Vec::new(), calls: Vec::new(), call_returns: Vec::new(), call_completions: Vec::new(), contract_failures: Vec::new(),
             terminal_paths: Vec::new(), pending: Vec::new(),
             prepared: self.prepared.live_snapshot_token().clone(),
         };
-        while let Some((point, mut state)) = work.next() {
+        let mut narrowed_through = HashSet::<ContractScope>::new();
+        let mut narrowed_away = Vec::<(ContractScope, Point, Arrival)>::new();
+        loop {
+            let Some((point, mut state)) = work.next() else {
+                // Narrow may discard an arrival without a diagnostic if
+                // another arrival at this same dynamic gate survives.
+                // An open state space cannot certify a wholly empty gate.
+                if !result.pending.is_empty() || narrowed_away.is_empty() { break; }
+                let mut scheduled = false;
+                for (scope, point, mut candidate) in narrowed_away.drain(..) {
+                    if narrowed_through.contains(&scope) { continue; }
+                    let mut frame = candidate.frames.pop().expect("narrow output frame");
+                    frame.returns_to = None;
+                    candidate.frames = vec![frame];
+                    work.schedule((point, candidate), None);
+                    scheduled = true;
+                }
+                if scheduled { continue; }
+                break;
+            };
             let current_activation = active_activation(&state).cloned();
             let before = (result.pending.len(), result.terminal_paths.len());
             'step: {
@@ -448,6 +500,64 @@ impl PreparedExecution<'_> {
                     }
                     break 'step;
                 }
+                if let Point::AnalysisGate { occurrence, condition } = point {
+                    let selected = frame.contracts.get(&occurrence).map(|(kind, entry)| (*kind, entry.clone()));
+                    let formula = one(&frame.values, Node::Expression(condition)).and_then(Value::as_bool).cloned();
+                    let success = graph.successors(point).iter().find(|edge| edge.guard == (Guard::Analysis { reporting: false }));
+                    let report = graph.successors(point).iter().find(|edge| edge.guard == (Guard::Analysis { reporting: true }));
+                    let (Some((kind, entry)), Some(formula), Some(success), Some(report)) = (selected, formula, success, report) else {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    };
+                    let scope = (root.clone(), occurrence, current_activation.clone().or_else(||
+                        result.root_call.as_ref().map(|row| row.activation.id().clone())));
+                    let (survivors, output_states) = match kind.transfer([ArrivingCondition {
+                        path: state.path.clone(), condition: formula,
+                    }]) {
+                        ContractPaths::Continue(paths) => (paths, Vec::new()),
+                        ContractPaths::Failure { continuing, output_states } => (continuing, output_states),
+                        ContractPaths::Unreachable => (Vec::new(), Vec::new()),
+                    };
+                    if kind == Contract::Narrow && !survivors.is_empty() {
+                        narrowed_through.insert(scope.clone());
+                    }
+                    for path in survivors {
+                        let mut next = state.clone();
+                        next.path = path;
+                        next.memory = entry.memory.clone();
+                        next.modules = entry.modules.clone();
+                        next.initialized = entry.initialized.clone();
+                        let owner = next.frames.last_mut().expect("analysis continuation");
+                        owner.locals = entry.locals.clone();
+                        owner.contracts.remove(&occurrence);
+                        owner.values.insert(Node::Expression(occurrence), vec![Value::Unit]);
+                        work.schedule((success.to, next), current_activation.as_ref());
+                    }
+                    for path in output_states {
+                        let mut next = state.clone();
+                        next.path = path;
+                        next.trace.push(TraceStep::Contract { root: root.clone(), occurrence, kind });
+                        if kind == Contract::Narrow {
+                            narrowed_away.push((scope.clone(), report.to, next));
+                        } else {
+                            work.schedule((report.to, next), current_activation.as_ref());
+                        }
+                    }
+                    break 'step;
+                }
+                if let Point::AnalysisReport { occurrence, output } = point {
+                    let kind = frame.contracts.get(&occurrence).map(|(kind, _)| *kind);
+                    let output = one(&frame.values, Node::Expression(output)).cloned();
+                    match (kind, output) {
+                        (Some(kind), Some(output @ Value::AnalysisRecord(_))) =>
+                            result.contract_failures.push(ContractFailure {
+                                root: root.clone(), occurrence, kind, path: state.path, trace: state.trace,
+                                output: AnalysisOperand { ty: SemanticType::Primitive(SemanticPrimitive::Unit), value: output },
+                            }),
+                        _ => result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path }),
+                    }
+                    break 'step;
+                }
                 // Callable selection precedes evaluation of its arguments.
                 if let Point::SelectInvocation { occurrence } = point {
                     let SemanticLookup::Found(invocation) = self.invocation(root, occurrence) else {
@@ -456,6 +566,18 @@ impl PreparedExecution<'_> {
                     };
                     let selected = match invocation.target {
                         SemanticInvocationTarget::Instance(instance) => Selected::Concrete(instance),
+                        SemanticInvocationTarget::Core(op @ (CoreOperationId::Require | CoreOperationId::Narrow)) => {
+                            let kind = if op == CoreOperationId::Require { Contract::Require } else { Contract::Narrow };
+                            frame.contracts.insert(occurrence, (kind, SavedContractEntry {
+                                memory: state.memory.clone(), modules: state.modules.clone(), locals: frame.locals.clone(),
+                                initialized: state.initialized.clone(),
+                            }));
+                            match graph.successors(point) {
+                                [edge] if edge.guard == Guard::Next => work.schedule((edge.to, state), current_activation.as_ref()),
+                                _ => result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path }),
+                            }
+                            break 'step;
+                        }
                         SemanticInvocationTarget::Core(operation) => {
                             let ty = match invocation.signature.outputs.as_slice() {
                                 [] => SemanticType::Primitive(SemanticPrimitive::Unit),
@@ -903,8 +1025,35 @@ impl PreparedExecution<'_> {
             return match constant {
                 SemanticConstant::Boolean(value) => Some(vec![Value::Bool(Condition::Constant(*value))]),
                 SemanticConstant::Integer(value) => Some(vec![Value::Integer(Term::constant(value.clone()))]),
+                SemanticConstant::Utf8(bytes) => Some(vec![Value::Text(std::str::from_utf8(bytes).ok()?.into())]),
                 _ => None,
             };
+        }
+        if let Node::Expression(ordinal) = node {
+            if matches!(op.operation, Op::ConstructArray | Op::ConstructStruct) {
+                if let SemanticLookup::Found(container) = self.analysis_container(root, ordinal) {
+                    let SemanticLookup::Found(children) = self.operands(root, node) else { return None; };
+                    let mut values = Vec::new();
+                    for child in children {
+                        let position = match child.role {
+                            Role::AggregateField(position) | Role::AggregateElement(position) => position,
+                            _ => return None,
+                        };
+                        let Node::Expression(ordinal) = child.child else { return None; };
+                        let SemanticLookup::Found(operation) = self.operation(root, ordinal) else { return None; };
+                        values.push((position, AnalysisOperand { ty: operation.ty,
+                            value: one(&state.values, child.child)?.clone() }));
+                    }
+                    values.sort_unstable_by_key(|(position, _)| *position);
+                    return match container {
+                        AnalysisContainer::Record(names) if names.len() == values.len() =>
+                            Some(vec![Value::AnalysisRecord(Arc::new(names.into_iter().zip(values.into_iter().map(|(_, v)| v)).collect()))]),
+                        AnalysisContainer::List =>
+                            Some(vec![Value::AnalysisList(values.into_iter().map(|(_, v)| v).collect())]),
+                        _ => None,
+                    };
+                }
+            }
         }
         if matches!(op.operation, Op::ReadMember | Op::ConstructEnum) {
             let Node::Expression(ordinal) = node else { return None; };
@@ -1456,6 +1605,34 @@ mod tests {
         assert_eq!(state.trace.steps().into_iter().filter(
             |event| matches!(event, TraceStep::Dispatch { into, .. } if *into == (&child).into())
         ).count(), 1);
+    }
+
+    #[test]
+    fn require_emits_only_the_authored_output_on_the_false_arm() {
+        let result = execute("tested",
+            r#"bool(bool) tested = fn(condition) {
+                core.require(condition, { .stdout = ""; .stderr = "did not hold"; .code = 1; .files = []; });
+                condition
+            };"#, &[Value::input_bool(BooleanInput(42))]);
+        assert!(result.pending.is_empty());
+        assert_eq!(result.returns.len(), 1);
+        let [failure] = result.contract_failures.as_slice() else { panic!("one false arm"); };
+        let Value::AnalysisRecord(output) = &failure.output.value else { panic!("only requested output"); };
+        assert!(matches!(&output["stderr"].value, Value::Text(text) if text.as_ref() == "did not hold"));
+        assert_eq!(failure.path.fact(&Condition::Input(BooleanInput(42))), ConditionFact::AlwaysFalse);
+    }
+
+    #[test]
+    fn a_narrowing_does_not_report_a_discarded_arrival_when_another_survives() {
+        let result = execute("narrowed",
+            r#"bool(bool) narrowed = fn(input) {
+                bool selected = if (input) { true } else { false };
+                core.narrow(selected, { .stdout = ""; .stderr = "empty"; .code = 1; .files = []; });
+                selected
+            };"#, &[Value::input_bool(BooleanInput(21))]);
+        assert!(result.pending.is_empty());
+        assert_eq!(result.returns.len(), 1);
+        assert!(result.contract_failures.is_empty());
     }
 
     #[test]

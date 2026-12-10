@@ -1,6 +1,8 @@
 //! Observes real execution facts through Semantic Prepare rather than
 //! reconstructing evaluation order, reading source, or running Build.
 
+use super::super::semantic::AnalysisContainer;
+
 use super::super::{
     PreparedScalarProject, SemanticAssignment, SemanticBindingInstall, SemanticBodyId, SemanticConstant, SemanticDefinition, SemanticExecutionAddress, SemanticFact,
     SemanticFlow, SemanticInvocation, SemanticLocalSlot, SemanticLookup, SemanticModuleId, SemanticNode, SemanticNominalId, SemanticOperand,
@@ -71,6 +73,14 @@ impl<'p> PreparedExecution<'p> {
     {
         only(self.reads.read(SemanticQuery::Projection { root: root.clone(), ordinal }), |fact| match fact {
             SemanticFact::Projection(projection) => Some(projection), _ => None,
+        })
+    }
+
+    pub(super) fn analysis_container(&mut self, root: &SemanticExecutionAddress, ordinal: usize)
+        -> SemanticLookup<AnalysisContainer>
+    {
+        only(self.reads.read(SemanticQuery::AnalysisContainer { root: root.clone(), ordinal }), |fact| match fact {
+            SemanticFact::AnalysisContainer(container) => Some(container), _ => None,
         })
     }
 

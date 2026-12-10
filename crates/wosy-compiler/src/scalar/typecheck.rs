@@ -2680,6 +2680,121 @@ fn type_core_memory(
     result
 }
 
+#[derive(Clone, Copy)]
+enum AnalysisValueContext {
+    Output,
+    Files,
+    File,
+    Text,
+    Code,
+    State,
+}
+
+fn type_core_contract(
+    call: &ScalarExpression, scope: &BTreeMap<String, ScalarType>,
+    visible: &BTreeSet<String>, folded: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>, diagnostics: &mut Vec<Diagnostic>,
+    unsafe_context: bool, overloads: &ScalarTypingView<'_>, inference: &mut ScalarInferenceBuilder<'_>,
+) -> Option<ScalarType> {
+    let ScalarExpression::Call { receiver: Some(receiver), name, arguments, type_arguments, span, .. } = call else {
+        return None;
+    };
+    if receiver != "core" || !matches!(name.as_str(), "require" | "narrow") { return None; }
+    let [condition, output] = arguments.as_slice() else {
+        diagnostics.push(typing.diagnostic("B0004", "analysis contract requires its condition and output", *span));
+        return Some(ScalarType::Error);
+    };
+    if !type_arguments.is_empty() {
+        diagnostics.push(typing.diagnostic("B0004", "analysis contract takes no type arguments", *span));
+        return Some(ScalarType::Error);
+    }
+    let before = diagnostics.len();
+    let condition_ty = typing.expression_type(condition, Some(&ScalarType::Bool), scope, visible, folded,
+        diagnostics, unsafe_context, overloads, inference);
+    typing.expect_type(&ScalarType::Bool, &condition_ty, expression_span(condition), diagnostics);
+    type_analysis_value(output, AnalysisValueContext::Output, scope, visible, folded, typing, diagnostics,
+        unsafe_context, overloads, inference);
+    if diagnostics.len() == before {
+        inference.record_core_call_signature(call, vec![ScalarType::Bool, ScalarType::Unit], &ScalarType::Unit, *span);
+        Some(ScalarType::Unit)
+    } else {
+        Some(ScalarType::Error)
+    }
+}
+
+fn type_analysis_value(
+    expr: &ScalarExpression, context: AnalysisValueContext, scope: &BTreeMap<String, ScalarType>,
+    visible: &BTreeSet<String>, folded: &BTreeMap<String, (String, ByteSpan)>,
+    typing: TailConditionalTyping<'_>, diagnostics: &mut Vec<Diagnostic>, unsafe_context: bool,
+    overloads: &ScalarTypingView<'_>, inference: &mut ScalarInferenceBuilder<'_>,
+) {
+    use AnalysisValueContext as C;
+    use super::semantic::AnalysisContainer;
+    let span = expression_span(expr);
+    match (context, expr) {
+        (C::Output | C::File | C::State, ScalarExpression::StructLiteral { fields, .. }) => {
+            let mut seen = BTreeSet::new();
+            for field in fields {
+                if !seen.insert(field.name.as_str()) {
+                    diagnostics.push(typing.diagnostic("B0002", "duplicate analysis output field", field.name_span));
+                    continue;
+                }
+                let child_context = match (context, field.name.as_str()) {
+                    (C::Output, "stdout" | "stderr") | (C::File, "path" | "text") => C::Text,
+                    (C::Output, "code") => C::Code,
+                    (C::Output, "files") => C::Files,
+                    (C::File, "state") | (C::State, _) => C::State,
+                    _ => {
+                        diagnostics.push(typing.diagnostic("B0003", "invalid analysis output field", field.name_span));
+                        continue;
+                    }
+                };
+                if field.allocator.is_some() {
+                    diagnostics.push(typing.diagnostic("B0003", "check output container has no allocator", field.span));
+                }
+                type_analysis_value(&field.value, child_context, scope, visible, folded, typing, diagnostics,
+                    unsafe_context, overloads, inference);
+            }
+            if matches!(context, C::Output) && !["stdout", "stderr", "code", "files"].iter().all(|name| seen.contains(name)) {
+                diagnostics.push(typing.diagnostic("B0003", "analysis output must provide stdout, stderr, code, and files", span));
+            }
+            if matches!(context, C::File) && (!seen.contains("path") || seen.contains("state") == seen.contains("text")) {
+                diagnostics.push(typing.diagnostic("B0003", "an analysis file needs a path and exactly one of state or text", span));
+            }
+            inference.record_analysis_container(expr, AnalysisContainer::Record(fields.iter().map(|field| field.name.clone()).collect()));
+        }
+        (C::Files | C::State, ScalarExpression::ArrayLiteral { elements, .. }) => {
+            let child_context = if matches!(context, C::Files) { C::File } else { C::State };
+            for element in elements {
+                type_analysis_value(element, child_context, scope, visible, folded, typing, diagnostics,
+                    unsafe_context, overloads, inference);
+            }
+            inference.record_analysis_container(expr, AnalysisContainer::List);
+        }
+        (C::Text, ScalarExpression::Utf8 { .. }) => {
+            // Text literal is contextually accepted for the client output.
+            // Normal program text still uses its selected std.utf8 type.
+            inference.record_expression_type(expr, &ScalarType::Unit, true);
+        }
+        (C::Text | C::Code | C::State, _) => {
+            let expected = match context { C::Code => Some(&ScalarType::I32), _ => None };
+            let actual = typing.expression_type(expr, expected, scope, visible, folded,
+                diagnostics, unsafe_context, overloads, inference);
+            if let Some(expected) = expected { typing.expect_type(expected, &actual, span, diagnostics); }
+            if matches!(context, C::Text) {
+                let is_utf8 = match typing {
+                    TailConditionalTyping::Program(program) => matches!(&actual, ScalarType::Struct(id) if program.local_utf8_id() == Some(id)),
+                    TailConditionalTyping::Module { module, modules } => utf8_type_from_context(module, modules, &actual).is_some(),
+                };
+                if !is_utf8 && !matches!(actual, ScalarType::Error) {
+                    diagnostics.push(typing.diagnostic("B0003", "analysis text requires UTF-8", span));
+                }
+            }
+        }
+        _ => diagnostics.push(typing.diagnostic("B0003", "analysis output requires its contextual record or list", span)),
+    }
+}
+
 fn type_core_int_conversion_in_module(
     expression: &ScalarExpression,
     operation: &str,
@@ -5039,6 +5154,11 @@ fn check_expression_type_in_module(
                 };
             }
             if let Some(ty) = type_core_free_all(expression, scope, visible_names, folded_names,
+                TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
+            {
+                return ty;
+            }
+            if let Some(ty) = type_core_contract(expression, scope, visible_names, folded_names,
                 TailConditionalTyping::Module { module, modules }, diagnostics, unsafe_context, overloads, inference)
             {
                 return ty;
@@ -10206,6 +10326,11 @@ fn check_expression_type(
                 return result;
             }
             if let Some(ty) = type_core_free_all(expression, scope, visible_names, folded_names,
+                TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
+            {
+                return ty;
+            }
+            if let Some(ty) = type_core_contract(expression, scope, visible_names, folded_names,
                 TailConditionalTyping::Program(program), diagnostics, unsafe_context, overloads, inference)
             {
                 return ty;
