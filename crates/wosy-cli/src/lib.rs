@@ -12,3 +12,6 @@ pub mod retention;
 
 #[cfg(unix)]
 pub mod incremental_session;
+
+#[cfg(unix)]
+pub mod workspace_observer;
