@@ -29,6 +29,10 @@ impl<'p> PreparedExecution<'p> {
         Self { reads: project.semantic_queries(), prepared: project }
     }
 
+    pub(super) fn take_reads(&mut self) -> super::super::SemanticReads {
+        std::mem::replace(&mut self.reads, self.prepared.semantic_queries()).finish()
+    }
+
     pub(super) fn type_layout(&mut self, root: &SemanticExecutionAddress, ty: &SemanticType)
         -> SemanticLookup<ScalarLayout>
     {

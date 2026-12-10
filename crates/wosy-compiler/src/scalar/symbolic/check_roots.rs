@@ -59,6 +59,12 @@ pub enum CheckFailure {
 
 pub struct CheckRun {
     pub roots: CheckRoots,
+    pub module: SemanticModuleId,
+    pub coverage: RootCoverage,
+    /// The precise semantic queries from this same Prepare/Check run.
+    /// Local positions are not persistent identity; a producer must
+    /// anchor them independently before retaining a reusable receipt.
+    pub reads: super::super::SemanticReads,
     /// Unclosed internal work is not a public Check verdict.
     pub verdict: Option<CheckVerdict>,
     /// Base-language span before client rendering. This is retained for
@@ -111,6 +117,7 @@ impl PreparedExecution<'_> {
     pub(crate) fn run_check(
         &mut self, root: &SemanticModuleId, coverage: RootCoverage, resolver: &mut dyn RegionInputs,
     ) -> Result<SemanticLookup<CheckRun>, AuthoredOutputError> {
+        let _prior_session = self.take_reads();
         let roots = match self.check_roots(root, coverage, resolver) {
             SemanticLookup::Found(roots) => roots,
             SemanticLookup::Absent => return Ok(SemanticLookup::Absent),
@@ -118,7 +125,8 @@ impl PreparedExecution<'_> {
             SemanticLookup::AmbiguousModule => return Ok(SemanticLookup::AmbiguousModule),
         };
         let (verdict, witness_location) = self.finish_check(&roots, resolver)?;
-        Ok(SemanticLookup::Found(CheckRun { roots, verdict, witness_location }))
+        let reads = self.take_reads();
+        Ok(SemanticLookup::Found(CheckRun { roots, module: root.clone(), coverage, reads, verdict, witness_location }))
     }
 
     fn finish_check(&mut self, roots: &CheckRoots, resolver: &dyn RegionInputs)
