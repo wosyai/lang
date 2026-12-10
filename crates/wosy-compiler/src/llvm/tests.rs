@@ -932,6 +932,7 @@ fn prepared_projected_fixed_write_calls_the_selected_std_policy_before_addressin
 struct copy Entry { u8 value; }
 Entry[2] entries = [{ .value = 1; }, { .value = 2; }];
 u8 selectors = 0;
+bool[2] ready = [false, false];
 u64(u64) select_index = fn(index) {
     selectors = core.add_wrapping<u8>(selectors, 1);
     index
@@ -940,8 +941,10 @@ u8(u8) replacement = fn(value) { value };
 unit(u64, u8) update = fn(index, value) {
     entries[select_index(index)] = { .value = replacement(value); };
 };
+unit(u64) set_ready = fn(index) { ready[select_index(index)] = true; };
 update(1, 7);
-if (selectors != 1 || entries[1].value != 7) { core.system_panic(); };
+set_ready(1);
+if (selectors != 2 || entries[1].value != 7 || !ready[1]) { core.system_panic(); };
 %%end
 "#;
     for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
@@ -8923,6 +8926,9 @@ fn fixed_bool_array_places_use_target_width_addresses() {
         let body = llvm.split_once("define i1 @set_ready(").expect("bool function").1
             .split_once("\n}").expect("bool body").0;
         assert_eq!(body.matches("call i64 @select_index(").count(), 1, "{body}");
+        let policy = body.find("call void @__wosy_std_check_index_in_extent(i64").expect("scalar write uses the selected std");
+        let address = body.find("getelementptr inbounds [2 x i1]").expect("fixed scalar destination");
+        assert!(policy < address, "{body}");
         let addresses = body.lines().filter(|line| {
             line.contains("getelementptr inbounds [2 x i1]")
         }).collect::<Vec<_>>();
