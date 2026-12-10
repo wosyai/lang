@@ -1602,18 +1602,18 @@ impl BoundLocalEmission<'_, '_> {
     }
 }
 
-/// A checked formal can publish its existing observation alongside
-/// a separately owned local result. Its caller already owns the
-/// backing; do not make the forwarded pointer into another owner.
-fn published_formal_loans<'a>(
+/// A checked formal or an ordinary module cell can publish its
+/// existing observation alongside an owned local result. Do not
+/// make a fresh owner for storage outside this activation.
+fn published_borrowed_loans<'a>(
     observed: &'a super::ownership_flow::BodyObservations, output: usize,
-    formals: &HashSet<super::ownership_origins::Loan>,
+    borrowed: &HashSet<super::ownership_origins::Loan>,
 ) -> Option<&'a [super::ownership_origins::Loan]> {
     let loans = observed.call_ports.outputs.get(&output)?;
-    (!loans.is_empty() && loans.iter().all(|loan| formals.contains(loan))).then_some(loans)
+    (!loans.is_empty() && loans.iter().all(|loan| borrowed.contains(loan))).then_some(loans)
 }
 
-fn borrowed_formal_return(
+fn nonowning_return(
     local: &LocalOriginFacts, observed: &super::ownership_flow::BodyObservations, output: usize,
     loans: &[super::ownership_origins::Loan], solver: &super::ownership_origins::Origins<'_>,
 ) -> bool {
@@ -1843,15 +1843,31 @@ impl<'p> OwnershipDerivation<'p> {
         let mut fields = BTreeMap::new();
         let mut formal_solver = None;
         use super::ownership_flow::IncomingSource;
-        let formals = local.incoming_loans.iter().filter_map(|input| {
+        let mut borrowed = local.incoming_loans.iter().filter_map(|input| {
             matches!(input.source, IncomingSource::Parameter { ty: SemanticType::CheckedReference { .. }, .. })
                 .then_some(input.loan)
-        }).collect();
+        }).collect::<HashSet<_>>();
+        let mut module_cells = HashMap::new();
+        for site in &local.sites {
+            use super::{SemanticExecutionAddress, SemanticStorageFact};
+            use super::ownership_prepare::PlaceRoot;
+            let PlaceRoot::Storage(storage @ SemanticStorageFact::Module(symbol)) = &site.place.root else { continue };
+            if !site.place.steps.is_empty() || !matches!(&site.place.ty, SemanticType::Primitive(_)) { continue; }
+            let ordinary = module_cells.entry(storage).or_insert_with(|| {
+                let module = Context { scope: SemanticExecutionAddress::ModuleInitialization(symbol.module.clone()), instance: None };
+                let Some(BodyDerivation::Observed { local: body, .. }) = self.bodies.get(&module) else { return false; };
+                let mut bindings = body.bindings.iter().filter(|binding| &binding.storage == storage);
+                let Some(cell) = bindings.next() else { return false; };
+                bindings.next().is_none() && cell.ty == site.place.ty && cell.initializes_value
+                    && cell.allocator.is_none() && cell.success_edge.is_none() && cell.failure_edge.is_none()
+            });
+            if *ordinary { borrowed.insert(site.loan); }
+        }
         for output in requested {
             if outputs.contains_key(&output) { continue; }
-            if let Some(loans) = published_formal_loans(observed, output, &formals) {
+            if let Some(loans) = published_borrowed_loans(observed, output, &borrowed) {
                 let solver = formal_solver.get_or_insert_with(|| super::ownership_origins::Origins::new(&local.graph));
-                if !borrowed_formal_return(local, observed, output, loans, solver) {
+                if !nonowning_return(local, observed, output, loans, solver) {
                     return Err(OpenReleaseSchedule::NoBranchPartition);
                 }
                 continue;

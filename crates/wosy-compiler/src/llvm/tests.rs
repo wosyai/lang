@@ -273,6 +273,30 @@ if (inspect() != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_module_scalar_borrow_has_no_result_backing() {
+    let source = r#"%%start
+u8 module_value = 7;
+*u8() existing = fn { &module_value };
+u8() inspect = fn {
+    *u8 value = existing();
+    if (value == null) { 0 } else { *value }
+};
+if (inspect() != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert!(transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}")).is_empty());
+        let ir = render_prepared_partition(&prepared, &[])
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert!(!ir.contains("returned_backing_drop"), "{target:?}: {ir}");
+        run_linked_ownership_fixture("ordinary-module-borrow", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_emission_instance_distinguishes_same_width_types() {
     let prepared = prepare_initializer_test(r#"%%start
 generic Z;
