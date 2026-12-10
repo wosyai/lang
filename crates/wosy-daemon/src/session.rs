@@ -61,6 +61,13 @@ impl<P: CompilerProducers> Session<P> {
 
     pub(crate) fn has_preparation(&self) -> bool { self.pending.is_some() }
 
+    pub(crate) async fn read_partition(
+        &self, cas: &crate::graph::CasStore, now: u64, selected: crate::partition::Selection,
+    ) -> Result<Response, Error> {
+        crate::partition::read(&self.store, cas, self.principal, now, selected).await
+    }
+
+
     pub async fn retain(
         &self,
         request: Request,

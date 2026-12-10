@@ -58,7 +58,17 @@ pub async fn serve_session<P: crate::session::CompilerProducers + Send + 'static
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut parked = None;
     serve_connection(stream, max_payload_bytes, max_idle, async |request, frame_bytes| {
-        let Some(estimated) = working_bytes(&request, frame_bytes).map(|n| n.max(frame_bytes))
+        let transfer_bytes = match &request {
+            Request::ReadPartition { maximum_bytes, .. } => {
+                let size = *maximum_bytes as usize;
+                if size == 0 || size > max_payload_bytes.saturating_sub(256) {
+                    return Ok(Response::Failed { message: "requested partition chunk exceeds frame capacity".into() });
+                }
+                size
+            }
+            _ => 0,
+        };
+        let Some(estimated) = working_bytes(&request, frame_bytes).map(|n| n.max(frame_bytes).max(transfer_bytes))
             .filter(|&n| storage.can_fit(n))
         else {
             return Ok(Response::Failed { message: "command exceeds configured daemon working memory".into() });
@@ -72,6 +82,10 @@ pub async fn serve_session<P: crate::session::CompilerProducers + Send + 'static
         let submitted = storage.submit(estimated, previous, move || async move {
             let mut session = session.lock().await;
             let outcome = match request {
+                Request::ReadPartition { root, artifact, partition, offset, maximum_bytes: _ } =>
+                    session.read_partition(&cas, scope.now_unix_millis, crate::partition::Selection {
+                        root, artifact, partition, offset, bytes: transfer_bytes,
+                    }).await,
                 request @ (Request::Renew { .. } | Request::Pin { .. } | Request::Unpin { .. } | Request::ListPins) =>
                     session.retain(request, &cas, scope.now_unix_millis, scope.result.expires_unix_millis).await,
                 request => session.compile(scope, request).await,

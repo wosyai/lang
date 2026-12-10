@@ -3,7 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::{io, path::Path};
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
-use wosy_protocol::{decode, encode, Envelope, Request, Response, PROTOCOL_VERSION};
+use wosy_protocol::{decode, encode, Envelope, Identity, Request, Response, PROTOCOL_VERSION};
 
 pub struct DaemonClient {
     stream: Framed<UnixStream, LengthDelimitedCodec>,
@@ -40,5 +40,53 @@ impl DaemonClient {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "incremental daemon storage workers are occupied"));
         }
         Ok(response.body)
+    }
+}
+
+/// Stream a previously selected Build partition into caller-owned staging.
+/// Staging is committed by the builder only after this digest verifies.
+pub async fn copy_partition(
+    daemon: &mut DaemonClient,
+    root: Identity,
+    artifact: Identity,
+    partition: Identity,
+    chunk: u32,
+    maximum: u64,
+    mut staged: impl io::Write,
+) -> io::Result<Identity> {
+    if chunk == 0 { return Err(io::Error::new(io::ErrorKind::InvalidInput, "partition chunk size is zero")); }
+    let mut offset = 0;
+    let mut expected = None;
+    let mut hash = blake3::Hasher::new();
+    loop {
+        let response = daemon.request(Request::ReadPartition {
+            root, artifact, partition, offset, maximum_bytes: chunk,
+        }).await?;
+        let (reported, digest, received_offset, size, bytes) = match response {
+            Response::PartitionChunk { partition, digest, offset, total_bytes, bytes } =>
+                (partition, digest, offset, total_bytes, bytes),
+            Response::MissingBase => return Err(io::Error::new(io::ErrorKind::NotFound, "selected Build root is no longer retained")),
+            Response::Failed { message } => return Err(io::Error::other(message)),
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "daemon returned a different partition response")),
+        };
+        let count = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        let next = offset.checked_add(count).ok_or_else(|| io::Error::other("partition length overflow"))?;
+        if reported != partition || received_offset != offset || count > u64::from(chunk)
+            || size > maximum || next > size || (count == 0 && offset != size)
+            || expected.is_some_and(|prior| prior != (digest, size))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "partition chunk disagrees with selected transfer"));
+        }
+        expected = Some((digest, size));
+        staged.write_all(&bytes)?;
+        hash.update(&bytes);
+        offset = next;
+        if offset == size {
+            if hash.finalize().as_bytes() != &digest.0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "retained partition digest mismatch"));
+            }
+            staged.flush()?;
+            return Ok(digest);
+        }
     }
 }
