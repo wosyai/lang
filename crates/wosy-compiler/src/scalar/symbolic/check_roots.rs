@@ -145,6 +145,7 @@ impl CheckRoots {
             && self.target_contexts().chain(self.root_contexts()).all(|context|
                 matches!(&context.execution, SemanticLookup::Found(run) if run.pending.is_empty() && !run.is_proof_conditioned()))
             && self.target_main.iter().all(|flow| flow.final_policy_present
+                && !flow.completion.is_empty()
                 && flow.completion.iter().all(|context|
                     matches!(&context.execution, SemanticLookup::Found(run) if run.target_policy_is_closed())))
     }
