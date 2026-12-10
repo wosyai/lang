@@ -205,6 +205,49 @@ if (value != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_generic_parent_selects_its_exact_lexical_caller_instance() {
+    let source = r#"%%start
+struct Packet { u8 pad; u8 value; }
+*u8() make = fn {
+    Packet packet = { .pad = 2; .value = 7; };
+    &packet.value
+};
+generic Z;
+u8(Z) inspect = fn(tag) {
+    tag;
+    u8() child = fn {
+        *u8 item = make();
+        if (item != null) { *item } else { 0 }
+    };
+    child()
+};
+if (inspect<u8>(0) != 7 || inspect<i8>(0) != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(rows.len(), 1, "{target:?}");
+        let callers = rows[0].calls.iter().map(|(caller, case)| {
+            let (crate::scalar::PreparedTransportCaller::Lexical(_, _, None),
+                crate::scalar::PreparedTransportUse::Retain(case)) = (caller, case)
+                else { panic!("expected typed lexical caller") };
+            case.caller_instance().expect("specialization identity")
+        }).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(callers.len(), 2, "{target:?}");
+        let plans = rows.into_iter().map(|row|
+            super::owner_receipt::ProjectedProducerDefinition::from_prepared_row(transport.prepared(), row)).collect::<Vec<_>>();
+        let plans = plans.iter().collect::<Vec<_>>();
+        let ir = render_prepared_partition(&prepared, &plans)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 2, "{target:?}: {ir}");
+        run_linked_ownership_fixture("specialized-lexical-transport", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_emission_instance_distinguishes_same_width_types() {
     let prepared = prepare_initializer_test(r#"%%start
 generic Z;

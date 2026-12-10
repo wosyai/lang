@@ -843,7 +843,7 @@ pub(super) enum ProjectedCallerDefinition {
     Callable(usize, usize),
     Specialized(usize, usize),
     Overload(usize, usize, usize),
-    Lexical(usize, usize),
+    Lexical(usize, usize, Option<usize>),
     Startup(usize),
 }
 
@@ -919,7 +919,7 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 Caller::Ordinary(module, item) => ProjectedCallerDefinition::Callable(module, item),
                 Caller::Specialized(module, item) => ProjectedCallerDefinition::Specialized(module, item),
                 Caller::Overload(module, item, arm) => ProjectedCallerDefinition::Overload(module, item, arm),
-                Caller::Lexical(module, item) => ProjectedCallerDefinition::Lexical(module, item),
+                Caller::Lexical(module, item, arm) => ProjectedCallerDefinition::Lexical(module, item, arm),
                 Caller::Startup(module) => ProjectedCallerDefinition::Startup(module),
             };
             let use_site = match use_site {
@@ -971,10 +971,12 @@ impl<'p> ProjectedProducerDefinition<'p> {
             use crate::SemanticExecutionAddress as Scope;
             let (executed, retirement) = authorization.ordinary_event(self.prepared, self.scope, self.instance)
                 .ok_or("projected call lacks an exact execution and retirement edge")?;
+            // Point ordinals restart in every lexical body. Use its full
+            // Prepare scope and concrete instance for endpoint uniqueness.
+            let key = (authorization.caller(), authorization.caller_instance());
             let scope_conflict = !matches!(authorization, ProjectedCallUse::Relay(_))
                 && authorization.scope_retirement(self.prepared, self.scope, self.instance)
-                    .is_some_and(|endpoint| !scope_retirements.insert(((caller, authorization.caller_instance()), endpoint)));
-            let key = (caller, authorization.caller_instance());
+                    .is_some_and(|endpoint| !scope_retirements.insert((key, endpoint)));
             let layout = placements.entry((key, executed)).or_insert_with(|| (retirement, BTreeSet::new()));
             let discard_conflict = matches!(authorization, ProjectedCallUse::Discard(_))
                 && !discards.insert((key, retirement));
@@ -1000,11 +1002,13 @@ impl<'p> ProjectedProducerDefinition<'p> {
                         }).map(Scope::Callable),
                 ProjectedCallerDefinition::Callable(..) | ProjectedCallerDefinition::Specialized(..) | ProjectedCallerDefinition::Overload(..) =>
                     return Err("projected caller requires an exact supported prepared template instance".into()),
-                ProjectedCallerDefinition::Lexical(module, item)
-                    if authorization.caller_instance().is_none() && self.is_named()
-                    && !matches!(authorization, ProjectedCallUse::Relay(_)) => {
-                    let parent = self.prepared.bind_emission_template(module, item, None)
-                        .filter(|row| row.generic_arity == 0);
+                ProjectedCallerDefinition::Lexical(module, item, arm)
+                    if self.is_named() && !matches!(authorization, ProjectedCallUse::Relay(_)) => {
+                    let parent = self.prepared.bind_emission_template(module, item, arm)
+                        .filter(|row| match authorization.caller_instance() {
+                            None => row.generic_arity == 0,
+                            Some(instance) => row.instance(instance.type_arguments.clone()).as_ref() == Some(instance),
+                        });
                     match (parent, authorization.caller()) {
                         (Some(expected), Scope::Closure { root: crate::SemanticLexicalRoot::Callable(actual), path })
                             if expected == *actual && !path.is_empty() => Some(authorization.caller().clone()),
@@ -1156,7 +1160,8 @@ pub(super) struct ProjectedPartition<'p> {
     specialized: HashMap<String, &'p ProjectedProducerDefinition<'p>>,
     declared: HashMap<(&'p crate::SemanticExecutionAddress, Option<&'p crate::SemanticInstanceId>), std::sync::Arc<str>>,
     lexical: HashMap<(usize, usize), Vec<&'p ProjectedProducerDefinition<'p>>>,
-    lexical_callers: HashMap<(usize, usize), Vec<ProjectedCallerCase<'p>>>,
+    lexical_callers: HashMap<(usize, usize, Option<usize>), ReservedCallers<'p>>,
+    specialized_lexical_callers: HashMap<String, Vec<ProjectedCallerCase<'p>>>,
     callers: HashMap<(usize, usize), Vec<ProjectedCallerCase<'p>>>,
     reserved_callers: HashMap<(usize, usize, Option<usize>), ReservedCallers<'p>>,
     specialized_callers: HashMap<String, Vec<ProjectedCallerCase<'p>>>,
@@ -1169,7 +1174,8 @@ impl<'p> ProjectedPartition<'p> {
         project: &ScalarProject, definitions: &[&'p ProjectedProducerDefinition<'p>],
     ) -> Result<Self, String> {
         let mut rows = Self { named: HashMap::new(), reserved: HashMap::new(), specialized: HashMap::new(),
-            declared: HashMap::new(), lexical: HashMap::new(), lexical_callers: HashMap::new(), callers: HashMap::new(), reserved_callers: HashMap::new(),
+            declared: HashMap::new(), lexical: HashMap::new(), lexical_callers: HashMap::new(), specialized_lexical_callers: HashMap::new(),
+            callers: HashMap::new(), reserved_callers: HashMap::new(),
             specialized_callers: HashMap::new(), startup: HashMap::new() };
         let mut scopes = HashSet::new();
         for &definition in definitions {
@@ -1205,8 +1211,12 @@ impl<'p> ProjectedPartition<'p> {
                             row.generic.entry(instance).or_default().push(case);
                         } else { row.plain.push(case); }
                     }
-                    ProjectedCallerDefinition::Lexical(module, item) =>
-                        rows.lexical_callers.entry((module, item)).or_default().push(case),
+                    ProjectedCallerDefinition::Lexical(module, item, arm) => {
+                        let selected = rows.lexical_callers.entry((module, item, arm)).or_default();
+                        if let Some(instance) = use_site.caller_instance() {
+                            selected.generic.entry(instance).or_default().push(case);
+                        } else { selected.plain.push(case); }
+                    }
                     ProjectedCallerDefinition::Startup(_) => {}
                 }
             }
@@ -1234,12 +1244,13 @@ impl<'p> ProjectedPartition<'p> {
         let key = (site.0, site.1, arm);
         let variants = self.reserved.get(&key);
         let callers = self.reserved_callers.get_mut(&key);
+        let lexical_callers = self.lexical_callers.get_mut(&key);
         let prepared = variants.and_then(|entries| entries.plain.or_else(|| entries.generic.values().next().copied()))
             .map(|plan| plan.prepared)
             .or_else(|| {
-                let callers = callers.as_ref()?;
-                callers.plain.first().or_else(|| callers.generic.values().find_map(|cases| cases.first()))
-                    .map(|case| case.definition.prepared)
+                [callers.as_deref(), lexical_callers.as_deref()].into_iter().flatten().find_map(|rows|
+                    rows.plain.first().or_else(|| rows.generic.values().find_map(|cases| cases.first()))
+                        .map(|case| case.definition.prepared))
             });
         let Some(prepared) = prepared else { return Ok(None); };
         let template = prepared.bind_emission_template(site.0, site.1, arm)
@@ -1251,14 +1262,18 @@ impl<'p> ProjectedPartition<'p> {
             Some(prepared.bind_emission_instance(site.0, site.1, arm, substitutions)
                 .ok_or("emitted substitutions do not bind to the exact Prepare template")?)
         };
-        if let Some(callers) = callers {
+        for (callers, by_symbol) in [
+            (callers, &mut self.specialized_callers),
+            (lexical_callers, &mut self.specialized_lexical_callers),
+        ] {
+            let Some(callers) = callers else { continue };
             let cases = match active.as_ref() {
                 Some(active) => callers.generic.remove(active),
                 None if !callers.plain.is_empty() => Some(std::mem::take(&mut callers.plain)),
                 None => None,
             };
             if let Some(cases) = cases {
-                if self.specialized_callers.insert(emitted.to_owned(), cases).is_some() {
+                if by_symbol.insert(emitted.to_owned(), cases).is_some() {
                     return Err("duplicate emitted entry for one exact caller".into());
                 }
             }
@@ -1284,7 +1299,14 @@ impl<'p> ProjectedPartition<'p> {
         if self.reserved_callers.values().any(|row| !row.plain.is_empty() || !row.generic.is_empty()) {
             return Err("projected call belongs to a specialization not emitted by Prepare".into());
         }
-        for case in self.callers.values_mut().chain(self.lexical_callers.values_mut()).chain(self.startup.values_mut()).chain(self.specialized_callers.values_mut()).flatten() {
+        if self.lexical_callers.iter().any(|(&(_, _, arm), row)| !row.generic.is_empty()
+            || arm.is_some() && !row.plain.is_empty()) {
+            return Err("projected lexical caller's specialization was not emitted".into());
+        }
+        for case in self.callers.values_mut()
+            .chain(self.lexical_callers.values_mut().map(|row| &mut row.plain))
+            .chain(self.specialized_lexical_callers.values_mut())
+            .chain(self.startup.values_mut()).chain(self.specialized_callers.values_mut()).flatten() {
             let key = (case.definition.scope, case.definition.instance);
             if let Some(symbol) = self.declared.get(&key) {
                 case.specialized_symbol = Some(symbol.clone());
@@ -1306,11 +1328,15 @@ impl<'p> ProjectedPartition<'p> {
     }
 
     pub(super) fn lexical_caller_bodies(
-        &self, parent: (usize, usize), nodes: Option<&CallableBodyCallNodes<'_>>,
-        lexical: Option<&super::closure_cells::PreparedLexicalEmission<'_, '_>>,
+        &self, parent: (usize, usize, Option<usize>), specialized: Option<&str>,
+        nodes: Option<&CallableBodyCallNodes<'_>>, lexical: Option<&super::closure_cells::PreparedLexicalEmission<'_, '_>>,
     ) -> Result<HashMap<*const ScalarBlock, Vec<ProjectedCallerCase<'p>>>, String> {
         let mut result = HashMap::<_, Vec<_>>::new();
-        let Some(cases) = self.lexical_callers.get(&parent) else { return Ok(result); };
+        let cases = match specialized {
+            Some(symbol) => self.specialized_lexical_callers.get(symbol),
+            None => self.lexical_callers.get(&parent).map(|row| &row.plain),
+        };
+        let Some(cases) = cases.filter(|rows| !rows.is_empty()) else { return Ok(result); };
         let nodes = nodes.ok_or("prepared lexical caller has no bound parent")?;
         let lexical = lexical.ok_or("prepared lexical caller has no reserved entry")?;
         let mut children = HashMap::with_capacity(lexical.bodies.len());

@@ -1031,7 +1031,7 @@ pub(crate) enum PreparedTransportCaller {
     Ordinary(usize, usize),
     Specialized(usize, usize),
     Overload(usize, usize, usize),
-    Lexical(usize, usize),
+    Lexical(usize, usize, Option<usize>),
     Startup(usize),
 }
 
@@ -1120,13 +1120,10 @@ impl<'p> PreparedProjectedTransport<'p> {
                     PreparedTransportCaller::Startup(module)
                 }
                 Scope::Closure { root: SemanticLexicalRoot::Callable(parent), path }
-                    if !path.is_empty() && caller.instance.is_none() => {
+                    if !path.is_empty() => {
                     let (module, item, arm) = self.prepared.emission_definition_slot(parent)
                         .ok_or("lexical caller has no exact emitted parent")?;
-                    if arm.is_some() || parent.generic_arity != 0 {
-                        return Err("projected lexical caller requires the exact emitted parent instance".into());
-                    }
-                    PreparedTransportCaller::Lexical(module, item)
+                    PreparedTransportCaller::Lexical(module, item, arm)
                 }
                 Scope::Closure { .. } => return Err("ownership transport in a nested caller has no emitted binding".into()),
             };

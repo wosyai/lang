@@ -1878,9 +1878,10 @@ fn emit_project_llvm_inner<'a>(
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         #[cfg(test)]
-        let mut projected_child_callers = if original && arm.is_none() {
-            projected.lexical_caller_bodies((ordinal, item), nodes.as_ref(), lexical.as_ref())?
-        } else { HashMap::new() };
+        let mut projected_child_callers = projected.lexical_caller_bodies(
+            (ordinal, item, arm), (!(original && arm.is_none())).then_some(name.as_str()),
+            nodes.as_ref(), lexical.as_ref(),
+        )?;
         emit_project_function(
             prepared_render,
             aggregates.body(ordinal, item, arm),
