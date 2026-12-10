@@ -3092,28 +3092,44 @@ pub(super) fn stage_checked_return_sidecars<'ctx>(
     state: &EmitState<'ctx, '_>,
     owner_outputs: &BTreeSet<usize>,
     arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>,
-) -> Result<BTreeMap<usize, PointerValue<'ctx>>, String> {
-    let mut owner_slots = BTreeMap::new();
-    for output in owner_outputs {
-        let Some(owner_receipt::BoundOwnerResultSlot::Whole(slot)) =
-            owner_receipt::BoundOwnerResultSlot::stage(
-                context, state, crate::scalar::OwnerResultSlot::Whole, arguments,
-                &format!("checked_return_owner_{output}"),
-            )?
-        else { return Err("whole result ABI did not provide its receipt pointer".into()); };
-        owner_slots.insert(*output, slot);
+) -> Result<BTreeMap<usize, owner_receipt::BoundOwnerResultSlot<'ctx>>, String> {
+    stage_owner_result_slots(context, state,
+        owner_outputs.iter().map(|&output| (output, crate::scalar::OwnerResultSlot::Whole)), arguments)
+}
+
+fn stage_owner_result_slots<'ctx>(
+    context: &'ctx Context, state: &EmitState<'ctx, '_>,
+    outputs: impl IntoIterator<Item = (usize, crate::scalar::OwnerResultSlot)>,
+    arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>,
+) -> Result<BTreeMap<usize, owner_receipt::BoundOwnerResultSlot<'ctx>>, String> {
+    let mut slots = BTreeMap::new();
+    let mut previous = None;
+    for (output, shape) in outputs {
+        if previous.is_some_and(|prev| prev >= output) {
+            return Err("checked arguments require the same ordered owner outputs as the producer".into());
+        }
+        previous = Some(output);
+        if let crate::scalar::OwnerResultSlot::SharedAlias { owner_output } = shape {
+            if owner_output >= output || !slots.contains_key(&owner_output) {
+                return Err("shared result has no staged original backing".into());
+            }
+        } else if let Some(slot) = owner_receipt::BoundOwnerResultSlot::stage(
+            context, state, shape, arguments, &format!("checked_return_owner_{output}"),
+        )? {
+            slots.insert(output, slot);
+        }
     }
-    Ok(owner_slots)
+    Ok(slots)
 }
 
 pub(super) fn publish_checked_return_sidecars<'ctx>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, '_>,
-    owner_slots: BTreeMap<usize, PointerValue<'ctx>>,
+    owner_slots: BTreeMap<usize, owner_receipt::BoundOwnerResultSlot<'ctx>>,
 ) -> Result<(), String> {
     state.call_owner_receipts.clear();
     for (output, slot) in owner_slots {
-        let receipt = owner_receipt::OwnerReceipt::read(context, state.builder, slot)?;
+        let receipt = owner_receipt::OwnerReceipt::read(context, state.builder, slot.whole()?)?;
         state.call_owner_receipts.insert(output, owner_receipt::CallOwnerReceipt::Transferred(receipt));
     }
     Ok(())
