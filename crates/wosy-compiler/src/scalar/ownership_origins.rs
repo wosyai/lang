@@ -191,7 +191,17 @@ impl<'a> Origins<'a> {
     pub(super) fn always_carried_by(
         &self, point: Point, origin: Origin, allowed: &HashSet<Loan>,
     ) -> bool {
-        if !self.reachable[point.0] || allowed.is_empty() { return false; }
+        self.always_resolved_by(point, origin, allowed, None)
+    }
+
+    /// Empty assignments otherwise mean kills/unset values. An optional
+    /// authored-null leaf is usable only when Prepare recorded the exact
+    /// expression and the branch actually reads that value.
+    pub(super) fn always_resolved_by(
+        &self, point: Point, origin: Origin, allowed: &HashSet<Loan>,
+        explicit_null: Option<&HashSet<(Point, Origin)>>,
+    ) -> bool {
+        if !self.reachable[point.0] || (allowed.is_empty() && explicit_null.is_none()) { return false; }
         let mut visited = HashSet::new();
         let mut work = vec![(point, origin)];
         while let Some((point, origin)) = work.pop() {
@@ -210,7 +220,11 @@ impl<'a> Origins<'a> {
                     continue;
                 }
                 if let Some(row) = edge.assignments.iter().find(|row| row.destination == origin) {
-                    if row.sources.is_empty() { return false; }
+                    if row.sources.is_empty()
+                        && !explicit_null.is_some_and(|facts| facts.contains(&(edge.from, origin)))
+                    {
+                        return false;
+                    }
                     work.extend(row.sources.iter().map(|&source| (edge.from, source)));
                 } else {
                     work.push((edge.from, origin));

@@ -1625,7 +1625,7 @@ fn borrowed_formal_return(
     if !observed.reachable_calls.is_empty() || !observed.resources.is_empty() {
         return false;
     }
-    solver.always_carried_by(at, origin, &loans.iter().copied().collect())
+    solver.always_resolved_by(at, origin, &loans.iter().copied().collect(), Some(&local.authored_null_values))
 }
 
 fn direct_local_return_placement(
@@ -1861,6 +1861,19 @@ impl<'p> OwnershipDerivation<'p> {
                 let shape = if field.needs_extent { OwnerResultSlot::ProjectedArray } else { OwnerResultSlot::Projected };
                 append_qualified_publication(field, shape, &mut outputs, &mut fields)?;
                 continue;
+            }
+            if !local.authored_null_values.is_empty()
+                && observed.call_ports.outputs.get(&output).is_none_or(Vec::is_empty)
+            {
+                let mut returned = local.checked_returns.iter().filter(|row| row.0 == output);
+                if let Some(&(_, at, origin)) = returned.next() {
+                    if at == local.completion && returned.next().is_none() {
+                        let solver = formal_solver.get_or_insert_with(|| super::ownership_origins::Origins::new(&local.graph));
+                        if solver.always_resolved_by(at, origin, &HashSet::new(), Some(&local.authored_null_values)) {
+                            continue;
+                        }
+                    }
+                }
             }
             let placement = direct_local_return_placement(local, observed, output)?;
             add_producer_family(local, observed, placement, output, &mut outputs)?;
