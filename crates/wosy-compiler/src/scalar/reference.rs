@@ -8386,7 +8386,7 @@ impl ProjectCallSiteResults {
             }
             for ((block, _), assignment) in assignments {
                 if erased.contains(&OccurrenceParent::Block(*block)) { continue; }
-                if let Some(operation @ BinaryOperator::IntegerMode(..)) = assignment.compound {
+                if let Some(operation) = assignment.compound {
                     for slot in assignment.destinations() {
                         record(operation, structure.checked_types.places.get(&slot.destination))?;
                     }
@@ -8394,7 +8394,7 @@ impl ProjectCallSiteResults {
             }
             for (ordinal, assignment) in &structure.expression_assignments {
                 if erased.contains(&OccurrenceParent::Expression(*ordinal)) { continue; }
-                if let Some(operation @ BinaryOperator::IntegerMode(..)) = assignment.compound {
+                if let Some(operation) = assignment.compound {
                     for destination in &assignment.destinations {
                         record(operation, structure.checked_types.places.get(&OccurrenceOrdinal(*destination)))?;
                     }

@@ -2106,7 +2106,8 @@ impl PreparedExecution<'_> {
                     let prepare = |frame: &Frame| {
                         let SemanticLookup::Found((compound, outputs, destinations, unresolved)) = assignment else { return None; };
                         if !unresolved.is_empty() || outputs.len() != destinations.len() { return None; }
-                        if compound.is_some_and(|op| !matches!(op, Bin::IntegerMode(..))) { return None; }
+                        if compound.is_some_and(|op| crate::scalar::integer_mode_policy::binary_policy(op).is_none())
+                        { return None; }
                         let installs = outputs.iter().zip(&destinations).map(|(&(producer, lane), &destination)| {
                             let value = frame.values.get(&Node::Expression(producer))?.get(lane)?.clone();
                             let Value::Place(place) = one(&frame.values, Node::Place(destination))? else { return None; };

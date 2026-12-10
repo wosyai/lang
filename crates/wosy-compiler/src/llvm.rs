@@ -5888,10 +5888,15 @@ fn emit_compound_assignment<'ctx, 'module>(
     };
     let old = memory::take_basic(previous)?;
     let unsigned = matches!(ty, ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 | ScalarType::U128);
-    let new = match *operator {
-        crate::scalar::BinaryOperator::IntegerMode(kind, mode) =>
-            expression::emit_integer_mode_values(context, state, &ty, (kind, mode), [old, memory::take_basic(right)?])?,
-        _ => expression::emit_binary_values(state, operator, EmitValue::Basic(old), right, unsigned)?,
+    let mode = crate::scalar::integer_mode_policy::binary_policy(*operator).filter(|_| {
+        matches!(operator, crate::scalar::BinaryOperator::IntegerMode(..))
+            || (integer_width(&ty).is_some()
+                && state.project_names.and_then(|names| names.prepared_integer_modes.as_ref()).is_some())
+    });
+    let new = if let Some(mode) = mode {
+        expression::emit_integer_mode_values(context, state, &ty, mode, [old, memory::take_basic(right)?])?
+    } else {
+        expression::emit_binary_values(state, operator, EmitValue::Basic(old), right, unsigned)?
     };
     if let Some(field) = packed {
         field.store(context, state, address, new)?;

@@ -754,7 +754,7 @@ pub(in crate::scalar) fn integer_policy_request(
         SemanticQuery::SelectedCompoundIntegerMode { root, site, lane, type_arguments } => execution(prepared, root)
             .bind(|body| {
                 use super::SemanticAssignmentSite;
-                use super::super::{BinaryOperator, integer_mode_policy::ModeHelper};
+                use super::super::integer_mode_policy::{binary_policy, ModeHelper};
                 let (operator, destination) = match *site {
                     SemanticAssignmentSite::Expression { occurrence } => {
                         let Some(assignment) = body.structure().0.expression_assignments.get(&reference::OccurrenceOrdinal(occurrence))
@@ -768,7 +768,7 @@ pub(in crate::scalar) fn integer_policy_request(
                         SemanticLookup::Unavailable => return SemanticLookup::Unavailable,
                     },
                 };
-                let (Some(BinaryOperator::IntegerMode(kind, mode)), Some(destination)) = (operator, destination)
+                let (Some((kind, mode)), Some(destination)) = (operator.and_then(binary_policy), destination)
                     else { return SemanticLookup::Absent; };
                 let Some(SemanticType::Primitive(operand)) = body.ty(destination)
                     .and_then(|ty| ty.substitute_arguments(type_arguments)) else { return SemanticLookup::Unavailable; };

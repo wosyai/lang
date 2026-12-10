@@ -188,9 +188,16 @@ fn regular_binary_routes_use_the_prepared_authored_policy_in_check_and_build() {
         let parsed = parse_source(main.clone(), r#"%%start
             u16(u16, u16) computed = fn(left, right) { left + right };
             i32(i32, i32) subtracted = fn(left, right) { left - right };
+            u16(u16, u16) adjusted = fn(left, right) {
+                u16 accumulator = left;
+                accumulator += right;
+                u16 previous = (accumulator -= right);
+                if (previous == 19) { accumulator } else { 0 }
+            };
             u16 observed = computed(2, 3);
             i32 difference = subtracted(7, 2);
-            core.require(observed == 19 && difference == 5, {.stdout = ""; .stderr = "selected regular std"; .code = 1; .files = [];});
+            u16 compound = adjusted(2, 3);
+            core.require(observed == 19 && difference == 5 && compound == 16, {.stdout = ""; .stderr = "selected regular std"; .code = 1; .files = [];});
         %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let source = include_str!("../../../stdlib/src/integer_modes.w")
@@ -216,6 +223,7 @@ fn regular_binary_routes_use_the_prepared_authored_policy_in_check_and_build() {
         let encoded = |name: &str| name.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         assert!(ir.contains(&format!("__{}(", encoded("__wosy_std_integer_mode_checked_add_u16"))), "{ir}");
         assert!(ir.contains(&format!("__{}(", encoded("__wosy_std_integer_mode_checked_sub_i32"))), "{ir}");
+        assert!(ir.contains(&format!("__{}(", encoded("__wosy_std_integer_mode_checked_sub_u16"))), "{ir}");
         assert!(!ir.contains("selected regular std"));
     }
 }
