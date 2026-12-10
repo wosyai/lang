@@ -11,10 +11,12 @@ fn fallible_named_storage_reuses_the_allocator_outcome_in_native_and_wasi_ir() {
 struct Packet { u8 value; }
 unit() inspect = fn {
     Packet packet =? { .value = 7; };
+    &packet;
 };
 unit(u64) inspect_array = fn(count) {
-    u16(u64) factory = fn(index) { 7 };
+    u16(u64) factory = fn(index) { index; 7 };
     u16[] generated =? [factory; count];
+    &generated;
 };
 %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
