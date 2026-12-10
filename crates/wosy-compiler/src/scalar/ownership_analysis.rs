@@ -14,7 +14,8 @@ use super::ownership_resources::{self, AllocatorVersion, LocalReleaseRoute, Pend
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticReads, SemanticStorageFact};
-use std::collections::{BTreeMap, BTreeSet};
+use num_bigint::BigInt;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) enum BodyDerivation {
     Observed {
@@ -37,6 +38,7 @@ pub(super) struct OwnershipDerivation {
     pub(super) returns: BTreeMap<(Context, usize), BTreeSet<SummarySource>>,
     pub(super) reached_descriptors: BTreeMap<DescriptorPort, BTreeSet<Provider>>,
     pub(super) returned_grants: SummaryReturns,
+    pub(super) runtime_evidence: BTreeMap<Context, Vec<RuntimeEvidence>>,
     pub(super) projected_returns: BTreeMap<(Context, usize, Vec<super::ownership_subplaces::Segment>), BTreeSet<SummarySource>>,
 }
 
@@ -331,6 +333,57 @@ pub(super) trait RuntimeFacts {
     }
 }
 
+/// Observed evidence, including unresolved replies. This records what
+/// Ownership read, not independent validation of the producer's proof.
+/// Persistence must bind the real producer receipts and stable anchors.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum RuntimeEvidence {
+    Indexes { query: IndexComparison<SemanticFlowPoint>, relation: IndexRelation },
+    Literal { at: SemanticFlowPoint, captured: (SemanticFlowPoint, SemanticNode),
+        value: BigInt, relation: IndexRelation },
+    Edge { query: SemanticFlowEdge, relation: EdgeEvidence },
+}
+
+#[derive(Default)]
+struct RuntimeBodyReads {
+    rows: Vec<RuntimeEvidence>,
+    pair: HashMap<IndexComparison<SemanticFlowPoint>, IndexRelation>,
+    literal: HashMap<(SemanticFlowPoint, (SemanticFlowPoint, SemanticNode), BigInt), IndexRelation>,
+}
+
+struct ObservedRuntime<R> {
+    runtime: R,
+    bodies: BTreeMap<Context, RuntimeBodyReads>,
+}
+
+impl<R: RuntimeFacts> RuntimeFacts for ObservedRuntime<R> {
+    fn compare_indexes(&mut self, context: &Context, query: IndexComparison<SemanticFlowPoint>) -> IndexRelation {
+        let reads = self.bodies.entry(context.clone()).or_default();
+        if let Some(&relation) = reads.pair.get(&query) { return relation; }
+        let relation = self.runtime.compare_indexes(context, query);
+        reads.pair.insert(query, relation);
+        reads.rows.push(RuntimeEvidence::Indexes { query, relation });
+        relation
+    }
+
+    fn compare_literal(&mut self, context: &Context, query: LiteralIndexComparison<'_>) -> IndexRelation {
+        let reads = self.bodies.entry(context.clone()).or_default();
+        let key = (query.at, query.captured, query.literal.clone());
+        if let Some(&relation) = reads.literal.get(&key) { return relation; }
+        let relation = self.runtime.compare_literal(context, query);
+        let (at, captured, value) = key.clone();
+        reads.literal.insert(key, relation);
+        reads.rows.push(RuntimeEvidence::Literal { at, captured, value, relation });
+        relation
+    }
+
+    fn edge(&mut self, context: &Context, query: SemanticFlowEdge) -> EdgeEvidence {
+        let relation = self.runtime.edge(context, query);
+        self.bodies.entry(context.clone()).or_default().rows.push(RuntimeEvidence::Edge { query, relation });
+        relation
+    }
+}
+
 struct IndexFacts<I, L> {
     indexes: I,
     literal: L,
@@ -373,8 +426,9 @@ pub(super) fn derive_with_index_literals(
 pub(super) fn derive_with_runtime_facts(
     prepared: &PreparedScalarProject,
     selected: impl IntoIterator<Item = Context>,
-    mut runtime: impl RuntimeFacts,
+    runtime: impl RuntimeFacts,
 ) -> OwnershipDerivation {
+    let mut runtime = ObservedRuntime { runtime, bodies: BTreeMap::new() };
     let mut selected = selected.into_iter().collect::<BTreeSet<_>>();
     let mut pending = selected.clone();
     let mut projected = BTreeMap::<Context, Vec<ProjectedReturnDemand>>::new();
@@ -500,7 +554,9 @@ pub(super) fn derive_with_runtime_facts(
     let returns = ownership_summaries::summarize_calls(&available, PortLens::Lifetime);
     let returned_grants = ownership_summaries::summarize_calls(&available, PortLens::Grant);
     let reached_descriptors = ownership_descriptor_summary::reached_providers(&available);
-    OwnershipDerivation { bodies, returns: returns.scalar, projected_returns: returns.projected, reached_descriptors, returned_grants }
+    let runtime_evidence = runtime.bodies.into_iter().map(|(context, body)| (context, body.rows)).collect();
+    OwnershipDerivation { bodies, returns: returns.scalar, projected_returns: returns.projected,
+        reached_descriptors, returned_grants, runtime_evidence }
 }
 
 /// These demands identify the evaluated actual argument and the callee's

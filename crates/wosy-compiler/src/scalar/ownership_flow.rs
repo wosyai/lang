@@ -1311,6 +1311,11 @@ bool() always = fn { true };
         let result = super::super::ownership_analysis::derive_from_roots_with_runtime_facts(
             &prepared, [caller.clone()], KnownAlways,
         ).expect("exact typed roots");
+        use super::super::ownership_analysis::RuntimeEvidence;
+        assert!(result.analysis.runtime_evidence[&caller].iter().any(|row| matches!(row,
+            RuntimeEvidence::Edge { relation: EdgeEvidence::Impossible, .. })));
+        assert!(result.analysis.runtime_evidence[&caller].iter().any(|row| matches!(row,
+            RuntimeEvidence::Edge { relation: EdgeEvidence::Unresolved, .. })));
         use super::super::ownership_summaries::SummarySource;
         assert_eq!(result.analysis.returns[&(caller, 0)], BTreeSet::from([SummarySource::Formal(0)]));
     }

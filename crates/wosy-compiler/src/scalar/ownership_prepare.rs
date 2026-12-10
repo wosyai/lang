@@ -162,7 +162,7 @@ pub(super) enum IndexRelation {
 
 /// The two index values were frozen at these evaluation sites. The
 /// observation context may be a later join, a write, or an access.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct IndexComparison<P> {
     pub(super) at: P,
     pub(super) left: (P, SemanticNode),
