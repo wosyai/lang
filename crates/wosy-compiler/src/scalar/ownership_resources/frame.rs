@@ -36,6 +36,7 @@ impl<'a> FrameStorageInputs<'a> {
             || facts.places.iter().any(|row| reachable[facts.points[&row.point].0]
                 && (row.intent == AccessIntent::ExposeRawAddress
                     || row.intent == AccessIntent::Write
+                        && !matches!(row.place.ty, SemanticType::Primitive(_))
                         && !matches!(row.place.root, PlaceRoot::Storage(SemanticStorageFact::Local(_)))))
             || !observed.unresolved_transfers.is_empty()
             || facts.transfers.iter().any(|row| reachable[row.commit.0] && matches!(&row.target,

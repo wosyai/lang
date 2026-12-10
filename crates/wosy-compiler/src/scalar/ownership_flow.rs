@@ -1432,7 +1432,8 @@ mod tests {
         let (prepared, root) = prepare(r#"
 u8() inspect = fn {
     u8 value = 5;
-    *u8 local = &value;
+    *!u8 local = &!value;
+    *local = 6;
     *local
 };
 "#);
