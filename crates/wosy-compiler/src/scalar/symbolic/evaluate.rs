@@ -3479,7 +3479,12 @@ impl PreparedExecution<'_> {
                                                     root, occurrence, type_arguments: substitutions, expected: &prepared.expected,
                                                     location: &prepared.location,
                                                 };
-                                                if current.is_some() || !matches!(root, Root::ModuleInitialization(_)) {
+                                                // Independent package certificates cover ordinary
+                                                // roots and their live calls, not arbitrary logical
+                                                // snapshots of the same function/body.
+                                                let ordinary_package_site = matches!(purpose, EvalPurpose::Check | EvalPurpose::ParametricRoot)
+                                                    && !matches!(root, Root::ModuleInitialization(_));
+                                                if current.is_some() || ordinary_package_site {
                                                     if let Some(receipt) = resolver.compiled_parameter_default(site()) {
                                                         let value = receipt.resolve(self.prepared, site(), current.as_deref())?;
                                                         return compile_parameter_value(&prepared.expected, value);

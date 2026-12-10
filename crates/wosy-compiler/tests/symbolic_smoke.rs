@@ -8171,6 +8171,19 @@ fn an_unused_package_root_reads_the_runtime_startup_default_without_check_assump
             }
             assert_eq!(returns != 0 && pending == 0, available && offer, "{expression}: {offer}");
         }
+        if available {
+            let mut snapshot = PreparedExecution::new(&prepared);
+            let mut host = CheckHost { runtime: &runtime, offer: true };
+            let SemanticLookup::Found(startup) = snapshot.partition_target_with_inputs(&(&source).into(), &mut host)
+                else { panic!("actual same-Prepare snapshot authority"); };
+            let instance = body.template_id().unwrap().instance(Vec::new()).unwrap();
+            let SemanticLookup::Found(hypothetical) = snapshot.partition_snapshot_instance(&startup, &instance,
+                PathCondition::default(), Arc::from([RegionInput::Ready(Value::Integer(Term::constant(10)))]),
+                &Default::default(), &PlaceObservations::default(), &mut EvaluationIds::default(), &mut host)
+                else { panic!("actual typed hypothetical invocation"); };
+            assert!(hypothetical.returns.is_empty() && !hypothetical.pending.is_empty(),
+                "a package receipt is not an ordinary-memory witness for a hypothetical call");
+        }
     }
 }
 
