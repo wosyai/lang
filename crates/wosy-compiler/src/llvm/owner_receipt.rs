@@ -331,22 +331,33 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         whole_name: &str,
     ) -> Result<Option<Self>, String> {
         Self::stage_with_presence(context, state, shape, arguments, whole_name,
-            crate::scalar::OwnerResultPresence::SelectedByReceipt)
+            crate::scalar::OwnerResultPresence::SelectedByReceipt, false)
     }
 
     fn stage_with_presence(
         context: &'ctx Context, state: &EmitState<'ctx, '_>,
         shape: crate::scalar::OwnerResultSlot, arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>,
-        whole_name: &str, presence: crate::scalar::OwnerResultPresence,
+        whole_name: &str, presence: crate::scalar::OwnerResultPresence, clears_receipt_at_entry: bool,
     ) -> Result<Option<Self>, String> {
         use crate::scalar::OwnerResultSlot as Shape;
         if matches!(shape, Shape::ExistingResult | Shape::SharedAlias { .. }) { return Ok(None); }
         let slot = if matches!(shape, Shape::Projected | Shape::ProjectedArray) {
             let extent = shape == Shape::ProjectedArray;
             let packed = entry_alloca(state, Self::packed_type(context, extent).into(), "returned_original_backing")?;
-            let slot = Self::project_fields(context, state.builder, packed, extent)?;
-            if presence == crate::scalar::OwnerResultPresence::SelectedByReceipt {
-                OwnerReceipt::write_owned(context, state.builder, slot.ownership_record(), context.bool_type().const_zero())?;
+            // The views must dominate every permitted receipt use just
+            // like their one backing slot. Only writes, not addresses,
+            // belong to the invocation's control path.
+            let alloca = packed.as_instruction().ok_or("projected receipt is not an entry allocation")?;
+            let view_builder = context.create_builder();
+            if let Some(next) = alloca.get_next_instruction() {
+                view_builder.position_before(&next);
+            } else {
+                view_builder.position_at_end(alloca.get_parent().ok_or("projected receipt lost its entry block")?);
+            }
+            let slot = Self::project_fields(context, &view_builder, packed, extent)?;
+            if clears_receipt_at_entry || presence == crate::scalar::OwnerResultPresence::SelectedByReceipt {
+                let builder = if clears_receipt_at_entry { &view_builder } else { state.builder };
+                OwnerReceipt::write_owned(context, builder, slot.ownership_record(), context.bool_type().const_zero())?;
             }
             slot
         } else {
@@ -359,6 +370,7 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     /// Move a projected output into an empty prepared owner slot. Do not
     /// load a nonexistent original backing; clear only the old ownership
     /// bit, leaving the checked value's representation untouched.
+    #[cfg(test)]
     pub(super) fn transfer_projected_to_empty(
         self, destination: &Self, context: &'ctx Context, builder: &Builder<'ctx>,
     ) -> Result<(), String> {
@@ -1662,7 +1674,9 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
                 whole_name = format!("checked_return_owner_{lane}");
                 whole_name.as_str()
             } else { "" };
-            BoundOwnerResultSlot::stage_with_presence(context, state, shape, arguments, name, presence)
+            let clears_receipt_at_entry = matches!(self.authorization, ProjectedCallUse::Retain(row)
+                if row.owner_lane() == lane && row.clears_receipt_at_entry());
+            BoundOwnerResultSlot::stage_with_presence(context, state, shape, arguments, name, presence, clears_receipt_at_entry)
         })?;
         Ok(slots)
     }

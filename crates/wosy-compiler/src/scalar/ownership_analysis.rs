@@ -927,6 +927,7 @@ pub(super) struct ReturnedReferenceBoundary {
     pub(super) receiving_releases: Vec<AnchoredRelease>,
     pub(super) authored_edges: Vec<SemanticFlowEdge>,
     pub(super) single_normal_scope_ingress: bool,
+    pub(super) clears_receipt_at_entry: bool,
 }
 
 enum CalleeHandoff<'a, 'p> {
@@ -1033,6 +1034,22 @@ impl OwnershipDerivation<'_> {
             }
             _ => return Err(Open::OpaqueCall),
         };
+        // A receiving scope may be reached without its assignment.
+        // Arm its receipt from the activation entry only when this
+        // placement and endpoint cannot repeat in that activation.
+        let clears_receipt_at_entry = if let Some((_, installed)) = replacement {
+            let endpoint = local.bindings[receiving].lexical_exit.ok_or(Open::OpaqueCall)?;
+            let topology = local.topology();
+            let bypass = topology.reachable_avoiding(local.graph.entry, endpoint, &[installed]);
+            if bypass {
+                let repeats = |point| topology.outgoing(point).iter().any(|&edge|
+                    topology.reachable_avoiding(local.graph.edges[edge].to, point, &[]));
+                if repeats(installed) || repeats(endpoint) {
+                    return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
+                }
+            }
+            bypass
+        } else { false };
         let receiving_binding = if let Some((previous, installed)) = replacement {
             ResourcePort::Replacement {
                 installed: local.point_anchors[installed.0], previous: local.point_anchors[previous.0],
@@ -1059,7 +1076,7 @@ impl OwnershipDerivation<'_> {
             .map_err(|error| Open::Caller(OpenReleaseSchedule::Route(error)))?;
         let owner_output = *owner_handoff.returned_alias_outputs.first().ok_or(Open::OpaqueCall)?;
         let receiving_backing = ResourcePort::ReturnedBacking { executed, output: owner_output };
-        let original_receipt = (optional || !route.authored_releases.is_empty()).then_some((&receiving_binding,
+        let original_receipt = (optional || clears_receipt_at_entry || !route.authored_releases.is_empty()).then_some((&receiving_binding,
             ReleaseGuard::ReturnedOwner { executed, output: owner_output }));
         let receiving_releases = anchor_release_schedule_with_holder(
             local, local.resource_ports(), &receiving_backing, route.route, original_receipt,
@@ -1090,7 +1107,7 @@ impl OwnershipDerivation<'_> {
             (output, port)
         }).collect();
         Ok(ReturnedReferenceBoundary { caller: caller.clone(), callee, executed,
-            reference, receiving_binding, retained_aliases, receiving_backing, owner_handoff, receiving_releases, authored_edges, single_normal_scope_ingress })
+            reference, receiving_binding, retained_aliases, receiving_backing, owner_handoff, receiving_releases, authored_edges, single_normal_scope_ingress, clears_receipt_at_entry })
     }
 }
 

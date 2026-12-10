@@ -866,6 +866,8 @@ pub(crate) struct ProjectedRetainedReceivers<'p> {
 impl ProjectedRetainedReceivers<'_> {
     pub(crate) fn initial_presence(&self) -> OwnerResultPresence { self.use_site.presence }
 
+    pub(crate) fn clears_receipt_at_entry(&self) -> bool { self.use_site.effects.clears_receipt_at_entry }
+
     fn lexical_only(&self) -> Option<&AnchoredRelease> {
         let read = &self.use_site.effects;
         let mut rows = read.receiving_releases.iter().filter(|row| !read.authored_edges.contains(&row.edge));
@@ -1010,7 +1012,8 @@ impl ProjectedRetainedReceivers<'_> {
             ownership_analysis::ReleaseGuard::ProvenLive => Some(OwnerResultPresence::OnEveryNormalReturn),
             ownership_analysis::ReleaseGuard::ReturnedOwner { executed: actual, output }
                 if actual == executed && output == owner_lane &&
-                    (self.use_site.presence == OwnerResultPresence::SelectedByReceipt || !self.use_site.effects.authored_edges.is_empty())
+                    (self.use_site.presence == OwnerResultPresence::SelectedByReceipt
+                        || self.clears_receipt_at_entry() || !self.use_site.effects.authored_edges.is_empty())
                     => Some(OwnerResultPresence::SelectedByReceipt),
             _ => None,
         }
