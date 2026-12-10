@@ -1854,7 +1854,7 @@ fn emit_project_llvm_inner<'a>(
         #[cfg(test)]
         let projected_child = match (nodes.as_ref(), projected_definition) {
             (Some(nodes), Some(plan)) if original && arm.is_none() && plan.definition == (ordinal, item) =>
-                plan.lexical_child(nodes)?.map(|span| (span, plan.lanes.as_slice())),
+                plan.lexical_child(nodes)?.map(|body| (body, plan.lanes.as_slice())),
             _ => None,
         };
         let lexical = nodes.as_ref().filter(|nodes| !nodes.lexical_constructions().is_empty())
@@ -1925,7 +1925,7 @@ fn emit_project_llvm_inner<'a>(
                     None,
                     None,
                     #[cfg(test)] (
-                        projected_definition.filter(|_| projected_child.is_some_and(|(span, _)| span == child.occurrence.span())),
+                        projected_definition.filter(|_| projected_child.is_some_and(|(body, _)| std::ptr::eq(body, child.occurrence.body()))),
                         None,
                     ),
                     &context,

@@ -737,16 +737,16 @@ impl<'p> ProjectedProducerDefinition<'p> {
         matches!(self.scope, crate::SemanticExecutionAddress::Callable(_))
     }
 
-    pub(super) fn lexical_child(
-        &self, nodes: &CallableBodyCallNodes<'_>,
-    ) -> Result<Option<wosy_syntax::ByteSpan>, String> {
+    pub(super) fn lexical_child<'body>(
+        &self, nodes: &CallableBodyCallNodes<'body>,
+    ) -> Result<Option<&'body ScalarBlock>, String> {
         let crate::SemanticExecutionAddress::Closure { path, .. } = self.scope else { return Ok(None); };
         let [site] = path.as_slice() else { return Err("expected one prepared lexical construction".into()); };
         let mut matches = nodes.lexical_constructions().iter().filter(|&&occurrence|
             nodes.semantic_closure_site(occurrence) == Some(*site));
         let child = matches.next().ok_or("missing exact projected lexical provider")?;
         if matches.next().is_some() { return Err("duplicate prepared projected lexical provider".into()); }
-        Ok(Some(child.span()))
+        Ok(Some(child.body()))
     }
 
     pub(super) fn callable_case(&'p self, module: usize, item: usize) -> Option<ProjectedCallerCase<'p>> {

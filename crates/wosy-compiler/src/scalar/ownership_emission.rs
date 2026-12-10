@@ -157,13 +157,6 @@ impl<'p> ProjectedBodyFixture<'p> {
         Ok(Self { scope, context, abi })
     }
 
-    pub(crate) fn derive_selected(
-        prepared: &'p PreparedScalarProject, caller: &super::SemanticExecutionAddress, output: usize,
-    ) -> Result<Self, String> {
-        let (body, _, _, _) = projected_call_fixture_in(prepared, None, caller.clone(), output)?;
-        Ok(body)
-    }
-
     pub(crate) fn resolved(&self, prepared: &PreparedScalarProject) -> Result<OwnerResultTransport<'_>, String> {
         self.abi.transport(prepared, &self.context).map_err(|failure| format!("{failure:?}"))
     }
