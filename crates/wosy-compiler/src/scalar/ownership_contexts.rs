@@ -5,7 +5,7 @@
 use super::ownership_prepare::{self, MissingPlaceFact};
 use super::ownership_specialization::Context;
 use super::{PreparedScalarProject, SemanticExecutionAddress as Scope, SemanticFact, SemanticFlowPoint,
-    SemanticInvocationTarget as Call, SemanticLexicalRoot, SemanticNode, SemanticOperation,
+    SemanticInitializationStep, SemanticInvocationTarget as Call, SemanticLexicalRoot, SemanticNode, SemanticOperation,
     SemanticQuery, SemanticReads, SemanticTemplateId, SemanticType};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,6 +14,7 @@ pub(super) enum SelectionError {
     MissingPrepare(MissingPlaceFact),
     InvalidReceipt,
     ExpandingSpecializationCycle,
+    UnresolvedStartupTarget { item: usize },
 }
 
 impl From<MissingPlaceFact> for SelectionError {
@@ -24,12 +25,21 @@ pub(super) struct SelectedContexts {
     pub(super) selected: BTreeSet<Context>,
     pub(super) opaque_calls: BTreeMap<Scope, BTreeSet<usize>>,
     pub(super) reads: SemanticReads,
+    pub(super) startup: Vec<StartupDispatch>,
 }
 
 #[derive(Default)]
 struct PreparedScope {
     calls: Vec<Call>,
     lexical: Vec<Scope>,
+    startup: Vec<StartupDispatch>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct StartupDispatch {
+    pub(super) caller: Scope,
+    pub(super) point: SemanticFlowPoint,
+    pub(super) callee: Scope,
 }
 
 type Formal = (SemanticTemplateId, usize);
@@ -98,10 +108,32 @@ pub(super) fn selected_contexts(
     let mut opaque_calls = BTreeMap::<Scope, BTreeSet<usize>>::new();
     let mut scan = roots.iter().map(|root| root.scope.clone()).collect::<BTreeSet<_>>();
     let mut dependencies = Dependencies::default();
+    let mut startup = Vec::new();
     while let Some(scope) = scan.pop_first() {
         if patterns.contains_key(&scope) { continue; }
         let SemanticFact::Flow(flow) = ownership_prepare::read(&mut session, SemanticQuery::Flow(scope.clone()))?
             else { return Err(SelectionError::InvalidReceipt); };
+        let dispatch = match &scope {
+            Scope::ModuleInitialization(module) => {
+                let SemanticFact::InitializationSteps(steps) = ownership_prepare::read(&mut session,
+                    SemanticQuery::InitializationSteps(module.clone()))?
+                    else { return Err(SelectionError::InvalidReceipt); };
+                steps.into_iter().filter_map(|row| match row {
+                    SemanticInitializationStep::Dispatch { item, target, .. } => Some((item, target)),
+                    _ => None,
+                }).map(|(item, target)| {
+                    let point = SemanticFlowPoint::Dispatch { item };
+                    if !flow.edges.iter().any(|edge| edge.from == point || edge.to == point) {
+                        return Err(SelectionError::InvalidReceipt);
+                    }
+                    let callee = Scope::ModuleInitialization(target.ok_or(SelectionError::UnresolvedStartupTarget { item })?);
+                    Ok(StartupDispatch { caller: scope.clone(), point, callee })
+                }).collect::<Result<Vec<_>, _>>()?
+            }
+            _ => Vec::new(),
+        };
+        scan.extend(dispatch.iter().map(|row| row.callee.clone()));
+        startup.extend(dispatch.iter().cloned());
         let points = flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter_map(|point| match point {
             SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) => Some(ordinal),
             _ => None,
@@ -131,7 +163,7 @@ pub(super) fn selected_contexts(
             }
             calls.push(call.target);
         }
-        patterns.insert(scope, PreparedScope { calls, lexical });
+        patterns.insert(scope, PreparedScope { calls, lexical, startup: dispatch });
     }
     if !dependencies.finite() { return Err(SelectionError::ExpandingSpecializationCycle); }
     let mut pending = roots;
@@ -141,6 +173,10 @@ pub(super) fn selected_contexts(
         let pattern = patterns.get(&body.scope).ok_or(SelectionError::InvalidReceipt)?;
         for lexical in &pattern.lexical {
             pending.insert(Context::validated(lexical, body.instance.as_ref())
+                .map_err(|_| SelectionError::InvalidReceipt)?);
+        }
+        for dispatch in &pattern.startup {
+            pending.insert(Context::validated(&dispatch.callee, None)
                 .map_err(|_| SelectionError::InvalidReceipt)?);
         }
         for call in &pattern.calls {
@@ -160,5 +196,5 @@ pub(super) fn selected_contexts(
                 .map_err(|_| SelectionError::InvalidReceipt)?);
         }
     }
-    Ok(SelectedContexts { selected, opaque_calls, reads: session.finish() })
+    Ok(SelectedContexts { selected, opaque_calls, reads: session.finish(), startup })
 }
