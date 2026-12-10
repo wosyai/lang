@@ -818,6 +818,7 @@ pub(super) enum ProjectedCallerDefinition {
     Overload(usize, usize, usize),
     Lexical(usize, usize, Option<usize>),
     Startup(usize),
+    StartupLexical(usize),
 }
 
 pub(super) enum ProjectedCallUse<'p> {
@@ -898,6 +899,7 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 Caller::Overload(module, item, arm) => ProjectedCallerDefinition::Overload(module, item, arm),
                 Caller::Lexical(module, item, arm) => ProjectedCallerDefinition::Lexical(module, item, arm),
                 Caller::Startup(module) => ProjectedCallerDefinition::Startup(module),
+            Caller::StartupLexical(module) => ProjectedCallerDefinition::StartupLexical(module),
             };
             let use_site = match use_site {
                 Use::Discard(row) => ProjectedCallUse::Discard(row),
@@ -994,6 +996,19 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 }
                 ProjectedCallerDefinition::Lexical(..) =>
                     return Err("projected lexical caller has no exact supported entry".into()),
+                ProjectedCallerDefinition::StartupLexical(module) if self.is_named()
+                    && authorization.caller_instance().is_none()
+                    && !matches!(authorization, ProjectedCallUse::Relay(_)) => {
+                    let expected = self.prepared.project().modules.get(module)
+                        .map(|row| crate::SemanticModuleId::from(&row.source));
+                    match authorization.caller() {
+                        Scope::Closure { root: crate::SemanticLexicalRoot::ModuleInitialization(actual), path }
+                            if !path.is_empty() && expected.as_ref() == Some(actual) => Some(authorization.caller().clone()),
+                        _ => None,
+                    }
+                }
+                ProjectedCallerDefinition::StartupLexical(_) =>
+                    return Err("startup lexical caller has no exact supported emitted body".into()),
                 ProjectedCallerDefinition::Startup(module) if authorization.caller_instance().is_none()
                     && (matches!(authorization, ProjectedCallUse::Discard(_))
                         || matches!(authorization, ProjectedCallUse::Retain(row)
@@ -1138,6 +1153,7 @@ pub(super) struct ProjectedPartition<'p> {
     reserved_callers: HashMap<(usize, usize, Option<usize>), ReservedCallers<'p>>,
     specialized_callers: HashMap<String, Vec<ProjectedCallerCase<'p>>>,
     pub(super) startup: HashMap<wosy_syntax::SourceIdentity, Vec<ProjectedCallerCase<'p>>>,
+    startup_lexical: HashMap<usize, Vec<ProjectedCallerCase<'p>>>,
 }
 
 impl<'p> ProjectedPartition<'p> {
@@ -1147,7 +1163,8 @@ impl<'p> ProjectedPartition<'p> {
         let mut rows = Self { named: HashMap::new(), reserved: HashMap::new(), specialized: HashMap::new(),
             declared: HashMap::new(), lexical: HashMap::new(), lexical_callers: HashMap::new(), specialized_lexical_callers: HashMap::new(),
             callers: HashMap::new(), reserved_callers: HashMap::new(),
-            specialized_callers: HashMap::new(), startup: HashMap::new() };
+            specialized_callers: HashMap::new(), startup: HashMap::new(),
+            startup_lexical: HashMap::new() };
         let mut scopes = HashSet::new();
         for &definition in definitions {
             definition.validate(project)?;
@@ -1188,6 +1205,7 @@ impl<'p> ProjectedPartition<'p> {
                             selected.generic.entry(instance).or_default().push(case);
                         } else { selected.plain.push(case); }
                     }
+                    ProjectedCallerDefinition::StartupLexical(module) => rows.startup_lexical.entry(module).or_default().push(case),
                     ProjectedCallerDefinition::Startup(_) => {}
                 }
             }
@@ -1302,14 +1320,30 @@ impl<'p> ProjectedPartition<'p> {
         &self, parent: (usize, usize, Option<usize>), specialized: Option<&str>,
         nodes: Option<&CallableBodyCallNodes<'_>>, lexical: Option<&super::closure_cells::PreparedLexicalEmission<'_, '_>>,
     ) -> Result<HashMap<*const ScalarBlock, Vec<ProjectedCallerCase<'p>>>, String> {
-        let mut result = HashMap::<_, Vec<_>>::new();
         let cases = match specialized {
             Some(symbol) => self.specialized_lexical_callers.get(symbol),
             None => self.lexical_callers.get(&parent).map(|row| &row.plain),
         };
-        let Some(cases) = cases.filter(|rows| !rows.is_empty()) else { return Ok(result); };
+        let Some(cases) = cases.filter(|rows| !rows.is_empty()) else { return Ok(HashMap::new()); };
         let nodes = nodes.ok_or("prepared lexical caller has no bound parent")?;
-        let lexical = lexical.ok_or("prepared lexical caller has no reserved entry")?;
+        self.bind_lexical_caller_paths(nodes.lexical_constructions(), |child| nodes.semantic_closure_site(child),
+            lexical.ok_or("prepared lexical caller has no reserved entry")?, cases)
+    }
+
+    pub(super) fn startup_lexical_caller_bodies(
+        &self, module: usize, nodes: &InitializerCallNodes<'_>,
+        lexical: &super::closure_cells::PreparedLexicalEmission<'_, '_>,
+    ) -> Result<HashMap<*const ScalarBlock, Vec<ProjectedCallerCase<'p>>>, String> {
+        let Some(cases) = self.startup_lexical.get(&module) else { return Ok(HashMap::new()); };
+        self.bind_lexical_caller_paths(nodes.lexical_constructions(), |child| nodes.semantic_closure_site(child), lexical, cases)
+    }
+
+    fn bind_lexical_caller_paths<'src>(
+        &self, roots: &[crate::scalar::control::AuthoredLexicalOccurrence<'src>],
+        root_site: impl Fn(crate::scalar::control::AuthoredLexicalOccurrence<'src>) -> Option<crate::SemanticClosureSite>,
+        lexical: &super::closure_cells::PreparedLexicalEmission<'_, '_>, cases: &[ProjectedCallerCase<'p>],
+    ) -> Result<HashMap<*const ScalarBlock, Vec<ProjectedCallerCase<'p>>>, String> {
+        let mut result = HashMap::<_, Vec<_>>::new();
         let mut children = HashMap::with_capacity(lexical.bodies.len());
         for body in &lexical.bodies {
             if children.insert(std::ptr::from_ref(body.occurrence.body()), &body.nodes).is_some() {
@@ -1323,15 +1357,16 @@ impl<'p> ProjectedPartition<'p> {
             };
             requested.entry(path.as_slice()).or_default().push(case.clone());
         }
-        fn visit<'p>(
-            nodes: &CallableBodyCallNodes<'_>,
+        fn visit<'p, 'src>(
+            roots: &[crate::scalar::control::AuthoredLexicalOccurrence<'src>],
+            site_for: impl Fn(crate::scalar::control::AuthoredLexicalOccurrence<'src>) -> Option<crate::SemanticClosureSite>,
             children: &HashMap<*const ScalarBlock, &CallableBodyCallNodes<'_>>,
             path: &mut Vec<crate::SemanticClosureSite>,
             requested: &mut HashMap<&[crate::SemanticClosureSite], Vec<ProjectedCallerCase<'p>>>,
             result: &mut HashMap<*const ScalarBlock, Vec<ProjectedCallerCase<'p>>>,
         ) -> Result<(), String> {
-            for &child in nodes.lexical_constructions() {
-                let Some(site) = nodes.semantic_closure_site(child) else { continue };
+            for &child in roots {
+                let Some(site) = site_for(child) else { continue; };
                 path.push(site);
                 let body = std::ptr::from_ref(child.body());
                 if let Some(cases) = requested.remove(path.as_slice()) {
@@ -1340,14 +1375,23 @@ impl<'p> ProjectedPartition<'p> {
                     }
                 }
                 if !requested.is_empty() {
-                    let child_nodes = children.get(&body).ok_or("prepared lexical parent has no reserved body")?;
-                    visit(child_nodes, children, path, requested, result)?;
+                    let nodes = children.get(&body).ok_or("prepared lexical parent has no reserved body")?;
+                    // Erase the closure type at the recursive boundary.
+                    visit_bodies(nodes, children, path, requested, result)?;
                 }
                 path.pop();
             }
             Ok(())
         }
-        visit(nodes, &children, &mut Vec::new(), &mut requested, &mut result)?;
+        fn visit_bodies<'p>(
+            nodes: &CallableBodyCallNodes<'_>, children: &HashMap<*const ScalarBlock, &CallableBodyCallNodes<'_>>,
+            path: &mut Vec<crate::SemanticClosureSite>,
+            requested: &mut HashMap<&[crate::SemanticClosureSite], Vec<ProjectedCallerCase<'p>>>,
+            result: &mut HashMap<*const ScalarBlock, Vec<ProjectedCallerCase<'p>>>,
+        ) -> Result<(), String> {
+            visit(nodes.lexical_constructions(), |child| nodes.semantic_closure_site(child), children, path, requested, result)
+        }
+        visit(roots, root_site, &children, &mut Vec::new(), &mut requested, &mut result)?;
         if !requested.is_empty() {
             return Err("missing exact emitted lexical caller construction path".into());
         }

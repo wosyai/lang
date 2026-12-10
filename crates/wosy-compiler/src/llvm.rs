@@ -2005,6 +2005,7 @@ fn emit_project_llvm_inner<'a>(
     }
     let mut startup_promotions = closure_cells::CapturePromotionIndex::default();
     let mut startup = (0..modules.len()).map(|_| None).collect::<Vec<_>>();
+    let mut startup_child_cases = (0..modules.len()).map(|_| HashMap::new()).collect::<Vec<_>>();
     if let Some(initializers) = initializer_nodes.as_deref() {
         for (ordinal, &position) in ordered_positions.iter().enumerate() {
             let source_module = modules[position];
@@ -2018,6 +2019,7 @@ fn emit_project_llvm_inner<'a>(
                 projected_children: None,
             }.reserve(&project_function_name(&source_module.source, "main"), nodes.lexical_constructions())?;
             startup_promotions.merge(&prepared.promotions)?;
+            startup_child_cases[position] = projected.startup_lexical_caller_bodies(ordinal, nodes, &prepared)?;
             startup[position] = Some(prepared);
         }
     }
@@ -2027,7 +2029,9 @@ fn emit_project_llvm_inner<'a>(
         for child in &prepared.bodies {
             let name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             emit_project_function(
-                prepared_render, None, None, (None, Vec::new()), &context, &builder, &functions, &call_targets,
+                prepared_render, None, None, (None, startup_child_cases[position]
+                    .remove(&std::ptr::from_ref(child.occurrence.body())).unwrap_or_default()),
+                &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(&child.input),
                 Some(&child.entries),
