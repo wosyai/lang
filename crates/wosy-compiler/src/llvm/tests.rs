@@ -53,12 +53,16 @@ fn render_prepared_partition(
     prepared: &crate::PreparedScalarProject, plans: &[&super::owner_receipt::ProjectedProducerDefinition<'_>],
 ) -> Result<String, String> {
     let build = analyze_scalar_build(prepared);
+    let (checked_access, integer_modes) = super::test_stdlib_policies();
+    let policies = super::ResolvedStdlibPolicies {
+        checked_access: Some(checked_access), integer_modes: Some(integer_modes),
+    };
     let partition = super::emit_project_llvm_inner(
         prepared.project(), &|module| prepared.initialization_region(module),
         super::GenericInitializerInput::PreparedRows(prepared, &build),
         &|reservations| build.aggregate(reservations),
         &|module, item, arm, _| build.reference_cfg(module, item, arm),
-        Some(&build), super::PartitionMetadata::ExternsOnly, &[], plans,
+        Some(&build), super::PartitionMetadata::ResolvedFull(policies), &[], plans,
     )?;
     Ok(partition.into_text())
 }
