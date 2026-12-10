@@ -22,8 +22,8 @@ pub(super) struct ForwardedCall<K> {
     pub(super) target: K,
 }
 
-pub(super) struct CountedBody<K> {
-    pub(super) topology: Topology,
+pub(super) struct CountedBody<'a, K> {
+    pub(super) topology: &'a Topology,
     pub(super) completion: Point,
     pub(super) terminal: Option<Point>,
     pub(super) effects: BTreeMap<usize, u8>,
@@ -34,7 +34,7 @@ pub(super) struct CountedBody<K> {
 /// start with no outcomes and only add supported classes. An absent
 /// callee input is an incomplete derivation, not a zero-effect helper.
 pub(super) fn compose<K: Clone + Ord>(
-    bodies: &BTreeMap<K, CountedBody<K>>,
+    bodies: &BTreeMap<K, CountedBody<'_, K>>,
 ) -> Option<BTreeMap<K, CallOutcomes>> {
     type Inbound<K> = BTreeMap<K, BTreeSet<K>>;
     let mut callers = Inbound::new();
@@ -110,12 +110,12 @@ mod tests {
 
     #[test]
     fn caller_keeps_normal_and_terminal_helper_effects_separate() {
-        let entry = CountedBody { topology: graph(4, &[(0, 1), (1, 2), (1, 3)]),
+        let entry = CountedBody { topology: &graph(4, &[(0, 1), (1, 2), (1, 3)]),
             completion: Point(2), terminal: Some(Point(3)), effects: BTreeMap::new(),
             forwarded: vec![ForwardedCall { exec: Point(1), normal_edges: vec![1],
                 explicit_terminal_edges: vec![2], target: 1 }],
         };
-        let helper = CountedBody { topology: graph(3, &[(0, 1), (0, 2)]),
+        let helper = CountedBody { topology: &graph(3, &[(0, 1), (0, 2)]),
             completion: Point(1), terminal: Some(Point(2)),
             effects: BTreeMap::from([(1, EffectCount::Once.bit())]), forwarded: Vec::new(),
         };
@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn recursive_forwarding_retains_only_produced_return_counts() {
-        let body = CountedBody { topology: graph(4, &[(0, 1), (0, 2), (1, 3), (2, 3)]),
+        let body = CountedBody { topology: &graph(4, &[(0, 1), (0, 2), (1, 3), (2, 3)]),
             completion: Point(3), terminal: None,
             effects: BTreeMap::from([(2, EffectCount::Once.bit())]),
             forwarded: vec![ForwardedCall { exec: Point(2), normal_edges: vec![3],

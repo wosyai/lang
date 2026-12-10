@@ -45,7 +45,7 @@ impl OwnershipDerivation<'_> {
         let Some(BodyDerivation::Observed { local, observed, regions, .. }) = self.bodies.get(context)
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let formal = local.resource_ports().formals.get(position).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
-        let topology = ownership_resources::Topology::prepared(&local.graph);
+        let topology = local.topology();
         let mut counted = BTreeMap::<usize, BTreeSet<EffectCount>>::new();
         let mut resolved = BTreeSet::new();
         let mut unresolved_releases = Vec::new();
@@ -125,13 +125,13 @@ impl OwnershipDerivation<'_> {
         let open = || OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease);
         let root = (from.clone(), Some(position));
         let mut pending = BTreeSet::from([root.clone()]);
-        let mut bodies = BTreeMap::<Port, CountedBody<Port>>::new();
+        let mut bodies = BTreeMap::<Port, CountedBody<'_, Port>>::new();
         let mut authored = Vec::new();
         while let Some(port) = pending.pop_first() {
             if bodies.contains_key(&port) { continue; }
             let Some(BodyDerivation::Observed { local, observed, regions, .. }) = self.bodies.get(&port.0)
                 else { return Err(open()); };
-            let topology = Topology::prepared(&local.graph);
+            let topology = local.topology();
             let reachable = topology.reachable_points();
             // The count summarizes this explicit region action only.
             // It cannot authorize unmodeled allocator transitions or
