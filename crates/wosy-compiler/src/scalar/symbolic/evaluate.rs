@@ -5400,14 +5400,27 @@ impl PreparedExecution<'_> {
                     | CoreOperationId::FloatToSintTrunc | CoreOperationId::FloatToUintTrunc
                     | CoreOperationId::FloatTrunc | CoreOperationId::FloatExtend
                     | CoreOperationId::FloatFloor | CoreOperationId::FloatCeil | CoreOperationId::FloatRoundNearest)));
+        let selected_access = self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some();
         match point {
-            Point::Leave(Node::Expression(occurrence)) if (self.requires_checked_access_policy
-                || self.prepared.checked_access_policy().is_some()) && self.is_checked_access_expression_leave(root, occurrence) != Some(false) => false,
-            Point::Leave(Node::Place(occurrence)) if self.requires_checked_access_policy
-                || self.prepared.checked_access_policy().is_some() =>
-            {
-                matches!(self.checked_access_site(root, occurrence, &[]),
-                    SemanticLookup::Absent | SemanticLookup::Found(super::super::SemanticCheckedAccessSite::NonNull { .. }))
+            Point::Leave(Node::Expression(occurrence)) if selected_access =>
+                match self.is_checked_access_expression_leave(root, occurrence) {
+                    Some(false) => true,
+                    Some(true) => matches!(self.checked_access_site(root, occurrence, &[]), SemanticLookup::Absent),
+                    None => false,
+                },
+            Point::Leave(Node::Place(occurrence)) | Point::Execute(Node::Place(occurrence)) => {
+                // Typed place formation may be unfinished, but cannot have
+                // entered another frame at this point unless the selected
+                // access receipt's scheduler transition belongs here.
+                if !matches!(self.operation(root, occurrence), SemanticLookup::Found(operation)
+                    if matches!(operation.operation, Op::NamedPlace | Op::FieldPlace | Op::IndexedPlace
+                        | Op::IndirectPlace { .. })) { return false; }
+                if !selected_access { return true; }
+                match self.checked_access_site(root, occurrence, &[]) {
+                    SemanticLookup::Absent => true,
+                    SemanticLookup::Found(access) => access.continuation(occurrence) != point,
+                    _ => false,
+                }
             }
             Point::Enter(_) | Point::Leave(_) | Point::Item { .. } | Point::Terminal
             | Point::AnalysisGate { .. } | Point::AnalysisReport { .. } => true,
