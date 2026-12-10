@@ -1248,6 +1248,9 @@ struct Frame {
     demand_authority: Arc<()>,
     demand_count: usize,
     values: HashMap<Node, Vec<Value>>,
+    // Named record loads retain the actual entry version. A later
+    // cleanup or callback is not allowed to retroactively retarget it.
+    record_reads: Arc<HashMap<usize, (CellId, super::CellVersion)>>,
     expression_install: Option<FrozenAssignment>,
     checked_access_after: Option<Point>,
     access_requirement_satisfied: bool,
@@ -1273,7 +1276,7 @@ struct Frame {
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>, demand_authority: Arc<()>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, checked_access_after: None, access_requirement_satisfied: false, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), raw_object_initializers: BTreeMap::new(), allocator_release: BTreeMap::new(), qualified_array_backings: BTreeMap::new(), qualified_array_commits: Default::default(), qualified_widen_entries: BTreeMap::new(), release_on_return: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
+        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), record_reads: Default::default(), expression_install: None, checked_access_after: None, access_requirement_satisfied: false, materialized: BTreeMap::new(), allocator_returns: BTreeMap::new(), raw_array_initializers: BTreeMap::new(), raw_object_initializers: BTreeMap::new(), allocator_release: BTreeMap::new(), qualified_array_backings: BTreeMap::new(), qualified_array_commits: Default::default(), qualified_widen_entries: BTreeMap::new(), release_on_return: BTreeMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default(), corridor: None }
     }
 
     fn attach_captures(&mut self, captures: Arc<[CapturedCell]>) {
@@ -3244,7 +3247,7 @@ impl PreparedExecution<'_> {
                                 break 'step;
                             };
                             let align = Value::Integer(Term::constant(layout.alignment));
-                            let allocator = self.allocator_slot_at(root, operand, frame, &state.path, &state.modules, &state.memory);
+                            let allocator = self.allocator_slot_at(root, operand, frame, &state.path, &state.modules, &state.memory, false);
                             for path in valid_paths {
                                 if let Some((callee, graph)) = &callee {
                                     let mut next = state.clone();
@@ -3490,7 +3493,7 @@ impl PreparedExecution<'_> {
                             allocator_operand: operand },
                         graph, callee, selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
                         arguments: vec![bytes, alignment], resume_at: Some(point),
-                        allocator: self.allocator_slot_at(root, operand, frame, &state.path, &state.modules, &state.memory),
+                        allocator: self.allocator_slot_at(root, operand, frame, &state.path, &state.modules, &state.memory, false),
                     };
                     for path in valid_paths {
                         let mut next = state.clone();
@@ -3776,7 +3779,7 @@ impl PreparedExecution<'_> {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
-                                let allocator = self.allocator_slot_at(root, operand, frame, &state.path, &state.modules, &state.memory);
+                                let allocator = self.allocator_slot_at(root, operand, frame, &state.path, &state.modules, &state.memory, false);
                                 result.start_implicit(work, state, current_activation.as_ref(), ids, ImplicitCall {
                                     site: ObservedCallSite::Allocation { block, item, allocator_operand: operand },
                                     graph: callee_graph, callee, selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
@@ -4307,7 +4310,7 @@ impl PreparedExecution<'_> {
                                     if let Some(Node::Expression(operand)) = operands.iter().find(|row|
                                         row.role == Role::CallArgument(0)).map(|row| row.child)
                                     {
-                                        callback_allocator = self.allocator_slot_at(root, operand, frame, &state.path, &state.modules, &state.memory);
+                                        callback_allocator = self.allocator_slot_at(root, operand, frame, &state.path, &state.modules, &state.memory, true);
                                     }
                                 }
                                 args.clear();
@@ -4919,6 +4922,9 @@ impl PreparedExecution<'_> {
                                 }),
                             }
                             break 'step;
+                        }
+                        if op.operation == Op::ReadName && frame.record_reads.contains_key(&ordinal) {
+                            Arc::make_mut(&mut frame.record_reads).remove(&ordinal);
                         }
                         if matches!(op.operation, Op::ReadName | Op::ReadMember) {
                             if let Some(result_at) = self.backed_read_request(
@@ -5909,7 +5915,7 @@ impl PreparedExecution<'_> {
     }
 
     fn allocator_slot_at(&mut self, root: &Root, operand: usize, frame: &Frame,
-        path: &PathCondition, modules: &ModuleCells, memory: &Memory<Value>,
+        path: &PathCondition, modules: &ModuleCells, memory: &Memory<Value>, forwarded: bool,
     ) -> Option<ObservedAllocatorSlot> {
         let argument = Node::Expression(operand);
         let mut source = argument;
@@ -5944,6 +5950,10 @@ impl PreparedExecution<'_> {
                 Node::Place(_) => return None,
             };
         };
+        if forwarded {
+            let (cell, version) = frame.record_reads.get(&operand)?;
+            return Some(ObservedAllocatorSlot { operand: argument, source, cell: cell.clone(), version: version.clone() });
+        }
         let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
         let cell = match operation.ty.substitute_arguments(arguments)? {
             SemanticType::CheckedReference { .. } => {
@@ -5953,15 +5963,7 @@ impl PreparedExecution<'_> {
             }
             SemanticType::Struct { .. } => {
                 let SemanticLookup::Found(storage) = self.storage(root, operand) else { return None; };
-                match storage {
-                    SemanticStorageFact::Local(slot) => frame.locals.get(&slot)?,
-                    SemanticStorageFact::Module(symbol) => modules.get(&symbol)?,
-                    SemanticStorageFact::Capture { slot } => {
-                        let CaptureSource::Cell { cell, deferred: None } = &frame.captures.get(slot)?.source else { return None; };
-                        cell
-                    }
-                    _ => return None,
-                }
+                materialized_storage_cell(&storage, frame, modules)?
             }
             _ => return None,
         };
@@ -6346,6 +6348,15 @@ impl PreparedExecution<'_> {
                 }
                 let Some(values) = self.eval_observed(root, node, &op, state, path, memory, modules, initial)
                 else { return false; };
+                if op.operation == Op::ReadName && matches!(values.as_slice(), [Value::Record(_)]) {
+                    if let SemanticLookup::Found(storage) = self.storage(root, ordinal) {
+                        if let Some((cell, version)) = materialized_storage_cell(&storage, state, modules)
+                            .and_then(|cell| memory.observe(cell).map(|row| (cell.clone(), row.version.clone())))
+                        {
+                            Arc::make_mut(&mut state.record_reads).insert(ordinal, (cell, version));
+                        }
+                    }
+                }
                 state.values.insert(node, values);
                 true
             }
@@ -7434,6 +7445,20 @@ fn observe_runtime_indices(
         Some(before) if before == observed => observed,
         Some(_) => Unknown,
     });
+}
+
+fn materialized_storage_cell<'a>(storage: &SemanticStorageFact, frame: &'a Frame,
+    modules: &'a ModuleCells,
+) -> Option<&'a CellId> {
+    match storage {
+        SemanticStorageFact::Local(slot) => frame.locals.get(slot),
+        SemanticStorageFact::Module(symbol) => modules.get(symbol),
+        SemanticStorageFact::Capture { slot } => {
+            let CaptureSource::Cell { cell, deferred: None } = &frame.captures.get(*slot)?.source else { return None; };
+            Some(cell)
+        }
+        _ => None,
+    }
 }
 
 fn stored_value<'a>(
