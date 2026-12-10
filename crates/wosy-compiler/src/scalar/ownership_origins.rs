@@ -89,12 +89,25 @@ fn predecessor_origins(
     goal: Option<Origin>,
     loan: Loan,
 ) -> impl Iterator<Item = Option<Origin>> + '_ {
+    predecessor_for(edge, goal, loan, false)
+}
+
+fn predecessor_for(
+    edge: &Edge,
+    goal: Option<Origin>,
+    loan: Loan,
+    grants_only: bool,
+) -> impl Iterator<Item = Option<Origin>> + '_ {
     let discharged = goal.is_none() || edge.issues.iter().any(|issue|
         issue.loan == loan && Some(issue.origin) == goal);
     let assignment = goal.and_then(|origin|
         edge.assignments.iter().find(|row| row.destination == origin));
-    let inherited = if !discharged && assignment.is_none() { goal } else { None };
-    let sources = assignment.filter(|_| !discharged).into_iter().flat_map(|row| &row.sources);
+    // The issuing expression carries its new access grant. The copied
+    // source remains live as an ancestor, but is not the grant used by
+    // the newly produced reference. No second CFG is needed.
+    let overrides = grants_only && edge.issues.iter().any(|issue| Some(issue.origin) == goal);
+    let inherited = if !discharged && !overrides && assignment.is_none() { goal } else { None };
+    let sources = assignment.filter(|_| !discharged && !overrides).into_iter().flat_map(|row| &row.sources);
     discharged.then_some(None).into_iter()
         .chain(inherited.map(Some))
         .chain(sources.map(|&origin| Some(origin)))
@@ -312,6 +325,25 @@ impl<'a> Origins<'a> {
         left: (Origin, Loan),
         right: (Origin, Loan),
     ) -> bool {
+        self.reaches_jointly(point, left, right, false)
+    }
+
+    pub(super) fn reaches_with_grant(
+        &mut self,
+        point: Point,
+        live: (Origin, Loan),
+        accessed: (Origin, Loan),
+    ) -> bool {
+        self.reaches_jointly(point, live, accessed, true)
+    }
+
+    fn reaches_jointly(
+        &mut self,
+        point: Point,
+        left: (Origin, Loan),
+        right: (Origin, Loan),
+        grants_only: bool,
+    ) -> bool {
         if !self.reachable[point.0] {
             return false;
         }
@@ -341,7 +373,7 @@ impl<'a> Origins<'a> {
                     continue;
                 }
                 for a in predecessor_origins(edge, a, left.1) {
-                    for b in predecessor_origins(edge, b, right.1) {
+                    for b in predecessor_for(edge, b, right.1, grants_only) {
                         work.push((edge.from, a, b));
                     }
                 }
@@ -429,6 +461,26 @@ mod tests {
 
     fn observe(point: usize, origin: usize, loan: usize) -> Candidate {
         Candidate { point: Point(point), origin: Origin(origin), loan: Loan(loan) }
+    }
+
+    #[test]
+    fn child_reference_keeps_its_ancestor_live_without_carrying_its_grant() {
+        let graph = Graph {
+            points: 3,
+            origins: 2,
+            entry: Point(0),
+            incoming_loans: vec![Issuance { origin: Origin(0), loan: Loan(0) }],
+            edges: vec![
+                edge(0, 1, vec![Assignment { destination: Origin(1), sources: vec![Origin(0)] }],
+                    vec![Issuance { origin: Origin(1), loan: Loan(1) }]),
+                edge(1, 2, vec![], vec![]),
+            ],
+            uses: vec![(Point(2), Origin(1))],
+        };
+        let mut solver = Origins::new(&graph);
+        assert!(solver.reaches_together(Point(2), (Origin(1), Loan(0)), (Origin(1), Loan(1))));
+        assert!(solver.reaches_with_grant(Point(2), (Origin(1), Loan(0)), (Origin(1), Loan(1))));
+        assert!(!solver.reaches_with_grant(Point(2), (Origin(1), Loan(1)), (Origin(1), Loan(0))));
     }
 
     #[test]

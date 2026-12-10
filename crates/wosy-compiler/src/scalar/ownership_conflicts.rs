@@ -15,9 +15,13 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct CheckedCooccurrence {
     pub(super) operand: Origin,
     pub(super) accompanying: Vec<Loan>,
+    pub(super) grants: Vec<Loan>,
     /// A concrete through-reference witness, not a verdict about other
     /// overlapping loans (including children of this loan).
     pub(super) direct_authority: Option<Loan>,
+    /// An actual child grant can use a retained ancestor without
+    /// authorizing access through the original reference.
+    pub(super) reborrow_authority: Option<Loan>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,6 +57,36 @@ pub(super) struct Probe<'a> {
     pub(super) needs_exclusive: bool,
 }
 
+fn unique_grant_parent(
+    facts: &LocalOriginFacts,
+    solver: &mut Origins<'_>,
+    loan: Loan,
+) -> Option<Loan> {
+    let site = facts.sites.get(loan.0)?;
+    if solver.can_reissue(site.creation) { return None; }
+    let PlaceRoot::CheckedReference { value: SemanticNode::Expression(occurrence), .. } = &site.place.root else {
+        return None;
+    };
+    let origin = *facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 })?;
+    let choices = reaching_loans(solver, site.creation, origin);
+    let mut grants = choices.into_iter().filter(|&loan|
+        solver.reaches_with_grant(site.creation, (origin, loan), (origin, loan)));
+    let grant = grants.next()?;
+    grants.next().is_none().then_some(grant)
+}
+
+fn descends_from(facts: &LocalOriginFacts, solver: &mut Origins<'_>, mut child: Loan, ancestor: Loan) -> bool {
+    let mut seen = BTreeSet::new();
+    while seen.insert(child) {
+        let Some(parent) = unique_grant_parent(facts, solver, child) else { return false; };
+        if parent == ancestor {
+            return facts.sites.get(ancestor.0).is_some_and(|site| !solver.can_reissue(site.creation));
+        }
+        child = parent;
+    }
+    false
+}
+
 /// Resolve an acyclic chain of locally issued checked references into
 /// the exact typed place it designates. A different activation, opaque
 /// call result or non-singleton parent remains unresolved here.
@@ -74,13 +108,10 @@ pub(super) fn resolved_loan_place(
                 }
                 return Some(place);
             }
-            PlaceRoot::CheckedReference { value: SemanticNode::Expression(occurrence), .. }
-                if !solver.can_reissue(site.creation) => {
-                let origin = *facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 })?;
-                let parents = reaching_loans(solver, site.creation, origin);
-                let [parent] = parents.as_slice() else { return None; };
+            PlaceRoot::CheckedReference { .. } => {
+                let parent = unique_grant_parent(facts, solver, loan)?;
                 suffixes.push((site.place.steps.clone(), site.place.ty.clone()));
-                loan = *parent;
+                loan = parent;
             }
             _ => return None,
         }
@@ -163,11 +194,14 @@ pub(super) fn refine_conflicts(
             let accompanying = operand_candidates.as_deref().unwrap_or_default().iter().copied().filter(|&candidate|
                 origins.iter().any(|&source| solver.reaches_together(probe.point, (source, loan), (operand, candidate)))
             ).collect::<Vec<_>>();
-            if overlap == PlaceRelation::Unknown && !accompanying.is_empty() {
+            let grants = accompanying.iter().copied().filter(|&candidate|
+                origins.iter().any(|&source| solver.reaches_with_grant(probe.point, (source, loan), (operand, candidate)))
+            ).collect::<Vec<_>>();
+            if overlap == PlaceRelation::Unknown && !grants.is_empty() {
                 let mut resolve = |candidate| resolved.entry(candidate)
                     .or_insert_with(|| resolved_loan_place(facts, solver, candidate)).clone();
                 if let Some(active) = resolve(loan) {
-                    let relations = accompanying.iter().map(|&candidate| {
+                    let relations = grants.iter().map(|&candidate| {
                         let Some(mut place) = resolve(candidate) else { return PlaceRelation::Unknown; };
                         place.steps.extend(probe.place.steps.iter().cloned());
                         place.ty = probe.place.ty.clone();
@@ -188,13 +222,19 @@ pub(super) fn refine_conflicts(
                 PlaceRoot::CheckedReference { ty: SemanticType::CheckedReference { mutability, .. }, .. }
                     if !probe.needs_exclusive || *mutability == ScalarReferenceMutability::Mutable
             );
-            let direct_authority = (accompanying == [loan] && grants_requested_access
+            let direct_authority = (grants == [loan] && grants_requested_access
                 && facts.sites.get(loan.0).is_some_and(|site|
                     (!probe.needs_exclusive || site.mode == ScalarReferenceMutability::Mutable)
                         && !solver.can_reissue(site.creation)
                 )).then_some(loan);
+            let reborrow_authority = match grants.as_slice() {
+                [grant] if *grant != loan && grants_requested_access
+                    && (!probe.needs_exclusive || loan_mutability(facts, *grant) == Some(ScalarReferenceMutability::Mutable))
+                    && descends_from(facts, solver, *grant, loan) => Some(*grant),
+                _ => None,
+            };
             return Some(ObservedConflict { loan, carrier: origins[0], overlap,
-                checked: Some(CheckedCooccurrence { operand, accompanying, direct_authority }) });
+                checked: Some(CheckedCooccurrence { operand, accompanying, grants, direct_authority, reborrow_authority }) });
         }
         origins.into_iter().find(|&origin|
             solver.resolve(Candidate { point: probe.point, origin, loan }) == OriginVerdict::ReachesPoint
