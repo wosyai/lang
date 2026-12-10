@@ -126,12 +126,12 @@ pub use crate::graph::AcceptedDraftBatch;
 /// cumulative selection (old bindings plus newly reached invocations).
 pub enum DraftProgress {
     Final(PreparedRevision),
-    Next { draft: ComptimeDraft, reached: SelectedComptime },
+    Next { draft: std::sync::Arc<ComptimeDraft>, reached: SelectedComptime },
 }
 
 enum PreparationStage {
     Ready(PreparedRevision),
-    Draft(ComptimeDraft),
+    Draft(std::sync::Arc<ComptimeDraft>),
 }
 
 impl PreparationStage {
@@ -154,14 +154,16 @@ pub trait CompilerProducers {
 
     /// The same compiler owns demand discovery and emits the reached
     /// evaluator fragments from its typed draft. No separate analyzer.
-    fn select_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft, scope: DraftReadScope)
+    fn select_draft_comptime(&mut self, store: std::sync::Arc<GraphStore>, draft: std::sync::Arc<ComptimeDraft>,
+        scope: DraftReadScope)
         -> impl std::future::Future<Output = Result<SelectedComptime, Error>>;
 
     fn validate_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft,
         requested: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
 
     fn finish_draft(
-        &mut self, store: &GraphStore, draft: ComptimeDraft, accepted: AcceptedDraftBatch, grant: LeaseGrant,
+        &mut self, store: std::sync::Arc<GraphStore>, draft: std::sync::Arc<ComptimeDraft>,
+        accepted: AcceptedDraftBatch, grant: LeaseGrant, scope: DraftReadScope,
     ) -> impl std::future::Future<Output = Result<DraftProgress, Error>>;
 
     fn admit_watches<'a>(
@@ -335,9 +337,11 @@ impl<P: CompilerProducers> Session<P> {
                         Ok(Response::PreparationRejected { source_snapshot: source_snapshot.wire(), lease: source_lease, diagnostics })
                     }
                     Ok(PreparationResponse::ComptimePending { draft, planning, occurrence_context, .. }) => {
-                        let draft = ComptimeDraft { snapshot: draft, planning, occurrence_context };
+                        let draft = std::sync::Arc::new(ComptimeDraft { snapshot: draft, planning, occurrence_context });
                         let scope = DraftReadScope { principal: self.principal, now };
-                        let selected = self.producers.select_draft_comptime(&self.store, &draft, scope).await?;
+                        let selected = self.producers.select_draft_comptime(
+                            self.store.clone(), draft.clone(), scope,
+                        ).await?;
                         self.start_watches(PreparationStage::Draft(draft), selected, base, now, prepared_lease, projection).await
                     }
                     Ok(PreparationResponse::Prepared(prepared)) => {
@@ -426,7 +430,10 @@ impl<P: CompilerProducers> Session<P> {
                         ).await?;
                         let draft_id = draft.snapshot;
                         let occurrence = draft.occurrence_context;
-                        let prepared = match self.producers.finish_draft(&self.store, draft, batch, scope.prepared).await? {
+                        let read_scope = DraftReadScope { principal: self.principal, now: scope.now_unix_millis };
+                        let prepared = match self.producers.finish_draft(
+                            self.store.clone(), draft, batch, scope.prepared, read_scope,
+                        ).await? {
                             DraftProgress::Final(prepared) => prepared,
                             DraftProgress::Next { draft, reached } => {
                                 let mut next = BTreeSet::new();

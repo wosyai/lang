@@ -37,12 +37,13 @@ pub trait Engines {
     fn lowered_compiler_rules(&self) -> [u8; 32];
     fn comptime(&mut self, store: &GraphStore, command: &CommandPlan, prepared: &PreparedRevision)
         -> Result<SelectedComptime, Error>;
-    fn draft_comptime(&mut self, store: &GraphStore, command: &CommandPlan, draft: &ComptimeDraft, scope: DraftReadScope)
+    fn draft_comptime(&mut self, store: Arc<GraphStore>, command: Arc<CommandPlan>,
+        draft: Arc<ComptimeDraft>, scope: DraftReadScope)
         -> impl std::future::Future<Output = Result<SelectedComptime, Error>>;
     fn validate_draft_comptime(&mut self, store: &GraphStore, command: &CommandPlan,
         draft: &ComptimeDraft, invocation: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
-    fn finish_draft(&mut self, store: &GraphStore, command: &CommandPlan,
-        draft: ComptimeDraft, accepted: AcceptedDraftBatch, grant: LeaseGrant)
+    fn finish_draft(&mut self, store: Arc<GraphStore>, command: Arc<CommandPlan>,
+        draft: Arc<ComptimeDraft>, accepted: AcceptedDraftBatch, grant: LeaseGrant, scope: DraftReadScope)
         -> impl std::future::Future<Output = Result<DraftProgress, Error>>;
     fn validate_comptime(&mut self, store: &GraphStore, command: &CommandPlan,
         prepared: &PreparedRevision, invocation: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error>;
@@ -64,7 +65,7 @@ pub trait Engines {
 
 pub struct ProjectSession<E> {
     workspace: PathBuf,
-    plan: Option<CommandPlan>,
+    plan: Option<Arc<CommandPlan>>,
     cas: Arc<CasStore>,
     engines: E,
     language: LanguageAuthority,
@@ -88,7 +89,7 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
     fn configuration(&mut self, request: &PreparationRequest) -> Result<ResolvedConfiguration, Error> {
         let plan = CommandPlan::load(&self.workspace, request)?;
         let configuration = plan.configuration()?;
-        self.plan = Some(plan);
+        self.plan = Some(Arc::new(plan));
         Ok(configuration)
     }
 
@@ -102,10 +103,10 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
     }
 
     async fn select_draft_comptime(
-        &mut self, store: &GraphStore, draft: &ComptimeDraft, scope: DraftReadScope,
+        &mut self, store: Arc<GraphStore>, draft: Arc<ComptimeDraft>, scope: DraftReadScope,
     ) -> Result<SelectedComptime, Error> {
         let plan = self.plan.as_ref().ok_or(Error::Invalid("no authenticated compiler project plan"))?;
-        self.engines.draft_comptime(store, plan, draft, scope).await
+        self.engines.draft_comptime(store, plan.clone(), draft, scope).await
     }
 
     fn validate_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft,
@@ -115,10 +116,11 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
     }
 
     async fn finish_draft(
-        &mut self, store: &GraphStore, draft: ComptimeDraft, accepted: AcceptedDraftBatch, grant: LeaseGrant,
+        &mut self, store: Arc<GraphStore>, draft: Arc<ComptimeDraft>, accepted: AcceptedDraftBatch,
+        grant: LeaseGrant, scope: DraftReadScope,
     ) -> Result<DraftProgress, Error> {
         let plan = self.plan.as_ref().ok_or(Error::Invalid("no authenticated compiler project plan"))?;
-        self.engines.finish_draft(store, plan, draft, accepted, grant).await
+        self.engines.finish_draft(store, plan.clone(), draft, accepted, grant, scope).await
     }
 
     fn admit_watches<'a>(
