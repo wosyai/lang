@@ -51,11 +51,12 @@ impl PreparedProofInstance {
 
 type Key = (usize, SemanticInstanceId);
 type Materialization = Result<Arc<PreparedProofInstance>, PreparedProofInstantiationError>;
+type ProofInstanceSlot = Arc<OnceLock<Materialization>>;
 
 pub(in crate::scalar) struct ProofInstantiations {
     declarations: ScalarDeclarationEnvironment,
     overloads: ScalarOverloadEnvironment,
-    entries: Mutex<HashMap<Key, Materialization>>,
+    entries: Mutex<HashMap<Key, ProofInstanceSlot>>,
     namespace: OnceLock<typing::ProofNamespace>,
     attachments: OnceLock<BTreeMap<SemanticModuleId, BTreeMap<String, Arc<[usize]>>>>,
 }
@@ -84,7 +85,7 @@ impl ProofInstantiations {
 
     pub(in crate::scalar) fn get(&self, ordinal: usize, instance: &SemanticInstanceId) -> Option<Arc<PreparedProofInstance>> {
         self.entries.lock().expect("proof instance registry").get(&(ordinal, instance.clone()))
-            .and_then(|entry| entry.as_ref().ok().cloned())
+            .and_then(|entry| entry.get()?.as_ref().ok().cloned())
     }
 
     pub(in crate::scalar) fn materialize(
@@ -101,7 +102,9 @@ impl ProofInstantiations {
         }
         if selector.incompatible_instances.contains(instance) { return Err(Error::IncompatibleHeader); }
         let key = (ordinal, instance.clone());
-        if let Some(loaded) = self.entries.lock().expect("proof instance registry").get(&key).cloned() {
+        if let Some(loaded) = self.entries.lock().expect("proof instance registry").get(&key)
+            .and_then(|slot| slot.get()).cloned()
+        {
             return loaded;
         }
         let project = prepared.project();
@@ -116,7 +119,11 @@ impl ProofInstantiations {
         if instance.template.instance(instance.type_arguments.clone()).as_ref() != Some(instance) {
             return Err(Error::WrongTarget);
         }
-        let result = (|| {
+        // Typecheck only one instance per exact typed key, even when
+        // separate Check contexts demand it concurrently. Distinct keys
+        // never hold the registry lock while preparing a proof body.
+        let slot = self.entries.lock().expect("proof instance registry").entry(key).or_default().clone();
+        slot.get_or_init(|| {
             let arguments = instance.type_arguments.iter().map(|ty|
                 scalar_type(symbols, project, ty, proof.target.span)
             ).collect::<Option<Vec<_>>>().ok_or(Error::Unavailable)?;
@@ -134,19 +141,7 @@ impl ProofInstantiations {
             let regions = reference::resolve_instantiated_proof_regions(&project.modules, proof, seeds)
                 .map_err(Error::Diagnostics)?;
             Ok(Arc::new(PreparedProofInstance { module: (&proof.source).into(), proof: proof.name.clone(), source: proof.source.clone(), binding, regions }))
-        })();
-        // Build without the registry lock. Concurrent preparation of the same
-        // immutable key resolves to the first published owned instance.
-        use std::collections::hash_map::Entry;
-        match self.entries.lock().expect("proof instance registry").entry(key) {
-            Entry::Vacant(slot) => slot.insert(result).clone(),
-            Entry::Occupied(mut slot) => {
-                if slot.get() != &result {
-                    let _ = slot.insert(Err(Error::Unavailable));
-                }
-                slot.get().clone()
-            }
-        }
+        }).clone()
     }
 }
 

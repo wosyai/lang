@@ -423,7 +423,15 @@ proof {name} for identity(input) -> (out) ensures (out == input) {{}}
         0, &[SemanticType::Primitive(crate::SemanticPrimitive::U8)])
     else { panic!("the proof should resolve through exact generic typing"); };
     assert_eq!(candidates.len(), 1);
-    let materialized = before.materialize_proof_instance(0, &candidates.pop().unwrap()).unwrap();
+    let instance = candidates.pop().unwrap();
+    let materialized = std::thread::scope(|scope| {
+        let first = scope.spawn(|| before.materialize_proof_instance(0, &instance).unwrap());
+        let second = scope.spawn(|| before.materialize_proof_instance(0, &instance).unwrap());
+        let first = first.join().unwrap();
+        let second = second.join().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        first
+    });
     let region = materialized.address(materialized.binding().plan.as_ref().unwrap().conclusion).unwrap();
     let flow = crate::SemanticQuery::Flow(region);
     let mut reads = before.semantic_queries();
