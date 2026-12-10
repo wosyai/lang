@@ -5668,7 +5668,7 @@ impl PreparedExecution<'_> {
                 let index = ArrayIndex::observed(path, one(&frame.values, operand)?)?;
                 read = project_array_values(read, &index, memory, ids, &mut Some(self))?;
             }
-            Some(read)
+            Some(read.with_region_visibility(memory))
         })())
     }
 
@@ -5721,6 +5721,7 @@ impl PreparedExecution<'_> {
         initial_arrays: &InitialArrays, ids: &mut EvaluationIds,
     ) -> Option<PlaceRead> {
         read_place(place, path, memory, initial_arrays, ids, &mut Some(self))
+            .map(|read| read.with_region_visibility(memory))
     }
 
     fn generation_inputs(&mut self, root: &Root, ordinal: usize, frame: &Frame, path: &PathCondition) -> Option<GenerationInputs> {
@@ -6782,7 +6783,10 @@ impl PreparedExecution<'_> {
                         value => value,
                     };
                     match receiver {
-                        Value::Record(record) => Some(vec![record.field(&owner, &name)?.clone()]),
+                        Value::Record(record) => {
+                            let field = record.field(&owner, &name)?;
+                            observed_region_available(field, memory).then(|| vec![field.clone()])
+                        }
                         Value::Text(text) if self.is_utf8_literal_layout(&owner) => match name.as_str() {
                             "length" if op.ty == SemanticType::Primitive(SemanticPrimitive::U64) =>
                                 Some(vec![Value::Integer(Term::constant(u64::try_from(text.len()).ok()?))]),
@@ -7352,7 +7356,7 @@ fn backed_place_geometry(
 /// No initial cell/input is minted, and no place producer is rerun.
 fn observed_aggregate_ancestor(place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>, initial: &InitialArrays) -> Option<Value> {
     if let Some(value) = observe_place(place, memory) { return Some(value.clone()); }
-    match place {
+    let value = match place {
         SymbolicPlace::Index { source, index } => {
             match observed_aggregate_ancestor(source, path, memory, initial)? {
                 Value::Array(array) => {
@@ -7394,7 +7398,8 @@ fn observed_aggregate_ancestor(place: &SymbolicPlace, path: &PathCondition, memo
             (projected_storage_generation(&view) == Some(generation)).then_some(view)
         }
         _ => None,
-    }
+    }?;
+    observed_region_available(&value, memory).then_some(value)
 }
 
 fn update_place(
@@ -8048,6 +8053,25 @@ struct PlaceRead {
     outside: Vec<PathCondition>,
 }
 
+impl PlaceRead {
+    fn with_region_visibility(mut self, memory: &Memory<Value>) -> Self {
+        if self.values.iter().all(|(_, value, _)| observed_region_available(value, memory)) {
+            return self;
+        }
+        let values = std::mem::take(&mut self.values);
+        self.values.reserve(values.len());
+        for (path, value, initial) in values {
+            if observed_region_available(&value, memory) {
+                self.values.push((path, value, initial));
+            } else {
+                self.outside.push(path);
+            }
+        }
+        self
+    }
+}
+
+
 fn read_place(
     place: &SymbolicPlace, path: &PathCondition, memory: &Memory<Value>,
     initial_arrays: &InitialArrays, ids: &mut EvaluationIds,
@@ -8246,6 +8270,38 @@ mod tests {
         assert!(path.same_observed_value(&Value::Array(original.clone()), &Value::Array(original.clone())));
         assert!(!path.same_observed_value(&Value::Array(original.clone()),
             &Value::Array(original.written(Term::constant(0), Value::Integer(Term::constant(10))))));
+    }
+
+    #[test]
+    fn a_retired_region_field_cannot_reenter_the_known_parent_projection() {
+        let path = PathCondition::default();
+        let mut ids = EvaluationIds::default();
+        let mut memory = Memory::default();
+        let source = SourceIdentity::new("project".into(), "fixture".into(), "region-field-memory.w".into(), "r1".into());
+        let owner = SemanticNominalId { module: (&source).into(), name: "Packet".into(),
+            kind: super::super::super::SemanticNominalKind::Struct };
+        let allocator = memory.reserve(&mut ids);
+        let raw = memory.reserve(&mut ids);
+        let record = memory.reserve(&mut ids);
+        assert!(memory.write(&mut ids, &allocator, Value::Unit));
+        let origin = super::super::state::RegionOrigin {
+            cell: allocator.clone(), version: memory.observe(&allocator).unwrap().version.clone(),
+        };
+        let region = memory.observe_region_member(&mut ids, Some(origin), false).unwrap();
+        let byte = SemanticType::Primitive(SemanticPrimitive::U8);
+        let field = Value::ReboundArray(Arc::new(ReboundArray {
+            generation: ids.array_instance(), region: Some(region.clone()), extent: Term::constant(2).into(),
+            element: byte, layout: super::super::super::ScalarLayout { size: 1, alignment: 1 },
+            allocation: raw, address: super::super::RawByteAddress::zero(), release: None,
+        }));
+        let value = Value::Record(SymbolicRecord::ordinary(owner.clone(), BTreeMap::from([("bytes".to_owned(), field)])));
+        assert!(memory.write(&mut ids, &record, value));
+        let place = SymbolicPlace::Field { source: Box::new(SymbolicPlace::Cell(record)), owner, name: "bytes".into() };
+        assert!(observed_aggregate_ancestor(&place, &path, &memory, &InitialArrays::default()).is_some());
+        assert!(memory.begin_region_close(&region));
+        assert!(observed_aggregate_ancestor(&place, &path, &memory, &InitialArrays::default()).is_none());
+        assert!(memory.finish_region_close(&region));
+        assert!(!observed_pointer_operand(&Value::Place(place), &memory));
     }
 
     #[test]
