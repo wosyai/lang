@@ -126,10 +126,9 @@ impl<'read, 'graph> MetadataSession<'read, 'graph> {
                     .ok_or(Error::Invalid("source witness file is outside selected snapshot"))?;
                 let identity = file.executable_provenance(source.project.clone(), source.package.clone());
                 let executable = file.canonical_cst(identity.clone(), false)?;
-                let mut original = file.canonical_cst(identity, true)?;
+                let original = file.canonical_cst(identity, true)?;
                 let text = original.root.text().to_string();
                 let raw = blake3::hash(text.as_bytes());
-                original.source.revision = raw.to_hex().to_string();
                 open.insert(SourceFile { executable, original, text, raw })
             }
         };
@@ -181,6 +180,7 @@ mod tests {
         let mut metadata = MetadataSession::bind(&selected, &authority, &allowed).unwrap();
         let source = metadata.resolve_unique(package, &executable, SyntaxKind::Identifier, ByteSpan::new(start, start + 5)).unwrap();
         assert_eq!(source.span, ByteSpan::new(original, original + 5));
+        assert_eq!(source.source, executable);
         assert_eq!(source.file_hash, Identity(*blake3::hash(text.as_bytes()).as_bytes()));
         assert_eq!(source.source_line, "u8 count = 7;");
         assert_eq!(source.language_version, "fixture-language");
