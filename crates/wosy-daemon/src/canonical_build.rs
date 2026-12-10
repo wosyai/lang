@@ -9,7 +9,7 @@ use crate::{
     session::ProjectionResult,
 };
 use std::{collections::BTreeMap, io};
-use wosy_compiler::{analyze_scalar_build, emit_scalar_build_cli_artifact_llvm, ResolvedStdlibPolicies};
+use wosy_compiler::{analyze_scalar_build, emit_scalar_build_cli_artifact_llvm, ResolvedStdlibPolicies, StdlibPolicySource};
 use wosy_protocol::{Artifact, Identity, Outcome, Projection};
 use wosy_syntax::SourceIdentity;
 
@@ -30,12 +30,71 @@ pub struct Variant<'a> {
     pub builder: [u8; 32],
     pub builder_arguments: Vec<String>,
     pub root_exports: Option<(&'a SourceIdentity, &'a BTreeMap<String, String>)>,
-    pub stdlib: ResolvedStdlibPolicies<'a>,
+    pub stdlib: PolicySources,
     pub patches: Vec<NodeId>,
     pub comptime_values: NodeId,
     pub build_inputs: NodeId,
     pub parameters: BTreeMap<String, String>,
     pub maximum_ir_bytes: u64,
+}
+
+/// Provenance of std policy modules from the same accepted source tree as
+/// Build. Neither embedded text nor a second parser is used for these files.
+pub struct PolicySources {
+    source_tree: NodeId,
+    dependencies: NodeId,
+    checked_access: Option<(NodeId, StdlibPolicySource)>,
+    integer_modes: Option<(NodeId, StdlibPolicySource)>,
+}
+
+impl PolicySources {
+    pub fn resolve(
+        selected: &crate::graph::GraphRead<'_>, packages: &wosy_project::NamespacePackages<'_>,
+        root_project: &str, package_sources: &BTreeMap<(String, String), Identity>,
+    ) -> Result<Self, Error> {
+        let snapshot = selected.selected_snapshot()?;
+        let component = |kind| snapshot.roots.get(&kind).copied()
+            .ok_or(Error::Invalid("std policy source lacks workspace provenance"));
+        let pick = |path: &str| -> Result<_, Error> {
+            let path = wosy_project::PackageRelativePath::source_file(path.into())
+                .map_err(io::Error::other)?;
+            let Some(route) = packages.resolve("std", &path) else { return Ok(None); };
+            let project = route.dependency.map_or(root_project, |dependency| &dependency.identity.project);
+            let key = (project.to_owned(), route.package.to_owned());
+            let package = *package_sources.get(&key)
+                .ok_or(Error::Invalid("resolved std package is not registered in the source catalog"))?;
+            let source_path = route.path.as_path().to_str()
+                .ok_or(Error::Invalid("std policy path is not portable UTF-8"))?.replace('\\', "/");
+            let Some(file) = selected.selected_file(package, &source_path)? else { return Ok(None); };
+            let provenance = file.executable_provenance(key.0, key.1);
+            Ok(Some((file.executable_file(), StdlibPolicySource::from_canonical(file.canonical_cst(provenance, false)?))))
+        };
+        Ok(Self {
+            source_tree: component(RootKind::ExecutableSource)?,
+            dependencies: component(RootKind::Dependencies)?,
+            checked_access: pick("checked_access.w")?,
+            integer_modes: pick("integer_modes.w")?,
+        })
+    }
+
+    fn compiler(&self) -> ResolvedStdlibPolicies<'_> {
+        ResolvedStdlibPolicies {
+            checked_access: self.checked_access.as_ref().map(|(_, policy)| policy),
+            integer_modes: self.integer_modes.as_ref().map(|(_, policy)| policy),
+        }
+    }
+
+    fn clear_usage(&self) {
+        for (_, policy) in [&self.checked_access, &self.integer_modes].into_iter().flatten() {
+            policy.used.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn used(&self) -> Vec<NodeId> {
+        [&self.checked_access, &self.integer_modes].into_iter().flatten()
+            .filter(|(_, policy)| policy.used.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|(node, _)| *node).collect()
+    }
 }
 
 pub struct BuildAttempt<'a> {
@@ -87,20 +146,28 @@ pub async fn complete(
             if typed.project().modules.iter().any(|module| module.target_layout != variant.target_layout) {
                 return Err(Error::Invalid("artifact must use the Prepare of its own target layout"));
             }
+            if variant.stdlib.source_tree != component(RootKind::ExecutableSource)?
+                || variant.stdlib.dependencies != component(RootKind::Dependencies)?
+            {
+                return Err(Error::Invalid("standard-library policy is from a different accepted source graph"));
+            }
+            variant.stdlib.clear_usage();
             let llvm = emit_scalar_build_cli_artifact_llvm(
-                &validation, typed.project().modules.len() == 1, variant.root_exports, variant.stdlib,
+                &validation, typed.project().modules.len() == 1, variant.root_exports, variant.stdlib.compiler(),
             ).map_err(io::Error::other)?;
+            let policies = variant.stdlib.used();
             let uploaded = cas.import_generated(variant.maximum_ir_bytes,
                 |mut output| llvm.write_text(&mut output))?;
             let partition = Partition {
                 producer: attempt.producer, total_bytes: uploaded.total_bytes(), blob: uploaded.id(),
-            }.graph_node([prepare, variant.comptime_values, variant.build_inputs])?;
+            }.graph_node([prepare, variant.comptime_values, variant.build_inputs].into_iter()
+                .chain(policies.iter().copied()))?;
             let selection = ArtifactInputs {
                 package: variant.package, artifact: variant.artifact, profile: variant.profile, target: variant.target,
                 backend: variant.backend, output: variant.output, producer: attempt.producer,
                 compiler_rules: variant.compiler_rules, builder: variant.builder,
                 builder_arguments: variant.builder_arguments, source: variant.source,
-                dependencies: variant.dependencies, patches: variant.patches,
+                dependencies: variant.dependencies, patches: variant.patches, policies,
                 partitioned_ir: partition.id()?, ir_content: uploaded.id(),
                 comptime_values: variant.comptime_values, build_inputs: variant.build_inputs, parameters: variant.parameters,
             };

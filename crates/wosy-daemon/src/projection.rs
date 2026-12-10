@@ -74,10 +74,11 @@ impl ProjectionPublication {
             let contents = crate::partition::Partition::from_graph(partition)?;
             let prepare = snapshot.roots.get(&RootKind::Preparation).copied()
                 .ok_or(Error::Invalid("artifact partition lacks the target's Prepare"))?;
-            let expected = [prepare, inputs.comptime_values, inputs.build_inputs];
+            let expected = [prepare, inputs.comptime_values, inputs.build_inputs].into_iter()
+                .chain(inputs.policies.iter().copied());
             if contents.blob != inputs.ir_content || contents.producer != version
                 || !partition.edges().iter().map(|edge| (edge.kind, edge.to)).eq(
-                    expected.into_iter().map(|node| (EdgeKind::DerivedFrom, node)))
+                    expected.map(|node| (EdgeKind::DerivedFrom, node)))
             {
                 return Err(Error::Invalid("Build recipe and partition do not share the selected compiler inputs"));
             }

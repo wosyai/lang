@@ -518,7 +518,7 @@ mod tests {
         assert!(!after_gap.typed_is_resident());
         assert_ne!(after_gap.occurrence_context, same_inputs.occurrence_context);
 
-        use crate::canonical_build::{BuildAttempt, Variant};
+        use crate::canonical_build::{BuildAttempt, PolicySources, Variant};
         use crate::graph::{CasStore, JobClaim, RootKind};
         use crate::projection::{admit_projection, restore_projection, RestoredProjection};
         use wosy_protocol::{Outcome, Projection, Response};
@@ -527,6 +527,13 @@ mod tests {
         let snapshot = store.snapshot(after_gap.snapshot).unwrap().unwrap();
         let artifact_source = snapshot.roots[&RootKind::ExecutableSource];
         let artifact_dependencies = snapshot.roots[&RootKind::Dependencies];
+        let policy_sources = {
+            let read = store.read(after_gap.snapshot).await.unwrap().unwrap();
+            let packages = wosy_project::NamespacePackages {
+                root_name: "fixture", root_source: None, dependencies: &Default::default(),
+            };
+            PolicySources::resolve(&read, &packages, "p", &Default::default()).unwrap()
+        };
         // The fixture has no comptime syntax; this is its actual empty
         // invocation set, not a substitute for any Symbolic/Proof producer.
         let (comptime, _) = crate::comptime::accept_results(
@@ -548,7 +555,7 @@ mod tests {
             target_layout: wosy_compiler::ScalarTargetLayout::NATIVE64, artifact: "main".into(), profile: "debug".into(), target: "fixture".into(),
             backend: "llvm".into(), output: "native".into(), compiler_rules: [8; 32],
             builder: [7; 32], builder_arguments: vec![], root_exports: None,
-            stdlib: wosy_compiler::ResolvedStdlibPolicies { checked_access: None, integer_modes: None },
+            stdlib: policy_sources,
             patches: vec![], comptime_values: values, build_inputs, parameters: Default::default(),
             maximum_ir_bytes: 1_048_576,
         }], vec![target]).await.unwrap();

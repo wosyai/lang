@@ -23,6 +23,7 @@ pub struct ArtifactInputs {
     pub builder_arguments: Vec<String>,
     pub source: NodeId,
     pub patches: Vec<NodeId>,
+    pub policies: Vec<NodeId>,
     pub dependencies: NodeId,
     /// Graph identity for full provenance, including compiler prerequisites.
     pub partitioned_ir: NodeId,
@@ -35,7 +36,7 @@ pub struct ArtifactInputs {
 
 impl ArtifactInputs {
     pub fn key(&self) -> Result<ArtifactKey, Error> {
-        let mut hash = blake3::Hasher::new_derive_key("Wosy artifact inputs v3");
+        let mut hash = blake3::Hasher::new_derive_key("Wosy artifact inputs v4");
         hash.update(&serde_json::to_vec(self)?);
         Ok(ArtifactKey(*hash.finalize().as_bytes()))
     }
@@ -62,7 +63,7 @@ impl ArtifactInputs {
     pub fn recipe_node(&self) -> Result<Node, Error> {
         let inputs = [
             self.source, self.dependencies, self.partitioned_ir, self.comptime_values, self.build_inputs,
-        ].into_iter().chain(self.patches.iter().copied());
+        ].into_iter().chain(self.patches.iter().copied()).chain(self.policies.iter().copied());
         let links = inputs.enumerate().map(|(slot, to)| Ok(Edge {
             kind: EdgeKind::DerivedFrom,
             slot: u32::try_from(slot).map_err(|_| Error::Invalid("artifact recipe input index exceeds format"))?,
@@ -104,7 +105,7 @@ impl Manifest {
 
     /// Signs the exact canonical input list and the digest, not its location.
     pub fn signing_message(&self) -> Result<Vec<u8>, Error> {
-        let mut bytes = b"Wosy artifact manifest v3\0".to_vec();
+        let mut bytes = b"Wosy artifact manifest v4\0".to_vec();
         bytes.extend(serde_json::to_vec(self)?);
         Ok(bytes)
     }
@@ -167,7 +168,7 @@ pub(crate) fn artifact_node(manifest: &Manifest, signer: &str, signature: &[u8])
         let derived = [
             inputs.source, inputs.dependencies, inputs.partitioned_ir, inputs.comptime_values,
             inputs.build_inputs,
-        ].into_iter().chain(inputs.patches.iter().copied());
+        ].into_iter().chain(inputs.patches.iter().copied()).chain(inputs.policies.iter().copied());
         let edges = derived.enumerate().map(|(slot, to)| {
             Ok(Edge {
                 kind: EdgeKind::DerivedFrom, to,
@@ -274,7 +275,7 @@ mod tests {
         let first = ArtifactInputs {
             package: [13; 32], artifact: "main".into(), profile: "debug".into(), target: "app".into(),
             backend: "llvm".into(), output: "native".into(), producer: [1; 32], compiler_rules: [2; 32],
-            builder: [3; 32], builder_arguments: vec![], source: node(4), patches: vec![],
+            builder: [3; 32], builder_arguments: vec![], source: node(4), patches: vec![], policies: vec![],
             dependencies: node(5), partitioned_ir: node(6), ir_content: blob(7u8),
             comptime_values: node(8), build_inputs: node(9), parameters: BTreeMap::new(),
         };
