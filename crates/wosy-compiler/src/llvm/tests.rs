@@ -558,7 +558,9 @@ u8() inspect = fn {
         };
         let ir = render_prepared_projected_case(&prepared, &plan)
             .unwrap_or_else(|error| panic!("{target:?}: {error}"));
-        assert!(ir.contains("forwarded_original_backing"), "{target:?}: {ir}");
+        assert!(!ir.contains("forwarded_original_backing"), "local bind must retain the original private slot: {target:?}: {ir}");
+        assert_eq!(ir.lines().filter(|line| line.contains("returned_original_backing") && line.contains(" = alloca ")).count(), 1,
+            "the exact call and its receiving group share one private backing slot: {target:?}: {ir}");
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
         assert!(!ir.contains("projected_transfer.live"), "must not retest an unconditional owner");
     }

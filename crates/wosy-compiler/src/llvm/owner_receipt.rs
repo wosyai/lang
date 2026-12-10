@@ -569,7 +569,6 @@ impl<'ctx> InstalledProjectedCall<'ctx> {
 
 #[cfg(test)]
 pub(super) fn move_projected_call_into_binding<'ctx>(
-    context: &'ctx Context, state: &EmitState<'ctx, '_>,
     published: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
     prepared: &crate::PreparedScalarProject, scope: &crate::SemanticExecutionAddress,
     instance: Option<&crate::SemanticInstanceId>, executed: crate::SemanticFlowPoint,
@@ -591,15 +590,13 @@ pub(super) fn move_projected_call_into_binding<'ctx>(
     if lanes.len() != receivers.installed_receiver_count() {
         return Err("partial receiving group needs per-edge ownership transport".into());
     }
-    let source = published.remove(&owner_lane).ok_or("receiving group has no original backing receipt")?;
-    let BoundOwnerResultSlot::Projected { backing, .. } = &source else {
+    let slot = published.remove(&owner_lane).ok_or("receiving group has no original backing receipt")?;
+    if !matches!(slot, BoundOwnerResultSlot::Projected { .. }) {
         return Err("receiving group has no projected backing".into());
-    };
-    let slot = BoundOwnerResultSlot::Projected {
-        owner: OwnerReceipt::allocate_guarded_slot(context, state)?,
-        backing: ProjectedBackingSlot::allocate_shape(context, state, backing.1)?,
-    };
-    source.transfer_projected_to_empty_with_presence(&slot, context, state.builder, presence)?;
+    }
+    // This exact installation transfers the compiler's sole private
+    // handle. The caller frame already owns the physical receipt slot;
+    // moving a public binder must not copy that slot or retest presence.
     Ok(InstalledProjectedCall { owner_lane, presence, slot })
 }
 
@@ -1563,7 +1560,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             }
             ProjectedCallUse::Retain(authorization) => {
                 if self.parked.is_some() { return Err("projected binding still carries a previous owner".into()); }
-                self.parked = Some(move_projected_call_into_binding(context, state, &mut self.staged,
+                self.parked = Some(move_projected_call_into_binding(&mut self.staged,
                     self.prepared, authorization.caller(), self.authorization.caller_instance(), self.executed, nodes, binding, authorization)?);
             }
             ProjectedCallUse::Relay(_) => return Err("returned owner is not a local receiver".into()),
