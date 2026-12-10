@@ -862,16 +862,32 @@ impl Checker<'_> {
             return None;
         }
         let declaration_ordinal = *declaration_ordinal;
+        // An authored citation has no expected callee result. Agreeing
+        // parameter positions can guide ordinary typing; remaining positions
+        // are inferred without borrowing a type from whichever arm came first.
+        let exact = |left: &ScalarType, right: &ScalarType|
+            super::super::scalar_type_equal_with_array_widening(left, right, false);
         let expected: Vec<_> = (0..*arity).map(|position| {
             let first = variants.first()?.get(position)?;
-            if variants.iter().all(|signature| signature.get(position) == Some(first)) {
-                Some(first.clone())
-            } else { None }
+            variants.iter().all(|signature| signature.get(position).is_some_and(|ty| exact(ty, first)))
+                .then(|| first.clone())
         }).collect();
-        let arguments = args.iter().zip(&expected).map(|(arg, ty)| {
-            self.expression_cursor(arg, invocation.span().start, scope, entry, ty.as_ref());
-            self.last_term()
-        }).collect();
+        let mut arguments = Vec::with_capacity(*arity);
+        let mut argument_types = Vec::with_capacity(*arity);
+        let diagnostics_before = self.diagnostics.len();
+        for (arg, expected) in args.iter().zip(&expected) {
+            argument_types.push(self.expression_cursor(arg, invocation.span().start, scope, entry, expected.as_ref()));
+            arguments.push(self.last_term());
+        }
+        // One whole ABI must match, not independent positions from different
+        // signatures. Preserve the declaration's family when no instance is
+        // known; the runtime must still obtain an exact verified activation.
+        if self.diagnostics.len() == diagnostics_before && !variants.is_empty()
+            && !variants.iter().any(|inputs| inputs.iter().zip(&argument_types).all(|(input, actual)| exact(input, actual)))
+        {
+            self.reject(invocation.span(), "core.use arguments do not match any prepared proof signature");
+            return None;
+        }
         let ordinal = self.uses.len();
         self.uses.push(PreparedProofUse {
             span: invocation.span(), declaration_source: source, proof_name, declaration_ordinal, arguments,

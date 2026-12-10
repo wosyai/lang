@@ -527,6 +527,24 @@ proof retained for identity(input) -> (out) ensures (out == input) {}
     }
 
     #[test]
+    fn a_citation_cannot_mix_parameter_positions_from_different_proof_signatures() {
+        let text = r#"%%start
+cross = overload {
+    bool(u8, u16) => fn(a, b) { a == 0 && b == 0 };
+    bool(u16, u8) => fn(a, b) { a == 0 && b == 0 };
+};
+bool(u8, u8) local = fn(a, b) { a == b };
+proof pair for cross(a, b) -> (out) ensures (out || !out) {}
+proof mixed for local(a, b) -> (out) ensures (out || !out) {
+    core.use(pair(a, b));
+}
+%%end"#;
+        let Err(error) = prepare_text(text) else { panic!("mixed positions acquired a proof signature"); };
+        assert!(error.diagnostics.iter().any(|diagnostic|
+            diagnostic.message == "core.use arguments do not match any prepared proof signature"));
+    }
+
+    #[test]
     fn incompatible_family_arm_cannot_borrow_a_different_plan() {
         let prepared = prepare_text(r#"%%start
 pick = overload {
