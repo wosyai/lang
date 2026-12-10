@@ -1,0 +1,148 @@
+//! Observe actual target sources through the existing project resolver. The
+//! client reads only CST namespace headers and never forms compiler AST.
+use crate::{
+    cst_store::{CstStore, NamespaceHeader},
+    workspace_observer::{file_context, Inputs, ObservationError, ObservedSource, SelectedFile},
+};
+use std::{borrow::Cow, collections::BTreeMap, fs, io::{self, Read}, path::Path};
+use wosy_project::{
+    load_reachable_source_graph_from, ByteSpan, ContentRevision, NamespaceEdgeInput, NamespacePackages,
+    PackageRelativePath, ProjectConfiguration, ProjectContext, SourceGraphReadError, SourceIdentity as ProjectSource,
+    SourceNodeInput, SourceSpan,
+    incremental_state::ClientState,
+};
+use wosy_protocol::{Identity, Projection};
+use wosy_syntax::SourceIdentity;
+
+pub struct SelectedProject {
+    pub project: ProjectContext,
+    pub configuration: ProjectConfiguration,
+    pub inputs: Inputs,
+    /// Exact canonical package-source addresses agreed with the daemon,
+    /// after selecting Git revisions and overlay/patch identities.
+    pub package_sources: BTreeMap<(String, String), Identity>,
+}
+
+pub(crate) fn observe_target(
+    cst: &CstStore, state: &mut ClientState, worktree: &str, plan: SelectedProject, projection: Projection,
+) -> Result<(Inputs, Vec<ObservedSource>), ObservationError> {
+    let project = &plan.project;
+    let root_name = project.root.to_str().ok_or_else(|| io::Error::new(
+        io::ErrorKind::InvalidInput, "selected project root is not UTF-8"))?;
+    let entry_path = PackageRelativePath::source_file(project.source_root.clone()).map_err(io::Error::other)?;
+    let entry = ProjectSource::new(root_name.to_owned(), project.package.clone(), entry_path.clone());
+    let packages = NamespacePackages {
+        root_name: &project.package, root_source: plan.configuration.module_source_root.as_ref(),
+        dependencies: &plan.configuration.resolved_packages,
+    };
+    let mut observations = Vec::new();
+    let mut attempted = BTreeMap::<(Identity, String), (Identity, Identity)>::new();
+    let selected = (|| {
+        let mut read = |project_name: &str, package: &str, path: &PackageRelativePath| {
+            let key = (project_name.to_owned(), package.to_owned());
+            let Some(&address) = plan.package_sources.get(&key) else { return Ok(None); };
+            let Some((text, categories)) = read_source(&plan, root_name, project_name, package, path)?
+                else { return Ok(None); };
+            let portable = path.as_path().to_str().ok_or_else(|| io::Error::new(
+                io::ErrorKind::InvalidInput, "selected relative source path is not UTF-8"))?.replace('\\', "/");
+            let mut file = SelectedFile {
+                package: address, project_name: project_name.to_owned(), package_name: package.to_owned(),
+                path: portable, text, comment_categories: categories,
+            };
+            let (raw, syntax) = file_context(&plan.inputs, &file);
+            attempted.insert((address, file.path.clone()), (raw, syntax));
+            let revision = blake3::Hash::from_bytes(raw.0).to_hex().to_string();
+            let mut parsed = None;
+            let headers = if let Some(saved) = cst.namespace_headers(raw, syntax)? {
+                saved
+            } else {
+                let source = SourceIdentity::new(project_name.to_owned(), package.to_owned(),
+                    file.path.clone(), revision.clone());
+                let parse = wosy_syntax::parse(source.clone(), std::mem::take(&mut file.text), &file.comment_categories);
+                if !parse.errors.is_empty() {
+                    return Err(ObservationError::Parse { source, diagnostics: parse.errors });
+                }
+                let headers: Vec<_> = parse.canonical_cst().namespace_heads().map(|head| NamespaceHeader {
+                    package: head.package.text().to_owned(), binding: head.binding.text().to_owned(),
+                    path: head.path.text().to_owned(), span: head.span,
+                }).collect();
+                cst.remember_namespace_headers(raw, syntax, &headers)?;
+                parsed = Some(parse.canonical_cst().clone());
+                headers
+            };
+            let source = ProjectSource::new(project_name.to_owned(), package.to_owned(), path.clone());
+            let namespace_edges = if projection == Projection::Parse { Vec::new() } else {
+                headers.into_iter().map(|head| {
+                    let path = serde_json::from_str::<String>(&head.path).map_err(io::Error::other)?;
+                    let path = PackageRelativePath::source_file(path.into()).map_err(io::Error::other)?;
+                    Ok::<_, ObservationError>(NamespaceEdgeInput {
+                        origin: head.package, binding: head.binding, path,
+                        span: SourceSpan { source: source.clone(), range: ByteSpan::new(head.span.start, head.span.end) },
+                    })
+                }).collect::<Result<_, _>>()?
+            };
+            observations.push(ObservedSource { file, parsed, stamp: Some((raw, syntax)) });
+            Ok::<_, ObservationError>(Some(Cow::Owned(SourceNodeInput {
+                source, content_revision: ContentRevision(revision), namespace_edges,
+            })))
+        };
+        match load_reachable_source_graph_from(&packages, entry, &mut read) {
+            Ok(_) | Err(SourceGraphReadError::Graph(_)) => Ok(()),
+            Err(SourceGraphReadError::Provider(error)) => Err(error),
+        }
+    })();
+    if matches!(&selected, Err(ObservationError::Parse { .. })) {
+        // A broken file aborts reachability before a complete lowered CST
+        // exists, but still advances the occurrence history.
+        let mut hash = blake3::Hasher::new_derive_key("Wosy rejected source discovery v1");
+        for identity in [plan.inputs.project_config, plan.inputs.dependencies, plan.inputs.profile] {
+            hash.update(&identity.0);
+        }
+        for ((package, path), (raw, syntax)) in attempted {
+            hash.update(&package.0);
+            hash.update(&(path.len() as u64).to_be_bytes());
+            hash.update(path.as_bytes());
+            hash.update(&raw.0);
+            hash.update(&syntax.0);
+        }
+        state.begin_cst_observation(worktree, *hash.finalize().as_bytes())?;
+    }
+    selected?;
+    Ok((plan.inputs, observations))
+}
+
+fn read_source(
+    plan: &SelectedProject, root_name: &str, project: &str, package: &str, relative: &PackageRelativePath,
+) -> io::Result<Option<(String, Vec<String>)>> {
+    let (base, categories) = if project == root_name && package == plan.project.package {
+        (&plan.project.root, &plan.project.comment_categories)
+    } else {
+        let Some(dependency) = plan.configuration.resolved_packages.get(package)
+            .filter(|resolved| resolved.identity.project == project) else { return Ok(None); };
+        if let Some((_, checkout)) = plan.configuration.git_package(package).map_err(io::Error::other)? {
+            let Some(mut verified) = checkout.source(relative.as_path()).map_err(io::Error::other)?
+                else { return Ok(None); };
+            let mut text = String::new();
+            verified.read_to_string(&mut text)?;
+            return Ok(Some((text, dependency.comment_categories.clone())));
+        }
+        (&dependency.project_root, &dependency.comment_categories)
+    };
+    let path = under(base, relative.as_path())?;
+    let Some(path) = path else { return Ok(None); };
+    Ok(Some((fs::read_to_string(path)?, categories.clone())))
+}
+
+fn under(root: &Path, relative: &Path) -> io::Result<Option<std::path::PathBuf>> {
+    let root = root.canonicalize()?;
+    let path = match root.join(relative).canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !path.starts_with(&root) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "selected source escaped its declared package"));
+    }
+    if !path.is_file() { return Ok(None); }
+    Ok(Some(path))
+}

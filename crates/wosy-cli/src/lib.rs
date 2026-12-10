@@ -25,3 +25,6 @@ pub mod incremental_project;
 
 #[cfg(unix)]
 pub mod artifact_materialization;
+
+#[cfg(unix)]
+pub mod project_sources;

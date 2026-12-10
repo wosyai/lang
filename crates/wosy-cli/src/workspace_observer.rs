@@ -32,6 +32,7 @@ pub(crate) struct ObservedSource {
     /// A freshly parsed root used during namespace discovery. No second
     /// parser invocation is needed to build its CST delta afterward.
     pub parsed: Option<wosy_syntax::CanonicalCstRoot>,
+    pub stamp: Option<(Identity, Identity)>,
 }
 
 #[derive(Debug)]
@@ -79,7 +80,7 @@ pub fn observe_base_sources(
     files: impl IntoIterator<Item = SelectedFile>,
 ) -> Result<Observation, ObservationError> {
     observe_canonical_sources(state, cst_store, worktree, inputs, projection,
-        files.into_iter().map(|file| ObservedSource { file, parsed: None }))
+        files.into_iter().map(|file| ObservedSource { file, parsed: None, stamp: None }))
 }
 
 pub(crate) fn observe_canonical_sources(
@@ -92,7 +93,7 @@ pub(crate) fn observe_canonical_sources(
 ) -> Result<Observation, ObservationError> {
     let mut selected = BTreeMap::new();
     for observed in files {
-        let (raw, context) = file_context(&inputs, &observed.file);
+        let (raw, context) = observed.stamp.unwrap_or_else(|| file_context(&inputs, &observed.file));
         let key = (observed.file.package, observed.file.path.clone());
         if selected.insert(key, (observed, raw, context)).is_some() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "resolver supplied one file twice").into());
@@ -108,7 +109,7 @@ pub(crate) fn observe_canonical_sources(
     let mut source = SourcePlan::new(base.map(Identity), catalog, limit)?;
     let mut parsed = 0;
     let mut reused = 0;
-    for (ObservedSource { file, parsed: prepared }, raw, context) in selected.into_values() {
+    for (ObservedSource { file, parsed: prepared, .. }, raw, context) in selected.into_values() {
         let parsed_earlier = prepared.is_some();
         parsed += usize::from(parsed_earlier);
         if source.accept_if_unchanged(file.package, &file.path, raw, context)? {

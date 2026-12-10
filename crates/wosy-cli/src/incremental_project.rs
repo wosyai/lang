@@ -5,7 +5,8 @@ use crate::{
     cst_store::CstStore,
     daemon_client::DaemonClient,
     incremental_session::{self, Attempt, Published},
-    workspace_observer::{observe_base_sources, Inputs, ObservationError, SelectedFile},
+    project_sources::SelectedProject,
+    workspace_observer::{observe_canonical_sources, Inputs, ObservationError, ObservedSource, SelectedFile},
 };
 use std::{future::Future, io, num::NonZeroUsize, path::Path, time::Duration};
 use wosy_project::incremental_state::ClientState;
@@ -36,10 +37,46 @@ pub struct Completed {
 pub async fn run<R, F, Fut>(
     command: ProjectCommand<'_>,
     mut resolve: R,
-    mut execute_comptime: F,
+    execute_comptime: F,
 ) -> Result<Completed, ObservationError>
 where
     R: FnMut() -> Result<(Inputs, Vec<SelectedFile>), ObservationError>,
+    F: FnMut(Identity, ComptimeFragment) -> Fut,
+    Fut: Future<Output = io::Result<ComptimeResult>>,
+{
+    run_selection(command, |_, _, _, _| {
+        let (inputs, files) = resolve()?;
+        Ok((inputs, files.into_iter().map(|file| ObservedSource { file, parsed: None, stamp: None }).collect()))
+    }, execute_comptime).await
+}
+
+/// Target-aware client entry. An independent dependency check obtains its
+/// own SelectedProject, not the consuming package's artifact/profile data.
+pub async fn run_target<R, F, Fut>(
+    command: ProjectCommand<'_>, mut resolve: R, execute_comptime: F,
+) -> Result<Completed, ObservationError>
+where
+    R: FnMut() -> Result<SelectedProject, ObservationError>,
+    F: FnMut(Identity, ComptimeFragment) -> Fut,
+    Fut: Future<Output = io::Result<ComptimeResult>>,
+{
+    let project = command.project;
+    run_selection(command, |state, cst, worktree, projection| {
+        let target = resolve()?;
+        if target.project.root != project {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "resolved target belongs to a different workspace").into());
+        }
+        crate::project_sources::observe_target(cst, state, worktree, target, projection)
+    }, execute_comptime).await
+}
+
+async fn run_selection<R, F, Fut>(
+    command: ProjectCommand<'_>,
+    mut resolve: R,
+    mut execute_comptime: F,
+) -> Result<Completed, ObservationError>
+where
+    R: FnMut(&mut ClientState, &CstStore, &str, Projection) -> Result<(Inputs, Vec<ObservedSource>), ObservationError>,
     F: FnMut(Identity, ComptimeFragment) -> Fut,
     Fut: Future<Output = io::Result<ComptimeResult>>,
 {
@@ -52,8 +89,8 @@ where
         if index != 0 {
             tokio::time::sleep(command.retry_interval).await;
         }
-        let (inputs, files) = resolve()?;
-        let observation = match observe_base_sources(
+        let (inputs, files) = resolve(&mut state, &cst, command.worktree, command.projection)?;
+        let observation = match observe_canonical_sources(
             &mut state, &cst, command.worktree, inputs, command.projection, files,
         ) {
             Ok(observation) => observation,
