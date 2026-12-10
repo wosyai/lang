@@ -671,27 +671,8 @@ fn compare_query(
             })).collect::<BTreeSet<_>>();
             SemanticLookup::Found(SemanticFact::PackageCallables(functions.into_iter().collect()))
         }
-        SemanticQuery::PackageCallableBindings { project, package } => {
-            let mut bindings = BTreeMap::new();
-            for module in prepared.project().modules.iter().filter(|module|
-                module.source.project == *project && module.source.package == *package)
-            {
-                let identity: SemanticModuleId = (&module.source).into();
-                let nominal = module.items.iter().filter_map(|item|
-                    if let ScalarItem::Function(function) = item { Some(function.name.as_str()) } else { None }
-                ).collect::<BTreeSet<_>>();
-                for (name, member) in &module.members {
-                    if nominal.contains(name.as_str()) || !matches!(member, ScalarType::Callable { .. }) { continue; }
-                    let SemanticLookup::Found(ty) = prepared.semantic_module_member(&identity, name).result
-                        else { return SemanticLookup::Unavailable; };
-                    if matches!(ty, SemanticType::Callable { .. }) {
-                        let symbol = SemanticSymbolId { module: identity.clone(), kind: SemanticSymbolKind::Value, name: name.clone() };
-                        if bindings.insert(symbol, ty).is_some() { return SemanticLookup::AmbiguousModule; }
-                    }
-                }
-            }
-            SemanticLookup::Found(SemanticFact::PackageCallableBindings(bindings.into_iter().collect()))
-        }
+        SemanticQuery::PackageCallableBindings { project, package } => prepared
+            .semantic_package_callable_bindings(project, package).map(SemanticFact::PackageCallableBindings),
         SemanticQuery::ModuleMember { module, name } =>
             prepared.semantic_module_member(module, name).result.map(SemanticFact::MemberType),
         SemanticQuery::CallableTemplates(id) =>

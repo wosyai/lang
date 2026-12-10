@@ -800,3 +800,69 @@ fn package_schedule_observes_nominal_callers_before_their_stored_callable_roots(
     assert!(result.calls.iter().any(|row| matches!(&row.selector,
         SemanticInvocationTarget::Symbol(symbol) if symbol.name == "selected")));
 }
+
+#[test]
+fn raw_field_addresses_use_the_resolved_nominal_layout() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        struct Record { u8 tag; u32 value; }
+        bool() fields = fn {
+            unsafe {
+                *?u8 raw = core.alloc(core.size_of<Record>(), core.align_of<Record>(), core.global_region());
+                if (raw == null) { true } else {
+                    *?Record view = core.pointer_cast<*?Record>(raw);
+                    *?u8 tag = core.pointer_cast<*?u8>(&?(*view).tag);
+                    *?u32 value = core.pointer_cast<*?u32>(&?(*view).value);
+                    core.store<u8>(tag, 17);
+                    core.store<u32>(value, 0x11223344);
+                    u8 found_tag = core.load<u8>(tag);
+                    u32 found_value = core.load<u32>(value);
+                    core.free(raw, core.global_region());
+                    found_tag == 17 && found_value == 0x11223344
+                }
+            }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "fields".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let template = body.template_id().expect("template");
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(result) = engine.partition_symbolic_callable(template) else { panic!("typed root"); };
+    let pending = result.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>();
+    assert!(pending.is_empty(), "{pending:?}");
+    assert_eq!(result.returns.len(), 2);
+    assert!(result.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(prop)] if row.path.fact(prop) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn package_coverage_includes_private_and_inferred_callable_storage() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8(u8) _private = (fn(n) { n });
+        inferred = _private;
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("typed package roots"); };
+    let names = roots.additional_bindings.iter().map(|entry| entry.symbol.name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(names, ["_private", "inferred"].into_iter().collect());
+    for entry in &roots.additional_bindings {
+        let [context] = entry.contexts.as_slice() else { panic!("one typed startup context"); };
+        let SemanticLookup::Found(run) = &context.execution else { panic!("actual callable storage"); };
+        assert!(run.pending.is_empty());
+        assert_eq!(run.root_call.as_ref().and_then(|root| root.selector.as_ref()),
+            Some(&SemanticInvocationTarget::Symbol(entry.symbol.clone())));
+    }
+}

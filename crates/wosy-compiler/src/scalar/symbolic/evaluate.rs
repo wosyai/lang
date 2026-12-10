@@ -194,9 +194,9 @@ pub struct SymbolicClosure {
 #[derive(Clone)]
 struct SavedContractEntry {
     memory: Memory<Value>,
-    modules: HashMap<SemanticSymbolId, CellId>,
+    modules: ModuleCells,
     locals: Arc<HashMap<SemanticLocalSlot, CellId>>,
-    initialized: BTreeSet<SemanticModuleId>,
+    initialized: InitializedModules,
 }
 
 type ContractScope = (Root, usize, Option<ActivationId>);
@@ -725,9 +725,9 @@ struct Arrival {
     path: PathCondition,
     frames: Vec<Frame>,
     memory: Memory<Value>,
-    modules: HashMap<SemanticSymbolId, CellId>,
+    modules: ModuleCells,
     initial_arrays: InitialArrays,
-    initialized: BTreeSet<SemanticModuleId>,
+    initialized: InitializedModules,
     evidence: Arc<BTreeSet<RefinementEvidence>>,
     operand_receipts: Arc<BTreeSet<OperandObservationId>>,
     snapshot_verified: Option<Memory<Value>>,
@@ -1370,7 +1370,9 @@ impl PreparedExecution<'_> {
         root_frame.attach_captures(root_captures);
         let mut graphs = HashMap::from([(root.clone(), Arc::clone(&graph))]);
         let mut initialized = observations.initialized;
-        if let Root::ModuleInitialization(module) = root { initialized.insert(module.clone()); }
+        if let Root::ModuleInitialization(module) = root {
+            if !initialized.contains(module) { Arc::make_mut(&mut initialized).insert(module.clone()); }
+        }
         let immutable_entry = (purpose == EvalPurpose::SnapshotObservation).then(|| memory.clone());
         let mut work = CallScheduler::new((graph.entry(), Arrival {
             path, frames: vec![root_frame], memory, modules: observations.modules, initial_arrays: observations.initial_arrays,
@@ -1693,7 +1695,8 @@ impl PreparedExecution<'_> {
                         result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                         break 'step;
                     }
-                    if state.initialized.insert(target.clone()) {
+                    if !state.initialized.contains(&target) {
+                        Arc::make_mut(&mut state.initialized).insert(target.clone());
                         let address = Root::ModuleInitialization(target.clone());
                         let scope = match graphs.get(&address) {
                             Some(scope) => Arc::clone(scope),
@@ -2823,7 +2826,7 @@ impl PreparedExecution<'_> {
 
     fn observed_callable(
         &mut self, invocation: &SemanticInvocation, frame: &Frame,
-        modules: &HashMap<SemanticSymbolId, CellId>, memory: &Memory<Value>,
+        modules: &ModuleCells, memory: &Memory<Value>,
     ) -> Option<SelectedCallee> {
         let signature = SemanticType::Callable {
             parameters: invocation.signature.inputs.clone(),
@@ -2876,7 +2879,7 @@ impl PreparedExecution<'_> {
 
     fn transfer(
         &mut self, root: &Root, point: Point, state: &mut Frame, path: &PathCondition,
-        memory: &mut Memory<Value>, modules: &mut HashMap<SemanticSymbolId, CellId>, ids: &mut EvaluationIds,
+        memory: &mut Memory<Value>, modules: &mut ModuleCells, ids: &mut EvaluationIds,
     ) -> bool {
         match point {
             Point::Enter(_) => true,
@@ -2995,7 +2998,7 @@ impl PreparedExecution<'_> {
                     if initial.is_some_and(|value| !memory.write(ids, &cell, value)) { return false; }
                     match receiver.storage {
                         SemanticStorageFact::Local(local) => { Arc::make_mut(&mut state.locals).insert(local, cell); }
-                        SemanticStorageFact::Module(symbol) => { modules.insert(symbol, cell); }
+                        SemanticStorageFact::Module(symbol) => { Arc::make_mut(modules).insert(symbol, cell); }
                         _ => unreachable!("storage rejected before installation"),
                     }
                 }
@@ -3040,7 +3043,7 @@ impl PreparedExecution<'_> {
 
     fn construct_closure(
         &mut self, owner: &Root, site: SemanticClosureSite, signature: &SemanticType, parent: &mut Frame,
-        modules: &HashMap<SemanticSymbolId, CellId>, memory: &mut Memory<Value>, ids: &mut EvaluationIds,
+        modules: &ModuleCells, memory: &mut Memory<Value>, ids: &mut EvaluationIds,
     ) -> Option<Arc<SymbolicClosure>> {
         if !matches!(signature, SemanticType::Callable { .. }) { return None; }
         let lexical = super::prepared::closure_address(owner, site)?;
@@ -3109,7 +3112,7 @@ impl PreparedExecution<'_> {
 
     fn select_named_place(
         &mut self, root: &Root, ordinal: usize, frame: &mut Frame, memory: &mut Memory<Value>,
-        modules: &HashMap<SemanticSymbolId, CellId>, ids: &mut EvaluationIds,
+        modules: &ModuleCells, ids: &mut EvaluationIds,
     ) -> Option<SymbolicPlace> {
         let SemanticLookup::Found(origin) = self.storage(root, ordinal) else { return None; };
         Some(match origin {
@@ -3138,7 +3141,7 @@ impl PreparedExecution<'_> {
 
     fn eval_observed(&mut self, root: &Root, node: Node, op: &ObservedOperation,
         state: &Frame, path: &PathCondition,
-        memory: &Memory<Value>, modules: &HashMap<SemanticSymbolId, CellId>,
+        memory: &Memory<Value>, modules: &ModuleCells,
     ) -> Option<Vec<Value>> {
         if let Some(constant) = &op.constant {
             return match constant {
@@ -3368,13 +3371,23 @@ impl PreparedExecution<'_> {
             }
             Op::ProjectField | Op::FieldPlace => {
                 let (Node::Expression(ordinal) | Node::Place(ordinal)) = node else { return None; };
-                let SemanticLookup::Found(SemanticProjection::Field { owner, name, bits: None, raw_receiver: false }) =
+                let SemanticLookup::Found(SemanticProjection::Field { owner, name, bits: None, raw_receiver }) =
                     self.value_projection(root, ordinal) else { return None; };
                 if op.operation == Op::FieldPlace {
                     let Value::Place(place) = one(&state.values, child(Role::PlaceBase)?)? else { return None; };
-                    Some(vec![Value::Place(SymbolicPlace::Field { source: Box::new(place.clone()), owner, name })])
+                    let selected = match place {
+                        SymbolicPlace::Raw { allocation, offset } => SymbolicPlace::Raw {
+                            allocation: allocation.clone(), offset: offset.translated(self.raw_field_offset(root, &owner, &name)?),
+                        },
+                        _ if !raw_receiver =>
+                            SymbolicPlace::Field { source: Box::new(place.clone()), owner, name },
+                        _ => return None,
+                    };
+                    Some(vec![Value::Place(selected)])
                 } else {
-                    if operands.iter().any(|operand| matches!(operand.role, Role::ValueFieldIndex(_))) { return None; }
+                    if raw_receiver || operands.iter().any(|operand| matches!(operand.role, Role::ValueFieldIndex(_))) {
+                        return None;
+                    }
                     let Value::Record(record) = one(&state.values, child(Role::ValueFieldReceiver)?)? else { return None; };
                     Some(vec![record.field(&owner, &name)?.clone()])
                 }
@@ -3507,7 +3520,7 @@ fn mechanical_core(
 }
 
 fn update_place(
-    place: SymbolicPlace, value: Value, frame: &mut Frame, modules: &mut HashMap<SemanticSymbolId, CellId>,
+    place: SymbolicPlace, value: Value, frame: &mut Frame, modules: &mut ModuleCells,
     memory: &mut Memory<Value>, path: &PathCondition, ids: &mut EvaluationIds,
 ) -> bool {
     if let SymbolicPlace::Payload { source, owner, tag, position } = &place {
@@ -3546,8 +3559,13 @@ fn update_place(
         SymbolicPlace::Cell(cell) => cell,
         SymbolicPlace::Unbound(SemanticStorageFact::Local(local)) =>
             Arc::make_mut(&mut frame.locals).entry(local).or_insert_with(|| memory.reserve(ids)).clone(),
-        SymbolicPlace::Unbound(SemanticStorageFact::Module(symbol)) =>
-            modules.entry(symbol).or_insert_with(|| memory.reserve(ids)).clone(),
+        SymbolicPlace::Unbound(SemanticStorageFact::Module(symbol)) => {
+            if let Some(cell) = modules.get(&symbol) { cell.clone() } else {
+                let cell = memory.reserve(ids);
+                Arc::make_mut(modules).insert(symbol, cell.clone());
+                cell
+            }
+        },
         SymbolicPlace::Unbound(_) | SymbolicPlace::Field { .. } | SymbolicPlace::Index { .. }
         | SymbolicPlace::Payload { .. } | SymbolicPlace::Raw { .. } => return false,
     };
@@ -3610,7 +3628,7 @@ fn observe_runtime_indices(
 
 fn stored_value<'a>(
     storage: &SemanticStorageFact, frame: &'a Frame,
-    modules: &HashMap<SemanticSymbolId, CellId>, memory: &'a Memory<Value>,
+    modules: &ModuleCells, memory: &'a Memory<Value>,
 ) -> Option<&'a Value> {
     match storage {
         SemanticStorageFact::Local(slot) => match frame.locals.get(slot) {
@@ -3661,15 +3679,19 @@ fn observe_place<'a>(place: &SymbolicPlace, memory: &'a Memory<Value>) -> Option
     }
 }
 
-type InitialArrays = HashMap<ArrayInstance, InitialCells>;
+// Most paths only read these snapshot-local tables. Mutation is limited
+// to actual module/cell installation or newly observed array cells.
+type ModuleCells = Arc<HashMap<SemanticSymbolId, CellId>>;
+type InitializedModules = Arc<BTreeSet<SemanticModuleId>>;
+type InitialArrays = Arc<HashMap<ArrayInstance, InitialCells>>;
 
 /// Pure reads use the same observation cache for immutable initial array
 /// values across entry and return. Only the selected memory snapshot differs.
 #[derive(Clone, Default)]
 pub struct PlaceObservations {
     initial_arrays: InitialArrays,
-    modules: HashMap<SemanticSymbolId, CellId>,
-    initialized: BTreeSet<SemanticModuleId>,
+    modules: ModuleCells,
+    initialized: InitializedModules,
     evidence: Arc<BTreeSet<RefinementEvidence>>,
     operand_receipts: Arc<BTreeSet<OperandObservationId>>,
 }
@@ -3786,7 +3808,9 @@ impl PlaceObservations {
             }
         }
         for instance in owned {
-            observations.initial_arrays.remove(&instance);
+            if observations.initial_arrays.contains_key(&instance) {
+                Arc::make_mut(&mut observations.initial_arrays).remove(&instance);
+            }
         }
         Some((projected, observations))
     }
@@ -3847,12 +3871,20 @@ impl PlaceObservations {
 }
 
 fn merge_initial_arrays(initial: &InitialArrays, donor: &InitialArrays) -> Option<InitialArrays> {
-    let mut merged = initial.clone();
-    for (id, observed) in donor {
-        match merged.get_mut(id) {
-            Some(old) => *old = old.merge_ancestral(observed)?,
-            None => { merged.insert(id.clone(), observed.clone()); }
-        }
+    if Arc::ptr_eq(initial, donor) || donor.is_empty() { return Some(Arc::clone(initial)); }
+    if initial.is_empty() { return Some(Arc::clone(donor)); }
+    let mut merged = Arc::clone(initial);
+    for (id, observed) in donor.iter() {
+        let selected = match merged.get(id) {
+            Some(old) if old.same_snapshot(observed) => continue,
+            Some(old) => {
+                let combined = old.merge_ancestral(observed)?;
+                if old.same_snapshot(&combined) { continue; }
+                combined
+            }
+            None => observed.clone(),
+        };
+        Arc::make_mut(&mut merged).insert(id.clone(), selected);
     }
     Some(merged)
 }
@@ -3915,8 +3947,10 @@ fn read_place(
                                     let load = initial.get(&instance).cloned().unwrap_or_else(
                                         || InitialCells::empty(instance.clone(), element));
                                     for chosen in load.observe_with(ids, &path, &index, &mut *complete)? {
-                                        let mut updated = initial.clone();
-                                        updated.insert(instance.clone(), chosen.state);
+                                        let mut updated = Arc::clone(&initial);
+                                        if !initial.get(&instance).is_some_and(|prior| prior.same_snapshot(&chosen.state)) {
+                                            Arc::make_mut(&mut updated).insert(instance.clone(), chosen.state);
+                                        }
                                         projected.values.push((chosen.path, chosen.value, updated));
                                     }
                                 }
@@ -4056,9 +4090,9 @@ mod tests {
             .expect("complete cell domain").pop().expect("one Boolean row");
         let constrained = outcome.path.refine(outcome.value.as_bool().unwrap(), true).pop().unwrap();
         assert!(constrained.mentions_input_since(&boundary));
-        let observations = PlaceObservations { initial_arrays: HashMap::from([
+        let observations = PlaceObservations { initial_arrays: Arc::new(HashMap::from([
             (ambient.clone(), parent), (bound.clone(), outcome.state),
-        ]), ..PlaceObservations::default() };
+        ])), ..PlaceObservations::default() };
         let actual = Value::SparseArray(SparseArray::unwritten(bound.clone(), ty.clone(), Term::constant(1)));
         let (projected, saved) = observations.project_quantified_input_out(&constrained, &actual, &boundary)
             .expect("typed extent and independently selected cell");

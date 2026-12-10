@@ -233,6 +233,10 @@ impl InitialCells {
         })
     }
 
+    pub(super) fn same_snapshot(&self, other: &Self) -> bool {
+        self.entries == other.entries && self.memo.same_snapshot(&other.memo)
+    }
+
     pub(super) fn merge_ancestral(&self, other: &Self) -> Option<Self> {
         if self.observationally_extends(other) { Some(self.clone()) }
         else if other.observationally_extends(self) { Some(other.clone()) }

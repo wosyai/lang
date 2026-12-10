@@ -325,6 +325,12 @@ impl PreparedScalarProject {
         self.semantic_modules().member(&self.project, module, name)
     }
 
+    pub(super) fn semantic_package_callable_bindings(
+        &self, project: &str, package: &str,
+    ) -> SemanticLookup<Vec<(super::SemanticSymbolId, super::SemanticType)>> {
+        self.semantic_modules().package_callable_bindings(&self.project, project, package)
+    }
+
     /// Observe a uniquely named ordinary body together with its resolved
     /// occurrence table. Overload/specialization selection is not implicit.
     pub fn semantic_ordinary_body(&self, id: &SemanticBodyId) -> SemanticBodyRead<'_> {

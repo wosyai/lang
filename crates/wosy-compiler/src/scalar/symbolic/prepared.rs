@@ -213,6 +213,21 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
+    pub(super) fn raw_field_offset(
+        &mut self, root: &SemanticExecutionAddress, owner: &SemanticNominalId, name: &str,
+    ) -> Option<u64> {
+        let SemanticLookup::Found(selected_target) = self.target_layout(root) else { return None; };
+        let SemanticLookup::Found(SemanticDefinition::Struct { fields, bit_backing: None, .. }) =
+            self.nominal_definition(owner) else { return None; };
+        let index = fields.iter().position(|field| field.name == name && field.bits.is_none())?;
+        let SemanticLookup::Found(crate::SemanticLayout::Struct { fields, target, .. }) = only(
+            self.reads.read(SemanticQuery::NominalLayout(owner.clone())),
+            |fact| match fact { SemanticFact::Layout(layout) => Some(layout), _ => None },
+        ) else { return None; };
+        if target != selected_target { return None; }
+        fields.get(index)?.0
+    }
+
     pub(super) fn nominal_definition(&mut self, id: &SemanticNominalId) -> SemanticLookup<SemanticDefinition> {
         only(self.reads.read(SemanticQuery::NominalDefinition(id.clone())), |fact| match fact {
             SemanticFact::Definition(definition) => Some(definition), _ => None,
