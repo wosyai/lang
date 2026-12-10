@@ -641,6 +641,39 @@ ensures (if (true) { exists (u8 candidate) { candidate == out } } else { false }
     }
 
     #[test]
+    fn a_prepared_match_uses_each_variants_existential_witness_type() {
+        let prepared = prepare_text(r#"%%start
+enum copy Choice {
+    small(u8);
+    wide(u16);
+}
+bool(Choice) observer = fn(which) { match (which) {
+    small(item) { item == 7 }
+    wide(item) { item == 300 }
+} };
+proof tagged for observer(which) -> (out)
+ensures (match (which) {
+    small(item) { exists (u8 candidate) { candidate == item && out } }
+    wide(item) { exists (u16 candidate) { candidate == item && out } }
+}) {
+    match (which) {
+        small(value) { core.witness(7); }
+        wide(value) { core.witness(300); }
+    }
+}
+%%end"#).unwrap();
+        let [binding] = prepared.proof_plans(0) else { panic!("expected one proof"); };
+        let [rule] = binding.plan.as_ref().unwrap().steps.as_slice() else { panic!("expected match"); };
+        let PreparedProofRule::Match { arms, .. } = &rule.rule else { panic!("expected match"); };
+        let types: Vec<_> = arms.iter().map(|arm| {
+            let [step] = arm.steps.as_slice() else { panic!("expected one step"); };
+            let PreparedProofRule::Witness(term) = step.rule else { panic!("expected witness"); };
+            binding.terms[term].ty.clone()
+        }).collect();
+        assert_eq!(types, [ScalarType::U8, ScalarType::U16]);
+    }
+
+    #[test]
     fn incompatible_family_arm_cannot_borrow_a_different_plan() {
         let prepared = prepare_text(r#"%%start
 pick = overload {
