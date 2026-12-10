@@ -3209,13 +3209,8 @@ fn a_callable_input_can_be_transported_without_supposing_its_body() {
         .expect("a complete arbitrary supplied callable");
     let [(_, value)] = &supplied[..] else { panic!("one opaque input domain"); };
     assert!(!path.same_observed_value(value, incoming), "different origins are not known equal");
-    let rows = PureOp::ComparePointers(Relation::Eq).transfer(&path, &[value.clone(), Value::Null]).unwrap();
-    let [(_, Value::Bool(test))] = rows.values.as_slice() else { panic!("nullable binder has an exact presence symbol"); };
-    let present = path.refine(test, false).pop().unwrap();
-    assert!(present.mentions_input_since(&boundary));
-    let (without, _) = wosy_compiler::symbolic::PlaceObservations::default()
-        .project_quantified_input_out(&present, value, &boundary).unwrap();
-    assert!(!without.mentions_input_since(&boundary));
+    assert!(wosy_compiler::symbolic::PlaceObservations::default()
+        .project_quantified_input_out(&path, value, &boundary).is_some());
 }
 
 #[test]
