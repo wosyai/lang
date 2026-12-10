@@ -47,6 +47,7 @@ pub enum SemanticQuery {
     GeneratorMaterialization { root: SemanticExecutionAddress, ordinal: usize },
     EffectiveCheckedAccessPolicy,
     CheckedAccessSite { root: SemanticExecutionAddress, occurrence: usize, type_arguments: Vec<SemanticType> },
+    CheckedValueFieldIndices(SemanticExecutionAddress),
 }
 
 impl SemanticQuery {
@@ -60,7 +61,7 @@ impl SemanticQuery {
             | Q::Operands { root, .. } | Q::Flow(root) | Q::Capture { root, .. }
             | Q::LocalClosureBinding { root, .. } | Q::AssignmentGroup { root, .. } | Q::ExpressionAssignment { root, .. }
             | Q::BindingInstall { root, .. } | Q::PublishedOutputs { root, .. } | Q::AnalysisContainer { root, .. }
-            | Q::GeneratorMaterialization { root, .. } | Q::CheckedAccessSite { root, .. } => root,
+            | Q::GeneratorMaterialization { root, .. } | Q::CheckedAccessSite { root, .. } | Q::CheckedValueFieldIndices(root) => root,
             Q::OrdinaryBody(body) | Q::CallableTemplates(body) => return Some(&body.module),
             Q::ModuleMember { module, .. } | Q::ModuleInitialization(module) | Q::InitializationSteps(module)
             | Q::NamespaceTarget { module, .. } | Q::TargetLayout(module) | Q::TypeLayout { module, .. }
@@ -152,6 +153,7 @@ pub enum SemanticFact {
     GeneratorMaterialization { block: usize, item: usize },
     EffectiveCheckedAccessPolicy(SemanticCheckedAccessPolicy),
     CheckedAccessSite(SemanticCheckedAccessSite),
+    CheckedValueFieldIndices(Vec<usize>),
 }
 
 /// A guard demanded by this exact prepared place, independent of its
@@ -161,6 +163,7 @@ pub enum SemanticCheckedAccessSite {
     NonNull { pointer: SemanticNode },
     RuntimeExtent { base: SemanticNode, index: SemanticNode },
     FixedAssignmentExtent { base: SemanticNode, index: SemanticNode, length: u64 },
+    FixedValueFieldExtent { projection: usize, position: usize, index: SemanticNode, length: u64 },
 }
 
 impl SemanticCheckedAccessSite {
@@ -169,13 +172,14 @@ impl SemanticCheckedAccessSite {
         match self {
             Self::NonNull { .. } => SemanticFlowPoint::Execute(place),
             Self::RuntimeExtent { .. } | Self::FixedAssignmentExtent { .. } => SemanticFlowPoint::Leave(place),
+            Self::FixedValueFieldExtent { .. } => SemanticFlowPoint::Leave(SemanticNode::Expression(occurrence)),
         }
     }
 
     pub fn target(self, policy: SemanticCheckedAccessPolicy) -> SemanticInstanceId {
         match self {
             Self::NonNull { .. } => policy.non_null,
-            Self::RuntimeExtent { .. } | Self::FixedAssignmentExtent { .. } => policy.in_extent,
+            Self::RuntimeExtent { .. } | Self::FixedAssignmentExtent { .. } | Self::FixedValueFieldExtent { .. } => policy.in_extent,
         }
     }
 }
@@ -655,11 +659,32 @@ impl<'a> Execution<'a> {
     }
 
     fn checked_access_site(
-        &self, ordinal: usize, arguments: &[SemanticType],
+        &self, prepared: &PreparedScalarProject, ordinal: usize, arguments: &[SemanticType],
     ) -> SemanticLookup<SemanticCheckedAccessSite> {
         use SemanticCheckedAccessSite as Access;
         use SemanticOperation as Op;
         let (structure, occurrences) = self.structure();
+        if let Some(producer) = super::value_field_indices(structure).get(&ordinal) {
+            let Some((projection, position)) = *producer else { return SemanticLookup::Unavailable; };
+            let Some(SemanticProjection::Field { owner, name, bits: None, raw_receiver: false }) =
+                self.value_projection(projection) else { return SemanticLookup::Unavailable; };
+            let SemanticLookup::Found(SemanticDefinition::Struct { fields, .. }) = prepared.semantic_definition(&owner)
+                else { return SemanticLookup::Unavailable; };
+            let Some(field) = fields.into_iter().find(|field| field.name == name)
+                .and_then(|field| field.ty.substitute_arguments(arguments)) else { return SemanticLookup::Unavailable; };
+            let mut array = &field;
+            for _ in 0..position {
+                let SemanticType::Array { element, .. } = array else { return SemanticLookup::Unavailable; };
+                array = element;
+            }
+            let SemanticType::Array { length, .. } = array else { return SemanticLookup::Unavailable; };
+            if self.ty(ordinal).and_then(|ty| ty.substitute_arguments(arguments))
+                != Some(SemanticType::Primitive(SemanticPrimitive::U64))
+            { return SemanticLookup::Unavailable; }
+            return SemanticLookup::Found(Access::FixedValueFieldExtent {
+                projection, position, index: SemanticNode::Expression(ordinal), length: *length,
+            });
+        }
         let Some(row) = occurrences.get(ordinal).filter(|row|
             row.role == reference::OccurrenceRole::Place) else { return SemanticLookup::Absent; };
         if !matches!(row.operation, Op::IndexedPlace | Op::IndirectPlace { explicit_raw: false }) {
@@ -893,7 +918,10 @@ fn compare_query(
         query.exact_module().and_then(|module| policy.companion_for(module))).unwrap_or(prepared);
     match query {
         SemanticQuery::CheckedAccessSite { root, occurrence, type_arguments } => execution(prepared, root)
-            .bind(|body| body.checked_access_site(*occurrence, type_arguments).map(SemanticFact::CheckedAccessSite)),
+            .bind(|body| body.checked_access_site(prepared, *occurrence, type_arguments).map(SemanticFact::CheckedAccessSite)),
+        SemanticQuery::CheckedValueFieldIndices(root) => execution(prepared, root)
+            .map(|body| SemanticFact::CheckedValueFieldIndices(super::value_field_indices(body.structure().0)
+                .keys().copied().collect())),
         SemanticQuery::EffectiveCheckedAccessPolicy =>
             prepared.checked_access_policy().map_or(SemanticLookup::Absent, |policy|
                 SemanticLookup::Found(SemanticFact::EffectiveCheckedAccessPolicy(policy.selected().clone()))),

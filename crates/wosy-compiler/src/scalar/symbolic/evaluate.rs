@@ -2824,10 +2824,17 @@ impl PreparedExecution<'_> {
                         break 'step;
                     }
                 }
-                if let Point::Leave(Node::Place(occurrence)) | Point::Execute(Node::Place(occurrence)) = point {
+                let selected_access = self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some();
+                let checked_at = match point {
+                    Point::Leave(Node::Place(occurrence)) | Point::Execute(Node::Place(occurrence)) => Some(occurrence),
+                    Point::Leave(Node::Expression(occurrence)) if selected_access
+                        && self.is_checked_value_field_index(root, occurrence) => Some(occurrence),
+                    _ => None,
+                };
+                if let Some(occurrence) = checked_at {
                     if frame.checked_access_after == Some(point) {
                         frame.checked_access_after = None;
-                    } else if self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some() {
+                    } else if selected_access {
                         let type_arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
                         match self.checked_access_site(root, occurrence, type_arguments) {
                             SemanticLookup::Found(site) if site.continuation(occurrence) == point => {
@@ -4340,6 +4347,30 @@ impl PreparedExecution<'_> {
                         break 'step;
                     }
                     if let SemanticLookup::Found(op) = self.operation(root, ordinal) {
+                        if op.operation == Op::ProjectField {
+                            if let Some(projected) = self.indexed_value_field(root, ordinal, frame, &state.path,
+                                &state.memory, &state.initial_arrays, ids)
+                            {
+                                let Some(projected) = projected else {
+                                    result.pending.push(PendingExecution { root: root.clone(),
+                                        trace: state.trace, point, path: state.path });
+                                    break 'step;
+                                };
+                                let node = Node::Expression(ordinal);
+                                for path in projected.outside {
+                                    result.pending.push(PendingExecution { root: root.clone(),
+                                        trace: state.trace.clone(), point, path });
+                                }
+                                for (path, value, initial_arrays) in projected.values {
+                                    let mut next = state.clone();
+                                    next.path = path;
+                                    next.initial_arrays = initial_arrays;
+                                    next.frames.last_mut().expect("field index frame").values.insert(node, vec![value]);
+                                    work.schedule((Point::Leave(node), next), current_activation.as_ref());
+                                }
+                                break 'step;
+                            }
+                        }
                         if let Some(operator) = partitioned_binary_operator(&op, frame) {
                             let node = Node::Expression(ordinal);
                             match self.transfer_observed_binary(root, node, operator, frame, &state.path) {
@@ -4828,8 +4859,9 @@ impl PreparedExecution<'_> {
                             return None;
                         }
                     }
-                    Point::Execute(Node::Place(occurrence)) if self.requires_checked_access_policy
-                        || self.prepared.checked_access_policy().is_some() =>
+                    Point::Leave(Node::Expression(occurrence)) | Point::Execute(Node::Place(occurrence))
+                        if (self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some())
+                            && (matches!(point, Point::Execute(_)) || self.is_checked_value_field_index(&root, occurrence)) =>
                     {
                         match self.checked_access_site(&root, occurrence, arguments) {
                             SemanticLookup::Found(access) => {
@@ -4968,6 +5000,38 @@ impl PreparedExecution<'_> {
                 }
                 _ => None,
             }
+        })())
+    }
+
+    /// Project the original by-value receiver after its authored index
+    /// operands and selected guard calls. The same array-cell projection
+    /// handles compiler places and ordinary nested value fields.
+    fn indexed_value_field(
+        &mut self, root: &Root, ordinal: usize, frame: &Frame, path: &PathCondition,
+        memory: &Memory<Value>, initial_arrays: &InitialArrays, ids: &mut EvaluationIds,
+    ) -> Option<Option<PlaceRead>> {
+        let SemanticLookup::Found(operands) = self.operands(root, Node::Expression(ordinal)) else { return None; };
+        let mut indices = operands.iter().filter_map(|operand| match operand.role {
+            Role::ValueFieldIndex(position) => Some((position, operand.child)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        if indices.is_empty() { return None; }
+        indices.sort_unstable();
+        Some((|| {
+            let SemanticLookup::Found(SemanticProjection::Field { owner, name, bits: None, raw_receiver: false }) =
+                self.value_projection(root, ordinal) else { return None; };
+            let receiver = operands.iter().find(|operand| operand.role == Role::ValueFieldReceiver)?.child;
+            let Value::Record(receiver) = one(&frame.values, receiver)? else { return None; };
+            let mut read = PlaceRead {
+                values: vec![(path.clone(), receiver.field(&owner, &name)?.clone(), initial_arrays.clone())],
+                outside: Vec::new(),
+            };
+            for (position, (lane, operand)) in indices.into_iter().enumerate() {
+                if lane != position { return None; }
+                let index = ArrayIndex::observed(path, one(&frame.values, operand)?)?;
+                read = project_array_values(read, &index, memory, ids, &mut Some(self))?;
+            }
+            Some(read)
         })())
     }
 
@@ -5242,6 +5306,8 @@ impl PreparedExecution<'_> {
                     | CoreOperationId::FloatTrunc | CoreOperationId::FloatExtend
                     | CoreOperationId::FloatFloor | CoreOperationId::FloatCeil | CoreOperationId::FloatRoundNearest)));
         match point {
+            Point::Leave(Node::Expression(occurrence)) if (self.requires_checked_access_policy
+                || self.prepared.checked_access_policy().is_some()) && self.is_checked_value_field_index(root, occurrence) => false,
             Point::Leave(Node::Place(occurrence)) if self.requires_checked_access_policy
                 || self.prepared.checked_access_policy().is_some() =>
             {
@@ -6130,7 +6196,7 @@ fn checked_access_arguments(
                 Some(vec![observed.clone()]),
             _ => None,
         },
-        Access::FixedAssignmentExtent { index, length, .. } =>
+        Access::FixedAssignmentExtent { index, length, .. } | Access::FixedValueFieldExtent { index, length, .. } =>
             Some(vec![one(&frame.values, index)?.clone(), Value::Integer(Term::constant(length))]),
         Access::RuntimeExtent { .. } => {
             let Value::Place(SymbolicPlace::Index { source, index }) = one(&frame.values, Node::Place(occurrence))?
@@ -6996,77 +7062,83 @@ fn read_place(
     }
     if let SymbolicPlace::Index { source, index } = place {
         let base = read_place(source, path, memory, initial_arrays, ids, evaluator)?;
-        let mut projected = PlaceRead { values: Vec::new(), outside: base.outside };
-        for (path, value, initial) in base.values {
-            match value {
-                Value::Array(initialized) => {
-                    let element = initialized.project_index(&path, index);
-                    projected.values.extend(element.values.into_iter().map(
-                        |(path, value)| (path, value, initial.clone())));
-                    projected.outside.extend(element.outside);
-                    projected.outside.extend(element.unresolved);
+        return project_array_values(base, index, memory, ids, evaluator);
+    }
+    Some(PlaceRead {
+        values: vec![(path.clone(), observe_place(place, memory)?.clone(), initial_arrays.clone())],
+        outside: Vec::new(),
+    })
+}
+
+fn project_array_values(
+    base: PlaceRead, index: &ArrayIndex, memory: &Memory<Value>, ids: &mut EvaluationIds,
+    evaluator: &mut Option<&mut PreparedExecution<'_>>,
+) -> Option<PlaceRead> {
+    let mut projected = PlaceRead { values: Vec::new(), outside: base.outside };
+    for (path, value, initial) in base.values {
+        match value {
+            Value::Array(initialized) => {
+                let element = initialized.project_index(&path, index);
+                projected.values.extend(element.values.into_iter().map(
+                    |(path, value)| (path, value, initial.clone())));
+                projected.outside.extend(element.outside);
+                projected.outside.extend(element.unresolved);
+            }
+            Value::ReboundArray(array) => {
+                let Some(inside) = index.within_extent(&path, &array.extent) else { projected.outside.push(path); continue; };
+                projected.outside.extend(path.refine(&inside, false));
+                for path in path.refine(&inside, true) {
+                    let read = match initialized_cell(&array.allocation, memory) {
+                        Some(Value::RawAllocation(data)) => array.address.index(
+                            &path, &index.value(), array.layout.size,
+                        ).and_then(|offset| match evaluator.as_deref_mut() {
+                            Some(prepared) => data.read_in_context(prepared, &path, &offset, &array.element, &array.layout),
+                            None => data.read(&path, &offset, &array.element, &array.layout),
+                        }),
+                        _ => None,
+                    };
+                    if let Some((values, open)) = read {
+                        projected.values.extend(values.into_iter().map(|(path, value)| (path, value, initial.clone())));
+                        projected.outside.extend(open);
+                    } else { projected.outside.push(path); }
                 }
-                Value::ReboundArray(array) => {
-                    let Some(inside) = index.within_extent(&path, &array.extent) else { projected.outside.push(path); continue; };
-                    projected.outside.extend(path.refine(&inside, false));
-                    for path in path.refine(&inside, true) {
-                        let read = match initialized_cell(&array.allocation, memory) {
-                            Some(Value::RawAllocation(data)) => array.address.index(
-                                &path, &index.value(), array.layout.size,
-                            ).and_then(|offset| match evaluator.as_deref_mut() {
-                                Some(prepared) => data.read_in_context(prepared, &path, &offset, &array.element, &array.layout),
-                                None => data.read(&path, &offset, &array.element, &array.layout),
-                            }),
-                            _ => None,
-                        };
-                        if let Some((values, open)) = read {
-                            projected.values.extend(values.into_iter().map(|(path, value)| (path, value, initial.clone())));
-                            projected.outside.extend(open);
-                        } else { projected.outside.push(path); }
-                    }
-                }
-                Value::SparseArray(array) => {
-                    let Some(inside) = index.within_extent(&path, &array.extent) else { projected.outside.push(path); continue; };
-                    projected.outside.extend(path.refine(&inside, false));
-                    for path in path.refine(&inside, true) {
-                        for (path, cell) in array.cells.read_index(&path, index) {
-                            match cell {
-                                CellContent::Unresolved => projected.outside.push(path),
-                                CellContent::Known(value) => projected.values.push((path, value, initial.clone())),
-                                CellContent::Unwritten { instance, element, index } => {
-                                    let load = initial.get(&instance).cloned().unwrap_or_else(
-                                        || InitialCells::empty(instance.clone(), element));
-                                    let domain = if array.cells.has_complete_input() { ValueDomain::Supplied }
-                                        else { ValueDomain::Unwritten };
-                                    let observe = |ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds|
-                                        match evaluator.as_deref_mut() {
-                                            Some(prepared) => prepared.value_in_domain(ty, path, ids, domain),
-                                            None => Some(vec![fresh_typed(ty, path, ids)?]),
-                                        };
-                                    let (observed, unresolved) = load.observe_index_with(ids, &path, &index, observe);
-                                    projected.outside.extend(unresolved);
-                                    for chosen in observed {
-                                        let mut updated = Arc::clone(&initial);
-                                        if !initial.get(&instance).is_some_and(|prior| prior.same_snapshot(&chosen.state)) {
-                                            Arc::make_mut(&mut updated).insert(instance.clone(), chosen.state);
-                                        }
-                                        projected.values.push((chosen.path, chosen.value, updated));
+            }
+            Value::SparseArray(array) => {
+                let Some(inside) = index.within_extent(&path, &array.extent) else { projected.outside.push(path); continue; };
+                projected.outside.extend(path.refine(&inside, false));
+                for path in path.refine(&inside, true) {
+                    for (path, cell) in array.cells.read_index(&path, index) {
+                        match cell {
+                            CellContent::Unresolved => projected.outside.push(path),
+                            CellContent::Known(value) => projected.values.push((path, value, initial.clone())),
+                            CellContent::Unwritten { instance, element, index } => {
+                                let load = initial.get(&instance).cloned().unwrap_or_else(
+                                    || InitialCells::empty(instance.clone(), element));
+                                let domain = if array.cells.has_complete_input() { ValueDomain::Supplied }
+                                    else { ValueDomain::Unwritten };
+                                let observe = |ty: &SemanticType, path: &PathCondition, ids: &mut EvaluationIds|
+                                    match evaluator.as_deref_mut() {
+                                        Some(prepared) => prepared.value_in_domain(ty, path, ids, domain),
+                                        None => Some(vec![fresh_typed(ty, path, ids)?]),
+                                    };
+                                let (observed, unresolved) = load.observe_index_with(ids, &path, &index, observe);
+                                projected.outside.extend(unresolved);
+                                for chosen in observed {
+                                    let mut updated = Arc::clone(&initial);
+                                    if !initial.get(&instance).is_some_and(|prior| prior.same_snapshot(&chosen.state)) {
+                                        Arc::make_mut(&mut updated).insert(instance.clone(), chosen.state);
                                     }
+                                    projected.values.push((chosen.path, chosen.value, updated));
                                 }
                             }
                         }
                     }
                 }
-                _ => return None,
             }
+            _ => return None,
         }
-        Some(projected)
-    } else {
-        Some(PlaceRead {
-            values: vec![(path.clone(), observe_place(place, memory)?.clone(), initial_arrays.clone())],
-            outside: Vec::new(),
-        })
     }
+    Some(projected)
 }
 
 fn one(values: &HashMap<Node, Vec<Value>>, node: Node) -> Option<&Value> {

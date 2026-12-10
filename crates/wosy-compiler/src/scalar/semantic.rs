@@ -296,6 +296,7 @@ pub struct SemanticOperand {
 pub(super) struct SemanticOperandCache {
     rows: std::sync::OnceLock<BTreeMap<SemanticNode, Vec<SemanticOperand>>>,
     assignment_places: std::sync::OnceLock<std::collections::BTreeSet<usize>>,
+    value_field_indices: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize)>>>,
 }
 
 impl Clone for SemanticOperandCache {
@@ -345,6 +346,20 @@ fn assignment_places(structure: &reference::OccurrenceStructure) -> &std::collec
              reference::OccurrenceNode::Place(place)) => Some(place.0),
             _ => None,
         }).collect()
+    })
+}
+
+fn value_field_indices(structure: &reference::OccurrenceStructure) -> &BTreeMap<usize, Option<(usize, usize)>> {
+    structure.semantic_operands.value_field_indices.get_or_init(|| {
+        let mut index = BTreeMap::new();
+        for ((parent, role), child) in &structure.edges {
+            if let (reference::OccurrenceParent::Expression(parent), SemanticOperandRole::ValueFieldIndex(position),
+                reference::OccurrenceNode::Expression(child)) = (parent, role, child)
+            {
+                index.entry(child.0).and_modify(|row| *row = None).or_insert(Some((parent.0, *position)));
+            }
+        }
+        index
     })
 }
 
