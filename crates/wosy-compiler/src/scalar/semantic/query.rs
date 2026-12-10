@@ -18,6 +18,7 @@ pub enum SemanticQuery {
     Operation { root: SemanticExecutionAddress, ordinal: usize },
     Invocation { root: SemanticExecutionAddress, ordinal: usize },
     Projection { root: SemanticExecutionAddress, ordinal: usize },
+    ValueProjection { root: SemanticExecutionAddress, ordinal: usize },
     LiteralField { root: SemanticExecutionAddress, ordinal: usize },
     VariantConstructor { root: SemanticExecutionAddress, ordinal: usize },
     MatchPayload { root: SemanticExecutionAddress, block: usize },
@@ -441,6 +442,15 @@ impl<'a> Execution<'a> {
         }
     }
 
+    fn value_projection(&self, ordinal: usize) -> Option<SemanticProjection> {
+        match self {
+            Self::Body(body) => projection::callable_value(body.prepared, body.symbols, body.project, ordinal),
+            Self::Initialization(init) => projection::initialization_value(init, ordinal),
+            Self::Closure(closure) =>
+                projection::callable_value(closure.body, closure.symbols, closure.project, ordinal),
+        }
+    }
+
     fn storage(&self, ordinal: reference::OccurrenceOrdinal) -> Option<SemanticStorage<'a>> {
         match self {
             Self::Body(body) => storage::callable(body.prepared, body.symbols, ordinal),
@@ -638,6 +648,19 @@ fn compare_query(
         SemanticQuery::AnalysisContainer { root, ordinal } => execution(prepared, root)
             .bind(|body| body.structure().0.analysis_containers.get(&reference::OccurrenceOrdinal(*ordinal)).cloned()
                 .map(SemanticFact::AnalysisContainer).map_or(SemanticLookup::Absent, SemanticLookup::Found)),
+        SemanticQuery::ValueProjection { root, ordinal } => execution(prepared, root)
+            .bind(|body| {
+                if let Some(projection) = body.value_projection(*ordinal) {
+                    return SemanticLookup::Found(SemanticFact::Projection(projection));
+                }
+                if body.ordinary_qualified_value(*ordinal) { return SemanticLookup::Absent; }
+                match body.structure().1.get(*ordinal).map(|row| row.operation) {
+                    Some(SemanticOperation::ProjectField | SemanticOperation::FieldPlace
+                         | SemanticOperation::ConstructEnum | SemanticOperation::ReadMember) =>
+                        SemanticLookup::Unavailable,
+                    _ => SemanticLookup::Absent,
+                }
+            }),
         SemanticQuery::Storage { root, ordinal } => execution(prepared, root)
             .bind(|body| {
                 let key = reference::OccurrenceOrdinal(*ordinal);

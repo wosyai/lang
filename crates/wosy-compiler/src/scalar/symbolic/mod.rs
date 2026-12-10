@@ -36,7 +36,7 @@ pub use state::{ActivationId, CallActivation, CellId, CellObservation, CellState
 mod scheduler;
 mod evaluate;
 
-pub use evaluate::{AnalysisOperand, CallCompletion, ClosedReturn, ContractFailure, ExecutionPartition, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, ReturnFacts, ReturnRefinement, RootCall, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
+pub use evaluate::{AnalysisOperand, CallCompletion, ClosedReturn, ContractFailure, DeferredCycle, ExecutionPartition, NarrowDiscard, ObservedCall, PendingExecution, PlaceObservation, PlaceObservations, RegionDemand, RegionInput, RegionInputOutcome, RegionInputs, ReturnFacts, ReturnRefinement, RootCall, SymbolicEnum, SymbolicPlace, SymbolicRecord, Value};
 
 mod pure;
 
@@ -62,4 +62,7 @@ mod selected_state;
 pub use selected_state::{IntegerInterval, SelectedState, SelectedValue};
 
 mod check_roots;
-pub use check_roots::{AdditionalRoot, CheckRoots, RootCoverage};
+pub use check_roots::{AdditionalRoot, CheckRoots, ClosedContracts, RootCoverage};
+
+mod authored_output;
+pub use authored_output::{AuthoredCheckOutput, AuthoredFile, AuthoredFileContent, AuthoredOutputError};

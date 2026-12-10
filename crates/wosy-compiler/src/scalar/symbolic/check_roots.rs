@@ -1,7 +1,8 @@
 //! Root selection for Check. This is not an alternate typechecker or a
 //! Build validation. Incomplete working partitions are not checker verdicts.
 
-use super::{EvaluationIds, ExecutionPartition, PreparedExecution, RegionInputs};
+use super::{AuthoredCheckOutput, AuthoredOutputError, ContractFailure, EvaluationIds,
+    ExecutionPartition, PreparedExecution, RegionInputs};
 use super::super::{SemanticBodyId, SemanticLookup, SemanticModuleId, SemanticTemplateId};
 use std::collections::BTreeSet;
 
@@ -25,7 +26,48 @@ pub struct CheckRoots {
     pub missing_templates: Vec<SemanticBodyId>,
 }
 
+/// Verdict for the authored contracts only. Proof obligations and the
+/// standard library's main-flow contract are separately registered in the
+/// same execution before any client can report complete Check success.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ClosedContracts {
+    NoViolation,
+    FirstViolation(AuthoredCheckOutput),
+}
+
+impl CheckRoots {
+    pub fn is_closed(&self) -> bool {
+        self.missing_templates.is_empty()
+            && matches!(&self.main, SemanticLookup::Found(main) if main.pending.is_empty())
+            && self.additional.iter().all(|work|
+                matches!(&work.execution, SemanticLookup::Found(run) if run.pending.is_empty()))
+    }
+
+    fn violations(&self) -> impl Iterator<Item = &ContractFailure> {
+        let main = match &self.main { SemanticLookup::Found(run) => Some(run), _ => None };
+        let additional = self.additional.iter().filter_map(|work| match &work.execution {
+            SemanticLookup::Found(run) => Some(run), _ => None,
+        });
+        main.into_iter().chain(additional).flat_map(|execution| &execution.contract_failures)
+    }
+}
+
 impl PreparedExecution<'_> {
+    /// The orchestration layer calls this after a complete work partition.
+    /// `None` is internal work, not a third public semantic result.
+    pub fn finish_closed_contracts(&mut self, roots: &CheckRoots)
+        -> Result<Option<ClosedContracts>, AuthoredOutputError>
+    {
+        if !roots.is_closed() { return Ok(None); }
+        let mut failures = roots.violations();
+        let Some(first) = failures.next() else { return Ok(Some(ClosedContracts::NoViolation)); };
+        let trace = first.trace.steps();
+        let same = std::iter::once(first).chain(failures.filter(|other|
+            other.root == first.root && other.occurrence == first.occurrence && other.kind == first.kind
+            && other.trace.steps() == trace)).collect::<Vec<_>>();
+        self.materialize_authored_output(&same).map(|output| Some(ClosedContracts::FirstViolation(output)))
+    }
+
     pub fn check_roots(
         &mut self, root: &SemanticModuleId, coverage: RootCoverage, resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<CheckRoots> {

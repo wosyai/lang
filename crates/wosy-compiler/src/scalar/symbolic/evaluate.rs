@@ -42,6 +42,23 @@ pub struct ContractFailure {
     pub output: AnalysisOperand,
 }
 
+pub struct NarrowDiscard {
+    pub root: Root,
+    pub occurrence: usize,
+    pub path: PathCondition,
+    pub trace: PathTrace,
+}
+
+pub struct DeferredCycle {
+    pub caller: Root,
+    pub occurrence: usize,
+    pub caller_activation: Option<ActivationId>,
+    pub previous: Option<ActivationId>,
+    pub activation: CallActivation<Value, ()>,
+    pub observations: PlaceObservations,
+    pub trace: PathTrace,
+}
+
 #[derive(Clone)]
 struct SavedContractEntry {
     memory: Memory<Value>,
@@ -182,6 +199,7 @@ enum Resume {
 #[derive(Clone)]
 struct Frame {
     graph: Arc<ExecutionGraph>,
+    instance: Option<SemanticInstanceId>,
     arguments: Arc<[RegionInput]>,
     demand_count: usize,
     values: HashMap<Node, Vec<Value>>,
@@ -194,7 +212,7 @@ struct Frame {
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, arguments, demand_count, values: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), contracts: HashMap::new(), returns_to }
+        Self { graph, instance: None, arguments, demand_count, values: HashMap::new(), selected: HashMap::new(), locals: HashMap::new(), contracts: HashMap::new(), returns_to }
     }
 }
 
@@ -264,6 +282,8 @@ pub struct ExecutionPartition {
     pub call_returns: Vec<ReturningState<Value>>,
     pub call_completions: Vec<CallCompletion>,
     pub contract_failures: Vec<ContractFailure>,
+    pub narrow_discards: Vec<NarrowDiscard>,
+    pub deferred_cycles: Vec<DeferredCycle>,
     /// Terminal runtime effects have no hypothetical continuation. They
     /// remain distinct from a proof failure or unresolved recursion.
     pub terminal_paths: Vec<(PathCondition, PathTrace)>,
@@ -398,7 +418,8 @@ impl PreparedExecution<'_> {
                     observations: observations.clone(),
                 })
         } else { None };
-        let root_frame = Frame::new(Arc::clone(&graph), arguments, None);
+        let mut root_frame = Frame::new(Arc::clone(&graph), arguments, None);
+        root_frame.instance = root_call.as_ref().map(|call| call.activation.target.clone());
         let mut graphs = HashMap::from([(root.clone(), Arc::clone(&graph))]);
         let mut initialized = observations.initialized;
         if let Root::ModuleInitialization(module) = root { initialized.insert(module.clone()); }
@@ -408,6 +429,7 @@ impl PreparedExecution<'_> {
         let mut result = ExecutionPartition {
             root_call,
             returns: Vec::new(), calls: Vec::new(), call_returns: Vec::new(), call_completions: Vec::new(), contract_failures: Vec::new(),
+            narrow_discards: Vec::new(), deferred_cycles: Vec::new(),
             terminal_paths: Vec::new(), pending: Vec::new(),
             prepared: self.prepared.live_snapshot_token().clone(),
         };
@@ -511,6 +533,11 @@ impl PreparedExecution<'_> {
                     };
                     let scope = (root.clone(), occurrence, current_activation.clone().or_else(||
                         result.root_call.as_ref().map(|row| row.activation.id().clone())));
+                    if kind == Contract::Narrow {
+                        result.narrow_discards.extend(state.path.refine(&formula, false).into_iter().map(|path| NarrowDiscard {
+                            root: root.clone(), occurrence, path, trace: state.trace.clone(),
+                        }));
+                    }
                     let (survivors, output_states) = match kind.transfer([ArrivingCondition {
                         path: state.path.clone(), condition: formula,
                     }]) {
@@ -623,9 +650,24 @@ impl PreparedExecution<'_> {
                             }
                         };
                         let target = Root::Callable(callee.template.clone());
-                        // An active cycle is work for the context-sensitive
-                        // fixpoint, not a failed call or a depth limit.
-                        if state.frames.iter().any(|frame| frame.graph.root() == &target) {
+                        // A cyclic invocation is an exact challenge for an
+                        // induction/return summary. It does not return, fail,
+                        // or prove anything merely because it repeats a body.
+                        if let Some(prior) = state.frames.iter().rev().find(|ancestor|
+                            ancestor.instance.as_ref() == Some(&callee))
+                        {
+                            let previous = match &prior.returns_to {
+                                Some(Resume::Call { activation, .. }) => Some(activation.clone()),
+                                _ => result.root_call.as_ref().map(|call| call.activation.id().clone()),
+                            };
+                            result.deferred_cycles.push(DeferredCycle {
+                                caller: root.clone(), occurrence: ordinal,
+                                caller_activation: current_activation.clone().or_else(||
+                                    result.root_call.as_ref().map(|call| call.activation.id().clone())),
+                                previous, activation: CallActivation::new(ids, callee, args, (),
+                                    state.path.clone(), &state.memory),
+                                observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
+                            });
                             result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                             break 'step;
                         }
@@ -644,7 +686,7 @@ impl PreparedExecution<'_> {
                         let start = callee_graph.entry();
                         state.trace.push(TraceStep::Call { caller: root.clone(), occurrence: ordinal, target: callee.clone() });
                         let selector = SemanticInvocationTarget::Instance(callee.clone());
-                        let activation = CallActivation::new(ids, callee, args.clone(), (),
+                        let activation = CallActivation::new(ids, callee.clone(), args.clone(), (),
                             state.path.clone(), &state.memory);
                         let selected = activation.id().clone();
                         let observation_row = result.calls.len();
@@ -653,7 +695,10 @@ impl PreparedExecution<'_> {
                                 result.root_call.as_ref().map(|row| row.activation.id().clone())),
                             observations: PlaceObservations::capture(&state),
                         });
-                        state.frames.push(Frame::new(callee_graph, ready_inputs(&args), Some(Resume::Call { occurrence: ordinal, activation: selected.clone() })));
+                        let mut child = Frame::new(callee_graph, ready_inputs(&args),
+                            Some(Resume::Call { occurrence: ordinal, activation: selected.clone() }));
+                        child.instance = Some(callee);
+                        state.frames.push(child);
                         work.start(selected, current_activation.as_ref(), observation_row, (start, state));
                         break 'step;
                     }
@@ -1086,7 +1131,7 @@ impl PreparedExecution<'_> {
                 _ => return None,
             };
             if op.operation == Op::ReadName { return Some(vec![value.clone()]); }
-            return match self.projection(root, ordinal) {
+            return match self.value_projection(root, ordinal) {
                 SemanticLookup::Found(SemanticProjection::Field { owner, name, bits: None, raw_receiver: false }) => {
                     let record = match value {
                         Value::Record(record) => record,
@@ -1200,7 +1245,7 @@ impl PreparedExecution<'_> {
             Op::ProjectField | Op::FieldPlace => {
                 let (Node::Expression(ordinal) | Node::Place(ordinal)) = node else { return None; };
                 let SemanticLookup::Found(SemanticProjection::Field { owner, name, bits: None, raw_receiver: false }) =
-                    self.projection(root, ordinal) else { return None; };
+                    self.value_projection(root, ordinal) else { return None; };
                 if op.operation == Op::FieldPlace {
                     let Value::Place(place) = one(&state.values, child(Role::PlaceBase)?)? else { return None; };
                     Some(vec![Value::Place(SymbolicPlace::Field { source: Box::new(place.clone()), owner, name })])
@@ -1608,6 +1653,38 @@ mod tests {
     }
 
     #[test]
+    fn prepared_check_exports_only_the_requested_file_of_a_failed_contract() {
+        let source = SourceIdentity::new("project".into(), "p".into(), "main.w".into(), "r1".into());
+        let parse = parse_source(source.clone(), r#"%%start
+            core.require(false, {
+                .stdout = "selected";
+                .stderr = "";
+                .code = 0;
+                .files = [{.path = "chosen.json"; .state = {.amount = 42;};}];
+            });
+        %%end"#.into(), &[]);
+        assert!(parse.diagnostics.is_empty(), "{:?}", parse.diagnostics);
+        let prepared = prepare_scalar_project(
+            vec![(derive_scalar_declarations_from_cst(parse.result.canonical_cst()), vec![])],
+            vec![source.clone()],
+            ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+        ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let mut evaluator = PreparedExecution::new(&prepared);
+        let SemanticLookup::Found(roots) = evaluator.check_roots(
+            &(&source).into(), crate::symbolic::RootCoverage::MainFlowOnly, &mut NoDemands,
+        ) else { panic!("Check prepares independently of Build"); };
+        let Some(crate::symbolic::ClosedContracts::FirstViolation(output)) =
+            evaluator.finish_closed_contracts(&roots).unwrap() else { panic!("closed failed contract"); };
+        assert_eq!(output.stdout, "selected");
+        assert_eq!(output.code, 0);
+        let [file] = output.files.as_slice() else { panic!("no synthetic outputs"); };
+        assert_eq!(file.path, "chosen.json");
+        let crate::symbolic::AuthoredFileContent::State(state) = &file.content else { panic!("typed state"); };
+        assert_eq!(state["value"]["amount"], serde_json::json!({"type":{"kind":"i32"},"value":42}));
+        assert!(state.get("trace").is_none());
+    }
+
+    #[test]
     fn require_emits_only_the_authored_output_on_the_false_arm() {
         let result = execute("tested",
             r#"bool(bool) tested = fn(condition) {
@@ -1633,6 +1710,8 @@ mod tests {
         assert!(result.pending.is_empty());
         assert_eq!(result.returns.len(), 1);
         assert!(result.contract_failures.is_empty());
+        let [discard] = result.narrow_discards.as_slice() else { panic!("one discarded arrival"); };
+        assert_eq!(discard.path.fact(&Condition::Input(BooleanInput(21))), ConditionFact::AlwaysFalse);
     }
 
     #[test]
@@ -1648,10 +1727,10 @@ mod tests {
     #[test]
     fn literal_destination_and_field_read_preserve_distinct_nominal_members() {
         let result = execute("read_record",
-            "struct R { u8 first; u8 second; } u8() read_record = fn { R r = { .second = 19; .first = 3; }; r.second };", &[]);
+            "struct R { u8 first; u8 second; } u8() read_record = fn { R r = { .second = 19; .first = 3; }; R q = { .second = r.first; .first = r.second; }; q.second };", &[]);
         assert!(result.pending.is_empty());
         let [state] = result.returns.as_slice() else { panic!("one outcome"); };
-        assert!(matches!(&state.outputs[..], [Value::Integer(value)] if value == &Term::constant(19)));
+        assert!(matches!(&state.outputs[..], [Value::Integer(value)] if value == &Term::constant(3)));
     }
 
     #[test]

@@ -128,6 +128,32 @@ impl<V> Default for Memory<V> {
 }
 
 impl<V> Memory<V> {
+    /// Check identity of the exact persistent store, not equality of
+    /// values under separately allocated/released cell versions.
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        match (&self.root, &other.root) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
+    /// No input-visible storage has changed. New private cells are not
+    /// evidence of an observable write; a caller separately verifies that
+    /// they do not escape and that no non-memory effect occurred.
+    pub fn preserves_entry_cells(&self, entry: &Self) -> bool {
+        let mut stack = Vec::new();
+        if let Some(root) = &entry.root { stack.push(root.as_ref()); }
+        while let Some(node) = stack.pop() {
+            if self.observe(&node.id).is_none_or(|current| current.version != &node.version) {
+                return false;
+            }
+            if let Some(left) = &node.left { stack.push(left.as_ref()); }
+            if let Some(right) = &node.right { stack.push(right.as_ref()); }
+        }
+        true
+    }
+
     pub fn reserve(&mut self, ids: &mut EvaluationIds) -> CellId {
         let id = CellId(ids.next());
         self.set(id.clone(), ids.change(), CellState::Unwritten);
@@ -270,7 +296,13 @@ mod tests {
         assert!(mem.write(&mut ids, &cells[5], 70));
         let entry_snapshot = mem.clone();
         let mut sibling = mem.clone();
+        assert!(mem.same_snapshot(&entry_snapshot));
+        let mut local_only = mem.clone();
+        local_only.reserve(&mut ids);
+        assert!(!local_only.same_snapshot(&entry_snapshot));
+        assert!(local_only.preserves_entry_cells(&entry_snapshot));
         assert!(mem.write(&mut ids, &cells[5], 71));
+        assert!(!mem.preserves_entry_cells(&entry_snapshot));
         assert!(sibling.write(&mut ids, &cells[5], 72));
         let old = entry_snapshot.observe(&cells[5]).unwrap();
         assert_eq!(old.state, &CellState::Initialized(70));

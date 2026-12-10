@@ -76,6 +76,14 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
+    pub fn value_projection(&mut self, root: &SemanticExecutionAddress, ordinal: usize)
+        -> SemanticLookup<SemanticProjection>
+    {
+        only(self.reads.read(SemanticQuery::ValueProjection { root: root.clone(), ordinal }), |fact| match fact {
+            SemanticFact::Projection(projection) => Some(projection), _ => None,
+        })
+    }
+
     pub(super) fn analysis_container(&mut self, root: &SemanticExecutionAddress, ordinal: usize)
         -> SemanticLookup<AnalysisContainer>
     {
