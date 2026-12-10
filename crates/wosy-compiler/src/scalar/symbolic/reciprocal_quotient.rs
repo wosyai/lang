@@ -261,6 +261,75 @@ impl ReciprocalQuotient {
 }
 
 
+/// Exact n - trunc(n/d)*d, with both observed operand coordinates.
+/// Its enclosure is not a new independent integer or a dense image.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DivisorRemainder {
+    quotient: ReciprocalQuotient,
+    numerator_negative: bool,
+    divisor_negative: bool,
+}
+
+impl DivisorRemainder {
+    pub(super) fn observed(ty: &IntegerType, path: &PathCondition, numerator: &Value, divisor: &Value)
+        -> Option<Self>
+    {
+        // The mechanical operation is only modeled when the actual
+        // quotient is defined, including the signed minimum case.
+        let quotient = ReciprocalQuotient::observed(ty, path, numerator, divisor)?;
+        let numerator_negative = super::pure::integer_bounds(path, numerator)?.high? < BigInt::ZERO;
+        let divisor_negative = super::pure::integer_bounds(path, divisor)?.high? < BigInt::ZERO;
+        Some(Self { quotient, numerator_negative, divisor_negative })
+    }
+
+    pub(super) fn bounds(&self, path: &PathCondition) -> Option<IntegerBounds> {
+        let numerator = self.quotient.numerator.bounds(path);
+        let denominator = self.quotient.denominator.bounds(path);
+        if numerator.low? < BigInt::ZERO || denominator.low? <= BigInt::ZERO { return None; }
+        let maximum = numerator.high?.min(denominator.high? - 1_u8);
+        if self.numerator_negative {
+            Some(IntegerBounds { low: Some(-maximum), high: Some(BigInt::ZERO) })
+        } else {
+            Some(IntegerBounds { low: Some(BigInt::ZERO), high: Some(maximum) })
+        }
+    }
+
+    pub(super) fn against(&self, path: &PathCondition, other: &Value, relation: Relation) -> Option<Condition> {
+        if matches!(other, Value::DivisorRemainder(_)) { return None; }
+        self.bounds(path)?;
+        let numerator = match &self.quotient.numerator {
+            Numerator::Fixed(value) => Value::Integer(super::Term::constant(
+                if self.numerator_negative { -value } else { value.clone() })),
+            Numerator::Affine(value) => Value::ScaledInteger(
+                if self.numerator_negative { value.negated() } else { value.clone() }),
+        };
+        let divisor = if self.divisor_negative { self.quotient.denominator.negated() }
+            else { self.quotient.denominator.clone() };
+        let same_as = |input: &Value| super::pure::integer_comparison(path, other, input, Relation::Eq)
+            .is_some_and(|test| path.fact(&test) == ConditionFact::AlwaysTrue);
+        if same_as(&Value::ScaledInteger(divisor)) {
+            // Every defined remainder lies strictly inside (-|d|, |d|).
+            let sign = if self.divisor_negative { 1_i8 } else { -1_i8 };
+            let delta = IntegerBounds { low: Some(sign.into()), high: Some(sign.into()) };
+            return delta.decide_zero(relation).map(Condition::Constant);
+        }
+        let quotient_zero = self.quotient.compare_constant(path, &BigInt::ZERO, Relation::Eq);
+        if quotient_zero.as_ref().is_some_and(|zero| path.fact(zero) == ConditionFact::AlwaysTrue) {
+            return super::pure::integer_comparison(path, &numerator, other, relation);
+        }
+        if !same_as(&numerator) { return None; }
+        let relation = if self.numerator_negative { super::scalar_order::reverse_relation(relation) } else { relation };
+        // A nonnegative remainder is at most its numerator; equality is
+        // exactly the zero-quotient path (d is known nonzero).
+        match relation {
+            Relation::Le => Some(Condition::Constant(true)),
+            Relation::Gt => Some(Condition::Constant(false)),
+            Relation::Eq | Relation::Ge => quotient_zero,
+            Relation::Ne | Relation::Lt => Some(Condition::Not(Box::new(quotient_zero?))),
+        }
+    }
+}
+
 // Integer Newton iteration from a power-of-two upper bound. Work is
 // determined by the actual numerator width, not its number of values.
 fn square_root(value: &BigInt) -> BigInt {

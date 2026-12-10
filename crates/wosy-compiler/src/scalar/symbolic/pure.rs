@@ -442,9 +442,18 @@ impl PureOp {
                     // when neither argument is fixed. The remainder must
                     // still be computed from those same live operands.
                     let Some(quotient) = fixed_varying_quotient(ty, path, left, right) else {
-                        if remainder { return first_unit_remainder(path, left, right); }
-                        let quotient_on = |row: &PathCondition| super::ReciprocalQuotient::observed(ty, row, left, right)
-                            .map(|value| Value::ReciprocalQuotient(std::sync::Arc::new(value)));
+                        if remainder {
+                            if let Some(result) = first_unit_remainder(path, left, right) { return Some(result); }
+                        }
+                        let quotient_on = |row: &PathCondition| {
+                            if remainder {
+                                super::DivisorRemainder::observed(ty, row, left, right)
+                                    .map(|value| Value::DivisorRemainder(std::sync::Arc::new(value)))
+                            } else {
+                                super::ReciprocalQuotient::observed(ty, row, left, right)
+                                    .map(|value| Value::ReciprocalQuotient(std::sync::Arc::new(value)))
+                            }
+                        };
                         if let Some(value) = quotient_on(path) { return one(value); }
                         // The ordinary sign cut is a partition of the
                         // *existing* numerator, not a fresh magnitude or
@@ -670,6 +679,22 @@ pub(super) fn as_difference(value: &Value) -> Option<Difference> {
 pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Value, relation: Relation)
     -> Option<Condition>
 {
+    if matches!(left, Value::DivisorRemainder(_)) || matches!(right, Value::DivisorRemainder(_)) {
+        if matches!((left, right), (Value::DivisorRemainder(a), Value::DivisorRemainder(b)) if a == b) {
+            return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+        }
+        if let Value::DivisorRemainder(value) = left {
+            if let Some(test) = value.against(path, right, relation) { return Some(test); }
+        }
+        if let Value::DivisorRemainder(value) = right {
+            if let Some(test) = value.against(path, left, super::scalar_order::reverse_relation(relation)) { return Some(test); }
+        }
+        let (a, b) = (integer_bounds(path, left)?, integer_bounds(path, right)?);
+        return super::IntegerBounds {
+            low: a.low.zip(b.high).map(|(x, y)| x - y),
+            high: a.high.zip(b.low).map(|(x, y)| x - y),
+        }.decide_zero(relation).map(Condition::Constant);
+    }
     if matches!(left, Value::ReciprocalQuotient(_)) || matches!(right, Value::ReciprocalQuotient(_)) {
         if let (Value::ReciprocalQuotient(a), Value::ReciprocalQuotient(b)) = (left, right) {
             if a == b { return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge))); }
@@ -1005,6 +1030,7 @@ pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<supe
         Value::IntegerQuotient(value) => Some(value.bounds(path)),
         Value::IntegerProduct(value) => value.bounds(path),
         Value::ReciprocalQuotient(value) => value.bounds(path),
+        Value::DivisorRemainder(value) => value.bounds(path),
         Value::MachineResidue(value) => Some(value.bounds(path)),
         Value::ScaledInteger(value) => Some(value.bounds(path)),
         Value::FloatIntegerProjection(value) => value.bounds(path),

@@ -56,7 +56,7 @@ pub use float_integer::FloatIntegerProjection;
 mod integer_quotient;
 mod integer_product;
 mod reciprocal_quotient;
-pub use reciprocal_quotient::ReciprocalQuotient;
+pub use reciprocal_quotient::{DivisorRemainder, ReciprocalQuotient};
 pub use integer_product::IntegerProduct;
 pub use integer_quotient::IntegerQuotient;
 mod machine_residue;

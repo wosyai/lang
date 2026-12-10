@@ -41,6 +41,7 @@ pub enum Value {
     IntegerQuotient(super::IntegerQuotient),
     IntegerProduct(Arc<super::IntegerProduct>),
     ReciprocalQuotient(Arc<super::ReciprocalQuotient>),
+    DivisorRemainder(Arc<super::DivisorRemainder>),
     MachineResidue(super::MachineResidue),
     ScaledInteger(super::ScaledInteger),
     Char(char),
@@ -711,7 +712,7 @@ impl Value {
     /// Recognition of an integer observation without exposing its internal
     /// term representation to a Proof or Build consumer.
     pub fn is_integer(&self) -> bool {
-        matches!(self, Self::Integer(_) | Self::IntegerDifference(_) | Self::IntegerQuotient(_) | Self::IntegerProduct(_) | Self::ReciprocalQuotient(_) | Self::MachineResidue(_) | Self::ScaledInteger(_) | Self::DependentLayout(_) | Self::FloatIntegerProjection(_))
+        matches!(self, Self::Integer(_) | Self::IntegerDifference(_) | Self::IntegerQuotient(_) | Self::IntegerProduct(_) | Self::ReciprocalQuotient(_) | Self::DivisorRemainder(_) | Self::MachineResidue(_) | Self::ScaledInteger(_) | Self::DependentLayout(_) | Self::FloatIntegerProjection(_))
     }
 
     pub fn input_bool(input: BooleanInput) -> Self { Self::Bool(Condition::Input(input)) }
