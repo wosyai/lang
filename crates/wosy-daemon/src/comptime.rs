@@ -180,6 +180,58 @@ pub fn watch_evidence(
     Ok(WatchEvidence { rules, files, nodes, fingerprints })
 }
 
+/// Canonical compiled evaluator bytes and their compiler encoding identity.
+/// Its outgoing relation is the ABI schema, not the current source
+/// position. A reached invocation associates this node with its own
+/// source evidence; editing another declaration need not change this IR.
+#[cfg(feature = "compiler-kernel")]
+pub struct EvaluatorCode(Node);
+
+#[cfg(feature = "compiler-kernel")]
+impl EvaluatorCode {
+    const HEADER: &'static [u8] = b"WOSY-COMPTIME-LLVM-1\0";
+
+    pub fn from_partition(
+        partition: &wosy_compiler::LlvmPartition, emitter: [u8; 32], schema: &Node,
+    ) -> Result<Self, Error> {
+        if schema.kind() != NodeKind::ComptimeResultSchema || partition.functions.is_empty() {
+            return Err(Error::Invalid("comptime evaluator lacks an emitted function or typed result schema"));
+        }
+        let mut data = Vec::from(Self::HEADER);
+        data.extend(emitter);
+        partition.write_text(&mut data)?;
+        Ok(Self(Node::new(NodeKind::ComptimeEvaluatorIr, data, vec![
+            Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: schema.id()? },
+        ])?))
+    }
+
+    pub fn node(&self) -> &Node { &self.0 }
+
+    pub fn into_node(self) -> Node { self.0 }
+
+    /// Produce executable wire IR from the exact graph node, never from a
+    /// parallel source artifact supplied by the client.
+    pub fn request(
+        &self, anchor: &FragmentAnchor, expected: &ComptimeInputs,
+    ) -> Result<wosy_protocol::ComptimeFragment, Error> {
+        if self.0.id()? != expected.fragment_ir
+            || self.0.edge(EdgeKind::DerivedFrom, 0) != Some(expected.result_schema)
+            || anchor.authored.package.0 != expected.package
+            || anchor.authored.identifier != expected.identifier
+        {
+            return Err(Error::Invalid("compiled evaluator does not match its admitted specialization"));
+        }
+        let code = self.0.data().strip_prefix(Self::HEADER)
+            .and_then(|bytes| bytes.get(32..)).filter(|bytes| !bytes.is_empty())
+            .ok_or(Error::Invalid("compiled evaluator contains no canonical IR"))?;
+        Ok(wosy_protocol::ComptimeFragment {
+            fragment: anchor.node.id()?.wire(), declaration: expected.declaration(),
+            specialization: wosy_protocol::Identity(expected.specialize),
+            evaluator_ir: code.to_vec(), expected_inputs: expected.key()?.wire(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ComptimeInputs {
     /// Stable package identity; changing an unrelated file should not

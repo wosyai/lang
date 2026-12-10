@@ -123,6 +123,7 @@ pub enum NodeKind {
     FileLineageIndex,
     FileIncarnation,
     ComptimeLookup,
+    ComptimeEvaluatorIr,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
