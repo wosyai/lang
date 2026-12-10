@@ -194,6 +194,7 @@ pub struct SemanticQualifiedArrayField {
     pub projection: SemanticProjection,
     pub element: SemanticType,
     pub widened_length: Option<u64>,
+    pub existing_runtime_value: bool,
 }
 
 /// A guard demanded by this exact prepared place, independent of its
@@ -732,8 +733,12 @@ impl<'a> Execution<'a> {
         if !matches!(prepared.semantic_allocator_protocol(&owner), SemanticLookup::Found(_)) {
             return SemanticLookup::Unavailable;
         }
+        let existing_runtime_value = occurrences.get(value).is_some_and(|row| row.operation == SemanticOperation::ReadName)
+            && matches!(self.ty(value).and_then(|ty| ty.substitute_arguments(arguments)),
+                Some(SemanticType::RuntimeArray { element: source }) if source == element);
         SemanticLookup::Found(SemanticQualifiedArrayField { authored_initializer, literal, position, allocator: SemanticNode::Expression(allocator),
-            allocator_type, projection, element: *element, widened_length: super::qualified_fixed_widening(structure, occurrences, value) })
+            allocator_type, projection, element: *element, widened_length: super::qualified_fixed_widening(structure, occurrences, value),
+            existing_runtime_value })
     }
 
     fn checked_access_site(

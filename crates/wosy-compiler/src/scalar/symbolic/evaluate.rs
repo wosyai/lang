@@ -2855,14 +2855,17 @@ impl PreparedExecution<'_> {
                         let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
                         let widest = graph.successors(Point::Leave(Node::Expression(value))).iter().any(|edge|
                             edge.to == (Point::MaterializeQualifiedArray { value }) && edge.guard == Guard::Next);
-                        let routable = qualified == Some(true) && (widest || matches!(self.operation(root, value),
-                            SemanticLookup::Found(operation) if matches!(operation.operation,
-                                Op::GenerateArray | Op::ConstructArray | Op::SelectValue | Op::Match | Op::Block)));
-                        let site = if routable { self.qualified_array_field(root, value, arguments) }
+                        let site = if qualified == Some(true) { self.qualified_array_field(root, value, arguments) }
                             else { SemanticLookup::Unavailable };
-                        let SemanticLookup::Found(field) = site else {
-                            // Do not run a context that has no classified
-                            // allocation and could fail before initialization.
+                        let routable = widest || matches!(self.operation(root, value),
+                            SemanticLookup::Found(operation) if matches!(operation.operation,
+                                Op::GenerateArray | Op::ConstructArray | Op::SelectValue | Op::Match | Op::Block));
+                        let Some(field) = (match site {
+                            SemanticLookup::Found(field) if routable || field.existing_runtime_value => Some(field),
+                            _ => None,
+                        }) else {
+                            // A context with no classified backing transfer
+                            // cannot license an invented initializer result.
                             result.pending.push(PendingExecution { root: root.clone(),
                                 trace: state.trace, point, path: state.path });
                             break 'step;
@@ -2941,6 +2944,20 @@ impl PreparedExecution<'_> {
                         };
                         frame.qualified_array_commits.insert(field.authored_initializer, generation);
                         frame.values.insert(node, vec![installed]);
+                    } else if self.is_qualified_array_field_value(root, occurrence) == Some(true) {
+                        let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+                        if let SemanticLookup::Found(field) = self.qualified_array_field(root, occurrence, arguments) {
+                            if field.existing_runtime_value {
+                                // Contextual selection forwards the existing
+                                // descriptor. It supplies no new acquisition,
+                                // release authority, or array identity.
+                                let Some(generation) = one(&frame.values, node).and_then(array_generation) else {
+                                    result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
+                                    break 'step;
+                                };
+                                frame.qualified_array_commits.insert(field.authored_initializer, generation.clone());
+                            }
+                        }
                     }
                     let awaits_widening = matches!(point, Point::Leave(_)) && graph.successors(point).iter().any(|edge|
                         edge.to == (Point::MaterializeQualifiedArray { value: occurrence }));
@@ -6587,8 +6604,8 @@ impl PreparedExecution<'_> {
                     let Role::AggregateFieldAllocator(position) = operand.role else { unreachable!(); };
                     let value = child(Role::AggregateField(position))?;
                     let Node::Expression(field) = value else { return None; };
-                    let Some(Value::ReboundArray(backing)) = one(&state.values, value) else { return None; };
-                    if state.qualified_array_commits.get(&field) != Some(&backing.generation) { return None; }
+                    let generation = one(&state.values, value).and_then(array_generation)?;
+                    if state.qualified_array_commits.get(&field) != Some(generation) { return None; }
                 }
                 let mut fields = BTreeMap::new();
                 let mut projected_bits = false;
