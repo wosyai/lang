@@ -3,8 +3,8 @@
 //! obligations, and dynamic dispatch cannot be inferred from them.
 
 use super::ownership_closures::DescriptorDemand;
-use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginFacts};
-use super::ownership_origins::{Loan, Origins};
+use super::ownership_flow::{BodyObservations, IncomingSource, LocalOriginFacts};
+use super::ownership_origins::Loan;
 use super::ownership_subplaces::Segment;
 use super::ownership_specialization::Context;
 use super::{SemanticExecutionAddress, SemanticInvocationTarget};
@@ -188,10 +188,8 @@ pub(super) fn summarize_calls(
             let ports = loans.iter().map(|loan| start + loan.0).collect();
             outputs.insert((body.clone(), position, Vec::new()), ports);
         }
-        let mut solver = Origins::new(&facts.graph);
-        for (output, point, origin) in &facts.projected_returns {
-            let ports = ownership_flow::reaching_loans(&mut solver, *point, *origin)
-                .into_iter().map(|loan| start + loan.0).collect();
+        for (output, loans) in &summary.projected_outputs {
+            let ports = loans.iter().map(|loan| start + loan.0).collect();
             outputs.insert((body.clone(), output.output, output.suffix.clone()), ports);
         }
         for (index, ordered) in summary.arguments.iter().enumerate() {
@@ -207,10 +205,8 @@ pub(super) fn summarize_calls(
             DescriptorDemand::Invocation { index } => Some((index, row)),
             _ => None,
         }).collect::<BTreeMap<_, _>>();
-        let mut solver = Origins::new(&facts.graph);
-        let projected_arguments = facts.projected_arguments.iter().map(|(input, point, origin)| {
-            let ports = ownership_flow::reaching_loans(&mut solver, *point, *origin)
-                .into_iter().map(|loan| start + loan.0).collect::<Vec<_>>();
+        let projected_arguments = observed.call_ports.projected_arguments.iter().map(|(input, loans)| {
+            let ports = loans.iter().map(|loan| start + loan.0).collect::<Vec<_>>();
             ((input.invocation, input.position, &input.suffix), ports)
         }).collect::<BTreeMap<_, _>>();
         for loan in &facts.call_loans {

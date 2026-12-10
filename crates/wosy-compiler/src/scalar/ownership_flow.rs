@@ -971,21 +971,31 @@ fn refine_conflicts(
 
 }
 
-/// First-stage call entries and exits. The context-sensitive consumer
-/// substitutes these typed ports without rebuilding the local dataflow.
+/// Snapshot-local call entries and exits. Use the same path refinement
+/// as ordinary accesses; coarse candidates are not executable return
+/// evidence. The context solver substitutes only these actual ports.
 pub(super) struct CallPorts {
     pub(super) arguments: Vec<BTreeMap<usize, Vec<Loan>>>,
     pub(super) outputs: BTreeMap<usize, Vec<Loan>>,
+    pub(super) projected_arguments: Vec<(ProjectedArgumentDemand, Vec<Loan>)>,
+    pub(super) projected_outputs: Vec<(ProjectedReturnDemand, Vec<Loan>)>,
 }
 
-fn coarse_call_ports(facts: &LocalOriginFacts, solver: &Origins<'_>) -> CallPorts {
-    let arguments = facts.calls.iter().map(|row| row.arguments.iter().map(|(&position, &origin)| {
-        (position, solver.candidate_loans(row.point, origin).collect())
-    }).collect()).collect();
-    let outputs = facts.checked_returns.iter().map(|&(position, point, origin)|
-        (position, solver.candidate_loans(point, origin).collect())
+fn call_ports(
+    facts: &LocalOriginFacts,
+    solver: &mut Origins<'_>,
+    outputs: BTreeMap<usize, Vec<Loan>>,
+) -> CallPorts {
+    let arguments = facts.calls.iter().map(|row| row.arguments.iter().map(|(&position, &origin)|
+        (position, reaching_loans(solver, row.point, origin))).collect()
     ).collect();
-    CallPorts { arguments, outputs }
+    let projected_arguments = facts.projected_arguments.iter().map(|(input, point, origin)|
+        (input.clone(), reaching_loans(solver, *point, *origin))
+    ).collect();
+    let projected_outputs = facts.projected_returns.iter().map(|(output, point, origin)|
+        (output.clone(), reaching_loans(solver, *point, *origin))
+    ).collect();
+    CallPorts { arguments, outputs, projected_arguments, projected_outputs }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1152,7 +1162,7 @@ pub(super) fn observe_body(
     let returns = returned_loan_candidates(facts, &mut solver);
     let resources = resource_provenance(facts, &mut solver);
     let resource_continuations = resource_continuations(facts, &resources, &mut solver);
-    let call_ports = coarse_call_ports(facts, &solver);
+    let call_ports = call_ports(facts, &mut solver, returns.clone());
     let (moved_storage, unresolved_transfers) = move_candidates(facts);
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     BodyObservations { call_ports, returns, resources, borrow_candidates, access_candidates, descriptors,
