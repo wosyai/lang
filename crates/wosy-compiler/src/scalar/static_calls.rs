@@ -315,6 +315,10 @@ impl PreparedScalarProject {
         Ok(self)
     }
 
+    pub fn effective_checked_access_policy_source(&self) -> Option<&SourceIdentity> {
+        self.checked_access_policy().map(|policy| &policy.selected().source)
+    }
+
     pub(super) fn checked_access_policy(&self) -> Option<&super::checked_access_policy::CheckedAccessPolicy> {
         self.checked_access_policy.as_ref()
     }

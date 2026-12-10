@@ -429,6 +429,10 @@ impl PreparedExecution<'_> {
         resolver: &mut dyn RegionInputs,
     ) -> SemanticLookup<CheckRoots> {
         self.use_check_policy_scope();
+        // A target product may not omit its selected standard access
+        // policy. An isolated region observation is still useful
+        // without an artifact's policy selection.
+        self.requires_checked_access_policy = selection.is_some();
         let mut ids = EvaluationIds::default();
         if let Some((artifact, _)) = selection { resolver.set_target_artifact_scope(Some(artifact)); }
         let main = self.partition_target_with_ids(root, &mut ids, resolver);

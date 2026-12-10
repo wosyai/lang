@@ -26,6 +26,7 @@ pub struct PreparedExecution<'p> {
     reads: SemanticQuerySession<'p>,
     pub(super) graphs: HashMap<SemanticExecutionAddress, Arc<super::ExecutionGraph>>,
     pub(super) prepared: &'p PreparedScalarProject,
+    pub(super) requires_checked_access_policy: bool,
 }
 
 fn module_of(root: &SemanticExecutionAddress) -> Option<&SemanticModuleId> {
@@ -41,7 +42,8 @@ fn module_of(root: &SemanticExecutionAddress) -> Option<&SemanticModuleId> {
 
 impl<'p> PreparedExecution<'p> {
     pub fn new(project: &'p PreparedScalarProject) -> Self {
-        Self { reads: project.semantic_queries(), graphs: HashMap::new(), prepared: project }
+        Self { reads: project.semantic_queries(), graphs: HashMap::new(), prepared: project,
+            requires_checked_access_policy: false }
     }
 
     /// Opt in only in the Check driver and its proof subregions. Runtime

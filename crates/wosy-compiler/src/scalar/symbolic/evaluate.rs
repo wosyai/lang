@@ -2827,7 +2827,7 @@ impl PreparedExecution<'_> {
                 if let Point::Leave(Node::Place(occurrence)) | Point::Execute(Node::Place(occurrence)) = point {
                     if frame.checked_access_after == Some(point) {
                         frame.checked_access_after = None;
-                    } else if self.prepared.checked_access_policy().is_some() {
+                    } else if self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some() {
                         let non_null = matches!(point, Point::Execute(_));
                         let request = if non_null { self.checked_pointer_access(root, occurrence, frame) }
                             else { self.runtime_array_access(root, occurrence, frame, &state.memory) };
