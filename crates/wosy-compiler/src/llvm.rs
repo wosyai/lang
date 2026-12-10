@@ -325,8 +325,7 @@ struct EmitState<'ctx, 'module> {
     indirect_checked_returns: BTreeSet<(u32, u32, usize)>,
     checked_owner_flags: BTreeMap<String, inkwell::values::IntValue<'ctx>>,
     checked_release_receipts: BTreeMap<String, runtime_array::AllocatorRelease<'ctx>>,
-    call_owner_flags: BTreeMap<usize, inkwell::values::IntValue<'ctx>>,
-    call_release_receipts: BTreeMap<usize, runtime_array::AllocatorRelease<'ctx>>,
+    call_owner_receipts: BTreeMap<usize, owner_receipt::CallOwnerReceipt<'ctx>>,
     return_owner_flags: BTreeMap<usize, inkwell::values::IntValue<'ctx>>,
     return_owner_slots: BTreeMap<usize, PointerValue<'ctx>>,
     // A constructed aggregate's extractvalue is not the original pointer
@@ -3090,15 +3089,15 @@ fn transition_automatic_return_result_binding_initialization(
             .get(&(span.start, span.end, output))
             .ok_or_else(|| format!("missing validated checked-call owner at {span:?}"))?
         {
-            CheckedCallOwner::Fresh => (true, state.call_owner_flags.get(&output).copied()),
+            CheckedCallOwner::Fresh => (true, state.call_owner_receipts.get(&output).map(|receipt| receipt.owned())),
             CheckedCallOwner::Borrowed => (false, None),
             CheckedCallOwner::Mixed => (
                 true,
                 Some(
                     state
-                        .call_owner_flags
+                        .call_owner_receipts
                         .get(&output)
-                        .copied()
+                        .map(|receipt| receipt.owned())
                         .ok_or_else(|| format!("missing mixed-call owner flag at {span:?}"))?,
                 ),
             ),
@@ -3111,11 +3110,11 @@ fn transition_automatic_return_result_binding_initialization(
     };
     if source {
         let release = match value {
-            ScalarExpression::Call { .. } => state.call_release_receipts.get(&output),
-            ScalarExpression::Name { name: source, .. } => state.checked_release_receipts.get(source),
+            ScalarExpression::Call { .. } => state.call_owner_receipts.get(&output).and_then(|receipt| receipt.release()),
+            ScalarExpression::Name { name: source, .. } => state.checked_release_receipts.get(source).copied(),
             _ => None,
         };
-        if let Some(release) = release.copied() {
+        if let Some(release) = release {
             state.checked_release_receipts.insert(name.to_owned(), release);
         }
         if let Some(owner_flag) = owner_flag {
@@ -3586,8 +3585,7 @@ fn emit_function<'ctx, 'module>(
         indirect_checked_returns: ownership::indirect_checked_returns(reference_cfg),
         checked_owner_flags: BTreeMap::new(),
         checked_release_receipts: BTreeMap::new(),
-        call_owner_flags: BTreeMap::new(),
-        call_release_receipts: BTreeMap::new(),
+        call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         selected_return_places: HashMap::new(),
@@ -3817,8 +3815,7 @@ fn emit_main<'ctx, 'module>(
         indirect_checked_returns: BTreeSet::new(),
         checked_owner_flags: BTreeMap::new(),
         checked_release_receipts: BTreeMap::new(),
-        call_owner_flags: BTreeMap::new(),
-        call_release_receipts: BTreeMap::new(),
+        call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         selected_return_places: HashMap::new(),
@@ -4023,8 +4020,7 @@ fn emit_project_function<'ctx, 'module>(
         indirect_checked_returns: ownership::indirect_checked_returns(reference_cfg),
         checked_owner_flags: BTreeMap::new(),
         checked_release_receipts: BTreeMap::new(),
-        call_owner_flags: BTreeMap::new(),
-        call_release_receipts: BTreeMap::new(),
+        call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         selected_return_places: HashMap::new(),
@@ -4281,8 +4277,7 @@ fn emit_project_main<'ctx, 'module>(
         indirect_checked_returns: BTreeSet::new(),
         checked_owner_flags: BTreeMap::new(),
         checked_release_receipts: BTreeMap::new(),
-        call_owner_flags: BTreeMap::new(),
-        call_release_receipts: BTreeMap::new(),
+        call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
         selected_return_places: HashMap::new(),
@@ -7112,7 +7107,7 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                             .unwrap_or_else(|| context.bool_type().const_int(1, false))),
                     ScalarExpression::Call { span, .. } => match state.checked_call_owners.get(&(span.start, span.end, output_position)) {
                         Some(CheckedCallOwner::Fresh) => Some(context.bool_type().const_int(1, false)),
-                        Some(CheckedCallOwner::Mixed) => state.call_owner_flags.get(&output_position).copied(),
+                        Some(CheckedCallOwner::Mixed) => state.call_owner_receipts.get(&output_position).map(|receipt| receipt.owned()),
                         _ => None,
                     },
                     _ => None,
@@ -7160,7 +7155,7 @@ fn materialize_assignment_values<'ctx, 'module, 'expected>(
                 value,
                 ty,
                 provenance: provenance.clone(),
-                call_flag: state.call_owner_flags.get(&output_position).copied(),
+                call_flag: state.call_owner_receipts.get(&output_position).map(|receipt| receipt.owned()),
                 joined_source,
                 checked_replacement_owner,
                 runtime_array_source,

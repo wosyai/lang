@@ -968,7 +968,7 @@ fn emit_selected_call<'ctx, 'module>(
         .basic()
         .ok_or_else(|| "missing closed aggregate original base".to_owned())?
         .into_pointer_value();
-    state.call_owner_flags.clear();
+    state.call_owner_receipts.clear();
     match action.expect("return transport action") {
         CallDestination::Body(action) => {
             let aggregate = state.aggregate.as_mut().expect("closed aggregate call context");

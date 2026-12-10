@@ -44,9 +44,9 @@ pub(super) fn record_forwarded_return_owner_at<'ctx>(
             .ok_or_else(|| format!("missing checked return call at {span:?}"))?
         {
             CheckedCallOwner::Mixed => state
-                .call_owner_flags
+                .call_owner_receipts
                 .get(&source_output)
-                .copied()
+                .map(|receipt| receipt.owned())
                 .ok_or_else(|| format!("missing mixed return owner at {span:?}"))?,
             CheckedCallOwner::Fresh => context.bool_type().const_int(1, false),
             CheckedCallOwner::Borrowed => context.bool_type().const_zero(),
@@ -63,11 +63,11 @@ pub(super) fn record_forwarded_return_owner_at<'ctx>(
     };
     state.return_owner_flags.insert(destination, owner);
     let release = match expression {
-        ScalarExpression::Call { .. } => state.call_release_receipts.get(&source_output),
-        ScalarExpression::Name { name, .. } => state.checked_release_receipts.get(name),
+        ScalarExpression::Call { .. } => state.call_owner_receipts.get(&source_output).and_then(|receipt| receipt.release()),
+        ScalarExpression::Name { name, .. } => state.checked_release_receipts.get(name).copied(),
         _ => None,
     };
-    if let Some(release) = release.copied() {
+    if let Some(release) = release {
         owner_receipt::OwnerReceipt::write_release(
             context, state.builder, state.return_owner_slots[&destination], release,
         )?;

@@ -9,6 +9,24 @@ pub(super) struct OwnerReceipt<'ctx> {
     pub(super) release: runtime_array::AllocatorRelease<'ctx>,
 }
 
+/// A call publishes one entry per result. A private scalar transport
+/// can report that it owns no allocation without inventing a callback.
+#[derive(Clone, Copy)]
+pub(super) enum CallOwnerReceipt<'ctx> {
+    PrivateScalar(inkwell::values::IntValue<'ctx>),
+    Transferred(OwnerReceipt<'ctx>),
+}
+
+impl<'ctx> CallOwnerReceipt<'ctx> {
+    pub(super) fn owned(self) -> inkwell::values::IntValue<'ctx> {
+        match self { Self::PrivateScalar(owned) => owned, Self::Transferred(receipt) => receipt.owned }
+    }
+
+    pub(super) fn release(self) -> Option<runtime_array::AllocatorRelease<'ctx>> {
+        match self { Self::PrivateScalar(_) => None, Self::Transferred(receipt) => Some(receipt.release) }
+    }
+}
+
 fn receipt_type(context: &Context) -> StructType<'_> {
     let pointer = context.ptr_type(AddressSpace::default());
     context.struct_type(&[context.bool_type().into(), pointer.into(), pointer.into(), pointer.into()], false)

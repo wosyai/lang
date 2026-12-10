@@ -3009,10 +3009,9 @@ fn emit_private_scalar_value_call<'ctx>(
     state.builder.build_store(slot, scalar).map_err(builder_error)?;
     let pointer = state.builder.build_select(valid, slot, slot.get_type().const_null(), "scalar_value_reference")
         .map_err(builder_error)?;
-    state.call_owner_flags.clear();
-    state.call_release_receipts.clear();
+    state.call_owner_receipts.clear();
     // A private value result never owns dynamically allocated storage in the caller.
-    state.call_owner_flags.insert(0, context.bool_type().const_zero());
+    state.call_owner_receipts.insert(0, owner_receipt::CallOwnerReceipt::PrivateScalar(context.bool_type().const_zero()));
     Ok(EmitValue::Basic(pointer))
 }
 
@@ -3106,12 +3105,10 @@ pub(super) fn publish_checked_return_sidecars<'ctx>(
     state: &mut EmitState<'ctx, '_>,
     owner_slots: BTreeMap<usize, PointerValue<'ctx>>,
 ) -> Result<(), String> {
-    state.call_owner_flags.clear();
-    state.call_release_receipts.clear();
+    state.call_owner_receipts.clear();
     for (output, slot) in owner_slots {
         let receipt = owner_receipt::OwnerReceipt::read(context, state.builder, slot)?;
-        state.call_owner_flags.insert(output, receipt.owned);
-        state.call_release_receipts.insert(output, receipt.release);
+        state.call_owner_receipts.insert(output, owner_receipt::CallOwnerReceipt::Transferred(receipt));
     }
     Ok(())
 }
