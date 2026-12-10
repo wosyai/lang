@@ -49,6 +49,30 @@ impl CommandPlan {
         self.selection.primary_artifact_name().map_err(|error| std::io::Error::other(error).into())
     }
 
+    /// Ground the selected logical name in the same admitted configuration
+    /// and dependency components as the Check/Build job. The name is not a
+    /// WOSY ABI value or a cache key supplied by the host environment.
+    pub(crate) fn primary_artifact_evidence(
+        &self, selected: &crate::graph::GraphRead<'_>,
+    ) -> Result<(&str, crate::graph::Node), Error> {
+        use crate::graph::{Edge, EdgeKind, Node, NodeKind, RootKind};
+        let snapshot = selected.selected_snapshot()?;
+        let name = self.primary_artifact_name()?;
+        let (package, target, profile) = self.selection.check_dependency.as_ref().map_or(
+            (self.selection.local_package, &self.selection.target, &self.selection.profile),
+            |dependency| (dependency.package, &dependency.target, &dependency.profile),
+        );
+        let edges = [RootKind::ProjectConfig, RootKind::Dependencies].into_iter()
+            .enumerate().map(|(slot, role)| {
+                let to = *snapshot.roots.get(&role).ok_or(Error::Invalid("artifact selection lacks admitted provenance"))?;
+                Ok(Edge { kind: EdgeKind::DerivedFrom, slot: slot as u32, to })
+            }).collect::<Result<Vec<_>, Error>>()?;
+        let fact = Node::new(NodeKind::TargetInput, serde_json::to_vec(&(
+            "primary-language-artifact-v1", package, target, profile, name,
+        ))?, edges)?;
+        Ok((name, fact))
+    }
+
     pub fn load(workspace: &std::path::Path, requested: &crate::prepare::PreparationRequest) -> Result<Self, Error> {
         let target = requested.revision.target.as_ref().ok_or(Error::Invalid("command has no selected target/profile"))?;
         let mut selection = wosy_project::compilation_selection::Selection::load(
