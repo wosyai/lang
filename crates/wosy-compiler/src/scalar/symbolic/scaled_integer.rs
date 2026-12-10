@@ -68,7 +68,7 @@ pub(super) fn compare_scaled(term: Difference, step: BigInt, bias: BigInt, relat
     }
 }
 
-fn floor_quotient(numerator: BigInt, divisor: &BigInt) -> BigInt {
+pub(super) fn floor_quotient(numerator: BigInt, divisor: &BigInt) -> BigInt {
     let (integral, remainder) = (&numerator / divisor, &numerator % divisor);
     if remainder < BigInt::ZERO { integral - 1_u8 } else { integral }
 }

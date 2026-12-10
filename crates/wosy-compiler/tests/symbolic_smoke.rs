@@ -6455,6 +6455,50 @@ fn an_authored_uniform_literal_does_not_need_to_name_an_individual_periodic_lane
 }
 
 #[test]
+fn a_raw_byte_address_preserves_the_actual_reciprocal_index() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "reciprocal-backing.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        unit(*?u8, T) initialize = fn(raw, value) {
+            unsafe { core.store<T>(core.pointer_cast<*?T>(raw), value); }
+        };
+        bool(i64) observed = fn(divisor) {
+            if (divisor >= 334) {
+                unsafe {
+                    *?u8 raw = core.alloc(12, 4, core.global_region());
+                    if (raw == null) { true } else {
+                        u32[3] values = [17, 19, 23];
+                        initialize<u32[3]>(raw, values);
+                        *?u32 base = core.pointer_cast<*?u32>(raw);
+                        i64 index = core.div_trunc<i64>(1000, divisor);
+                        *?u32 lane = core.offset<u32>(base, index);
+                        u32 selected = core.load<u32>(lane);
+                        core.free(raw, core.global_region());
+                        if (divisor <= 500) { selected == 23 }
+                        else { if (divisor <= 1000) { selected == 19 } else { selected == 17 } }
+                    }
+                }
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observed".into(),
+    }).result else { panic!("typed raw reciprocal index"); };
+    let mut execution = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual raw reciprocal index"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty());
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(value)]
+        if row.path.fact(value) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn raw_byte_offsets_keep_the_actual_periodic_typed_array_lane() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "periodic-array-backing.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

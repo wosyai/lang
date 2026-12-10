@@ -106,6 +106,26 @@ impl ReciprocalQuotient {
             && self.denominator.term.right.uses_preexisting_inputs(boundary)
     }
 
+    pub(super) fn compare_scaled_zero(&self, path: &PathCondition, scale: &BigInt, bias: &BigInt, relation: Relation)
+        -> Option<Condition>
+    {
+        if scale == &BigInt::ZERO { return None; }
+        let (scale, bias, relation) = if scale < &BigInt::ZERO {
+            (-scale, -bias, super::scalar_order::reverse_relation(relation))
+        } else { (scale.clone(), bias.clone(), relation) };
+        let ceiling = -bias;
+        let le = |bound| self.compare_constant(path, &super::scaled_integer::floor_quotient(bound, &scale), Relation::Le);
+        match relation {
+            Relation::Le => le(ceiling),
+            Relation::Lt => le(ceiling - 1_u8),
+            Relation::Ge => Some(Condition::Not(Box::new(le(ceiling - 1_u8)?))),
+            Relation::Gt => Some(Condition::Not(Box::new(le(ceiling)?))),
+            Relation::Eq | Relation::Ne if &ceiling % &scale != BigInt::ZERO =>
+                Some(Condition::Constant(relation == Relation::Ne)),
+            Relation::Eq | Relation::Ne => self.compare_constant(path, &(ceiling / scale), relation),
+        }
+    }
+
     pub(super) fn compare_constant(&self, path: &PathCondition, point: &BigInt, relation: Relation) -> Option<Condition> {
         if self.denominator.bounds(path).low? <= BigInt::ZERO { return None; }
         let (point, relation) = if self.negative {

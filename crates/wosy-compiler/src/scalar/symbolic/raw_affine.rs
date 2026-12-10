@@ -1,7 +1,7 @@
 //! Physical byte coordinates resolved from a typed element selection. A
 //! symbolic element coordinate remains symbolic even when its stride is not 1.
 
-use super::{ArrayIndex, Condition, Difference, IntegerBounds, IntegerQuotient, MachineResidue, PathCondition, Relation, ScaledInteger, Term, Value};
+use super::{ArrayIndex, Condition, Difference, IntegerBounds, IntegerQuotient, MachineResidue, PathCondition, ReciprocalQuotient, Relation, ScaledInteger, Term, Value};
 use num_bigint::BigInt;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -18,6 +18,7 @@ pub struct RawByteAddress {
 enum ByteTerm {
     Quotient(IntegerQuotient),
     Periodic { value: MachineResidue, scale: BigInt },
+    Reciprocal { value: Arc<ReciprocalQuotient>, scale: BigInt },
 }
 
 impl RawByteAddress {
@@ -45,6 +46,12 @@ impl RawByteAddress {
                 let mut shifted = self.clone();
                 let terms = shifted.nonlinear.get_or_insert_with(|| Arc::new(Vec::new()));
                 Arc::make_mut(terms).push(ByteTerm::Quotient(value.scaled(&BigInt::from(stride))?));
+                return Some(shifted);
+            }
+            Value::ReciprocalQuotient(value) => {
+                let mut shifted = self.clone();
+                let terms = shifted.nonlinear.get_or_insert_with(|| Arc::new(Vec::new()));
+                Arc::make_mut(terms).push(ByteTerm::Reciprocal { value: Arc::clone(value), scale: stride.into() });
                 return Some(shifted);
             }
             Value::MachineResidue(value) => {
@@ -112,7 +119,8 @@ impl RawByteAddress {
                     fixed += bias;
                     step % alignment == BigInt::ZERO
                 }
-                ByteTerm::Periodic { scale, .. } => scale % alignment == BigInt::ZERO,
+                ByteTerm::Periodic { scale, .. } | ByteTerm::Reciprocal { scale, .. } =>
+                    scale % alignment == BigInt::ZERO,
             }));
         (naturally_aligned && fixed % alignment == BigInt::ZERO)
             || singleton(self.difference_bounds(&Self::zero(), path))
@@ -125,6 +133,7 @@ impl RawByteAddress {
             value += match term {
                 ByteTerm::Quotient(quotient) => singleton(quotient.bounds(path))?,
                 ByteTerm::Periodic { value, scale } => singleton(value.bounds(path))? * scale,
+                ByteTerm::Reciprocal { value, scale } => singleton(value.bounds(path)?)? * scale,
             };
         }
         Some(value)
@@ -231,6 +240,7 @@ impl RawByteAddress {
     fn nonlinear_difference(&self, other: &Self, path: &PathCondition) -> NonlinearDifference {
         let mut quotients = BTreeMap::<IntegerQuotient, BigInt>::new();
         let mut periodics = BTreeMap::<MachineResidue, BigInt>::new();
+        let mut reciprocals = BTreeMap::<Arc<ReciprocalQuotient>, BigInt>::new();
         let mut fixed = BigInt::ZERO;
         for (address, sign) in [(self, 1_i8), (other, -1_i8)] {
             for stored in address.nonlinear.iter().flat_map(|terms| terms.iter()) {
@@ -242,6 +252,14 @@ impl RawByteAddress {
                             let (basis, step, bias) = stored.affine_parts();
                             *quotients.entry(basis).or_default() += step * sign;
                             fixed += bias * sign;
+                        }
+                    }
+                    ByteTerm::Reciprocal { value, scale } => {
+                        let scale = scale * sign;
+                        if let Some(exact) = value.bounds(path).and_then(singleton) {
+                            fixed += exact * scale;
+                        } else {
+                            *reciprocals.entry(Arc::clone(value)).or_default() += scale;
                         }
                     }
                     ByteTerm::Periodic { value, scale } => {
@@ -258,6 +276,7 @@ impl RawByteAddress {
         NonlinearDifference {
             quotients: quotients.into_iter().filter_map(|(basis, scale)| basis.scaled(&scale)).collect(),
             periodics: periodics.into_iter().filter(|(_, scale)| scale != &BigInt::ZERO).collect(),
+            reciprocals: reciprocals.into_iter().filter(|(_, scale)| scale != &BigInt::ZERO).collect(),
             fixed,
         }
     }
@@ -286,6 +305,13 @@ impl RawByteAddress {
         }
         let nonlinear = self.nonlinear_difference(base, path);
         let fixed = nonlinear.fixed;
+        if !nonlinear.reciprocals.is_empty() {
+            let ([], [], [(value, scale)]) = (nonlinear.quotients.as_slice(), nonlinear.periodics.as_slice(),
+                nonlinear.reciprocals.as_slice()) else { return None; };
+            let linear = singleton(self.linear_difference_bounds(base, path))? + &fixed;
+            return (scale == &divisor && linear == BigInt::ZERO)
+                .then(|| ArrayIndex::Reciprocal(Arc::clone(value)));
+        }
         if !nonlinear.periodics.is_empty() {
             let ([], [(value, scale)]) = (nonlinear.quotients.as_slice(), nonlinear.periodics.as_slice())
                 else { return None; };
@@ -327,6 +353,18 @@ impl RawByteAddress {
         }
         let nonlinear = self.nonlinear_difference(other, path);
         let fixed = &nonlinear.fixed;
+        if !nonlinear.reciprocals.is_empty() {
+            if let ([], [], [(value, scale)]) = (nonlinear.quotients.as_slice(), nonlinear.periodics.as_slice(),
+                nonlinear.reciprocals.as_slice())
+            {
+                if let Some(linear) = singleton(self.linear_difference_bounds(other, path)) {
+                    if let Some(predicate) = value.compare_scaled_zero(path, scale, &(linear + fixed), relation) {
+                        return Some(predicate);
+                    }
+                }
+            }
+            return self.difference_bounds(other, path).decide_zero(relation).map(Condition::Constant);
+        }
         if let ([], [(value, scale)]) = (nonlinear.quotients.as_slice(), nonlinear.periodics.as_slice()) {
             if let Ok((term, linear_scale, linear_bias)) = self.difference_or_bounds(other, path) {
                 // An originally periodic address may now be compared
@@ -383,6 +421,7 @@ impl RawByteAddress {
 struct NonlinearDifference {
     quotients: Vec<IntegerQuotient>,
     periodics: Vec<(MachineResidue, BigInt)>,
+    reciprocals: Vec<(Arc<ReciprocalQuotient>, BigInt)>,
     fixed: BigInt,
 }
 
@@ -391,12 +430,15 @@ impl NonlinearDifference {
         let mut low = Some(self.fixed.clone());
         let mut high = low.clone();
         let quotients = self.quotients.iter().map(|term| term.bounds(path));
-        let periodics = self.periodics.iter().map(|(value, scale)| {
-            let range = value.extrema(path).unwrap_or_else(|| value.bounds(path));
+        let scaled = |range: IntegerBounds, scale: &BigInt| {
             let (a, b) = if scale < &BigInt::ZERO { (range.high, range.low) } else { (range.low, range.high) };
             IntegerBounds { low: a.map(|a| a * scale), high: b.map(|b| b * scale) }
-        });
-        for range in quotients.chain(periodics) {
+        };
+        let periodics = self.periodics.iter().map(|(value, scale)|
+            scaled(value.extrema(path).unwrap_or_else(|| value.bounds(path)), scale));
+        let reciprocals = self.reciprocals.iter().map(|(value, scale)|
+            scaled(value.bounds(path).unwrap_or(IntegerBounds { low: None, high: None }), scale));
+        for range in quotients.chain(periodics).chain(reciprocals) {
             low = low.zip(range.low).map(|(a, b)| a + b);
             high = high.zip(range.high).map(|(a, b)| a + b);
         }
