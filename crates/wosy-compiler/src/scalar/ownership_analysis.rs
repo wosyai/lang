@@ -8,7 +8,7 @@ use super::ownership_closures::{observe_descriptors, DescriptorDemand};
 use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginFacts, LoweringError,
     ProjectedArgumentDemand, ProjectedReturnDemand, TransferTarget};
 use super::ownership_index::{IndexResolutions, LiteralIndexComparison};
-use super::ownership_origins::Loan;
+use super::ownership_origins::{Candidate, Loan, Origins, WitnessBirth};
 use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, ResourceIntent};
 use super::ownership_resources::{self, AllocatorVersion, LocalReleaseRoute, PendingRoute, Placement, RegionDemand, ReleaseInputs, ScalarPlacement};
 use super::ownership_specialization::Context;
@@ -85,6 +85,73 @@ pub(super) enum ProofRequest {
     IndexedWrite(SemanticFlowPoint),
     RegionLifetime(AllocatorVersion),
     CapturedEnvironment { at: SemanticFlowPoint, descriptor_use: usize },
+}
+
+/// A diagnostic/symbolic query for this actual conflict only. It does
+/// not assert that all structural witnesses are feasible, nor that one
+/// impossible witness clears the whole conflict.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedConflictWitness {
+    pub(super) start: SemanticFlowPoint,
+    pub(super) trace: Vec<SemanticFlowEdge>,
+    pub(super) active: OriginPort,
+    pub(super) through: Option<OriginPort>,
+}
+
+pub(super) struct OwnershipWitnesses<'a> {
+    local: &'a LocalOriginFacts,
+    observed: &'a BodyObservations,
+    ports: BTreeMap<Loan, OriginPort>,
+    solver: Origins<'a>,
+}
+
+impl<'a> OwnershipWitnesses<'a> {
+    pub(super) fn new(local: &'a LocalOriginFacts, observed: &'a BodyObservations) -> Self {
+        let mut solver = Origins::new(&local.graph);
+        solver.demand(observed.captured_call_values.iter()
+            .filter_map(|row| row.origin.map(|origin| (row.point, origin))));
+        solver.demand(observed.captured_publications.iter()
+            .filter_map(|row| row.origin.map(|origin| (row.point, origin))));
+        Self { local, observed, ports: local.origin_ports(), solver }
+    }
+
+    pub(super) fn conflict(&mut self, request: ProofRequest) -> Vec<PreparedConflictWitness> {
+        let (location, origin, loan, checked) = match request {
+            ProofRequest::BorrowConflict { at, candidate } => {
+                let Some(row) = self.observed.borrow_candidates.get(candidate) else { return Vec::new(); };
+                if self.local.point_anchors[row.location.0] != at { return Vec::new(); }
+                (row.location, row.carrier, row.existing, row.checked.as_ref())
+            }
+            ProofRequest::AccessConflict { at, candidate } => {
+                let Some(row) = self.observed.access_candidates.get(candidate) else { return Vec::new(); };
+                if self.local.places[row.observation].point != at { return Vec::new(); }
+                (self.local.points[&at], row.carrier, row.active, row.checked.as_ref())
+            }
+            _ => return Vec::new(),
+        };
+        let Some(active) = self.ports.get(&loan) else { return Vec::new(); };
+        let anchor_trace = |edges: &[usize]| edges.iter().map(|&edge| edge_anchor(self.local, edge).ok())
+            .collect::<Option<Vec<_>>>();
+        if let Some(checked) = checked {
+            return checked.grants.iter().filter_map(|&grant| {
+                let witness = self.solver.witness_for_grant(location, (origin, loan), (checked.operand, grant))?;
+                let trace = anchor_trace(&witness.trace)?;
+                Some(PreparedConflictWitness { start: self.local.point_anchors[witness.start.0],
+                    trace, active: active.clone(), through: Some(self.ports.get(&grant)?.clone()) })
+            }).collect();
+        }
+        let Some(witness) = self.solver.witness(Candidate { point: location, origin, loan }) else { return Vec::new(); };
+        let (start, edges) = match witness.birth {
+            WitnessBirth::Incoming => (self.local.graph.entry, witness.trace),
+            WitnessBirth::Edge(index) => {
+                let edges = std::iter::once(index).chain(witness.trace).collect::<Vec<_>>();
+                (self.local.graph.edges[index].from, edges)
+            }
+        };
+        let Some(trace) = anchor_trace(&edges) else { return Vec::new(); };
+        vec![PreparedConflictWitness { start: self.local.point_anchors[start.0], trace,
+            active: active.clone(), through: None }]
+    }
 }
 
 fn proof_requests(
