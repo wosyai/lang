@@ -7537,6 +7537,11 @@ fn a_check_narrow_is_not_a_compile_time_default_input() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
         std = namespace std "bootstrap.w";
+        u8() independent_default = fn {
+            core.narrow(false, {.stdout = ""; .stderr = "ordinary default erases analysis gates"; .code = 31; .files = [];});
+            core.add_wrapping<u8>(9, 10)
+        };
+        u8() default_user = fn { core.comp_param("independent", independent_default()) };
         bool(u8) analyze = fn(input) {
             core.narrow(input == 7, {.stdout = ""; .stderr = "runtime input is not a configuration"; .code = 1; .files = [];});
             u8 constrained = core.add_wrapping<u8>(input, 0);
@@ -7552,6 +7557,14 @@ fn a_check_narrow_is_not_a_compile_time_default_input() {
     let SemanticLookup::Found(run) = interpreter.partition_symbolic_callable_with_inputs(typed.template_id().unwrap(), &mut Missing)
         else { panic!("actual abstract caller"); };
     assert!(!run.pending.is_empty() && run.returns.is_empty(), "Narrow did not supply a compiled literal");
+
+    let id = SemanticBodyId { module: (&source).into(), name: "default_user".into() };
+    let SemanticLookup::Found(typed) = prepared.semantic_ordinary_body(&id).result else { panic!("typed default user"); };
+    let SemanticLookup::Found(run) = interpreter.partition_symbolic_callable_with_inputs(typed.template_id().unwrap(), &mut Missing)
+        else { panic!("actual package root, with no selected artifact"); };
+    assert!(run.pending.is_empty() && run.contract_failures.is_empty());
+    assert!(matches!(&run.returns[..], [row] if matches!(&row.outputs[..],
+        [Value::Integer(value)] if value == &Term::constant(19))));
 }
 
 #[test]

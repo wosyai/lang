@@ -1012,16 +1012,21 @@ pub(super) enum EvalPurpose {
     RuntimeObservation,
     SnapshotObservation,
     StaticParameter,
+    IndependentStaticParameter,
     ProofConditioned,
 }
 
 impl EvalPurpose {
     fn observes_snapshot(self) -> bool {
-        matches!(self, Self::SnapshotObservation | Self::StaticParameter)
+        self == Self::SnapshotObservation || self.static_parameter()
     }
 
     fn erases_analysis_contracts(self) -> bool {
-        matches!(self, Self::RuntimeObservation | Self::StaticParameter)
+        self == Self::RuntimeObservation || self.static_parameter()
+    }
+
+    fn static_parameter(self) -> bool {
+        matches!(self, Self::StaticParameter | Self::IndependentStaticParameter)
     }
 }
 
@@ -1036,22 +1041,25 @@ impl RegionInputs for NoDemands {
 /// A default may receive the same already-authenticated compile options
 /// as the target, not an observational proof result or a demanded runtime
 /// input. Ordinary closures and read-only helpers use the shared engine.
-struct StaticParameterInputs<'a>(&'a mut dyn RegionInputs);
+struct StaticParameterInputs<'a> {
+    host: &'a mut dyn RegionInputs,
+    has_artifact: bool,
+}
 
 impl RegionInputs for StaticParameterInputs<'_> {
     fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
         -> Option<Vec<RegionInputOutcome>> { None }
 
     fn compile_parameter(&mut self, site: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
-        self.0.compile_parameter(site)
+        self.host.compile_parameter(site)
     }
 
     fn source_metadata(&mut self, site: PreparedSourceSite<'_>) -> Option<StaticSourceMetadata> {
-        self.0.source_metadata(site)
+        self.host.source_metadata(site)
     }
 
     fn current_artifact(&mut self, site: PreparedSourceSite<'_>) -> Option<Arc<str>> {
-        self.0.current_artifact(site)
+        self.has_artifact.then(|| self.host.current_artifact(site)).flatten()
     }
 }
 
@@ -1278,6 +1286,15 @@ impl Frame {
 /// A compile-time expression is an isolated scheduler island, not a
 /// synthetic invocation. The caller's original flight remains retained
 /// while the island accounts for all its returning and open paths.
+#[derive(Clone, Copy)]
+enum StaticDefaultScope {
+    Ordinary,
+    /// No caller facts or external storage authority from Check.
+    Independent,
+    /// A nested default may read values formed by its detached parent.
+    IndependentContinuation,
+}
+
 struct DefaultIsland {
     caller: (Point, Arrival),
     site: RuntimeResolvedParameterSite,
@@ -1541,22 +1558,44 @@ impl ExecutionIsland {
 
     fn parameter_default(
         caller: Arrival, point: Point, start: Point, finish: Point, site: RuntimeResolvedParameterSite,
-        prepared: Arc<()>,
+        prepared: Arc<()>, scope: StaticDefaultScope,
     ) -> Self {
-        let mut frame = caller.frames.last().expect("compile parameter lexical frame").clone();
-        frame.returns_to = None;
-        frame.contracts.clear();
-        let authority = Arc::clone(&frame.demand_authority);
-        let entry = caller.memory.clone();
-        let first = Arrival {
-            path: caller.path.clone(), frames: vec![frame], memory: entry.clone(),
-            modules: caller.modules.clone(), initial_arrays: caller.initial_arrays.clone(),
-            initialized: caller.initialized.clone(), evidence: Arc::clone(&caller.evidence),
-            operand_receipts: Arc::clone(&caller.operand_receipts), layout_scope: caller.layout_scope.clone(),
-            snapshot_verified: Some(entry.clone()), trace: caller.trace.clone(), failed_default: None,
+        let current = caller.frames.last().expect("compile parameter lexical frame");
+        let (first, authority, entry) = if matches!(scope, StaticDefaultScope::Independent) {
+            // Retain only the authenticated root, type substitution and CFG.
+            // No value, assumption, external cell, memo, or proof fact is
+            // inherited from the invocation in Check.
+            let authority = Arc::new(());
+            let mut frame = Frame::new(Arc::clone(&current.graph), Arc::from([]), None, Arc::clone(&authority));
+            frame.instance = current.instance.clone();
+            let entry = Memory::default();
+            let first = Arrival {
+                path: PathCondition::default(), frames: vec![frame], memory: entry.clone(),
+                modules: ModuleCells::default(), initial_arrays: InitialArrays::default(),
+                initialized: InitializedModules::default(), evidence: Arc::default(),
+                operand_receipts: Arc::default(), layout_scope: None,
+                snapshot_verified: Some(entry.clone()), trace: PathTrace::default(), failed_default: None,
+            };
+            (first, authority, entry)
+        } else {
+            let mut frame = current.clone();
+            frame.returns_to = None;
+            frame.contracts.clear();
+            let authority = Arc::clone(&frame.demand_authority);
+            let entry = caller.memory.clone();
+            let first = Arrival {
+                path: caller.path.clone(), frames: vec![frame], memory: entry.clone(),
+                modules: caller.modules.clone(), initial_arrays: caller.initial_arrays.clone(),
+                initialized: caller.initialized.clone(), evidence: Arc::clone(&caller.evidence),
+                operand_receipts: Arc::clone(&caller.operand_receipts), layout_scope: caller.layout_scope.clone(),
+                snapshot_verified: Some(entry.clone()), trace: caller.trace.clone(), failed_default: None,
+            };
+            (first, authority, entry)
         };
+        let purpose = if matches!(scope, StaticDefaultScope::Ordinary) { EvalPurpose::StaticParameter }
+            else { EvalPurpose::IndependentStaticParameter };
         let parent = DefaultIsland { caller: (point, caller), site };
-        Self::new(first, start, EvalPurpose::StaticParameter, None, None, authority,
+        Self::new(first, start, purpose, None, None, authority,
             Some(entry), Some(finish), Some(parent), prepared)
     }
 
@@ -1570,9 +1609,11 @@ impl ExecutionIsland {
             let observed = RuntimeResolvedParameterDefault {
                 root, occurrence, type_arguments, location, name, expected, outcome,
             };
-            self.result.resolved_parameter_defaults.entry(key).and_modify(|previous| {
-                if previous.as_ref().is_some_and(|before| before != &observed) { *previous = None; }
-            }).or_insert(Some(observed));
+            if matches!(self.result.purpose, EvalPurpose::RuntimeObservation | EvalPurpose::StaticParameter) {
+                self.result.resolved_parameter_defaults.entry(key).and_modify(|previous| {
+                    if previous.as_ref().is_some_and(|before| before != &observed) { *previous = None; }
+                }).or_insert(Some(observed));
+            }
             let node = Node::Expression(occurrence);
             state.frames.last_mut().expect("resuming compiled parameter").values.insert(node, vec![value]);
             Point::Leave(node)
@@ -2538,8 +2579,8 @@ impl PreparedExecution<'_> {
                 slice_finish, parent, narrowed_through, narrowed_away } = &mut island;
             let purpose = result.purpose;
             let mut static_resolver;
-            let resolver: &mut dyn RegionInputs = if purpose == EvalPurpose::StaticParameter {
-                static_resolver = StaticParameterInputs(resolver);
+            let resolver: &mut dyn RegionInputs = if purpose.static_parameter() {
+                static_resolver = StaticParameterInputs { host: resolver, has_artifact: purpose == EvalPurpose::StaticParameter };
                 &mut static_resolver
             } else {
                 resolver
@@ -2625,7 +2666,7 @@ impl PreparedExecution<'_> {
                     *verified = state.memory.clone();
                 }
                 if frame.returns_to.is_none() {
-                    match runtime_probe.as_mut().filter(|_| purpose != EvalPurpose::StaticParameter) {
+                    match runtime_probe.as_mut().filter(|_| !purpose.static_parameter()) {
                         Some(RuntimeProbe::Index(request, result)) =>
                             observe_runtime_indices(frame, &state.path, point, request, result),
                         Some(RuntimeProbe::SingletonIndex { at, captured, observed }) => {
@@ -3398,9 +3439,30 @@ impl PreparedExecution<'_> {
                                 }
                                 let value = match selected {
                                     SelectedCompileParameter::Constant(value) => value,
-                                    SelectedCompileParameter::EvaluateDefault { occurrence: default }
-                                        if matches!(purpose, EvalPurpose::RuntimeObservation | EvalPurpose::StaticParameter) =>
-                                    {
+                                    SelectedCompileParameter::EvaluateDefault { occurrence: default } => {
+                                        let scope = match purpose {
+                                            EvalPurpose::RuntimeObservation | EvalPurpose::StaticParameter =>
+                                                StaticDefaultScope::Ordinary,
+                                            EvalPurpose::IndependentStaticParameter =>
+                                                StaticDefaultScope::IndependentContinuation,
+                                            EvalPurpose::Check | EvalPurpose::ParametricRoot
+                                            | EvalPurpose::SnapshotObservation | EvalPurpose::ProofConditioned => {
+                                                if let Some(current) = resolver.current_artifact(PreparedSourceSite {
+                                                    root, occurrence, canonical: &prepared.location,
+                                                }) {
+                                                    let site = || CompileParameterDefaultSite {
+                                                        root, occurrence, type_arguments: substitutions, expected: &prepared.expected,
+                                                        location: &prepared.location,
+                                                    };
+                                                    let receipt = resolver.compiled_parameter_default(site())?;
+                                                    let value = receipt.resolve(self.prepared, site(), &current)?;
+                                                    return compile_parameter_value(&prepared.expected, value);
+                                                }
+                                                if matches!(root, Root::ModuleInitialization(_)) { return None; }
+                                                StaticDefaultScope::Independent
+                                            }
+                                            _ => return None,
+                                        };
                                         let node = Node::Expression(default);
                                         let start = Point::Enter(node);
                                         if frame.graph.successors(start).is_empty() { return None; }
@@ -3408,28 +3470,14 @@ impl PreparedExecution<'_> {
                                             root: root.clone(), occurrence, type_arguments: substitutions.to_vec(),
                                             location: prepared.location.clone(), name: prepared.name.clone(),
                                             expected: prepared.expected.clone(),
-                                        }));
+                                        }, scope));
                                         return None;
-                                    }
-                                    SelectedCompileParameter::EvaluateDefault { .. }
-                                        if matches!(purpose, EvalPurpose::Check | EvalPurpose::ParametricRoot
-                                            | EvalPurpose::SnapshotObservation | EvalPurpose::ProofConditioned) =>
-                                    {
-                                        let current = resolver.current_artifact(PreparedSourceSite {
-                                            root, occurrence, canonical: &prepared.location,
-                                        })?;
-                                        let site = || CompileParameterDefaultSite {
-                                            root, occurrence, type_arguments: substitutions, expected: &prepared.expected,
-                                            location: &prepared.location,
-                                        };
-                                        let receipt = resolver.compiled_parameter_default(site())?;
-                                        receipt.resolve(self.prepared, site(), &current)?
                                     }
                                     _ => return None,
                                 };
                                 compile_parameter_value(&prepared.expected, value)
                             })();
-                            if let Some((start, finish, site)) = default_request.take() {
+                            if let Some((start, finish, site, scope)) = default_request.take() {
                                 let key = site.key();
                                 let depth = suspended.len();
                                 let repeated = default_sites.get(&key).is_some_and(|depths|
@@ -3447,7 +3495,7 @@ impl PreparedExecution<'_> {
                                 }
                                 default_sites.entry(key).or_default().push(depth + 1);
                                 let child = ExecutionIsland::parameter_default(state, point, start, finish, site,
-                                    self.prepared.live_snapshot_token().clone());
+                                    self.prepared.live_snapshot_token().clone(), scope);
                                 suspended.push(std::mem::replace(&mut island, child));
                                 continue 'islands;
                             }
