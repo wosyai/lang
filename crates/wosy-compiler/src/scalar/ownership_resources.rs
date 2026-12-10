@@ -2025,6 +2025,26 @@ mod tests {
     }
 
     #[test]
+    fn a_joined_discard_retires_only_a_result_actually_received() {
+        let topology = Topology::from_edges(5, Point(0), [
+            (Point(0), Point(1)), (Point(0), Point(2)), (Point(1), Point(3)),
+            (Point(2), Point(3)), (Point(3), Point(4)),
+        ].into_iter());
+        let result = Holder(0);
+        let actions = BTreeMap::from([
+            (2, vec![Effect::AcquireTransferred(result)]),
+            (4, vec![Effect::EndScope(result)]),
+        ]);
+        let observed = validate_anchored(&topology, State::Unmaterialized, ReleasePolicy::Individual,
+            &[Point(4)], &actions);
+        let release = ScopedRelease { edge: 4, action: 0, holder: result };
+        assert!(observed.edge_issues.is_empty() && observed.exit_issues.is_empty());
+        assert_eq!(observed.release, BTreeSet::from([release]));
+        assert_eq!(observed.conditional_release, BTreeSet::from([release]));
+        assert_eq!(observed.release_predecessors.get(&release), Some(&BTreeSet::from([2])));
+    }
+
+    #[test]
     fn received_region_keeps_the_exported_obligation_without_rematerialization() {
         let topology = Topology::from_edges(4, Point(0), [
             (Point(0), Point(1)), (Point(1), Point(2)), (Point(2), Point(3)),
