@@ -614,13 +614,35 @@ impl<'ctx> BoundProjectedMaterialization<'ctx> {
 /// lane row declares and binds the result parameters. None of these rows
 /// come from source text, names or the legacy return scanner.
 #[cfg(test)]
+pub(super) enum ProjectedCallUse<'p> {
+    Discard(crate::scalar::ProjectedDiscardEdge<'p>),
+    Retain(crate::scalar::ProjectedRetainedReceivers<'p>),
+}
+
+#[cfg(test)]
+impl ProjectedCallUse<'_> {
+    fn caller(&self) -> &crate::SemanticExecutionAddress {
+        match self { Self::Discard(row) => row.caller(), Self::Retain(row) => row.caller() }
+    }
+
+    fn ordinary_event(
+        &self, prepared: &crate::PreparedScalarProject, producer: &crate::SemanticExecutionAddress,
+    ) -> Option<(crate::SemanticFlowPoint, crate::SemanticFlowPoint)> {
+        match self {
+            Self::Discard(row) => row.ordinary_binding(prepared, producer).map(|(executed, edge)| (executed, edge.from)),
+            Self::Retain(row) => row.ordinary_binding(prepared, producer).map(|(executed, install, _)| (executed, install)),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) struct ProjectedProducerDefinition<'p> {
     pub(super) prepared: &'p crate::PreparedScalarProject,
     pub(super) definition: (usize, usize),
     pub(super) scope: &'p crate::SemanticExecutionAddress,
     pub(super) lanes: Vec<(usize, crate::scalar::OwnerResultSlot)>,
     pub(super) sites: Vec<crate::scalar::ProjectedOwnerSite<'p>>,
-    pub(super) discard_caller: Option<((usize, usize), crate::scalar::ProjectedDiscardEdge<'p>)>,
+    pub(super) ordinary_caller: Option<((usize, usize), ProjectedCallUse<'p>)>,
 }
 
 #[cfg(test)]
@@ -640,14 +662,14 @@ impl<'p> ProjectedProducerDefinition<'p> {
         {
             return Err("each projected parameter must have one backing producer".into());
         }
-        if let Some(&((module, item), ref authorization)) = self.discard_caller.as_ref() {
+        if let Some(&((module, item), ref authorization)) = self.ordinary_caller.as_ref() {
             let caller = self.prepared.bind_emission_template(module, item, None)
                 .map(crate::SemanticExecutionAddress::Callable);
             if caller.as_ref() != Some(authorization.caller()) || self.definition == (module, item)
-                || authorization.ordinary_binding(self.prepared, self.scope).is_none()
+                || authorization.ordinary_event(self.prepared, self.scope).is_none()
                 || self.lanes.iter().filter(|(_, shape)| matches!(shape, Shape::Whole | Shape::Projected)).count() != 1
             {
-                return Err("discard experiment requires one exact ordinary call and one owned result".into());
+                return Err("projected experiment requires one exact ordinary call and one owned result".into());
             }
         }
         Ok(())
@@ -670,46 +692,72 @@ impl<'p> ProjectedProducerDefinition<'p> {
 }
 
 #[cfg(test)]
-pub(super) struct ProjectedDiscardCaller<'ctx, 'p> {
+pub(super) struct ProjectedCaller<'ctx, 'p> {
     pub(super) executed: crate::SemanticFlowPoint,
     pub(super) symbol: String,
     pub(super) lanes: &'p [(usize, crate::scalar::OwnerResultSlot)],
     pub(super) staged: BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
     prepared: &'p crate::PreparedScalarProject,
-    authorization: &'p crate::scalar::ProjectedDiscardEdge<'p>,
-    release: crate::SemanticFlowEdge,
+    producer: &'p crate::SemanticExecutionAddress,
+    authorization: &'p ProjectedCallUse<'p>,
+    install: crate::SemanticFlowPoint,
+    parked: Option<InstalledProjectedCall<'ctx>>,
 }
 
 #[cfg(test)]
 impl<'p> ProjectedProducerDefinition<'p> {
-    pub(super) fn bind_discard_caller<'ctx>(&'p self) -> Result<ProjectedDiscardCaller<'ctx, 'p>, String> {
-        let Some((_, authorization)) = &self.discard_caller else { return Err("missing prepared discard caller".into()); };
+    pub(super) fn bind_caller<'ctx>(&'p self) -> Result<ProjectedCaller<'ctx, 'p>, String> {
+        let Some((_, authorization)) = &self.ordinary_caller else { return Err("missing prepared caller".into()); };
         let crate::SemanticExecutionAddress::Callable(template) = self.scope else {
-            return Err("direct discard needs a resolved ordinary producer".into());
+            return Err("projected call needs a resolved ordinary producer".into());
         };
-        let (executed, release) = authorization.ordinary_binding(self.prepared, self.scope)
-            .ok_or("discard caller lacks its exact release edge")?;
+        let (executed, install) = authorization.ordinary_event(self.prepared, self.scope)
+            .ok_or("projected caller lacks its exact receiver installation")?;
         let (module, _) = self.definition;
         let source = &self.prepared.project().modules[module].source;
-        Ok(ProjectedDiscardCaller { executed, release, prepared: self.prepared, authorization,
+        Ok(ProjectedCaller { executed, install, prepared: self.prepared, producer: self.scope, authorization,
             symbol: crate::llvm::project_function_name(source, &template.function.name),
-            lanes: &self.lanes, staged: BTreeMap::new() })
+            lanes: &self.lanes, staged: BTreeMap::new(), parked: None })
     }
 }
 
 #[cfg(test)]
-impl<'ctx> ProjectedDiscardCaller<'ctx, '_> {
+impl<'ctx> ProjectedCaller<'ctx, '_> {
     pub(super) fn finish_binding(
-        &mut self, context: &'ctx Context, builder: &Builder<'ctx>,
+        &mut self, context: &'ctx Context, state: &EmitState<'ctx, '_>,
         nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding,
     ) -> Result<(), String> {
-        if nodes.semantic_binding_install(binding) != Some(self.release.from) { return Ok(()); }
-        retire_projected_call_at(context, builder, &mut self.staged, self.prepared,
-            self.authorization.caller(), None, self.executed, self.release, self.authorization)?;
+        if nodes.semantic_binding_install(binding) != Some(self.install) { return Ok(()); }
+        match self.authorization {
+            ProjectedCallUse::Discard(authorization) => {
+                let (_, release) = authorization.ordinary_binding(self.prepared, self.producer)
+                    .ok_or("missing exact discard edge")?;
+                retire_projected_call_at(context, state.builder, &mut self.staged, self.prepared,
+                    authorization.caller(), None, self.executed, release, authorization)?;
+            }
+            ProjectedCallUse::Retain(authorization) => {
+                if self.parked.is_some() { return Err("projected binding still carries a previous owner".into()); }
+                self.parked = Some(move_projected_call_into_binding(context, state, &mut self.staged,
+                    self.prepared, authorization.caller(), None, self.executed, nodes, binding, authorization)?);
+            }
+        }
         if !self.staged.is_empty() {
-            return Err("discarded ownership transport has unmatched physical receipts".into());
+            return Err("projected caller has unmatched physical transport".into());
         }
         Ok(())
+    }
+
+    pub(super) fn finish_scope(
+        &mut self, context: &'ctx Context, builder: &Builder<'ctx>,
+        nodes: &CallableBodyCallNodes<'_>, block: &ScalarBlock,
+    ) -> Result<(), String> {
+        let ProjectedCallUse::Retain(authorization) = self.authorization else { return Ok(()); };
+        let (_, _, leave) = authorization.ordinary_binding(self.prepared, self.producer)
+            .ok_or("missing exact cleanup edge")?;
+        if nodes.semantic_scope_exit(block) != Some(leave) { return Ok(()); }
+        let parked = self.parked.take().ok_or("chosen projected scope exit has no original backing")?;
+        parked.retire_at_normal_scope_exit(context, builder, self.prepared, authorization.caller(),
+            None, self.executed, nodes, block, authorization)
     }
 }
 

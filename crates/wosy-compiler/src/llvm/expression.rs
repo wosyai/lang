@@ -3066,7 +3066,7 @@ fn emit_call_values_inner<'ctx, 'module>(
         return Err(format!("LLVM callable {name} has no callable signature"));
     };
     #[cfg(test)]
-    if let Some(projected) = state.projected_discard_caller.as_ref().filter(|caller|
+    if let Some(projected) = state.projected_caller.as_ref().filter(|caller|
         occurrence.map(|site| crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(site))) == Some(caller.executed))
     {
         if projected.symbol != name || !projected.staged.is_empty() {
@@ -3078,7 +3078,7 @@ fn emit_call_values_inner<'ctx, 'module>(
         }
         let call = state.builder.build_call(function, &arguments, "call").map_err(builder_error)?;
         state.call_owner_receipts.clear();
-        state.projected_discard_caller.as_mut().expect("same prepared caller").staged = slots;
+        state.projected_caller.as_mut().expect("same prepared caller").staged = slots;
         let ScalarType::Callable { outputs, .. } = &state.signatures[name] else {
             return Err("projected result lost its checked outputs".into());
         };

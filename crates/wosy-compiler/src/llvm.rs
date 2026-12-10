@@ -331,7 +331,7 @@ struct EmitState<'ctx, 'module> {
     #[cfg(test)]
     projected_producer: Option<owner_receipt::ProjectedProducer<'ctx, 'module>>,
     #[cfg(test)]
-    projected_discard_caller: Option<owner_receipt::ProjectedDiscardCaller<'ctx, 'module>>,
+    projected_caller: Option<owner_receipt::ProjectedCaller<'ctx, 'module>>,
     // A constructed aggregate's extractvalue is not the original pointer
     // SSA instruction. Keep exact producer places for allocator provenance.
     selected_return_places: HashMap<(StructValue<'ctx>, usize), PointerValue<'ctx>>,
@@ -1859,7 +1859,7 @@ fn emit_project_llvm_inner<'a>(
             (
                 projected_definition.filter(|selected| original && arm.is_none() && selected.definition == (ordinal, item)),
                 projected_definition.filter(|selected| original && arm.is_none() &&
-                    selected.discard_caller.as_ref().is_some_and(|(defined, _)| *defined == (ordinal, item))),
+                    selected.ordinary_caller.as_ref().is_some_and(|(defined, _)| *defined == (ordinal, item))),
             ),
             &context,
             &builder,
@@ -3638,7 +3638,7 @@ fn emit_function<'ctx, 'module>(
         #[cfg(test)]
         projected_producer: None,
         #[cfg(test)]
-        projected_discard_caller: None,
+        projected_caller: None,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
         regional_borrowed_pairs: &reference_cfg.regional_borrowed_pairs,
@@ -3868,7 +3868,7 @@ fn emit_main<'ctx, 'module>(
         #[cfg(test)]
         projected_producer: None,
         #[cfg(test)]
-        projected_discard_caller: None,
+        projected_caller: None,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],
@@ -4010,7 +4010,7 @@ fn emit_project_function<'ctx, 'module>(
     target_layout: ScalarTargetLayout,
 ) -> Result<(), String> {
     #[cfg(test)]
-    let (projected_definition, projected_discard_case) = projected;
+    let (projected_definition, projected_caller_case) = projected;
     let emitted_signature = if let (Some(_), Some(substitutions)) = (lexical_frame, generic_substitutions) {
         Cow::Owned(crate::scalar::substitute_type(function.signature, substitutions))
     } else {
@@ -4085,7 +4085,7 @@ fn emit_project_function<'ctx, 'module>(
             body_call_nodes.ok_or("projected producer has no prepared body nodes")?, function.body,
         )).transpose()?,
         #[cfg(test)]
-        projected_discard_caller: projected_discard_case.map(owner_receipt::ProjectedProducerDefinition::bind_discard_caller).transpose()?,
+        projected_caller: projected_caller_case.map(owner_receipt::ProjectedProducerDefinition::bind_caller).transpose()?,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
         regional_borrowed_pairs: &reference_cfg.regional_borrowed_pairs,
@@ -4354,7 +4354,7 @@ fn emit_project_main<'ctx, 'module>(
         #[cfg(test)]
         projected_producer: None,
         #[cfg(test)]
-        projected_discard_caller: None,
+        projected_caller: None,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],
@@ -4933,6 +4933,11 @@ fn emit_project_block_at<'ctx, 'module>(
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
     ownership::release_scope_inline_array_owners(context, state, block, &storage_scope)?;
     // Retire a selected physical object separately from its nested values.
+    #[cfg(test)]
+    if let Some(caller) = state.projected_caller.as_mut() {
+        let nodes = state.body_call_nodes.ok_or("projected caller lost its prepared scope nodes")?;
+        caller.finish_scope(context, state.builder, nodes, block)?;
+    }
     ownership::release_scope_named_objects(context, state, &storage_scope)?;
     if matches!(emission, BlockEmission::Return(_)) {
         aggregate_transfer::release_checked_backing(context, state)?;
@@ -7372,9 +7377,10 @@ fn emit_project_block_item<'ctx, 'module>(
             let value = emit_project_binding_value(context, state, binding, module, modules)?;
             store_binding_outputs(context, state, binding, value)?;
             #[cfg(test)]
-            if let Some(caller) = state.projected_discard_caller.as_mut() {
-                let nodes = state.body_call_nodes.ok_or("projected discard caller lost its prepared binding nodes")?;
-                caller.finish_binding(context, state.builder, nodes, binding)?;
+            if let Some(mut caller) = state.projected_caller.take() {
+                let nodes = state.body_call_nodes.ok_or("projected caller lost its prepared binding nodes")?;
+                caller.finish_binding(context, state, nodes, binding)?;
+                state.projected_caller = Some(caller);
             }
             Ok(EmitValue::Unit)
         }
