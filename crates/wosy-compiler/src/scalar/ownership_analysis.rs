@@ -51,6 +51,31 @@ pub(super) struct OwnershipDerivation<'p> {
     pub(super) projected_returns: BTreeMap<(Context, usize, Vec<super::ownership_subplaces::Segment>), BTreeSet<SummarySource>>,
 }
 
+impl OwnershipDerivation<'_> {
+    /// Expose missing prepared contexts separately from observations in
+    /// successfully lowered bodies. A missing body is not an empty proof
+    /// request set; a request is not itself a Build diagnostic.
+    pub(super) fn open_bodies(&self)
+        -> impl Iterator<Item = (&Context, LoweringError, &SemanticReads)>
+    {
+        self.bodies.iter().filter_map(|(context, body)| match body {
+            BodyDerivation::Open { reads, missing } => Some((context, *missing, reads)),
+            BodyDerivation::Observed { .. } => None,
+        })
+    }
+
+    pub(super) fn outstanding_observations(&self)
+        -> impl Iterator<Item = (&Context, ProofRequest, Option<PreparedConflictSubject>)>
+    {
+        self.bodies.iter().flat_map(|(context, body)| {
+            let BodyDerivation::Observed { local, observed, proof_requests, .. } = body
+                else { return None; };
+            Some(proof_requests.iter().map(move |&request|
+                (context, request, conflict_subject(local, observed, request))))
+        }).flatten()
+    }
+}
+
 /// A source-facing address, independent of the dense loan/point table
 /// used by a particular derivation. Occurrence sites still belong to
 /// this Prepare snapshot: persistence must re-anchor them using real
