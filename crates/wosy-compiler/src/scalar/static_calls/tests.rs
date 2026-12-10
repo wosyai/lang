@@ -404,3 +404,31 @@ fn static_rejection_returns_original_validation_with_zero_lookup_or_ownership_en
         assert_eq!(scope.counts(), Counts::default());
     }
 }
+
+#[test]
+fn rereading_a_generic_proof_flow_revalidates_its_typing_without_a_verdict() {
+    let prepare = |name| {
+        let source = parsed(&format!(r#"%%start
+generic T;
+T(T) identity = fn(input) {{ input }};
+proof {name} for identity(input) -> (out) ensures (out == input) {{}}
+%%end"#));
+        let source = source.canonical_root;
+        let identity = source.source.clone();
+        prepare_scalar_project(vec![(crate::derive_scalar_declarations_from_cst(&source), Vec::new())],
+            vec![identity], ScalarPreparationInputs::default()).unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
+    };
+    let before = prepare("identity_law");
+    let SemanticLookup::Found(mut candidates) = before.semantic_proof_logical_candidates(
+        0, &[SemanticType::Primitive(crate::SemanticPrimitive::U8)])
+    else { panic!("the proof should resolve through exact generic typing"); };
+    assert_eq!(candidates.len(), 1);
+    let materialized = before.materialize_proof_instance(0, &candidates.pop().unwrap()).unwrap();
+    let region = materialized.address(materialized.binding().plan.as_ref().unwrap().conclusion).unwrap();
+    let flow = crate::SemanticQuery::Flow(region);
+    let mut reads = before.semantic_queries();
+    assert!(matches!(reads.read(flow.clone()), SemanticLookup::Found(crate::SemanticFact::Flow(_))));
+    let reads = reads.finish();
+    assert!(reads.changed(&prepare("identity_law")).is_empty());
+    assert_eq!(reads.changed(&prepare("other_law")), vec![flow]);
+}

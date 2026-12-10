@@ -26,6 +26,17 @@ pub enum SemanticQuery {
     ProofAttachments { module: SemanticModuleId, member: String },
 }
 
+impl SemanticQuery {
+    fn execution_root(&self) -> Option<&SemanticExecutionAddress> {
+        match self {
+            Self::Operation { root, .. } | Self::Invocation { root, .. }
+            | Self::Projection { root, .. } | Self::Storage { root, .. } | Self::Operands { root, .. }
+            | Self::Flow(root) | Self::Capture { root, .. } => Some(root),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum SemanticLexicalRoot {
     Callable(SemanticTemplateId),
@@ -203,6 +214,18 @@ impl SemanticReads {
     /// Re-read precisely the addresses observed previously. Unknown results
     /// never authorize reuse, even when both lookups are unknown.
     pub fn changed(&self, prepared: &PreparedScalarProject) -> Vec<SemanticQuery> {
+        // Recreate live typing for the exact generic proof addresses that
+        // were read. Prior derivations and activations are never restored.
+        use SemanticExecutionAddress as Address;
+        let prior = self.rows.keys().filter_map(SemanticQuery::execution_root).filter_map(|root| match root {
+            Address::InstantiatedProofTerm { module, proof, instance, .. } |
+            Address::Closure { root: SemanticLexicalRoot::InstantiatedProofTerm { module, proof, instance, .. }, .. } =>
+                Some((module, proof, instance)),
+            _ => None,
+        }).collect::<std::collections::BTreeSet<_>>();
+        for (module, proof, instance) in prior {
+            prepared.prepare_proof_region_for_read(module, proof, instance);
+        }
         self.rows.iter().filter_map(|(query, previous)| {
             let now = compare_query(prepared, query);
             if matches!(previous, SemanticLookup::AmbiguousModule | SemanticLookup::Unavailable)
@@ -534,13 +557,7 @@ fn capture_fact(
 fn compare_query(
     prepared: &PreparedScalarProject, query: &SemanticQuery,
 ) -> SemanticLookup<SemanticFact> {
-    let instantiation = match query {
-        SemanticQuery::Operation { root, .. } | SemanticQuery::Invocation { root, .. }
-        | SemanticQuery::Projection { root, .. } | SemanticQuery::Storage { root, .. }
-        | SemanticQuery::Operands { root, .. } | SemanticQuery::Flow(root) | SemanticQuery::Capture { root, .. } =>
-            instantiated_owner(prepared, root),
-        _ => None,
-    };
+    let instantiation = query.execution_root().and_then(|root| instantiated_owner(prepared, root));
     let instantiation = instantiation.as_deref();
     match query {
         SemanticQuery::ModuleMember { module, name } =>

@@ -354,10 +354,23 @@ impl PreparedScalarProject {
     pub(super) fn instantiated_proof_region_owner(
         &self, module: &SemanticModuleId, proof: &str, instance: &SemanticInstanceId,
     ) -> Option<std::sync::Arc<proof::PreparedProofInstance>> {
-        let SemanticLookup::Found(owner) = self.semantic_modules().module(&self.project, module) else { return None; };
-        let index = self.proof_declarations.iter().position(|entry|
-            entry.source == owner.source && entry.name == proof)?;
+        let index = self.proof_declaration_in(module, proof)?;
         self.proof_instances.as_ref()?.get(index, instance)
+    }
+
+    /// Revalidate live typing only; an absent or changed declaration
+    /// cannot borrow validity, results, or dependencies from old evidence.
+    pub(super) fn prepare_proof_region_for_read(
+        &self, module: &SemanticModuleId, proof: &str, instance: &SemanticInstanceId,
+    ) {
+        if let Some(index) = self.proof_declaration_in(module, proof) {
+            let _ = self.materialize_proof_instance(index, instance);
+        }
+    }
+
+    fn proof_declaration_in(&self, module: &SemanticModuleId, proof: &str) -> Option<usize> {
+        let SemanticLookup::Found(owner) = self.semantic_modules().module(&self.project, module) else { return None; };
+        self.proof_declarations.iter().position(|entry| entry.source == owner.source && entry.name == proof)
     }
 
     /// Formal slots for one prepared proof term, in its original slot order.
