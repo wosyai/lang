@@ -925,7 +925,6 @@ mod tests {
         }, &[("a.w", &a), ("b.w", &b)], package).await.unwrap() else { panic!("initial Prepare was rejected"); };
         assert_eq!((cold.files_rederived, cold.files_reused), (2, 0));
         let base = cold.snapshot.wire();
-        use crate::graph::RootKind;
         use crate::semantic::{capture, encode_derivation, reuse_at, PersistedCompilerValue, Subject};
         use wosy_compiler::{SemanticBodyId, SemanticFact, SemanticLookup, SemanticModuleId, SemanticQuery, SemanticType};
 
