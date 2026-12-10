@@ -2470,7 +2470,6 @@ impl<'p> OwnershipDerivation<'p> {
         let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(context)
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let ports = local.resource_ports();
-        let mut frame = None;
         ports.bindings.iter().enumerate().map(|(index, receiver)| {
             if ports.binding_index(receiver)? != index {
                 return Err(OpenReleaseSchedule::MissingAnchor);
@@ -2478,10 +2477,7 @@ impl<'p> OwnershipDerivation<'p> {
             let exact = if observed.scalar_placements.get(index) == Some(&ScalarPlacement::ValueOnly) {
                 Some(LocalPlacement::Value)
             } else if super::ownership_resources::frame::supports_type(&local.bindings[index].ty) {
-                let frame = frame.get_or_insert_with(|| {
-                    super::ownership_resources::frame::FrameStorageInputs::new(local, observed)
-                });
-                frame.permits(index).then_some(LocalPlacement::FrameSlot)
+                super::ownership_resources::frame::permits(local, observed, index).then_some(LocalPlacement::FrameSlot)
             } else {
                 None
             };
@@ -2511,7 +2507,6 @@ impl<'p> OwnershipDerivation<'p> {
         let mut storage = Vec::with_capacity(input.len());
         let mut allocators = Vec::new();
         let mut selected_named = HashMap::with_capacity(input.len());
-        let mut frame = None;
         for request in input {
             let ResourcePort::Binding { installed, receiver, .. } = &request.receiver else { return Err(open()); };
             let key = (*installed, *receiver);
@@ -2522,9 +2517,9 @@ impl<'p> OwnershipDerivation<'p> {
                 LocalPlacement::Value if observed.scalar_placements.get(receiver) == Some(&ScalarPlacement::ValueOnly) => {},
                 LocalPlacement::Value => return Err(open()),
                 LocalPlacement::FrameSlot => {
-                    let facts = frame.get_or_insert_with(||
-                        super::ownership_resources::frame::FrameStorageInputs::new(local, observed));
-                    if !facts.permits(receiver) { return Err(open()); }
+                    if !super::ownership_resources::frame::permits(local, observed, receiver) {
+                        return Err(open());
+                    }
                 }
                 LocalPlacement::Owned(edge) => {
                     let materialization = local.find_emission_edge(edge)?;

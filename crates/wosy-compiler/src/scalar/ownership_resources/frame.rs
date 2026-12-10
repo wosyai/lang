@@ -6,7 +6,7 @@ pub(in crate::scalar) fn supports_type(ty: &SemanticType) -> bool {
     matches!(ty, SemanticType::Primitive(_)) || super::super::ownership_prepare::fixed_scalar_array(ty)
 }
 
-pub(in crate::scalar) struct FrameStorageInputs<'a> {
+struct FrameStorageInputs<'a> {
     facts: &'a LocalOriginFacts,
     observable_backing: std::collections::HashSet<&'a SemanticStorageFact>,
     captured: std::collections::HashSet<&'a SemanticStorageFact>,
@@ -15,7 +15,7 @@ pub(in crate::scalar) struct FrameStorageInputs<'a> {
 }
 
 impl<'a> FrameStorageInputs<'a> {
-    pub(in crate::scalar) fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations) -> Self {
+    fn new(facts: &'a LocalOriginFacts, observed: &'a BodyObservations) -> Self {
         let observed_ports = observed.call_ports.outputs.values().flatten()
             .chain(observed.call_ports.projected_outputs(facts).flat_map(|(_, loans)| loans))
             .chain(observed.call_ports.arguments.iter().flat_map(|positions| positions.values().flatten()))
@@ -82,7 +82,7 @@ impl<'a> FrameStorageInputs<'a> {
         Self { facts, observable_backing, captured, owner_mutations, opaque_storage_effect }
     }
 
-    pub(in crate::scalar) fn permits(&self, index: usize) -> bool {
+    fn permits(&self, index: usize) -> bool {
         let Some(site) = self.facts.bindings.get(index) else { return false; };
         if self.opaque_storage_effect || self.owner_mutations.contains(&index) || self.captured.contains(&site.storage)
             || site.allocator.is_some() || site.success_edge.is_some() || site.lexical_exit.is_none()
@@ -95,6 +95,15 @@ impl<'a> FrameStorageInputs<'a> {
     }
 }
 
+
+/// This belongs to one immutable body observation. Neither a later
+/// specialization nor a second Prepare can see these dense slot answers.
+pub(in crate::scalar) fn permits(facts: &LocalOriginFacts, observed: &BodyObservations, index: usize) -> bool {
+    observed.frame_slots.get_or_init(|| {
+        let input = FrameStorageInputs::new(facts, observed);
+        (0..facts.bindings.len()).map(|index| input.permits(index)).collect()
+    }).get(index).copied().unwrap_or(false)
+}
 
 fn observed_ancestors(
     grants: &BTreeMap<Loan, Vec<Loan>>,

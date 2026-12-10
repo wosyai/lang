@@ -1307,6 +1307,7 @@ pub(super) struct BodyObservations {
     pub(super) borrow_candidates: Vec<PotentialBorrowConflict>,
     pub(super) access_candidates: Vec<PotentialAccessConflict>,
     pub(super) scalar_placements: Vec<super::ownership_resources::ScalarPlacement>,
+    pub(super) frame_slots: std::sync::OnceLock<Vec<bool>>,
     pub(super) stats: PrecisionStats,
 }
 
@@ -1418,7 +1419,7 @@ pub(super) fn observe_body_with_descriptors(
     let moved_uses = moved_accesses(facts, &solver, &moved_storage, &mut compare_indexes);
     let scalar_placements = super::ownership_resources::scalar_placements(facts, &mut solver);
     BodyObservations { call_ports, grant_ports, resources, borrow_candidates, access_candidates, descriptors,
-        captured_call_values, captured_publications, confined_passes: HashMap::new(), environment_cells, resource_continuations, reachable_calls, reachable_qualified_fields, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, scalar_placements, stats: solver.stats() }
+        captured_call_values, captured_publications, confined_passes: HashMap::new(), environment_cells, resource_continuations, reachable_calls, reachable_qualified_fields, referent_uses, reborrow_grants, moved_storage, unresolved_transfers, reachable_dynamic_reads, reachable_dynamic_writes, moved_uses, scalar_placements, frame_slots: std::sync::OnceLock::new(), stats: solver.stats() }
 }
 
 #[cfg(test)]
