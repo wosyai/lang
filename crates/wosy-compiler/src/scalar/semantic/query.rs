@@ -157,6 +157,13 @@ impl<'a> SemanticQuerySession<'a> {
     }
 
     pub fn read(&mut self, query: SemanticQuery) -> SemanticLookup<SemanticFact> {
+        // This session owns one immutable Prepare snapshot. Never lower the
+        // same graph/operation twice merely because independent local clients
+        // need its receipt. The first invocation lookup records its candidate
+        // dependency below before a repeat can reuse the answer.
+        if let Some(previous) = self.receipts.rows.get(&query) {
+            return previous.clone();
+        }
         let fact = compare_query(self.prepared, &query);
         self.receipts.rows.insert(query, fact.clone());
         if let SemanticLookup::Found(SemanticFact::Invocation(row)) = &fact {

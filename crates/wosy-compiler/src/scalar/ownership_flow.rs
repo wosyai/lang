@@ -6,7 +6,7 @@ use super::ownership_prepare::{self, AccessIntent, AccessOccurrence, CallOccurre
 use super::{
     ScalarReferenceMutability, SemanticBindingStep, SemanticCaptureFact,
     SemanticExecutionAddress, SemanticFact, SemanticLocalSlot,
-    SemanticFlow, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticOperandRole, SemanticOperation, SemanticQuery, SemanticQuerySession,
+    SemanticFlow, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticOperation, SemanticQuery, SemanticQuerySession,
     SemanticStorageFact, SemanticType,
 };
 use super::ownership_specialization::Context;
