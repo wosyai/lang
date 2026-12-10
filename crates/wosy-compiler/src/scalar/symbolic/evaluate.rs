@@ -5630,28 +5630,11 @@ impl PreparedExecution<'_> {
                             )))
                         },
                     };
-                    if let Some(RawArrayInitialization { view, payload }) = raw_initializer.take() {
+                    if let Some(backing) = raw_initializer.take() {
                         let Some(initialized) = initial.as_ref() else { return false; };
-                        let Some(Value::RawAllocation(data)) = initialized_cell(&view.allocation, memory)
+                        let Some(value) = initialize_raw_array(backing, initialized, path, memory, ids)
                             else { return false; };
-                        let updated = match payload {
-                            RawArrayPayload::Literal { ty, layout } => {
-                                let Some((mut accepted, outside)) = data.written(path, &view.address, &ty, &layout, initialized)
-                                    else { return false; };
-                                if !outside.is_empty() || accepted.len() != 1 { return false; }
-                                accepted.pop().expect("exact backing write").1
-                            }
-                            RawArrayPayload::Generated => {
-                                let Value::SparseArray(array) = initialized else { return false; };
-                                if array.cells.element != view.element || !array.extent.condition(path, &view.extent, Relation::Eq)
-                                    .is_some_and(|same| path.fact(&same) == ConditionFact::AlwaysTrue) { return false; }
-                                let Some(stored) = data.written_generated(path, &view.address, &view.layout, array)
-                                    else { return false; };
-                                stored
-                            }
-                        };
-                        if !memory.write(ids, &view.allocation, Value::RawAllocation(updated)) { return false; }
-                        initial = Some(Value::ReboundArray(Arc::new(view)));
+                        initial = Some(value);
                     }
                     if let Some(backed) = raw_object.take() {
                         let Some(initialized) = initial.as_ref() else { return false; };
@@ -6294,6 +6277,32 @@ impl PreparedExecution<'_> {
 
 /// Inspect only the operands of this exact prepared guard arrival.
 /// Neither byte contents nor the address/index producers are evaluated again.
+/// Install into the exact backing the allocator returned. Both a binding
+/// and a qualified aggregate field must preserve that array identity,
+/// typed byte range, release callback and sparse generation history.
+fn initialize_raw_array(
+    backing: RawArrayInitialization, initialized: &Value, path: &PathCondition,
+    memory: &mut Memory<Value>, ids: &mut EvaluationIds,
+) -> Option<Value> {
+    let RawArrayInitialization { view, payload } = backing;
+    let Value::RawAllocation(data) = initialized_cell(&view.allocation, memory)? else { return None; };
+    let updated = match payload {
+        RawArrayPayload::Literal { ty, layout } => {
+            let (mut accepted, outside) = data.written(path, &view.address, &ty, &layout, initialized)?;
+            if !outside.is_empty() || accepted.len() != 1 { return None; }
+            accepted.pop()?.1
+        }
+        RawArrayPayload::Generated => {
+            let Value::SparseArray(array) = initialized else { return None; };
+            if array.cells.element != view.element || !array.extent.condition(path, &view.extent, Relation::Eq)
+                .is_some_and(|same| path.fact(&same) == ConditionFact::AlwaysTrue) { return None; }
+            data.written_generated(path, &view.address, &view.layout, array)?
+        }
+    };
+    memory.write(ids, &view.allocation, Value::RawAllocation(updated))
+        .then(|| Value::ReboundArray(Arc::new(view)))
+}
+
 fn checked_access_arguments(
     site: super::super::SemanticCheckedAccessSite, occurrence: usize, frame: &Frame, memory: &Memory<Value>,
 ) -> Option<Vec<Value>> {
