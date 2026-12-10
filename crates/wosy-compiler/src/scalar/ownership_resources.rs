@@ -165,15 +165,17 @@ impl Topology {
     }
 
     pub(super) fn reachable_points(&self) -> &[bool] {
-        self.reachable.get_or_init(|| {
-            let mut reached = vec![false; self.offsets.len() - 1];
-            let mut queue = vec![self.entry];
-            while let Some(point) = queue.pop() {
-                if std::mem::replace(&mut reached[point.0], true) { continue; }
-                queue.extend(self.outgoing(point).iter().map(|&edge| self.destinations[edge]));
-            }
-            reached
-        })
+        self.reachable.get_or_init(|| self.reachable_from(self.entry))
+    }
+
+    pub(super) fn reachable_from(&self, start: Point) -> Vec<bool> {
+        let mut reached = vec![false; self.offsets.len() - 1];
+        let mut queue = vec![start];
+        while let Some(point) = queue.pop() {
+            if std::mem::replace(&mut reached[point.0], true) { continue; }
+            queue.extend(self.outgoing(point).iter().map(|&edge| self.destinations[edge]));
+        }
+        reached
     }
 
     pub(super) fn reachable_avoiding(&self, from: Point, to: Point, cut: &[Point]) -> bool {

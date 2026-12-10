@@ -1769,13 +1769,28 @@ impl<'p> OwnershipDerivation<'p> {
         use OpenArgumentHandoff as Open;
         let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(caller)
             else { return Err(Open::OpaqueCall); };
-        let [call] = local.calls.as_slice() else { return Err(Open::OpaqueCall); };
-        if call.invocation.selection != selected || !observed.reachable_calls.contains(&0)
-            || !observed.resources.is_empty()
-        {
-            return Err(Open::OpaqueCall);
+        let mut selected = observed.reachable_calls.iter().filter_map(|&index| {
+            let call = &local.calls[index];
+            (call.invocation.selection == selected).then_some((index, call))
+        });
+        let (call_index, call) = selected.next().ok_or(Open::OpaqueCall)?;
+        if selected.next().is_some() { return Err(Open::OpaqueCall); }
+        let solver = super::ownership_origins::Origins::new(&local.graph);
+        if solver.can_reissue(call.point) {
+            return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
         }
-        let callee = self.unique_observed_callee(caller, 0)?;
+        let topology = local.topology();
+        // An action before the selected invocation cannot consume a
+        // receipt that does not exist yet. After it, do not cross an
+        // unrelated call or authored resource operation without a
+        // proof of the reached effects on the imported owner.
+        let mut reached = None;
+        let mut after_call = |point: super::ownership_origins::Point|
+            reached.get_or_insert_with(|| topology.reachable_from(call.point))[point.0];
+        if observed.reachable_calls.iter().any(|&index| index != call_index && after_call(local.calls[index].point))
+            || observed.resources.iter().any(|(event, _)| after_call(event.point))
+        { return Err(Open::OpaqueCall); }
+        let callee = self.unique_observed_callee(caller, call_index)?;
         let (from_owner_lane, presence) = abi.bind_projected_call(self.prepared, &callee, source_lane)
             .map_err(Open::Callee)?;
         let SemanticFlowPoint::Execute(SemanticNode::Expression(producer)) = call.invocation.execution
@@ -1784,7 +1799,6 @@ impl<'p> OwnershipDerivation<'p> {
         let group = &maps.get(&from_owner_lane).ok_or(Open::OpaqueCall)?.returned_alias_outputs;
         let mut targets = BTreeSet::new();
         let mut lanes = Vec::with_capacity(group.len());
-        let solver = super::ownership_origins::Origins::new(&local.graph);
         for &lane in group {
             let mut uses = local.transfers.iter().filter(|row| row.producer == producer && row.projection == lane);
             let Some(publication) = uses.next() else { return Err(Open::OpaqueCall); };
@@ -1793,7 +1807,7 @@ impl<'p> OwnershipDerivation<'p> {
                 return Err(Open::Caller(OpenReleaseSchedule::NoBranchPartition));
             }
             let template_loan = local.call_loans.iter().find(|row|
-                row.invocation == 0 && row.output == lane && row.projection.is_none()).ok_or(Open::OpaqueCall)?;
+                row.invocation == call_index && row.output == lane && row.projection.is_none()).ok_or(Open::OpaqueCall)?;
             let mut exits = local.checked_returns.iter().filter(|(position, _, _)| *position == output);
             let (_, point, origin) = *exits.next().ok_or(Open::OpaqueCall)?;
             if exits.next().is_some() || point != local.completion ||

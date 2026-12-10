@@ -2053,6 +2053,30 @@ struct Packet { u32 data; u32 detail; }
     }
 
     #[test]
+    fn relay_does_not_require_an_empty_prefix_before_the_receipt_exists() {
+        use super::super::ownership_analysis::derive_from_roots;
+        use super::super::ownership_emission::ProjectedInvocationUse;
+        let (prepared, root) = prepare(r#"
+struct Packet { u8 first; u8 second; }
+*u8(u8) make = fn(value) {
+    Packet packet = { .first = 3; .second = value; };
+    &packet.second
+};
+u8() supplied = fn { 7 };
+*u8() inspect = fn {
+    u8 value = supplied();
+    make(value)
+};
+"#);
+        let caller = Context::validated(&root, None).unwrap();
+        let derived = derive_from_roots(&prepared, [caller], |_, _| IndexRelation::Unknown, |_, _| None).unwrap();
+        let inventory = derived.analysis.projected_transport_inventory();
+        let mut cases = inventory.invocations.values();
+        assert!(matches!(cases.next(), Some(Ok(ProjectedInvocationUse::Relay(_)))));
+        assert!(cases.next().is_none());
+    }
+
+    #[test]
     fn locally_selected_callable_returns_its_backing_to_the_actual_caller() {
         use super::super::ownership_analysis::{derive_from_roots, BodyDerivation};
         let (prepared, root) = prepare(r#"
