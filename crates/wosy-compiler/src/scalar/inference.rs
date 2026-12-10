@@ -82,6 +82,7 @@ pub(super) struct PreparationOccurrenceTyping {
     assignment_results: HashMap<*const ScalarAssignment, ScalarOutputSequence>,
     calls: HashMap<*const ScalarExpression, CheckedCallSignature>,
     tail_conditional_outputs: HashMap<*const ScalarExpression, Vec<ScalarType>>,
+    tail_call_arity: HashMap<*const ScalarExpression, usize>,
     expressions: HashMap<*const ScalarExpression, CheckedExpressionType>,
     analysis_containers: HashMap<*const ScalarExpression, super::semantic::AnalysisContainer>,
     members: HashMap<*const ScalarExpression, CheckedMember>,
@@ -135,6 +136,10 @@ impl PreparationOccurrenceTyping {
         expression: &ScalarExpression,
     ) -> Option<CheckedCallSignature> {
         self.calls.remove(&std::ptr::from_ref(expression))
+    }
+
+    pub(super) fn take_tail_call_arity(&mut self, expression: &ScalarExpression) -> Option<usize> {
+        self.tail_call_arity.remove(&std::ptr::from_ref(expression))
     }
 
     pub(super) fn take_tail_conditional_outputs(
@@ -496,6 +501,12 @@ impl<'a> ScalarInferenceBuilder<'a> {
             .calls
             .get(&std::ptr::from_ref(expression))
             .map(|signature| &signature.outputs)
+    }
+
+    pub(super) fn record_tail_call_arity(&mut self, expression: &ScalarExpression, arity: usize) {
+        if arity > 1 && !self.suppress_checked_occurrences {
+            self.occurrences.tail_call_arity.insert(std::ptr::from_ref(expression), arity);
+        }
     }
 
     pub(super) fn record_tail_conditional_outputs(

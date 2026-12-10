@@ -3031,3 +3031,27 @@ fn an_exactly_repeated_parametric_frame_has_no_return_for_only_its_own_branch() 
     assert!(matches!(run.returns.as_slice(), [row]
         if matches!(&row.outputs[..], [Value::Integer(result)] if result == &Term::constant(7))));
 }
+
+#[test]
+fn a_sole_call_forwards_both_typed_return_lanes_from_one_activation() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "tail-call-lanes.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        (u8, u16)() make = fn { 7, 1000 };
+        (u8, u16)() relay = fn { make() };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "relay".into(),
+    }).result else { panic!("typed relay root"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual relay flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.calls.len(), 1, "the two lanes are not two evaluations");
+    assert!(matches!(&run.returns[..], [row] if matches!(&row.outputs[..],
+        [Value::Integer(first), Value::Integer(second)] if first == &Term::constant(7) && second == &Term::constant(1000))));
+}
