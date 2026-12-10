@@ -265,6 +265,11 @@ fn encode(state: &SelectedState) -> Option<Json> {
     Some(json!({ "type": type_json(&state.ty)?, "value": encode_value(&state.value)? }))
 }
 
+fn symbolic_integer_json(bounds: &IntegerInterval) -> Option<Json> {
+    Some(json!({ "kind": "symbolic_integer", "minimum": integer_json(&bounds.low)?,
+        "maximum": integer_json(&bounds.high)? }))
+}
+
 fn encode_value(value: &SelectedValue) -> Option<Json> {
     Some(match value {
         SelectedValue::Unit => Json::Null,
@@ -323,9 +328,15 @@ fn encode_value(value: &SelectedValue) -> Option<Json> {
             alternatives(intervals.iter().map(interval_json).chain(strides.iter().map(progression_json)))?,
         SelectedValue::IntegerObservations { intervals, strides, symbolic_bounds } =>
             alternatives(intervals.iter().map(interval_json).chain(strides.iter().map(progression_json))
-                .chain(symbolic_bounds.iter().map(|bounds| Some(json!({
-                    "kind": "symbolic_integer", "minimum": integer_json(&bounds.low)?,
-                    "maximum": integer_json(&bounds.high)?,
+                .chain(symbolic_bounds.iter().map(symbolic_integer_json)))?,
+        SelectedValue::IntegerWithSquares { intervals, strides, symbolic_bounds, squares } =>
+            alternatives(intervals.iter().map(interval_json).chain(strides.iter().map(progression_json))
+                .chain(symbolic_bounds.iter().map(symbolic_integer_json)).chain(squares.iter().map(|image| Some(json!({
+                    "kind": "square_progression",
+                    "minimum_magnitude": integer_json(&image.minimum_magnitude)?,
+                    "maximum_magnitude": integer_json(&image.maximum_magnitude)?,
+                    "magnitude_step": integer_json(&image.magnitude_step)?,
+                    "subtract": integer_json(&image.subtract)?,
                 })))))?,
         SelectedValue::Record(fields) => Json::Object(fields.iter().map(|(name, field)|
             Some((name.clone(), encode(field)?))).collect::<Option<Map<_, _>>>()?),

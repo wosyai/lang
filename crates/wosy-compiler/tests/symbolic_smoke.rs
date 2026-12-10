@@ -6586,6 +6586,42 @@ fn real_contract_failure_authors_only_selected_sparse_numeric_placeholders() {
 }
 
 #[test]
+fn a_selected_wrapped_square_preserves_its_exact_nondense_image() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "square-state.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        unit(u8) observe = fn(input) {
+            if (input >= 16 && input <= 18) {
+                u8 square = core.mul_wrapping<u8>(input, input);
+                core.require(square == 1, {
+                    .stdout = ""; .stderr = "impossible square"; .code = 1;
+                    .files = [{.path = "selected.json"; .state = {.square = square;};}];
+                });
+            };
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = evaluator.check_roots(&(&source).into(), RootCoverage::Package, &mut Host)
+        else { panic!("typed contract roots"); };
+    let Some(ClosedContracts::FirstViolation(output)) = evaluator.finish_closed_contracts(&roots).unwrap()
+        else { panic!("the impossible square retains the authored report"); };
+    let [file] = output.files.as_slice() else { panic!("one authored file"); };
+    let AuthoredFileContent::State(state) = &file.content else { panic!("selected square state"); };
+    let square = &state["value"]["square"]["value"];
+    assert_eq!(square["kind"], "square_progression");
+    assert_eq!(square["minimum_magnitude"].as_u64(), Some(16));
+    assert_eq!(square["maximum_magnitude"].as_u64(), Some(18));
+    assert_eq!(square["magnitude_step"].as_u64(), Some(1));
+    assert_eq!(square["subtract"].as_u64(), Some(256));
+    assert_eq!(square.as_object().unwrap().len(), 5);
+    assert!(state["value"].get("input").is_none());
+}
+
+#[test]
 fn an_exact_divided_index_factory_is_projected_without_enumerating_generated_lanes() {
     struct FactoryGate;
     impl RegionInputs for FactoryGate {

@@ -14,6 +14,23 @@ pub struct IntegerProduct {
     residue: (BigInt, BigInt),
 }
 
+/// Exact image x² minus one established machine-band shift, for a
+/// stride of nonnegative magnitudes. No originating value ID escapes.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SquareProgression {
+    pub minimum_magnitude: BigInt,
+    pub maximum_magnitude: BigInt,
+    pub magnitude_step: BigInt,
+    pub subtract: BigInt,
+}
+
+impl SquareProgression {
+    pub(super) fn singleton(&self) -> Option<BigInt> {
+        (self.minimum_magnitude == self.maximum_magnitude).then(||
+            &self.minimum_magnitude * &self.minimum_magnitude - &self.subtract)
+    }
+}
+
 impl IntegerProduct {
     pub(super) fn observed_wrapping(path: &PathCondition, ty: &IntegerType, left: &Value, right: &Value)
         -> Option<Value>
@@ -93,21 +110,14 @@ impl IntegerProduct {
         if matches!(relation, Relation::Eq | Relation::Ne) && !is_square_residue(point, &self.ty) {
             return Some(Condition::Constant(relation == Relation::Ne));
         }
-        let factor = match &self.factors[0] {
-            Value::ScaledInteger(value) => value.clone(),
-            value => super::ScaledInteger {
-                term: super::pure::as_difference(value)?, scale: 1_u8.into(), bias: BigInt::ZERO,
-            },
-        };
+        let factor = self.square_coordinate()?;
         let upper = |limit: BigInt| {
             if limit < BigInt::ZERO { return Condition::Constant(false); }
             let root = super::integer::floor_square_root(&limit);
             Condition::And(Box::new(factor.compare_to(&-&root, Relation::Ge)),
                 Box::new(factor.compare_to(&root, Relation::Le)))
         };
-        let shift = self.shift.clone().or_else(|| super::pure::single_machine_wrap_shift(
-            &self.ty, &squared(factor.bounds(path))?,
-        ))?;
+        let shift = self.square_shift(path, &factor)?;
         let limit = point + shift;
         let not = |condition| Condition::Not(Box::new(condition));
         Some(match relation {
@@ -128,6 +138,46 @@ impl IntegerProduct {
                 if relation == Relation::Eq { equal } else { not(equal) }
             }
         })
+    }
+
+    fn square_coordinate(&self) -> Option<super::ScaledInteger> {
+        if !self.square { return None; }
+        Some(match &self.factors[0] {
+            Value::ScaledInteger(value) => value.clone(),
+            value => super::ScaledInteger {
+                term: super::pure::as_difference(value)?, scale: 1_u8.into(), bias: BigInt::ZERO,
+            },
+        })
+    }
+
+    fn square_shift(&self, path: &PathCondition, factor: &super::ScaledInteger) -> Option<BigInt> {
+        self.shift.clone().or_else(|| super::pure::single_machine_wrap_shift(
+            &self.ty, &squared(factor.bounds(path))?,
+        ))
+    }
+
+    pub(super) fn square_progressions(&self, path: &PathCondition) -> Option<Vec<SquareProgression>> {
+        let factor = self.square_coordinate()?;
+        let shift = self.square_shift(path, &factor)?;
+        let bounds = factor.bounds(path);
+        let (low, high) = (bounds.low?, bounds.high?);
+        let step = BigInt::from(factor.scale.magnitude().clone());
+        if step == BigInt::ZERO { return None; }
+        let mut result = Vec::new();
+        let mut add = |minimum_magnitude, maximum_magnitude| result.push(SquareProgression {
+            minimum_magnitude, maximum_magnitude, magnitude_step: step.clone(), subtract: shift.clone(),
+        });
+        if low < BigInt::ZERO {
+            let cap = (&high).min(&BigInt::from(-1_i8)).clone();
+            let last_negative = &low + ((cap - &low) / &step) * &step;
+            add(-last_negative, -&low);
+        }
+        if high >= BigInt::ZERO {
+            let first_nonnegative = if low >= BigInt::ZERO { low }
+                else { &low - super::scaled_integer::floor_quotient(low.clone(), &step) * &step };
+            add(first_nonnegative, high);
+        }
+        Some(result)
     }
 
     pub(super) fn zero_condition(&self, path: &PathCondition) -> Option<Condition> {

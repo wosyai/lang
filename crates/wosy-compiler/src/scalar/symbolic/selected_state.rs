@@ -66,6 +66,12 @@ pub enum SelectedValue {
         strides: Vec<IntegerProgression>,
         symbolic_bounds: Vec<IntegerInterval>,
     },
+    IntegerWithSquares {
+        intervals: Vec<IntegerInterval>,
+        strides: Vec<IntegerProgression>,
+        symbolic_bounds: Vec<IntegerInterval>,
+        squares: Vec<super::SquareProgression>,
+    },
     Record(Vec<(String, SelectedState)>),
     Array(Vec<SelectedState>),
     /// Distinct, actually initialized runtime array extents.
@@ -183,7 +189,18 @@ impl PreparedExecution<'_> {
                 let mut intervals = Vec::with_capacity(values.len());
                 let mut strides = BTreeSet::new();
                 let mut symbolic_bounds = Vec::new();
+                let mut squares = BTreeSet::new();
                 for (path, value, _) in values {
+                    if let Value::IntegerProduct(product) = value {
+                        if let Some(images) = product.square_progressions(path) {
+                            if let Some(first) = images.first().and_then(super::SquareProgression::singleton)
+                                .filter(|first| images.iter().all(|image| image.singleton().as_ref() == Some(first)))
+                            {
+                                intervals.push(IntegerInterval { low: first.clone(), high: first });
+                            } else { squares.extend(images); }
+                            continue;
+                        }
+                    }
                     if let Value::MachineResidue(value) = value {
                         if let Some((bounds, step)) = value.complete_progression(path) {
                             let (low, high) = (bounds.low?, bounds.high?);
@@ -224,7 +241,10 @@ impl PreparedExecution<'_> {
                     intervals.push(IntegerInterval { low, high });
                 }
                 let intervals = disjoint(intervals);
-                if !symbolic_bounds.is_empty() {
+                if !squares.is_empty() {
+                    SelectedValue::IntegerWithSquares { intervals, strides: strides.into_iter().collect(),
+                        symbolic_bounds: disjoint(symbolic_bounds), squares: squares.into_iter().collect() }
+                } else if !symbolic_bounds.is_empty() {
                     SelectedValue::IntegerObservations { intervals, strides: strides.into_iter().collect(),
                         symbolic_bounds: disjoint(symbolic_bounds) }
                 } else if strides.is_empty() { SelectedValue::Integer(intervals) }
@@ -649,7 +669,7 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
             Literal::Scalar(Scalar::Integer(span.low))
         }
         SelectedValue::ArtifactId(_) | SelectedValue::IntegerProgressions { .. }
-        | SelectedValue::IntegerObservations { .. } => return None,
+        | SelectedValue::IntegerObservations { .. } | SelectedValue::IntegerWithSquares { .. } => return None,
         SelectedValue::Text(values) => Literal::Scalar(Scalar::Utf8(only(values)?.into_bytes())),
         SelectedValue::Char(values) => Literal::Scalar(Scalar::Char(only(values)?)),
         SelectedValue::Float32(values) =>

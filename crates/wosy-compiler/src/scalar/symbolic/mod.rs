@@ -57,7 +57,7 @@ mod integer_quotient;
 mod integer_product;
 mod reciprocal_quotient;
 pub use reciprocal_quotient::{DivisorMultiple, DivisorRemainder, ReciprocalQuotient};
-pub use integer_product::IntegerProduct;
+pub use integer_product::{IntegerProduct, SquareProgression};
 pub use integer_quotient::IntegerQuotient;
 mod machine_residue;
 pub use machine_residue::MachineResidue;
