@@ -3498,3 +3498,47 @@ fn supplied_checked_references_transport_without_a_guessed_address_or_nullness()
     assert!(wosy_compiler::symbolic::PlaceObservations::default()
         .project_quantified_input_out(&path, value, &boundary).is_some());
 }
+
+#[test]
+fn finite_float_narrowing_refines_original_ranks_and_keeps_both_zero_bits() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "f64-f32-narrowing.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f32(f64) project = fn(input) {
+            if (input >= -2.0 && input <= 2.0) { core.float_trunc<f32>(input) } else { 0.0 }
+        };
+        bool(f64) verify_midpoint = fn(input) {
+            if (input >= -2.0 && input <= 2.0) {
+                f32 narrowed = core.float_trunc<f32>(input);
+                (narrowed <= 1.0) == (input <= 1.000000059604644775390625)
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed float root {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(verified) = eval.partition_symbolic_callable(&root("verify_midpoint"))
+        else { panic!("track authored midpoint"); };
+    assert!(verified.pending.is_empty(), "{:?}", verified.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(!verified.returns.is_empty());
+    assert!(verified.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+
+    let SemanticLookup::Found(projected) = eval.partition_symbolic_callable(&root("project"))
+        else { panic!("project actual ranked image"); };
+    assert!(projected.pending.is_empty());
+    let values = projected.returns.iter().map(|row| (row.path.clone(), row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = eval.select_state(&SemanticType::Primitive(SemanticPrimitive::F32), &values).unwrap();
+    assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::FiniteScalar {
+        order: wosy_compiler::symbolic::FiniteOrder::F32, intervals,
+    } if matches!(&intervals[..], [interval] if interval.low == num_bigint::BigInt::from(0x3fff_ffff_u32)
+        && interval.high == num_bigint::BigInt::from(0xc000_0000_u32))));
+}

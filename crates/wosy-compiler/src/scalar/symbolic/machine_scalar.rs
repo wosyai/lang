@@ -19,6 +19,7 @@ fn bits(primitive: P) -> Option<u32> {
 pub(super) fn exact_scalar(path: &PathCondition, value: &Value) -> Option<Value> {
     if let Value::IntegerFloat(image) = value { return image.exact(path); }
     if let Value::RoundedIntegerFloat(image) = value { return image.exact(path); }
+    if let Value::FloatNarrowing(image) = value { return image.exact(path); }
     let (order, term) = FiniteOrder::rank_expression(value)?;
     let bounds = super::pure::integer_bounds(path, &term)?;
     let low = bounds.low?;
@@ -288,6 +289,11 @@ pub(super) fn transfer(
                 if float_order(*primitive)? == image.order() => Some(value.clone()),
             _ => None,
         };
+    }
+    if operation == FloatTrunc && *primitive == P::F32 {
+        if let Some(image) = super::FloatNarrowing::new(path, value) {
+            return Some(Value::FloatNarrowing(image));
+        }
     }
     // For monotonically ordered IEEE and integer conversions, identical
     // *representations* at the endpoints certify every value in between.

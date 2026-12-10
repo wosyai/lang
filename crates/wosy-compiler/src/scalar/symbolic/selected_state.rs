@@ -336,6 +336,10 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
                 // Preserve the original exponent-band strides instead.
                 for interval in ranked { strides.extend(widened_integer_bands(&interval)?); }
             }
+        } else if let Value::FloatNarrowing(image) = value {
+            if order != FiniteOrder::F32 { return None; }
+            let (low, high) = image.rank_bounds(path)?;
+            intervals.push(IntegerInterval { low: low.into(), high: high.into() });
         } else {
             let (actual, rank) = FiniteOrder::rank_expression(value)?;
             if actual != order { return None; }

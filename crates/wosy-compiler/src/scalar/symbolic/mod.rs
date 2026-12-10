@@ -45,9 +45,11 @@ pub use parameter::{CompileParameterInput, CompileParameterSelection, CompilePar
 
 mod scalar_order;
 mod integer_float;
+mod float_narrowing;
 mod machine_scalar;
 pub use scalar_order::FiniteOrder;
 pub use integer_float::{IntegerFloat, RoundedIntegerFloat};
+pub use float_narrowing::FloatNarrowing;
 
 mod pure;
 

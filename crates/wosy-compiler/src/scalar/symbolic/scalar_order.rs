@@ -4,6 +4,7 @@
 
 use super::{Condition, Difference, GeneratedSymbol, PathCondition, Relation, Term, Value};
 use super::integer_float::{compare_integer_float, compare_rounded_integer};
+use num_bigint::BigInt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FiniteOrder { Char, F32, F64 }
@@ -17,6 +18,7 @@ impl FiniteOrder {
             Value::OrderedScalar { order, .. } | Value::ReflectedFloat { order, .. } => Some(*order),
             Value::IntegerFloat(image) => Some(image.order()),
             Value::RoundedIntegerFloat(image) => Some(image.order()),
+            Value::FloatNarrowing(_) => Some(Self::F32),
             _ => None,
         }
     }
@@ -121,6 +123,9 @@ impl FiniteOrder {
     }
 
     pub(super) fn same_representation(path: &PathCondition, left: &Value, right: &Value) -> Option<Condition> {
+        if matches!(left, Value::FloatNarrowing(_)) || matches!(right, Value::FloatNarrowing(_)) {
+            return super::FloatNarrowing::compare(path, left, right, Relation::Eq, true);
+        }
         if matches!(left, Value::RoundedIntegerFloat(_)) || matches!(right, Value::RoundedIntegerFloat(_)) {
             return compare_rounded_integer(path, left, right, Relation::Eq, true);
         }
@@ -151,6 +156,9 @@ impl FiniteOrder {
     }
 
     pub(super) fn compare(path: &PathCondition, left: &Value, right: &Value, relation: Relation) -> Option<Condition> {
+        if matches!(left, Value::FloatNarrowing(_)) || matches!(right, Value::FloatNarrowing(_)) {
+            return super::FloatNarrowing::compare(path, left, right, relation, false);
+        }
         if matches!(left, Value::RoundedIntegerFloat(_)) || matches!(right, Value::RoundedIntegerFloat(_)) {
             return compare_rounded_integer(path, left, right, relation, false);
         }
@@ -181,6 +189,58 @@ impl FiniteOrder {
         })
     }
 
+}
+
+pub(super) fn reverse_relation(relation: Relation) -> Relation {
+    match relation {
+        Relation::Lt => Relation::Gt, Relation::Le => Relation::Ge,
+        Relation::Gt => Relation::Lt, Relation::Ge => Relation::Le,
+        same => same,
+    }
+}
+
+pub(super) fn first_monotone_cut(path: &PathCondition, source: &Value,
+    predicate: impl Fn(&BigInt) -> Option<bool>) -> Option<BigInt>
+{
+    let bounds = super::pure::integer_bounds(path, source)?;
+    let mut lo = bounds.low?;
+    let mut hi = bounds.high? + 1_u8;
+    // The exclusive endpoint also represents never reaching the cut.
+    while lo < hi {
+        let mid = &lo + ((&hi - &lo) >> 1_u8);
+        if predicate(&mid)? { hi = mid; } else { lo = mid + 1_u8; }
+    }
+    Some(lo)
+}
+
+pub(super) fn compare_monotone_cuts(relation: Relation,
+    cut: impl Fn(bool, Relation) -> Option<Condition>) -> Option<Condition>
+{
+    match relation {
+        Relation::Eq | Relation::Ne => {
+            let eq = Condition::And(Box::new(cut(false, Relation::Ge)?), Box::new(cut(true, Relation::Lt)?));
+            Some(if relation == Relation::Ne { Condition::Not(Box::new(eq)) } else { eq })
+        }
+        Relation::Lt => cut(false, Relation::Lt),
+        Relation::Le => cut(true, Relation::Lt),
+        Relation::Gt => cut(true, Relation::Ge),
+        Relation::Ge => cut(false, Relation::Ge),
+    }
+}
+
+/// Monotonicity alone may forget strictness, but never creates it.
+pub(super) fn monotone_comparison(path: &PathCondition, left: &Value, right: &Value,
+     relation: Relation) -> Option<bool>
+{
+    let (required, verdict) = match relation {
+        Relation::Le => (Relation::Le, true),
+        Relation::Ge => (Relation::Ge, true),
+        Relation::Gt => (Relation::Le, false),
+        Relation::Lt => (Relation::Ge, false),
+        _ => return None,
+    };
+    let condition = super::pure::integer_comparison(path, left, right, required)?;
+    (path.fact(&condition) == super::ConditionFact::AlwaysTrue).then_some(verdict)
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 //! through monotone cuts rather than inventing lattice ranks.
 
 use super::{Condition, FiniteOrder, PathCondition, Relation, Term, Value};
+use super::scalar_order::{compare_monotone_cuts, first_monotone_cut, monotone_comparison, reverse_relation};
 use num_bigint::BigInt;
 use std::sync::Arc;
 
@@ -166,22 +167,14 @@ impl RoundedIntegerFloat {
     }
 
     fn first_at(&self, path: &PathCondition, target: f64, strict: bool) -> Option<BigInt> {
-        let bounds = super::pure::integer_bounds(path, &self.integer)?;
-        let mut lo = bounds.low?;
-        let mut hi = bounds.high? + 1_u8;
-        // The upper endpoint is exclusive, even when the cast never
-        // reaches target. Each iteration halves an exact integer interval.
-        while lo < hi {
-            let mid = &lo + ((&hi - &lo) >> 1_u8);
-            let number = match self.at(&mid)? {
+        first_monotone_cut(path, &self.integer, |mid| {
+            let number = match self.at(mid)? {
                 Value::Float32(bits) => f64::from(f32::from_bits(bits)),
                 Value::Float64(bits) => f64::from_bits(bits),
                 _ => return None,
             };
-            if if strict { number > target } else { number >= target } { hi = mid; }
-            else { lo = mid + 1_u8; }
-        }
-        Some(lo)
+            Some(if strict { number > target } else { number >= target })
+        })
     }
 }
 
@@ -263,14 +256,6 @@ pub(super) fn compare_integer_float(
     super::pure::integer_comparison(path, image.integer(), &cut, relation)
 }
 
-fn reverse_relation(relation: Relation) -> Relation {
-    match relation {
-        Relation::Lt => Relation::Gt, Relation::Le => Relation::Ge,
-        Relation::Gt => Relation::Lt, Relation::Ge => Relation::Le,
-        same => same,
-    }
-}
-
 pub(super) fn compare_rounded_integer(
     path: &PathCondition, left: &Value, right: &Value, relation: Relation, representation: bool,
 ) -> Option<Condition> {
@@ -300,22 +285,8 @@ pub(super) fn compare_rounded_integer(
                 }
             }
             if !representation {
-                // Nearest-even conversion is monotone, not strictly
-                // monotone: source order proves only non-strict order
-                // and refutes the opposite strict order.
-                let conclusion = match relation {
-                    Relation::Le => Some((Relation::Le, true)),
-                    Relation::Ge => Some((Relation::Ge, true)),
-                    Relation::Gt => Some((Relation::Le, false)),
-                    Relation::Lt => Some((Relation::Ge, false)),
-                    _ => None,
-                };
-                if let Some((required, verdict)) = conclusion {
-                    if super::pure::integer_comparison(path, &a.integer, &b.integer, required)
-                        .is_some_and(|order| path.fact(&order) == super::ConditionFact::AlwaysTrue)
-                    {
-                        return Some(Condition::Constant(verdict));
-                    }
+                if let Some(verdict) = monotone_comparison(path, &a.integer, &b.integer, relation) {
+                    return Some(Condition::Constant(verdict));
                 }
             }
             // A collapsed image may serve as the concrete endpoint.
@@ -345,15 +316,5 @@ pub(super) fn compare_rounded_integer(
         let cut = Value::Integer(Term::constant(image.first_at(path, number, strict)?));
         super::pure::integer_comparison(path, &image.integer, &cut, relation)
     };
-    match relation {
-        Relation::Eq | Relation::Ne => {
-            let condition = Condition::And(Box::new(cmp(false, Relation::Ge)?),
-                Box::new(cmp(true, Relation::Lt)?));
-            Some(if relation == Relation::Ne { Condition::Not(Box::new(condition)) } else { condition })
-        }
-        Relation::Lt => cmp(false, Relation::Lt),
-        Relation::Le => cmp(true, Relation::Lt),
-        Relation::Gt => cmp(true, Relation::Ge),
-        Relation::Ge => cmp(false, Relation::Ge),
-    }
+    compare_monotone_cuts(relation, cmp)
 }

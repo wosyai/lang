@@ -43,6 +43,7 @@ pub enum Value {
     Float64(u64),
     IntegerFloat(super::IntegerFloat),
     RoundedIntegerFloat(super::RoundedIntegerFloat),
+    FloatNarrowing(super::FloatNarrowing),
     OrderedScalar { order: FiniteOrder, rank: Term },
     ReflectedFloat { order: FiniteOrder, original_rank: Term },
     Array(InitializedArray),
