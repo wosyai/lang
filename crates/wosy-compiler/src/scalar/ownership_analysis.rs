@@ -13,7 +13,7 @@ use super::ownership_prepare::{IndexComparison, IndexRelation, PlaceRoot, Resour
 use super::ownership_resources::{self, AllocatorVersion, LocalReleaseRoute, PendingRoute, Placement, RegionDemand, ReleaseInputs, ScalarPlacement};
 use super::ownership_specialization::Context;
 use super::ownership_summaries::{self, PortLens, SummaryReturns, SummarySource};
-use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticNode, SemanticOperandRole, SemanticProjection, SemanticReads, SemanticStorageFact};
+use super::{PreparedScalarProject, SemanticCaptureFact, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticLocalSlot, SemanticNode, SemanticOperandRole, SemanticProjection, SemanticReads, SemanticStorageFact, SemanticType};
 use num_bigint::BigInt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -62,14 +62,22 @@ pub(super) enum OriginPort {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ResourcePort {
     Binding { installed: SemanticFlowPoint, receiver: usize, storage: SemanticStorageFact },
+    Formal { position: usize },
     Field { constructed: SemanticFlowPoint, field: SemanticProjection },
     Explicit { executed: SemanticFlowPoint, intent: ResourceIntent },
 }
 
 pub(super) struct ResourcePorts {
     pub(super) bindings: Vec<ResourcePort>,
+    pub(super) formals: Vec<ResourcePort>,
     pub(super) fields: Vec<ResourcePort>,
     pub(super) explicit: Vec<ResourcePort>,
+}
+
+impl ResourcePorts {
+    fn holder(&self, index: usize) -> Option<&ResourcePort> {
+        self.bindings.get(index).or_else(|| self.formals.get(index.checked_sub(self.bindings.len())?))
+    }
 }
 
 /// Requests for further evidence, not Build diagnostics. Each points
@@ -217,7 +225,11 @@ fn ownership_transfers(
     let mut result = Vec::new();
     for transfer in &observed.moved_storage {
         let PlaceRoot::Storage(source) = &transfer.place.root else { continue; };
-        let Some(source) = storage.get(source).copied().flatten() else { continue; };
+        let source = match source {
+            SemanticStorageFact::Local(SemanticLocalSlot::Parameter { position }) => ports.formals.get(*position),
+            slot => storage.get(slot).copied().flatten().and_then(|index| ports.bindings.get(index)),
+        };
+        let Some(source) = source else { continue; };
         let projection = if transfer.place.steps.is_empty() {
             None
         } else {
@@ -249,7 +261,7 @@ fn ownership_transfers(
             };
             result.push(OwnerTransfer {
                 taken_at: body.point_anchors[transfer.at.0], committed_at: body.point_anchors[destination.commit.0],
-                from: ports.bindings[source].clone(), projection: projection.clone(), to,
+                from: source.clone(), projection: projection.clone(), to,
             });
         }
     }
@@ -300,7 +312,10 @@ pub(super) fn local_release_schedules(
     selected.into_iter().map(|placement| {
         let plan = ownership_resources::local_release_route_with(&mut inputs, placement)
             .map_err(OpenReleaseSchedule::Route)
-            .and_then(|route| anchor_release_schedule(local, &ports, placement, route));
+            .and_then(|route| {
+                let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+                anchor_release_schedule(local, &ports, allocation, route)
+            });
         (placement, plan)
     }).collect()
 }
@@ -330,7 +345,30 @@ pub(super) fn local_owner_handoff(
         .map_err(OpenReleaseSchedule::Route)?;
     let ports = local.resource_ports();
     let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-    let output = route.published.ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    anchor_owner_handoff(local, &ports, allocation, route)
+}
+
+pub(super) fn formal_owner_schedule(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+    position: usize,
+    publish: Option<usize>,
+) -> Result<PlannedOwnerHandoff, OpenReleaseSchedule> {
+    let mut inputs = ReleaseInputs::new(local, observed);
+    let route = ownership_resources::standard_formal_route(&mut inputs, position, publish)
+        .map_err(OpenReleaseSchedule::Route)?;
+    let ports = local.resource_ports();
+    let allocation = ports.formals.get(position).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    anchor_owner_handoff(local, &ports, allocation, route)
+}
+
+fn anchor_owner_handoff(
+    local: &LocalOriginFacts,
+    ports: &ResourcePorts,
+    allocation: &ResourcePort,
+    route: LocalReleaseRoute,
+) -> Result<PlannedOwnerHandoff, OpenReleaseSchedule> {
+    let output = route.published;
     let rows = &route.obligations;
     let returned_owner = rows.handoffs.iter().map(|row| {
         let predecessor_partition = if rows.conditional_handoffs.contains(row) {
@@ -338,9 +376,9 @@ pub(super) fn local_owner_handoff(
             Some(partition.iter().map(|&index| edge_anchor(local, index)).collect::<Result<Vec<_>, _>>()?)
         } else { None };
         Ok(AnchoredHandoff { edge: edge_anchor(local, row.edge)?, order: row.action,
-            predecessor_partition, allocation: allocation.clone(), output })
+            predecessor_partition, allocation: allocation.clone(), output: output.ok_or(OpenReleaseSchedule::MissingAnchor)? })
     }).collect::<Result<Vec<_>, _>>()?;
-    let local_releases = anchor_release_schedule(local, &ports, placement, route)?;
+    let local_releases = anchor_release_schedule(local, ports, allocation, route)?;
     Ok(PlannedOwnerHandoff { local_releases, returned_owner })
 }
 
@@ -353,7 +391,7 @@ fn edge_anchor(local: &LocalOriginFacts, index: usize) -> Result<SemanticFlowEdg
 fn anchor_release_schedule(
     local: &LocalOriginFacts,
     ports: &ResourcePorts,
-    placement: Placement,
+    allocation: &ResourcePort,
     route: LocalReleaseRoute,
 ) -> Result<Vec<AnchoredRelease>, OpenReleaseSchedule> {
     let rows = &route.obligations;
@@ -365,9 +403,8 @@ fn anchor_release_schedule(
     {
         return Err(OpenReleaseSchedule::LiveTerminalOwner);
     }
-    let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
     rows.release.iter().map(|row| {
-        let holder = ports.bindings.get(row.holder.0).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let holder = ports.holder(row.holder.0).ok_or(OpenReleaseSchedule::MissingAnchor)?;
         let predecessor_partition = if rows.conditional_release.contains(row) {
             let required = rows.release_predecessors.get(row).ok_or(OpenReleaseSchedule::NoBranchPartition)?;
             Some(required.iter().map(|&edge| edge_anchor(local, edge)).collect::<Result<Vec<_>, _>>()?)
@@ -383,6 +420,14 @@ impl LocalOriginFacts {
             bindings: self.bindings.iter().map(|site| ResourcePort::Binding {
                 installed: self.point_anchors[site.install.0], receiver: site.position, storage: site.storage.clone(),
             }).collect(),
+            formals: match &self.root {
+                SemanticExecutionAddress::Callable(row) => match &row.signature {
+                    SemanticType::Callable { parameters, .. } => (0..parameters.len())
+                        .map(|position| ResourcePort::Formal { position }).collect(),
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            },
             fields: self.qualified_fields.iter().map(|site| ResourcePort::Field {
                 constructed: self.point_anchors[site.at.0], field: site.field.clone(),
             }).collect(),

@@ -1500,6 +1500,26 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn owning_formal_uses_the_callee_scope_without_another_birth() {
+        use super::super::ownership_analysis::{formal_owner_schedule, ResourcePort};
+        let (prepared, root) = prepare(r#"
+struct Packet {
+    u8 value;
+}
+u8(Packet) inspect = fn(packet) { packet.value };
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared body");
+        let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        let plan = formal_owner_schedule(&facts, &observed, 0, None)
+            .expect("proof input says the caller already handed off the standard backing");
+        let [release] = plan.local_releases.as_slice() else { panic!("one owning formal endpoint"); };
+        assert_eq!(release.allocation, ResourcePort::Formal { position: 0 });
+        assert_eq!(release.holder, release.allocation);
+        assert!(plan.returned_owner.is_empty());
+    }
+
+    #[test]
     fn consuming_a_noncopy_struct_points_to_its_actual_source() {
         let (prepared, root) = prepare(r#"
 struct Packet {
