@@ -13,6 +13,7 @@ pub(super) enum DescriptorDemand {
     Invocation { index: usize },
     Pass { transport: usize },
     Publication { transport: usize },
+    Embed { transport: usize },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -121,8 +122,10 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
                 .and_then(|call| call.invocation.call.signature.inputs.get(*position))
                 .is_some_and(|ty| matches!(ty, SemanticType::Callable { .. })) =>
                 (None, Some(DescriptorDemand::Pass { transport: index })),
-            TransferTarget::Published { .. } | TransferTarget::Aggregate { .. } if known =>
+            TransferTarget::Published { .. } if known =>
                 (None, Some(DescriptorDemand::Publication { transport: index })),
+            TransferTarget::Aggregate { .. } if known =>
+                (None, Some(DescriptorDemand::Embed { transport: index })),
             _ => continue,
         };
         let source = table.value(row.producer, row.projection);
