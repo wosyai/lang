@@ -564,7 +564,20 @@ fn a_known_bit_prefix_preserves_unknown_low_bits_without_enumeration() {
     }
     let shifted = op(BinaryOperator::ShiftRight, 8).unwrap();
     assert!(matches!(&shifted.values[..], [(_, Value::Integer(result))] if *result == Term::constant(base >> 8)));
-    assert!(op(BinaryOperator::BitAnd, 1).is_none(), "mixed varying bits need a different exact relation");
+    let masked = op(BinaryOperator::BitAnd, 1).expect("contiguous low bit has an exact periodic value");
+    let [(masked_path, bit)] = masked.values.as_slice() else { panic!("one periodic value"); };
+    let parity = PureOp::CompareIntegers(Relation::Eq)
+        .transfer(masked_path, &[bit.clone(), n(1)]).expect("parity remains observable");
+    let [(_, Value::Bool(is_odd))] = parity.values.as_slice() else { panic!("one parity predicate"); };
+    assert_eq!(masked_path.fact(is_odd), ConditionFact::BothPossible);
+    for offset in [0_u128, 1, 254, 255] {
+        let exact = masked_path.constrain_integer(&term, base + offset, base + offset).unwrap();
+        assert_eq!(exact.fact(is_odd), if offset % 2 == 0 {
+            ConditionFact::AlwaysFalse
+        } else {
+            ConditionFact::AlwaysTrue
+        });
+    }
 }
 
 #[test]
@@ -6239,7 +6252,8 @@ fn repeated_readonly_calls_distinguish_dormant_storage_from_a_fresh_input() {
         assert!(!run.returns.is_empty(), "{name}: the false branch still returns");
         let reached = run.terminal_paths.iter().any(|(_, trace)|
             trace.steps().iter().any(|step| matches!(step, TraceStep::ProvenNonReturn { .. })));
-        assert_eq!(reached, nonreturn, "{name}");
+        assert_eq!(reached, nonreturn, "{name}: pending={:?}", run.pending.iter()
+            .map(|row| (row.root.clone(), row.point)).collect::<Vec<_>>());
         assert_eq!(run.pending.is_empty(), nonreturn, "{name}");
     }
 }
