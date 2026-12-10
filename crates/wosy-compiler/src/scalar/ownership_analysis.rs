@@ -634,13 +634,14 @@ impl OwnershipDerivation {
         let mut agenda = bodies.keys().cloned().collect::<BTreeSet<_>>();
         while let Some(port) = agenda.pop_first() {
             let body = &bodies[&port];
-            let mut effects = body.effects.clone();
-            for (&edge, child) in &body.forwarded {
-                let counts = results.get(child).cloned().unwrap_or_default();
-                let existing = effects.get(&edge).cloned().unwrap_or_else(|| BTreeSet::from([EffectCount::None]));
-                effects.insert(edge, existing.iter().copied().flat_map(|left| counts.iter().map(move |&right| left.then(right))).collect());
-            }
-            let mut observed = body.topology.counts_by_exit(&effects, &[body.end]).remove(&body.end).unwrap_or_default();
+            let mut observed = body.topology.count_masks_by_exit(&[body.end], |edge| {
+                let local = body.effects.get(&edge).map_or(EffectCount::None.bit(), |counts|
+                    counts.iter().fold(0, |mask, count| mask | count.bit()));
+                let Some(child) = body.forwarded.get(&edge) else { return local; };
+                let Some(counts) = results.get(child) else { return 0; };
+                EffectCount::ALL.into_iter().filter(|left| local & left.bit() != 0)
+                    .fold(0, |mask, left| counts.iter().fold(mask, |mask, &right| mask | left.then(right).bit()))
+            }).remove(&body.end).unwrap_or_default();
             let previous = results.entry(port.clone()).or_default();
             observed.retain(|state| !previous.contains(state));
             if !observed.is_empty() {

@@ -355,9 +355,9 @@ pub(super) enum EffectCount {
 }
 
 impl EffectCount {
-    const ALL: [Self; 3] = [Self::None, Self::Once, Self::Multiple];
+    pub(super) const ALL: [Self; 3] = [Self::None, Self::Once, Self::Multiple];
 
-    fn bit(self) -> u8 {
+    pub(super) fn bit(self) -> u8 {
         match self {
             Self::None => 1,
             Self::Once => 2,
@@ -383,16 +383,24 @@ impl Topology {
         effects: &BTreeMap<usize, BTreeSet<EffectCount>>,
         exits: &[Point],
     ) -> BTreeMap<Point, BTreeSet<EffectCount>> {
+        self.count_masks_by_exit(exits, |edge| effects.get(&edge).map_or(
+            EffectCount::None.bit(), |selected| selected.iter().fold(0, |mask, state| mask | state.bit()),
+        ))
+    }
+
+    pub(super) fn count_masks_by_exit(
+        &self,
+        exits: &[Point],
+        mask_at: impl Fn(usize) -> u8,
+    ) -> BTreeMap<Point, BTreeSet<EffectCount>> {
         let mut reached = vec![0u8; self.offsets.len() - 1];
         reached[self.entry.0] = EffectCount::None.bit();
         let mut queue = VecDeque::from([(self.entry, EffectCount::None)]);
         while let Some((point, previous)) = queue.pop_front() {
             for &edge in self.outgoing(point) {
                 let receiver = self.destinations[edge];
-                let selected = effects.get(&edge);
-                for effect in selected.into_iter().flatten().copied()
-                    .chain(selected.is_none().then_some(EffectCount::None))
-                {
+                let mask = mask_at(edge);
+                for effect in EffectCount::ALL.into_iter().filter(|effect| mask & effect.bit() != 0) {
                     let count = previous.then(effect);
                     let previous = &mut reached[receiver.0];
                     let bit = count.bit();
