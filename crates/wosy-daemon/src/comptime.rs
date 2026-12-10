@@ -304,13 +304,10 @@ impl AcceptedComptime {
             return Err(Error::Invalid("projection did not select a comptime result root"));
         }
         let mut values = BTreeMap::new();
-        for edge in root.edges() {
-            if edge.kind != EdgeKind::Contains {
-                return Err(Error::Invalid("compile-time result root contains the wrong relation"));
-            }
-            let Some(binding) = graph.selected_child_async(&root, edge.to.wire()).await? else {
-                return Err(Error::Missing(edge.to));
-            };
+        if root.edges().iter().any(|edge| edge.kind != EdgeKind::Contains) {
+            return Err(Error::Invalid("compile-time result root contains the wrong relation"));
+        }
+        for binding in graph.selected_children_async(&root, EdgeKind::Contains).await? {
             if binding.kind() != NodeKind::ComptimeInvocation || binding.edges().len() != 1 {
                 return Err(Error::Invalid("invalid comptime invocation binding"));
             }

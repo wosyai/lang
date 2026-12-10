@@ -432,6 +432,15 @@ impl GraphRead<'_> {
             .map(|edge| load(&self.tx, edge.to)).collect()
     }
 
+    pub(crate) async fn selected_children_async(&self, parent: &Node, kind: EdgeKind)
+        -> Result<Vec<Node>, Error> {
+        let mut nodes = Vec::new();
+        for edge in parent.edges().iter().filter(|edge| edge.kind == kind) {
+            nodes.push(load_async(&self.tx, edge.to).await?);
+        }
+        Ok(nodes)
+    }
+
     pub(crate) async fn selected_child_async(
         &self, parent: &Node, wire: wosy_protocol::Identity,
     ) -> Result<Option<Node>, Error> {
