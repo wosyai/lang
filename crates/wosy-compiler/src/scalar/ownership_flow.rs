@@ -70,6 +70,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) calls: Vec<DeferredInvocation>,
     pub(super) checked_returns: Vec<(usize, Point, Origin)>,
     pub(super) resource_observations: Vec<ResourceObservation>,
+    pub(super) region_releases: Vec<ownership_prepare::AllocatorSelection>,
     pub(super) completion: Point,
     pub(super) bindings: Vec<BindingSite>,
     pub(super) value_sources: Vec<ValueTransport>,
@@ -322,6 +323,7 @@ pub(super) struct ResourceObservation {
     pub(super) intent: ResourceIntent,
     pub(super) point: Point,
     pub(super) checked_origin: Option<Origin>,
+    pub(super) region_selection: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -678,10 +680,14 @@ pub(super) fn lower_local_origins(
     let bindings = lower_binding_sites(&access, &points)?;
     let transfers = transfer_uses(session, root, &access, &points)?;
     let completion = points.get(&access.flow.completion).copied().ok_or(LoweringError::InvalidPoint)?;
+    let region_selectors = access.region_releases.iter().enumerate()
+        .map(|(index, (point, _))| (*point, index)).collect::<HashMap<_, _>>();
     let resource_observations = access.resource_intents.into_iter().map(|(point, intent)| {
         let reference = match intent {
             ResourceIntent::ReleaseChecked { reference } | ResourceIntent::Invalidate { reference }
             | ResourceIntent::Rebind { reference, .. } => Some(reference),
+            ResourceIntent::ReleaseAll { allocator } if region_selectors.get(&point).is_some_and(|&index|
+                access.region_releases[index].1.via_checked_reference) => Some(allocator),
             _ => None,
         };
         let checked_origin = match reference {
@@ -693,7 +699,8 @@ pub(super) fn lower_local_origins(
             Some(_) => return Err(LoweringError::InvalidPoint),
             None => None,
         };
-        Ok(ResourceObservation { intent, point: points[&point], checked_origin })
+        Ok(ResourceObservation { intent, point: points[&point], checked_origin,
+            region_selection: region_selectors.get(&point).copied() })
     }).collect::<Result<_, _>>()?;
     let checked_returns = retain_return_origins(session, root, &access.flow, &mut lower)?
         .into_iter().map(|(position, point, origin)| (position, points[&point], origin)).collect();
@@ -733,7 +740,9 @@ pub(super) fn lower_local_origins(
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     Ok(LocalOriginFacts {
         root: root.clone(), graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
-        checked_returns, resource_observations, completion, bindings, value_sources: access.value_sources, transfers, closures,
+        checked_returns, resource_observations,
+        region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
+        completion, bindings, value_sources: access.value_sources, transfers, closures,
     })
 }
 

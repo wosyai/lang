@@ -372,7 +372,7 @@ fn fallible_materializations(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct AllocatorSelection {
     pub(super) operand: SemanticNode,
-    pub(super) storage: PlaceRoot,
+    pub(super) storage: Option<PlaceRoot>,
     pub(super) protocol: SemanticAllocatorProtocol,
     pub(super) via_checked_reference: bool,
 }
@@ -393,6 +393,7 @@ fn allocator_at(
     session: &mut SemanticQuerySession<'_>,
     root: &SemanticExecutionAddress,
     operand: SemanticNode,
+    require_named: bool,
 ) -> Result<AllocatorSelection, MissingPlaceFact> {
     let SemanticNode::Expression(ordinal) = operand else { return Err(MissingPlaceFact::InvalidShape); };
     let (_, ty, _) = operation(session, root, ordinal)?;
@@ -406,11 +407,15 @@ fn allocator_at(
     else {
         return Err(MissingPlaceFact::InvalidShape);
     };
-    let SemanticFact::Storage(storage) = read(session, SemanticQuery::Storage { root: root.clone(), ordinal })?
-    else {
-        return Err(MissingPlaceFact::InvalidShape);
+    let storage = match session.read(SemanticQuery::Storage { root: root.clone(), ordinal }) {
+        SemanticLookup::Found(SemanticFact::Storage(storage)) =>
+            Some(canonical_storage(session, root, storage)?),
+        SemanticLookup::Absent | SemanticLookup::Unavailable if !require_named => None,
+        SemanticLookup::Absent => return Err(MissingPlaceFact::Absent),
+        SemanticLookup::Unavailable => return Err(MissingPlaceFact::Unavailable),
+        SemanticLookup::AmbiguousModule => return Err(MissingPlaceFact::Ambiguous),
+        _ => return Err(MissingPlaceFact::InvalidShape),
     };
-    let storage = canonical_storage(session, root, storage)?;
     Ok(AllocatorSelection { operand, storage, protocol, via_checked_reference })
 }
 
@@ -456,7 +461,7 @@ fn field_qualifiers(
         else {
             return Err(MissingPlaceFact::InvalidShape);
         };
-        let allocator = allocator_at(session, root, operand)?;
+        let allocator = allocator_at(session, root, operand, true)?;
         Ok(AllocationQualifier {
             receiver: QualifiedReceiver::Field { construction: SemanticFlowPoint::Execute(node), field },
             allocator,
@@ -565,6 +570,7 @@ pub(super) struct PreparedAccesses {
     pub(super) calls: Vec<CallOccurrence>,
     pub(super) value_sources: Vec<ValueTransport>,
     pub(super) resource_intents: Vec<(SemanticFlowPoint, ResourceIntent)>,
+    pub(super) region_releases: Vec<(SemanticFlowPoint, AllocatorSelection)>,
     pub(super) block_assignments: Vec<AssignmentOccurrence>,
     pub(super) expression_assignments: Vec<ExpressionAssignment>,
     pub(super) aggregate_inputs: Vec<AggregateInput>,
@@ -888,17 +894,28 @@ pub(super) fn place_accesses(
                 receiver: QualifiedReceiver::Binding {
                     install: *install, position: receiver.position, storage: receiver.storage.clone(),
                 },
-                allocator: allocator_at(session, root, operand)?,
+                allocator: allocator_at(session, root, operand, true)?,
             });
         }
     }
     let materializations = fallible_materializations(session, root, &flow, &bindings)?;
     let closures = closure_constructions(session, root)?;
-    let resource_intents = calls.iter().filter_map(|call| {
+    let resource_intents: Vec<_> = calls.iter().filter_map(|call| {
         call.resource_intent().transpose().map(|intent| intent.map(|intent| (call.execution, intent)))
     }).collect::<Result<_, _>>()?;
+    let mut region_releases = Vec::new();
+    for &(point, intent) in &resource_intents {
+        let ResourceIntent::ReleaseAll { allocator } = intent else { continue; };
+        let selection = allocator_at(session, root, allocator, false)?;
+        if selection.protocol.free_all.is_none() {
+            return Err(MissingPlaceFact::InvalidShape);
+        }
+        // Protocol availability and instance provenance are separate:
+        // two values of this same nominal type need not share a region.
+        region_releases.push((point, selection));
+    }
     Ok(PreparedAccesses {
-        flow, places, calls, value_sources, resource_intents, block_assignments, bindings,
+        flow, places, calls, value_sources, resource_intents, region_releases, block_assignments, bindings,
         fallible_materializations: materializations, qualifiers, expression_assignments, aggregate_inputs, closures,
     })
 }
