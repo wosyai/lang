@@ -1878,7 +1878,8 @@ fn emit_project_llvm_inner<'a>(
             #[cfg(test)]
             (
                 if original && arm.is_none() { projected.named((ordinal, item)) } else { projected.specialized(name) },
-                if original && arm.is_none() { projected.callers((ordinal, item)).to_vec() } else { Vec::new() },
+                if original && arm.is_none() { projected.callers((ordinal, item)).to_vec() }
+                    else { projected.specialized_callers(name).to_vec() },
             ),
             &context,
             &builder,

@@ -647,6 +647,7 @@ impl<'ctx> BoundProjectedMaterialization<'ctx> {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(super) enum ProjectedCallerDefinition {
     Callable(usize, usize),
+    Specialized(usize, usize),
     Startup(usize),
 }
 
@@ -664,6 +665,11 @@ impl ProjectedCallUse<'_> {
             Self::Relay(row) => row.owner_lane() }
     }
 
+    fn caller_instance(&self) -> Option<&crate::SemanticInstanceId> {
+        match self { Self::Discard(row) => row.caller_instance(), Self::Retain(row) => row.caller_instance(),
+            Self::Relay(row) => row.caller_instance() }
+    }
+
     fn caller(&self) -> &crate::SemanticExecutionAddress {
         match self { Self::Discard(row) => row.caller(), Self::Retain(row) => row.caller(), Self::Relay(row) => row.caller() }
     }
@@ -674,8 +680,8 @@ impl ProjectedCallUse<'_> {
     ) -> Option<crate::SemanticFlowPoint> {
         match self {
             Self::Discard(_) => None,
-            Self::Retain(row) => row.exact_binding(prepared, producer, None, instance).map(|(_, _, leave)| leave),
-            Self::Relay(row) => row.exact_return(prepared, producer, None, instance).map(|(_, leave)| leave),
+            Self::Retain(row) => row.exact_binding(prepared, producer, self.caller_instance(), instance).map(|(_, _, leave)| leave),
+            Self::Relay(row) => row.exact_return(prepared, producer, self.caller_instance(), instance).map(|(_, leave)| leave),
         }
     }
 
@@ -684,9 +690,9 @@ impl ProjectedCallUse<'_> {
         instance: Option<&crate::SemanticInstanceId>,
     ) -> Option<(crate::SemanticFlowPoint, crate::SemanticFlowPoint)> {
         match self {
-            Self::Discard(row) => row.exact_binding(prepared, producer, None, instance).map(|(executed, edge)| (executed, edge.from)),
-            Self::Retain(row) => row.exact_binding(prepared, producer, None, instance).map(|(executed, install, _)| (executed, install)),
-            Self::Relay(row) => row.exact_return(prepared, producer, None, instance),
+            Self::Discard(row) => row.exact_binding(prepared, producer, self.caller_instance(), instance).map(|(executed, edge)| (executed, edge.from)),
+            Self::Retain(row) => row.exact_binding(prepared, producer, self.caller_instance(), instance).map(|(executed, install, _)| (executed, install)),
+            Self::Relay(row) => row.exact_return(prepared, producer, self.caller_instance(), instance),
         }
     }
 }
@@ -738,10 +744,11 @@ impl<'p> ProjectedProducerDefinition<'p> {
             let (executed, retirement) = authorization.ordinary_event(self.prepared, self.scope, self.instance)
                 .ok_or("projected call lacks an exact execution and retirement edge")?;
             let scope_conflict = authorization.scope_retirement(self.prepared, self.scope, self.instance)
-                .is_some_and(|endpoint| !scope_retirements.insert((caller, endpoint)));
-            let layout = placements.entry((caller, executed)).or_insert_with(|| (retirement, BTreeSet::new()));
+                .is_some_and(|endpoint| !scope_retirements.insert(((caller, authorization.caller_instance()), endpoint)));
+            let key = (caller, authorization.caller_instance());
+            let layout = placements.entry((key, executed)).or_insert_with(|| (retirement, BTreeSet::new()));
             let discard_conflict = matches!(authorization, ProjectedCallUse::Discard(_))
-                && !discards.insert((caller, retirement));
+                && !discards.insert((key, retirement));
             if scope_conflict || discard_conflict || layout.0 != retirement
                 || !layout.1.insert(authorization.owner_lane())
                 || (matches!(authorization, ProjectedCallUse::Relay(_)) && lanes.len() != 1)
@@ -749,9 +756,17 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 return Err("projected calls need distinct endpoints or an explicit joint cleanup order".into());
             }
             let scope = match caller {
-                ProjectedCallerDefinition::Callable(module, item) =>
-                    self.prepared.bind_emission_template(module, item, None).map(Scope::Callable),
-                ProjectedCallerDefinition::Startup(module) if matches!(authorization, ProjectedCallUse::Discard(_)) => {
+                ProjectedCallerDefinition::Callable(module, item) if authorization.caller_instance().is_none() =>
+                    self.prepared.bind_emission_template(module, item, None).filter(|row| row.generic_arity == 0).map(Scope::Callable),
+                ProjectedCallerDefinition::Specialized(module, item) if authorization.caller_instance().is_some()
+                    && !matches!(authorization, ProjectedCallUse::Relay(_)) && self.is_named() =>
+                    self.prepared.bind_emission_template(module, item, None)
+                        .filter(|row| authorization.caller_instance().is_some_and(|instance| instance.template == *row))
+                        .map(Scope::Callable),
+                ProjectedCallerDefinition::Callable(..) | ProjectedCallerDefinition::Specialized(..) =>
+                    return Err("projected caller requires an exact supported prepared template instance".into()),
+                ProjectedCallerDefinition::Startup(module) if matches!(authorization, ProjectedCallUse::Discard(_))
+                    && authorization.caller_instance().is_none() => {
                     self.prepared.project().modules.get(module).map(|row| Scope::ModuleInitialization((&row.source).into()))
                 }
                 ProjectedCallerDefinition::Startup(_) =>
@@ -865,6 +880,8 @@ pub(super) struct ProjectedPartition<'p> {
     declared: HashMap<(&'p crate::SemanticExecutionAddress, &'p crate::SemanticInstanceId), std::sync::Arc<str>>,
     lexical: HashMap<(usize, usize), Vec<&'p ProjectedProducerDefinition<'p>>>,
     callers: HashMap<(usize, usize), Vec<ProjectedCallerCase<'p>>>,
+    generic_callers: HashMap<(usize, usize), BTreeMap<&'p crate::SemanticInstanceId, Vec<ProjectedCallerCase<'p>>>>,
+    specialized_callers: HashMap<String, Vec<ProjectedCallerCase<'p>>>,
     pub(super) startup: HashMap<wosy_syntax::SourceIdentity, Vec<ProjectedCallerCase<'p>>>,
 }
 
@@ -874,7 +891,8 @@ impl<'p> ProjectedPartition<'p> {
         project: &ScalarProject, definitions: &[&'p ProjectedProducerDefinition<'p>],
     ) -> Result<Self, String> {
         let mut rows = Self { named: HashMap::new(), generic: HashMap::new(), specialized: HashMap::new(),
-            declared: HashMap::new(), lexical: HashMap::new(), callers: HashMap::new(), startup: HashMap::new() };
+            declared: HashMap::new(), lexical: HashMap::new(), callers: HashMap::new(), generic_callers: HashMap::new(),
+            specialized_callers: HashMap::new(), startup: HashMap::new() };
         let mut scopes = HashSet::new();
         for &definition in definitions {
             definition.validate(project)?;
@@ -889,8 +907,15 @@ impl<'p> ProjectedPartition<'p> {
                 rows.lexical.entry(definition.definition).or_default().push(definition);
             }
             for &(caller, ref use_site) in &definition.ordinary_callers {
-                if let ProjectedCallerDefinition::Callable(module, item) = caller {
-                    rows.callers.entry((module, item)).or_default().push(ProjectedCallerCase { definition, use_site, specialized_symbol: None });
+                let case = ProjectedCallerCase { definition, use_site, specialized_symbol: None };
+                match caller {
+                    ProjectedCallerDefinition::Callable(module, item) =>
+                        rows.callers.entry((module, item)).or_default().push(case),
+                    ProjectedCallerDefinition::Specialized(module, item) => {
+                        let instance = use_site.caller_instance().ok_or("missing exact specialized caller")?;
+                        rows.generic_callers.entry((module, item)).or_default().entry(instance).or_default().push(case);
+                    }
+                    ProjectedCallerDefinition::Startup(_) => {}
                 }
             }
             for (source, cases) in definition.startup_cases() {
@@ -915,11 +940,19 @@ impl<'p> ProjectedPartition<'p> {
         substitutions: &BTreeMap<String, ScalarType>, emitted: &str,
     ) -> Result<Option<&'p ProjectedProducerDefinition<'p>>, String> {
         if arm.is_some() { return Ok(None); }
-        let Some(variants) = self.generic.get(&site) else { return Ok(None); };
-        let Some(prepared) = variants.values().next().map(|plan| plan.prepared) else { return Ok(None); };
+        let variants = self.generic.get(&site);
+        let callers = self.generic_callers.get_mut(&site);
+        let prepared = variants.and_then(|rows| rows.values().next().map(|plan| plan.prepared))
+            .or_else(|| callers.as_ref()?.values().find_map(|cases| cases.first().map(|case| case.definition.prepared)));
+        let Some(prepared) = prepared else { return Ok(None); };
         let active = prepared.bind_emission_instance(site.0, site.1, arm, substitutions)
             .ok_or("emitted generic substitutions do not bind to the exact Prepare template")?;
-        let Some((&instance, &plan)) = variants.get_key_value(&active) else { return Ok(None); };
+        if let Some(cases) = callers.and_then(|rows| rows.remove(&active)) {
+            if self.specialized_callers.insert(emitted.to_owned(), cases).is_some() {
+                return Err("duplicate emitted entry for one specialized caller".into());
+            }
+        }
+        let Some((&instance, &plan)) = variants.and_then(|rows| rows.get_key_value(&active)) else { return Ok(None); };
         if self.specialized.insert(emitted.to_owned(), plan).is_some()
             || self.declared.insert((plan.scope, instance), emitted.into()).is_some()
         {
@@ -932,7 +965,10 @@ impl<'p> ProjectedPartition<'p> {
         if self.generic.values().map(BTreeMap::len).sum::<usize>() != self.declared.len() {
             return Err("required projected specialization has no authorized emitted definition".into());
         }
-        for case in self.callers.values_mut().chain(self.startup.values_mut()).flatten() {
+        if self.generic_callers.values().any(|rows| !rows.is_empty()) {
+            return Err("projected call belongs to a specialization not emitted by Prepare".into());
+        }
+        for case in self.callers.values_mut().chain(self.startup.values_mut()).chain(self.specialized_callers.values_mut()).flatten() {
             if let Some(instance) = case.definition.instance {
                 case.specialized_symbol = Some(self.declared.get(&(case.definition.scope, instance))
                     .ok_or("projected call has no matching specialized LLVM entry")?.clone());
@@ -943,6 +979,10 @@ impl<'p> ProjectedPartition<'p> {
 
     pub(super) fn specialized(&self, emitted: &str) -> Option<&'p ProjectedProducerDefinition<'p>> {
         self.specialized.get(emitted).copied()
+    }
+
+    pub(super) fn specialized_callers(&self, emitted: &str) -> &[ProjectedCallerCase<'p>] {
+        self.specialized_callers.get(emitted).map(Vec::as_slice).unwrap_or_default()
     }
 
     pub(super) fn callers(&self, site: (usize, usize)) -> &[ProjectedCallerCase<'p>] {
@@ -1118,6 +1158,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
             || !std::ptr::eq(self.prepared, other.prepared)
             || !std::ptr::eq(self.producer, other.producer)
             || self.producer_instance != other.producer_instance
+            || self.authorization.caller_instance() != other.authorization.caller_instance()
             || !std::ptr::eq(self.lanes, other.lanes)
             || self.authorization.owner_lane() == other.authorization.owner_lane()
             || self.discard_alongside_retained.is_some()
@@ -1177,10 +1218,10 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         {
             return Ok(());
         }
-        let (_, release) = authorization.exact_binding(self.prepared, self.producer, None, self.producer_instance)
+        let (_, release) = authorization.exact_binding(self.prepared, self.producer, self.authorization.caller_instance(), self.producer_instance)
             .ok_or("missing exact initializer discard edge")?;
         retire_projected_call_at(context, builder, &mut self.staged, self.prepared,
-            authorization.caller(), None, self.executed, release, authorization)?;
+            authorization.caller(), self.authorization.caller_instance(), self.executed, release, authorization)?;
         if !self.staged.is_empty() {
             return Err("initializer has unmatched physical ownership transport".into());
         }
@@ -1192,7 +1233,7 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
     ) -> bool {
         let ProjectedCallUse::Retain(authorization) = self.authorization else { return false; };
         nodes.semantic_binding_install(binding).is_some_and(|installed| installed == self.install &&
-            authorization.bind_receiver(self.prepared, authorization.caller(), None, self.executed,
+            authorization.bind_receiver(self.prepared, authorization.caller(), self.authorization.caller_instance(), self.executed,
                 installed, receiver).is_some())
     }
 
@@ -1203,15 +1244,15 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         if nodes.semantic_binding_install(binding) != Some(self.install) { return Ok(()); }
         match self.authorization {
             ProjectedCallUse::Discard(authorization) => {
-                let (_, release) = authorization.exact_binding(self.prepared, self.producer, None, self.producer_instance)
+                let (_, release) = authorization.exact_binding(self.prepared, self.producer, self.authorization.caller_instance(), self.producer_instance)
                     .ok_or("missing exact discard edge")?;
                 retire_projected_call_at(context, state.builder, &mut self.staged, self.prepared,
-                    authorization.caller(), None, self.executed, release, authorization)?;
+                    authorization.caller(), self.authorization.caller_instance(), self.executed, release, authorization)?;
             }
             ProjectedCallUse::Retain(authorization) => {
                 if self.parked.is_some() { return Err("projected binding still carries a previous owner".into()); }
                 self.parked = Some(move_projected_call_into_binding(context, state, &mut self.staged,
-                    self.prepared, authorization.caller(), None, self.executed, nodes, binding, authorization)?);
+                    self.prepared, authorization.caller(), self.authorization.caller_instance(), self.executed, nodes, binding, authorization)?);
             }
             ProjectedCallUse::Relay(_) => return Err("returned owner is not a local receiver".into()),
         }
@@ -1219,10 +1260,10 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         // state. The single discarded group then takes the one release edge
         // here; the retained group's release is a different lexical edge.
         if let Some(discard) = self.discard_alongside_retained {
-            let (_, release) = discard.exact_binding(self.prepared, self.producer, None, self.producer_instance)
+            let (_, release) = discard.exact_binding(self.prepared, self.producer, self.authorization.caller_instance(), self.producer_instance)
                 .ok_or("missing exact discard endpoint alongside retained backing")?;
             retire_projected_call_at(context, state.builder, &mut self.staged, self.prepared,
-                discard.caller(), None, self.executed, release, discard)?;
+                discard.caller(), self.authorization.caller_instance(), self.executed, release, discard)?;
         }
         if !self.staged.is_empty() {
             return Err("projected caller has unmatched physical transport".into());
@@ -1238,17 +1279,17 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         match self.authorization {
             ProjectedCallUse::Discard(_) => Ok(()),
             ProjectedCallUse::Retain(authorization) => {
-                let (_, _, expected) = authorization.exact_binding(self.prepared, self.producer, None, self.producer_instance)
+                let (_, _, expected) = authorization.exact_binding(self.prepared, self.producer, self.authorization.caller_instance(), self.producer_instance)
                     .ok_or("missing exact cleanup edge")?;
                 if leave != expected { return Ok(()); }
                 let parked = self.parked.take().ok_or("chosen projected scope exit has no original backing")?;
                 parked.retire_at_normal_scope_exit(context, state.builder, self.prepared, authorization.caller(),
-                    None, self.executed, nodes, block, authorization)
+                    self.authorization.caller_instance(), self.executed, nodes, block, authorization)
             }
             ProjectedCallUse::Relay(relay) => {
                 if leave != self.install { return Ok(()); }
                 relay_projected_call_at_return(context, state, &mut self.staged, self.prepared,
-                    relay.caller(), None, self.executed, nodes, block, relay)?;
+                    relay.caller(), self.authorization.caller_instance(), self.executed, nodes, block, relay)?;
                 if !self.staged.is_empty() {
                     return Err("forwarded projected call has unmatched ownership transport".into());
                 }

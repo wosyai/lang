@@ -164,6 +164,54 @@ if (inspect() != 1) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_callers_with_same_width_get_distinct_authorizations() {
+    let text = r#"%%start
+struct Packet { u8 first; u32 payload; }
+(u8, *u32)() make = fn {
+    Packet packet = { .first = 3; .payload = 7; };
+    1, &packet.payload
+};
+generic Z;
+u8(Z) inspect = fn(tag) {
+    tag;
+    u8 result = make();
+    result
+};
+if (inspect<u8>(0) != 1 || inspect<i8>(0) != 1) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let make = definition("make");
+        let inspect = definition("inspect");
+        let bind = |ty| prepared.bind_emission_instance(inspect.0, inspect.1, None,
+            &BTreeMap::from([("Z".into(), ty)])).unwrap();
+        let (unsigned, signed) = (bind(ScalarType::U8), bind(ScalarType::I8));
+        let first = crate::scalar::ProjectedDiscardFixture::specialized_caller(&prepared, make, &unsigned, 1).unwrap();
+        let second = crate::scalar::ProjectedDiscardFixture::specialized_caller(&prepared, make, &signed, 1).unwrap();
+        let first_use = first.authorization().unwrap();
+        assert!(first_use.exact_binding(&prepared, &first.body.scope, Some(&unsigned), None).is_some());
+        assert!(first_use.exact_binding(&prepared, &first.body.scope, Some(&signed), None).is_none());
+        let layout = first.body.resolved(&prepared).unwrap();
+        use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
+        let caller = ProjectedCallerDefinition::Specialized(inspect.0, inspect.1);
+        let plan = ProjectedProducerDefinition {
+            prepared: &prepared, definition: make, scope: &first.body.scope, instance: None,
+            lanes: layout.lanes, sites: layout.projected_sites, ordinary_callers: vec![
+                (caller, ProjectedCallUse::Discard(first_use)),
+                (caller, ProjectedCallUse::Discard(second.authorization().unwrap())),
+            ],
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan)
+            .unwrap_or_else(|error| panic!("{target:?}: {error}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 2, "{target:?}: {ir}");
+        run_linked_ownership_fixture("specialized-callers", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_producer_publishes_the_original_record_before_scope_cleanup() {
     let text = r#"%%start
 struct Packet { u8 prefix; u32 payload; }

@@ -183,12 +183,22 @@ impl<'p> ProjectedDiscardFixture<'p> {
         Ok(Self { body, discard })
     }
 
+    pub(crate) fn specialized_caller(
+        prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: &super::SemanticInstanceId, output: usize,
+    ) -> Result<Self, String> {
+        let root = super::SemanticExecutionAddress::Callable(caller.template.clone());
+        let (body, analysis, context, selected) = projected_call_fixture_in(prepared, Some(producer), root, Some(caller), output)?;
+        let ProjectedInvocationUse::Discard(discard) = analysis.projected_invocation_use(&context, selected, output, &body.abi)
+            .map_err(|why| format!("{why:?}"))? else { return Err("expected discarded result in selected caller".into()); };
+        Ok(Self { body, discard })
+    }
+
     pub(crate) fn startup(
         prepared: &'p PreparedScalarProject, producer: (usize, usize), module: usize, output: usize,
     ) -> Result<Self, String> {
         let source = &prepared.project().modules.get(module).ok_or("missing prepared startup module")?.source;
         let scope = super::SemanticExecutionAddress::ModuleInitialization(source.into());
-        let (body, analysis, caller, selected) = projected_call_fixture_in(prepared, Some(producer), scope, output)?;
+        let (body, analysis, caller, selected) = projected_call_fixture_in(prepared, Some(producer), scope, None, output)?;
         let ProjectedInvocationUse::Discard(discard) = analysis.projected_invocation_use(
             &caller, selected, output, &body.abi,
         ).map_err(|why| format!("{why:?}"))? else { return Err("fixture expected a discarded startup group".into()); };
@@ -219,7 +229,7 @@ impl<'p> ProjectedRetainedFixture<'p> {
     pub(crate) fn lexical(
         prepared: &'p PreparedScalarProject, caller: super::SemanticExecutionAddress, output: usize,
     ) -> Result<Self, String> {
-        let (body, analysis, caller, selected) = projected_call_fixture_in(prepared, None, caller, output)?;
+        let (body, analysis, caller, selected) = projected_call_fixture_in(prepared, None, caller, None, output)?;
         let ProjectedInvocationUse::Retain(retained) = analysis.projected_invocation_use(
             &caller, selected, output, &body.abi,
         ).map_err(|why| format!("{why:?}"))? else { return Err("expected the lexical owner to be retained".into()); };
@@ -442,17 +452,17 @@ fn projected_call_fixture<'p>(
     use super::SemanticExecutionAddress::Callable;
     let caller_template = prepared.bind_emission_template(caller.0, caller.1, None)
         .ok_or("missing prepared caller template")?;
-    projected_call_fixture_in(prepared, Some(producer), Callable(caller_template), output)
+    projected_call_fixture_in(prepared, Some(producer), Callable(caller_template), None, output)
 }
 
 fn projected_call_fixture_in<'p>(
     prepared: &'p PreparedScalarProject, producer: Option<(usize, usize)>, caller: super::SemanticExecutionAddress,
-    output: usize,
+    instance: Option<&super::SemanticInstanceId>, output: usize,
 ) -> Result<(ProjectedBodyFixture<'p>, OwnershipDerivation<'p>, Context, SemanticFlowPoint), String> {
     use super::SemanticExecutionAddress::{Callable, Closure};
     let named = producer.map(|(module, item)| prepared.bind_emission_template(module, item, None)
         .map(Callable).ok_or("missing prepared producer template")).transpose()?;
-    let caller_context = Context::validated(&caller, None).map_err(|why| format!("{why:?}"))?;
+    let caller_context = Context::validated(&caller, instance).map_err(|why| format!("{why:?}"))?;
     let closed = ownership_analysis::derive_from_roots(prepared, [caller_context.clone()], |_, _|
         super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
     let analysis = closed.analysis;
@@ -643,6 +653,8 @@ pub(crate) struct ProjectedDiscardEdge<'p> {
 impl ProjectedDiscardEdge<'_> {
     pub(crate) fn owner_lane(&self) -> usize { self.owner_lane }
 
+    pub(crate) fn caller_instance(&self) -> Option<&super::SemanticInstanceId> { self.caller.instance.as_ref() }
+
     pub(crate) fn caller(&self) -> &super::SemanticExecutionAddress { &self.caller.scope }
 
     pub(crate) fn ordinary_binding(
@@ -728,6 +740,8 @@ impl ProjectedRetainedReceivers<'_> {
 
     /// Ordinary lexical cleanup can consume the parked receipt only
     /// when the one scheduled move is on that exact scope's normal edge.
+    pub(crate) fn caller_instance(&self) -> Option<&super::SemanticInstanceId> { self.caller.instance.as_ref() }
+
     pub(crate) fn caller(&self) -> &super::SemanticExecutionAddress { &self.caller.scope }
 
     pub(crate) fn ordinary_binding(
@@ -831,6 +845,8 @@ pub(crate) struct ProjectedRelaySite<'p> {
 
 impl ProjectedRelaySite<'_> {
     pub(crate) fn owner_lane(&self) -> usize { self.relay.from_owner_lane }
+
+    pub(crate) fn caller_instance(&self) -> Option<&super::SemanticInstanceId> { self.caller.instance.as_ref() }
 
     pub(crate) fn caller(&self) -> &super::SemanticExecutionAddress { &self.caller.scope }
 
