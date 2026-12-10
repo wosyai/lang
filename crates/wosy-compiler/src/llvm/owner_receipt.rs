@@ -299,3 +299,45 @@ pub(super) fn dependent_standard_release<'ctx>(
         drop_view: drop_view.as_global_value().as_pointer_value(),
     })
 }
+
+#[cfg(test)]
+mod projected_backing_tests {
+    use super::*;
+
+    #[test]
+    fn receipt_forwards_the_allocation_not_the_public_reference() {
+        let context = Context::create();
+        let module = context.create_module("projected_backing_receipt");
+        let builder = context.create_builder();
+        let pointer = context.ptr_type(AddressSpace::default());
+        let drop = module.add_function("typed_retire", context.void_type().fn_type(&[pointer.into(); 4], false), None);
+        let caller = module.add_function("forward_owner", context.void_type().fn_type(&[pointer.into(); 7], false), None);
+        let get = |i, name| {
+            let arg = caller.get_nth_param(i).unwrap().into_pointer_value();
+            arg.set_name(name);
+            arg
+        };
+        let from = ProjectedBackingSlot::from_output_parameter(get(0, "first_receipt"));
+        let to = ProjectedBackingSlot::from_output_parameter(get(1, "second_receipt"));
+        let allocation = get(2, "actual_allocation");
+        let release = runtime_array::AllocatorRelease {
+            code: get(3, "callback"),
+            environment: get(4, "captured_instance"),
+            drop_view: get(5, "release_instance"),
+        };
+        let checked_result = get(6, "checked_result");
+        builder.position_at_end(context.append_basic_block(caller, "entry"));
+        from.write_live_backing(&context, &builder, allocation, drop).unwrap();
+        from.forward_live(&context, &builder, &to).unwrap();
+        assert_eq!(to.pointer(), caller.get_nth_param(1).unwrap().into_pointer_value());
+        to.retire_live(&context, &builder, release).unwrap();
+        builder.build_return(None).unwrap();
+        module.verify().unwrap();
+        let ir = module.print_to_string().to_string();
+        assert!(ir.contains("store ptr %actual_allocation"));
+        assert!(ir.lines().any(|line| line.contains("call void %returned_backing_drop(")
+            && line.contains("ptr %returned_allocation_base, ptr %callback, ptr %captured_instance, ptr %release_instance")));
+        assert_eq!(ir.matches(&checked_result.get_name().to_string_lossy().into_owned()).count(), 1);
+        assert!(!ir.contains("icmp"));
+    }
+}
