@@ -3,11 +3,13 @@
 //! or authored release replay belongs here.
 use super::ownership_analysis::{self, AnchoredFieldRelease, AnchoredRegionProof, AnchoredRelease, BodyDerivation, DiscardedReferenceBoundary,
     OpenArgumentHandoff, OpenReleaseSchedule, OwnershipDerivation, PlannedArgumentHandoff, ResourcePort, ReturnedReferenceBoundary};
+use super::ownership_closures::CellPlacement;
+use super::ownership_environment::{EnvironmentBoundary, EnvironmentPlacementProof};
 use super::ownership_flow::LocalOriginFacts;
 use super::ownership_prepare::{AllocatorSelection, PlaceRoot, ResourceIntent};
 use super::ownership_resources::{AllocatorVersion, FieldPlacement, PendingRoute, Placement, ScalarPlacement};
 use super::ownership_specialization::Context;
-use super::{PreparedScalarProject, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticNode, SemanticProjection};
+use super::{PreparedScalarProject, SemanticCaptureFact, SemanticExecutionAddress, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticInvocationTarget, SemanticNode, SemanticProjection, SemanticType};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 impl LocalOriginFacts {
@@ -179,6 +181,30 @@ fn placement_for_binding(
     let receiver = unique_port(&local.resource_ports().bindings, &plan.receiver)?;
     let materialization = local.find_emission_edge(edge)?;
     Ok(Placement { receiver, materialization })
+}
+
+pub(super) struct BoundEnvironmentCell {
+    pub(super) placement: EnvironmentPlacementProof,
+    pub(super) logical_owner: Option<ResourcePort>,
+    pub(super) escape_boundaries: Vec<EnvironmentBoundary>,
+}
+
+pub(super) struct EnvironmentEmission<'p> {
+    prepared: &'p PreparedScalarProject,
+    context: Context,
+    cells: Vec<BoundEnvironmentCell>,
+}
+
+impl EnvironmentEmission<'_> {
+    pub(super) fn bind(&self, prepared: &PreparedScalarProject, context: &Context)
+        -> Result<&[BoundEnvironmentCell], OpenReleaseSchedule>
+    {
+        if std::ptr::eq(self.prepared, prepared) && &self.context == context {
+            Ok(&self.cells)
+        } else {
+            Err(OpenReleaseSchedule::MissingAnchor)
+        }
+    }
 }
 
 /// Keep each proven schedule and its precise control partition. Order
@@ -401,6 +427,39 @@ impl<'p> OwnershipDerivation<'p> {
         let rows = ownership_analysis::local_qualified_field_schedule(local, observed,
             &[FieldPlacement { qualification, materialization }]).pop().ok_or(MissingAnchor)??;
         Ok(QualifiedFieldEmissionPlan { prepared: self.prepared, context: context.clone(), allocator, rows })
+    }
+
+    /// Bind the logical cell independently of the descriptor that
+    /// reaches it. A local checked owner that can outlive the frame
+    /// needs a separate backing plan, never implicit promotion.
+    pub(super) fn environment_emission_plan(
+        &self, context: &Context, requested: &[SemanticCaptureFact],
+    ) -> Result<EnvironmentEmission<'p>, OpenReleaseSchedule> {
+        use OpenReleaseSchedule::{MissingAnchor, Route};
+        let Some(BodyDerivation::Observed { environments, .. }) = self.bodies.get(context)
+            else { return Err(MissingAnchor); };
+        let mut cells: Vec<BoundEnvironmentCell> = Vec::with_capacity(requested.len());
+        for cell in requested {
+            if cells.iter().any(|row| row.placement.cell == *cell) { return Err(MissingAnchor); }
+            let source = environments.iter().find(|row| row.cell == *cell).ok_or(MissingAnchor)?;
+            let placement = self.refined_environment_placement(context, cell).ok_or(MissingAnchor)?;
+            let escape_boundaries = match placement.placement {
+                CellPlacement::NeedsEscapeProof => return Err(Route(PendingRoute::Escape)),
+                CellPlacement::Local | CellPlacement::Inherited => Vec::new(),
+                CellPlacement::Promote => {
+                    if !matches!(cell.ty, SemanticType::Primitive(_)) || source.logical_owner.is_none()
+                        || source.boundaries.is_empty() || !source.reference_dependencies.is_empty()
+                        || source.boundaries.iter().any(|row| row.alternatives_open)
+                    {
+                        return Err(Route(PendingRoute::UnresolvedTransport));
+                    }
+                    source.boundaries.clone()
+                }
+            };
+            cells.push(BoundEnvironmentCell { placement, logical_owner: source.logical_owner.clone(),
+                escape_boundaries });
+        }
+        Ok(EnvironmentEmission { prepared: self.prepared, context: context.clone(), cells })
     }
 
     pub(super) fn local_region_emission_plan(
