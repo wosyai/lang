@@ -2,13 +2,13 @@
 //! The adapter owns selected configuration, not runtime semantics.
 
 use super::{
-    CompileParameterSelection, CompileParameterSite, EvaluationIds, Memory, PathCondition,
+    CompileParameterSelection, CompileParameterSite, CompileParameterValue, EvaluationIds, Memory, PathCondition,
     PlaceObservations, PreparedExecution, PreparedSourceSite, RegionDemand, RegionInputOutcome,
     RegionInputs, RuntimeResolvedParameterDefault, StaticSourceMetadata,
 };
 use super::evaluate::EvalPurpose;
 use super::super::{
-    PreparedScalarProject, SemanticExecutionAddress, SemanticLookup, SemanticModuleId, SemanticReads,
+    PreparedScalarProject, SemanticExecutionAddress, SemanticLookup, SemanticModuleId, SemanticReads, SemanticType,
 };
 use std::sync::Arc;
 
@@ -41,12 +41,66 @@ pub enum RuntimeArtifactDiscovery {
 }
 
 pub struct RuntimeArtifactObservation {
-    pub selection: RuntimeArtifactSelection,
+    selection: RuntimeArtifactSelection,
     pub outcome: RuntimeArtifactDiscovery,
-    /// Usable for emission only when the overall observation is Complete.
-    /// Distinct concrete specializations retain their actual type arguments.
-    pub parameter_defaults: Vec<RuntimeResolvedParameterDefault>,
+    parameter_defaults: Vec<RuntimeResolvedParameterDefault>,
+    prepared: Arc<()>,
     pub reads: SemanticReads,
+}
+
+pub struct CompileParameterDefaultSite<'a> {
+    pub root: &'a SemanticExecutionAddress,
+    pub occurrence: usize,
+    pub type_arguments: &'a [SemanticType],
+    pub expected: &'a SemanticType,
+    pub location: &'a wosy_syntax::SourceSpan,
+}
+
+pub struct CompiledParameterDefaultReceipt {
+    selection: RuntimeArtifactSelection,
+    observed: RuntimeResolvedParameterDefault,
+    prepared: Arc<()>,
+}
+
+impl CompiledParameterDefaultReceipt {
+    pub fn selection(&self) -> &RuntimeArtifactSelection { &self.selection }
+
+    pub(super) fn resolve(self, project: &PreparedScalarProject, site: CompileParameterDefaultSite<'_>,
+        current_artifact: &str) -> Option<CompileParameterValue>
+    {
+        (Arc::ptr_eq(&self.prepared, project.live_snapshot_token())
+            && self.selection.artifact.as_ref() == current_artifact
+            && matches_default(&self.observed, &site))
+            .then_some(self.observed.outcome)
+    }
+}
+
+fn matches_default(found: &RuntimeResolvedParameterDefault, site: &CompileParameterDefaultSite<'_>) -> bool {
+    &found.root == site.root && found.occurrence == site.occurrence
+        && found.type_arguments.as_slice() == site.type_arguments
+        && &found.expected == site.expected && &found.location == site.location
+}
+
+impl RuntimeArtifactObservation {
+    pub fn selection(&self) -> &RuntimeArtifactSelection { &self.selection }
+
+    pub fn belongs_to(&self, prepared: &PreparedScalarProject) -> bool {
+        Arc::ptr_eq(&self.prepared, prepared.live_snapshot_token())
+    }
+
+    /// The list is empty unless the ordinary producer classified its own
+    /// executable space. No Check outcome can populate this collection.
+    pub fn parameter_defaults(&self) -> &[RuntimeResolvedParameterDefault] { &self.parameter_defaults }
+
+    pub fn parameter_default_at(&self, site: CompileParameterDefaultSite<'_>)
+        -> Option<CompiledParameterDefaultReceipt>
+    {
+        if !matches!(self.outcome, RuntimeArtifactDiscovery::Complete(_)) { return None; }
+        let observed = self.parameter_defaults.iter().find(|row| matches_default(row, &site))?;
+        Some(CompiledParameterDefaultReceipt {
+            selection: self.selection.clone(), observed: observed.clone(), prepared: Arc::clone(&self.prepared),
+        })
+    }
 }
 
 /// Supply static data already authorized by Build selection. There is no
@@ -120,5 +174,6 @@ pub fn observe_runtime_base_artifacts(
         let parameter_defaults = if matches!(outcome, RuntimeArtifactDiscovery::Complete(_)) {
         execution.resolved_parameter_defaults.into_values().flatten().collect()
     } else { Vec::new() };
-    SemanticLookup::Found(RuntimeArtifactObservation { selection, outcome, parameter_defaults, reads: evaluator.take_reads() })
+    SemanticLookup::Found(RuntimeArtifactObservation { selection, outcome, parameter_defaults,
+        prepared: Arc::clone(prepared.live_snapshot_token()), reads: evaluator.take_reads() })
 }

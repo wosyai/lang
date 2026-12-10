@@ -2,6 +2,7 @@
 //! unfinished work for the evaluator, never a public Check result.
 use super::super::semantic::AnalysisContainer;
 use super::cells::ArrayInitial;
+use super::artifact_inventory::{CompileParameterDefaultSite, CompiledParameterDefaultReceipt};
 use super::parameter::{compile_parameter_value, CompileParameterSelection, CompileParameterSite, CompileParameterValue, RuntimeResolvedParameterDefault, SelectedCompileParameter};
 use super::{ActivationId, ActivationTarget, ArrivingCondition, Contract, ContractPaths, ArrayIndex, ArrayInstance, CallActivation, CellContent, CellId, CellState, EvaluationIds, Memory, OperandObservationId, ReturningState, RefinementEvidence, Relation, BooleanInput, Condition, ConditionFact, EdgePath, FiniteOrder, GeneratedSymbol, ExecutionGraph, InitialCells, InitializedArray, IntegerType, ObservedOperation, PathCondition, PathTrace, PreparedExecution, PureOp, SparseArray, Term, TraceStep};
 use super::super::{BinaryOperator as Bin, SemanticAssignmentSite, SemanticBindingStep, SemanticBindingValue, SemanticConstant, SemanticExecutionAddress as Root, SemanticExternLink,
@@ -870,6 +871,12 @@ pub trait RegionInputs {
     /// Supplies current original bytes and language authority from the
     /// exact prepared revision. Missing metadata cannot invent a verdict.
     fn compile_parameter(&mut self, _: CompileParameterSite<'_>) -> Option<CompileParameterSelection> { None }
+
+    /// Receipts must come from an ordinary runtime compilation observation
+    /// for this job's selected profile and configuration, never from this
+    /// checker on the strength of its own assumptions or proofs.
+    fn compiled_parameter_default(&mut self, _: CompileParameterDefaultSite<'_>)
+        -> Option<CompiledParameterDefaultReceipt> { None }
 
     fn source_metadata(&mut self, _: PreparedSourceSite<'_>) -> Option<StaticSourceMetadata> { None }
 
@@ -3195,6 +3202,20 @@ impl PreparedExecution<'_> {
                                             }
                                         }).or_insert(Some(observed));
                                         value
+                                    }
+                                    SelectedCompileParameter::EvaluateDefault { .. }
+                                        if matches!(purpose, EvalPurpose::Check | EvalPurpose::ParametricRoot
+                                            | EvalPurpose::SnapshotObservation | EvalPurpose::ProofConditioned) =>
+                                    {
+                                        let current = resolver.current_artifact(PreparedSourceSite {
+                                            root, occurrence, canonical: &prepared.location,
+                                        })?;
+                                        let site = || CompileParameterDefaultSite {
+                                            root, occurrence, type_arguments: substitutions, expected: &prepared.expected,
+                                            location: &prepared.location,
+                                        };
+                                        let receipt = resolver.compiled_parameter_default(site())?;
+                                        receipt.resolve(self.prepared, site(), &current)?
                                     }
                                     _ => return None,
                                 };

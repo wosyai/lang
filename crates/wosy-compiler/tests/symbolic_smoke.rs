@@ -5966,22 +5966,24 @@ fn runtime_artifact_inventory_uses_selected_root_without_check_narrowing() {
     let parsed = parse_source(source.clone(), r#"%%start
         std = namespace std "bootstrap.w";
         artifact_id declared = core.declare_artifact("Primary");
+        artifact_id() worker = fn { core.declare_artifact("Worker") };
+        artifact_id() unused = fn { core.declare_artifact("UnreachedCall") };
         core.narrow(false, {.stdout = ""; .stderr = "erased analysis gate"; .code = 1; .files = [];});
         if (core.this_artifact_id() == declared) {
-            core.declare_artifact("Worker");
+            worker();
         };
         if (false) { core.declare_artifact("Ghost"); };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
-    for (profile, names) in [("Primary", vec!["Primary", "Worker"]), ("Other", vec!["Primary"])] {
+    for (artifact, names) in [("Primary", vec!["Primary", "Worker"]), ("Other", vec!["Primary"])] {
         let selection = RuntimeArtifactSelection { root: (&source).into(), target: "app".into(),
-            profile: "dev".into(), artifact: profile.into() };
+            profile: "dev".into(), artifact: artifact.into() };
         let SemanticLookup::Found(run) = observe_runtime_base_artifacts(&prepared, selection.clone(), &mut StaticInputs)
             else { panic!("actual prepared artifact root"); };
-        assert_eq!(run.selection, selection);
+        assert_eq!(run.selection(), &selection);
         let RuntimeArtifactDiscovery::Complete(declarations) = &run.outcome
-            else { panic!("reachable declarations for {profile} should be completely classified"); };
+            else { panic!("reachable declarations for {artifact} should be completely classified"); };
         let mut actual = declarations.iter().map(|declaration| declaration.name.as_ref()).collect::<Vec<_>>();
         actual.sort_unstable();
         assert_eq!(actual, names);
@@ -6021,17 +6023,39 @@ fn a_missing_compile_parameter_observes_its_default_in_the_actual_lexical_frame(
             profile: "dev".into(), artifact: "Primary".into() };
         let SemanticLookup::Found(run) = observe_runtime_base_artifacts(&prepared, selection, &mut Configuration(configured))
             else { panic!("prepared parameter observation"); };
-        let RuntimeArtifactDiscovery::Complete(declarations) = run.outcome
+        let RuntimeArtifactDiscovery::Complete(declarations) = &run.outcome
             else { panic!("compile default should close"); };
         let [actual] = declarations.as_slice() else { panic!("selected declaration only"); };
         assert_eq!(actual.name.as_ref(), expected);
         if configured.is_some() {
-            assert!(run.parameter_defaults.is_empty(), "the configured path never opens a default");
+            assert!(run.parameter_defaults().is_empty(), "the configured path never opens a default");
         } else {
-            let [default] = run.parameter_defaults.as_slice() else { panic!("exact one default receipt"); };
+            let [default] = run.parameter_defaults() else { panic!("exact one default receipt"); };
             assert_eq!(default.name, "calculation");
             assert_eq!(default.location.source, source);
             assert!(matches!(&default.outcome, CompileParameterValue::Scalar(wosy_compiler::SemanticConstant::Integer(n)) if *n == 19.into()));
+            struct CheckInputs<'a> {
+                runtime: &'a wosy_compiler::symbolic::RuntimeArtifactObservation,
+                current: &'static str,
+            }
+            impl RegionInputs for CheckInputs<'_> {
+                fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+                    -> Option<Vec<RegionInputOutcome>> { None }
+                fn compile_parameter(&mut self, _: CompileParameterSite<'_>) -> Option<CompileParameterSelection> {
+                    Some(CompileParameterSelection::Absent)
+                }
+                fn current_artifact(&mut self, _: PreparedSourceSite<'_>) -> Option<Arc<str>> { Some(self.current.into()) }
+                fn compiled_parameter_default(&mut self, site: wosy_compiler::symbolic::CompileParameterDefaultSite<'_>)
+                    -> Option<wosy_compiler::symbolic::CompiledParameterDefaultReceipt>
+                { self.runtime.parameter_default_at(site) }
+            }
+            for (current, available) in [("Primary", true), ("Other", false)] {
+                let mut scope = PreparedExecution::new(&prepared);
+                let SemanticLookup::Found(checked) = scope.partition_target_with_inputs(
+                    &(&source).into(), &mut CheckInputs { runtime: &run, current },
+                ) else { panic!("same selected prepare"); };
+                assert_eq!(checked.pending.is_empty(), available, "{current}");
+            }
         }
     }
 }
@@ -6064,4 +6088,72 @@ fn a_check_narrow_is_not_a_compile_time_default_input() {
     let SemanticLookup::Found(run) = interpreter.partition_symbolic_callable_with_inputs(typed.template_id().unwrap(), &mut Missing)
         else { panic!("actual abstract caller"); };
     assert!(!run.pending.is_empty() && run.returns.is_empty(), "Narrow did not supply a compiled literal");
+}
+
+#[test]
+fn multiple_actual_calls_do_not_turn_a_nonuniform_artifact_into_a_manifest_candidate() {
+    use wosy_compiler::symbolic::{
+        RuntimeArtifactDiscovery, RuntimeArtifactInputs, RuntimeArtifactSelection, observe_runtime_base_artifacts,
+    };
+    struct StaticInputs;
+    impl RuntimeArtifactInputs for StaticInputs {}
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        std = namespace std "bootstrap.w";
+        artifact_id(bool) make = fn(first) {
+            core.declare_artifact(if (first) { "First" } else { "Second" })
+        };
+        make(true);
+        make(false);
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_utf8_fixture(&source, parsed.result.canonical_cst());
+    let selection = RuntimeArtifactSelection { root: (&source).into(), target: "app".into(),
+        profile: "dev".into(), artifact: "Primary".into() };
+    let SemanticLookup::Found(run) = observe_runtime_base_artifacts(&prepared, selection, &mut StaticInputs)
+        else { panic!("prepared artifact root"); };
+    assert!(matches!(run.outcome, RuntimeArtifactDiscovery::NonUniform { root: Root::Callable(template), .. }
+        if template.function.name == "make"));
+}
+
+#[test]
+fn an_allocation_literal_and_a_dynamic_length_both_have_prepared_runtime_operations() {
+    use wosy_compiler::SemanticFlowPoint as Point;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "extent-flow.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u64() literal = fn {
+            u8[3] values;
+            core.array_len(&values)
+        };
+        u64(u64) adjustable = fn(width) {
+            u8[width] values;
+            core.array_len(&values)
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    for (name, literal) in [("literal", true), ("adjustable", false)] {
+        let body = SemanticBodyId { module: (&source).into(), name: name.into() };
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&body).result else { panic!("typed {name}"); };
+        let root = Root::from(body.template_id().expect("template").clone());
+        let SemanticLookup::Found(operands) = engine.operands(&root, SemanticNode::Block(0))
+            else { panic!("binding source shape"); };
+        let real_extent = operands.iter().find(|operand| matches!(operand.role, SemanticOperandRole::BindingAllocationLength { .. }))
+            .expect("allocation length retains its authored source");
+        let SemanticLookup::Found(flow) = engine.flow(&root) else { panic!("executable flow"); };
+        assert!(flow.edges.iter().any(|edge| edge.from == Point::Execute(real_extent.child)
+            || edge.to == Point::Execute(real_extent.child)), "{name}");
+        let SemanticNode::Expression(length) = real_extent.child else { panic!("length expression"); };
+        let SemanticLookup::Found(op) = engine.operation(&root, length) else { panic!("typed allocation operation {name}"); };
+        assert_eq!(op.ty, SemanticType::Primitive(SemanticPrimitive::U64));
+        if literal {
+            assert!(matches!(op.constant, Some(wosy_compiler::SemanticConstant::Integer(n)) if n == 3.into()));
+        } else {
+            assert!(op.constant.is_none());
+        }
+    }
 }
