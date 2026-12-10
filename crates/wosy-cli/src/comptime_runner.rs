@@ -164,32 +164,26 @@ pub fn evaluate_admitted(
     fragment: ComptimeFragment,
     parameters: &BTreeMap<String, serde_json::Value>,
     max_result_bytes: usize,
-    derive_inputs: impl Fn(
-        &wosy_project::comptime_config::ComptimeCommands<'_>,
-        &wosy_project::comptime_watch::WatchRules,
-        &wosy_project::comptime_watch::WatchObservation,
-    ) -> io::Result<EffectiveComptimeInputs>,
     validate_value: impl Fn(&[u8]) -> io::Result<()>,
 ) -> io::Result<ComptimeResult> {
     let declaration = fragment.declaration.clone();
+    let specialization = fragment.specialization;
+    let compiler_inputs = fragment.compiler_inputs;
     // Always derive the mutable watch inputs here. The canonical compiler
     // adapter supplies its selected IR/context, never the client's watches.
     let observed_inputs = |commands: &wosy_project::comptime_config::ComptimeCommands<'_>,
         watches: &wosy_project::comptime_watch::SelectedWatches| -> io::Result<EffectiveComptimeInputs> {
         let rules = watches.rules();
         let observed = watches.observe()?;
-        let mut effective = derive_inputs(commands, rules, &observed)?;
         let selection_evidence = wosy_project::comptime_config::ComptimeCommandEvidence::selected(selection, commands)
             .map_err(io::Error::other)?;
-        effective.select_commands(selection_evidence.fingerprints().into());
-
-        let fingerprint = wosy_protocol::comptime_key::WatchIdentities::observed(
+        let watches = wosy_protocol::comptime_key::WatchIdentities::observed(
             &declaration, Identity(selection.local_package), &rules.owner, &rules.consumer,
             &observed.owner, &observed.consumer,
         )?;
-        effective.watch_rules = fingerprint.rules;
-        effective.matching_files = fingerprint.files;
-        Ok(effective)
+        Ok(EffectiveComptimeInputs::for_selection(
+            &declaration, specialization, compiler_inputs, selection_evidence.fingerprints().into(), watches,
+        ))
     };
     let (commands, watches) = admitted_command(selection, &fragment)?;
     let effective_inputs = observed_inputs(&commands, &watches)?;
@@ -219,6 +213,7 @@ pub fn evaluate(
     let effective = selected.effective_inputs.identity()?;
     if fragment.declaration != selected.effective_inputs.declaration()
         || fragment.specialization.0 != selected.effective_inputs.specialize
+        || fragment.compiler_inputs != selected.effective_inputs.compiler_inputs()
     {
         return Err(io::Error::new(io::ErrorKind::InvalidData,
             "evaluator request belongs to another package-local specialization"));
@@ -371,7 +366,7 @@ mod tests {
         };
         let fragment = ComptimeFragment {
             declaration: input.declaration(), fragment: Identity([4; 32]), specialization: Identity(input.specialize),
-            evaluator_ir: vec![1], expected_inputs: input.identity().unwrap(),
+            evaluator_ir: vec![1], compiler_inputs: input.compiler_inputs(), expected_inputs: input.identity().unwrap(),
         };
         let selection = SelectedEnvironment {
             root: &project, builder: &builder, runner: &runner, permissions: &[], mounts: &[],

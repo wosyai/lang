@@ -23,6 +23,16 @@ pub struct EffectiveComptimeInputs {
     pub matching_files: BTreeMap<String, Identity>,
 }
 
+/// The compiler-owned portion of a selected evaluator identity. The
+/// client cannot derive this from the LLVM text or its ambient filesystem.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CompilerInputs {
+    pub fragment_ir: Identity,
+    pub result_schema: Identity,
+    pub consumed_values: Identity,
+    pub compile_parameters: Identity,
+}
+
 /// Exact wire identities independent of the graph's node encoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CommandIdentities {
@@ -40,6 +50,28 @@ impl From<[[u8; 32]; 4]> for CommandIdentities {
 }
 
 impl EffectiveComptimeInputs {
+    pub fn for_selection(
+        declaration: &ComptimeDeclaration, specialization: Identity,
+        compiler: CompilerInputs, commands: CommandIdentities, watches: WatchIdentities,
+    ) -> Self {
+        Self {
+            package: declaration.package.0, dependency_binding: declaration.dependency_binding.clone(),
+            identifier: declaration.identifier.clone(), specialize: specialization.0,
+            fragment_ir: compiler.fragment_ir, result_schema: compiler.result_schema,
+            consumed_values: compiler.consumed_values, compile_parameters: compiler.compile_parameters,
+            target_and_profile: commands.target_and_profile, runner_and_toolchain: commands.runner_and_toolchain,
+            build_permissions: commands.build_permissions, comptime_builder: commands.comptime_builder,
+            watch_rules: watches.rules, matching_files: watches.files,
+        }
+    }
+
+    pub fn compiler_inputs(&self) -> CompilerInputs {
+        CompilerInputs {
+            fragment_ir: self.fragment_ir, result_schema: self.result_schema,
+            consumed_values: self.consumed_values, compile_parameters: self.compile_parameters,
+        }
+    }
+
     pub fn declaration(&self) -> ComptimeDeclaration {
         ComptimeDeclaration { package: Identity(self.package),
             dependency_binding: self.dependency_binding.clone(), identifier: self.identifier.clone() }

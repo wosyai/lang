@@ -286,7 +286,8 @@ impl EvaluatorCode {
         Ok(wosy_protocol::ComptimeFragment {
             fragment: anchor.node.id()?.wire(), declaration: expected.declaration(),
             specialization: wosy_protocol::Identity(expected.specialize),
-            evaluator_ir: code.to_vec(), expected_inputs: expected.key()?.wire(),
+            evaluator_ir: code.to_vec(), compiler_inputs: expected.wire_inputs().compiler_inputs(),
+            expected_inputs: expected.key()?.wire(),
         })
     }
 }

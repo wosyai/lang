@@ -9,7 +9,7 @@ use wosy_syntax::SyntaxKind;
 pub mod comptime_key;
 pub mod source;
 
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 
 /// Base input can project the original source exactly from the executable
 /// CST and its annotation plane. Other lowerings need their own source map.
@@ -201,6 +201,7 @@ pub struct ComptimeFragment {
     pub declaration: ComptimeDeclaration,
     pub specialization: Identity,
     pub evaluator_ir: Vec<u8>,
+    pub compiler_inputs: comptime_key::CompilerInputs,
     pub expected_inputs: Identity,
 }
 

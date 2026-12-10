@@ -821,6 +821,7 @@ mod tests {
         let mut missing: Vec<_> = expected.iter().map(|request| wosy_protocol::ComptimeFragment {
             fragment: request.fragment, declaration: request.inputs.declaration(),
             specialization: Identity(request.inputs.specialize), evaluator_ir: vec![],
+            compiler_inputs: request.inputs.wire_inputs().compiler_inputs(),
             expected_inputs: request.inputs.key().unwrap().wire(),
         }).collect();
         crate::comptime::retain_selected_prior(&read, &mut expected, &mut missing).await.unwrap();
