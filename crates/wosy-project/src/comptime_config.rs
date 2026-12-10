@@ -33,6 +33,33 @@ pub struct ComptimeCommands<'config> {
     pub mounts: Vec<ComptimeMount>,
 }
 
+/// Exact selected command descriptions. Both client and daemon obtain these
+/// from the ordinary consuming target resolver, never from evaluator IR.
+pub struct ComptimeCommandEvidence {
+    pub records: [Vec<u8>; 4],
+}
+
+impl ComptimeCommandEvidence {
+    pub fn selected(
+        selection: &crate::compilation_selection::Selection, commands: &ComptimeCommands<'_>,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(Self { records: [
+            serde_json::to_vec(&("comptime-target-v1", selection.local_package, &selection.target, &selection.profile))?,
+            serde_json::to_vec(&("comptime-runner-v1", commands.runner, &commands.builder.toolchain_identity))?,
+            serde_json::to_vec(&("comptime-capabilities-v1", &commands.permissions, &commands.mounts))?,
+            serde_json::to_vec(&("comptime-builder-v1", commands.builder))?,
+        ] })
+    }
+
+    pub fn fingerprints(&self) -> [[u8; 32]; 4] {
+        self.records.each_ref().map(|data| {
+            let mut hash = blake3::Hasher::new_derive_key("Wosy compile-time command evidence v1");
+            hash.update(data);
+            *hash.finalize().as_bytes()
+        })
+    }
+}
+
 impl<'config> ComptimeProfile<'config, '_> {
     pub fn commands(self) -> ComptimeCommands<'config> {
         ComptimeCommands { builder: self.builder, runner: self.runner, permissions: self.permissions, mounts: self.mounts }

@@ -313,6 +313,8 @@ pub struct ComptimeInputs {
     pub matching_files: BTreeMap<String, NodeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_fingerprints: Option<wosy_protocol::comptime_key::WatchIdentities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_fingerprints: Option<wosy_protocol::comptime_key::CommandIdentities>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -342,8 +344,23 @@ impl ComptimeInputs {
         evidence.nodes
     }
 
+    #[cfg(feature = "compiler-kernel")]
+    pub fn install_commands(
+        &mut self, evidence: wosy_project::comptime_config::ComptimeCommandEvidence,
+    ) -> Result<Vec<Node>, Error> {
+        self.command_fingerprints = Some(evidence.fingerprints().into());
+        let records = evidence.records.map(|data| Node::new(NodeKind::TargetInput, data, vec![]));
+        let [target, runner, permissions, builder] = records;
+        let (target, runner, permissions, builder) = (target?, runner?, permissions?, builder?);
+        self.target_and_profile = target.id()?;
+        self.runner_and_toolchain = runner.id()?;
+        self.build_permissions = permissions.id()?;
+        self.comptime_builder = builder.id()?;
+        Ok(vec![target, runner, permissions, builder])
+    }
+
     pub fn wire_inputs(&self) -> wosy_protocol::comptime_key::EffectiveComptimeInputs {
-        wosy_protocol::comptime_key::EffectiveComptimeInputs {
+        let mut wire = wosy_protocol::comptime_key::EffectiveComptimeInputs {
             package: self.package,
             dependency_binding: self.dependency_binding.clone(),
             identifier: self.identifier.clone(),
@@ -361,7 +378,9 @@ impl ComptimeInputs {
                 || self.matching_files.iter().map(|(path, id)| (path.clone(), id.wire())).collect(),
                 |value| value.files.clone(),
             ),
-        }
+        };
+        if let Some(commands) = self.command_fingerprints { wire.select_commands(commands); }
+        wire
     }
 
     pub fn key(&self) -> Result<ComptimeKey, Error> {
@@ -743,7 +762,7 @@ mod tests {
             build_permissions: id,
             comptime_builder: id,
             watch_rules: id,
-            matching_files: BTreeMap::new(), watch_fingerprints: None,
+            matching_files: BTreeMap::new(), watch_fingerprints: None, command_fingerprints: None,
         }
     }
 

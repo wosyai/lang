@@ -23,10 +23,33 @@ pub struct EffectiveComptimeInputs {
     pub matching_files: BTreeMap<String, Identity>,
 }
 
+/// Exact wire identities independent of the graph's node encoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CommandIdentities {
+    pub target_and_profile: Identity,
+    pub runner_and_toolchain: Identity,
+    pub build_permissions: Identity,
+    pub comptime_builder: Identity,
+}
+
+impl From<[[u8; 32]; 4]> for CommandIdentities {
+    fn from(value: [[u8; 32]; 4]) -> Self {
+        let [target_and_profile, runner_and_toolchain, build_permissions, comptime_builder] = value.map(Identity);
+        Self { target_and_profile, runner_and_toolchain, build_permissions, comptime_builder }
+    }
+}
+
 impl EffectiveComptimeInputs {
     pub fn declaration(&self) -> ComptimeDeclaration {
         ComptimeDeclaration { package: Identity(self.package),
             dependency_binding: self.dependency_binding.clone(), identifier: self.identifier.clone() }
+    }
+
+    pub fn select_commands(&mut self, selected: CommandIdentities) {
+        self.target_and_profile = selected.target_and_profile;
+        self.runner_and_toolchain = selected.runner_and_toolchain;
+        self.build_permissions = selected.build_permissions;
+        self.comptime_builder = selected.comptime_builder;
     }
 
     pub fn identity(&self) -> io::Result<Identity> {

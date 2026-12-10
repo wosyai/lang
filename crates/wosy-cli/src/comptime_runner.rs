@@ -180,6 +180,10 @@ pub fn evaluate_admitted(
         let rules = watches.rules();
         let observed = watches.observe()?;
         let mut effective = derive_inputs(commands, rules, &observed)?;
+        let selection_evidence = wosy_project::comptime_config::ComptimeCommandEvidence::selected(selection, commands)
+            .map_err(io::Error::other)?;
+        effective.select_commands(selection_evidence.fingerprints().into());
+
         let fingerprint = wosy_protocol::comptime_key::WatchIdentities::observed(
             &declaration, Identity(selection.local_package), &rules.owner, &rules.consumer,
             &observed.owner, &observed.consumer,

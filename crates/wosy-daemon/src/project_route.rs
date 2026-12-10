@@ -205,6 +205,17 @@ impl CommandPlan {
         Ok(ConfiguredParameter { value, dependency })
     }
 
+    pub fn comptime_command_evidence(&self) -> Result<wosy_project::comptime_config::ComptimeCommandEvidence, Error> {
+        let commands = self.selection.comptime_commands().map_err(|error| {
+            match self.selection.comptime_manifest_is_current() {
+                Ok(false) => Error::ObservationChanged,
+                Ok(true) => std::io::Error::other(error).into(),
+                Err(recheck) => std::io::Error::other(recheck).into(),
+            }
+        })?;
+        Ok(wosy_project::comptime_config::ComptimeCommandEvidence::selected(&self.selection, &commands)?)
+    }
+
     /// Admit a complete watch round for exactly the declarations reached
     /// by this draft. Multiple specializations of the same authored block
     /// share one observation, but neither omission nor an extra declaration
