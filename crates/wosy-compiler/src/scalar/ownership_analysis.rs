@@ -650,6 +650,40 @@ fn edge_anchor(local: &LocalOriginFacts, index: usize) -> Result<SemanticFlowEdg
         guard: *local.edge_guards.get(index).ok_or(OpenReleaseSchedule::MissingAnchor)? })
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AnchoredFieldRelease {
+    pub(super) field: ResourcePort,
+    pub(super) storage: super::ownership_subplaces::Path,
+    pub(super) edge: SemanticFlowEdge,
+    pub(super) order: usize,
+    pub(super) predecessor_partition: Option<Vec<SemanticFlowEdge>>,
+}
+
+pub(super) fn local_qualified_field_schedule(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+    placements: &[ownership_resources::FieldPlacement],
+) -> Vec<Result<Vec<AnchoredFieldRelease>, OpenReleaseSchedule>> {
+    if placements.is_empty() { return Vec::new(); }
+    let fields = local.resource_ports().fields;
+    let mut inputs = ReleaseInputs::new(local, observed);
+    placements.iter().map(|&placement| {
+        let proof = ownership_resources::local_qualified_field_release(&mut inputs, placement)
+            .map_err(OpenReleaseSchedule::Route)?;
+        require_no_violations(local, &proof.obligations)?;
+        if proof.live_terminal_owner { return Err(OpenReleaseSchedule::LiveTerminalOwner); }
+        let field = fields.get(placement.qualification).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        proof.obligations.release.iter().map(|row| {
+            let predecessor_partition = if proof.obligations.conditional_release.contains(row) {
+                let partition = proof.obligations.release_predecessors.get(row).ok_or(OpenReleaseSchedule::NoBranchPartition)?;
+                Some(partition.iter().map(|&edge| edge_anchor(local, edge)).collect::<Result<Vec<_>, _>>()?)
+            } else { None };
+            Ok(AnchoredFieldRelease { field: field.clone(), storage: proof.storage.clone(),
+                edge: edge_anchor(local, row.edge)?, order: row.action, predecessor_partition })
+        }).collect::<Result<Vec<_>, _>>()
+    }).collect()
+}
+
 /// Local region evidence is distinct from an emitter release instruction:
 /// each discharge here is an authored call, associated with the exact
 /// owner acquisition and only the backed members that were supplied.
