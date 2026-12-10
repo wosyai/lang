@@ -22,9 +22,30 @@ pub(super) enum ReleasePolicy {
 pub(super) enum State {
     Unmaterialized,
     Owned(Holder),
+    // A static event anchor for the latest backing operation. A loop
+    // can execute that event more than once, so equality of this state
+    // is not equality of two dynamic addresses or allocation epochs.
+    Rebound { owner: Holder, at: Point },
     Borrowed,
     Discharged,
     Transferred,
+}
+
+impl State {
+    fn owner(self) -> Option<Holder> {
+        match self {
+            Self::Owned(owner) | Self::Rebound { owner, .. } => Some(owner),
+            _ => None,
+        }
+    }
+
+    fn move_owner(self, to: Holder) -> Self {
+        match self {
+            Self::Owned(_) => Self::Owned(to),
+            Self::Rebound { at, .. } => Self::Rebound { owner: to, at },
+            _ => self,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,6 +60,9 @@ pub(super) enum Effect {
     Observe,
     ExplicitRelease(Holder),
     ReleaseRegion(Holder),
+    /// Already released by the author; do not emit a second release.
+    Invalidate(Holder),
+    Rebind { owner: Holder, at: Point },
     TransferToCaller(Holder),
     EndScope(Holder),
     /// An arena object can leave its declaration scope while the allocator
@@ -139,6 +163,7 @@ pub(super) enum Violation {
     OverwriteUndischargedOwner,
     MoveNotOwned,
     ExplicitReleaseNotOwned,
+    BackingChangeNotOwned,
     WrongReleasePolicy,
     TransferNotOwned,
     RegionCannotTransfer,
@@ -179,15 +204,15 @@ fn step(
     use Violation as V;
     let next = match effect {
         E::Materialize(owner) => match state {
-            S::Owned(_) | S::Borrowed => return Err(V::OverwriteUndischargedOwner),
+            S::Owned(_) | S::Rebound { .. } | S::Borrowed => return Err(V::OverwriteUndischargedOwner),
             S::Unmaterialized | S::Discharged | S::Transferred => S::Owned(owner),
         },
-        E::Move { from, to } if state == S::Owned(from) => S::Owned(to),
+        E::Move { from, to } if state.owner() == Some(from) => state.move_owner(to),
         E::Move { .. } => return Err(V::MoveNotOwned),
-        E::ProjectMove { from, to } => if state == S::Owned(from) { S::Owned(to) } else { state },
+        E::ProjectMove { from, to } => if state.owner() == Some(from) { state.move_owner(to) } else { state },
         E::Observe => state,
         E::ExplicitRelease(holder) | E::ReleaseRegion(holder) => {
-            if state != S::Owned(holder) {
+            if state.owner() != Some(holder) {
                 return Err(V::ExplicitReleaseNotOwned);
             }
             if !matches!((effect, policy),
@@ -198,8 +223,11 @@ fn step(
             }
             S::Discharged
         }
+        E::Invalidate(holder) if state.owner() == Some(holder) => S::Discharged,
+        E::Rebind { owner, at } if state.owner() == Some(owner) => S::Rebound { owner, at },
+        E::Invalidate(_) | E::Rebind { .. } => return Err(V::BackingChangeNotOwned),
         E::TransferToCaller(holder) => {
-            if state != S::Owned(holder) {
+            if state.owner() != Some(holder) {
                 return Err(V::TransferNotOwned);
             }
             if policy == (ReleasePolicy::Region { transferable: false }) {
@@ -207,12 +235,12 @@ fn step(
             }
             S::Transferred
         }
-        E::EndScope(holder) if state == S::Owned(holder) => match policy {
+        E::EndScope(holder) if state.owner() == Some(holder) => match policy {
             ReleasePolicy::Individual | ReleasePolicy::IndividualAndRegion => return Ok((S::Discharged, Some(holder))),
             ReleasePolicy::Region { .. } => return Err(V::UndischargedRegion),
         },
         E::EndScope(_) => state,
-        E::LeaveRegionMember(holder) if state == S::Owned(holder)
+        E::LeaveRegionMember(holder) if state.owner() == Some(holder)
             && !matches!(policy, ReleasePolicy::Region { .. }) => return Err(V::WrongReleasePolicy),
         E::LeaveRegionMember(_) => state,
     };
@@ -270,7 +298,7 @@ fn validate_with<'a>(
         }
     }
     for &point in normal_exits {
-        if facts.at.get(&point).into_iter().flatten().any(|state| matches!(state, State::Owned(_))) {
+        if facts.at.get(&point).into_iter().flatten().any(|state| state.owner().is_some()) {
             let issue = match policy {
                 ReleasePolicy::Individual | ReleasePolicy::IndividualAndRegion => Violation::UndischargedOwner,
                 ReleasePolicy::Region { .. } => Violation::UndischargedRegion,
@@ -713,6 +741,26 @@ mod tests {
         assert_eq!(result.release, BTreeSet::from([ScopedRelease {
             edge: 2, action: 0, holder: Holder(0),
         }]));
+    }
+
+    #[test]
+    fn a_backing_replacement_keeps_the_release_obligation_with_its_moved_owner() {
+        let flow = ResourceFlow {
+            points: 5, entry: Point(0), entry_state: State::Unmaterialized,
+            policy: ReleasePolicy::Individual, normal_exits: vec![Point(4)],
+            edges: vec![
+                edge(0, 1, vec![Effect::Materialize(Holder(0))]),
+                edge(1, 2, vec![Effect::Rebind { owner: Holder(0), at: Point(1) }]),
+                edge(2, 3, vec![Effect::Move { from: Holder(0), to: Holder(1) }]),
+                edge(3, 4, vec![Effect::EndScope(Holder(1))]),
+            ],
+        };
+        let result = validate(&flow);
+        assert_eq!(result.at[&Point(3)], BTreeSet::from([State::Rebound { owner: Holder(1), at: Point(1) }]));
+        assert_eq!(result.release, BTreeSet::from([ScopedRelease { edge: 3, action: 0, holder: Holder(1) }]));
+        assert!(result.edge_issues.is_empty() && result.exit_issues.is_empty());
+        assert_eq!(step(ReleasePolicy::Individual, State::Owned(Holder(0)), Effect::Invalidate(Holder(0))),
+            Ok((State::Discharged, None)));
     }
 
     #[test]
