@@ -3115,7 +3115,7 @@ impl PreparedExecution<'_> {
                                         _ => None,
                                     }
                                 } else {
-                                    mechanical_core(operation, &ty, &inputs, &state.path, &args, &state.memory)
+                                    mechanical_core(self, root, operation, &ty, &inputs, &state.path, &args, &state.memory)
                                 };
                                 let Some(outcomes) = outcomes else {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
@@ -3820,15 +3820,17 @@ impl PreparedExecution<'_> {
         let Value::BackedStorage(backed) = value else { return None; };
         let stored = Arc::clone(backed);
         Some((|| {
+            let args = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+            let ty = op.ty.substitute_arguments(args)?;
             match (op.operation, self.value_projection(root, ordinal)) {
-                (Op::ReadName, _) | (Op::ReadMember, SemanticLookup::Absent) =>
-                    Some((Arc::clone(&stored), stored.ty.clone(), stored.layout.clone(), stored.address.clone())),
+                (Op::ReadName, _) | (Op::ReadMember, SemanticLookup::Absent) if ty == stored.ty =>
+                    Some((Arc::clone(&stored), ty, stored.layout.clone(), stored.address.clone())),
                 (Op::ReadMember, SemanticLookup::Found(SemanticProjection::Field {
                     owner, name, bits: None, raw_receiver: false,
                 })) => {
+                    let SemanticType::Struct { module, name: struct_name } = &stored.ty else { return None; };
+                    if module != &owner.module || struct_name != &owner.name { return None; }
                     let offset = self.raw_field_offset(root, &owner, &name)?;
-                    let args = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
-                    let ty = op.ty.substitute_arguments(args)?;
                     let SemanticLookup::Found(layout) = self.type_layout(root, &ty) else { return None; };
                     Some((Arc::clone(&stored), ty, layout, stored.address.translated(offset)))
                 }
@@ -4871,7 +4873,7 @@ fn owned_backing_release(
 }
 
 fn mechanical_core(
-    operation: CoreOperationId, ty: &SemanticType, input_types: &[SemanticType], path: &PathCondition, arguments: &[Value],
+    evaluator: &mut PreparedExecution<'_>, root: &Root, operation: CoreOperationId, ty: &SemanticType, input_types: &[SemanticType], path: &PathCondition, arguments: &[Value],
     memory: &Memory<Value>,
 ) -> Option<Vec<(PathCondition, Value)>> {
     if operation == CoreOperationId::GlobalRegion && arguments.is_empty()
@@ -4886,9 +4888,13 @@ fn mechanical_core(
         let selected = match address {
             Value::Place(place) if matches!(ty, SemanticType::RawPointer(_)) && contains_array_view(place) =>
                 Value::Place(rebound_raw_address(place, memory, path)?),
-            Value::Place(place) if matches!(ty, SemanticType::RawPointer(_)) => match observe_place(place, memory) {
-                Some(Value::BackedStorage(object)) => Value::Place(object.raw()),
-                _ => address.clone(),
+            Value::Place(place) if matches!(ty, SemanticType::RawPointer(_)) => match backed_place_geometry(
+                evaluator, root, place, path, memory,
+            ) {
+                Some((object, _, _, offset)) => Value::Place(SymbolicPlace::Raw {
+                    allocation: object.allocation.clone(), offset,
+                }),
+                None => address.clone(),
             },
             value => value.clone(),
         };
