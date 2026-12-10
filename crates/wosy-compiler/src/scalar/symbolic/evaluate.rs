@@ -976,6 +976,14 @@ fn active_activation(state: &Arrival) -> Option<&ActivationId> {
     })
 }
 
+struct ImplicitCall {
+    site: ObservedCallSite,
+    graph: Arc<ExecutionGraph>,
+    callee: SelectedCallee,
+    selector: SemanticInvocationTarget,
+    arguments: Vec<Value>,
+}
+
 pub struct ClosedReturn {
     pub path: PathCondition,
     pub trace: PathTrace,
@@ -1095,6 +1103,48 @@ pub struct ExecutionPartition {
 }
 
 impl ExecutionPartition {
+    fn start_implicit(
+        &mut self, work: &mut CallScheduler<(Point, Arrival)>, mut state: Arrival,
+        parent: Option<&ActivationId>, ids: &mut EvaluationIds, selected: ImplicitCall,
+    ) {
+        let caller = state.frames.last().expect("implicit call parent");
+        let authority = Arc::clone(&caller.demand_authority);
+        let root = caller.graph.root().clone();
+        let target = selected.callee.target();
+        let activation = CallActivation::new(ids, target.clone(), selected.arguments.clone(), (),
+            state.path.clone(), &state.memory);
+        let id = activation.id().clone();
+        let (trace, resume) = match selected.site {
+            ObservedCallSite::Compound { site, lane, .. } => (
+                TraceStep::CompoundCall { caller: root.clone(), site, lane,
+                    target: target.nominal().expect("prepared std policy is nominal").clone() },
+                Resume::Compound { site, lane, activation: id.clone() },
+            ),
+            ObservedCallSite::Allocation { block, item, .. } => (
+                TraceStep::AllocationCall { caller: root.clone(), block, item, target: target.root(),
+                    type_arguments: target.type_arguments().into() },
+                Resume::Allocation { block, item, activation: id.clone() },
+            ),
+            ObservedCallSite::Expression(_) => unreachable!("ordinary invocations use the observed expression"),
+        };
+        state.trace.push(trace);
+        let observation = self.calls.len();
+        self.register_call(ObservedCall {
+            caller: root, site: selected.site, activation, selector: selected.selector,
+            parent_activation: parent.cloned().or_else(||
+                self.root_call.as_ref().map(|row| row.activation.id().clone())),
+            observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
+        });
+        let start = selected.graph.entry();
+        let mut child = Frame::new(selected.graph, ready_inputs(&selected.arguments), Some(resume), authority);
+        child.instance = Some(target);
+        if let SelectedCallee::Lexical(closure) = selected.callee {
+            child.attach_captures(Arc::clone(&closure.captures));
+        }
+        state.frames.push(child);
+        work.start(id, parent, observation, (start, state));
+    }
+
     pub(super) fn same_structural_root(&self, other: &Self) -> bool {
         if self.entry_root != other.entry_root { return false; }
         match (&self.root_call, &other.root_call) {
@@ -1985,25 +2035,11 @@ impl PreparedExecution<'_> {
                             result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                             break 'step;
                         };
-                        state.trace.push(TraceStep::CompoundCall { caller: root.clone(), site, lane, target: target.clone() });
-                        let activation = CallActivation::new(ids, selected.clone(), args.clone(), (),
-                            state.path.clone(), &state.memory);
-                        let id = activation.id().clone();
-                        let observation = result.calls.len();
-                        result.register_call(ObservedCall {
-                            parent_activation: current_activation.clone().or_else(||
-                                result.root_call.as_ref().map(|row| row.activation.id().clone())),
-                            selector: SemanticInvocationTarget::Instance(target),
-                            observations: PlaceObservations::capture(&state),
-                            caller: root.clone(), site: ObservedCallSite::Compound { site, lane, destination },
-                            activation, trace: state.trace.clone(),
+                        result.start_implicit(&mut work, state, current_activation.as_ref(), ids, ImplicitCall {
+                            site: ObservedCallSite::Compound { site, lane, destination },
+                            graph: callee_graph, callee: SelectedCallee::Nominal(target.clone()),
+                            selector: SemanticInvocationTarget::Instance(target), arguments: args,
                         });
-                        let start = callee_graph.entry();
-                        let mut child = Frame::new(callee_graph, ready_inputs(&args),
-                            Some(Resume::Compound { site, lane, activation: id.clone() }), Arc::clone(&demand_authority));
-                        child.instance = Some(selected);
-                        state.frames.push(child);
-                        work.start(id, current_activation.as_ref(), observation, (start, state));
                         break 'step;
                     }
                 }
@@ -2360,36 +2396,16 @@ impl PreparedExecution<'_> {
                                     result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                                     break 'step;
                                 };
-                                let args = vec![Value::Integer(size), align];
-                                let activation = CallActivation::new(ids, target.clone(), args.clone(), (), state.path.clone(), &state.memory);
-                                let id = activation.id().clone();
-                                state.trace.push(TraceStep::AllocationCall {
-                                    caller: root.clone(), block, item, target: target.root(),
-                                    type_arguments: target.type_arguments().into(),
+                                result.start_implicit(&mut work, state, current_activation.as_ref(), ids, ImplicitCall {
+                                    site: ObservedCallSite::Allocation { block, item, allocator_operand: operand },
+                                    graph: callee_graph, callee, selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
+                                    arguments: vec![Value::Integer(size), align],
                                 });
-                                let observation = result.calls.len();
-                                result.register_call(ObservedCall {
-                                    caller: root.clone(), site: ObservedCallSite::Allocation { block, item, allocator_operand: operand },
-                                    activation,
-                                    selector: SemanticInvocationTarget::Core(CoreOperationId::Alloc),
-                                    parent_activation: current_activation.clone().or_else(||
-                                        result.root_call.as_ref().map(|row| row.activation.id().clone())),
-                                    observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
-                                });
-                                let start = callee_graph.entry();
-                                let mut child = Frame::new(callee_graph, ready_inputs(&args),
-                                    Some(Resume::Allocation { block, item, activation: id.clone() }), Arc::clone(&demand_authority));
-                                child.instance = Some(target);
-                                if let SelectedCallee::Lexical(closure) = callee {
-                                    child.attach_captures(Arc::clone(&closure.captures));
-                                }
-                                state.frames.push(child);
-                                work.start(id, current_activation.as_ref(), observation, (start, state));
                                 break 'step;
                             }
                         }
                     } else {
-                        let Some(accepted) = super::raw::allocation_requests(&state.path, &size, &align) else {
+                        let Some(accepted) = super::raw::allocation_requests(&state.path, &super::RawByteAddress::at(size), &align) else {
                             result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
                             break 'step;
                         };

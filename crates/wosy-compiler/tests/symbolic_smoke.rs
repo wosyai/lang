@@ -2473,3 +2473,39 @@ fn a_checked_free_uses_the_allocator_owner_frozen_at_materialization() {
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn a_symbolically_sized_raw_allocation_covers_its_last_correlated_element() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "scaled-allocation.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64) checked = fn(count) {
+            if (count == 0 || count > 1000000000) { true } else { unsafe {
+                u64 size = core.mul_wrapping<u64>(count, 4);
+                *?u8 base = core.alloc(size, 4, core.global_region());
+                if (base == null) { true } else {
+                    *?u32 typed = core.pointer_cast<*?u32>(base);
+                    *?u32 tail = core.offset<u32>(typed, core.sub_wrapping<u64>(count, 1));
+                    core.store<u32>(tail, 181);
+                    bool observed = core.load<u32>(tail) == 181;
+                    core.free(base, core.global_region());
+                    observed
+                }
+            } }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "checked".into(),
+    }).result else { panic!("typed raw extent fixture"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual checked flow"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.returns.len() >= 3, "include the bypass, explicit null and successful allocation");
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}

@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub struct RawAllocation {
-    pub(super) extent: Term,
+    extent: RawByteAddress,
     alignment: u64,
     target: ScalarTargetLayout,
     history: RawHistory,
@@ -38,7 +38,7 @@ impl Drop for RawHistory {
 }
 
 impl RawAllocation {
-    pub(super) fn allocate(extent: Term, alignment: u64, target: ScalarTargetLayout) -> Self {
+    pub(super) fn allocate(extent: RawByteAddress, alignment: u64, target: ScalarTargetLayout) -> Self {
         Self { extent, alignment, target, history: RawHistory::default() }
     }
 
@@ -47,7 +47,7 @@ impl RawAllocation {
         Some(Condition::And(
             Box::new(offset.compare(&RawByteAddress::zero(), path, Relation::Ge)?),
             Box::new(offset.translated(layout.size).compare(
-                &RawByteAddress::at(self.extent.clone()), path, Relation::Le)?),
+                &self.extent, path, Relation::Le)?),
         ))
     }
 
@@ -58,7 +58,7 @@ impl RawAllocation {
         let end = offset.index(path, &Value::Integer(length.clone()), layout.size)?;
         Some(Condition::And(
             Box::new(offset.compare(&RawByteAddress::zero(), path, Relation::Ge)?),
-            Box::new(end.compare(&RawByteAddress::at(self.extent.clone()), path, Relation::Le)?),
+            Box::new(end.compare(&self.extent, path, Relation::Le)?),
         ))
     }
 
@@ -331,9 +331,10 @@ pub(super) fn transfer(
         _ => None,
     };
     Some(match (operation, arguments) {
-        (Core::Alloc, [Value::Integer(extent), align, Value::GlobalRegion]) => {
+        (Core::Alloc, [size, align, Value::GlobalRegion]) if size.is_integer() => {
             let SemanticLookup::Found(target) = evaluator.target_layout(root) else { return Some(open()); };
-            let Some(requests) = allocation_requests(path, extent, align) else { return Some(open()); };
+            let Some(extent) = RawByteAddress::zero().index(path, size, 1) else { return Some(open()); };
+            let Some(requests) = allocation_requests(path, &extent, align) else { return Some(open()); };
             let mut result = RawTransfer::default();
             // Capacity failure is a possible actual result even for a
             // valid request. Invalid requests have only this result.
@@ -417,7 +418,7 @@ pub(super) fn transfer(
             let Some(offset) = offset.index(path, index, layout.size) else { return Some(open()); };
             let (Some(nonnegative), Some(within_extent)) = (
                 offset.compare(&RawByteAddress::zero(), path, Relation::Ge),
-                offset.compare(&RawByteAddress::at(data.extent.clone()), path, Relation::Le),
+                offset.compare(&data.extent, path, Relation::Le),
             ) else { return Some(open()); };
             let valid = Condition::And(Box::new(nonnegative), Box::new(within_extent));
             let pointer = Value::Place(SymbolicPlace::Raw { allocation: allocation.clone(), offset });
@@ -546,13 +547,13 @@ pub(super) fn allocation_array_success(
     ), true)
 }
 
-pub(super) fn allocation_requests(path: &PathCondition, extent: &Term, align: &Value)
+pub(super) fn allocation_requests(path: &PathCondition, extent: &RawByteAddress, align: &Value)
     -> Option<Vec<(PathCondition, u64)>>
 {
     let ty = IntegerType::from_primitive(SemanticPrimitive::U64).expect("typed byte extent");
     let valid_size = Condition::And(
-        Box::new(compare(extent.clone(), Term::constant(0), Relation::Ge)),
-        Box::new(compare(extent.clone(), Term::constant(STANDARD_ALLOCATION_BYTE_LIMIT), Relation::Le)),
+        Box::new(extent.compare(&RawByteAddress::zero(), path, Relation::Ge)?),
+        Box::new(extent.compare(&RawByteAddress::at(Term::constant(STANDARD_ALLOCATION_BYTE_LIMIT)), path, Relation::Le)?),
     );
     let mut outcomes = Vec::new();
     for state in path.refine(&valid_size, true) {
@@ -582,7 +583,7 @@ mod tests {
     #[test]
     fn raw_byte_store_keeps_exact_typed_reads_separate_from_unknown_data() {
         let path = PathCondition::default();
-        let root = RawAllocation::allocate(Term::constant(16), 4, ScalarTargetLayout::NATIVE64);
+        let root = RawAllocation::allocate(RawByteAddress::at(Term::constant(16)), 4, ScalarTargetLayout::NATIVE64);
         let word = ScalarLayout { size: 4, alignment: 4 };
         let byte = ScalarLayout { size: 1, alignment: 1 };
         let u32_ty = SemanticType::Primitive(SemanticPrimitive::U32);
@@ -609,8 +610,8 @@ mod tests {
         let path = PathCondition::default();
         let size = Term::constant(u32::MAX);
         let n = |number| Value::Integer(Term::constant(number));
-        assert!(allocation_requests(&path, &size, &n(3)).unwrap().is_empty());
-        assert!(allocation_requests(&path, &size.translate(1), &n(8)).unwrap().is_empty());
-        assert_eq!(allocation_requests(&path, &size, &n(8)).unwrap()[0].1, 8);
+        assert!(allocation_requests(&path, &RawByteAddress::at(size.clone()), &n(3)).unwrap().is_empty());
+        assert!(allocation_requests(&path, &RawByteAddress::at(size.translate(1)), &n(8)).unwrap().is_empty());
+        assert_eq!(allocation_requests(&path, &RawByteAddress::at(size.clone()), &n(8)).unwrap()[0].1, 8);
     }
 }
