@@ -138,7 +138,7 @@ impl Context {
 // An instantiated policy reuses the exact resolved declaration's policy.
 // Array/reference/callable rules are independent of the representation or
 // layout assigned by a backend.
-fn concrete_policy(
+pub(super) fn concrete_policy(
     session: &mut SemanticQuerySession<'_>,
     ty: &SemanticType,
 ) -> Result<CopyPolicy, LoweringError> {

@@ -1040,8 +1040,10 @@ pub(super) fn local_qualified_field_release(
     let covered_exchange_write = |row: &super::ownership_prepare::AccessOccurrence| {
         if row.intent != AccessIntent::Write { return false; }
         let Some(path) = place_path(&row.place) else { return false; };
-        transfers.installed.iter().any(|movement| movement.permutation.is_some()
-            && movement.installed == facts.points[&row.point] && movement.to.overlaps(&path))
+        let at = facts.points[&row.point];
+        transfers.installed.iter().any(|movement|
+            (movement.permutation.is_some() && movement.installed == at && movement.to.overlaps(&path))
+            || (movement.retained_overwrite == Some(at) && movement.from.overlaps(&path)))
     };
     if facts.places.iter().any(|row| matches!(row.intent, AccessIntent::ExposeRawAddress | AccessIntent::Write)
             && overlaps(&row.place) && input.solver.is_reachable(facts.points[&row.point])

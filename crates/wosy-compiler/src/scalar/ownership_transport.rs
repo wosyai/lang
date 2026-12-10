@@ -197,12 +197,63 @@ pub(super) struct PossibleMovedUse {
     pub(super) overlap: PlaceRelation,
 }
 
+/// A consumed previous-value output of an expression assignment.
+/// Its ownership is taken at the frozen snapshot, not at the RHS,
+/// and installation into the consumer has its own prepared boundary.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct OldValueBackingMove {
+    pub(super) from: super::ownership_subplaces::Path,
+    pub(super) into: super::ownership_subplaces::Path,
+    pub(super) previous: Point,
+    pub(super) overwritten: Point,
+    pub(super) installed: Point,
+}
+
+pub(super) fn retained_owner_snapshots(
+    session: &mut SemanticQuerySession<'_>,
+    access: &ownership_prepare::PreparedAccesses,
+    transfers: &[TransferUse],
+    points: &HashMap<SemanticFlowPoint, Point>,
+) -> Vec<OldValueBackingMove> {
+    use super::ownership_subplaces::{place_path, Path};
+    if access.expression_assignments.is_empty() { return Vec::new(); }
+    let mut consumers = HashMap::<_, Option<&TransferUse>>::new();
+    for transfer in transfers {
+        consumers.entry((transfer.producer, transfer.projection))
+            .and_modify(|old| *old = None).or_insert(Some(transfer));
+    }
+    let mut rows = Vec::new();
+    for group in &access.expression_assignments {
+        if group.compound.is_some() { continue; }
+        let Some(sources) = group.destinations.iter().map(place_path).collect::<Option<Vec<_>>>()
+            else { continue; };
+        if sources.iter().enumerate().any(|(index, path)|
+            sources[..index].iter().any(|other| path.overlaps(other)))
+        {
+            continue;
+        }
+        for (position, (place, from)) in group.destinations.iter().zip(sources).enumerate() {
+            let Some(Some(use_site)) = consumers.get(&(group.occurrence, position)) else { continue; };
+            let TransferTarget::Binding(receiver) = &use_site.target else { continue; };
+            if super::ownership_specialization::concrete_policy(session, &place.ty).ok() != Some(CopyPolicy::Move) {
+                continue;
+            }
+            let (Some(&previous), Some(&overwritten)) = (points.get(&group.previous), points.get(&group.install))
+                else { continue; };
+            rows.push(OldValueBackingMove { from, into: Path::stored(receiver), previous,
+                overwritten, installed: use_site.commit });
+        }
+    }
+    rows
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct InstalledBackingMove {
     pub(super) taken: Point,
     /// In a closed statement permutation the old holders are all
     /// staged by actual RHS moves, rather than implicitly overwritten.
     pub(super) permutation: Option<Point>,
+    pub(super) retained_overwrite: Option<Point>,
     pub(super) installed: Point,
     pub(super) from: super::ownership_subplaces::Path,
     pub(super) to: super::ownership_subplaces::Path,
@@ -284,6 +335,12 @@ pub(super) fn installed_backing_moves(
         }
     }
     let permutations = assignment_permutations(facts, moves, uncertain);
+    let mut old_value_receivers = HashMap::<_, Vec<_>>::new();
+    for row in &facts.old_value_backing_moves {
+        if let Some(storage) = row.from.storage_root() {
+            old_value_receivers.entry(storage).or_default().push(row);
+        }
+    }
     let mut result = BackingMoves { holders: Vec::new(), installed: Vec::new(), unresolved: opaque };
     let mut work = vec![initial];
     let mut seen = HashSet::new();
@@ -291,6 +348,12 @@ pub(super) fn installed_backing_moves(
         if !seen.insert(path.clone()) { continue; }
         result.holders.push(path.clone());
         let Some(storage) = path.storage_root() else { continue; };
+        for &old in old_value_receivers.get(storage).into_iter().flatten() {
+            let Some(target) = path.relocated(&old.from, old.into.clone()) else { continue; };
+            result.installed.push(InstalledBackingMove { taken: old.previous, installed: old.installed,
+                permutation: None, retained_overwrite: Some(old.overwritten), from: path.clone(), to: target.clone() });
+            work.push(target);
+        }
         for &(index, row) in by_storage.get(storage).into_iter().flatten() {
             let Some(source) = place_path(&row.place) else { result.unresolved.insert(index); continue; };
             if !path.overlaps(&source) { continue; }
@@ -312,7 +375,7 @@ pub(super) fn installed_backing_moves(
             };
             let Some(target) = path.relocated(&source, receiving) else { continue; };
             result.installed.push(InstalledBackingMove { taken: row.at, installed: channel.commit, permutation,
-                from: path.clone(), to: target.clone() });
+                retained_overwrite: None, from: path.clone(), to: target.clone() });
             work.push(target);
         }
     }

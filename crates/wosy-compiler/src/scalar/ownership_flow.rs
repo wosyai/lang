@@ -101,6 +101,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) dynamic_writes: Vec<super::ownership_subplaces::DynamicWrite>,
     pub(super) descriptor_subplaces: super::ownership_subplaces::DescriptorSubplaces,
     pub(super) transfers: Vec<TransferUse>,
+    pub(super) old_value_backing_moves: Vec<super::ownership_transport::OldValueBackingMove>,
     pub(super) closures: Vec<ClosureConnection>,
 }
 
@@ -421,6 +422,7 @@ pub(super) fn lower_origins_with_demand(
     }
 
     let transports = transfer_uses(session, root, &access, &points)?;
+    let old_value_backing_moves = super::ownership_transport::retained_owner_snapshots(session, &access, &transports, &points);
     let projected_returns = if projected_outputs.is_empty() {
         Vec::new()
     } else {
@@ -764,7 +766,7 @@ pub(super) fn lower_origins_with_demand(
         root: root.clone(), context, resource_anchors: std::sync::OnceLock::new(), origin_anchors: std::sync::OnceLock::new(), graph, keys: lower.keys, points, point_anchors: ordered_points, edge_guards, sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
-        completion, terminal: points_at_terminal, bindings, qualified_fields, qualified_field_routes, value_sources: access.value_sources, value_joins, dynamic_references, dynamic_writes, descriptor_subplaces, transfers: transports, closures,
+        completion, terminal: points_at_terminal, bindings, qualified_fields, qualified_field_routes, value_sources: access.value_sources, value_joins, dynamic_references, dynamic_writes, descriptor_subplaces, transfers: transports, old_value_backing_moves, closures,
     })
 }
 
