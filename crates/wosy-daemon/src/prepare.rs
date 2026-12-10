@@ -350,14 +350,12 @@ impl PrepareBatch {
         let mut declarations = Vec::new();
         let mut edges = Vec::new();
         let mut routing = Vec::new();
-        let mut sources = Vec::new();
         let mut files_rederived = 0;
         let mut files_reused = 0;
         let mut changed_items_derived = 0;
         let mut changed_items_reused = 0;
         for (slot, (entry, aliases)) in self.inputs.into_iter().enumerate() {
             let ast_id = entry.value.id()?;
-            sources.push((entry.ast.source().clone(), ast_id));
             edges.push(Edge {
                 to: ast_id,
                 kind: EdgeKind::Contains,
@@ -378,17 +376,20 @@ impl PrepareBatch {
                 edges.push(Edge { to, kind: EdgeKind::DerivedFrom, slot: slot as u32 });
             }
         }
-        let data = serde_json::to_vec(&PreparationRecord {
+        let record = PreparationRecord {
             producer: self.producer, layout: options.target_layout, order: initialization_order.clone(), routing,
-        }).map_err(Error::from)?;
+        };
+        let data = serde_json::to_vec(&record).map_err(Error::from)?;
         let root = Node::new(NodeKind::Lowered, data, edges)?;
         let root_id = root.id()?;
         let typed = match prepare_scalar_project(declarations, initialization_order, options) {
             Ok(typed) => typed,
             Err(rejection) if !rejection.comptime_type_observations().is_empty() => {
+                let sources: std::collections::HashMap<_, _> = record.routing.iter().map(|(source, _)| source)
+                    .zip(root.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).map(|edge| edge.to)).collect();
                 let mut facts = vec![Edge { to: root_id, kind: EdgeKind::DerivedFrom, slot: 0 }];
                 for (slot, observation) in rejection.comptime_type_observations().iter().enumerate() {
-                    let (_, authored_ast) = sources.iter().find(|(source, _)| source == &observation.source)
+                    let authored_ast = sources.get(&observation.source)
                         .ok_or(Error::Invalid("comptime typing has no canonical AST input"))?;
                     let fact = Node::new(NodeKind::ComptimeTyping,
                         serde_json::to_vec(&observation).map_err(Error::from)?,
@@ -399,7 +400,7 @@ impl PrepareBatch {
                     });
                     ast_nodes.push(fact);
                 }
-                let draft = Node::new(NodeKind::ComptimeDraft, b"comptime-typing-v1".to_vec(), facts)?;
+                let draft = Node::new(NodeKind::ComptimeDraft, COMPTIME_DRAFT_SCHEMA.to_vec(), facts)?;
                 source.roots.remove(&RootKind::Preparation);
                 source.roots.insert(RootKind::ComptimeDraft, draft.id()?);
                 ast_nodes.extend([root, draft]);
@@ -415,6 +416,66 @@ impl PrepareBatch {
         Ok(PreparedRevision { snapshot, occurrence_context, prepared, files_rederived, files_reused,
             changed_items_derived, changed_items_reused })
     }
+}
+
+const COMPTIME_DRAFT_SCHEMA: &[u8] = b"comptime-typing-v1";
+
+/// A typed candidate retained for the canonical specialization producer.
+/// This deliberately offers neither a PreparedRevision nor an evaluator value.
+pub struct ComptimeTypingInput {
+    pub node: crate::graph::NodeId,
+    pub source_ast: crate::graph::NodeId,
+    pub observation: wosy_compiler::ComptimeTypeObservation,
+}
+
+pub async fn read_comptime_draft(
+    selected: &crate::graph::GraphRead<'_>,
+) -> Result<Option<Vec<ComptimeTypingInput>>, Error> {
+    use crate::graph::RootKind;
+    let Some(root) = selected.component(RootKind::ComptimeDraft)? else { return Ok(None); };
+    if root.data() != COMPTIME_DRAFT_SCHEMA {
+        return Err(Error::Invalid("unknown comptime draft producer schema"));
+    }
+    let candidate = root.edges().iter().find(|edge| edge.kind == EdgeKind::DerivedFrom && edge.slot == 0)
+        .ok_or(Error::Invalid("comptime draft lacks its typed candidate inputs"))?;
+    let candidate = selected.selected_child_async(&root, candidate.to.wire()).await?
+        .filter(|node| node.kind() == NodeKind::Lowered)
+        .ok_or(Error::Invalid("comptime draft candidate input is not a lowered node"))?;
+    let selected_asts: std::collections::BTreeSet<_> = candidate.edges().iter()
+        .filter(|edge| edge.kind == EdgeKind::Contains).map(|edge| edge.to).collect();
+    let mut source_headers = std::collections::BTreeMap::new();
+    let mut inputs = Vec::new();
+    for (slot, member) in root.edges().iter().filter(|edge| edge.kind == EdgeKind::Contains).enumerate() {
+        if member.slot as usize != slot {
+            return Err(Error::Invalid("comptime draft typing members are not contiguous"));
+        }
+        let fact = selected.selected_child_async(&root, member.to.wire()).await?
+            .filter(|node| node.kind() == NodeKind::ComptimeTyping)
+            .ok_or(Error::Invalid("comptime draft member is not a type observation"))?;
+        let [Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: source_ast }] = fact.edges() else {
+            return Err(Error::Invalid("comptime draft type has no canonical source AST"));
+        };
+        if !selected_asts.contains(source_ast) {
+            return Err(Error::Invalid("comptime typing source belongs to another candidate"));
+        }
+        use std::collections::btree_map::Entry;
+        let header = match source_headers.entry(*source_ast) {
+            Entry::Occupied(header) => header.into_mut(),
+            Entry::Vacant(slot) => {
+                let ast = selected.selected_child_async(&fact, source_ast.wire()).await?
+                    .filter(|node| node.kind() == NodeKind::Ast)
+                    .ok_or(Error::Invalid("comptime typing has no source AST"))?;
+                slot.insert(serde_json::from_slice::<FileAst>(ast.data())?)
+            }
+        };
+        let observation: wosy_compiler::ComptimeTypeObservation = serde_json::from_slice(fact.data())?;
+        if header.source != observation.source {
+            return Err(Error::Invalid("comptime typing has inconsistent source provenance"));
+        }
+        inputs.push(ComptimeTypingInput { node: member.to, source_ast: *source_ast, observation });
+    }
+    if inputs.is_empty() { return Err(Error::Invalid("comptime draft has no type observations")); }
+    Ok(Some(inputs))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -684,13 +745,10 @@ mod tests {
         for role in [RootKind::Preparation, RootKind::Comptime, RootKind::Build, RootKind::Check] {
             assert!(snapshot.component(role).unwrap().is_none());
         }
-        let root = snapshot.component(RootKind::ComptimeDraft).unwrap().unwrap();
-        let edge = root.edges().iter().find(|edge| edge.kind == EdgeKind::Contains).unwrap();
-        let node = snapshot.selected_child_async(&root, edge.to.wire()).await.unwrap().unwrap();
-        assert_eq!(node.kind(), NodeKind::ComptimeTyping);
-        let typing: wosy_compiler::ComptimeTypeObservation = serde_json::from_slice(node.data()).unwrap();
-        assert_eq!(typing.site.identifier, "fixture");
-        assert_eq!(typing.result, wosy_compiler::ScalarType::I32);
+        let typing = read_comptime_draft(&snapshot).await.unwrap().unwrap();
+        assert_eq!(typing.len(), 1);
+        assert_eq!(typing[0].observation.site.identifier, "fixture");
+        assert_eq!(typing[0].observation.result, wosy_compiler::ScalarType::I32);
     }
 
     #[tokio::test]
