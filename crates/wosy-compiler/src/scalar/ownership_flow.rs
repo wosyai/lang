@@ -74,6 +74,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) region_releases: Vec<ownership_prepare::AllocatorSelection>,
     pub(super) completion: Point,
     pub(super) bindings: Vec<BindingSite>,
+    pub(super) qualified_fields: Vec<QualifiedFieldSite>,
     pub(super) value_sources: Vec<ValueTransport>,
     pub(super) transfers: Vec<TransferUse>,
     pub(super) closures: Vec<ClosureConnection>,
@@ -85,6 +86,15 @@ pub(super) struct LocalOriginFacts {
 pub(super) struct ClosureConnection {
     pub(super) at: Point,
     pub(super) construction: ownership_prepare::ClosureConstruction,
+}
+
+/// A literal field's own qualifier; the outer binding's qualifier does
+/// not flow into this destination or into any expression evaluating it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct QualifiedFieldSite {
+    pub(super) at: Point,
+    pub(super) field: super::SemanticProjection,
+    pub(super) allocator: ownership_prepare::AllocatorSelection,
 }
 
 /// A destination's guarded creation and lexical exit expressed in the
@@ -710,6 +720,15 @@ pub(super) fn lower_local_origins(
         let at = points.get(&closure.point).copied().ok_or(LoweringError::InvalidPoint)?;
         Ok(ClosureConnection { at, construction: closure.clone() })
     }).collect::<Result<_, LoweringError>>()?;
+    let qualified_fields = access.qualifiers.iter().filter_map(|row| match &row.receiver {
+        ownership_prepare::QualifiedReceiver::Field { construction, field } => Some((construction, field, &row.allocator)),
+        _ => None,
+    }).map(|(point, field, allocator)| {
+        Ok(QualifiedFieldSite {
+            at: points.get(point).copied().ok_or(LoweringError::InvalidPoint)?,
+            field: field.clone(), allocator: allocator.clone(),
+        })
+    }).collect::<Result<Vec<_>, LoweringError>>()?;
     let bindings = lower_binding_sites(&access, &points)?;
     let completion = points.get(&access.flow.completion).copied().ok_or(LoweringError::InvalidPoint)?;
     let region_selectors = access.region_releases.iter().enumerate()
@@ -774,7 +793,7 @@ pub(super) fn lower_local_origins(
         root: root.clone(), graph, keys: lower.keys, points, sites, places: access.places, incoming_loans, call_loans, calls,
         checked_returns, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
-        completion, bindings, value_sources: access.value_sources, transfers: transports, closures,
+        completion, bindings, qualified_fields, value_sources: access.value_sources, transfers: transports, closures,
     })
 }
 
@@ -795,6 +814,7 @@ pub(super) struct ResourceProvenance {
     /// Whole local bindings that can designate storage. A proper subplace
     /// still needs its own aggregate transport and allocator evidence.
     pub(super) exact_binding_roots: BTreeMap<Loan, usize>,
+    pub(super) projected_roots: BTreeMap<Loan, super::ownership_subplaces::Path>,
     pub(super) external: BTreeSet<Loan>,
     pub(super) parents: BTreeMap<Loan, Vec<Loan>>,
     pub(super) operand: Vec<Loan>,
@@ -856,6 +876,8 @@ fn checked_provenance(
                         if let Some(binding) = binding_roots.get(storage).copied().flatten() {
                             trace.exact_binding_roots.insert(loan, binding);
                         }
+                    } else if let Some(path) = super::ownership_subplaces::place_path(&site.place) {
+                        trace.projected_roots.insert(loan, path);
                     }
                 }
                 PlaceRoot::Captured(_) => { trace.roots.insert(loan); }
@@ -1174,6 +1196,7 @@ pub(super) struct ResourceContinuation {
     /// Possible affected binding identities; a region selector's storage
     /// still needs version/lifetime proof before it identifies an instance.
     pub(super) bindings: BTreeSet<usize>,
+    pub(super) projected: Vec<super::ownership_subplaces::Path>,
     /// Loans actually live past this transition. The operand's final use
     /// at the resource operation itself does not create a continuation.
     pub(super) live_after: BTreeSet<Loan>,
@@ -1217,11 +1240,12 @@ fn resource_continuations(
                 bindings.extend(trace.iter().flat_map(|row| row.exact_binding_roots.values().copied()));
             }
         }
+        let projected = trace.iter().flat_map(|row| row.projected_roots.values().cloned()).collect::<Vec<_>>();
         for &(edge, successor) in endpoints.get(&event.point).into_iter().flatten() {
             let reachable = solver.candidates_at(successor).collect::<Vec<_>>();
             let live_after = reachable.into_iter().filter_map(|(loan, origin)|
                 solver.reaches_via(edge, origin, loan).then_some(loan)).collect();
-            result.push(ResourceContinuation { operation, edge, bindings: bindings.clone(), live_after });
+            result.push(ResourceContinuation { operation, edge, bindings: bindings.clone(), projected: projected.clone(), live_after });
         }
     }
     result
