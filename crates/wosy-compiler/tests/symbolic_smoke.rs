@@ -5048,3 +5048,33 @@ fn a_signed_quotient_keeps_identity_across_bitcast_and_modular_full_word_reflect
     assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn finite_non_power_of_two_scaling_proves_exact_cuts_at_the_original_float_width() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "float-rounded-scale-cuts.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(f32) observe = fn(input) {
+            if (input >= -100.0 && input <= 100.0) {
+                f32 tripled = input * 3.0;
+                f32 third = input / 3.0;
+                ((tripled >= 6.0) == (input >= 2.0)) &&
+                    ((third <= 4.0) == (input <= 12.0)) &&
+                    (tripled == (3.0 * input))
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed finite mechanical operation"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared float comparison"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}

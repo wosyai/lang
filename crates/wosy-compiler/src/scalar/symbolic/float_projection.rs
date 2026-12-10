@@ -28,6 +28,7 @@ enum FloatMapping {
     Direct(CoreOperationId),
     PowerOfTwoScaleDown { factor: u64 },
     PowerOfTwoScaleUp { factor: u64, divide: bool, normal_band: bool },
+    PositiveRoundedScale { factor: u64, divide: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,6 +157,33 @@ impl FloatProjection {
         Some(image)
     }
 
+    /// Positive finite constants preserve IEEE rank order, even when
+    /// their rounded image outside the power-of-two case is sparse. The exact inverse uses
+    /// the original carrier, not an interval substituted for the image.
+    pub(super) fn positive_rounded_scale(
+        path: &PathCondition, input: &Value, factor: &Value, operation: BinaryOperator,
+    ) -> Option<Self> {
+        let divide = match operation {
+            BinaryOperator::Multiply => false,
+            BinaryOperator::Divide => true,
+            _ => return None,
+        };
+        let (source, source_rank) = FiniteOrder::rank_expression(input)?;
+        let factor = match (source, factor) {
+            (FiniteOrder::F32, Value::Float32(bits))
+                if f32::from_bits(*bits).is_finite() && f32::from_bits(*bits) > 0.0 => u64::from(*bits),
+            (FiniteOrder::F64, Value::Float64(bits))
+                if f64::from_bits(*bits).is_finite() && f64::from_bits(*bits) > 0.0 => *bits,
+            _ => return None,
+        };
+        let image = Self { source_rank: Arc::new(source_rank), source, result: source,
+            mapping: FloatMapping::PositiveRoundedScale { factor, divide }, lifted_f32: false };
+        // No NaN or infinity is introduced. Both admitted extrema must
+        // have finite machine results; only then is the whole lane finite.
+        image.rank_bounds(path)?;
+        Some(image)
+    }
+
     pub(super) fn order(&self) -> FiniteOrder { self.result }
     pub(super) fn is_integral_round(&self) -> bool {
         matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatFloor | CoreOperationId::FloatCeil
@@ -230,8 +258,10 @@ impl FloatProjection {
         let output = match self.mapping {
             FloatMapping::Direct(op) => point(op, format, &input),
             FloatMapping::PowerOfTwoScaleDown { factor }
-            | FloatMapping::PowerOfTwoScaleUp { factor, .. } => {
-                let operation = if matches!(self.mapping, FloatMapping::PowerOfTwoScaleUp { divide: true, .. }) {
+            | FloatMapping::PowerOfTwoScaleUp { factor, .. }
+            | FloatMapping::PositiveRoundedScale { factor, .. } => {
+                let operation = if matches!(self.mapping, FloatMapping::PowerOfTwoScaleUp { divide: true, .. }
+                    | FloatMapping::PositiveRoundedScale { divide: true, .. }) {
                     BinaryOperator::Divide
                 } else { BinaryOperator::Multiply };
                 let factor = match self.source {

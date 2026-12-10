@@ -593,14 +593,16 @@ fn finite_float_binary_at(path: &PathCondition, operation: BinaryOperator,
     if matches!(operation, Multiply | Divide) {
         if let Some(factor) = exact_r.as_ref() {
             if let Some(image) = super::FloatProjection::scale_down(path, left, factor, operation)
-                .or_else(|| super::FloatProjection::scale_up(path, left, factor, operation)) {
+                .or_else(|| super::FloatProjection::scale_up(path, left, factor, operation))
+                .or_else(|| super::FloatProjection::positive_rounded_scale(path, left, factor, operation)) {
                 return Some(Value::FloatProjection(image));
             }
         }
         if operation == Multiply {
             if let Some(factor) = exact_l.as_ref() {
                 if let Some(image) = super::FloatProjection::scale_down(path, right, factor, operation)
-                    .or_else(|| super::FloatProjection::scale_up(path, right, factor, operation)) {
+                    .or_else(|| super::FloatProjection::scale_up(path, right, factor, operation))
+                    .or_else(|| super::FloatProjection::positive_rounded_scale(path, right, factor, operation)) {
                     return Some(Value::FloatProjection(image));
                 }
             }
