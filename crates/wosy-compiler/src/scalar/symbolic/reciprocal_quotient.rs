@@ -367,6 +367,14 @@ impl DivisorRemainder {
             else { self.quotient.denominator.clone() })
     }
 
+    /// Both the remainder and q*d depend on the signed numerator and
+    /// the divisor's magnitude, not its sign. Use actual typed numeric
+    /// observations only, never a matching interval or an activation ID.
+    pub(super) fn same_division_on(&self, other: &Self, path: &PathCondition) -> bool {
+        self == other || (observed_equal(path, &self.numerator_value(), &other.numerator_value())
+            && self.quotient.matching_denominator(&other.quotient, path, Relation::Eq))
+    }
+
     fn source_bounds(&self, path: &PathCondition) -> Option<IntegerBounds> {
         let value = self.quotient.numerator.bounds(path);
         if value.low.as_ref()? < &BigInt::ZERO { return None; }
@@ -533,7 +541,7 @@ impl DivisorMultiple {
         -> Option<Condition>
     {
         if let Value::DivisorMultiple(other) = other {
-            if self.product == other.product {
+            if self.product.same_division_on(&other.product, path) {
                 return Self::against_shifted(&self.product, path, &self.scale - &other.scale,
                     &self.bias - &other.bias, relation);
             }

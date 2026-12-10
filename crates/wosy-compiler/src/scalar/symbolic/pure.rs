@@ -197,7 +197,7 @@ impl PureOp {
                 // not a summary inferred from unrelated numeric bounds.
                 match (left, right) {
                     (Value::DivisorMultiple(qd), Value::DivisorRemainder(r))
-                    | (Value::DivisorRemainder(r), Value::DivisorMultiple(qd)) if !subtract && qd.original().is_some_and(|product| product == r) => {
+                    | (Value::DivisorRemainder(r), Value::DivisorMultiple(qd)) if !subtract && qd.original().is_some_and(|product| product.same_division_on(r, path)) => {
                         if let Some(value) = r.restored_numerator(ty, path) { return one(value); }
                     }
                     (numerator, Value::DivisorMultiple(qd)) if subtract => {
@@ -744,7 +744,7 @@ pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Val
         }.decide_zero(relation).map(Condition::Constant);
     }
     if matches!(left, Value::DivisorRemainder(_)) || matches!(right, Value::DivisorRemainder(_)) {
-        if matches!((left, right), (Value::DivisorRemainder(a), Value::DivisorRemainder(b)) if a == b) {
+        if matches!((left, right), (Value::DivisorRemainder(a), Value::DivisorRemainder(b)) if a.same_division_on(b, path)) {
             return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
         }
         if let Value::DivisorRemainder(value) = left {

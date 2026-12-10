@@ -6232,8 +6232,13 @@ fn quotient_arithmetic_uses_operand_equality_and_sign_proved_in_this_row() {
             if (numerator >= 0 && twin == numerator && width > 0 && peer == width) {
                 i64 forward = core.div_trunc<i64>(numerator, width);
                 i64 repeat = core.div_trunc<i64>(twin, peer);
-                i64 negative = core.div_trunc<i64>(twin, core.sub_wrapping<i64>(0, peer));
-                forward == repeat && core.sub_wrapping<i64>(forward, repeat) == 0
+                i64 negative_width = core.sub_wrapping<i64>(0, peer);
+                i64 negative = core.div_trunc<i64>(twin, negative_width);
+                i64 restore = core.mul_wrapping<i64>(negative, negative_width);
+                i64 first_remainder = core.rem<i64>(numerator, width);
+                i64 second_remainder = core.rem<i64>(twin, negative_width);
+                forward == repeat && first_remainder == second_remainder
+                    && core.add_wrapping<i64>(restore, first_remainder) == numerator && core.sub_wrapping<i64>(forward, repeat) == 0
                     && core.add_wrapping<i64>(forward, negative) == 0
             } else { true }
         };
