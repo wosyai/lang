@@ -93,6 +93,20 @@ impl IntegerQuotient {
         (Self { step: BigInt::from(1), offset: BigInt::ZERO, ..self.clone() }, &self.step, &self.offset)
     }
 
+    pub(super) fn combine(&self, other: &Self, subtract: bool) -> Option<Value> {
+        let (basis, a, offset_a) = self.affine_parts();
+        let (other_basis, b, offset_b) = other.affine_parts();
+        let signed_b = if basis == other_basis { b.clone() }
+            else if basis == other_basis.negated() { -b }
+            else { return None; };
+        let factor = if subtract { a - signed_b } else { a + signed_b };
+        let offset = if subtract { offset_a - offset_b } else { offset_a + offset_b };
+        Some(match basis.scaled(&factor) {
+            Some(value) => Value::IntegerQuotient(value.translated(offset)),
+            None => Value::Integer(super::Term::constant(offset)),
+        })
+    }
+
     pub(super) fn divided(&self, divisor: BigInt) -> Option<Self> {
         if divisor == BigInt::ZERO { return None; }
         if &self.step % &divisor == BigInt::ZERO && &self.offset % &divisor == BigInt::ZERO {
@@ -158,6 +172,16 @@ impl IntegerQuotient {
         use Relation::*;
         if let (Value::IntegerQuotient(a), Value::IntegerQuotient(b)) = (left, right) {
             if a == b { return Some(Condition::Constant(matches!(relation, Eq | Le | Ge))); }
+            if let Some(delta) = a.combine(b, true) {
+                return match delta {
+                    Value::IntegerQuotient(quotient) => Some(quotient.against_constant(&BigInt::ZERO, relation)),
+                    constant => {
+                        let exact = super::pure::exact_integer_value(path, &constant)?;
+                        IntegerBounds { low: Some(exact.clone()), high: Some(exact) }
+                            .decide_zero(relation).map(Condition::Constant)
+                    }
+                };
+            }
             if a.divisor == b.divisor && a.rounding == b.rounding && a.step == b.step {
                 let fact = |check| super::pure::integer_comparison(path,
                     &Value::IntegerDifference(a.numerator.clone()),

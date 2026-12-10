@@ -214,6 +214,18 @@ impl PureOp {
                     }
                 }
 
+                if let (Value::IntegerQuotient(left), Value::IntegerQuotient(right)) = (left, right) {
+                    if let Some(combined) = left.combine(right, subtract) {
+                        return match combined {
+                            Value::IntegerQuotient(quotient) => if wraps { wrap_quotient(ty, path, quotient) }
+                                else { Some(checked_quotient(ty, path, quotient)) },
+                            Value::Integer(term) => if wraps { one(Value::Integer(wrap_constant(ty, term.exact_constant()?.clone()))) }
+                                else { Some(checked_difference(ty, path, Difference::new(term, Term::constant(0)))) },
+                            _ => None,
+                        };
+                    }
+                }
+
                 let quotient = match (left, right) {
                     (Value::IntegerQuotient(quotient), other) => exact_integer_value(path, other)
                         .map(|value| quotient.translated(if subtract { -value } else { value })),

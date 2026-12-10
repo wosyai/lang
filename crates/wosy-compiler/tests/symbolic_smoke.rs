@@ -4993,3 +4993,29 @@ fn typed_byte_coordinates_distinguish_adjacent_divided_slots_in_one_backing() {
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn arithmetic_between_quotient_views_cancels_only_the_same_live_basis() {
+    let ty = IntegerType::from_primitive(SemanticPrimitive::U64).unwrap();
+    let (path, input) = ty.constrain_input(&PathCondition::default(), Variable(121)).unwrap();
+    let (path, independent) = ty.constrain_input(&path, Variable(122)).unwrap();
+    let val = |v: u64| Value::Integer(Term::constant(v));
+    let compute = |operation: PureOp, left, right| {
+        let result = operation.transfer(&path, &[left, right]).expect("typed pure transfer");
+        assert_eq!(result.values.len(), 1);
+        assert!(result.arithmetic_violation.is_empty());
+        result.values.into_iter().next().unwrap().1
+    };
+    let q = compute(PureOp::DivTrunc(ty.clone()), Value::Integer(input), val(8));
+    let double = compute(PureOp::MulWrapping(ty.clone()), q.clone(), val(2));
+    let quadruple = compute(PureOp::MulWrapping(ty.clone()), q.clone(), val(4));
+    let q_zero = compute(PureOp::SubChecked(ty.clone()), q.clone(), q.clone());
+    assert!(matches!(q_zero, Value::Integer(term) if term == Term::constant(0)));
+    let remaining = compute(PureOp::SubChecked(ty.clone()), quadruple, double.clone());
+    let compared = compute(PureOp::CompareIntegers(Relation::Eq), remaining, double);
+    assert!(matches!(compared, Value::Bool(condition) if path.fact(&condition) == ConditionFact::AlwaysTrue));
+    let unrelated = compute(PureOp::DivTrunc(ty), Value::Integer(independent), val(8));
+    let equal = PureOp::CompareIntegers(Relation::Eq).transfer(&path, &[q, unrelated]);
+    assert!(!equal.is_some_and(|rows| matches!(&rows.values[..],
+        [(_, Value::Bool(condition))] if path.fact(condition) == ConditionFact::AlwaysTrue)));
+}
