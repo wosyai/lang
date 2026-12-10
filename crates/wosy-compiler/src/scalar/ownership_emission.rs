@@ -164,18 +164,18 @@ impl<'p> ProjectedBodyFixture<'p> {
 fn projected_fixture_abi<'p>(
     analysis: &OwnershipDerivation<'p>, context: &Context, output: usize,
 ) -> Result<OwnerResultAbi<'p>, OpenReleaseSchedule> {
-        let Some(BodyDerivation::Observed { local, observed, .. }) = analysis.bodies.get(context)
-            else { return Err(OpenReleaseSchedule::MissingAnchor); };
-        let [receiver] = local.bindings.as_slice() else { return Err(OpenReleaseSchedule::MissingAnchor); };
-        let [materialization] = local.topology().outgoing(receiver.install)
-            else { return Err(OpenReleaseSchedule::MissingAnchor); };
-        let projection = ownership_analysis::local_reference_owner_handoff(
-            local, observed, Placement { receiver: 0, materialization: *materialization }, output)?;
-        let original = projection.original_backing.ok_or(OpenReleaseSchedule::MissingAnchor)?;
-        analysis.owner_result_abi(context, &[OwnerResultPlacement {
-            output,
-            allocation: LocalStoragePlan { receiver: original.resource, placement: LocalPlacement::Owned(original.acquired) },
-        }])
+    let Some(BodyDerivation::Observed { local, .. }) = analysis.bodies.get(context)
+        else { return Err(OpenReleaseSchedule::MissingAnchor); };
+    let [receiver] = local.bindings.as_slice() else { return Err(OpenReleaseSchedule::MissingAnchor); };
+    let [materialization] = local.topology().outgoing(receiver.install)
+        else { return Err(OpenReleaseSchedule::MissingAnchor); };
+    let [resource] = local.resource_ports().bindings.as_slice()
+        else { return Err(OpenReleaseSchedule::MissingAnchor); };
+    analysis.owner_result_abi(context, &[OwnerResultPlacement {
+        output,
+        allocation: LocalStoragePlan { receiver: resource.clone(),
+            placement: LocalPlacement::Owned(ownership_analysis::edge_anchor(local, *materialization)?) },
+    }])
 }
 
 pub(crate) struct ProjectedDiscardFixture<'p> {
@@ -378,6 +378,7 @@ pub(crate) struct ProjectedDiscardEdge<'p> {
     callee: &'p Context,
     executed: SemanticFlowPoint,
     edge: SemanticFlowEdge,
+    single_commit_successor: bool,
     owner_lane: usize,
     presence: OwnerResultPresence,
 }
@@ -388,7 +389,7 @@ impl ProjectedDiscardEdge<'_> {
     pub(crate) fn ordinary_binding(
         &self, prepared: &PreparedScalarProject, producer: &super::SemanticExecutionAddress,
     ) -> Option<(SemanticFlowPoint, SemanticFlowEdge)> {
-        if !std::ptr::eq(self.prepared, prepared) || &self.callee.scope != producer ||
+        if !self.single_commit_successor || !std::ptr::eq(self.prepared, prepared) || &self.callee.scope != producer ||
             self.caller.instance.is_some() || self.callee.instance.is_some()
             || !matches!(self.edge.from, SemanticFlowPoint::Install { .. })
             || self.edge.guard != SemanticFlowGuard::Next
@@ -425,7 +426,7 @@ impl InvocationEmission<'_, ProjectedInvocationResult<DiscardedReferenceBoundary
         };
         if release.guard != guard { return Err(OpenReleaseSchedule::NoBranchPartition); }
         Ok(ProjectedDiscardEdge { prepared: self.prepared, caller: &self.caller,
-            callee: &effects.callee, executed, edge: release.edge, owner_lane: *owner_lane, presence: *presence })
+            callee: &effects.callee, executed, edge: release.edge, single_commit_successor: effects.single_commit_successor, owner_lane: *owner_lane, presence: *presence })
     }
 }
 

@@ -954,6 +954,7 @@ pub(super) struct DiscardedReferenceBoundary {
     pub(super) output: usize,
     pub(super) owner_handoff: Arc<PlannedOwnerHandoff>,
     pub(super) caller_releases: Vec<AnchoredRelease>,
+    pub(super) single_commit_successor: bool,
 }
 
 impl OwnershipDerivation<'_> {
@@ -1010,7 +1011,12 @@ impl OwnershipDerivation<'_> {
         let receipt = optional.then_some((&allocation, ReleaseGuard::ReturnedOwner { executed: call.execution, output }));
         let caller_releases = anchor_release_schedule_with_receipt(local, &ports, &allocation, route, receipt)
             .map_err(Open::Caller)?;
-        Ok(DiscardedReferenceBoundary { callee, executed: call.execution, output, owner_handoff, caller_releases })
+        let single_commit_successor = match (local.topology().outgoing(use_site.commit), caller_releases.as_slice()) {
+            ([successor], [release]) => edge_anchor(local, *successor).map_err(Open::Caller)? == release.edge,
+            _ => false,
+        };
+        Ok(DiscardedReferenceBoundary { callee, executed: call.execution, output,
+            owner_handoff, caller_releases, single_commit_successor })
     }
 }
 
