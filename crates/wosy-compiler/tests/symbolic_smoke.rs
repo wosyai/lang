@@ -3809,3 +3809,42 @@ fn widened_binary32_witness_keeps_its_original_lattice_inside_f64() {
     assert_eq!(selected["value"]["values"]["minimum"].as_f64(), Some(f64::from(f32::MIN)));
     assert_eq!(selected["value"]["values"]["maximum"].as_f64(), Some(f64::from(f32::MAX)));
 }
+
+#[test]
+fn finite_float_arithmetic_preserves_exact_integer_images_and_strides() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "ieee-exact-arithmetic.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        f32(u16) affine = fn(input) { core.uint_to_float<f32>(input) * 3.0 + 1.0 };
+        bool(u16) unsigned_cut = fn(input) { (affine(input) >= 10.0) == (input >= 3) };
+        bool(i32) signed_cut = fn(input) { (core.sint_to_float<f64>(input) - 1.0 <= 0.0) == (input <= 1) };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("typed float root {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut eval = PreparedExecution::new(&prepared);
+    for name in ["unsigned_cut", "signed_cut"] {
+        let SemanticLookup::Found(checked) = eval.partition_symbolic_callable(&root(name))
+            else { panic!("typed exact image arithmetic"); };
+        assert!(checked.pending.is_empty(), "{name}: {:?}", checked.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+        assert!(!checked.returns.is_empty());
+        assert!(checked.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+            if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    }
+    let SemanticLookup::Found(projected) = eval.partition_symbolic_callable(&root("affine"))
+        else { panic!("project the original affine image"); };
+    assert!(projected.pending.is_empty());
+    let [row] = projected.returns.as_slice() else { panic!("keep one exact original axis"); };
+    let state = eval.select_state(&SemanticType::Primitive(SemanticPrimitive::F32),
+        &[(row.path.clone(), row.outputs[0].clone())]).unwrap();
+    assert!(matches!(state.value, wosy_compiler::symbolic::SelectedValue::FloatProgressions { intervals, strides, .. }
+        if intervals.is_empty() && matches!(&strides[..], [exact] if exact.low == 1.into()
+            && exact.high == 196606.into() && exact.step == 3.into())));
+}

@@ -454,6 +454,8 @@ pub(super) fn finite_float_binary(path: &PathCondition, operation: BinaryOperato
         Multiply | Divide if is_bits(&exact_r, 1.0) => return Some(left.clone()),
         _ => (),
     }
+    if let Some(exact) = super::integer_float::exact_image_arithmetic(path, operation, order,
+        left, right, exact_l.as_ref(), exact_r.as_ref()) { return Some(exact); }
     if !matches!(operation, Subtract | Divide | Remainder) { return None; }
     let same = FiniteOrder::same_representation(path, left, right)?;
     if path.fact(&same) != ConditionFact::AlwaysTrue { return None; }

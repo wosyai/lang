@@ -213,6 +213,58 @@ pub(super) fn float_from_integer(order: FiniteOrder, integer: &BigInt) -> Option
     }
 }
 
+/// Retain an IEEE result as its original exact integer relation when
+/// both operands and the mathematical result have a representable
+/// integer image. No nonlinear integer relation is added here: the
+/// already shared exact integer transfer must close the operation.
+pub(super) fn exact_image_arithmetic(
+    path: &PathCondition, operation: super::super::BinaryOperator, order: FiniteOrder,
+    left: &Value, right: &Value, left_exact: Option<&Value>, right_exact: Option<&Value>,
+) -> Option<Value> {
+    use super::super::BinaryOperator::{Add, Subtract, Multiply};
+    if !matches!(operation, Add | Subtract | Multiply) { return None; }
+    let input = |source: &Value, exact: Option<&Value>| {
+        if let Value::IntegerFloat(image) = source {
+            if image.order() != order || image.negative_zero() { return None; }
+            return Some(image.integer().clone());
+        }
+        let real = match (order, exact?) {
+            (FiniteOrder::F32, Value::Float32(bits)) => f64::from(f32::from_bits(*bits)),
+            (FiniteOrder::F64, Value::Float64(bits)) => f64::from_bits(*bits),
+            _ => return None,
+        };
+        if real.fract() != 0.0 || (real == 0.0 && real.is_sign_negative()) { return None; }
+        let integer = Value::Integer(Term::constant(super::machine_scalar::trunc_integer(real)));
+        IntegerFloat::new(order, path, &integer).map(|_| integer)
+    };
+    let left = input(left, left_exact)?;
+    let right = input(right, right_exact)?;
+    if operation == Multiply {
+        let a = super::pure::integer_bounds(path, &left)?;
+        let b = super::pure::integer_bounds(path, &right)?;
+        let sign = |bounds: super::IntegerBounds| {
+            let low = bounds.low?;
+            let high = bounds.high?;
+            Some((low < BigInt::ZERO, low <= BigInt::ZERO && high >= BigInt::ZERO))
+        };
+        let (a_negative, a_zero) = sign(a)?;
+        let (b_negative, b_zero) = sign(b)?;
+        if (a_negative && b_zero) || (b_negative && a_zero) { return None; }
+    }
+    // The inputs are at most 53 bits of magnitude, so the true
+    // product fits I128. Only the ordinary shared exact transfer is
+    // used; this does not introduce general symbolic multiplication.
+    let ty = super::IntegerType::from_primitive(super::super::SemanticPrimitive::I128)?;
+    let op = match operation {
+        Add => super::PureOp::AddChecked(ty), Subtract => super::PureOp::SubChecked(ty),
+        Multiply => super::PureOp::MulWrapping(ty), _ => return None,
+    };
+    let transfer = op.transfer(path, &[left, right])?;
+    let [(refined, value)] = transfer.values.as_slice() else { return None; };
+    if !transfer.arithmetic_violation.is_empty() || !refined.covers(path) { return None; }
+    Some(Value::IntegerFloat(IntegerFloat::new(order, path, value)?))
+}
+
 /// Compare exact integer images in their original order. A finite
 /// fractional endpoint is a strict cut between floor and ceil; signed
 /// zero remains separate only for observed representation identity.
