@@ -3657,7 +3657,9 @@ fn float_to_integer_truncation_refines_the_original_value_and_keeps_sparse_outpu
         bool(f64) signed = fn(input) {
             if (input >= -100.0 && input <= 100.0) {
                 i64 integer = core.float_to_sint_trunc<i64>(input);
+                i64 after_floor = core.float_to_sint_trunc<i64>(core.float_floor(input));
                 (integer >= 2) == (input >= 2.0) && (integer < -2) == (input <= -3.0)
+                    && (after_floor < 0) == (input < 0.0)
             } else { true }
         };
         bool(u32) after_rounding = fn(input) {

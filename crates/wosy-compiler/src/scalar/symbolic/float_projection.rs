@@ -34,10 +34,19 @@ impl FloatProjection {
     pub(super) fn order(&self) -> FiniteOrder { self.result }
     pub(super) fn is_integral_round(&self) -> bool { self.operation != CoreOperationId::FloatTrunc }
 
-    fn at(&self, rank: &BigInt) -> Option<u64> {
+    pub(super) fn coordinate(&self) -> &Value { &self.source_rank }
+
+    pub(super) fn same_mapping(&self, other: &Self) -> bool {
+        (self.source, self.result, self.operation) == (other.source, other.result, other.operation)
+    }
+
+    pub(super) fn observe_rank(&self, rank: &BigInt) -> Option<Value> {
         let input = self.source.value_at(u64::try_from(rank).ok()?)?;
-        let value = super::machine_scalar::finite_float_operation(self.operation, self.result, &input)?;
-        let (_, rank) = FiniteOrder::observe(&value)?;
+        super::machine_scalar::finite_float_operation(self.operation, self.result, &input)
+    }
+
+    fn at(&self, rank: &BigInt) -> Option<u64> {
+        let (_, rank) = FiniteOrder::observe(&self.observe_rank(rank)?)?;
         u64::try_from(rank.exact_constant()?).ok()
     }
 
@@ -65,7 +74,7 @@ impl FloatProjection {
                          relation: Relation, representation: bool) -> Option<Condition> {
         let (image, other, relation) = match (left, right) {
             (Value::FloatProjection(a), Value::FloatProjection(b))
-                if (a.source, a.result, a.operation) == (b.source, b.result, b.operation) => {
+                if a.same_mapping(b) => {
                 if super::pure::integer_comparison(path, &a.source_rank, &b.source_rank, Relation::Eq)
                     .is_some_and(|condition| path.fact(&condition) == super::ConditionFact::AlwaysTrue)
                 {

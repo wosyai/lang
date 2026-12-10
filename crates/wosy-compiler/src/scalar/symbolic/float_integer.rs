@@ -10,6 +10,7 @@ use std::sync::Arc;
 enum Source {
     Ranked { order: FiniteOrder, rank: Arc<Value> },
     Rounded(super::RoundedIntegerFloat),
+    Projected(super::FloatProjection),
 }
 
 #[derive(Clone, Debug)]
@@ -19,6 +20,7 @@ impl FloatIntegerProjection {
     pub(super) fn new(path: &PathCondition, value: &Value, target: &IntegerType) -> Option<Self> {
         let source = match value {
             Value::RoundedIntegerFloat(image) => Source::Rounded(image.clone()),
+            Value::FloatProjection(image) => Source::Projected(image.clone()),
             _ => {
                 let (order, rank) = FiniteOrder::rank_expression(value)?;
                 if order == FiniteOrder::Char { return None; }
@@ -30,8 +32,18 @@ impl FloatIntegerProjection {
         (&bounds.low? >= target.low() && &bounds.high? <= target.high()).then_some(image)
     }
 
-    pub(super) fn ranked(&self) -> Option<(FiniteOrder, &Value)> {
-        match &self.source { Source::Ranked { order, rank } => Some((*order, rank)), _ => None }
+    pub(super) fn ranked_bounds(&self, path: &PathCondition) -> Option<(FiniteOrder, IntegerBounds)> {
+        match &self.source {
+            Source::Ranked { order, rank } => Some((*order, super::pure::integer_bounds(path, rank)?)),
+            Source::Projected(image) => {
+                let (low, high) = image.rank_bounds(path)?;
+                // Narrowing attains all ranks. Integral rounding only
+                // omits fractions between exact central integers; those
+                // fractions cannot add any new result after truncation.
+                Some((image.order(), IntegerBounds { low: Some(low.into()), high: Some(high.into()) }))
+            },
+            _ => None,
+        }
     }
 
     pub(super) fn rounded(&self) -> Option<&super::RoundedIntegerFloat> {
@@ -39,13 +51,18 @@ impl FloatIntegerProjection {
     }
 
     fn coordinate(&self) -> &Value {
-        match &self.source { Source::Ranked { rank, .. } => rank, Source::Rounded(image) => image.integer() }
+        match &self.source {
+            Source::Ranked { rank, .. } => rank,
+            Source::Rounded(image) => image.integer(),
+            Source::Projected(image) => image.coordinate(),
+        }
     }
 
     fn same_map(&self, other: &Self) -> bool {
         match (&self.source, &other.source) {
             (Source::Ranked { order: a, .. }, Source::Ranked { order: b, .. }) => a == b,
             (Source::Rounded(a), Source::Rounded(b)) => a.same_rounding(b),
+            (Source::Projected(a), Source::Projected(b)) => a.same_mapping(b),
             _ => false,
         }
     }
@@ -54,6 +71,7 @@ impl FloatIntegerProjection {
         let value = match &self.source {
             Source::Ranked { order, .. } => order.value_at(u64::try_from(input).ok()?)?,
             Source::Rounded(image) => image.at_lattice(input)?,
+            Source::Projected(image) => image.observe_rank(input)?,
         };
         integer(&value)
     }

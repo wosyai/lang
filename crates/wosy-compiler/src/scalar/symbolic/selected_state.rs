@@ -482,8 +482,7 @@ fn project_float_integer(path: &PathCondition, image: &super::FloatIntegerProjec
         let dense = integral.into_iter().map(|p| IntegerInterval { low: p.low, high: p.high }).collect();
         return Some((dense, bands));
     }
-    let (order, rank) = image.ranked()?;
-    let bounds = super::pure::integer_bounds(path, rank)?;
+    let (order, bounds) = image.ranked_bounds(path)?;
     let low = bounds.low?;
     let high = bounds.high?;
     let precision = match order { FiniteOrder::F32 => 24_u8, FiniteOrder::F64 => 53_u8,
