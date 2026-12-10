@@ -912,6 +912,41 @@ struct Probe<'a> {
     needs_exclusive: bool,
 }
 
+/// Resolve an acyclic chain of locally issued checked references into
+/// the exact typed place it designates. A different activation, opaque
+/// call result or non-singleton parent remains unresolved here.
+fn resolved_loan_place(
+    facts: &LocalOriginFacts,
+    solver: &mut Origins<'_>,
+    mut loan: Loan,
+) -> Option<PreparedPlace> {
+    let mut visited = BTreeSet::new();
+    let mut suffixes = Vec::new();
+    while visited.insert(loan) {
+        let site = facts.sites.get(loan.0)?;
+        match &site.place.root {
+            PlaceRoot::Storage(_) => {
+                let mut place = site.place.clone();
+                for (steps, ty) in suffixes.into_iter().rev() {
+                    place.steps.extend(steps);
+                    place.ty = ty;
+                }
+                return Some(place);
+            }
+            PlaceRoot::CheckedReference { value: SemanticNode::Expression(occurrence), .. }
+                if !solver.can_reissue(site.creation) => {
+                let origin = *facts.keys.get(&OriginKey::Value { occurrence: *occurrence, output: 0 })?;
+                let parents = reaching_loans(solver, site.creation, origin);
+                let [parent] = parents.as_slice() else { return None; };
+                suffixes.push((site.place.steps.clone(), site.place.ty.clone()));
+                loan = *parent;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn refine_conflicts(
     facts: &LocalOriginFacts,
     solver: &mut Origins<'_>,
@@ -932,8 +967,9 @@ fn refine_conflicts(
         _ => None,
     };
     let operand_candidates = checked.map(|operand| solver.candidate_loans(probe.point, operand).collect::<Vec<_>>());
+    let mut resolved = BTreeMap::new();
     candidates.into_iter().filter_map(|(loan, mut origins)| {
-        let overlap = facts.sites.get(loan.0).map_or(PlaceRelation::Unknown, |site| {
+        let mut overlap = facts.sites.get(loan.0).map_or(PlaceRelation::Unknown, |site| {
             // A producer occurrence in a loop may denote a previous
             // iteration's frozen index. A fact at the current access
             // cannot substitute for that older value.
@@ -957,6 +993,27 @@ fn refine_conflicts(
             let accompanying = operand_candidates.as_deref().unwrap_or_default().iter().copied().filter(|&candidate|
                 origins.iter().any(|&source| solver.reaches_together(probe.point, (source, loan), (operand, candidate)))
             ).collect::<Vec<_>>();
+            if overlap == PlaceRelation::Unknown && !accompanying.is_empty() {
+                let mut resolve = |candidate| resolved.entry(candidate)
+                    .or_insert_with(|| resolved_loan_place(facts, solver, candidate)).clone();
+                if let Some(active) = resolve(loan) {
+                    let relations = accompanying.iter().map(|&candidate| {
+                        let Some(mut place) = resolve(candidate) else { return PlaceRelation::Unknown; };
+                        place.steps.extend(probe.place.steps.iter().cloned());
+                        place.ty = probe.place.ty.clone();
+                        // The original indices were frozen at distinct
+                        // events. Structural constants are still usable;
+                        // no point-local symbolic value is substituted.
+                        ownership_prepare::relate_direct_places(&place, &active, |_, _| IndexRelation::Unknown)
+                    }).collect::<Vec<_>>();
+                    if relations.iter().all(|&row| row == relations[0]) {
+                        overlap = relations[0];
+                    }
+                    if overlap == PlaceRelation::Disjoint {
+                        return None;
+                    }
+                }
+            }
             let grants_requested_access = matches!(&probe.place.root,
                 PlaceRoot::CheckedReference { ty: SemanticType::CheckedReference { mutability, .. }, .. }
                     if !probe.needs_exclusive || *mutability == ScalarReferenceMutability::Mutable
