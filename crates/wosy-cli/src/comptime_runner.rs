@@ -123,6 +123,24 @@ pub fn observe_watch_report(
     })
 }
 
+/// The observed watch set is refreshed before accepting a warm result
+/// as well as before running a miss. This compares content and policy,
+/// not timestamps or whether the runner happened to execute.
+pub fn verify_watch_round(
+    selection: &wosy_project::compilation_selection::Selection,
+    reports: &[wosy_protocol::comptime_key::WatchReport],
+) -> io::Result<()> {
+    let mut selected = std::collections::BTreeSet::new();
+    for prior in reports {
+        if !selected.insert(&prior.declaration) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate watch report for one comptime declaration"));
+        }
+        let current = observe_watch_report(selection, &prior.declaration)?;
+        if current != *prior { return Err(inputs_changed()); }
+    }
+    Ok(())
+}
+
 /// Stock invocation uses only commands and watched paths admitted by the
 /// consuming selection. The compiler adapter supplies the graph identities
 /// for the typed evaluator IR and these freshly observed client inputs.
