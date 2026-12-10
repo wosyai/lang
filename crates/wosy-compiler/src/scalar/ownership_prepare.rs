@@ -607,14 +607,7 @@ pub(super) struct ClosureConstruction {
     pub(super) cells: Vec<SemanticCaptureFact>,
 }
 
-pub(super) fn closure_constructions(
-    session: &mut SemanticQuerySession<'_>,
-    parent: &SemanticExecutionAddress,
-) -> Result<Vec<ClosureConstruction>, MissingPlaceFact> {
-    closure_constructions_where(session, parent, |_| true)
-}
-
-fn closure_constructions_where(
+pub(super) fn closure_constructions_where(
     session: &mut SemanticQuerySession<'_>, parent: &SemanticExecutionAddress,
     reachable: impl Fn(SemanticFlowPoint) -> bool,
 ) -> Result<Vec<ClosureConstruction>, MissingPlaceFact> {
@@ -836,7 +829,7 @@ fn prepare_call(
 /// occurrence numbering without being part of runtime execution. Keep
 /// the original prepared edge identities and ordering; do not infer
 /// that an authored Boolean or match alternative is infeasible here.
-fn restrict_to_runtime_entry(
+pub(super) fn restrict_to_runtime_entry(
     mut flow: SemanticFlow,
 ) -> (SemanticFlow, std::collections::HashSet<SemanticFlowPoint>) {
     use std::collections::{HashMap, HashSet};

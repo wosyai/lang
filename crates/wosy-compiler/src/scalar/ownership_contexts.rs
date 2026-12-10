@@ -173,12 +173,17 @@ pub(super) fn selected_contexts(
         };
         scan.extend(dispatch.iter().map(|row| row.callee.clone()));
         startup.extend(dispatch.iter().cloned());
-        let points = flow.edges.iter().flat_map(|edge| [edge.from, edge.to]).filter_map(|point| match point {
-            SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) => Some(ordinal),
+        // A detached compile-time recipe may share this body's ordinals.
+        // It does not instantiate runtime callees, including its closures.
+        // This is the same structural reachability used by the body pass,
+        // before any symbolic guard is allowed to rule out an alternative.
+        let (_, runtime) = ownership_prepare::restrict_to_runtime_entry(flow);
+        let points = runtime.iter().filter_map(|point| match point {
+            SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) => Some(*ordinal),
             _ => None,
         }).collect::<BTreeSet<_>>();
-        let lexical = ownership_prepare::closure_constructions(&mut session, &scope)?.into_iter()
-            .map(|row| row.invocation_root).collect::<Vec<_>>();
+        let lexical = ownership_prepare::closure_constructions_where(&mut session, &scope,
+            |point| runtime.contains(&point))?.into_iter().map(|row| row.invocation_root).collect::<Vec<_>>();
         scan.extend(lexical.iter().cloned());
         let mut calls = Vec::new();
         for ordinal in points {
