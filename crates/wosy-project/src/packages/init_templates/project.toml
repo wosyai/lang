@@ -51,6 +51,14 @@ run_runner = "wasmtime"
 
 [targets.app.profiles.dev]
 main_artifact = "main"
+comptime_builder = "llvm_wasm"
+comptime_runner = "wasmtime"
+build_permissions = []
+build_mounts = []
 
 [targets.app.profiles.wasm]
 main_artifact = "main"
+comptime_builder = "llvm_wasm"
+comptime_runner = "wasmtime"
+build_permissions = []
+build_mounts = []

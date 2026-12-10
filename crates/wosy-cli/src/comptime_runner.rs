@@ -252,11 +252,16 @@ pub fn evaluate(
     };
     fs::write(&manifest_path, serde_json::to_vec(&manifest).map_err(io::Error::other)?)?;
     let built = command(selected.root, &selected.builder.command, &selected.builder.args)?
-        .arg(&ir).arg(&temporary.0).arg(&manifest_path).status()?;
+        .arg(&ir).arg(&temporary.0).arg(&manifest_path)
+        .env("WOSY_EVALUATOR_EXECUTABLE", &module).status()?;
     if !built.success() { return Err(io::Error::other(format!("comptime builder exited {built}"))); }
     let module_hash = digest(fs::File::open(&module)?)?;
     let mut runner = command(selected.root, &selected.runner.command, &selected.runner.args)?
-        .arg(&manifest_path).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+        .arg(&manifest_path)
+        .env("WOSY_EVALUATOR_EXECUTABLE", &module)
+        .env("WOSY_EVALUATOR_EXTRA_CAPABILITIES",
+            if selected.permissions.is_empty() && selected.mounts.is_empty() { "0" } else { "1" })
+        .stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
     let out = runner.stdout.take().ok_or_else(|| io::Error::other("runner did not expose stdout"))?;
     let bytes = match read_bounded(out, selected.max_result_bytes) {
         Ok(bytes) => bytes,

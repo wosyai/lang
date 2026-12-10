@@ -2,6 +2,10 @@
 set -eu
 clang --target=wasm32-wasi -c -x ir "$1" -o "$2/main.o"
 clang --target=wasm32-wasi -c -x ir scripts/start.ll -o "$2/start.o"
+if [ "$#" -eq 3 ]; then
+    exec wasm-ld --no-entry --allow-undefined --export=_start \
+        "$2/main.o" "$2/start.o" -o "${WOSY_EVALUATOR_EXECUTABLE:?missing evaluator executable}"
+fi
 clang --target=wasm32-wasi -c -x ir "$4" -o "$2/runtime.o"
 exec wasm-ld --no-entry --allow-undefined --export=_start \
     "$2/main.o" "$2/start.o" "$2/runtime.o" -o "$2/main"

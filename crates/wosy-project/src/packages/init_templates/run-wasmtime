@@ -1,4 +1,11 @@
 #!/bin/sh
 set -eu
+if [ "$#" -eq 1 ]; then
+    if [ "${WOSY_EVALUATOR_EXTRA_CAPABILITIES:?missing evaluator capability declaration}" != 0 ]; then
+        printf '%s\n' 'The stock comptime runner does not grant build mounts or host capabilities; select a runner that implements the requested capabilities.' >&2
+        exit 1
+    fi
+    exec wasmtime run "${WOSY_EVALUATOR_EXECUTABLE:?missing evaluator executable}"
+fi
 shift 2 # artifact manifest and --
 exec wasmtime run "${WOSY_ARTIFACT_EXECUTABLE:?missing artifact executable}" "$@"
