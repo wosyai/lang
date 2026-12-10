@@ -6590,6 +6590,15 @@ fn emit_project_assignment<'ctx, 'module>(
         release_discarded_assignment_output(context, state, &assignment.values[value.source_expression],
             value.source_output, &value.ty, value.value)?;
     }
+    let installation = match state.body_call_nodes {
+        Some(nodes) => nodes.semantic_assignment_install(assignment),
+        None => state.initializer_nodes.and_then(|nodes| nodes.semantic_assignment_install(assignment)),
+    };
+    if let Some((install, site)) = installation.and_then(|install|
+        state.projected_callers.installed_at(install).map(|site| (install, site))) {
+        let caller = state.projected_callers.call_mut(site).ok_or("missing anchored projected assignment")?;
+        caller.finish_binding(context, state.builder, install, assignment.targets.len())?;
+    }
     if saved.len() < 2 {
         return Ok(saved.pop().map_or(EmitValue::Unit, |(_, value)| value));
     }
@@ -7522,20 +7531,8 @@ fn emit_project_block_item<'ctx, 'module>(
             }
             emit_project_expression(context, state, expression, module, modules)
         }
-        ScalarBlockItem::Assignment(assignment) => {
-            let result = emit_project_assignment(context, state, assignment, module, modules, 0)?;
-            let installation = match state.body_call_nodes {
-                Some(nodes) => nodes.semantic_assignment_install(assignment),
-                None => state.initializer_nodes.and_then(|nodes| nodes.semantic_assignment_install(assignment)),
-            };
-            if let Some((install, site)) = installation.and_then(|install|
-                state.projected_callers.installed_at(install).map(|site| (install, site))) {
-
-                let caller = state.projected_callers.call_mut(site).ok_or("missing anchored projected assignment")?;
-                caller.finish_binding(context, state.builder, install, assignment.targets.len())?;
-            }
-            Ok(result)
-        }
+        ScalarBlockItem::Assignment(assignment) =>
+            emit_project_assignment(context, state, assignment, module, modules, 0),
     }
 }
 
