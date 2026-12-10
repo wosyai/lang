@@ -377,6 +377,16 @@ impl GraphStore {
         }).await
     }
 
+    /// Release only this worker's attempt. An error must not strand an
+    /// otherwise useful job until lease timeout or cancel another worker.
+    pub(crate) async fn abandon_job(&self, id: JobId, claim: JobClaim) -> Result<bool, Error> {
+        self.change_job(id, |job, _| {
+            if job.status != JobStatus::Running(claim) { return Ok(false); }
+            job.status = if job.consumers == 0 { JobStatus::Cancelled } else { JobStatus::Queued };
+            Ok(true)
+        }).await
+    }
+
     /// A completed job must name an existing graph node and the current
     /// attempt. A late worker cannot replace another attempt's answer.
     pub async fn finish_job(

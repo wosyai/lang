@@ -3,7 +3,7 @@
 //! compiler verdicts, current operands, or resolved project inputs.
 use crate::{
     comptime::{accept_results, ExpectedInvocation},
-    graph::{Error, GraphStore, JobStatus, LeaseGrant, Retainer, RootKind, SnapshotId},
+    graph::{Error, GraphStore, JobClaim, JobStatus, LeaseGrant, Retainer, RootKind, SnapshotId},
     projection::{admit_projection, restore_projection, ReadyProjection, RestoredProjection, BuildRecord, CheckRecord, Producer},
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedInputs},
 };
@@ -24,6 +24,11 @@ pub struct ProjectionResult {
     pub artifacts: Vec<Artifact>,
 }
 
+pub struct DeriveAttempt {
+    pub retention: LeaseGrant,
+    pub claim: JobClaim,
+}
+
 pub trait CompilerProducers {
     fn resolve(&mut self, request: &PreparationRequest) -> Result<ResolvedInputs, Error>;
 
@@ -36,7 +41,7 @@ pub trait CompilerProducers {
     fn derive(
         &mut self,
         store: &GraphStore,
-        grant: LeaseGrant,
+        attempt: DeriveAttempt,
         prepared: PreparedRevision,
         ready: &ReadyProjection,
     ) -> impl std::future::Future<Output = Result<ProjectionResult, Error>>;
@@ -188,7 +193,30 @@ impl<P: CompilerProducers> Session<P> {
                                 variant: artifact.variant, key: artifact.key, codegen: artifact.codegen,
                                 partition: artifact.partition, build_ir: None,
                             }).collect() },
-                    None => self.producers.derive(&self.store, scope.result, pending.prepared, &ready).await?,
+                    None => {
+                        let job = ready.job.ok_or(Error::Invalid("derived projection lacks a scheduled job"))?;
+                        let claim = JobClaim {
+                            worker_event: scope.result.lease.0,
+                            expires_unix_millis: scope.result.expires_unix_millis,
+                        };
+                        if !self.store.claim_job(job, claim, scope.now_unix_millis).await? {
+                            return Ok(Response::Busy);
+                        }
+                        let attempt = DeriveAttempt { retention: scope.result, claim };
+                        let result = self.producers.derive(&self.store, attempt, pending.prepared, &ready).await;
+                        match result {
+                            Ok(value) => {
+                                if self.store.abandon_job(job, claim).await? {
+                                    return Err(Error::Invalid("producer returned without completing its own projection job"));
+                                }
+                                value
+                            }
+                            Err(error) => {
+                                self.store.abandon_job(job, claim).await?;
+                                return Err(error);
+                            }
+                        }
+                    }
                 };
                 let Some((_, authorized)) = self.store.read_authorized(
                     result.root.wire(), self.principal, scope.now_unix_millis,
