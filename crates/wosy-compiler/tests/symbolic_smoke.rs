@@ -6129,8 +6129,24 @@ fn raw_byte_offsets_keep_the_actual_periodic_typed_array_lane() {
     let mut execution = PreparedExecution::new(&prepared);
     let SemanticLookup::Found(run) = execution.partition_symbolic_callable(body.template_id().unwrap())
         else { panic!("symbolic body"); };
-    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| row.point).collect::<Vec<_>>());
-    assert_eq!(run.returns.len(), 2);
+    let points = run.pending.iter().map(|row| {
+        let location = match row.point {
+            wosy_compiler::SemanticFlowPoint::Execute(SemanticNode::Expression(ordinal)) =>
+                format!("{:?}", execution.location(&row.root, ordinal)),
+            _ => String::new(),
+        };
+        (row.point, location)
+    }).collect::<Vec<_>>();
+    assert!(run.pending.is_empty(), "{points:?}");
+    let did_store_array = |row: &wosy_compiler::symbolic::ClosedReturn| {
+        row.trace.steps().iter().any(|event| matches!(event, TraceStep::Call { target, .. }
+            if target.template.function.name == "store_array"))
+    };
+    // Machine wrapping can add exact numeric subpartitions without
+    // changing the authored branch. Require both original outcomes by
+    // their real execution trace rather than an accidental row count.
+    assert!(run.returns.iter().any(did_store_array));
+    assert!(run.returns.iter().any(|row| !did_store_array(row)));
     assert!(run.returns.iter().all(|row|
         matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
