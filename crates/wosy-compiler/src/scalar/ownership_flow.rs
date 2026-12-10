@@ -1300,6 +1300,30 @@ i32(i32)(i32) inspect = fn(amount) {
     }
 
     #[test]
+    fn conditional_descriptor_uses_only_the_reaching_body_providers() {
+        let (prepared, root) = prepare(r#"
+u8(bool) inspect = fn(choose) {
+    u8 first = 4;
+    u8 second = 5;
+    u8() left = fn { first };
+    u8() right = fn { second };
+    u8() unrelated = fn { 7 };
+    u8() selected = if (choose) { left } else { right };
+    selected()
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared callable join");
+        let observations = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        let selection = observations.descriptors.iter().find(|row|
+            matches!(row.demand, super::super::ownership_closures::DescriptorDemand::Invocation { .. })
+        ).expect("selected descriptor");
+        assert_eq!(selection.constructions.len(), 2);
+        assert!(!selection.includes_unresolved);
+        assert!(selection.constructions.iter().all(|&id| !facts.closures[id].construction.cells.is_empty()));
+    }
+
+    #[test]
     fn a_selected_closure_observes_the_current_captured_reference_cell() {
         let (prepared, root) = prepare(r#"
 u8() inspect = fn {
