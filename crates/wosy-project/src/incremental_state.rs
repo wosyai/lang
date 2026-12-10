@@ -523,11 +523,11 @@ impl ClientState {
             params![worktree, &revision.lineage, revision.event, &root, &revision.roots.input], |row| row.get(0),
         )?;
         if !candidate { return Ok(false); }
-        let expected: usize = tx.query_row(
+        let expected: i64 = tx.query_row(
             "SELECT count(*) FROM incremental_build_member_v1 WHERE worktree=?1",
             params![worktree], |row| row.get(0),
         )?;
-        if expected != selected.len() { return Ok(false); }
+        if usize::try_from(expected).ok() != Some(selected.len()) { return Ok(false); }
         let mut variants = std::collections::BTreeSet::new();
         for item in selected {
             if !variants.insert(item.variant) { return Ok(false); }

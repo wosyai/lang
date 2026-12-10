@@ -7,8 +7,8 @@ use crate::{
     incremental_project::Completed,
 };
 use std::{
-    collections::BTreeMap, ffi::OsStr, fs::{self, File, OpenOptions}, io::{self, Read}, path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    collections::BTreeMap, ffi::OsStr, fs::{self, File, OpenOptions}, future::Future, io::{self, Read}, path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering}, time::Duration,
 };
 use wosy_project::incremental_state::ClientState;
 use wosy_protocol::{Artifact, Identity, Outcome};
@@ -34,22 +34,32 @@ pub struct BuildOutput<'a> {
     pub variants: BTreeMap<Identity, &'a OsStr>,
     pub transfer_chunk: u32,
     pub maximum_ir_bytes: u64,
+    /// Chosen below the host lease and idle deadlines. External builders
+    /// can take arbitrarily longer than a lease without losing their root.
+    pub renew_every: Duration,
     pub retention: Option<BranchRetention<'a>>,
 }
 
 /// Preserve physical per-variant reuse while publishing Run selection only
 /// for a complete Build target. A failed last builder cannot leave the
 /// successfully assembled main artifact appearing runnable on its own.
-pub async fn materialize(
+pub async fn materialize<F, Fut>(
     daemon: &mut DaemonClient,
     selected: BuildOutput<'_>,
     completed: &Completed,
-    mut build: impl FnMut(&Artifact, &Path, &Path) -> io::Result<()>,
-) -> io::Result<Vec<Materialized>> {
+    mut build: F,
+) -> io::Result<Vec<Materialized>>
+where
+    F: FnMut(Identity, PathBuf, PathBuf) -> Fut,
+    Fut: Future<Output = io::Result<()>>,
+{
     if completed.preparation_rejected || completed.result.outcome != Outcome::Accepted
         || completed.result.witness.is_some()
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot materialize a rejected Build"));
+    }
+    if selected.renew_every.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "artifact lease renewal interval must be positive"));
     }
     let variants = &completed.result.artifacts;
     let expected: std::collections::BTreeSet<_> = variants.iter().map(|artifact| artifact.variant).collect();
@@ -67,7 +77,7 @@ pub async fn materialize(
     for artifact in variants {
         let name = selected.variants[&artifact.variant];
         artifacts.push(materialize_variant(daemon, &selected, completed, artifact, name, &state,
-            |ir, output| build(artifact, ir, output)).await?);
+            |ir, output| build(artifact.variant, ir, output)).await?);
     }
     artifact_selection::remember(&mut state, selected.worktree, &completed.revision,
         completed.result.snapshot, variants.iter().zip(&artifacts).map(|(requested, built)| (requested, built.digest)))?;
@@ -75,11 +85,13 @@ pub async fn materialize(
     Ok(artifacts)
 }
 
-async fn materialize_variant(
+async fn materialize_variant<Fut>(
     daemon: &mut DaemonClient, selected: &BuildOutput<'_>, completed: &Completed,
     artifact: &Artifact, executable_name: &OsStr, state: &ClientState,
-    build: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> io::Result<Materialized> {
+    build: impl FnOnce(PathBuf, PathBuf) -> Fut,
+) -> io::Result<Materialized>
+where Fut: Future<Output = io::Result<()>>,
+{
     let existing = state.artifact_selection(selected.worktree, artifact.variant.0)
         .map_err(io::Error::other)?.map(LocalArtifact::from);
     let store = selected.project.join(".wosy/artifacts/content");
@@ -90,6 +102,7 @@ async fn materialize_variant(
             return Ok(Materialized { variant: artifact.variant, executable, digest: binary, rebuilt: false });
         }
     }
+    renew_build_lease(daemon, completed).await?;
     fs::create_dir_all(&store)?;
     let staging = Staging::create(&store)?;
     let ir_path = staging.0.join("partition.ll");
@@ -100,7 +113,13 @@ async fn materialize_variant(
         selected.transfer_chunk, selected.maximum_ir_bytes, ir).await?;
     let output = staging.0.join("output");
     fs::create_dir(&output)?;
-    build(&ir_path, &output)?;
+    let mut builder = std::pin::pin!(build(ir_path, output.clone()));
+    loop {
+        match tokio::time::timeout(selected.renew_every, builder.as_mut()).await {
+            Ok(result) => { result?; break; }
+            Err(_) => renew_build_lease(daemon, completed).await?,
+        }
+    }
     let binary = output.join(executable_name);
     let digest = digest_file(&binary)?;
     File::open(&binary)?.sync_all()?;
@@ -119,6 +138,18 @@ async fn materialize_variant(
     File::open(destination)?.sync_all()?;
     File::open(&store)?.sync_all()?;
     Ok(Materialized { variant: artifact.variant, executable, digest, rebuilt: true })
+}
+
+/// Use the published Build root's actual renewable lease, not whichever
+/// Check or Parse may since have selected the workspace's latest source.
+async fn renew_build_lease(daemon: &mut DaemonClient, completed: &Completed) -> io::Result<()> {
+    use wosy_protocol::{Request, Response};
+    match daemon.request(Request::Renew { root: completed.result.snapshot, lease: completed.result.lease.id }).await? {
+        Response::Retained => Ok(()),
+        Response::MissingBase => Err(io::Error::new(io::ErrorKind::NotFound, "the selected Build root's lease expired")),
+        Response::Failed { message } => Err(io::Error::other(message)),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "no Build lease extension was acknowledged")),
+    }
 }
 
 /// Call only after the verified binary has been selected on this source
