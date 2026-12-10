@@ -124,9 +124,11 @@ pub trait ProofEngine {
     /// Authorize transport of the selected goal on this exact state.
     /// Surface equality alone is not substitutivity, e.g. a context can
     /// observe the representation of two numerically equal values.
+    /// Retain dependencies consulted in that check, even when its tentative
+    /// paths and memory observations are discarded before continuing.
     fn validate_rewrite_transport(
         &mut self, state: &Self::State, current: &Self::Goal, rewritten: &Self::Goal,
-    ) -> Result<(), Self::Failure>;
+    ) -> Result<BTreeSet<Self::SummaryDependency>, Self::Failure>;
 
     /// Return the remaining obligations (domain and predicate) for this
     /// witness. The kernel proves each as a separate obligation.
@@ -233,7 +235,8 @@ fn run<E: ProofEngine>(
                     };
                     let rewritten = engine.rewrite(&current, equality, occurrence).map_err(failure)?;
                     for state in states {
-                        engine.validate_rewrite_transport(&state, &current, &rewritten).map_err(failure)?;
+                        dependencies.extend(engine.validate_rewrite_transport(&state, &current, &rewritten)
+                            .map_err(failure)?);
                         next.push(Branch { state, goal: GoalState::Open(rewritten.clone()) });
                     }
                 }
@@ -370,8 +373,9 @@ mod tests {
 
         fn validate_rewrite_transport(
             &mut self, state: &Self::State, _: &Self::Goal, _: &Self::Goal,
-        ) -> Result<(), Self::Failure> {
-            (!state.contains("distinguished")).then_some(()).ok_or("non-substitutive equality")
+        ) -> Result<BTreeSet<Self::SummaryDependency>, Self::Failure> {
+            if state.contains("distinguished") { return Err("non-substitutive equality"); }
+            Ok(state.contains("rewrite-with-dependency").then_some("transport-proof").into_iter().collect())
         }
 
         fn witness_obligations(
@@ -410,6 +414,15 @@ mod tests {
         let steps = [ProofStep { span: STEP, rule: ProofRule::Rewrite { equality: "equal", occurrence: ("old", "new") } }];
         assert_eq!(verify_returning_states(&mut Facts, [(state, "old")], GOAL, &steps),
             Err(ProofFailure { span: STEP, reason: ProofFailureKind::Goal("non-substitutive equality") }));
+    }
+
+    #[test]
+    fn rewrite_retains_the_transport_dependency_without_retaining_probe_state() {
+        let state = BTreeSet::from(["equal", "new", "rewrite-with-dependency"]);
+        let steps = [ProofStep { span: STEP, rule: ProofRule::Rewrite { equality: "equal", occurrence: ("old", "new") } }];
+        let proof = verify_returning_states(&mut Facts, [(state, "old")], GOAL, &steps)
+            .unwrap().unwrap();
+        assert_eq!(proof.dependencies(), &BTreeSet::from(["transport-proof"]));
     }
 
     #[test]

@@ -129,7 +129,7 @@ mod tests {
         fn rewrite(&mut self, _: &usize, _: &usize, _: &usize) -> Result<usize, Self::Failure> {
             Err("not part of this test")
         }
-        fn validate_rewrite_transport(&mut self, _: &usize, _: &usize, _: &usize) -> Result<(), Self::Failure> {
+        fn validate_rewrite_transport(&mut self, _: &usize, _: &usize, _: &usize) -> Result<std::collections::BTreeSet<usize>, Self::Failure> {
             Err("not part of this test")
         }
         fn witness_obligations(&mut self, _: &usize, _: &usize, _: &usize) -> Result<(usize, usize), Self::Failure> {
