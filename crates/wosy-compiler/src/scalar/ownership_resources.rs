@@ -2823,6 +2823,31 @@ mod tests {
     }
 
     #[test]
+    fn a_conditional_authored_free_leaves_only_the_other_branch_owned_at_scope_exit() {
+        let owner = Holder(0);
+        let flow = ResourceFlow {
+            points: 6, entry: Point(0), entry_state: State::Unmaterialized,
+            policy: ReleasePolicy::Individual, normal_exits: vec![Point(5)],
+            edges: vec![
+                edge(0, 1, vec![Effect::AcquireTransferred(owner)]),
+                edge(1, 2, vec![Effect::ReleaseTransportedReceipt(owner)]),
+                edge(1, 3, vec![]),
+                edge(2, 4, vec![]),
+                edge(3, 4, vec![]),
+                edge(4, 5, vec![Effect::EndScope(owner)]),
+            ],
+        };
+        let rows = validate(&flow);
+        let written = ScopedRelease { edge: 1, action: 0, holder: owner };
+        let lexical = ScopedRelease { edge: 5, action: 0, holder: owner };
+        assert!(rows.edge_issues.is_empty() && rows.exit_issues.is_empty());
+        assert_eq!(rows.release, BTreeSet::from([written, lexical]));
+        assert_eq!(rows.conditional_release, BTreeSet::from([lexical]));
+        assert_eq!(rows.release_predecessors[&lexical], BTreeSet::from([4]));
+        assert_eq!(rows.at[&Point(5)], BTreeSet::from([State::Discharged]));
+    }
+
+    #[test]
     fn normal_region_discharge_preserves_borrowed_ownership_across_scope() {
         let flow = ResourceFlow {
             points: 4,
