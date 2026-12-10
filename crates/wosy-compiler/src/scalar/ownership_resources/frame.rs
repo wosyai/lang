@@ -105,7 +105,7 @@ pub(in crate::scalar) fn permits(facts: &LocalOriginFacts, observed: &BodyObserv
     }).get(index).copied().unwrap_or(false)
 }
 
-fn observed_ancestors(
+pub(super) fn observed_ancestors(
     grants: &BTreeMap<Loan, Vec<Loan>>,
     ports: impl IntoIterator<Item = Loan>,
 ) -> std::collections::HashSet<Loan> {

@@ -686,6 +686,7 @@ pub(super) enum ScalarPlacement {
 pub(super) fn scalar_placements(
     facts: &LocalOriginFacts,
     solver: &mut Origins<'_>,
+    reborrow_grants: &BTreeMap<Loan, Vec<Loan>>,
 ) -> Vec<ScalarPlacement> {
     let mut placements = facts.bindings.iter().map(|binding| {
         if (matches!(binding.ty, super::SemanticType::Primitive(_)) || super::ownership_prepare::fixed_scalar_array(&binding.ty))
@@ -751,16 +752,32 @@ pub(super) fn scalar_placements(
         (placements[index] == ScalarPlacement::ValueOnly).then_some((site.loan, index))
     }).collect::<HashMap<_, _>>();
     if !physical.is_empty() {
+        // Direct uses may refer to the issued loan, or an access through
+        // a reborrow may observe that same backing. First limit candidates
+        // to this body's actual backed families without re-walking each.
+        let family = (!reborrow_grants.is_empty()).then(||
+            ReborrowIndex::new(reborrow_grants).family(physical.keys().copied()));
+        let mut observed = HashSet::new();
         let mut candidates = Vec::new();
         for &(point, origin) in &facts.graph.uses {
-            candidates.extend(solver.candidate_loans(point, origin).filter_map(|loan|
-                physical.get(&loan).copied().filter(|&index| placements[index] == ScalarPlacement::ValueOnly)
-                    .map(|index| (loan, index))));
-            for (loan, index) in candidates.drain(..) {
+            candidates.extend(solver.candidate_loans(point, origin).filter(|loan| {
+                !observed.contains(loan)
+                    && family.as_ref().map_or_else(|| physical.contains_key(loan), |family| family.contains(loan))
+            }));
+            for loan in candidates.drain(..) {
                 use super::ownership_origins::{Candidate, OriginVerdict};
                 if solver.resolve_live(Candidate { point, origin, loan }) == OriginVerdict::ReachesPoint {
-                    placements[index] = ScalarPlacement::NeedsStorageProof;
+                    observed.insert(loan);
                 }
+            }
+        }
+        let observed = match family {
+            Some(_) => frame::observed_ancestors(reborrow_grants, observed),
+            None => observed,
+        };
+        for loan in observed {
+            if let Some(&index) = physical.get(&loan) {
+                placements[index] = ScalarPlacement::NeedsStorageProof;
             }
         }
     }
