@@ -1945,3 +1945,5 @@ mod tests {
 }
 
 pub mod incremental_state;
+
+pub mod comptime_config;

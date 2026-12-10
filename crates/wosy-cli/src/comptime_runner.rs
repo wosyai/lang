@@ -10,26 +10,15 @@ use std::{
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
-use wosy_project::{BuilderConfig, RunnerConfig};
+use wosy_project::{comptime_config::ComptimeMount, BuilderConfig, RunnerConfig};
 use wosy_protocol::{ComptimeFragment, ComptimeResult, Identity};
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Access { Read, ReadWrite }
-
-#[derive(Serialize)]
-pub struct Mount {
-    pub host_path: PathBuf,
-    pub guest_path: String,
-    pub access: Access,
-}
 
 pub struct SelectedEnvironment<'a> {
     pub root: &'a Path,
     pub builder: &'a BuilderConfig,
     pub runner: &'a RunnerConfig,
     pub permissions: &'a [String],
-    pub mounts: &'a [Mount],
+    pub mounts: &'a [ComptimeMount],
     pub parameters: &'a BTreeMap<String, serde_json::Value>,
     /// Derived from selected IR, compiler config, actual watched files and
     /// granted capabilities, independently of the daemon's expectation.
@@ -42,7 +31,7 @@ struct Manifest<'a> {
     module: &'a Path,
     parameters: &'a BTreeMap<String, serde_json::Value>,
     permissions: &'a [String],
-    mounts: &'a [Mount],
+    mounts: &'a [ComptimeMount],
     specialization: Identity,
 }
 
