@@ -254,13 +254,21 @@ fn selected_inventory<'p, 'a>(
     prepared: &'p PreparedScalarProject, producer: (usize, usize),
     callers: impl IntoIterator<Item = &'a (usize, usize)>,
 ) -> Result<(Context, Vec<Context>, ProjectedTransportInventory<'p>), String> {
-    let context = |(module, item)| {
-        let template = prepared.bind_emission_template(module, item, None).ok_or("missing prepared callable")?;
-        Context::validated(&super::SemanticExecutionAddress::Callable(template), None)
-            .map_err(|why| format!("{why:?}"))
-    };
-    let producer = context(producer)?;
-    let callers = callers.into_iter().copied().map(context).collect::<Result<Vec<_>, _>>()?;
+    let callers = callers.into_iter().copied().map(|body| fixture_context(prepared, body))
+        .collect::<Result<Vec<_>, _>>()?;
+    selected_context_inventory(prepared, producer, callers)
+}
+
+fn fixture_context(prepared: &PreparedScalarProject, (module, item): (usize, usize)) -> Result<Context, String> {
+    let template = prepared.bind_emission_template(module, item, None).ok_or("missing prepared callable")?;
+    Context::validated(&super::SemanticExecutionAddress::Callable(template), None)
+        .map_err(|why| format!("{why:?}"))
+}
+
+fn selected_context_inventory<'p>(
+    prepared: &'p PreparedScalarProject, producer: (usize, usize), callers: Vec<Context>,
+) -> Result<(Context, Vec<Context>, ProjectedTransportInventory<'p>), String> {
+    let producer = fixture_context(prepared, producer)?;
     let roots = ownership_analysis::derive_from_roots(prepared, callers.iter().cloned(),
         |_, _| super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
     let inventory = roots.analysis.projected_transport_inventory();
@@ -283,6 +291,17 @@ impl<'p> ProjectedRepeatedCallFixture<'p> {
     ) -> Result<Self, String> {
         let (producer, callers, inventory) = selected_inventory(prepared, producer, &[caller])?;
         let [caller] = <[_; 1]>::try_from(callers).map_err(|_| "missing prepared caller roots")?;
+        Ok(Self { prepared, producer, caller, inventory })
+    }
+
+    pub(crate) fn startup(
+        prepared: &'p PreparedScalarProject, producer: (usize, usize), module: usize,
+    ) -> Result<Self, String> {
+        let source = &prepared.project().modules.get(module).ok_or("no prepared initializer module")?.source;
+        let caller = Context::validated(&super::SemanticExecutionAddress::ModuleInitialization(source.into()), None)
+            .map_err(|why| format!("{why:?}"))?;
+        let (producer, callers, inventory) = selected_context_inventory(prepared, producer, vec![caller])?;
+        let [caller] = <[_; 1]>::try_from(callers).map_err(|_| "missing prepared startup root")?;
         Ok(Self { prepared, producer, caller, inventory })
     }
 

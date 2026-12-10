@@ -191,6 +191,43 @@ u8 result = make();
 }
 
 #[test]
+fn prepared_projected_repeated_startup_discards_stay_at_each_typed_initializer() {
+    let text = r#"%%start
+struct Packet { u8 first; u32 payload; }
+(u8, *u32)() make = fn {
+    Packet packet = { .first = 3; .payload = 7; };
+    1, &packet.payload
+};
+u8 first = make();
+u8 second = make();
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let item = prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == "make")).unwrap();
+        let fixture = crate::scalar::ProjectedRepeatedCallFixture::startup(&prepared, (0, item), 0).unwrap();
+        let layout = fixture.layout().unwrap();
+        let plan = super::owner_receipt::ProjectedProducerDefinition {
+            prepared: &prepared, definition: (0, item), scope: fixture.scope(),
+            lanes: layout.lanes, sites: layout.projected_sites,
+            ordinary_callers: fixture.discards().unwrap().into_iter().map(|discard|(
+                super::owner_receipt::ProjectedCallerDefinition::Startup(0),
+                super::owner_receipt::ProjectedCallUse::Discard(discard),
+            )).collect(),
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan).unwrap();
+        let symbol = project_function_name(&prepared.project().modules[0].source, "make");
+        let steps: Vec<_> = ir.lines().filter_map(|line| {
+            if line.contains("call ") && line.contains(&symbol) { Some("call") }
+            else if line.contains("call void %returned_backing_drop") { Some("drop") }
+            else { None }
+        }).collect();
+        assert_eq!(steps, ["call", "drop", "call", "drop"], "{target:?}: {ir}");
+    }
+}
+
+#[test]
 fn prepared_projected_relay_forwards_the_backing_without_a_second_allocation() {
     let text = r#"%%start
 struct Packet { u32 data; u32 detail; }
