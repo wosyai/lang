@@ -337,6 +337,14 @@ impl PreparedScalarProject {
             .materialize(self, declaration, instance)
     }
 
+    /// Resolve the possible concrete nominal instances for a typed
+    /// logical application without choosing a body by position or name.
+    pub fn semantic_proof_logical_candidates(
+        &self, declaration: usize, inputs: &[SemanticType],
+    ) -> SemanticLookup<Vec<SemanticInstanceId>> {
+        proof::logical_candidates(self, declaration, inputs)
+    }
+
     pub(super) fn instantiated_proof_region_owner(
         &self, module: &SemanticModuleId, proof: &str, instance: &SemanticInstanceId,
     ) -> Option<std::sync::Arc<proof::PreparedProofInstance>> {

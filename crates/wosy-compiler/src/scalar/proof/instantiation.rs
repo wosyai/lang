@@ -1,15 +1,15 @@
 //! On-demand proof typing belongs to Prepare, not to symbolic execution.
 //! An instance uses the existing retained proof syntax and semantic identity
 //! of its selected callable. The resulting terms and regions are immutable.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use super::{PreparedProofRegion, TypedProofForBinding, header_plan, typing};
 use super::super::{
     Diagnostic, PreparedProofInput, PreparedScalarProject, ScalarDeclarationEnvironment, ScalarOutput,
     ScalarOutputSequence, ScalarOverloadEnvironment, ScalarProject, ScalarType,
-    SemanticExecutionAddress, SemanticInstanceId, SemanticLookup, SemanticModuleId, SemanticPrimitive, SemanticType,
-    reference, semantic::SemanticModuleIndex, substitute_type,
+    SemanticBodyId, SemanticExecutionAddress, SemanticInstanceId, SemanticLookup, SemanticModuleId, SemanticPrimitive, SemanticType,
+    infer_overload_substitutions, reference, semantic::SemanticModuleIndex, substitute_type,
 };
 use wosy_syntax::{ByteSpan, SourceIdentity};
 
@@ -128,6 +128,47 @@ impl ProofInstantiations {
             }
         }
     }
+}
+
+/// The same prepared declaration/type inference supplies candidate
+/// identities for a logical citation; only an observed evaluation can
+/// authorize their proof. A storage binding has no hypothetical target.
+pub(in crate::scalar) fn logical_candidates(
+    prepared: &PreparedScalarProject, ordinal: usize, actual: &[SemanticType],
+) -> SemanticLookup<Vec<SemanticInstanceId>> {
+    let Some(proof) = prepared.proof_declarations().get(ordinal) else { return SemanticLookup::Absent; };
+    let Some(selector) = prepared.proof_binding_selector(ordinal) else { return SemanticLookup::Absent; };
+    if selector.external.is_some() { return SemanticLookup::Absent; }
+    let id = SemanticBodyId { module: (&selector.module).into(), name: selector.member.clone() };
+    let project = prepared.project();
+    let symbols = prepared.semantic_modules();
+    let Some(family) = symbols.indexed_function(project, &id) else { return SemanticLookup::Absent; };
+    let Some(actual_scalars) = actual.iter().map(|ty| scalar_type(symbols, project, ty, proof.target.span))
+        .collect::<Option<Vec<_>>>() else { return SemanticLookup::Unavailable; };
+    let arms = if family.overload_arms.is_empty() { std::slice::from_ref(family) } else { &family.overload_arms };
+    let mut candidates = Vec::new();
+    for arm in arms {
+        let ScalarType::Callable { parameters, .. } = &arm.signature else { return SemanticLookup::Unavailable; };
+        if parameters.len() != actual.len() { continue; }
+        let mut bindings = BTreeMap::new();
+        if !parameters.iter().zip(&actual_scalars).all(|(expected, input)|
+            infer_overload_substitutions(expected, input, &arm.generic_parameters, &mut bindings))
+        {
+            continue;
+        }
+        // An output-only binder can affect which candidate was intended.
+        // Do not pick a different arm just because this one needs evidence.
+        let Some(arguments) = arm.generic_parameters.iter().map(|parameter|
+            symbols.resolved_type(project, bindings.get(&parameter.name)?))
+            .collect::<Option<Vec<_>>>() else { return SemanticLookup::Unavailable; };
+        let Some(template) = symbols.template_id(project, &id, arm) else { return SemanticLookup::Unavailable; };
+        let Some(instance) = template.instance(arguments) else { return SemanticLookup::Unavailable; };
+        let Some(SemanticType::Callable { parameters, .. }) =
+            instance.template.signature.substitute_arguments(&instance.type_arguments)
+            else { return SemanticLookup::Unavailable; };
+        if parameters.as_slice() == actual { candidates.push(instance); }
+    }
+    SemanticLookup::Found(candidates)
 }
 
 fn scalar_type(

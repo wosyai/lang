@@ -3,6 +3,7 @@ mod typing;
 mod region;
 mod specializations;
 mod instantiation;
+pub(super) use instantiation::logical_candidates;
 pub(super) use instantiation::ProofInstantiations;
 pub use instantiation::{PreparedProofInstance, PreparedProofInstantiationError};
 pub(super) use region::{PreparedProofCaptures, PreparedProofRegion, PreparedProofRegions, ProofRegionSeed, ProofRegionSeeds};
@@ -586,6 +587,39 @@ ensures ({ u16 saved = out; exists (u16 i where i == saved) { i == saved } }) {}
         let mut forged = instance;
         forged.template.function.name = "not_the_target".into();
         assert!(matches!(prepared.materialize_proof_instance(0, &forged), Err(PreparedProofInstantiationError::WrongTarget)));
+    }
+
+    #[test]
+    fn a_logical_citation_can_infer_a_concrete_generic_instance_without_an_ordinary_call() {
+        use crate::{SemanticLookup, SemanticPrimitive, SemanticType};
+        let prepared = prepare_text(r#"%%start
+generic T;
+T(T) identity = fn(n) { n };
+proof law for identity(input) -> (out) ensures (out == input) {}
+%%end"#).unwrap();
+        assert!(prepared.proof_plans(0).is_empty());
+        let input = SemanticType::Primitive(SemanticPrimitive::U16);
+        let SemanticLookup::Found(candidates) = prepared.semantic_proof_logical_candidates(0, &[input.clone()])
+            else { panic!("missing nominal candidates"); };
+        let [instance] = candidates.as_slice() else { panic!("expected unique input ABI"); };
+        assert_eq!(instance.type_arguments, [input]);
+        assert_eq!(prepared.materialize_proof_instance(0, instance).unwrap().binding().outputs, [ScalarType::U16]);
+    }
+
+    #[test]
+    fn a_logical_citation_does_not_choose_between_different_outputs_with_equal_input_abi() {
+        use crate::{SemanticLookup, SemanticPrimitive, SemanticType};
+        let prepared = prepare_text(r#"%%start
+pick = overload {
+    u8(u8) => fn(n) { n };
+    u16(u8) => fn(n) { 1 };
+};
+proof law for pick(input) -> (out) ensures (true) {}
+%%end"#).unwrap();
+        let input = SemanticType::Primitive(SemanticPrimitive::U8);
+        let SemanticLookup::Found(candidates) = prepared.semantic_proof_logical_candidates(0, &[input])
+            else { panic!("missing nominal candidates"); };
+        assert_eq!(candidates.len(), 2, "a citation has no expected output context");
     }
 
     #[test]
