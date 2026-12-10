@@ -292,15 +292,27 @@ impl<'ctx> StorageBindings<'ctx> {
 }
 
 /// Runtime evidence belongs to the same checked activation as lowering.
-type PreparedBooleanExclusions = BTreeMap<(crate::SemanticExecutionAddress, Option<crate::SemanticInstanceId>), BTreeMap<usize, u8>>;
+#[derive(Default)]
+struct PreparedBranchView {
+    booleans: BTreeMap<usize, u8>,
+    match_arms: BTreeMap<usize, BTreeSet<(usize, u32)>>,
+}
+type PreparedControlExclusions = BTreeMap<(crate::SemanticExecutionAddress, Option<crate::SemanticInstanceId>), PreparedBranchView>;
 
-fn runtime_bool_exclusions(transport: &crate::scalar::PreparedProjectedTransport<'_>) -> PreparedBooleanExclusions {
-    let mut result = PreparedBooleanExclusions::new();
+fn runtime_control_exclusions(transport: &crate::scalar::PreparedProjectedTransport<'_>) -> PreparedControlExclusions {
+    use crate::{SemanticFlowGuard as Guard, SemanticFlowPoint as Point, SemanticNode as Node};
+    let mut result = PreparedControlExclusions::new();
     for (scope, instance, edge, _) in transport.runtime_unreachable_edges() {
-        let crate::SemanticFlowGuard::Boolean { condition, value } = edge.guard else { continue; };
-        if edge.from == crate::SemanticFlowPoint::Leave(crate::SemanticNode::Expression(condition)) {
-            *result.entry((scope.clone(), instance.cloned())).or_default().entry(condition).or_default() |=
-                if value { 2 } else { 1 };
+        match edge.guard {
+            Guard::Boolean { condition, value } if edge.from == Point::Leave(Node::Expression(condition)) => {
+                *result.entry((scope.clone(), instance.cloned())).or_default().booleans.entry(condition).or_default() |=
+                    if value { 2 } else { 1 };
+            }
+            Guard::Match { scrutinee, index, tag: Some(tag) } if edge.from == Point::Leave(Node::Expression(scrutinee)) => {
+                result.entry((scope.clone(), instance.cloned())).or_default().match_arms.entry(scrutinee).or_default()
+                    .insert((index, tag));
+            }
+            _ => {}
         }
     }
     result
@@ -313,7 +325,7 @@ struct EmitState<'ctx, 'module> {
     initializer_aggregate: Option<aggregate_transfer::InitializerEmitter<'ctx, 'module>>,
     initializer_nodes: Option<&'module InitializerCallNodes<'module>>,
     body_call_nodes: Option<&'module CallableBodyCallNodes<'module>>,
-    runtime_booleans: Option<&'module BTreeMap<usize, u8>>,
+    runtime_branches: Option<&'module PreparedBranchView>,
     scalar_value_entry: bool,
     scalar_value_forward: Option<(usize, FunctionValue<'ctx>)>,
     scalar_value_startup: Option<&'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>>,
@@ -1408,7 +1420,7 @@ pub(crate) fn emit_prepared_owner_transport(
     let definitions = transport.rows().map_err(|issue| issue.to_string())?.into_iter().map(|row|
         owner_receipt::ProjectedProducerDefinition::from_prepared_row(prepared, row)).collect::<Vec<_>>();
     let definitions = definitions.iter().collect::<Vec<_>>();
-    let exclusions = runtime_bool_exclusions(transport);
+    let exclusions = runtime_control_exclusions(transport);
     emit_project_llvm_inner(
         prepared.project(), &|module| prepared.initialization_region(module),
         GenericInitializerInput::PreparedRows(prepared, validation),
@@ -1453,7 +1465,7 @@ fn emit_project_llvm_inner<'a>(
     metadata: PartitionMetadata<'_>,
     exports: &[WasmRootExport<'_>],
     projected_definitions: &[&'a owner_receipt::ProjectedProducerDefinition<'a>],
-    runtime_exclusions: Option<&'a PreparedBooleanExclusions>,
+    runtime_exclusions: Option<&'a PreparedControlExclusions>,
 ) -> Result<LlvmPartition, String> {
     let mut projected = owner_receipt::ProjectedPartition::new(project, projected_definitions)?;
     let mut module_ordinals = HashMap::with_capacity(project.modules.len());
@@ -1944,7 +1956,7 @@ fn emit_project_llvm_inner<'a>(
             (ordinal, item, arm), (!(original && arm.is_none())).then_some(name.as_str()),
             nodes.as_ref(), lexical.as_ref(),
         )?;
-        let runtime_booleans = runtime_activation.as_ref().and_then(|(template, instance)|
+        let runtime_branches = runtime_activation.as_ref().and_then(|(template, instance)|
             runtime_exclusions?.get(&(crate::SemanticExecutionAddress::Callable(template.clone()), instance.clone())));
         emit_project_function(
             prepared_render,
@@ -1955,7 +1967,7 @@ fn emit_project_llvm_inner<'a>(
                 if original && arm.is_none() { projected.callers((ordinal, item)).to_vec() }
                     else { projected.specialized_callers(name).to_vec() },
             ),
-            runtime_booleans,
+            runtime_branches,
             &context,
             &builder,
             &functions,
@@ -1990,7 +2002,7 @@ fn emit_project_llvm_inner<'a>(
             emit_project_function(
                 prepared_render, None, Some((entry, forwarding)),
                 (None, Vec::new()),
-                runtime_booleans,
+                runtime_branches,
                 &context, &builder, &functions, &call_targets, &signatures,
                 &runtime_array_results, &dynamic_owner_outputs, function.into(),
                 substitutions_by_symbol.get(name), cfg, nodes.as_ref(),
@@ -2010,7 +2022,7 @@ fn emit_project_llvm_inner<'a>(
                         projected_children.get(&std::ptr::from_ref(child.occurrence.body())).copied(),
                         projected_child_callers.remove(&std::ptr::from_ref(child.occurrence.body())).unwrap_or_default(),
                     ),
-                    child.runtime_booleans,
+                    child.runtime_branches,
                     &context,
                     &builder,
                     &functions,
@@ -2085,7 +2097,7 @@ fn emit_project_llvm_inner<'a>(
             emit_project_function(
                 prepared_render, None, None, (None, startup_child_cases[position]
                     .remove(&std::ptr::from_ref(child.occurrence.body())).unwrap_or_default()),
-                child.runtime_booleans,
+                child.runtime_branches,
                 &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(&child.input),
@@ -3770,7 +3782,7 @@ fn emit_function<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
-        runtime_booleans: None,
+        runtime_branches: None,
         projected_producer: None,
         projected_callers: owner_receipt::ProjectedBodyRoutes::empty(),
         selected_return_places: HashMap::new(),
@@ -3999,7 +4011,7 @@ fn emit_main<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
-        runtime_booleans: None,
+        runtime_branches: None,
         projected_producer: None,
         projected_callers: owner_receipt::ProjectedBodyRoutes::empty(),
         selected_return_places: HashMap::new(),
@@ -4116,7 +4128,7 @@ fn emit_project_function<'ctx, 'module>(
         Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
         Vec<owner_receipt::ProjectedCallerCase<'module>>,
     ),
-    runtime_booleans: Option<&'module BTreeMap<usize, u8>>,
+    runtime_branches: Option<&'module PreparedBranchView>,
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
     functions: &'ctx BTreeMap<String, FunctionValue<'ctx>>,
@@ -4222,7 +4234,7 @@ fn emit_project_function<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
-        runtime_booleans,
+        runtime_branches,
         projected_producer: projected_definition.map(|definition| definition.bind_body(
             body_call_nodes.ok_or("projected producer has no prepared body nodes")?, function.body,
         )).transpose()?,
@@ -4425,7 +4437,7 @@ fn emit_project_main<'ctx, 'module>(
     prepared_render: bool,
     keep_exported_globals: bool,
     projected_startup: HashMap<wosy_syntax::SourceIdentity, Vec<owner_receipt::ProjectedCallerCase<'module>>>,
-    runtime_exclusions: Option<&'module PreparedBooleanExclusions>,
+    runtime_exclusions: Option<&'module PreparedControlExclusions>,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     scalar_value_startup: &'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>,
@@ -4501,7 +4513,7 @@ fn emit_project_main<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
-        runtime_booleans: None,
+        runtime_branches: None,
         projected_producer: None,
         projected_callers: owner_receipt::ProjectedBodyRoutes::empty(),
         selected_return_places: HashMap::new(),
@@ -4634,7 +4646,7 @@ fn initialize_project_module<'ctx, 'module>(
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     initialized: &mut [bool],
     projected_startup: &HashMap<wosy_syntax::SourceIdentity, Vec<owner_receipt::ProjectedCallerCase<'module>>>,
-    runtime_exclusions: Option<&'module PreparedBooleanExclusions>,
+    runtime_exclusions: Option<&'module PreparedControlExclusions>,
 ) -> Result<(), String> {
     let module = modules[position];
     let region = regions[position];
@@ -4649,8 +4661,8 @@ fn initialize_project_module<'ctx, 'module>(
     let previous_aggregate = std::mem::replace(&mut state.initializer_aggregate,
         aggregates.initializer(&module.source).map(aggregate_transfer::InitializerEmitter::new));
     let previous_nodes = state.initializer_nodes;
-    let previous_runtime_booleans = state.runtime_booleans;
-    state.runtime_booleans = runtime_exclusions.and_then(|exclusions| exclusions.get(&(
+    let previous_runtime_branches = state.runtime_branches;
+    state.runtime_branches = runtime_exclusions.and_then(|exclusions| exclusions.get(&(
         crate::SemanticExecutionAddress::ModuleInitialization((&module.source).into()), None,
     )));
     let previous_scalar_values = state.scalar_value_initializer;
@@ -4779,7 +4791,7 @@ fn initialize_project_module<'ctx, 'module>(
     aggregate_transfer::finish_initializer(state)?;
     state.initializer_aggregate = previous_aggregate;
     state.initializer_nodes = previous_nodes;
-    state.runtime_booleans = previous_runtime_booleans;
+    state.runtime_branches = previous_runtime_branches;
     state.scalar_value_initializer = previous_scalar_values;
     state.lexical_entries = previous_entries;
     if let (Some(previous), Some(lifetime)) = (previous_declaring, state.capture_lifetimes.as_mut()) {
@@ -5194,14 +5206,13 @@ fn emit_final_outputs<'ctx, 'module>(
     }
     let inline = emission.return_outputs().is_some() && return_memory::inline_return_storage(state).is_some();
     if let Some(tail) = canonical_tail_if(block, emission, inline) {
-        let condition =
-            take_basic(emit_expression(context, state, tail.condition)?)?.into_int_value();
-        return emit_if_value(
+        return expression::emit_authored_if(
             context,
             state,
-            condition,
+            tail.condition,
             tail.then_branch,
             tail.else_branch,
+            expression::ExpressionPath::Single,
             |state, branch| {
                 emit_block_at(context, state, branch, BlockEmission::TailArm(tail.outputs))
             },
@@ -5341,20 +5352,13 @@ fn emit_project_final_outputs<'ctx, 'module>(
     }
     let inline = emission.return_outputs().is_some() && return_memory::inline_return_storage(state).is_some();
     if let Some(tail) = canonical_tail_if(block, emission, inline) {
-        let condition = take_basic(emit_project_expression(
+        return expression::emit_authored_if(
             context,
             state,
             tail.condition,
-            module,
-            modules,
-        )?)?
-        .into_int_value();
-        return emit_if_value(
-            context,
-            state,
-            condition,
             tail.then_branch,
             tail.else_branch,
+            expression::ExpressionPath::Project { module, modules },
             |state, branch| {
                 emit_project_block_at(
                     context,
@@ -7603,7 +7607,7 @@ mod integer_modes;
 mod expression;
 mod self_tail;
 use expression::{
-    emit_contextual_aggregate, emit_expression, emit_if_value, emit_project_expression, emit_project_typed_expression,
+    emit_contextual_aggregate, emit_expression, emit_project_expression, emit_project_typed_expression,
 };
 mod return_memory;
 use return_memory::{

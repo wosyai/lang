@@ -537,7 +537,7 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
 }
 
 pub(super) struct CheckedLexicalBody<'ctx, 'body> {
-    pub(super) runtime_booleans: Option<&'body BTreeMap<usize, u8>>,
+    pub(super) runtime_branches: Option<&'body PreparedBranchView>,
     pub(super) occurrence: crate::scalar::control::AuthoredLexicalOccurrence<'body>,
     pub(super) nodes: CallableBodyCallNodes<'body>,
     pub(super) cfg: &'body ScalarReferenceCfg,
@@ -629,7 +629,7 @@ pub(super) enum LexicalReservationOwner {
 
 type RuntimeLexicalBinding<'query, 'body> = (
     &'query dyn Fn(crate::scalar::control::AuthoredLexicalOccurrence<'body>) -> Option<crate::SemanticClosureSite>,
-    &'query dyn Fn(&[crate::SemanticClosureSite]) -> Option<&'body BTreeMap<usize, u8>>,
+    &'query dyn Fn(&[crate::SemanticClosureSite]) -> Option<&'body PreparedBranchView>,
 );
 
 impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
@@ -704,12 +704,12 @@ impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
             let child_site = |child| bound.nodes.semantic_closure_site(child);
             let nested_runtime: Option<RuntimeLexicalBinding<'_, 'body>> = runtime.and_then(|(_, query)|
                 semantic_site.map(|_| (&child_site as &dyn Fn(_) -> _, query)));
-            let runtime_booleans = nested_runtime.and_then(|(_, query)| query(semantic_path));
+            let runtime_branches = nested_runtime.and_then(|(_, query)| query(semantic_path));
             let children = self.reserve_inner(child_name, bound.nodes.lexical_constructions(), path, bodies, promotions,
                 nested_runtime, semantic_path)?;
             if semantic_site.is_some() { semantic_path.pop(); }
             bodies.push(CheckedLexicalBody {
-                runtime_booleans,
+                runtime_branches,
                 occurrence,
                 nodes: bound.nodes,
                 cfg,

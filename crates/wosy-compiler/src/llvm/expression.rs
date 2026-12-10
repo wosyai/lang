@@ -120,9 +120,10 @@ pub(super) fn emit_expression<'ctx, 'module>(
             if let Some(result) = emit_projected_branch_outputs(context, state, expression, 1, ExpressionPath::Single)? {
                 return Ok(result);
             }
+            let excluded = excluded_match_arms(state, scrutinee);
             let value = emit_expression(context, state, scrutinee)?;
             emit_match_value(context, state, value,
-                scrutinee_type.as_ref().ok_or("match scrutinee type was not resolved")?, arms,
+                scrutinee_type.as_ref().ok_or("match scrutinee type was not resolved")?, arms, excluded,
                 |state, block| emit_block(context, state, block))
         }
         ScalarExpression::EnumConstructor { arguments, .. } => {
@@ -477,8 +478,7 @@ pub(super) fn emit_contextual_aggregate<'ctx, 'module>(
 ) -> Result<EmitValue<'ctx>, String> {
     match expression {
         ScalarExpression::If { condition, then_branch, else_branch, .. } => {
-            let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
-            emit_if_value(context, state, condition, then_branch, else_branch, |state, block| {
+            emit_authored_if(context, state, condition, then_branch, else_branch, path, |state, block| {
                 path.emit_block(context, state, block, BlockEmission::ContextualAggregate(expected))
             })
         }
@@ -518,8 +518,7 @@ pub(super) fn emit_contextual_runtime_array_for<'ctx, 'module>(
     let declared = match expression {
         ScalarExpression::If { condition, then_branch, else_branch, .. } if allocator.is_some() => {
             let allocator = allocator.expect("qualified result");
-            let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
-            return emit_if_value(context, state, condition, then_branch, else_branch, |state, block| {
+            return emit_authored_if(context, state, condition, then_branch, else_branch, path, |state, block| {
                 path.emit_block(context, state, block, BlockEmission::QualifiedArray(expected, allocator))
             });
         }
@@ -528,9 +527,10 @@ pub(super) fn emit_contextual_runtime_array_for<'ctx, 'module>(
         }
         ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } => {
             if let Some(allocator) = allocator {
+                let excluded = excluded_match_arms(state, scrutinee);
                 let value = path.emit(context, state, scrutinee)?;
                 let ty = scrutinee_type.as_deref().ok_or("match scrutinee type was not resolved")?;
-                return emit_match_value(context, state, value, ty, arms, |state, block| {
+                return emit_match_value(context, state, value, ty, arms, excluded, |state, block| {
                     path.emit_block(context, state, block, BlockEmission::QualifiedArray(expected, allocator))
                 });
             }
@@ -661,9 +661,10 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             if let Some(result) = emit_projected_branch_outputs(context, state, expression, 1, ExpressionPath::Project { module, modules })? {
                 return Ok(result);
             }
+            let excluded = excluded_match_arms(state, scrutinee);
             let value = emit_project_expression(context, state, scrutinee, module, modules)?;
             emit_match_value(context, state, value,
-                scrutinee_type.as_ref().ok_or("match scrutinee type was not resolved")?, arms,
+                scrutinee_type.as_ref().ok_or("match scrutinee type was not resolved")?, arms, excluded,
                 |state, block| emit_project_block(context, state, block, module, modules))
         }
         ScalarExpression::EnumConstructor { arguments, .. } => {
@@ -1006,21 +1007,9 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
             else_branch,
             ..
         } => {
-            let choice = proved_boolean_choice(state, condition);
-            let condition = emit_project_expression(context, state, condition, module, modules)?;
-            if let Some(taken) = choice {
-                take_basic(condition)?.into_int_value();
-                return emit_project_block(context, state, if taken { then_branch } else { else_branch }, module, modules);
-            }
-            emit_project_if(
-                context,
-                state,
-                condition,
-                then_branch,
-                else_branch,
-                module,
-                modules,
-            )
+            emit_authored_if(context, state, condition, then_branch, else_branch,
+                ExpressionPath::Project { module, modules }, |state, block|
+                    emit_project_block(context, state, block, module, modules))
         }
         ScalarExpression::UnitIf {
             condition,
@@ -3480,8 +3469,7 @@ pub(super) fn emit_contextual_numeric<'ctx, 'module>(
             emit_binary_values(state, operator, left, right, unsigned)
         }
         ScalarExpression::If { condition, then_branch, else_branch, .. } => {
-            let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
-            emit_if_value(context, state, condition, then_branch, else_branch, |state, block| {
+            emit_authored_if(context, state, condition, then_branch, else_branch, path, |state, block| {
                 path.emit_block(context, state, block, BlockEmission::ContextualNumeric(expected))
             })
         }
@@ -3589,7 +3577,16 @@ fn emit_binary_expression<'ctx, 'module>(
             },
         }
     };
+    let short_circuit_choice = matches!(operator, BinaryOperator::And | BinaryOperator::Or)
+        .then(|| proved_boolean_choice(state, left)).flatten();
     let left = path.emit(context, state, left)?;
+    if let Some(taken) = short_circuit_choice {
+        return if taken == matches!(operator, BinaryOperator::And) {
+            Ok(EmitValue::Basic(take_basic(path.emit(context, state, right)?)?.into_int_value().into()))
+        } else {
+            Ok(EmitValue::Basic(take_basic(left)?.into_int_value().into()))
+        };
+    }
     emit_binary_with_rhs(context, state, operator, left, right, path, unsigned)
 }
 
@@ -3947,6 +3944,21 @@ pub(super) fn emit_unary_value<'ctx, 'module>(
     result.map(EmitValue::Basic).map_err(builder_error)
 }
 
+/// Lower the authored selector before using an independent Build fact.
+/// Contextual, qualified, and tail forms share the same exact admission.
+pub(super) fn emit_authored_if<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, condition: &ScalarExpression,
+    then_branch: &ScalarBlock, else_branch: &ScalarBlock, path: ExpressionPath<'_>,
+    emit_arm: impl Fn(&mut EmitState<'ctx, 'module>, &ScalarBlock) -> Result<EmitValue<'ctx>, String>,
+) -> Result<EmitValue<'ctx>, String> {
+    let choice = proved_boolean_choice(state, condition);
+    let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
+    if let Some(taken) = choice {
+        return emit_arm(state, if taken { then_branch } else { else_branch });
+    }
+    emit_if_value(context, state, condition, then_branch, else_branch, emit_arm)
+}
+
 pub(super) fn emit_ordered_branch_outputs<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -3959,16 +3971,24 @@ pub(super) fn emit_ordered_branch_outputs<'ctx, 'module>(
     })
 }
 
+fn runtime_branch_ordinal(state: &EmitState<'_, '_>, selector: &ScalarExpression) -> Option<usize> {
+    match state.body_call_nodes {
+        Some(nodes) => nodes.expression_ordinal(selector),
+        None => state.initializer_nodes?.expression_ordinal(selector),
+    }
+}
+
 fn proved_boolean_choice(state: &EmitState<'_, '_>, condition: &ScalarExpression) -> Option<bool> {
-    let occurrence = match state.body_call_nodes {
-        Some(nodes) => nodes.expression_ordinal(condition)?,
-        None => state.initializer_nodes?.expression_ordinal(condition)?,
-    };
-    match state.runtime_booleans?.get(&occurrence).copied()? {
+    let occurrence = runtime_branch_ordinal(state, condition)?;
+    match state.runtime_branches?.booleans.get(&occurrence).copied()? {
         1 => Some(true),
         2 => Some(false),
         _ => None,
     }
+}
+
+fn excluded_match_arms<'module>(state: &EmitState<'_, 'module>, scrutinee: &ScalarExpression) -> Option<&'module BTreeSet<(usize, u32)>> {
+    state.runtime_branches?.match_arms.get(&runtime_branch_ordinal(state, scrutinee)?)
 }
 
 fn emit_ordered_branch<'ctx, 'module>(
@@ -3979,19 +3999,15 @@ fn emit_ordered_branch<'ctx, 'module>(
     emit_arm: impl Fn(&mut EmitState<'ctx, 'module>, &ScalarBlock) -> Result<EmitValue<'ctx>, String>,
 ) -> Result<EmitValue<'ctx>, String> {
     if let ScalarExpression::If { condition, then_branch, else_branch, .. } = expression {
-        let choice = proved_boolean_choice(state, condition);
-        let condition = take_basic(path.emit(context, state, condition)?)?.into_int_value();
-        if let Some(taken) = choice {
-            return emit_arm(state, if taken { then_branch } else { else_branch });
-        }
-        return emit_if_value(context, state, condition, then_branch, else_branch, emit_arm);
+        return emit_authored_if(context, state, condition, then_branch, else_branch, path, emit_arm);
     }
     let ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } = expression else {
         unreachable!("expected an ordered match expression");
     };
+    let excluded = excluded_match_arms(state, scrutinee);
     let value = path.emit(context, state, scrutinee)?;
     let ty = scrutinee_type.as_deref().ok_or("match scrutinee type was not resolved")?;
-    emit_match_value(context, state, value, ty, arms, emit_arm)
+    emit_match_value(context, state, value, ty, arms, excluded, emit_arm)
 }
 
 /// Evaluate the selected arm's complete checked result before selecting the
@@ -4057,6 +4073,7 @@ pub(super) fn emit_contextual_match<'ctx, 'module>(
     let ScalarExpression::Match { scrutinee, arms, scrutinee_type, .. } = expression else {
         unreachable!("expected a typed match expression");
     };
+    let excluded = excluded_match_arms(state, scrutinee);
     let value = path.emit(context, state, scrutinee)?;
     let ty = scrutinee_type.as_deref().ok_or("match scrutinee type was not resolved")?;
     let emission = if integer_width(expected).is_some() || matches!(expected, ScalarType::F32 | ScalarType::F64) {
@@ -4064,7 +4081,7 @@ pub(super) fn emit_contextual_match<'ctx, 'module>(
     } else {
         BlockEmission::ContextualAggregate(expected)
     };
-    emit_match_value(context, state, value, ty, arms, |state, block| {
+    emit_match_value(context, state, value, ty, arms, excluded, |state, block| {
         path.emit_block(context, state, block, emission)
     })
 }
@@ -4075,6 +4092,7 @@ fn emit_match_value<'ctx, 'module>(
     value: EmitValue<'ctx>,
     ty: &ScalarType,
     arms: &[crate::scalar::ScalarMatchArm],
+    excluded: Option<&BTreeSet<(usize, u32)>>,
     emit: impl Fn(&mut EmitState<'ctx, 'module>, &ScalarBlock) -> Result<EmitValue<'ctx>, String>,
 ) -> Result<EmitValue<'ctx>, String> {
     let (enumeration, borrowed) = match ty {
@@ -4102,7 +4120,13 @@ fn emit_match_value<'ctx, 'module>(
         .ok_or("match has no containing function")?;
     let invalid = context.append_basic_block(function, "match.invalid");
     let merge = context.append_basic_block(function, "match.merge");
-    let cases = arms.iter().map(|arm| {
+    let reachable = |index, arm: &crate::scalar::ScalarMatchArm, excluded: &BTreeSet<_>|
+        arm.tag.is_none_or(|tag| !excluded.contains(&(index, tag)));
+    // A proof that every arm is dead does not choose an arbitrary arm.
+    let excluded = excluded.filter(|rows| arms.iter().enumerate().any(|(index, arm)| reachable(index, arm, rows)));
+    let real_arms = arms.iter().enumerate().filter_map(|(index, arm)|
+        excluded.is_none_or(|rows| reachable(index, arm, rows)).then_some(arm));
+    let cases = real_arms.clone().map(|arm| {
         let tag = arm.tag.ok_or("match arm has no checked variant")?;
         let label = context.i32_type().const_int(u64::from(tag), false);
         Ok((label, context.append_basic_block(function, "match.arm")))
@@ -4112,8 +4136,8 @@ fn emit_match_value<'ctx, 'module>(
     state.builder.build_unreachable().map_err(builder_error)?;
 
     let owners = state.return_owner_flags.clone();
-    let mut values = Vec::with_capacity(arms.len());
-    for (arm, (_, basic_block)) in arms.iter().zip(cases) {
+    let mut values = Vec::with_capacity(cases.len());
+    for (arm, (_, basic_block)) in real_arms.zip(cases) {
         state.return_owner_flags = owners.clone();
         state.builder.position_at_end(basic_block);
         let storage = state.storage.enter_scope();
@@ -4214,26 +4238,6 @@ fn emit_if<'ctx, 'module>(
         |state, block| emit_block(context, state, block),
     )
 }
-fn emit_project_if<'ctx, 'module>(
-    context: &'ctx Context,
-    state: &mut EmitState<'ctx, 'module>,
-    condition: EmitValue<'ctx>,
-    then_branch: &ScalarBlock,
-    else_branch: &ScalarBlock,
-    module: &ScalarModule,
-    modules: &[&ScalarModule],
-) -> Result<EmitValue<'ctx>, String> {
-    let condition = take_basic(condition)?.into_int_value();
-    emit_if_value(
-        context,
-        state,
-        condition,
-        then_branch,
-        else_branch,
-        |state, block| emit_project_block(context, state, block, module, modules),
-    )
-}
-
 fn emit_unit_if<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
