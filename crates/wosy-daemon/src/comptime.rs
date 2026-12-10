@@ -215,7 +215,7 @@ impl EvaluatorCode {
         &self, anchor: &FragmentAnchor, expected: &ComptimeInputs,
     ) -> Result<wosy_protocol::ComptimeFragment, Error> {
         if self.0.id()? != expected.fragment_ir
-            || self.0.edge(EdgeKind::DerivedFrom, 0) != Some(expected.result_schema)
+            || self.0.edge(EdgeKind::DerivedFrom, 0).map(|edge| edge.to) != Some(expected.result_schema)
             || anchor.authored.package.0 != expected.package
             || anchor.authored.identifier != expected.identifier
         {
@@ -709,6 +709,40 @@ mod tests {
         assert!(input.key().is_ok());
         input.matching_files.clear();
         assert!(input.key().is_err());
+    }
+
+    #[cfg(feature = "compiler-kernel")]
+    #[test]
+    fn emitted_ir_wire_bytes_belong_to_the_exact_schema_and_source_binding() {
+        let source = wosy_syntax::SourceIdentity::new("repo".into(), "sample".into(), "fixture.w".into(), "r1".into());
+        let parsed = wosy_syntax::parse(source.clone(),
+            "%%start\nu8() example = fn { 42 };\n%%end".into(), &[]);
+        assert!(parsed.errors.is_empty());
+        let validation = wosy_compiler::derive_scalar_program(&parsed);
+        let partition = wosy_compiler::emit_scalar_llvm(&validation).unwrap();
+        let schema = Node::new(NodeKind::ComptimeResultSchema, b"fixture:u8".to_vec(), vec![]).unwrap();
+        let code = EvaluatorCode::from_partition(&partition, [6; 32], &schema).unwrap();
+        let node_id = code.node().id().unwrap();
+        assert_ne!(node_id, EvaluatorCode::from_partition(&partition, [7; 32], &schema).unwrap().node().id().unwrap());
+        let mut input = inputs();
+        input.fragment_ir = node_id;
+        input.result_schema = schema.id().unwrap();
+        let anchor = |birth: u8| {
+            let authored = AuthoredFragment { package: Identity(input.package),
+                identifier: input.identifier.clone(), source: source.clone(),
+                birth: crate::graph::RevisionEvent::from_producer_event([birth; 32]),
+                selector: vec![1], span: wosy_syntax::ByteSpan::new(17, 19),
+            };
+            let node = Node::new(NodeKind::ComptimeSource, serde_json::to_vec(&authored).unwrap(), vec![]).unwrap();
+            FragmentAnchor { node, authored }
+        };
+        let first = code.request(&anchor(1), &input).unwrap();
+        let later = code.request(&anchor(9), &input).unwrap();
+        assert_ne!(first.fragment, later.fragment);
+        assert_eq!(first.expected_inputs, later.expected_inputs);
+        assert_eq!(first.evaluator_ir, partition.to_text().into_bytes());
+        let wrong = ComptimeInputs { result_schema: input.fragment_ir, ..input.clone() };
+        assert!(code.request(&anchor(1), &wrong).is_err());
     }
 
     #[test]
