@@ -44,14 +44,14 @@ impl Scope {
     }
 }
 
-struct LogicalProofAbi {
+pub(super) struct LogicalProofAbi {
     declaration: usize,
     arity: usize,
     prepared: Vec<Vec<ScalarType>>,
     generic: Vec<(Vec<ScalarGenericParameter>, Vec<ScalarType>)>,
 }
 
-type ProofNamespace = HashMap<(SourceIdentity, String), LogicalProofAbi>;
+pub(super) type ProofNamespace = HashMap<(SourceIdentity, String), LogicalProofAbi>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedProofUse {
@@ -560,15 +560,18 @@ pub(super) fn check(
 pub(super) fn check_instance(
     prepared: &super::super::PreparedScalarProject, ordinal: usize, binding: &mut TypedProofForBinding,
     declarations: &ScalarDeclarationEnvironment, overloads: &ScalarOverloadEnvironment,
+    proof_signatures: &ProofNamespace,
 ) -> (Vec<Diagnostic>, Vec<Option<ProofRegionSeed>>) {
     let project = prepared.project();
     let proofs = prepared.proof_declarations();
-    let proof_signatures = namespace(project, proofs, |index, signature| {
-        signature.extend(prepared.proof_plans(index).iter().map(|plan| plan.inputs.clone()));
-        if ordinal == index { signature.push(binding.inputs.clone()); }
-    });
     check_one(project, &modules(project), &proofs[ordinal], binding,
-        declarations, overloads, &proof_signatures)
+        declarations, overloads, proof_signatures)
+}
+
+pub(super) fn prepared_namespace(prepared: &super::super::PreparedScalarProject) -> ProofNamespace {
+    namespace(prepared.project(), prepared.proof_declarations(), |index, signature| {
+        signature.extend(prepared.proof_plans(index).iter().map(|plan| plan.inputs.clone()));
+    })
 }
 
 fn modules(project: &ScalarProject) -> Vec<ScalarModuleTyping<'_>> {

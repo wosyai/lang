@@ -2,7 +2,7 @@
 //! An instance uses the existing retained proof syntax and semantic identity
 //! of its selected callable. The resulting terms and regions are immutable.
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::{PreparedProofRegion, TypedProofForBinding, header_plan, typing};
 use super::super::{
@@ -56,13 +56,14 @@ pub(in crate::scalar) struct ProofInstantiations {
     declarations: ScalarDeclarationEnvironment,
     overloads: ScalarOverloadEnvironment,
     entries: Mutex<HashMap<Key, Materialization>>,
+    namespace: OnceLock<typing::ProofNamespace>,
 }
 
 impl ProofInstantiations {
     pub(in crate::scalar) fn new(
         declarations: ScalarDeclarationEnvironment, overloads: ScalarOverloadEnvironment,
     ) -> Self {
-        Self { declarations, overloads, entries: Mutex::new(HashMap::new()) }
+        Self { declarations, overloads, entries: Mutex::new(HashMap::new()), namespace: OnceLock::new() }
     }
 
     pub(in crate::scalar) fn get(&self, ordinal: usize, instance: &SemanticInstanceId) -> Option<Arc<PreparedProofInstance>> {
@@ -109,7 +110,10 @@ impl ProofInstantiations {
                 else { return Err(Error::Unavailable); };
             let mut binding = header_plan(proof, &selector.module, &selector.external, parameters, &outputs, Some(instance.clone()))
                 .ok_or(Error::IncompatibleHeader)?;
-            let (diagnostics, seeds) = typing::check_instance(prepared, ordinal, &mut binding, &self.declarations, &self.overloads);
+            let namespace = self.namespace.get_or_init(|| typing::prepared_namespace(prepared));
+            let (diagnostics, seeds) = typing::check_instance(
+                prepared, ordinal, &mut binding, &self.declarations, &self.overloads, namespace,
+            );
             if !diagnostics.is_empty() { return Err(Error::Diagnostics(diagnostics)); }
             let regions = reference::resolve_instantiated_proof_regions(&project.modules, proof, seeds)
                 .map_err(Error::Diagnostics)?;
