@@ -6,8 +6,8 @@ use crate::{
     source_revision::ProducerSchema,
 };
 use std::{
-    collections::BTreeMap, fs, io, num::NonZeroUsize,
-    os::unix::fs::{FileTypeExt, MetadataExt},
+    collections::BTreeMap, fs, io::{self, Read, Seek, SeekFrom, Write}, num::NonZeroUsize,
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, atomic::{AtomicU64, Ordering}},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -20,6 +20,7 @@ pub struct UnixHost {
     owner_uid: u32,
     bound: (u64, u64),
     connections: Arc<Semaphore>,
+    _exclusive_owner: fs::File,
 }
 
 pub struct LocalPeer {
@@ -134,14 +135,39 @@ impl UnixHost {
         if connections.get() > Semaphore::MAX_PERMITS {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "connection budget exceeds host capacity"));
         }
+        let mut exclusive = owner_lock(cache_root, metadata.uid())?;
         let address = cache_root.join("daemon.sock");
+        if let Ok(existing) = fs::symlink_metadata(&address) {
+            let mut recorded = Vec::new();
+            (&mut exclusive).take(512).read_to_end(&mut recorded)?;
+            let record: OwnedSocket = serde_json::from_slice(&recorded).map_err(|_| {
+                io::Error::new(io::ErrorKind::AddrInUse, "existing endpoint has no matching daemon ownership record")
+            })?;
+            if !existing.file_type().is_socket() || OwnedSocket::of(&existing) != record
+                || record.uid != metadata.uid()
+            {
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, "existing endpoint belongs to another owner"));
+            }
+            // Acquiring the process lock proved no registered daemon still
+            // owns this exact socket. Never remove a different endpoint.
+            fs::remove_file(&address)?;
+        }
         let listener = UnixListener::bind(&address)?;
         let file = fs::symlink_metadata(&address)?;
         if !file.file_type().is_socket() || file.uid() != metadata.uid() {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "daemon socket does not belong to the selected cache owner"));
         }
-        Ok(Self { listener, address, owner_uid: metadata.uid(), bound: (file.dev(), file.ino()),
-            connections: Arc::new(Semaphore::new(connections.get())) })
+        let mut host = Self {
+            listener, address, owner_uid: metadata.uid(), bound: (file.dev(), file.ino()),
+            connections: Arc::new(Semaphore::new(connections.get())), _exclusive_owner: exclusive,
+        };
+        host._exclusive_owner.seek(SeekFrom::Start(0))?;
+        host._exclusive_owner.set_len(0)?;
+        serde_json::to_writer(&mut host._exclusive_owner, &OwnedSocket::of(&file)).map_err(io::Error::other)?;
+        host._exclusive_owner.flush()?;
+        host._exclusive_owner.sync_all()?;
+        fs::File::open(cache_root)?.sync_all()?;
+        Ok(host)
     }
 
     pub async fn accept(&self) -> io::Result<Option<LocalPeer>> {
@@ -150,6 +176,72 @@ impl UnixHost {
         let uid = stream.peer_cred()?.uid();
         if uid != self.owner_uid { return Ok(None); }
         Ok(Some(LocalPeer { stream, uid, connection_budget: slot }))
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+struct OwnedSocket { uid: u32, device: u64, inode: u64 }
+
+impl OwnedSocket {
+    fn of(metadata: &fs::Metadata) -> Self {
+        Self { uid: metadata.uid(), device: metadata.dev(), inode: metadata.ino() }
+    }
+}
+
+fn owner_lock(root: &Path, expected_uid: u32) -> io::Result<fs::File> {
+    let path = root.join("daemon.lock");
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&path)?;
+    let metadata = lock.metadata()?;
+    let entry = fs::symlink_metadata(&path)?;
+    if !entry.is_file() || !metadata.is_file() || metadata.uid() != expected_uid
+        || metadata.mode() & 0o077 != 0 || OwnedSocket::of(&entry) != OwnedSocket::of(&metadata)
+    {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid local daemon ownership record"));
+    }
+    lock.try_lock().map_err(io::Error::other)?;
+    Ok(lock)
+}
+
+/// Native daemon lifecycle over a registered project catalog and installed
+/// compiler engines. Merely compiling this module does not start a service.
+pub struct LocalDaemon {
+    host: UnixHost,
+    cache: crate::local::LocalCache,
+    registry: ProjectRegistry,
+    registration: ProjectRegistration,
+    max_payload: usize,
+    idle: Duration,
+}
+
+impl LocalDaemon {
+    pub async fn start(
+        cache_root: &Path, storage: crate::local::Settings, registry: ProjectRegistry,
+        registration: ProjectRegistration, connections: NonZeroUsize, max_payload: usize, idle: Duration,
+    ) -> Result<Self, crate::graph::Error> {
+        if !cache_root.is_absolute() || max_payload <= 256 || idle.is_zero() {
+            return Err(crate::graph::Error::Invalid("invalid registered native daemon configuration"));
+        }
+        // Validate before opening storage or the service endpoint.
+        crate::source_metadata::LanguageAuthority::new(registration.schema, registration.language_version.clone())?;
+        crate::local::private_directory(cache_root)?;
+        let host = UnixHost::bind(cache_root, connections)?;
+        let now = crate::project_session::now_unix_millis()?;
+        let cache = crate::local::LocalCache::start(cache_root, storage, now).await?;
+        Ok(Self { host, cache, registry, registration, max_payload, idle })
+    }
+
+    /// Split acceptance and serving so the supervisor may serve several
+    /// clients while the host's configured semaphore enforces capacity.
+    pub async fn accept(&self) -> io::Result<Option<LocalPeer>> { self.host.accept().await }
+
+    pub async fn serve<E: crate::project_session::Engines + Send + 'static>(
+        &self, peer: LocalPeer, engines: impl FnOnce(&Path) -> io::Result<E>,
+        working_bytes: impl FnMut(&wosy_protocol::Request, usize) -> Option<usize>,
+        record_error: impl FnMut(&crate::graph::Error),
+    ) -> io::Result<()> {
+        peer.serve(&self.cache, self.max_payload, self.idle, |uid, workspace| {
+            self.registry.open(uid, workspace, &self.cache, &self.registration, engines)
+        }, working_bytes, record_error).await
     }
 }
 

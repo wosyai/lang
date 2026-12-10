@@ -148,7 +148,7 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
     }
 }
 
-fn now_unix_millis() -> Result<u64, Error> {
+pub(crate) fn now_unix_millis() -> Result<u64, Error> {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
     Ok(u64::try_from(elapsed.as_millis()).map_err(io::Error::other)?)
 }
