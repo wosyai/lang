@@ -4482,8 +4482,17 @@ fn finite_subnormal_expansion_retains_only_its_exact_ieee_rank_stride() {
             u32 eleven = 11;
             u32 thirteen = 13;
             f32 result = expand(input);
+            u32 bits = core.bitcast<u32>(result);
             result != core.bitcast<f32>(nine) && result != core.bitcast<f32>(eleven)
-                && result != core.bitcast<f32>(thirteen)
+                && result != core.bitcast<f32>(thirteen) && core.rem<u32>(bits, 2) == 0
+        };
+        u32(f32) truncated = fn(input) {
+            u32 one = 1;
+            u32 four = 4;
+            u32 seven = 7;
+            if (input >= core.bitcast<f32>(four) && input <= core.bitcast<f32>(seven)) {
+                core.float_to_uint_trunc<u32>(input / core.bitcast<f32>(one))
+            } else { 4 }
         };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -4511,4 +4520,13 @@ fn finite_subnormal_expansion_retains_only_its_exact_ieee_rank_stride() {
         order: wosy_compiler::symbolic::FiniteOrder::F32, representation_strides, ..
     } if matches!(&representation_strides[..], [band]
         if band.low == 0x8000_0008_u64.into() && band.high == 0x8000_000e_u64.into() && band.step == 2.into())));
+
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(&root("truncated"))
+        else { panic!("typed integer conversion after dyadic expansion"); };
+    assert!(run.pending.is_empty());
+    let rows = run.returns.iter().map(|row| (row.path.clone(), row.outputs[0].clone())).collect::<Vec<_>>();
+    let exact = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::U32), &rows).unwrap();
+    assert!(matches!(exact.value, wosy_compiler::symbolic::SelectedValue::Integer(intervals)
+        if matches!(&intervals[..], [i] if i.low == 4.into() && i.high == 7.into())));
+
 }

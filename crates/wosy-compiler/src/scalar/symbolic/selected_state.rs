@@ -480,12 +480,12 @@ fn select_ranked(order: FiniteOrder, values: &[(PathCondition, Value)]) -> Optio
                 continue;
             }
             if image.needs_rank_strides() {
-                for (low, high, step) in image.dyadic_rank_strides(path)? {
-                    if step == 1 {
-                        intervals.push(IntegerInterval { low: low.into(), high: high.into() });
+                for band in image.dyadic_rank_strides(path)? {
+                    if band.stride == 1 {
+                        intervals.push(IntegerInterval { low: band.first.into(), high: band.last.into() });
                     } else {
                         representation_strides.insert(IntegerProgression {
-                            low: low.into(), high: high.into(), step: step.into(),
+                            low: band.first.into(), high: band.last.into(), step: band.stride.into(),
                         });
                     }
                 }
@@ -642,9 +642,40 @@ fn project_float_integer(path: &PathCondition, image: &super::FloatIntegerProjec
         let dense = integral.into_iter().map(|p| IntegerInterval { low: p.low, high: p.high }).collect();
         return Some((dense, bands));
     }
+    if let Some((order, rank_bands)) = image.sparse_rank_bands(path) {
+        let mut intervals = Vec::new();
+        let mut progressions = Vec::new();
+        let integer = |rank| super::float_integer::integer(&order.value_at(rank)?);
+        for band in rank_bands {
+            if band.stride == 1 {
+                let (dense, sparse) = project_dense_truncation(order, band.first.into(), band.last.into())?;
+                intervals.extend(dense);
+                progressions.extend(sparse);
+                continue;
+            }
+            // Within one subnormal-source significand band, the real
+            // spacing is a positive power of two. Fractional spacing
+            // cannot skip any integer; integral spacing preserves its
+            // exact stride on either side of zero.
+            let low = integer(band.first)?;
+            let high = integer(band.last)?;
+            let next = integer(band.first.checked_add(band.stride)?)?;
+            let step = next - &low;
+            if step > 1.into() {
+                progressions.push(IntegerProgression { low, high, step });
+            } else {
+                intervals.push(IntegerInterval { low, high });
+            }
+        }
+        return Some((intervals, progressions));
+    }
     let (order, bounds) = image.ranked_bounds(path)?;
-    let low = bounds.low?;
-    let high = bounds.high?;
+    project_dense_truncation(order, bounds.low?, bounds.high?)
+}
+
+fn project_dense_truncation(order: FiniteOrder, low: BigInt, high: BigInt)
+    -> Option<(Vec<IntegerInterval>, Vec<IntegerProgression>)>
+{
     let precision = match order { FiniteOrder::F32 => 24_u8, FiniteOrder::F64 => 53_u8,
         FiniteOrder::Char => return None };
     let limit = BigInt::from(1_u8) << precision;

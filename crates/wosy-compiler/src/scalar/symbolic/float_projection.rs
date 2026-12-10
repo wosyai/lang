@@ -14,6 +14,14 @@ pub struct FloatProjection {
     mapping: FloatMapping,
 }
 
+pub(super) struct DyadicRankBand {
+    pub source_first: u64,
+    pub source_last: u64,
+    pub first: u64,
+    pub last: u64,
+    pub stride: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FloatMapping {
     Direct(CoreOperationId),
@@ -241,7 +249,7 @@ impl FloatProjection {
     /// has a fixed leading bit, the output uses a fixed exponent (or is
     /// still subnormal), so its bits advance by one exact rank stride.
     /// We visit exponent bands, never the admissible individual values.
-    pub(super) fn dyadic_rank_strides(&self, path: &PathCondition) -> Option<Vec<(u64, u64, u64)>> {
+    pub(super) fn dyadic_rank_strides(&self, path: &PathCondition) -> Option<Vec<DyadicRankBand>> {
         if !self.needs_rank_strides() { return None; }
         let known = super::pure::integer_bounds(path, &self.source_rank)?;
         let low = known.low?;
@@ -274,7 +282,10 @@ impl FloatProjection {
                 }
                 step
             };
-            result.push((from, to, step));
+            result.push(DyadicRankBand {
+                source_first: u64::try_from(first).ok()?, source_last: u64::try_from(last).ok()?,
+                first: from, last: to, stride: step,
+            });
             Some(())
         };
         let threshold = 1_u64 << mantissa_bits;

@@ -45,9 +45,37 @@ impl FloatIntegerProjection {
     pub(super) fn bitcast_projected(
         path: &PathCondition, image: &super::FloatProjection, target: &IntegerType, width: u32,
     ) -> Option<Vec<(PathCondition, Value)>> {
-        if !image.has_contiguous_result_ranks()
-            || !matches!((image.order(), width), (FiniteOrder::F32, 32) | (FiniteOrder::F64, 64))
-        { return None; }
+        if !matches!((image.order(), width), (FiniteOrder::F32, 32) | (FiniteOrder::F64, 64)) {
+            return None;
+        }
+        if image.needs_rank_strides() {
+            let term = super::pure::as_difference(image.coordinate())?;
+            let modulus = BigInt::from(1_u8) << width;
+            let mask = &modulus - 1_u8;
+            let sign = image.order().negative_zero_rank()?.checked_add(1)?;
+            let mut rows = Vec::new();
+            for band in image.dyadic_rank_strides(path)? {
+                let lower = Condition::Compare(term.translate(-BigInt::from(band.source_first)), Relation::Ge);
+                let upper = Condition::Compare(term.translate(-BigInt::from(band.source_last)), Relation::Le);
+                let bounded = Condition::And(Box::new(lower), Box::new(upper));
+                let negative = band.last < sign;
+                if !negative && band.first < sign { return None; }
+                let scale = BigInt::from(band.stride);
+                let origin = BigInt::from(band.first) - &scale * band.source_first;
+                let (scale, bias) = if negative {
+                    let signed_shift = if target.low() < &BigInt::ZERO { modulus.clone() } else { BigInt::ZERO };
+                    (-scale, &mask - origin - signed_shift)
+                } else { (scale, origin - sign) };
+                let value = if band.source_first == band.source_last {
+                    Value::Integer(Term::constant(&scale * band.source_first + bias))
+                } else {
+                    Value::ScaledInteger(super::ScaledInteger { term: term.clone(), scale, bias })
+                };
+                for lane in path.refine(&bounded, true) { rows.push((lane, value.clone())); }
+            }
+            return Some(rows);
+        }
+        if !image.has_contiguous_result_ranks() { return None; }
         let negative = image.below_output_rank(path, image.order().negative_zero_rank()? + 1)?;
         let mut rows = Vec::new();
         for sign in [false, true] {
@@ -68,10 +96,21 @@ impl FloatIntegerProjection {
         matches!(self.source, Source::Bits { .. }).then(|| self.bounds(path)).flatten()
     }
 
+    pub(super) fn sparse_rank_bands(&self, path: &PathCondition)
+        -> Option<(FiniteOrder, Vec<super::float_projection::DyadicRankBand>)>
+    {
+        let Source::Projected(image) = &self.source else { return None; };
+        Some((image.order(), image.dyadic_rank_strides(path)?))
+    }
+
     pub(super) fn ranked_bounds(&self, path: &PathCondition) -> Option<(FiniteOrder, IntegerBounds)> {
         match &self.source {
             Source::Ranked { order, rank } => Some((*order, super::pure::integer_bounds(path, rank)?)),
             Source::Projected(image) => {
+                // This shortcut describes a complete rank interval, not an
+                // enclosure of a sparse subnormal expansion. Its monotone
+                // comparison still uses the original projected function.
+                if image.needs_rank_strides() { return None; }
                 if let Some(bounds) = image.widened_f32_bounds(path) {
                     return Some((FiniteOrder::F32, bounds));
                 }
