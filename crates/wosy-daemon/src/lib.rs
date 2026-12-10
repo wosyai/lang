@@ -42,3 +42,6 @@ pub mod canonical_check;
 
 #[cfg(all(unix, feature = "compiler-kernel"))]
 pub mod unix_host;
+
+#[cfg(feature = "compiler-kernel")]
+pub mod project_session;
