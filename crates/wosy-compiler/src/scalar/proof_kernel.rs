@@ -81,6 +81,11 @@ pub trait ProofEngine {
     /// work rather than publishing the hypothetical state as a witness.
     fn unresolved_refutation(&self, _: &Self::State) -> Option<Self::Failure> { None }
 
+    /// Distinguish analysis still in progress from a proved refutation.
+    /// A deferred rule keeps the proof open but cannot obscure an exact
+    /// sibling case whose own authority is independent.
+    fn is_deferred_failure(&self, _: &Self::Failure) -> bool { false }
+
     /// Include verified-summary receipts inherited from ordinary execution.
     /// Automatic application, like explicit use, remains subject to the
     /// authority's declaration cycle and contextual invalidation checks.
@@ -199,92 +204,127 @@ struct Branch<S, G> {
     goal: GoalState<G>,
 }
 
+/// Local rule failures can use their own state to identify an unresolved
+/// refutation. A child already did that classification for its exact row;
+/// never reinterpret a confirmed child failure against an ancestor state.
+enum RuleFailure<F> {
+    Local(ProofFailure<F>),
+    Confirmed(ProofFailure<F>),
+}
+impl<F> From<ProofFailure<F>> for RuleFailure<F> {
+    fn from(failure: ProofFailure<F>) -> Self { Self::Local(failure) }
+}
+
+fn record_rule_failure<E: ProofEngine>(
+    engine: &E, unresolved: Option<E::Failure>, failure: ProofFailure<E::Failure>,
+    pending: &mut Option<ProofFailure<E::Failure>>,
+) -> Result<(), ProofFailure<E::Failure>> {
+    let failure = if let Some(reason) = unresolved {
+        ProofFailure { span: failure.span, reason: ProofFailureKind::Goal(reason) }
+    } else if matches!(&failure.reason, ProofFailureKind::Goal(reason) if engine.is_deferred_failure(reason)) {
+        failure
+    } else { return Err(failure); };
+    pending.get_or_insert(failure);
+    Ok(())
+}
+
 fn run<E: ProofEngine>(
     engine: &mut E,
     branch: Branch<E::State, E::Goal>,
     steps: &[RuleFor<E>],
     dependencies: &mut BTreeSet<E::SummaryDependency>,
+    pending: &mut Option<ProofFailure<E::Failure>>,
 ) -> Result<Vec<Branch<E::State, E::Goal>>, ProofFailure<E::Failure>> {
     let mut branches = vec![branch];
     for step in steps {
         let mut next = Vec::new();
         for Branch { state, goal } in branches {
-            let failure = |reason| ProofFailure { span: step.span, reason: ProofFailureKind::Goal(reason) };
-            match &step.rule {
-                ProofRule::Show(proposition) => {
-                    let states = engine.establish_states(state, proposition).map_err(failure)?;
-                    if states.is_empty() { return Err(missing_partition(step.span)); }
-                    for state in states {
-                        let updated = engine.with_established_states(state, proposition);
-                        if updated.is_empty() { return Err(missing_partition(step.span)); }
-                        next.extend(updated.into_iter().map(|state| Branch { state, goal: goal.clone() }));
-                    }
-                }
-                ProofRule::Use(application) => {
-                    let conclusion = match engine.apply(&state, application).map_err(failure)? {
-                        ProofUse::Verified(VerifiedApplication { conclusion, dependencies: selected }) => {
-                            dependencies.extend(selected);
-                            conclusion
-                        }
-                        ProofUse::Induction(InductiveApplication { conclusion }) => conclusion,
-                    };
-                    let specialized = engine.with_established_states(state, &conclusion);
-                    if specialized.is_empty() { return Err(missing_partition(step.span)); }
-                    next.extend(specialized.into_iter().map(|state| Branch { state, goal: goal.clone() }));
-                }
-                ProofRule::Rewrite { equality, occurrence } => {
-                    let states = engine.establish_states(state, equality).map_err(failure)?;
-                    if states.is_empty() { return Err(missing_partition(step.span)); }
-                    let GoalState::Open(current) = goal else {
-                        return Err(ProofFailure { span: step.span, reason: ProofFailureKind::NoOutstandingGoal });
-                    };
-                    let rewritten = engine.rewrite(&current, equality, occurrence).map_err(failure)?;
-                    for state in states {
-                        dependencies.extend(engine.validate_rewrite_transport(&state, &current, &rewritten)
-                            .map_err(failure)?);
-                        next.push(Branch { state, goal: GoalState::Open(rewritten.clone()) });
-                    }
-                }
-                ProofRule::Witness(value) => {
-                    let GoalState::Open(current) = &goal else {
-                        return Err(ProofFailure {
-                            span: step.span,
-                            reason: ProofFailureKind::NoOutstandingGoal,
-                        });
-                    };
-                    let cases = engine.witness_cases(state, current, value).map_err(failure)?;
-                    if cases.is_empty() { return Err(missing_partition(step.span)); }
-                    for (state, domain, predicate) in cases {
-                        let scoped = engine.establish_states(state, &domain).map_err(failure)?;
-                        if scoped.is_empty() { return Err(missing_partition(step.span)); }
-                        for state in scoped {
-                            let closes = engine.establish_states(state, &predicate).map_err(failure)?;
-                            if closes.is_empty() { return Err(missing_partition(step.span)); }
-                            next.extend(closes.into_iter().map(|state| Branch { state, goal: GoalState::Established }));
+            let unresolved = engine.unresolved_refutation(&state);
+            let result = (|| -> Result<(), RuleFailure<E::Failure>> {
+                let failure = |reason| ProofFailure { span: step.span, reason: ProofFailureKind::Goal(reason) };
+                match &step.rule {
+                    ProofRule::Show(proposition) => {
+                        let states = engine.establish_states(state, proposition).map_err(failure)?;
+                        if states.is_empty() { return Err(missing_partition(step.span).into()); }
+                        for state in states {
+                            let updated = engine.with_established_states(state, proposition);
+                            if updated.is_empty() { return Err(missing_partition(step.span).into()); }
+                            next.extend(updated.into_iter().map(|state| Branch { state, goal: goal.clone() }));
                         }
                     }
-                }
-                ProofRule::Cases(cases) => {
-                    let predicates: Vec<_> = cases.iter().map(|case| case.condition.clone()).collect();
-                    let specialized = engine.partition(state, &predicates).map_err(failure)?;
-                    if specialized.is_empty() {
-                        // A state passed by applicable_returns was feasible.
-                        // Losing it at a split is incomplete observation, not
-                        // vacuity and not certification of any sibling path.
-                        return Err(missing_partition(step.span));
-                    }
-                    for (index, state) in specialized {
-                        let nested = match &goal {
-                            GoalState::Open(current) => GoalState::Open(current.clone()),
-                            GoalState::Established => GoalState::Established,
+                    ProofRule::Use(application) => {
+                        let conclusion = match engine.apply(&state, application).map_err(failure)? {
+                            ProofUse::Verified(VerifiedApplication { conclusion, dependencies: selected }) => {
+                                dependencies.extend(selected);
+                                conclusion
+                            }
+                            ProofUse::Induction(InductiveApplication { conclusion }) => conclusion,
                         };
-                        let case = cases.get(index).ok_or(ProofFailure {
-                            span: step.span,
-                            reason: ProofFailureKind::InvalidCaseSelection,
-                        })?;
-                        next.extend(run(engine, Branch { state, goal: nested }, &case.steps, dependencies)?);
+                        let specialized = engine.with_established_states(state, &conclusion);
+                        if specialized.is_empty() { return Err(missing_partition(step.span).into()); }
+                        next.extend(specialized.into_iter().map(|state| Branch { state, goal: goal.clone() }));
+                    }
+                    ProofRule::Rewrite { equality, occurrence } => {
+                        let states = engine.establish_states(state, equality).map_err(failure)?;
+                        if states.is_empty() { return Err(missing_partition(step.span).into()); }
+                        let GoalState::Open(current) = goal else {
+                            return Err(ProofFailure { span: step.span, reason: ProofFailureKind::NoOutstandingGoal }.into());
+                        };
+                        let rewritten = engine.rewrite(&current, equality, occurrence).map_err(failure)?;
+                        for state in states {
+                            dependencies.extend(engine.validate_rewrite_transport(&state, &current, &rewritten)
+                                .map_err(failure)?);
+                            next.push(Branch { state, goal: GoalState::Open(rewritten.clone()) });
+                        }
+                    }
+                    ProofRule::Witness(value) => {
+                        let GoalState::Open(current) = &goal else {
+                            return Err(ProofFailure {
+                                span: step.span,
+                                reason: ProofFailureKind::NoOutstandingGoal,
+                            }.into());
+                        };
+                        let cases = engine.witness_cases(state, current, value).map_err(failure)?;
+                        if cases.is_empty() { return Err(missing_partition(step.span).into()); }
+                        for (state, domain, predicate) in cases {
+                            let scoped = engine.establish_states(state, &domain).map_err(failure)?;
+                            if scoped.is_empty() { return Err(missing_partition(step.span).into()); }
+                            for state in scoped {
+                                let closes = engine.establish_states(state, &predicate).map_err(failure)?;
+                                if closes.is_empty() { return Err(missing_partition(step.span).into()); }
+                                next.extend(closes.into_iter().map(|state| Branch { state, goal: GoalState::Established }));
+                            }
+                        }
+                    }
+                    ProofRule::Cases(cases) => {
+                        let predicates: Vec<_> = cases.iter().map(|case| case.condition.clone()).collect();
+                        let specialized = engine.partition(state, &predicates).map_err(failure)?;
+                        if specialized.is_empty() {
+                            // A state passed by applicable_returns was feasible.
+                            // Losing it at a split is incomplete observation, not
+                            // vacuity and not certification of any sibling path.
+                            return Err(missing_partition(step.span).into());
+                        }
+                        for (index, state) in specialized {
+                            let nested = match &goal {
+                                GoalState::Open(current) => GoalState::Open(current.clone()),
+                                GoalState::Established => GoalState::Established,
+                            };
+                            let case = cases.get(index).ok_or(ProofFailure {
+                                span: step.span,
+                                reason: ProofFailureKind::InvalidCaseSelection,
+                            })?;
+                            next.extend(run(engine, Branch { state, goal: nested }, &case.steps, dependencies, pending)
+                                .map_err(RuleFailure::Confirmed)?);
+                        }
                     }
                 }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => (),
+                Err(RuleFailure::Local(failure)) => record_rule_failure(engine, unresolved, failure, pending)?,
+                Err(RuleFailure::Confirmed(failure)) => return Err(failure),
             }
         }
         branches = next;
@@ -309,39 +349,31 @@ pub fn verify_returning_states<E: ProofEngine>(
     let mut applicable = false;
     let mut pending_refutation = None;
     for (state, goal) in returning_states {
-        let unresolved = engine.unresolved_refutation(&state);
-        let check = (|| {
-            engine.record_observed_dependencies(&state, &mut dependencies);
-            for branch in run(engine, Branch { state, goal: GoalState::Open(goal) }, steps, &mut dependencies)? {
-                match branch.goal {
-                    GoalState::Open(goal) => {
-                        let closed = engine.establish_states(branch.state, &goal)
-                            .map_err(|reason| ProofFailure { span: goal_span, reason: ProofFailureKind::Goal(reason) })?;
-                        if closed.is_empty() { return Err(missing_partition(goal_span)); }
-                        for state in closed {
-                            engine.record_observed_dependencies(&state, &mut dependencies);
-                            engine.record_closed_return(&state);
-                        }
+        engine.record_observed_dependencies(&state, &mut dependencies);
+        let branches = run(engine, Branch { state, goal: GoalState::Open(goal) }, steps,
+            &mut dependencies, &mut pending_refutation)?;
+        for Branch { state, goal } in branches {
+            let unresolved = engine.unresolved_refutation(&state);
+            let closed = match goal {
+                GoalState::Open(goal) => match engine.establish_states(state, &goal) {
+                    Ok(closed) if !closed.is_empty() => closed,
+                    Ok(_) => {
+                        record_rule_failure(engine, unresolved, missing_partition(goal_span), &mut pending_refutation)?;
+                        continue;
                     }
-                    GoalState::Established => {
-                        engine.record_observed_dependencies(&branch.state, &mut dependencies);
-                        engine.record_closed_return(&branch.state);
+                    Err(reason) => {
+                        let failure = ProofFailure { span: goal_span, reason: ProofFailureKind::Goal(reason) };
+                        record_rule_failure(engine, unresolved, failure, &mut pending_refutation)?;
+                        continue;
                     }
-
-                }
-                applicable = true;
+                },
+                GoalState::Established => vec![state],
+            };
+            for state in closed {
+                engine.record_observed_dependencies(&state, &mut dependencies);
+                engine.record_closed_return(&state);
             }
-            Ok(())
-        })();
-        if let Err(failure) = check {
-            let Some(reason) = unresolved else { return Err(failure); };
-            pending_refutation.get_or_insert(ProofFailure {
-                span: failure.span,
-                reason: ProofFailureKind::Goal(reason),
-            });
-            // A different real returning partition can still carry an
-            // exact counterexample. Do not publish a derived certificate
-            // while one partition remains open.
+            applicable = true;
         }
     }
     if let Some(failure) = pending_refutation { return Err(failure); }
@@ -372,6 +404,8 @@ mod tests {
         fn unresolved_refutation(&self, state: &Self::State) -> Option<Self::Failure> {
             state.contains("no inhabited witness").then_some("unclosed")
         }
+
+        fn is_deferred_failure(&self, failure: &Self::Failure) -> bool { *failure == "still open" }
 
         fn establish(&mut self, state: &Self::State, proposition: &Self::Goal) -> Result<(), Self::Failure> {
             state.contains(proposition).then_some(()).ok_or(*proposition)
@@ -414,7 +448,8 @@ mod tests {
         ) -> Result<Vec<(usize, Self::State)>, Self::Failure> {
             let cases: Vec<_> = predicates.iter().enumerate().filter(|(_, guard)| state.contains(*guard))
                 .map(|(index, _)| (index, state.clone())).collect();
-            if cases.len() == 1 { Ok(cases) } else { Err("not a partition") }
+            if cases.len() == 1 || state.contains("two real case rows") { Ok(cases) }
+            else { Err("not a partition") }
         }
     }
 
@@ -431,6 +466,19 @@ mod tests {
         assert!(matches!(verify_returning_states(&mut Facts,
             [(hypothetical, "first"), (BTreeSet::from(["real"]), "real")], goal_span, &[]),
             Err(ProofFailure { reason: ProofFailureKind::Goal("unclosed"), .. })));
+    }
+
+    #[test]
+    fn a_deferred_nested_rule_preserves_both_real_refutation_and_no_partial_certificate() {
+        let state = BTreeSet::from(["two real case rows", "left", "right", "goal"]);
+        let make_cases = |right| [ProofStep { span: STEP, rule: ProofRule::Cases(vec![
+            ProofCase { condition: "left", steps: vec![ProofStep { span: STEP, rule: ProofRule::Show("still open") }] },
+            ProofCase { condition: "right", steps: vec![ProofStep { span: GOAL, rule: ProofRule::Show(right) }] },
+        ]) }];
+        assert_eq!(verify_returning_states(&mut Facts, [(state.clone(), "goal")], GOAL, &make_cases("false")),
+            Err(ProofFailure { span: GOAL, reason: ProofFailureKind::Goal("false") }));
+        assert_eq!(verify_returning_states(&mut Facts, [(state, "goal")], GOAL, &make_cases("goal")),
+            Err(ProofFailure { span: STEP, reason: ProofFailureKind::Goal("still open") }));
     }
 
     #[test]
