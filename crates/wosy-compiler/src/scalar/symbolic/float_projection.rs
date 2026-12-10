@@ -13,6 +13,7 @@ pub struct FloatProjection {
     result: FiniteOrder,
     mapping: FloatMapping,
     lifted_f32: bool,
+    prior: Option<Arc<Self>>,
 }
 
 pub(super) struct DyadicRankBand {
@@ -83,17 +84,27 @@ pub(super) fn significand_rank_bands(order: FiniteOrder) -> Option<Vec<(u64, u64
 impl FloatProjection {
     pub(super) fn new(path: &PathCondition, input: &Value, operation: CoreOperationId,
                       result: FiniteOrder) -> Option<Self> {
-        let (source, source_rank) = FiniteOrder::rank_expression(input)?;
         use CoreOperationId::*;
+        let (source, source_rank, input_order, prior) = match input {
+            Value::FloatProjection(prior) if matches!(operation, FloatFloor | FloatCeil | FloatRoundNearest) =>
+                (prior.source, Arc::clone(&prior.source_rank), prior.result, Some(Arc::new(prior.clone()))),
+            other => {
+                let (source, source_rank) = FiniteOrder::rank_expression(other)?;
+                (source, Arc::new(source_rank), source, None)
+            }
+        };
         let valid = match operation {
-            FloatTrunc => (source, result) == (FiniteOrder::F64, FiniteOrder::F32),
-            FloatExtend => (source, result) == (FiniteOrder::F32, FiniteOrder::F64),
+            FloatTrunc => (input_order, result) == (FiniteOrder::F64, FiniteOrder::F32),
+            FloatExtend => (input_order, result) == (FiniteOrder::F32, FiniteOrder::F64),
             FloatFloor | FloatCeil | FloatRoundNearest =>
-                source == result && matches!(source, FiniteOrder::F32 | FiniteOrder::F64),
+                input_order == result && matches!(input_order, FiniteOrder::F32 | FiniteOrder::F64),
             _ => false,
         };
         if !valid { return None; }
-        let image = Self { source_rank: Arc::new(source_rank), source, result, lifted_f32: false, mapping: FloatMapping::Direct(operation) };
+        if let Some(prior) = prior.as_ref().filter(|prior| prior.rounds_to_integral()) {
+            return Some((**prior).clone());
+        }
+        let image = Self { source_rank, source, result, lifted_f32: false, mapping: FloatMapping::Direct(operation), prior };
         image.rank_bounds(path)?;
         Some(image)
     }
@@ -120,7 +131,7 @@ impl FloatProjection {
             FiniteOrder::F64 => reduced.to_bits(),
             FiniteOrder::Char => return None,
         };
-        let image = Self { source_rank: Arc::new(source_rank), source, result: source, lifted_f32: false,
+        let image = Self { source_rank: Arc::new(source_rank), source, result: source, lifted_f32: false, prior: None,
             mapping: FloatMapping::PowerOfTwoScaleDown { factor } };
         image.rank_bounds(path)?;
         Some(image)
@@ -152,7 +163,7 @@ impl FloatProjection {
         let known = super::pure::integer_bounds(path, &source_rank)?;
         let normal_band = &known.low? >= normal_above.exact_constant()? ||
             &known.high? <= normal_below.exact_constant()?;
-        let image = Self { source_rank: Arc::new(source_rank), source, result: source, lifted_f32: false,
+        let image = Self { source_rank: Arc::new(source_rank), source, result: source, lifted_f32: false, prior: None,
             mapping: FloatMapping::PowerOfTwoScaleUp { factor: factor_bits, divide, normal_band } };
         image.rank_bounds(path)?;
         Some(image)
@@ -177,7 +188,7 @@ impl FloatProjection {
                 if f64::from_bits(*bits).is_finite() && f64::from_bits(*bits) > 0.0 => *bits,
             _ => return None,
         };
-        let image = Self { source_rank: Arc::new(source_rank), source, result: source,
+        let image = Self { source_rank: Arc::new(source_rank), source, result: source, prior: None,
             mapping: FloatMapping::PositiveRoundedScale { factor, divide }, lifted_f32: false };
         // No NaN or infinity is introduced. Both admitted extrema must
         // have finite machine results; only then is the whole lane finite.
@@ -201,16 +212,22 @@ impl FloatProjection {
                 if f64::from_bits(*bits).is_finite() && f64::from_bits(*bits) != 0.0 => *bits,
             _ => return None,
         };
-        let image = Self { source_rank: Arc::new(source_rank), source, result: source,
+        let image = Self { source_rank: Arc::new(source_rank), source, result: source, prior: None,
             mapping: FloatMapping::RoundedTranslation { constant, subtract, mirrored: false }, lifted_f32: false };
         image.rank_bounds(path)?;
         Some(image)
     }
 
     pub(super) fn order(&self) -> FiniteOrder { self.result }
-    pub(super) fn is_integral_round(&self) -> bool {
+    pub(super) fn rounds_to_integral(&self) -> bool {
         matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatFloor | CoreOperationId::FloatCeil
             | CoreOperationId::FloatRoundNearest))
+    }
+
+    pub(super) fn is_integral_round(&self) -> bool {
+        // Authoring all attainable central integral values additionally
+        // requires a complete source rank interval.
+        self.prior.is_none() && self.rounds_to_integral()
     }
 
     pub(super) fn is_widening(&self) -> bool {
@@ -264,11 +281,20 @@ impl FloatProjection {
                 FloatMapping::RoundedTranslation { constant, subtract, mirrored: !mirrored },
             already_odd => already_odd,
         };
-        Some(Self { source_rank: Arc::new(coordinate), mapping, ..self.clone() })
+        let prior = match &self.prior {
+            None => None,
+            Some(prior) => Some(Arc::new(prior.reflected(path)?)),
+        };
+        Some(Self { source_rank: Arc::new(coordinate), mapping, prior, ..self.clone() })
     }
 
     pub(super) fn same_mapping(&self, other: &Self) -> bool {
         if self.source != other.source || self.result != other.result || self.lifted_f32 != other.lifted_f32 { return false; }
+        match (&self.prior, &other.prior) {
+            (None, None) => (),
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) || a.same_mapping(b) => (),
+            _ => return false,
+        }
         match (self.mapping, other.mapping) {
             (FloatMapping::PowerOfTwoScaleUp { factor: a, divide: x, .. },
                 FloatMapping::PowerOfTwoScaleUp { factor: b, divide: y, .. }) => a == b && x == y,
@@ -277,7 +303,10 @@ impl FloatProjection {
     }
 
     pub(super) fn observe_rank(&self, rank: &BigInt) -> Option<Value> {
-        let input = self.source.value_at(u64::try_from(rank).ok()?)?;
+        let input = match &self.prior {
+            Some(prior) => prior.observe_rank(rank)?,
+            None => self.source.value_at(u64::try_from(rank).ok()?)?,
+        };
         let point = super::machine_scalar::finite_float_operation;
         let format = if self.lifted_f32 { FiniteOrder::F32 } else { self.result };
         let output = match self.mapping {
@@ -391,6 +420,7 @@ impl FloatProjection {
 
     fn directed_coordinate(value: &Value) -> Option<(FiniteOrder, Value, Directed)> {
         if let Value::FloatProjection(image) = value {
+            if image.prior.is_some() { return None; }
             let direction = match image.mapping {
                 FloatMapping::Direct(CoreOperationId::FloatFloor) => Directed::Lower,
                 FloatMapping::Direct(CoreOperationId::FloatRoundNearest) => Directed::Nearest,

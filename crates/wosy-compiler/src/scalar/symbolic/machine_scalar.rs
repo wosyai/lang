@@ -319,7 +319,7 @@ pub(super) fn transfer(
                 if let Some(widened) = image.widen_contiguous_f32() { return Some(Value::FloatProjection(widened)); }
             }
             FloatFloor | FloatCeil | FloatRoundNearest
-                if image.is_integral_round() && float_order(*primitive)? == image.order() =>
+                if image.rounds_to_integral() && float_order(*primitive)? == image.order() =>
                 return Some(value.clone()),
             _ => (),
         }

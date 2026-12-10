@@ -153,6 +153,12 @@ impl IntegerQuotient {
 
     pub(super) fn against_constant(&self, point: &BigInt, relation: Relation) -> Condition {
         use Relation::*;
+        if matches!(relation, Eq | Ne) && (point - &self.offset) % &self.step != BigInt::ZERO {
+            // This point lies outside the carrier's residue class; no
+            // original input can satisfy equality. Avoid splitting an
+            // already closed decision into distinct witness fragments.
+            return Condition::Constant(relation == Ne);
+        }
         let not = |condition| Condition::Not(Box::new(condition));
         let next = || self.at_least(&(point + 1_u8));
         let equal = || Condition::And(Box::new(self.at_least(point)), Box::new(not(next())));

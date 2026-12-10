@@ -4952,7 +4952,8 @@ fn scaled_divided_observations_keep_residues_in_witness_and_multibyte_arrays() {
     let selected = evaluator.select_state(&SemanticType::Primitive(SemanticPrimitive::U64), &rows).unwrap();
     assert!(matches!(&selected.value, wosy_compiler::symbolic::SelectedValue::IntegerProgressions { intervals, strides }
         if matches!(&intervals[..], [zero] if zero.low == 0.into() && zero.high == 0.into())
-        && matches!(&strides[..], [band] if band.low == 0.into() && band.high == 76.into() && band.step == 4.into())));
+        && matches!(&strides[..], [band] if band.low == 0.into() && band.high == 76.into() && band.step == 4.into())),
+        "expected the exact stride without artificial subdivisions, got {:?}", selected.value);
 }
 
 #[test]
@@ -5164,5 +5165,37 @@ fn a_sparse_rounded_float_image_does_not_author_an_unattained_rank() {
         else { panic!("real bit observation"); };
     assert!(inspections.pending.is_empty() && !inspections.returns.is_empty());
     assert!(inspections.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
+fn rounding_a_previously_rounded_float_uses_the_same_base_coordinate() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "composed-float-rounding.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(f32) observe = fn(input) {
+            if (input >= -100.0 && input <= 100.0) {
+                f32 scaled = input * 3.0;
+                f32 floored = core.float_floor(scaled);
+                f32 ceiled = core.float_ceil(scaled);
+                f32 same = core.float_round_nearest(floored);
+                ((floored >= 6.0) == (input >= 2.0)) &&
+                    ((ceiled <= 6.0) == (input <= 2.0)) &&
+                    (same == floored)
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed composed float rounding"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("prepared composed rounding"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(!run.returns.is_empty() && run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
