@@ -124,9 +124,11 @@ if (inspect() != 7) { core.system_panic(); };
         let policies = super::test_stdlib_policies();
         let policies = super::ResolvedStdlibPolicies { checked_access: Some(policies.0), integer_modes: Some(policies.1) };
         let other = prepare_initializer_test(source, target);
-        assert!(super::emit_prepared_owner_transport(&other, &transport, policies, None).is_err(),
+        assert!(crate::scalar::PreparedOwnerBuild::admit(&other, &transport).is_err(),
             "even equal text does not authorize a receipt from another live snapshot");
-        let ir = super::emit_prepared_owner_transport(&prepared, &transport, policies, None)
+        let admitted = crate::scalar::PreparedOwnerBuild::admit(&prepared, &transport)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let ir = super::emit_admitted_owner_build(admitted, policies, None)
             .unwrap_or_else(|failure| panic!("{target:?}: {failure}")).into_text();
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
         assert!(!ir.contains("store i1 false, ptr %returned_owned_slot"),

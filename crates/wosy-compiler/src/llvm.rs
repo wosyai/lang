@@ -1419,14 +1419,18 @@ pub(crate) fn emit_prepared_owner_transport(
     stdlib: ResolvedStdlibPolicies<'_>,
     root_exports: Option<(&wosy_syntax::SourceIdentity, &BTreeMap<String, String>)>,
 ) -> Result<LlvmPartition, String> {
-    if !std::ptr::eq(prepared, transport.prepared()) {
-        return Err("owner result transport belongs to another Prepare snapshot".into());
-    }
-    let (rows, origins) = transport.artifact_rows()?;
-    let validation = &crate::scalar::analyze_scalar_build_for_owner_transport(prepared, &origins)?;
-    if !validation.diagnostics().is_empty() {
-        return Err(format!("cannot emit LLVM for an invalid prepared project: {:?}", validation.diagnostics()));
-    }
+    let admitted = crate::scalar::PreparedOwnerBuild::admit(prepared, transport)?;
+    emit_admitted_owner_build(admitted, stdlib, root_exports)
+}
+
+fn emit_admitted_owner_build(
+    admitted: crate::scalar::PreparedOwnerBuild<'_, '_>,
+    stdlib: ResolvedStdlibPolicies<'_>,
+    root_exports: Option<(&wosy_syntax::SourceIdentity, &BTreeMap<String, String>)>,
+) -> Result<LlvmPartition, String> {
+    let (validation, transport, rows) = admitted.into_inputs();
+    let validation = &validation;
+    let prepared = validation.prepared();
     // The project emitter names even a singleton's checked definitions
     // by their project identity. The export wrapper must use that map.
     let exports = root_exports.map(|(root, requested)|

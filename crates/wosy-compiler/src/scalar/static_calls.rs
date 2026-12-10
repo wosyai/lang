@@ -663,6 +663,42 @@ pub fn analyze_scalar_build(prepared: &PreparedScalarProject) -> ScalarBuildVali
     build_layout_result(prepared, results, BuildLayoutAuthority::Ordinary)
 }
 
+/// One admitted ownership Build, borrowing its exact producer. Neither a
+/// regular layout validation nor a set of unattached rows can construct it.
+pub(crate) struct PreparedOwnerBuild<'p, 't> {
+    layout: ScalarBuildValidation<'p>,
+    transport: &'t super::ownership_emission::PreparedProjectedTransport<'p>,
+    rows: Vec<super::ownership_emission::PreparedTransportProducer<'t>>,
+}
+
+impl<'p, 't> PreparedOwnerBuild<'p, 't> {
+    pub(crate) fn admit(
+        prepared: &'p PreparedScalarProject,
+        transport: &'t super::ownership_emission::PreparedProjectedTransport<'p>,
+    ) -> Result<Self, String> {
+        if !std::ptr::eq(prepared, transport.prepared()) {
+            return Err("owner result transport belongs to another Prepare snapshot".into());
+        }
+        let (rows, origins) = transport.artifact_rows()?;
+        let layout = analyze_scalar_build_for_owner_transport(prepared, &origins)?;
+        if !layout.diagnostics().is_empty() {
+            return Err(format!(
+                "cannot emit LLVM for an invalid prepared project: {:?}",
+                layout.diagnostics()
+            ));
+        }
+        Ok(Self { layout, transport, rows })
+    }
+
+    pub(crate) fn into_inputs(self) -> (
+        ScalarBuildValidation<'p>,
+        &'t super::ownership_emission::PreparedProjectedTransport<'p>,
+        Vec<super::ownership_emission::PreparedTransportProducer<'t>>,
+    ) {
+        (self.layout, self.transport, self.rows)
+    }
+}
+
 pub(crate) fn analyze_scalar_build_for_owner_transport<'p>(
     prepared: &'p PreparedScalarProject,
     origins: &super::ownership_emission::PreparedLegacyLexicalOrigins<'_>,
