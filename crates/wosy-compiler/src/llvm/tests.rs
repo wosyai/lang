@@ -348,7 +348,7 @@ struct Packet { u8 first; u32 payload; }
             lanes: layout.lanes, sites: layout.projected_sites, ordinary_callers: vec![],
         };
         let ir = render_prepared_projected_case(&prepared, &plan).unwrap();
-        assert!(ir.contains("published_backing_base"), "{target:?}: {ir}");
+        assert!(ir.contains("returned_backing_field"), "{target:?}: {ir}");
     }
 }
 
