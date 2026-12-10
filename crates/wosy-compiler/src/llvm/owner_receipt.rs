@@ -1073,7 +1073,7 @@ fn bind_projected_producer_body<'ctx, 'p>(
 /// producers are not given one common ABI or ordered by emitted name.
 #[cfg(test)]
 #[derive(Default)]
-struct OverloadTransport<'p> {
+struct ReservedTransport<'p> {
     plain: Option<&'p ProjectedProducerDefinition<'p>>,
     generic: BTreeMap<&'p crate::SemanticInstanceId, &'p ProjectedProducerDefinition<'p>>,
 }
@@ -1081,11 +1081,9 @@ struct OverloadTransport<'p> {
 #[cfg(test)]
 pub(super) struct ProjectedPartition<'p> {
     named: HashMap<(usize, usize), &'p ProjectedProducerDefinition<'p>>,
-    generic: HashMap<(usize, usize), BTreeMap<&'p crate::SemanticInstanceId, &'p ProjectedProducerDefinition<'p>>>,
-    overloaded: HashMap<(usize, usize, usize), OverloadTransport<'p>>,
-    declared_overloads: HashMap<(&'p crate::SemanticExecutionAddress, Option<&'p crate::SemanticInstanceId>), std::sync::Arc<str>>,
+    reserved: HashMap<(usize, usize, Option<usize>), ReservedTransport<'p>>,
     specialized: HashMap<String, &'p ProjectedProducerDefinition<'p>>,
-    declared: HashMap<(&'p crate::SemanticExecutionAddress, &'p crate::SemanticInstanceId), std::sync::Arc<str>>,
+    declared: HashMap<(&'p crate::SemanticExecutionAddress, Option<&'p crate::SemanticInstanceId>), std::sync::Arc<str>>,
     lexical: HashMap<(usize, usize), Vec<&'p ProjectedProducerDefinition<'p>>>,
     callers: HashMap<(usize, usize), Vec<ProjectedCallerCase<'p>>>,
     generic_callers: HashMap<(usize, usize), BTreeMap<&'p crate::SemanticInstanceId, Vec<ProjectedCallerCase<'p>>>>,
@@ -1098,8 +1096,7 @@ impl<'p> ProjectedPartition<'p> {
     pub(super) fn new(
         project: &ScalarProject, definitions: &[&'p ProjectedProducerDefinition<'p>],
     ) -> Result<Self, String> {
-        let mut rows = Self { named: HashMap::new(), generic: HashMap::new(), specialized: HashMap::new(),
-            overloaded: HashMap::new(), declared_overloads: HashMap::new(),
+        let mut rows = Self { named: HashMap::new(), reserved: HashMap::new(), specialized: HashMap::new(),
             declared: HashMap::new(), lexical: HashMap::new(), callers: HashMap::new(), generic_callers: HashMap::new(),
             specialized_callers: HashMap::new(), startup: HashMap::new() };
         let mut scopes = HashSet::new();
@@ -1108,14 +1105,13 @@ impl<'p> ProjectedPartition<'p> {
             if !scopes.insert((definition.scope, definition.instance)) {
                 return Err("multiple projected producers target the same prepared execution scope".into());
             }
-            if let Some(arm) = definition.overload_arm() {
+            let arm = definition.overload_arm();
+            if arm.is_some() || definition.instance.is_some() {
                 let (module, item) = definition.definition;
-                let entries = rows.overloaded.entry((module, item, arm)).or_default();
+                let entries = rows.reserved.entry((module, item, arm)).or_default();
                 if let Some(instance) = definition.instance {
                     entries.generic.insert(instance, definition);
                 } else { entries.plain = Some(definition); }
-            } else if let Some(instance) = definition.instance {
-                rows.generic.entry(definition.definition).or_default().insert(instance, definition);
             } else if definition.is_named() {
                 rows.named.insert(definition.definition, definition);
             } else {
@@ -1153,65 +1149,53 @@ impl<'p> ProjectedPartition<'p> {
         &mut self, site: (usize, usize), arm: Option<usize>,
         substitutions: &BTreeMap<String, ScalarType>, emitted: &str,
     ) -> Result<Option<&'p ProjectedProducerDefinition<'p>>, String> {
-        if let Some(arm) = arm {
-            let Some(variants) = self.overloaded.get(&(site.0, site.1, arm)) else { return Ok(None); };
-            let prepared = variants.plain.or_else(|| variants.generic.values().next().copied())
-                .ok_or("missing prepared overload reservation")?.prepared;
-            let template = prepared.bind_emission_template(site.0, site.1, Some(arm))
-                .ok_or("emitted overload has no exact Prepare arm")?;
-            let (instance, plan) = if template.generic_arity == 0 {
-                if !substitutions.is_empty() { return Err("non-generic overload received a substitution".into()); }
-                let Some(plan) = variants.plain else { return Ok(None); };
-                (None, plan)
-            } else {
-                let exact = prepared.bind_emission_instance(site.0, site.1, Some(arm), substitutions)
-                    .ok_or("emitted overload substitutions do not bind to the exact Prepare template")?;
-                let Some((&instance, &plan)) = variants.generic.get_key_value(&exact) else { return Ok(None); };
-                (Some(instance), plan)
-            };
-            if self.specialized.insert(emitted.to_owned(), plan).is_some()
-                || self.declared_overloads.insert((plan.scope, instance), emitted.into()).is_some()
-            { return Err("duplicate emitted definition for one Ownership overload arm".into()); }
-            return Ok(Some(plan));
-        }
-        let variants = self.generic.get(&site);
-        let callers = self.generic_callers.get_mut(&site);
-        let prepared = variants.and_then(|rows| rows.values().next().map(|plan| plan.prepared))
+        let variants = self.reserved.get(&(site.0, site.1, arm));
+        let callers = (arm.is_none()).then(|| self.generic_callers.get_mut(&site)).flatten();
+        let prepared = variants.and_then(|entries| entries.plain.or_else(|| entries.generic.values().next().copied()))
+            .map(|plan| plan.prepared)
             .or_else(|| callers.as_ref()?.values().find_map(|cases| cases.first().map(|case| case.definition.prepared)));
         let Some(prepared) = prepared else { return Ok(None); };
-        let active = prepared.bind_emission_instance(site.0, site.1, arm, substitutions)
-            .ok_or("emitted generic substitutions do not bind to the exact Prepare template")?;
-        if let Some(cases) = callers.and_then(|rows| rows.remove(&active)) {
-            if self.specialized_callers.insert(emitted.to_owned(), cases).is_some() {
-                return Err("duplicate emitted entry for one specialized caller".into());
+        let template = prepared.bind_emission_template(site.0, site.1, arm)
+            .ok_or("emitted reservation has no exact Prepare body")?;
+        let active = if template.generic_arity == 0 {
+            if !substitutions.is_empty() { return Err("non-generic body received a substitution".into()); }
+            None
+        } else {
+            Some(prepared.bind_emission_instance(site.0, site.1, arm, substitutions)
+                .ok_or("emitted substitutions do not bind to the exact Prepare template")?)
+        };
+        if let Some(active) = active.as_ref() {
+            if let Some(cases) = callers.and_then(|rows| rows.remove(active)) {
+                if self.specialized_callers.insert(emitted.to_owned(), cases).is_some() {
+                    return Err("duplicate emitted entry for one specialized caller".into());
+                }
             }
         }
-        let Some((&instance, &plan)) = variants.and_then(|rows| rows.get_key_value(&active)) else { return Ok(None); };
+        let Some(variants) = variants else { return Ok(None); };
+        let selected = match active.as_ref() {
+            Some(id) => variants.generic.get_key_value(id).map(|(&id, &plan)| (Some(id), plan)),
+            None => variants.plain.map(|plan| (None, plan)),
+        };
+        let Some((instance, plan)) = selected else { return Ok(None); };
         if self.specialized.insert(emitted.to_owned(), plan).is_some()
             || self.declared.insert((plan.scope, instance), emitted.into()).is_some()
         {
-            return Err("duplicate emitted definition for one Ownership specialization".into());
+            return Err("duplicate emitted definition for one Ownership reservation".into());
         }
         Ok(Some(plan))
     }
 
     pub(super) fn finish_specialization_reservations(&mut self) -> Result<(), String> {
-        if self.generic.values().map(BTreeMap::len).sum::<usize>() != self.declared.len() {
-            return Err("required projected specialization has no authorized emitted definition".into());
-        }
-        if self.overloaded.values().map(|row| usize::from(row.plain.is_some()) + row.generic.len()).sum::<usize>() != self.declared_overloads.len() {
-            return Err("required projected overload has no authorized emitted definition".into());
+        if self.reserved.values().map(|row| usize::from(row.plain.is_some()) + row.generic.len()).sum::<usize>() != self.declared.len() {
+            return Err("required projected reservation has no authorized emitted definition".into());
         }
         if self.generic_callers.values().any(|rows| !rows.is_empty()) {
             return Err("projected call belongs to a specialization not emitted by Prepare".into());
         }
         for case in self.callers.values_mut().chain(self.startup.values_mut()).chain(self.specialized_callers.values_mut()).flatten() {
-            if case.definition.overload_arm().is_some() {
-                case.specialized_symbol = Some(self.declared_overloads.get(&(case.definition.scope, case.definition.instance))
-                    .ok_or("projected call has no matching overload LLVM entry")?.clone());
-            } else if let Some(instance) = case.definition.instance {
-                case.specialized_symbol = Some(self.declared.get(&(case.definition.scope, instance))
-                    .ok_or("projected call has no matching specialized LLVM entry")?.clone());
+            let key = (case.definition.scope, case.definition.instance);
+            if let Some(symbol) = self.declared.get(&key) {
+                case.specialized_symbol = Some(symbol.clone());
             }
         }
         Ok(())
