@@ -40,7 +40,7 @@ impl Path {
         path
     }
 
-    fn stored(storage: &SemanticStorageFact) -> Self {
+    pub(super) fn stored(storage: &SemanticStorageFact) -> Self {
         Self { root: PathRoot::Storage(storage.clone()), segments: Vec::new() }
     }
 
@@ -49,6 +49,11 @@ impl Path {
             PathRoot::Storage(storage) => Some(storage),
             PathRoot::Value { .. } => None,
         }
+    }
+
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
+        self.root == other.root && (self.segments.starts_with(&other.segments)
+            || other.segments.starts_with(&self.segments))
     }
 
     pub(super) fn origin(&self) -> OriginKey {

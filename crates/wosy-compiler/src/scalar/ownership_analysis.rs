@@ -668,20 +668,25 @@ pub(super) fn local_region_proof(
     inventory: &RegionInventory,
     acquisitions: &[usize],
     members: &[Placement],
+    fields: &[ownership_resources::FieldPlacement],
     scalar_placements: &[ScalarPlacement],
 ) -> Result<AnchoredRegionProof, OpenReleaseSchedule> {
     let route = ownership_resources::local_region_lifetime(
         local, observed, instance, inventory, ownership_resources::LocalRegionPlacements {
-            acquisitions, members, value_only: scalar_placements,
+            acquisitions, members, fields, value_only: scalar_placements,
         }).map_err(OpenReleaseSchedule::Route)?;
     require_no_violations(local, &route.obligations)?;
     let ports = local.resource_ports();
     let owner = ports.bindings.get(instance.binding).ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
     let acquired = acquisitions.iter().map(|&edge| edge_anchor(local, edge)).collect::<Result<_, _>>()?;
-    let members = members.iter().map(|row| {
+    let mut members = members.iter().map(|row| {
         let member = ports.bindings.get(row.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
         Ok((member.clone(), edge_anchor(local, row.materialization)?))
-    }).collect::<Result<_, _>>()?;
+    }).collect::<Result<Vec<_>, _>>()?;
+    for field in fields {
+        let member = ports.fields.get(field.qualification).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        members.push((member.clone(), edge_anchor(local, field.materialization)?));
+    }
     let authored_discharges = route.discharges.into_iter().map(|edge| edge_anchor(local, edge)).collect::<Result<_, _>>()?;
     Ok(AnchoredRegionProof { owner, acquired, members, authored_discharges })
 }

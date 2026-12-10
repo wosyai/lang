@@ -5,6 +5,7 @@
 use super::ownership_flow::{reaching_loans, BodyObservations, LocalOriginFacts, OriginKey, TransferTarget};
 use super::ownership_origins::{Graph, Origins, Point};
 use super::ownership_prepare::{AccessIntent, AllocatorSelection, PlaceRoot, ResourceIntent, ValueSource};
+use super::ownership_subplaces::{place_path, FieldDestination, Path};
 use super::{ScalarReferenceMutability, SemanticExecutionAddress, SemanticFlowPoint, SemanticLocalSlot, SemanticNode, SemanticStorageFact, SemanticType};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -719,9 +720,16 @@ pub(super) fn region_demands(facts: &LocalOriginFacts, observed: &BodyObservatio
 
 /// Candidate local region proof. Acquisition is supplied by the checked
 /// placement decision, not inferred from constructing an allocator value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FieldPlacement {
+    pub(super) qualification: usize,
+    pub(super) materialization: usize,
+}
+
 pub(super) struct LocalRegionPlacements<'a> {
     pub(super) acquisitions: &'a [usize],
     pub(super) members: &'a [Placement],
+    pub(super) fields: &'a [FieldPlacement],
     pub(super) value_only: &'a [ScalarPlacement],
 }
 
@@ -737,7 +745,7 @@ pub(super) fn local_region_lifetime(
     inventory: &RegionInventory,
     placements: LocalRegionPlacements<'_>,
 ) -> Result<LocalRegionRoute, PendingRoute> {
-    let LocalRegionPlacements { acquisitions, members, value_only } = placements;
+    let LocalRegionPlacements { acquisitions, members, fields, value_only } = placements;
     let region = inventory.demands.get(&instance).ok_or(PendingRoute::UnknownHolder)?;
     let site = facts.bindings.get(instance.binding).ok_or(PendingRoute::UnknownHolder)?;
     if acquisitions.is_empty() || site.install != instance.installed_at
@@ -758,37 +766,69 @@ pub(super) fn local_region_lifetime(
     if !inventory.unknown_members.is_empty() {
         return Err(PendingRoute::UnresolvedRelease);
     }
-    let mut concrete = HashMap::new();
-    let seen = members.iter().map(|placement| (placement.receiver, *placement)).collect::<BTreeMap<_, _>>();
-    if seen.len() != members.len() { return Err(PendingRoute::UnknownPlacement); }
-    for &subject in &region.members {
-        let RegionSubject::Binding(index) = subject else { return Err(PendingRoute::UnresolvedTransport); };
-        let binding = facts.bindings.get(index).ok_or(PendingRoute::UnknownHolder)?;
-        let Some(placement) = seen.get(&index) else {
-            if value_only.get(index) == Some(&ScalarPlacement::ValueOnly) { continue; }
-            return Err(PendingRoute::UnknownPlacement);
-        };
-        let edge = facts.graph.edges.get(placement.materialization).ok_or(PendingRoute::UnknownPlacement)?;
-        if binding.success_edge.map_or(edge.from != binding.install, |success| success != placement.materialization) {
-            return Err(PendingRoute::UnknownPlacement);
-        }
-        if !matches!(binding.storage, SemanticStorageFact::Local(_))
-            || concrete.insert(&binding.storage, index).is_some()
-        {
-            return Err(PendingRoute::UnknownHolder);
-        }
-        overlay.entry(placement.materialization).or_default().push(RegionTransition::ObserveMember(holder));
+    let mut concrete = HashMap::<SemanticStorageFact, Vec<Path>>::new();
+    let mut supplied = members.iter().map(|placement| (placement.receiver, *placement)).collect::<BTreeMap<_, _>>();
+    let mut supplied_fields = fields.iter().map(|placement| (placement.qualification, *placement))
+        .collect::<BTreeMap<_, _>>();
+    if supplied.len() != members.len() || supplied_fields.len() != fields.len() {
+        return Err(PendingRoute::UnknownPlacement);
     }
-    if seen.len() != concrete.len() { return Err(PendingRoute::UnknownPlacement); }
-    let is_member_place = |root: &PlaceRoot| {
-        matches!(root, PlaceRoot::Storage(storage) if concrete.contains_key(storage))
+    for &subject in &region.members {
+        let (path, materialization) = match subject {
+            RegionSubject::Binding(index) => {
+                let binding = facts.bindings.get(index).ok_or(PendingRoute::UnknownHolder)?;
+                let Some(placement) = supplied.remove(&index) else {
+                    if value_only.get(index) == Some(&ScalarPlacement::ValueOnly) { continue; }
+                    return Err(PendingRoute::UnknownPlacement);
+                };
+                let edge = facts.graph.edges.get(placement.materialization).ok_or(PendingRoute::UnknownPlacement)?;
+                if binding.success_edge.map_or(edge.from != binding.install, |success| success != placement.materialization) {
+                    return Err(PendingRoute::UnknownPlacement);
+                }
+                (Path::stored(&binding.storage), placement.materialization)
+            }
+            RegionSubject::QualifiedField(index) => {
+                let placement = supplied_fields.remove(&index).ok_or(PendingRoute::UnknownPlacement)?;
+                let field = facts.qualified_fields.get(index).ok_or(PendingRoute::UnknownHolder)?;
+                if facts.graph.edges.get(placement.materialization).is_none_or(|edge| edge.from != field.at) {
+                    return Err(PendingRoute::UnknownPlacement);
+                }
+                let route = facts.qualified_field_routes.get(index)
+                    .filter(|route| route.qualification == index && !route.open)
+                    .ok_or(PendingRoute::UnresolvedTransport)?;
+                let [destination] = route.destinations.as_slice() else { return Err(PendingRoute::UnresolvedTransport); };
+                let FieldDestination::Installed(path) = &destination.destination
+                    else { return Err(PendingRoute::Escape); };
+                (path.clone(), placement.materialization)
+            }
+        };
+        let Some(storage @ SemanticStorageFact::Local(_)) = path.storage_root()
+            else { return Err(PendingRoute::UnknownHolder); };
+        concrete.entry(storage.clone()).or_default().push(path);
+        overlay.entry(materialization).or_default().push(RegionTransition::ObserveMember(holder));
+    }
+    if !supplied.is_empty() || !supplied_fields.is_empty() {
+        return Err(PendingRoute::UnknownPlacement);
+    }
+    let member_storage = |root: &PlaceRoot| matches!(root,
+        PlaceRoot::Storage(storage) if concrete.contains_key(storage));
+    let member_place = |place: &super::ownership_prepare::PreparedPlace| -> Option<bool> {
+        let PlaceRoot::Storage(storage) = &place.root else { return Some(false); };
+        let Some(fields) = concrete.get(storage) else { return Some(false); };
+        let path = place_path(place)?;
+        Some(fields.iter().any(|member| member.overlaps(&path)))
     };
+    if facts.places.iter().any(|row| reachable[facts.points[&row.point].0]
+        && member_place(&row.place).is_none())
+    {
+        return Err(PendingRoute::UnresolvedTransport);
+    }
     let member_loan = |loan: super::ownership_origins::Loan| facts.sites.get(loan.0)
-        .is_some_and(|site| is_member_place(&site.place.root));
+        .is_some_and(|site| member_place(&site.place).unwrap_or(true));
     let mut solver = Origins::new(&facts.graph);
     solver.demand(observed.captured_call_values.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
     solver.demand(observed.captured_publications.iter().filter_map(|row| row.origin.map(|origin| (row.point, origin))));
-    if observed.moved_storage.iter().any(|row| is_member_place(&row.place.root))
+    if observed.moved_storage.iter().any(|row| member_place(&row.place).unwrap_or(true))
         || observed.call_ports.arguments.iter().flat_map(|ports| ports.values().flatten()).copied().any(member_loan)
         || observed.call_ports.projected_arguments.iter().flat_map(|(_, ports)| ports).copied().any(member_loan)
         || observed.captured_call_values.iter().flat_map(|row| &row.possible_loans).copied().any(member_loan)
@@ -798,15 +838,15 @@ pub(super) fn local_region_lifetime(
         || observed.environment_cells.iter().any(|cell| cell.cell.owner == facts.root
             && concrete.contains_key(&cell.cell.storage))
         || facts.places.iter().any(|row| row.intent == AccessIntent::ExposeRawAddress
-            && is_member_place(&row.place.root) && reachable[facts.points[&row.point].0])
+            && member_place(&row.place).unwrap_or(true) && reachable[facts.points[&row.point].0])
     {
         return Err(PendingRoute::Escape);
     }
-    let selected_reads: BTreeSet<_> = facts.places.iter().filter(|row| is_member_place(&row.place.root))
+    let selected_reads: BTreeSet<_> = facts.places.iter().filter(|row| member_place(&row.place) == Some(true))
         .map(|row| facts.points[&row.point])
         .chain(facts.value_sources.iter().filter(|row| match &row.source {
-            ValueSource::Named(root) => is_member_place(root),
-            ValueSource::Place(place) => is_member_place(&place.root),
+            ValueSource::Named(root) => member_storage(root),
+            ValueSource::Place(place) => member_place(place).unwrap_or(true),
             _ => false,
         }).map(|row| facts.points[&row.point]))
         .chain(observed.referent_uses.iter().filter(|row|
@@ -846,7 +886,7 @@ pub(super) fn local_region_lifetime(
                 if member_loan(loan) { return false; }
                 super::ownership_conflicts::resolved_loan_place(facts, &mut solver, loan)
                     .is_some_and(|place| matches!(place.root,
-                        PlaceRoot::Storage(SemanticStorageFact::Local(_))) && !is_member_place(&place.root))
+                        PlaceRoot::Storage(SemanticStorageFact::Local(_))) && member_place(&place) == Some(false))
             });
             if !all_local_nonmembers { return Err(PendingRoute::DependentLoan); }
             discharges.insert(row.edge);
