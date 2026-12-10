@@ -1034,6 +1034,7 @@ pub(super) struct CapturedPublication {
     pub(super) descriptor: usize,
     pub(super) source: SemanticCaptureFact,
     pub(super) point: Point,
+    pub(super) projection: Option<Vec<super::ownership_subplaces::Segment>>,
     pub(super) origin: Option<Origin>,
     pub(super) possible_loans: Vec<Loan>,
 }
@@ -1044,20 +1045,51 @@ fn captured_publications(
     solver: &mut Origins<'_>,
 ) -> Vec<CapturedPublication> {
     use super::ownership_closures::DescriptorDemand;
-    let mut uses = Vec::new();
-    for observed in descriptors {
-        if !matches!(observed.demand, DescriptorDemand::Publication { .. }) {
-            continue;
+    fn has_open_leaves(ty: &SemanticType) -> bool {
+        match ty {
+            SemanticType::CheckedReference { .. } | SemanticType::Struct { .. }
+                | SemanticType::Enum { .. } | SemanticType::TypeParameter(_) | SemanticType::Callable { .. } => true,
+            SemanticType::Array { element, .. } | SemanticType::RuntimeArray { element } => has_open_leaves(element),
+            SemanticType::Primitive(_) | SemanticType::RawPointer(_) => false,
         }
+    }
+    let mut uses = Vec::new();
+    let mut local_paths = None;
+    for observed in descriptors {
+        if !matches!(observed.demand, DescriptorDemand::Publication { .. }) { continue; }
         for &descriptor in &observed.constructions {
             for cell in &facts.closures[descriptor].construction.cells {
-                if !matches!(cell.ty, SemanticType::CheckedReference { .. }) {
+                if !has_open_leaves(&cell.ty) { continue; }
+                let own = cell.owner == facts.root;
+                if matches!(cell.ty, SemanticType::CheckedReference { .. }) {
+                    let origin = own.then(|| facts.keys.get(&OriginKey::Slot(cell.storage.clone())).copied()).flatten();
+                    uses.push(CapturedPublication { descriptor, source: cell.clone(), point: observed.point,
+                        projection: Some(Vec::new()), origin, possible_loans: Vec::new() });
                     continue;
                 }
-                let origin = (cell.owner == facts.root).then(||
-                    facts.keys.get(&OriginKey::Slot(cell.storage.clone())).copied()).flatten();
+                // A capture of an aggregate keeps demand-driven leaves
+                // already known to Prepare. Until there is an exact leaf
+                // inventory for this publication, keep the remainder open.
+                if own {
+                    let by_storage = local_paths.get_or_insert_with(|| {
+                        let mut index = HashMap::<_, Vec<_>>::new();
+                        for (key, &origin) in &facts.keys {
+                            if let OriginKey::Subplace(path) = key {
+                                if let Some(storage) = path.storage_root() {
+                                    index.entry(storage).or_default().push((path.suffix(), origin));
+                                }
+                            }
+                        }
+                        for paths in index.values_mut() { paths.sort_unstable_by_key(|(_, origin)| *origin); }
+                        index
+                    });
+                    for &(path, origin) in by_storage.get(&cell.storage).into_iter().flatten() {
+                        uses.push(CapturedPublication { descriptor, source: cell.clone(), point: observed.point,
+                            projection: Some(path.to_vec()), origin: Some(origin), possible_loans: Vec::new() });
+                    }
+                }
                 uses.push(CapturedPublication { descriptor, source: cell.clone(), point: observed.point,
-                    origin, possible_loans: Vec::new() });
+                    projection: None, origin: None, possible_loans: Vec::new() });
             }
         }
     }

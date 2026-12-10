@@ -10,7 +10,7 @@ use super::ownership_origins::Loan;
 use super::ownership_subplaces::{place_path, Path};
 use super::ownership_prepare::PlaceRoot;
 use std::collections::BTreeSet;
-use super::{SemanticCaptureFact, SemanticFlowPoint, SemanticLocalSlot, SemanticStorageFact, SemanticType};
+use super::{SemanticCaptureFact, SemanticFlowPoint, SemanticLocalSlot, SemanticStorageFact};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum EnvironmentChannel {
@@ -39,6 +39,7 @@ pub(super) enum CaptureDependency {
 pub(super) struct CapturedBackingAtPublication {
     pub(super) descriptor_at: SemanticFlowPoint,
     pub(super) published_at: SemanticFlowPoint,
+    pub(super) projection: Option<Vec<super::ownership_subplaces::Segment>>,
     pub(super) dependencies: Vec<CaptureDependency>,
 }
 
@@ -163,16 +164,15 @@ pub(super) fn ownership_environments(
         let boundaries = cell.publications.iter().chain(&cell.pending_uses).filter_map(|&index|
             boundary(local, observed, cell, index)).collect();
         let mut reference_dependencies = Vec::new();
-        if matches!(cell.cell.ty, SemanticType::CheckedReference { .. }) {
-            for row in observed.captured_publications.iter().filter(|row| row.source == cell.cell) {
-                let Some(site) = local.closures.get(row.descriptor) else { continue; };
-                let dependencies = dependencies(&row.possible_loans);
-                reference_dependencies.push(CapturedBackingAtPublication {
-                    descriptor_at: local.point_anchors[site.at.0],
-                    published_at: local.point_anchors[row.point.0],
-                    dependencies,
-                });
-            }
+        for row in observed.captured_publications.iter().filter(|row| row.source == cell.cell) {
+            let Some(site) = local.closures.get(row.descriptor) else { continue; };
+            let dependencies = dependencies(&row.possible_loans);
+            reference_dependencies.push(CapturedBackingAtPublication {
+                descriptor_at: local.point_anchors[site.at.0],
+                published_at: local.point_anchors[row.point.0],
+                projection: row.projection.clone(),
+                dependencies,
+            });
         }
         LexicalOwnerPlan { cell: cell.cell.clone(), placement: cell.placement,
             logical_owner, boundaries, reference_dependencies }
