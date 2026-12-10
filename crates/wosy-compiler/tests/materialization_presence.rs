@@ -12,6 +12,10 @@ struct Packet { u8 value; }
 unit() inspect = fn {
     Packet packet =? { .value = 7; };
 };
+unit(u64) inspect_array = fn(count) {
+    u16(u64) factory = fn(index) { 7 };
+    u16[] generated =? [factory; count];
+};
 %%end"#.into(), &[]);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let prepared = prepare_scalar_project(
@@ -24,5 +28,9 @@ unit() inspect = fn {
         assert!(llvm.contains("allocation_failed") && llvm.contains("allocation_present"));
         assert!(!llvm.contains("object_materialized"));
         assert!(!llvm.contains("object_constructor_destination"));
+        assert!(llvm.contains("allocation_size_overflow"));
+        assert!(llvm.lines().any(|line| line.contains("allocation_present") && line.contains("phi i1")));
+        assert!(!llvm.contains("generated_storage_present"));
+        assert!(!llvm.contains("generated_live_extent"));
     }
 }

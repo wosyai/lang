@@ -1327,6 +1327,7 @@ pub(super) fn emit_array_binding_backing<'ctx, 'module>(
     qualifier: Option<ArrayAllocatorSelection<'ctx>>,
 ) -> Result<(PointerValue<'ctx>, inkwell::values::StructValue<'ctx>), String> {
     describe_array_attempt(context, state, element, length, qualifier, AllocationFailure::Panic)
+        .map(|row| (row.data, row.descriptor))
 }
 
 /// Only explicit fallible materialization uses this path. It creates no
@@ -1338,8 +1339,15 @@ pub(super) fn emit_fallible_array_backing<'ctx, 'module>(
     element: &ScalarType,
     length: inkwell::values::IntValue<'ctx>,
     qualifier: Option<ArrayAllocatorSelection<'ctx>>,
-) -> Result<(PointerValue<'ctx>, StructValue<'ctx>), String> {
+) -> Result<ArrayMaterialization<'ctx>, String> {
     describe_array_attempt(context, state, element, length, qualifier, AllocationFailure::Nullable)
+}
+
+pub(super) struct ArrayMaterialization<'ctx> {
+    pub(super) data: PointerValue<'ctx>,
+    pub(super) descriptor: StructValue<'ctx>,
+    pub(super) present: inkwell::values::IntValue<'ctx>,
+    pub(super) live_extent: inkwell::values::IntValue<'ctx>,
 }
 
 #[derive(Clone, Copy)]
@@ -1352,7 +1360,7 @@ fn describe_array_attempt<'ctx, 'module>(
     length: inkwell::values::IntValue<'ctx>,
     qualifier: Option<ArrayAllocatorSelection<'ctx>>,
     failure: AllocationFailure,
-) -> Result<(PointerValue<'ctx>, StructValue<'ctx>), String> {
+) -> Result<ArrayMaterialization<'ctx>, String> {
     let PhysicalBacking { pointer, release, present } =
         emit_physical_backing(context, state, element, length, qualifier, failure)?;
     let length = if matches!(failure, AllocationFailure::Nullable) {
@@ -1366,7 +1374,7 @@ fn describe_array_attempt<'ctx, 'module>(
         Some(release) => runtime_array::with_release(state.builder, descriptor, release)?,
         None => descriptor,
     };
-    Ok((pointer, descriptor))
+    Ok(ArrayMaterialization { data: pointer, descriptor, present, live_extent: length })
 }
 
 /// A materialized nominal object has one physical element, but no runtime

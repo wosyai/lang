@@ -1057,20 +1057,19 @@ pub(super) fn emit_fallible_array_literal<'ctx, 'module>(
         return Err("fallible array literal has no runtime-array storage type".into());
     };
     let extent = context.i64_type().const_int(elements.len() as u64, false);
-    let (data, descriptor) = super::ownership::emit_fallible_array_backing(
+    let allocation = super::ownership::emit_fallible_array_backing(
         context, state, element, extent, allocator,
     )?;
     let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
         .ok_or("fallible array initialization outside a function")?;
     let write = context.append_basic_block(function, "array_initializer_reached");
     let end = context.append_basic_block(function, "array_attempt_join");
-    let present = state.builder.build_is_not_null(data, "array_has_destination").map_err(builder_error)?;
-    state.builder.build_conditional_branch(present, write, end).map_err(builder_error)?;
+    state.builder.build_conditional_branch(allocation.present, write, end).map_err(builder_error)?;
     state.builder.position_at_end(write);
-    initialize_runtime_array_literal(context, state, data, element, elements, path)?;
+    initialize_runtime_array_literal(context, state, allocation.data, element, elements, path)?;
     state.builder.build_unconditional_branch(end).map_err(builder_error)?;
     state.builder.position_at_end(end);
-    Ok(EmitValue::Basic(descriptor.into()))
+    Ok(EmitValue::Basic(allocation.descriptor.into()))
 }
 
 pub(super) fn initialize_runtime_array_literal<'ctx, 'module>(
@@ -1491,11 +1490,8 @@ fn emit_generated_array_storage<'ctx, 'module>(
         };
         (storage, None, extent)
     } else if fallible {
-        let (data, descriptor) = super::ownership::emit_fallible_array_backing(context, state, element, extent, allocator)?;
-        let materialized = state.builder.build_is_not_null(data, "generated_storage_present").map_err(builder_error)?;
-        let live_extent = state.builder.build_select(materialized, extent, context.i64_type().const_zero(),
-            "generated_live_extent").map_err(builder_error)?.into_int_value();
-        (data, Some(descriptor), live_extent)
+        let row = super::ownership::emit_fallible_array_backing(context, state, element, extent, allocator)?;
+        (row.data, Some(row.descriptor), row.live_extent)
     } else {
         let (data, descriptor) = super::ownership::emit_array_binding_backing(context, state, element, extent, allocator)?;
         (data, Some(descriptor), extent)
