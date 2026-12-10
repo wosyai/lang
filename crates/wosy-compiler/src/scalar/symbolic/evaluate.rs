@@ -2983,6 +2983,51 @@ impl PlaceObservations {
         Some(result)
     }
 
+    /// Forget precisely the bound input and the initial cells observed
+    /// from arrays belonging to it. Callers still owe the complementary
+    /// coverage proof and must check that no other fresh symbol escaped.
+    /// An index derived within the binder can select different cells as
+    /// the quantified value changes; that needs a relation beyond product
+    /// projection, so refuse that case instead of erasing correlations.
+    pub fn project_quantified_input_out(
+        &self, path: &PathCondition, value: &Value, boundary: &super::InputBoundary,
+    ) -> Option<(PathCondition, Self)> {
+        let mut projected = path.clone();
+        let mut observations = self.clone();
+        let mut pending = vec![value];
+        let mut owned = BTreeSet::new();
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Unit => (),
+                Value::Record(record) => pending.extend(record.fields.values()),
+                Value::Enumeration(row) => pending.extend(row.payload.iter()),
+                Value::SparseArray(array) => {
+                    let instance = &array.cells.instance;
+                    if !boundary.includes(&instance.0) || array.extent.exact_constant().is_none() {
+                        return None;
+                    }
+                    if !owned.insert(instance.clone()) { continue; }
+                    if let Some(memo) = self.initial_arrays.get(instance) {
+                        for read in memo.reads() {
+                            if !read.index.uses_preexisting_inputs(boundary) { return None; }
+                            pending.push(read.value);
+                        }
+                    }
+                }
+                Value::Bool(Condition::Generated(symbol)) if boundary.includes(symbol) =>
+                    projected = projected.project_input_out(value)?,
+                Value::Integer(term) | Value::OrderedScalar { rank: term, .. }
+                    if term.is_binder_since(boundary) =>
+                    projected = projected.project_input_out(value)?,
+                _ => return None,
+            }
+        }
+        for instance in owned {
+            observations.initial_arrays.remove(&instance);
+        }
+        Some((projected, observations))
+    }
+
     pub fn operand_observations(&self) -> impl Iterator<Item = &OperandObservationId> {
         self.operand_receipts.iter()
     }
@@ -3168,6 +3213,32 @@ mod tests {
         assert!(path.same_observed_value(&Value::Array(original.clone()), &Value::Array(original.clone())));
         assert!(!path.same_observed_value(&Value::Array(original.clone()),
             &Value::Array(original.written(Term::constant(0), Value::Integer(Term::constant(10))))));
+    }
+
+    #[test]
+    fn quantified_array_projection_removes_only_bound_memo() {
+        let mut ids = EvaluationIds::default();
+        let ty = SemanticType::Primitive(SemanticPrimitive::Bool);
+        let ambient = ids.array_instance();
+        let parent = InitialCells::empty(ambient.clone(), ty.clone());
+        let boundary = ids.input_boundary();
+        let bound = ids.array_instance();
+        let memo = InitialCells::empty(bound.clone(), ty.clone());
+        let outcome = memo.observe(&mut ids, &PathCondition::default(), &Term::constant(0))
+            .expect("complete cell domain").pop().expect("one Boolean row");
+        let constrained = outcome.path.refine(outcome.value.as_bool().unwrap(), true).pop().unwrap();
+        assert!(constrained.mentions_input_since(&boundary));
+        let observations = PlaceObservations { initial_arrays: HashMap::from([
+            (ambient.clone(), parent), (bound.clone(), outcome.state),
+        ]), ..PlaceObservations::default() };
+        let actual = Value::SparseArray(SparseArray::unwritten(bound.clone(), ty.clone(), Term::constant(1)));
+        let (projected, saved) = observations.project_quantified_input_out(&constrained, &actual, &boundary)
+            .expect("typed extent and independently selected cell");
+        assert!(!projected.mentions_input_since(&boundary));
+        assert!(saved.initial_arrays.contains_key(&ambient));
+        assert!(!saved.initial_arrays.contains_key(&bound));
+        let prior = Value::SparseArray(SparseArray::unwritten(ambient, ty, Term::constant(1)));
+        assert!(observations.project_quantified_input_out(&constrained, &prior, &boundary).is_none());
     }
 
     #[test]

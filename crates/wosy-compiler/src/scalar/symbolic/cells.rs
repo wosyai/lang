@@ -148,6 +148,12 @@ impl InitialCells {
         Self { memo: ArrayCells::unwritten(instance, element) }
     }
 
+    pub(super) fn reads(&self) -> impl Iterator<Item = InitialRead<'_>> {
+        std::iter::successors(self.memo.history.0.as_deref(), |write| write.before.as_deref())
+            .map(|write| InitialRead { instance: &self.memo.instance, element: &self.memo.element,
+                index: &write.index, value: &write.value })
+    }
+
     pub(super) fn independent_reads<'a>(
         &'a self, boundary: &'a super::InputBoundary,
     ) -> impl Iterator<Item = InitialRead<'a>> + 'a {

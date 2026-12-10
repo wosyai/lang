@@ -38,6 +38,11 @@ impl Term {
         self.variable.is_none().then_some(&self.offset)
     }
 
+    pub(super) fn is_binder_since(&self, boundary: &super::InputBoundary) -> bool {
+        self.offset == BigInt::ZERO && matches!(&self.variable,
+            Some(Symbol::Generated(symbol)) if boundary.includes(symbol))
+    }
+
     pub(super) fn uses_preexisting_inputs(&self, boundary: &super::InputBoundary) -> bool {
         match &self.variable {
             None | Some(Symbol::Input(_)) => true,
