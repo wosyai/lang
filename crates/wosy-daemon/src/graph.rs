@@ -692,6 +692,11 @@ fn intern(tx: &mut Transaction, id: NodeId, node: &Node, bytes: &[u8]) -> Result
         if known.as_slice() != id.0 || tx.get(key(NODE, id))?.as_deref() != Some(bytes) {
             return Err(Error::Invalid("interned content mismatch"));
         }
+        // Reobservation also fills the derived index for an immutable
+        // overlay published before exact-overlay lookup was installed.
+        if node.kind == NodeKind::PackagePatch {
+            packages::register(tx, id, node)?;
+        }
         return Ok(());
     }
     tx.set(key(NODE, id), bytes.to_vec())?;
@@ -788,6 +793,52 @@ mod tests {
         let roots = entries.iter().map(|(k, n)| (*k, n.id().unwrap())).collect();
         let nodes = entries.into_iter().map(|(_, node)| node).collect();
         (Snapshot { event: RevisionEvent::from_producer_event([event; 32]), roots }, nodes)
+    }
+
+    #[tokio::test]
+    async fn locked_git_source_indexes_are_schema_scoped_and_overlay_indexes_are_reclaimed() {
+        let dir = Temp::new();
+        let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
+        let (mut snapshot, mut nodes) = seed(1);
+        let removed = snapshot.roots[&RootKind::Dependencies];
+        nodes.retain(|node| node.id().unwrap() != removed);
+        let base = PackageRevision {
+            identity: GitPackageKey::from_canonical_origin("https://example.invalid/sibling", &"1".repeat(40), &"2".repeat(40)).unwrap(),
+            source_schema: Some(wosy_protocol::Identity([13; 32])),
+            executable_source: snapshot.roots[&RootKind::ExecutableSource],
+            annotations: snapshot.roots[&RootKind::Annotations],
+        };
+        let original = base.graph_node().unwrap();
+        let original_id = original.id().unwrap();
+        let legacy = PackageRevision { source_schema: None, ..base.clone() };
+        let legacy = legacy.graph_node().unwrap();
+        let legacy_id = legacy.id().unwrap();
+        let change = packages::patch_record(&base.identity, [5; 32]).unwrap();
+        let edited = leaf(NodeKind::SourceTree, 17);
+        let patch = base.overlay(original_id, edited.id().unwrap(), change.id().unwrap()).unwrap();
+        let patch_id = patch.id().unwrap();
+        let evidence = Node::new(NodeKind::Dependency, vec![0], vec![
+            Edge { kind: EdgeKind::Uses, slot: 0, to: patch_id },
+            Edge { kind: EdgeKind::Uses, slot: 1, to: legacy_id },
+        ]).unwrap();
+        snapshot.roots.insert(RootKind::Dependencies, evidence.id().unwrap());
+        nodes.extend([original, legacy, change, edited, patch, evidence]);
+        graph.publish(&snapshot, nodes).await.unwrap();
+        graph.close().await.unwrap();
+        drop(graph);
+        let graph = GraphStore::open(&dir.0, 1024 * 1024, 1024 * 1024).await.unwrap();
+        assert_eq!(graph.git_package_for_schema(&base.identity, base.source_schema).unwrap().unwrap().0, original_id);
+        assert_eq!(graph.git_package(&base.identity).unwrap().unwrap().0, legacy_id);
+        assert_eq!(graph.git_overlay(original_id, &base.identity, [5; 32]).unwrap(), Some(patch_id));
+        assert_eq!(graph.git_overlay(legacy_id, &base.identity, [5; 32]).unwrap(), None);
+        for _ in 0..16 {
+            if let Collection::Swept { roots_evicted: 0, nodes_reclaimed: 0 } =
+                graph.collect_graph(1, 64).await.unwrap()
+            { break; }
+        }
+        assert_eq!(graph.git_overlay(original_id, &base.identity, [5; 32]).unwrap(), None);
+        assert!(graph.git_package_for_schema(&base.identity, base.source_schema).unwrap().is_none());
+        graph.close().await.unwrap();
     }
 
     #[tokio::test]
