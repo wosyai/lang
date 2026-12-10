@@ -114,6 +114,7 @@ impl FiniteOrder {
         }
         match value {
             Value::IntegerFloat(image) => Some(Value::IntegerFloat(image.negated(path)?)),
+            Value::FloatProjection(image) => Some(Value::FloatProjection(image.reflected(path)?)),
             Value::OrderedScalar { order, rank } if order.reflection_center().is_some() =>
                 Some(Value::ReflectedFloat { order: *order, original_rank: rank.clone() }),
             Value::ReflectedFloat { order, original_rank } if order.reflection_center().is_some() =>

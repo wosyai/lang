@@ -87,6 +87,22 @@ impl FloatProjection {
 
     pub(super) fn coordinate(&self) -> &Value { &self.source_rank }
 
+    /// f(-x) = -f(x) for narrowing, widening and nearest-even.
+    /// Floor and ceiling exchange roles. Reflect the source coordinate
+    /// rather than severing the original path or losing either zero.
+    pub(super) fn reflected(&self, path: &PathCondition) -> Option<Self> {
+        let source = self.source.from_rank_difference(path, &super::pure::as_difference(self.coordinate())?)?;
+        let reflected = FiniteOrder::reflect(path, &source)?;
+        let (order, coordinate) = FiniteOrder::rank_expression(&reflected)?;
+        if order != self.source { return None; }
+        let mapping = match self.mapping {
+            FloatMapping::Direct(CoreOperationId::FloatFloor) => FloatMapping::Direct(CoreOperationId::FloatCeil),
+            FloatMapping::Direct(CoreOperationId::FloatCeil) => FloatMapping::Direct(CoreOperationId::FloatFloor),
+            already_odd => already_odd,
+        };
+        Some(Self { source_rank: Arc::new(coordinate), source: self.source, result: self.result, mapping })
+    }
+
     pub(super) fn same_mapping(&self, other: &Self) -> bool {
         (self.source, self.result, self.mapping) == (other.source, other.result, other.mapping)
     }

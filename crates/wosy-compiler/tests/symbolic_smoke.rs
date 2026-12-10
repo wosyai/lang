@@ -3592,8 +3592,10 @@ fn float_rounding_projects_integral_values_without_losing_negative_zero() {
             bool nearest_ok = (core.float_floor(core.float_round_nearest(input)) > 1.0) == (input >= 1.5);
             bool zero_ok = if (input > -1.0 && input < 0.0) {
                 core.bitcast<u64>(core.float_ceil(input)) == 9223372036854775808
+                    && core.bitcast<u64>(-core.float_ceil(input)) == 0
             } else { true };
-            floor_ok && nearest_ok && zero_ok
+            bool reflected_ok = (-core.float_floor(input) <= 0.0) == (input >= 0.0);
+            floor_ok && nearest_ok && zero_ok && reflected_ok
         };
     %%end"#.into(), &[]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
