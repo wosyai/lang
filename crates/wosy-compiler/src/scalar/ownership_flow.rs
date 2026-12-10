@@ -75,6 +75,7 @@ pub(super) struct LocalOriginFacts {
     pub(super) origin_anchors: std::sync::OnceLock<BTreeMap<Loan, super::ownership_analysis::OriginPort>>,
     pub(super) graph: Graph,
     pub(super) keys: HashMap<OriginKey, Origin>,
+    pub(super) authored_null_values: HashSet<(Point, Origin)>,
     pub(super) points: HashMap<SemanticFlowPoint, Point>,
     pub(super) point_anchors: Vec<SemanticFlowPoint>,
     pub(super) edge_guards: Vec<SemanticFlowGuard>,
@@ -216,6 +217,7 @@ struct LocalLowering {
     edge_copies: BTreeMap<usize, Vec<Assignment>>,
     uses: HashSet<(SemanticFlowPoint, Origin)>,
     unresolved: HashSet<OriginKey>,
+    authored_null_values: HashSet<(SemanticFlowPoint, Origin)>,
 }
 
 impl LocalLowering {
@@ -563,6 +565,8 @@ pub(super) fn lower_origins_with_demand(
                 })?;
                 let SemanticFact::Storage(storage) = storage else { return Err(LoweringError::InvalidPoint); };
                 if storage == SemanticStorageFact::Null {
+                    let null_value = lower.value(ordinal, 0);
+                    lower.authored_null_values.insert((point, null_value));
                     lower.assignment(point, destination, Vec::new())?;
                 } else {
                     let source = lower.origin(OriginKey::Slot(storage.clone()));
@@ -777,8 +781,12 @@ pub(super) fn lower_origins_with_demand(
     let mut incoming_loans = incoming_loans.into_values().collect::<Vec<_>>();
     incoming_loans.sort_unstable_by_key(|port| port.loan);
     let points_at_terminal = points.get(&SemanticFlowPoint::Terminal).copied();
+    // Empty source assignments also represent kills and unresolved writes.
+    // Only a typed authored null occurrence is a proven null value.
+    let authored_null_values = lower.authored_null_values.into_iter()
+        .map(|(point, origin)| (points[&point], origin)).collect();
     Ok(LocalOriginFacts { formal_types,
-        root: root.clone(), context, resource_anchors: std::sync::OnceLock::new(), origin_anchors: std::sync::OnceLock::new(), graph, keys: lower.keys, points, point_anchors: ordered_points, edge_guards, topology: std::sync::OnceLock::new(), sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
+        root: root.clone(), context, resource_anchors: std::sync::OnceLock::new(), origin_anchors: std::sync::OnceLock::new(), graph, keys: lower.keys, authored_null_values, points, point_anchors: ordered_points, edge_guards, topology: std::sync::OnceLock::new(), sites, places: access.places, incoming_loans, call_loans, index_ports, calls,
         projected_call_outputs, projected_formal_inputs, checked_returns, projected_returns, projected_arguments, resource_observations,
         region_releases: access.region_releases.into_iter().map(|(_, selection)| selection).collect(),
         completion, terminal: points_at_terminal, bindings, qualified_fields, qualified_field_routes, value_sources: access.value_sources, scalar_results: access.scalar_results, value_joins, dynamic_references, dynamic_writes, descriptor_subplaces, transfers: transports, old_value_backing_moves, old_value_discards, closures,
