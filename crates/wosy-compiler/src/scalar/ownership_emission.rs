@@ -364,6 +364,13 @@ impl<'p> OwnershipDerivation<'p> {
     ) -> Result<InvocationEmission<'p, DiscardedReferenceBoundary>, OpenArgumentHandoff> {
         let placement = self.callee_birth(caller, request)?;
         let effects = self.standard_discarded_returned_reference(caller, request.selected, request.output, placement)?;
+        if effects.owner_handoff.requires_original_base() {
+            // Passing the checked result itself does not supply the
+            // allocation base. No address reconstruction or fallback.
+            return Err(OpenArgumentHandoff::Caller(OpenReleaseSchedule::MissingOriginalBackingReceipt {
+                executed: effects.executed, output: request.output,
+            }));
+        }
         Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(), effects })
     }
 
@@ -372,6 +379,13 @@ impl<'p> OwnershipDerivation<'p> {
     ) -> Result<InvocationEmission<'p, ReturnedReferenceBoundary>, OpenArgumentHandoff> {
         let placement = self.callee_birth(caller, request)?;
         let effects = self.standard_returned_reference_boundary(caller, request.selected, request.output, placement)?;
+        if effects.owner_handoff.requires_original_base() {
+            // Passing the checked result itself does not supply the
+            // allocation base. No address reconstruction or fallback.
+            return Err(OpenArgumentHandoff::Caller(OpenReleaseSchedule::MissingOriginalBackingReceipt {
+                executed: effects.executed, output: request.output,
+            }));
+        }
         Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(), effects })
     }
 

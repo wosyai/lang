@@ -968,6 +968,7 @@ pub(super) enum OpenReleaseSchedule {
     InvalidObligations(Vec<AnchoredViolation>),
     LiveTerminalOwner,
     NoBranchPartition,
+    MissingOriginalBackingReceipt { executed: SemanticFlowPoint, output: usize },
     MissingAnchor,
 }
 
