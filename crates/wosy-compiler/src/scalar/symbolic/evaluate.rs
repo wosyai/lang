@@ -3225,7 +3225,8 @@ impl PreparedExecution<'_> {
                                     let prepared = (|| {
                                         let [Value::Place(place),
                                              Value::Place(SymbolicPlace::Raw { allocation, offset }),
-                                             Value::Integer(length)] = args.as_slice() else { return None; };
+                                             length] = args.as_slice() else { return None; };
+                                        let length = super::pure::coordinate_term(&state.path, length)?;
                                         let [SemanticType::CheckedReference { inner, .. }, _, _] = inputs.as_slice()
                                             else { return None; };
                                         let SemanticType::RuntimeArray { element } = inner.as_ref() else { return None; };
@@ -3255,8 +3256,8 @@ impl PreparedExecution<'_> {
                                         let Value::RawAllocation(data) = initialized_cell(allocation, &state.memory)?
                                             else { return None; };
                                         let SemanticLookup::Found(layout) = self.type_layout(root, element) else { return None; };
-                                        let range = data.backing_range(&state.path, offset, length, &layout)?;
-                                        Some((range, place.clone(), allocation.clone(), offset.clone(), length.clone(),
+                                        let range = data.backing_range(&state.path, offset, &length, &layout)?;
+                                        Some((range, place.clone(), allocation.clone(), offset.clone(), length,
                                             element.as_ref().clone(), layout, release))
                                     })();
                                     let Some((range, place, allocation, address, extent, element, layout, release)) = prepared else {
@@ -4239,10 +4240,7 @@ impl PreparedExecution<'_> {
             _ => return None,
         };
         let extent_value = one(&frame.values, source(Role::GeneratedArrayExtent)?)?;
-        let extent = match extent_value {
-            Value::Integer(extent) => extent.clone(),
-            _ => Term::constant(super::pure::exact_integer_value(path, extent_value)?),
-        };
+        let extent = super::pure::coordinate_term(path, extent_value)?;
         let selector = match self.storage(root, factory_ordinal) {
             SemanticLookup::Found(SemanticStorageFact::Module(symbol)) => SemanticInvocationTarget::Symbol(symbol),
             SemanticLookup::Found(SemanticStorageFact::Local(slot)) => SemanticInvocationTarget::Local(slot),
@@ -4600,9 +4598,10 @@ impl PreparedExecution<'_> {
                                 SemanticType::RuntimeArray { element } => {
                                     let Some((_, ordinal)) = lengths.iter().find(|(slot, _)| *slot == receiver.position)
                                         else { return false; };
-                                    let Some(Value::Integer(extent)) = one(&state.values, Node::Expression(*ordinal))
+                                    let Some(extent) = one(&state.values, Node::Expression(*ordinal))
+                                        .and_then(|value| super::pure::coordinate_term(path, value))
                                         else { return false; };
-                                    (element, extent.clone())
+                                    (element, extent)
                                 }
                                 _ => return false,
                             };
@@ -5105,11 +5104,9 @@ impl PreparedExecution<'_> {
             Op::IndexedPlace => {
                 let Value::Place(base) = one(&state.values, child(Role::PlaceBase)?)?
                     else { return None; };
-                let Value::Integer(index) = one(&state.values, child(Role::PlaceIndex)?)?
-                    else { return None; };
-                Some(vec![Value::Place(SymbolicPlace::Index {
-                    source: Box::new(base.clone()), index: index.clone(),
-                })])
+                let value = one(&state.values, child(Role::PlaceIndex)?)?;
+                let index = super::pure::coordinate_term(path, value)?;
+                Some(vec![Value::Place(SymbolicPlace::Index { source: Box::new(base.clone()), index })])
             }
             Op::IndirectPlace { .. } => {
                 let value @ Value::Place(_) = one(&state.values, child(Role::DereferencePointer)?)?

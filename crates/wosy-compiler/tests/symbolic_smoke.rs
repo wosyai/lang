@@ -4092,3 +4092,35 @@ fn bitcasting_a_dense_float_projection_keeps_original_sign_partition_and_exact_b
             if negative.low == i64::MIN.into() && negative.high == ((f64::MIN / 2.0).to_bits() as i64).into()
                 && positive.low == 0.into() && positive.high == ((f64::MAX / 2.0).to_bits() as i64).into())));
 }
+
+#[test]
+fn refined_projected_integer_supplies_the_same_exact_index_and_runtime_extent() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "projected-index.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(f64) check = fn(input) {
+            if (input >= 0.0 && input <= 3.0) {
+                u64 coordinate = core.float_to_uint_trunc<u64>(input);
+                if (coordinate == 2) {
+                    u8[4] values = [1, 2, 3, 4];
+                    u8[coordinate] extent;
+                    values[coordinate] == 3 && core.array_len(&extent) == 2
+                } else { true }
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "check".into(),
+    }).result else { panic!("typed array extent and checked index"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(execution) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual typed root in checked scope"); };
+    assert!(execution.pending.is_empty(), "{:?}", execution.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(!execution.returns.is_empty() && execution.contract_failures.is_empty());
+    assert!(execution.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}

@@ -555,6 +555,16 @@ pub(super) fn exact_integer_value(path: &PathCondition, value: &Value) -> Option
     (bounds.high? == low).then_some(low)
 }
 
+/// Coerce a typed coordinate into a consumer that needs one DBM term.
+/// Keep an existing symbolic term. For another carrier only an exact
+/// singleton on the live path may become an index/extent constant.
+pub(super) fn coordinate_term(path: &PathCondition, value: &Value) -> Option<Term> {
+    match value {
+        Value::Integer(term) => Some(term.clone()),
+        _ => exact_integer_value(path, value).map(Term::constant),
+    }
+}
+
 fn sum(path: &PathCondition, left: &Value, right: &Value) -> Option<Difference> {
     // Reuse the same exact cancellation and DBM relation as subtraction
     // rather than de-correlating two interval endpoints.
