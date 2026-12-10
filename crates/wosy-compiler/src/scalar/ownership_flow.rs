@@ -1183,8 +1183,18 @@ u8() inspect = fn {
         };
         assert!(selection.constructions.is_empty());
         assert_eq!(port.output, 0);
-        assert!(matches!(&facts.calls[port.invocation].invocation.call.target,
-            super::super::SemanticInvocationTarget::Instance(id) if id.template.function.name == "make"));
+        let super::super::SemanticInvocationTarget::Instance(id) = &facts.calls[port.invocation].invocation.call.target
+            else { panic!("typed make body"); };
+        assert_eq!(id.template.function.name, "make");
+        let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()), None).unwrap();
+        let caller = facts.context.clone();
+        let result = super::super::ownership_analysis::derive(&prepared, [caller.clone(), callee.clone()],
+            |_, _| IndexRelation::Unknown);
+        use super::super::ownership_descriptor_summary::{DescriptorPort, Provider};
+        let super::super::ownership_closures::DescriptorDemand::Invocation { index } = selection.demand
+            else { panic!("invocation"); };
+        let providers = &result.reached_descriptors[&DescriptorPort::Invocation { caller, index }];
+        assert_eq!(providers, &BTreeSet::from([Provider::Lexical { body: callee, construction: 0 }]));
     }
 
     #[test]

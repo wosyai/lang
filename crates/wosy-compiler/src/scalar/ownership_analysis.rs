@@ -2,6 +2,7 @@
 //! canonical values actually read even when a selected body is incomplete.
 //! This artifact is intentionally not a Build acceptance certificate.
 
+use super::ownership_descriptor_summary::{self, DescriptorPort, Provider};
 use super::ownership_closures::{observe_descriptors, DescriptorDemand};
 use super::ownership_flow::{self, BodyObservations, IncomingSource, LocalOriginFacts, LoweringError,
     ProjectedArgumentDemand, ProjectedReturnDemand};
@@ -30,6 +31,7 @@ pub(super) enum BodyDerivation {
 pub(super) struct OwnershipDerivation {
     pub(super) bodies: BTreeMap<Context, BodyDerivation>,
     pub(super) returns: BTreeMap<(Context, usize), BTreeSet<SummarySource>>,
+    pub(super) reached_descriptors: BTreeMap<DescriptorPort, BTreeSet<Provider>>,
     pub(super) projected_returns: BTreeMap<(Context, usize, Vec<super::ownership_subplaces::Segment>), BTreeSet<SummarySource>>,
 }
 
@@ -182,7 +184,8 @@ pub(super) fn derive(
         BodyDerivation::Open { .. } => None,
     }).collect();
     let returns = ownership_summaries::summarize_calls(&available);
-    OwnershipDerivation { bodies, returns: returns.scalar, projected_returns: returns.projected }
+    let reached_descriptors = ownership_descriptor_summary::reached_providers(&available);
+    OwnershipDerivation { bodies, returns: returns.scalar, projected_returns: returns.projected, reached_descriptors }
 }
 
 /// These demands identify the evaluated actual argument and the callee's
