@@ -230,6 +230,48 @@ impl LocalDaemon {
         Ok(Self { host, cache, registry, registration, max_payload, idle })
     }
 
+    /// Drive the registered session host on one reactor. A broken peer is
+    /// reported without dropping other sessions; a listener failure ends the
+    /// supervisor. Dropping this future closes all accepted streams.
+    pub async fn run_until<E, Shutdown>(
+        &self,
+        shutdown: Shutdown,
+        engines: impl Fn(&Path) -> io::Result<E>,
+        working_bytes: impl Fn(&wosy_protocol::Request, usize) -> Option<usize>,
+        record_graph_error: impl Fn(&crate::graph::Error),
+        mut record_peer_error: impl FnMut(io::Error),
+    ) -> io::Result<()>
+    where
+        E: crate::project_session::Engines + Send + 'static,
+        Shutdown: std::future::Future<Output = ()>,
+    {
+        use futures_util::{stream::FuturesUnordered, StreamExt};
+
+        let mut sessions = FuturesUnordered::new();
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => return Ok(()),
+                outcome = sessions.next(), if !sessions.is_empty() => {
+                    if let Some(Err(error)) = outcome {
+                        record_peer_error(error);
+                    }
+                }
+                accepted = self.accept() => match accepted {
+                    Ok(Some(peer)) => sessions.push(self.serve(
+                        peer, &engines, &working_bytes, &record_graph_error,
+                    )),
+                    Ok(None) => {}
+                    Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {
+                        record_peer_error(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+
     /// Split acceptance and serving so the supervisor may serve several
     /// clients while the host's configured semaphore enforces capacity.
     pub async fn accept(&self) -> io::Result<Option<LocalPeer>> { self.host.accept().await }
