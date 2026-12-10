@@ -2317,6 +2317,30 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn qualified_frame_never_claims_a_published_fixed_backing() {
+        use super::super::ownership_analysis::{derive, BodyDerivation};
+        let (prepared, root) = prepare(r#"
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+*u8() inspect = fn {
+    Heap heap = {
+        .alloc = fn(size, alignment) { unsafe { core.alloc(size, alignment, core.global_region()) } };
+        .free = fn(address) { unsafe { core.free(address, core.global_region()); } };
+    };
+    $heap u8[3] values = [2, 7, 9];
+    &values[1]
+};
+"#);
+        let context = Context::validated(&root, None).unwrap();
+        let analysis = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+        let BodyDerivation::Observed { local, observed, .. } = &analysis.bodies[&context]
+            else { panic!("typed qualified body"); };
+        let index = local.bindings.iter().position(|site| site.allocator.is_some()
+            && ownership_prepare::fixed_scalar_array(&site.ty)).expect("the qualified values");
+        assert!(observed.call_ports.outputs.get(&0).is_some_and(|loans| !loans.is_empty()));
+        assert!(!super::super::ownership_resources::frame::permits_qualified(local, observed, index));
+    }
+
+    #[test]
     fn caller_selected_lanes_and_excess_results_have_separate_prepared_roles() {
         let (prepared, root) = prepare(r#"
 (u8, u8)() pair = fn { 3, 4 };
