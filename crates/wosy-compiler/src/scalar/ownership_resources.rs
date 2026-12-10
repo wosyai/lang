@@ -130,7 +130,7 @@ impl Topology {
         Self { entry, offsets, outgoing, destinations }
     }
 
-    fn outgoing(&self, point: Point) -> &[usize] {
+    pub(super) fn outgoing(&self, point: Point) -> &[usize] {
         &self.outgoing[self.offsets[point.0]..self.offsets[point.0 + 1]]
     }
 

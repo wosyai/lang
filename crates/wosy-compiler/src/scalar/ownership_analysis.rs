@@ -566,13 +566,102 @@ pub(super) struct BorrowedDischargeBoundary {
 }
 
 impl OwnershipDerivation {
+    /// Resolve direct forwarding of the same allocator formal through
+    /// ordinary calls, including recursion. The three count classes
+    /// form a monotone finite lattice at each concrete port; an empty
+    /// callee outcome has no normal continuation until a real returning
+    /// path supplies one. Opaque calls never supply a zero-effect proof.
+    fn composed_borrowed_discharge(
+        &self,
+        from: &Context,
+        position: usize,
+    ) -> Result<Vec<SemanticFlowEdge>, OpenReleaseSchedule> {
+        use ownership_resources::{ActualRegionAllocator, ActualRegionArguments, EffectCount, Topology};
+        type Port = (Context, usize);
+        type Counts = BTreeSet<EffectCount>;
+        let open = || OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease);
+        struct Body {
+            topology: Topology,
+            end: super::ownership_origins::Point,
+            effects: BTreeMap<usize, Counts>,
+            forwarded: BTreeMap<usize, Port>,
+        }
+        let root = (from.clone(), position);
+        let mut pending = BTreeSet::from([root.clone()]);
+        let mut bodies = BTreeMap::<Port, Body>::new();
+        let mut callers = BTreeMap::<Port, BTreeSet<Port>>::new();
+        let mut authored = Vec::new();
+        while let Some(port) = pending.pop_first() {
+            if bodies.contains_key(&port) { continue; }
+            let Some(BodyDerivation::Observed { local, observed, regions, .. }) = self.bodies.get(&port.0)
+                else { return Err(open()); };
+            let summary = self.authored_borrowed_region_effects(&port.0, port.1)?;
+            if !summary.unresolved_releases.is_empty() || !summary.termination.is_empty() { return Err(open()); }
+            let topology = Topology::prepared(&local.graph);
+            let mut effects = BTreeMap::<usize, Counts>::new();
+            for row in &observed.resource_continuations {
+                if regions.borrowed_discharges.get(&row.operation) != Some(&port.1) { continue; }
+                effects.entry(row.edge).and_modify(|states| {
+                    *states = states.iter().map(|&count| count.then(EffectCount::Once)).collect();
+                }).or_insert_with(|| BTreeSet::from([EffectCount::Once]));
+            }
+            if port == root { authored = summary.operations; }
+            let mut forwarded = BTreeMap::new();
+            let resolver = ActualRegionArguments::new(local, observed);
+            for &index in &observed.reachable_calls {
+                let call = &local.calls[index];
+                let target = match &call.invocation.call.target {
+                    SemanticInvocationTarget::Core(_) => continue,
+                    SemanticInvocationTarget::Instance(target) => target,
+                    _ => return Err(open()),
+                };
+                let context = Context::validated(&SemanticExecutionAddress::Callable(target.template.clone()),
+                    (target.template.generic_arity != 0).then_some(target)).map_err(|_| open())?;
+                let mut actuals = call.invocation.arguments.iter().filter(|(_, operand)|
+                    resolver.resolve(*operand, call.invocation.execution) == ActualRegionAllocator::BorrowedFormal(port.1));
+                let &(formal, _) = actuals.next().ok_or_else(open)?;
+                if actuals.next().is_some() { return Err(open()); }
+                let target = (context, formal);
+                for &edge in topology.outgoing(call.point) {
+                    if forwarded.insert(edge, target.clone()).is_some() { return Err(open()); }
+                }
+                callers.entry(target.clone()).or_default().insert(port.clone());
+                if !bodies.contains_key(&target) { pending.insert(target); }
+            }
+            bodies.insert(port, Body { topology, end: local.completion, effects, forwarded });
+        }
+        let mut results = BTreeMap::<Port, Counts>::new();
+        let mut agenda = bodies.keys().cloned().collect::<BTreeSet<_>>();
+        while let Some(port) = agenda.pop_first() {
+            let body = &bodies[&port];
+            let mut effects = body.effects.clone();
+            for (&edge, child) in &body.forwarded {
+                let counts = results.get(child).cloned().unwrap_or_default();
+                let existing = effects.get(&edge).cloned().unwrap_or_else(|| BTreeSet::from([EffectCount::None]));
+                effects.insert(edge, existing.iter().copied().flat_map(|left| counts.iter().map(move |&right| left.then(right))).collect());
+            }
+            let mut observed = body.topology.counts_by_exit(&effects, &[body.end]).remove(&body.end).unwrap_or_default();
+            let previous = results.entry(port.clone()).or_default();
+            observed.retain(|state| !previous.contains(state));
+            if !observed.is_empty() {
+                previous.extend(observed);
+                agenda.extend(callers.get(&port).into_iter().flatten().cloned());
+            }
+        }
+        if results.get(&root) == Some(&BTreeSet::from([EffectCount::Once])) {
+            Ok(authored)
+        } else {
+            Err(open())
+        }
+    }
+
     pub(super) fn bind_authored_borrowed_discharge(
         &self,
         caller: &Context,
         selected: SemanticFlowPoint,
         position: usize,
     ) -> Result<BorrowedDischargeBoundary, OpenReleaseSchedule> {
-        use ownership_resources::{ActualRegionAllocator, ActualRegionArguments, EffectCount};
+        use ownership_resources::{ActualRegionAllocator, ActualRegionArguments};
         let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(caller)
             else { return Err(OpenReleaseSchedule::MissingAnchor); };
         let mut invocations = observed.reachable_calls.iter().filter_map(|&index| {
@@ -586,12 +675,7 @@ impl OwnershipDerivation {
         };
         let callee = Context::validated(&SemanticExecutionAddress::Callable(id.template.clone()),
             (id.template.generic_arity != 0).then_some(id)).map_err(|_| OpenReleaseSchedule::MissingAnchor)?;
-        let effects = self.authored_borrowed_region_effects(&callee, position)?;
-        if !effects.unresolved_releases.is_empty() || !effects.invocations_to_compose.is_empty()
-            || effects.completion != BTreeSet::from([EffectCount::Once]) || !effects.termination.is_empty()
-        {
-            return Err(OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease));
-        }
+        let authored = self.composed_borrowed_discharge(&callee, position)?;
         let &(_, value) = call.arguments.iter().find(|(argument, _)| *argument == position)
             .ok_or(OpenReleaseSchedule::MissingAnchor)?;
         let resolver = ActualRegionArguments::new(local, observed);
@@ -602,7 +686,7 @@ impl OwnershipDerivation {
             ActualRegionAllocator::Unresolved => (None, None),
         };
         let actual = actual.ok_or(OpenReleaseSchedule::Route(PendingRoute::UnresolvedRelease))?.clone();
-        Ok(BorrowedDischargeBoundary { callee, invoked: call.execution, actual, local_version, authored: effects.operations })
+        Ok(BorrowedDischargeBoundary { callee, invoked: call.execution, actual, local_version, authored })
     }
 }
 
