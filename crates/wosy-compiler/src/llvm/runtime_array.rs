@@ -100,6 +100,49 @@ pub(super) fn release_backing<'ctx, 'module>(
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn read_descriptor_release<'ctx>(
+    builder: &Builder<'ctx>, receipt: StructValue<'ctx>,
+) -> Result<AllocatorRelease<'ctx>, String> {
+    let field = |index, name| builder.build_extract_value(receipt, index, name)
+        .map_err(builder_error).map(BasicValueEnum::into_pointer_value);
+    Ok(AllocatorRelease { code: field(2, "array_release_code")?,
+        environment: field(3, "array_release_env")?, drop_view: field(4, "array_drop_view")? })
+}
+
+fn invoke_individual_release<'ctx>(
+    context: &'ctx Context, builder: &Builder<'ctx>, backing: PointerValue<'ctx>,
+    release: AllocatorRelease<'ctx>,
+) -> Result<(), String> {
+    let pointer = context.ptr_type(AddressSpace::default());
+    let signature = context.void_type().fn_type(&[pointer.into(), pointer.into()], false);
+    builder.build_indirect_call(signature, release.code, &[backing.into(), release.environment.into()], "")
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+fn invoke_release_view<'ctx>(
+    context: &'ctx Context, builder: &Builder<'ctx>, release: AllocatorRelease<'ctx>,
+) -> Result<(), String> {
+    let pointer = context.ptr_type(AddressSpace::default());
+    let drop = context.void_type().fn_type(&[pointer.into()], false);
+    builder.build_indirect_call(drop, release.drop_view, &[release.environment.into()], "")
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+/// The exact field plan required one individual allocator callback and
+/// excluded region-owned backing. Its teardown needs no presence or
+/// callback-type check once the transport was proved live.
+#[cfg(test)]
+pub(super) fn call_proven_individual_release<'ctx>(
+    context: &'ctx Context, builder: &Builder<'ctx>, backing: PointerValue<'ctx>,
+    release: AllocatorRelease<'ctx>,
+) -> Result<(), String> {
+    invoke_individual_release(context, builder, backing, release)?;
+    invoke_release_view(context, builder, release)
+}
+
 /// Execute the deallocation operation captured when physical storage was
 /// materialized. Neither the source allocator binding nor an array layout is
 /// needed at release; callers have already proved ownership and liveness.
@@ -109,7 +152,6 @@ pub(super) fn call_captured_release<'ctx, 'module>(
     backing: PointerValue<'ctx>,
     release: AllocatorRelease<'ctx>,
 ) -> Result<(), String> {
-    let pointer = context.ptr_type(AddressSpace::default());
     let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
         .ok_or("captured release outside a function")?;
     let retire_backing = context.append_basic_block(function, "storage_release_backing");
@@ -118,15 +160,10 @@ pub(super) fn call_captured_release<'ctx, 'module>(
         .map_err(builder_error)?;
     state.builder.build_conditional_branch(individual, retire_backing, retire_view).map_err(builder_error)?;
     state.builder.position_at_end(retire_backing);
-    let signature = context.void_type().fn_type(&[pointer.into(), pointer.into()], false);
-    state.builder.build_indirect_call(signature, release.code, &[backing.into(), release.environment.into()], "")
-        .map_err(builder_error)?;
+    invoke_individual_release(context, state.builder, backing, release)?;
     state.builder.build_unconditional_branch(retire_view).map_err(builder_error)?;
     state.builder.position_at_end(retire_view);
-    let release_held_view = context.void_type().fn_type(&[pointer.into()], false);
-    state.builder.build_indirect_call(release_held_view, release.drop_view, &[release.environment.into()], "")
-        .map_err(builder_error)?;
-    Ok(())
+    invoke_release_view(context, state.builder, release)
 }
 
 pub(super) fn data<'ctx>(
@@ -308,6 +345,19 @@ pub(super) fn drop_inline_owners<'ctx, 'module>(
     })
 }
 
+pub(super) fn drop_live_elements<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, base: PointerValue<'ctx>,
+    length: impl FnOnce(&Builder<'ctx>) -> Result<inkwell::values::IntValue<'ctx>, String>,
+    element: &ScalarType,
+) -> Result<(), String> {
+    if has_inline_owner(state, element)? {
+        let count = length(state.builder)?;
+        for_elements(context, state, base, count, element, |state, address|
+            drop_inline_owners(context, state, address, element))?;
+    }
+    Ok(())
+}
+
 // A nominal structure may contain T[] of its own type. Declare drop glue
 // before rendering the body so a recursively contained array calls that glue
 // rather than recursively emitting an unbounded amount of compiler IR.
@@ -355,12 +405,7 @@ fn runtime_array_drop_function<'ctx, 'module>(
     let occupied = state.builder.build_is_not_null(data, "array.owner.occupied").map_err(builder_error)?;
     state.builder.build_conditional_branch(occupied, live, end).map_err(builder_error)?;
     state.builder.position_at_end(live);
-    if has_inline_owner(state, element)? {
-        let extent = extent(state.builder, receipt)?;
-        for_elements(context, state, data, extent, element, |state, address| {
-            drop_inline_owners(context, state, address, element)
-        })?;
-    }
+    drop_live_elements(context, state, data, |builder| extent(builder, receipt), element)?;
     release_backing(context, state, data, Some(receipt.into_struct_value()))?;
     state.builder.build_store(slot, descriptor_type(context).const_zero()).map_err(builder_error)?;
     state.builder.build_unconditional_branch(end).map_err(builder_error)?;

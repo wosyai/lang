@@ -961,6 +961,7 @@ pub(super) struct QualifiedElementEmissionPlan<'p> {
     context: Context,
     pub(super) allocator: AllocatorReceipt,
     pub(super) publication: ownership_analysis::AnchoredFieldPublication,
+    output: usize,
     pub(super) reads: super::SemanticReads,
 }
 
@@ -973,8 +974,9 @@ pub(crate) struct ProjectedFieldElementSite<'p> {
     instance: Option<&'p super::SemanticInstanceId>,
     installation: SemanticFlowPoint,
     receiver: usize,
+    output: usize,
     projection: &'p SemanticProjection,
-    publication_edges: &'p [SemanticFlowEdge],
+    publications: &'p [ownership_analysis::AnchoredHandoff],
 }
 
 impl ProjectedFieldElementSite<'_> {
@@ -986,8 +988,16 @@ impl ProjectedFieldElementSite<'_> {
             && self.installation == installation && self.receiver == receiver).then_some(self.projection)
     }
 
+    pub(crate) fn output(&self) -> usize { self.output }
+
+    pub(crate) fn exit_edge(&self, exit: SemanticFlowPoint) -> Option<SemanticFlowEdge> {
+        let [publication] = self.publications else { return None; };
+        (publication.edge.to == exit && publication.edge.guard == SemanticFlowGuard::Next)
+            .then_some(publication.edge)
+    }
+
     pub(crate) fn publishes_on(&self, edge: SemanticFlowEdge) -> bool {
-        self.publication_edges.contains(&edge)
+        self.publications.iter().any(|row| row.edge == edge)
     }
 }
 
@@ -1005,7 +1015,7 @@ impl QualifiedElementEmissionPlan<'_> {
         Some(ProjectedFieldElementSite {
             prepared: self.prepared, scope: &self.context.scope, instance: self.context.instance.as_ref(),
             installation: SemanticFlowPoint::Install { block: *block, item: *item }, receiver: *slot,
-            projection, publication_edges: &self.publication.edges,
+            output: self.output, projection, publications: &self.publication.handoffs,
         })
     }
 
@@ -1683,7 +1693,7 @@ impl<'p> OwnershipDerivation<'p> {
         }
         let publication = ownership_analysis::qualified_element_schedule(local, observed, placement, output)?;
         Ok(QualifiedElementEmissionPlan { prepared: self.prepared, context: context.clone(), allocator,
-            publication, reads: session.finish() })
+            publication, output, reads: session.finish() })
     }
 
     /// Bind the logical cell independently of the descriptor that

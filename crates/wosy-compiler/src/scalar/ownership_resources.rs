@@ -1421,7 +1421,7 @@ pub(super) struct LocalFieldRelease {
     pub(super) live_terminal_owner: bool,
     /// The descriptor holder, not the checked element address, supplies
     /// the original pointer and allocator callback at publication.
-    pub(super) published_descriptor: Option<Path>,
+    pub(super) published_descriptor: Option<(Path, Path, AllocatorVersion)>,
 }
 
 pub(super) fn local_qualified_field_release(
@@ -1510,7 +1510,10 @@ fn local_qualified_field_route(
         if selected.next().is_some() {
             return Err(PendingRoute::IndependentFieldPublication { output });
         }
-        Some((holders[descriptor], descriptor.clone()))
+        let selections = AllocatorSelections::new(facts, observed, input.topology);
+        let version = lexical_allocator_version(facts, &selections, input.topology, &site.allocator)
+            .ok_or(PendingRoute::IndependentFieldPublication { output })?;
+        Some((holders[descriptor], (descriptor.clone(), returned, version)))
     } else { None };
     // Only a statically matched whole projection may release the saved
     // field receipt. An overlapping parent or unknown index does not

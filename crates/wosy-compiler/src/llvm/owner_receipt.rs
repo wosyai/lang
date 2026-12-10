@@ -714,6 +714,77 @@ impl<'ctx, 'p> InstalledFieldElement<'ctx, 'p> {
     }
 }
 
+/// Reuse the ordinary array element teardown; the transported backing
+/// already supplies the original data, exact extent when needed, and
+/// the selected individual allocator receipt.
+#[cfg(test)]
+fn projected_field_array_retirement<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, backing: &ProjectedBackingSlot<'ctx>,
+    element: &ScalarType,
+) -> Result<FunctionValue<'ctx>, String> {
+    let has_elements_to_retire = runtime_array::has_inline_owner(state, element)?;
+    if has_elements_to_retire != backing.1 {
+        return Err("projected array extent does not match the element teardown obligations".into());
+    }
+    let previous = state.builder.get_insert_block().ok_or("field owner teardown outside a function")?;
+    let mut symbol = "__wosy_internal_projected_field_array_drop".to_owned();
+    if has_elements_to_retire {
+        use std::fmt::Write;
+        symbol.push('_');
+        for byte in format!("{element:?}").bytes() {
+            write!(&mut symbol, "{byte:02x}").expect("write in field teardown name");
+        }
+    }
+    if let Some(body) = state.module.get_function(&symbol) { return Ok(body); }
+    let body = state.module.add_function(&symbol, backing.retirement_type(context), Some(Linkage::Private));
+    state.builder.position_at_end(context.append_basic_block(body, "entry"));
+    let result = (|| {
+        let parameter = |index| body.get_nth_param(index).ok_or("missing projected array teardown parameter");
+        let base = parameter(0)?.into_pointer_value();
+        let callback = if has_elements_to_retire {
+            let length = parameter(1)?.into_int_value();
+            runtime_array::drop_live_elements(context, state, base, |_| Ok(length), element)?;
+            2
+        } else { 1 };
+        let release = runtime_array::AllocatorRelease {
+            code: parameter(callback)?.into_pointer_value(),
+            environment: parameter(callback + 1)?.into_pointer_value(),
+            drop_view: parameter(callback + 2)?.into_pointer_value(),
+        };
+        runtime_array::call_proven_individual_release(context, state.builder, base, release)?;
+        state.builder.build_return(None).map_err(builder_error)?;
+        Ok(body)
+    })();
+    state.builder.position_at_end(previous);
+    result
+}
+
+#[cfg(test)]
+pub(super) fn publish_projected_field_array<'ctx, 'module>(
+    context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
+    installed: InstalledFieldElement<'ctx, '_>, edge: crate::SemanticFlowEdge, output: usize,
+) -> Result<(), String> {
+    if output != installed.authorization.output() {
+        return Err("field publication bound to a different output".into());
+    }
+    let Some(BoundOwnerResultSlot::Projected { owner, backing }) = state.return_owner_slots.get(&output)
+        else { return Err("field backing has no complete owner result slot".into()); };
+    let (owner, backing) = (*owner, ProjectedBackingSlot(backing.0, backing.1));
+    let routine = projected_field_array_retirement(context, state, &backing, &installed.element)?;
+    let (descriptor, _) = installed.take_on(context, state.builder, edge)?;
+    let base = runtime_array::data(state.builder, descriptor.into())?;
+    let release = runtime_array::read_descriptor_release(state.builder, descriptor)?;
+    if backing.1 {
+        let extent = runtime_array::extent(state.builder, descriptor.into())?;
+        backing.write_live_array(context, state.builder, base, extent, routine)?;
+    } else {
+        backing.write_live_backing(context, state.builder, base, routine)?;
+    }
+    OwnerReceipt::write_release(context, state.builder, owner, release)?;
+    state.return_owner_flags.insert(output, context.bool_type().const_int(1, false));
+    Ok(())
+}
+
 #[cfg(test)]
 pub(super) struct BoundProjectedMaterialization<'ctx> {
     output: usize,

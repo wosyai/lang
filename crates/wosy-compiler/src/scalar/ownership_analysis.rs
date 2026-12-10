@@ -1406,7 +1406,9 @@ pub(super) fn local_qualified_field_schedule(
 pub(super) struct AnchoredFieldPublication {
     pub(super) field: ResourcePort,
     pub(super) descriptor: super::ownership_subplaces::Path,
-    pub(super) edges: Vec<SemanticFlowEdge>,
+    pub(super) address: super::ownership_subplaces::Path,
+    pub(super) allocator: ResourcePort,
+    pub(super) handoffs: Vec<AnchoredHandoff>,
 }
 
 pub(super) fn qualified_element_schedule(
@@ -1425,10 +1427,17 @@ pub(super) fn qualified_element_schedule(
     }
     let field = local.resource_ports().fields.get(placement.qualification)
         .ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
-    let descriptor = proof.published_descriptor.ok_or(OpenReleaseSchedule::MissingAnchor)?;
-    let edges = proof.obligations.handoffs.iter().map(|handoff| edge_anchor(local, handoff.edge))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(AnchoredFieldPublication { field, descriptor, edges })
+    let (descriptor, address, version) = proof.published_descriptor.ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    if local.bindings.get(version.binding).is_none_or(|row| row.install != version.installed_at) {
+        return Err(OpenReleaseSchedule::MissingAnchor);
+    }
+    let allocator = local.resource_ports().bindings.get(version.binding)
+        .ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
+    let handoffs = proof.obligations.handoffs.iter().map(|handoff| Ok(AnchoredHandoff {
+        edge: edge_anchor(local, handoff.edge)?, order: handoff.action, guard: ReleaseGuard::ProvenLive,
+        allocation: field.clone(), output,
+    })).collect::<Result<Vec<_>, _>>()?;
+    Ok(AnchoredFieldPublication { field, descriptor, address, allocator, handoffs })
 }
 
 /// Local region evidence is distinct from an emitter release instruction:

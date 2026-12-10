@@ -1511,7 +1511,7 @@ struct Packet {{ u8[] body; u8 sibling; }}
                 let (_, result) = publication.bind(&prepared, &context).unwrap();
                 assert_eq!(result.field, allocation.receiver);
                 assert_eq!(result.descriptor.suffix().len(), 1);
-                assert!(!result.edges.is_empty());
+                assert!(!result.handoffs.is_empty());
             } else {
                 assert!(publication.is_err(), "an unrelated sibling cannot transport the array");
             }
