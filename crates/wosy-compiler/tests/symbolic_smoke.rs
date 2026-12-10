@@ -4308,3 +4308,39 @@ fn exact_scaled_generator_lane_recovers_from_its_real_typed_backing() {
     assert!(execution.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
         if row.path.fact(test) == ConditionFact::AlwaysTrue)));
 }
+
+
+#[test]
+fn authored_runtime_array_state_keeps_initialized_lanes_and_separates_distinct_shapes() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "selected-runtime-array.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8[] selected = [1, 2];
+        core.require(false, {.stdout = ""; .stderr = ""; .code = 1;
+            .files = [{.path = "selected.json"; .state = {.payload = selected;};}];});
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = eval.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("typed package before authored array witness"); };
+    let Some(ClosedContracts::FirstViolation(gate)) = eval.finish_closed_contracts(&roots).unwrap()
+        else { panic!("selected, authored runtime-array state"); };
+    let AuthoredFileContent::State(state) = &gate.files[0].content else { panic!("typed witness"); };
+    let payload = &state["value"]["payload"];
+    assert_eq!(payload["value"].as_array().unwrap().len(), 2);
+    assert_eq!(payload["value"][0]["value"], 1);
+    assert_eq!(payload["value"][1]["value"], 2);
+
+    use wosy_compiler::symbolic::{InitializedArray, SelectedValue};
+    let arr = |values: &[u8]| Value::Array(InitializedArray::from_values(values.iter()
+        .map(|value| Value::Integer(Term::constant(*value))).collect()));
+    let ty = SemanticType::RuntimeArray { element: Box::new(SemanticType::Primitive(SemanticPrimitive::U8)) };
+    let path = PathCondition::default();
+    let paths = [(path.clone(), arr(&[1, 2])), (path, arr(&[3]))];
+    let states = eval.select_state(&ty, &paths).unwrap().value;
+    assert!(matches!(states, SelectedValue::ArrayAlternatives(values)
+        if values.len() == 2 && values[0].len() == 1 && values[1].len() == 2));
+}

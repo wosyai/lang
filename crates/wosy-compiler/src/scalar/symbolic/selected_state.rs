@@ -51,6 +51,8 @@ pub enum SelectedValue {
     IntegerProgressions { intervals: Vec<IntegerInterval>, strides: Vec<IntegerProgression> },
     Record(Vec<(String, SelectedState)>),
     Array(Vec<SelectedState>),
+    /// Distinct, actually initialized runtime array extents.
+    ArrayAlternatives(Vec<Vec<SelectedState>>),
     /// An address is not a runtime integer or a diagnostic payload. Retain
     /// the established null alternatives without publishing cell identities.
     Pointer { null: bool, address: bool },
@@ -208,26 +210,35 @@ impl PreparedExecution<'_> {
                 }
                 SelectedValue::Pointer { null, address }
             }
-            SemanticType::Array { element, length } => {
-                let mut arrays = Vec::with_capacity(values.len());
+            SemanticType::Array { element, .. } | SemanticType::RuntimeArray { element } => {
+                let expected_length = match ty {
+                    SemanticType::Array { length, .. } => Some(usize::try_from(*length).ok()?),
+                    _ => None,
+                };
+                let mut shapes = BTreeMap::<usize, Vec<_>>::new();
                 for (path, value) in values {
                     let Value::Array(array) = value else { return None; };
-                    if u64::try_from(array.authored_length()).ok()? != *length { return None; }
-                    arrays.push((path, array));
+                    let length = array.authored_length();
+                    if expected_length.is_some_and(|expected| length != expected) { return None; }
+                    shapes.entry(length).or_default().push((path, array));
                 }
-                let authored_length = arrays.first()?.1.authored_length();
-                let mut selected = Vec::with_capacity(authored_length);
-                for index in 0..authored_length {
-                    let index = Term::constant(index);
-                    let mut candidates = Vec::new();
-                    for (path, array) in &arrays {
-                        let selected = array.project(path, &index);
-                        if !selected.outside.is_empty() || !selected.unresolved.is_empty() { return None; }
-                        candidates.extend(selected.values);
+                let mut alternatives = Vec::with_capacity(shapes.len());
+                for (length, arrays) in shapes {
+                    let mut selected = Vec::with_capacity(length);
+                    for index in 0..length {
+                        let index = Term::constant(index);
+                        let mut candidates = Vec::new();
+                        for (path, array) in &arrays {
+                            let selected = array.project(path, &index);
+                            if !selected.outside.is_empty() || !selected.unresolved.is_empty() { return None; }
+                            candidates.extend(selected.values);
+                        }
+                        selected.push(self.select_state(element, &candidates)?);
                     }
-                    selected.push(self.select_state(element, &candidates)?);
+                    alternatives.push(selected);
                 }
-                SelectedValue::Array(selected)
+                if alternatives.len() == 1 { SelectedValue::Array(alternatives.pop()?) }
+                else { SelectedValue::ArrayAlternatives(alternatives) }
             }
             _ => return None,
         };
@@ -303,7 +314,9 @@ fn selected_concrete(state: SelectedState) -> Option<ConcreteCompileValue> {
         }
         SelectedValue::Record(fields) => Literal::Record(fields.into_iter().map(|(name, field)|
             Some((name, selected_concrete(field)?))).collect::<Option<_>>()?),
-        SelectedValue::Array(elements) => Literal::Array(elements.into_iter().map(selected_concrete).collect::<Option<_>>()?),
+        SelectedValue::Array(elements) if matches!(&ty, SemanticType::Array { .. }) =>
+            Literal::Array(elements.into_iter().map(selected_concrete).collect::<Option<_>>()?),
+        SelectedValue::Array(_) | SelectedValue::ArrayAlternatives(_) => return None,
         SelectedValue::Enumeration(variants) => {
             let row = only(variants)?;
             Literal::Variant { name: row.name, payload: row.payload.into_iter().map(selected_concrete).collect::<Option<_>>()? }

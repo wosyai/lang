@@ -273,6 +273,8 @@ fn encode(state: &SelectedState) -> Option<Json> {
         SelectedValue::Record(fields) => Json::Object(fields.iter().map(|(name, field)|
             Some((name.clone(), encode(field)?))).collect::<Option<Map<_, _>>>()?),
         SelectedValue::Array(elements) => Json::Array(elements.iter().map(encode).collect::<Option<Vec<_>>>()?),
+        SelectedValue::ArrayAlternatives(arrays) => alternatives(arrays.iter().map(|array|
+            Some(Json::Array(array.iter().map(encode).collect::<Option<Vec<_>>>()?))))?,
         SelectedValue::Pointer { null, address } => {
             let mut possibilities = Vec::new();
             if *null { possibilities.push(Some(Json::Null)); }
