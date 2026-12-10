@@ -65,26 +65,34 @@ pub(super) fn transfer_uses(
         }
     }
     for group in &access.block_assignments {
-        if group.evaluations.compound.is_some() { continue; }
         if group.destinations.len() != group.evaluations.outputs.len() {
             return Err(LoweringError::InvalidPoint);
         }
         let previous = point(group.previous)?;
         let commit = point(group.install)?;
-        for (destination, &(producer, projection)) in group.destinations.iter().zip(&group.evaluations.outputs) {
+        if group.evaluations.compound.is_none() {
+            for (destination, &(producer, projection)) in group.destinations.iter().zip(&group.evaluations.outputs) {
+                records.push(TransferUse { producer, projection, commit,
+                    target: TransferTarget::Assignment { previous, destination: destination.clone() } });
+            }
+        }
+        for &(producer, projection) in &group.evaluations.discarded_outputs {
             records.push(TransferUse { producer, projection, commit,
-                target: TransferTarget::Assignment { previous, destination: destination.clone() } });
+                target: TransferTarget::DiscardedOutput { occurrence: producer } });
         }
     }
     for group in &access.expression_assignments {
         let previous = point(group.previous)?;
         let commit = point(group.install)?;
-        for (position, &(producer, projection)) in group.replacements.iter().enumerate() {
-            let target = group.destinations.get(position).map_or(
-                TransferTarget::DiscardedOutput { occurrence: group.occurrence },
-                |destination| TransferTarget::Assignment { previous, destination: destination.clone() },
-            );
-            records.push(TransferUse { producer, projection, commit, target });
+        if group.compound.is_none() {
+            for (destination, &(producer, projection)) in group.destinations.iter().zip(&group.replacements) {
+                records.push(TransferUse { producer, projection, commit,
+                    target: TransferTarget::Assignment { previous, destination: destination.clone() } });
+            }
+        }
+        for &(producer, projection) in &group.discarded {
+            records.push(TransferUse { producer, projection, commit,
+                target: TransferTarget::DiscardedOutput { occurrence: group.occurrence } });
         }
     }
     for row in &access.aggregate_inputs {

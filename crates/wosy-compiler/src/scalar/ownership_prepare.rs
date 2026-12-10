@@ -687,6 +687,7 @@ pub(super) struct ExpressionAssignment {
     pub(super) install: SemanticFlowPoint,
     pub(super) destinations: Vec<PreparedPlace>,
     pub(super) replacements: Vec<(usize, usize)>,
+    pub(super) discarded: Vec<(usize, usize)>,
 }
 
 fn prepare_expression_assignment(
@@ -699,6 +700,7 @@ fn prepare_expression_assignment(
     let SemanticFact::ExpressionAssignment(assignment) = read(session, SemanticQuery::ExpressionAssignment {
         root: root.clone(), ordinal: occurrence,
     })? else { return Err(MissingPlaceFact::InvalidShape); };
+    if !assignment.unresolved_producer_arities.is_empty() { return Err(MissingPlaceFact::Unavailable); }
     if assignment.compound != compound || assignment.outputs.len() != assignment.destinations.len() {
         return Err(MissingPlaceFact::InvalidShape);
     }
@@ -710,6 +712,7 @@ fn prepare_expression_assignment(
         install: SemanticFlowPoint::Execute(node),
         destinations,
         replacements: assignment.outputs,
+        discarded: assignment.discarded_outputs,
     })
 }
 
@@ -732,6 +735,7 @@ fn prepare_assignment(
     })? else {
         return Err(MissingPlaceFact::InvalidShape);
     };
+    if !evaluations.unresolved_producer_arities.is_empty() { return Err(MissingPlaceFact::Unavailable); }
     let destinations = evaluations.destinations.iter().map(|&ordinal| prepare_place(session, root, ordinal))
         .collect::<Result<_, _>>()?;
     Ok(AssignmentOccurrence {
