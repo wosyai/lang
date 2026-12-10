@@ -565,11 +565,22 @@ pub(super) fn local_release_route(
     {
         return Err(PendingRoute::Escape);
     }
-    if observed.resources.iter().any(|(event, _)| matches!(event.intent,
-        ResourceIntent::ReleaseChecked { .. } | ResourceIntent::ReleaseAll { .. } | ResourceIntent::ReleaseRaw { .. }))
-    {
-        // Explicit release needs a separate proof of the selected owner
-        // instance and all relevant dependent loans.
+    if observed.resources.iter().any(|(event, trace)| match event.intent {
+        ResourceIntent::ReleaseChecked { .. } | ResourceIntent::Invalidate { .. }
+        | ResourceIntent::Rebind { .. } => {
+            // A complete whole-binding witness for a different owner does
+            // not affect this local route. Unknown roots or subplaces can
+            // still change this allocation and must not be ignored.
+            !trace.as_ref().is_some_and(|trace| !trace.incomplete && trace.external.is_empty()
+                && !trace.roots.is_empty()
+                && trace.roots.iter().all(|loan| trace.exact_binding_roots.get(loan)
+                    .is_some_and(|binding| !reached_holders.contains(binding))))
+        }
+        ResourceIntent::ReleaseAll { .. } | ResourceIntent::ReleaseRaw { .. } => true,
+        ResourceIntent::AllocateRaw { .. } => false,
+    }) {
+        // These operations need their own proof of the selected owner,
+        // its current backing version, and all relevant dependent loans.
         return Err(PendingRoute::UnresolvedRelease);
     }
 
