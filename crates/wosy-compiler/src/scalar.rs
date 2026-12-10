@@ -4289,6 +4289,20 @@ fn derive_overload(node: &CstNode) -> ScalarFunction {
 
 pub(crate) mod control;
 mod occurrence_obligations;
+/// Internal checked-result ABI shape, separate from the public value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OwnerResultSlot {
+    /// Standard, unconditional owner; the result remains the allocation.
+    ExistingResult,
+    /// An actual liveness or captured allocator receipt is needed.
+    Whole,
+    /// Keep the owner receipt and independently store the backing and
+    /// its typed retirement. The result pointer is not a release operand.
+    Projected,
+    /// This public result shares the backing receipt of another lane.
+    SharedAlias { owner_output: usize },
+}
+
 #[cfg(test)]
 mod ownership_analysis;
 #[cfg(test)]
@@ -4311,7 +4325,7 @@ mod ownership_environment;
 #[cfg(test)]
 mod ownership_emission;
 #[cfg(test)]
-pub(crate) use ownership_emission::{OwnerResultPresence, OwnerResultSlot, ProjectedOwnerSite};
+pub(crate) use ownership_emission::{OwnerResultPresence, ProjectedOwnerSite};
 #[cfg(test)]
 mod ownership_flow;
 #[cfg(test)]

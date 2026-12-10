@@ -46,7 +46,6 @@ impl<'ctx> OwnerReceipt<'ctx> {
         Ok(slot)
     }
 
-    #[cfg(test)]
     fn allocate_guarded_slot(
         context: &'ctx Context, state: &EmitState<'ctx, '_>,
     ) -> Result<PointerValue<'ctx>, String> {
@@ -183,10 +182,8 @@ pub(super) fn retire_returned_storage<'ctx, 'module>(
 /// An optional companion to the whole-object receipt. Only a result
 /// whose prepared ownership plan transports a projected backing needs
 /// this slot. Its two words are the materialized base and typed teardown.
-#[cfg(test)]
 pub(super) struct ProjectedBackingSlot<'ctx>(PointerValue<'ctx>);
 
-#[cfg(test)]
 impl<'ctx> ProjectedBackingSlot<'ctx> {
     fn ty(context: &'ctx Context) -> StructType<'ctx> {
         context.struct_type(&[context.ptr_type(AddressSpace::default()).into(); 2], false)
@@ -206,6 +203,7 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
 
     /// Forward the materialized allocation and teardown without walking
     /// the input's checked address a second time.
+    #[cfg(test)]
     pub(super) fn forward_live(
         &self, context: &'ctx Context, builder: &Builder<'ctx>, destination: &Self,
     ) -> Result<(), String> {
@@ -217,6 +215,7 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn write_live_backing(
         &self, context: &'ctx Context, builder: &Builder<'ctx>,
         backing: PointerValue<'ctx>, routine: FunctionValue<'ctx>,
@@ -232,6 +231,7 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
 
     /// Invoke only after the transported owner receipt is live; a branch
     /// that returns no owner has no backing to read and writes nothing here.
+    #[cfg(test)]
     pub(super) fn retire_live(
         &self, context: &'ctx Context, builder: &Builder<'ctx>,
         release: runtime_array::AllocatorRelease<'ctx>,
@@ -251,13 +251,11 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
     }
 }
 
-#[cfg(test)]
 pub(super) enum BoundOwnerResultSlot<'ctx> {
     Whole(PointerValue<'ctx>),
     Projected { owner: PointerValue<'ctx>, backing: ProjectedBackingSlot<'ctx> },
 }
 
-#[cfg(test)]
 impl<'ctx> BoundOwnerResultSlot<'ctx> {
     pub(super) fn append_parameter_types(
         context: &'ctx Context, shape: crate::scalar::OwnerResultSlot,
@@ -281,13 +279,14 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     pub(super) fn stage(
         context: &'ctx Context, state: &EmitState<'ctx, '_>,
         shape: crate::scalar::OwnerResultSlot, arguments: &mut Vec<BasicMetadataValueEnum<'ctx>>,
+        whole_name: &str,
     ) -> Result<Option<Self>, String> {
         use crate::scalar::OwnerResultSlot as Shape;
         if matches!(shape, Shape::ExistingResult | Shape::SharedAlias { .. }) { return Ok(None); }
         let owner = if shape == Shape::Projected {
             OwnerReceipt::allocate_guarded_slot(context, state)?
         } else {
-            OwnerReceipt::allocate_slot(context, state, "selected_returned_owner")?
+            OwnerReceipt::allocate_slot(context, state, whole_name)?
         };
         arguments.push(owner.into());
         if shape == Shape::Projected {
@@ -302,6 +301,7 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     /// Move a projected output into an empty prepared owner slot. Do not
     /// load a nonexistent original backing; clear only the old ownership
     /// bit, leaving the checked value's representation untouched.
+    #[cfg(test)]
     pub(super) fn transfer_projected_to_empty(
         self, destination: &Self, context: &'ctx Context, builder: &Builder<'ctx>,
     ) -> Result<(), String> {
@@ -336,6 +336,7 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     /// Consume a discarded projected output using the publication's
     /// ownership bit. Only the live path reads the backing companion;
     /// the checked address is neither inspected nor kept for retirement.
+    #[cfg(test)]
     pub(super) fn retire_unused_projected(
         self, context: &'ctx Context, builder: &Builder<'ctx>,
         presence: crate::scalar::OwnerResultPresence,
@@ -384,6 +385,22 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
             Ok(Some(Self::Whole(owner)))
         }
     }
+}
+
+pub(super) fn bind_whole_owner_outputs<'ctx>(
+    function: FunctionValue<'ctx>, first_parameter: usize, outputs: impl IntoIterator<Item = usize>,
+    slots: &mut BTreeMap<usize, PointerValue<'ctx>>,
+) -> Result<(), String> {
+    let mut index = u32::try_from(first_parameter).map_err(|_| "owner parameters exceeded the LLVM index range")?;
+    for output in outputs {
+        let Some(BoundOwnerResultSlot::Whole(slot)) = BoundOwnerResultSlot::receive(
+            function, &mut index, crate::scalar::OwnerResultSlot::Whole,
+        )? else {
+            return Err(format!("missing mixed-return owner slot {output}"));
+        };
+        slots.insert(output, slot);
+    }
+    Ok(())
 }
 
 /// The original type is known inside the producing branch, not at the

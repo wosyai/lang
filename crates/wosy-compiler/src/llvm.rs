@@ -2482,8 +2482,11 @@ fn authored_function_type<'ctx>(
         .iter()
         .map(|ty| authored_parameter_type(context, ty, target_layout, layouts).map(Into::into))
         .collect::<Result<Vec<BasicMetadataTypeEnum>, _>>()?;
-    let pointer = context.ptr_type(AddressSpace::default());
-    arguments.extend((0..owner_outputs).map(|_| BasicMetadataTypeEnum::from(pointer)));
+    for _ in 0..owner_outputs {
+        owner_receipt::BoundOwnerResultSlot::append_parameter_types(
+            context, crate::scalar::OwnerResultSlot::Whole, &mut arguments,
+        );
+    }
     if let Some(result) = inline_result {
         return Ok(result.fn_type(&arguments, false));
     }
@@ -3632,13 +3635,9 @@ fn emit_function<'ctx, 'module>(
         if aggregate_plan.is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
             owner_outputs.insert(0);
         }
-        for (position, output) in owner_outputs.into_iter().enumerate() {
-            let slot = value
-                .get_nth_param((parameters.len() + position) as u32)
-                .ok_or_else(|| format!("missing mixed-return owner slot {output}"))?
-                .into_pointer_value();
-            state.return_owner_slots.insert(output, slot);
-        }
+        owner_receipt::bind_whole_owner_outputs(
+            value, parameters.len(), owner_outputs, &mut state.return_owner_slots,
+        )?;
         for (index, parameter) in parameters.iter().enumerate() {
             let argument = value
                 .get_nth_param(index as u32)
@@ -4067,13 +4066,10 @@ fn emit_project_function<'ctx, 'module>(
         if aggregate_plan.is_some_and(|plan| plan.dependent_checked_backing.is_some()) {
             owner_outputs.insert(0);
         }
-        for (position, output) in owner_outputs.into_iter().filter(|_| value_entry.is_none()).enumerate() {
-            let slot = value
-                .get_nth_param((parameters.len() + position) as u32)
-                .ok_or_else(|| format!("missing mixed-return owner slot {output}"))?
-                .into_pointer_value();
-            state.return_owner_slots.insert(output, slot);
-        }
+        owner_receipt::bind_whole_owner_outputs(
+            value, parameters.len(), owner_outputs.into_iter().filter(|_| value_entry.is_none()),
+            &mut state.return_owner_slots,
+        )?;
         for (index, parameter) in parameters.iter().enumerate() {
             let argument = value
                 .get_nth_param(index as u32)

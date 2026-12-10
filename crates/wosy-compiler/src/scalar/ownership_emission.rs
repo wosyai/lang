@@ -109,18 +109,7 @@ impl ProjectedOwnerSite<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OwnerResultSlot {
-    /// Standard, unconditional owner; the result remains the allocation.
-    ExistingResult,
-    /// An actual liveness or captured allocator receipt is needed.
-    Whole,
-    /// Keep the owner receipt and independently store the backing and
-    /// its typed retirement. The result pointer is not a release operand.
-    Projected,
-    /// This public result shares the backing receipt of another lane.
-    SharedAlias { owner_output: usize },
-}
+pub(super) use super::OwnerResultSlot;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OwnerResultPresence {

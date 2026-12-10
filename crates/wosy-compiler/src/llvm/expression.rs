@@ -3095,10 +3095,12 @@ pub(super) fn stage_checked_return_sidecars<'ctx>(
 ) -> Result<BTreeMap<usize, PointerValue<'ctx>>, String> {
     let mut owner_slots = BTreeMap::new();
     for output in owner_outputs {
-        let slot = owner_receipt::OwnerReceipt::allocate_slot(
-            context, state, &format!("checked_return_owner_{output}"),
-        )?;
-        arguments.push(slot.into());
+        let Some(owner_receipt::BoundOwnerResultSlot::Whole(slot)) =
+            owner_receipt::BoundOwnerResultSlot::stage(
+                context, state, crate::scalar::OwnerResultSlot::Whole, arguments,
+                &format!("checked_return_owner_{output}"),
+            )?
+        else { return Err("whole result ABI did not provide its receipt pointer".into()); };
         owner_slots.insert(*output, slot);
     }
     Ok(owner_slots)
