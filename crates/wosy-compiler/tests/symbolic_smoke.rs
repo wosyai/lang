@@ -5492,3 +5492,44 @@ fn an_exact_divided_index_factory_is_projected_without_enumerating_generated_lan
     assert_eq!(selected["elements"]["kind"], "index_quotient");
     assert_eq!(selected["elements"]["divisor"].as_u64(), Some(3));
 }
+
+#[test]
+fn an_index_factory_with_an_authored_gate_keeps_its_real_failure() {
+    struct FactoryGate;
+    impl RegionInputs for FactoryGate {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_generator(&self, target: &SemanticInstanceId, _: &SemanticInvocationTarget) -> bool {
+            target.template.function.name == "factory"
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "authored-factory-gate.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u64(u64) factory = fn(index) {
+            core.require(index != 1, {.stdout = ""; .stderr = "actual index"; .code = 1; .files = [];});
+            core.div_trunc<u64>(index, 3)
+        };
+        bool() observe = fn {
+            u64[] generated = [factory; 3];
+            core.array_len(&generated) == 3
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("typed guarded factory caller"); };
+    let root: Root = body.template_id().unwrap().clone().into();
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_callable_with_inputs(&root, PathCondition::default(),
+        Arc::from([]), &mut FactoryGate)
+        else { panic!("real guarded factory"); };
+    assert!(run.pending.is_empty() && !run.contract_failures.is_empty());
+    assert!(run.calls.iter().any(|call| matches!(&call.activation.target,
+        wosy_compiler::symbolic::ActivationTarget::Nominal(instance) if instance.template.function.name == "factory")));
+    assert!(!run.returns.iter().any(|row| row.trace.steps().iter()
+        .any(|step| matches!(step, TraceStep::ExactGenerator { .. }))));
+}
