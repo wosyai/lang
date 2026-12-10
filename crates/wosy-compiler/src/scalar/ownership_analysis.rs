@@ -23,6 +23,7 @@ pub(super) enum BodyDerivation {
         scalar_placements: Vec<ScalarPlacement>,
         regions: BTreeMap<AllocatorVersion, RegionDemand>,
         publication_transfers: Vec<PublicationTransfer>,
+        proof_requests: Vec<ProofRequest>,
     },
     Open {
         reads: SemanticReads,
@@ -66,6 +67,49 @@ pub(super) struct ResourcePorts {
     pub(super) bindings: Vec<ResourcePort>,
     pub(super) fields: Vec<ResourcePort>,
     pub(super) explicit: Vec<ResourcePort>,
+}
+
+/// Requests for further evidence, not Build diagnostics. Each points
+/// back to an actual local operation; unknown provenance never means
+/// "there is no obligation" or "definitely invalid".
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ProofRequest {
+    BorrowConflict { at: SemanticFlowPoint, candidate: usize },
+    AccessConflict { at: SemanticFlowPoint, candidate: usize },
+    MovedUse { at: SemanticFlowPoint, candidate: usize },
+    UnknownTransfer { at: SemanticFlowPoint, transport: usize },
+    IndexedRead(SemanticFlowPoint),
+    IndexedWrite(SemanticFlowPoint),
+    RegionLifetime(AllocatorVersion),
+    CapturedEnvironment { at: SemanticFlowPoint, descriptor_use: usize },
+}
+
+fn proof_requests(
+    local: &LocalOriginFacts,
+    observed: &BodyObservations,
+    regions: &BTreeMap<AllocatorVersion, RegionDemand>,
+) -> Vec<ProofRequest> {
+    let mut rows = Vec::new();
+    rows.extend(observed.borrow_candidates.iter().enumerate().map(|(candidate, row)|
+        ProofRequest::BorrowConflict { at: local.point_anchors[row.location.0], candidate }));
+    rows.extend(observed.access_candidates.iter().enumerate().map(|(candidate, row)|
+        ProofRequest::AccessConflict { at: local.places[row.observation].point, candidate }));
+    rows.extend(observed.moved_uses.iter().enumerate().map(|(candidate, row)|
+        ProofRequest::MovedUse { at: local.point_anchors[row.observation.0], candidate }));
+    rows.extend(observed.unresolved_transfers.iter().map(|&transport| ProofRequest::UnknownTransfer {
+        at: local.point_anchors[local.transfers[transport].commit.0], transport,
+    }));
+    rows.extend(local.dynamic_references.iter().map(|row| ProofRequest::IndexedRead(row.at)));
+    rows.extend(local.dynamic_writes.iter().map(|row| ProofRequest::IndexedWrite(row.at)));
+    rows.extend(regions.keys().copied().map(ProofRequest::RegionLifetime));
+    rows.extend(observed.descriptors.iter().enumerate().filter(|(_, use_site)| {
+        use super::ownership_closures::DescriptorDemand;
+        use_site.includes_unresolved || matches!(use_site.demand,
+            DescriptorDemand::Publication { .. } | DescriptorDemand::Pass { .. } | DescriptorDemand::Embed { .. })
+    }).map(|(descriptor_use, row)| ProofRequest::CapturedEnvironment {
+        at: local.point_anchors[row.point.0], descriptor_use,
+    }));
+    rows
 }
 
 /// An actual move to a function's result. Logical transfer is distinct
@@ -326,7 +370,8 @@ pub(super) fn derive_with_index_literals(
                 let matching_regions = ownership_resources::matching_region_owners(&local, &observed);
                 let regions = ownership_resources::region_demands(&local, &matching_regions);
                 let publication_transfers = publication_transfers(&local, &observed);
-                BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, publication_transfers }
+                let proof_requests = proof_requests(&local, &observed, &regions);
+                BodyDerivation::Observed { reads, local, observed, scalar_placements, regions, publication_transfers, proof_requests }
             }
             Err(missing) => BodyDerivation::Open { reads, missing },
         };
