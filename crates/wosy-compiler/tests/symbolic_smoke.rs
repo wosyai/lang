@@ -1825,7 +1825,7 @@ fn a_relational_repetition_count_is_certified_without_narrowing_the_payload() {
                 u64 count = core.div_trunc<u64>(dividend, divisor);
                 u64[] sequence = [factory; count];
                 core.require(core.array_len(&sequence) == 0, {.stdout = ""; .stderr = "two callbacks"; .code = 1;
-                    .files = [{.path = "selected.json"; .state = {.payload = payload;};}];});
+                    .files = [{.path = "selected.json"; .state = {.payload = payload; .array = sequence;};}];});
             };
         };
     %%end"#.into(), &[]);
@@ -1847,6 +1847,8 @@ fn a_relational_repetition_count_is_certified_without_narrowing_the_payload() {
         else { panic!("the exact relation certifies two callbacks without materializing the extent"); };
     assert_eq!(output.stderr, "two callbacks");
     let AuthoredFileContent::State(state) = &output.files[0].content else { panic!("typed witness"); };
+    assert_eq!(state["value"]["array"]["value"]["kind"], "generated_array");
+    assert_eq!(state["value"]["array"]["value"]["length"], 2);
     assert_eq!(state["value"]["payload"]["value"]["minimum"], 0);
     assert_eq!(state["value"]["payload"]["value"]["maximum"], 255);
 }

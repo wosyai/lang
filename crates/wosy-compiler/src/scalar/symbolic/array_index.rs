@@ -84,6 +84,35 @@ impl ArrayIndex {
         }
     }
 
+    /// Prefer an entailed singleton to a possibly loose outer envelope.
+    /// The cuts are exact predicates of the original occurrence; a real
+    /// alternative immediately rules out one concrete coordinate.
+    pub(super) fn singleton(&self, path: &PathCondition) -> Option<BigInt> {
+        use super::ConditionFact::{AlwaysFalse, AlwaysTrue, BothPossible};
+        let bounds = self.bounds(path);
+        let (mut low, mut high) = (bounds.low?, bounds.high?);
+        if low > high { return None; }
+        if low < high {
+            if let Some(exact) = self.against_constant(path, &low, Relation::Eq) {
+                match path.fact(&exact) {
+                    AlwaysTrue => return Some(low),
+                    BothPossible => return None,
+                    AlwaysFalse => low += 1_u8,
+                }
+            }
+        }
+        while low < high {
+            let midpoint = &low + (&high - &low) / 2_u8;
+            let predicate = self.against_constant(path, &midpoint, Relation::Le)?;
+            match path.fact(&predicate) {
+                AlwaysTrue => high = midpoint,
+                AlwaysFalse => low = midpoint + 1_u8,
+                BothPossible => return None,
+            }
+        }
+        Some(low)
+    }
+
     pub(super) fn condition(&self, path: &PathCondition, rhs: &Self, relation: Relation) -> Option<Condition> {
         if self == rhs {
             return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));

@@ -324,16 +324,12 @@ impl PreparedExecution<'_> {
         values: &[(PathCondition, Value)],
     ) -> Option<SelectedState> {
         use super::cells::ArrayInitial;
-        let singleton = |bounds: super::IntegerBounds| {
-            let low = bounds.low?;
-            (bounds.high.as_ref() == Some(&low)).then_some(low)
-        };
         let mut alternatives = Vec::new();
         let mut empty = false;
         for (path, value) in values {
             let Value::SparseArray(array) = value else { return None; };
             if &array.cells.element != element { return None; }
-            let length = singleton(array.extent.bounds(path))?;
+            let length = array.extent.singleton(path)?;
             if length < BigInt::ZERO || expected_length.is_some_and(|fixed| length != fixed.into()) {
                 return None;
             }
@@ -353,7 +349,7 @@ impl PreparedExecution<'_> {
             };
             let mut overrides = BTreeMap::new();
             for (index, value) in array.cells.writes() {
-                let index = singleton(index.bounds(path))?;
+                let index = index.singleton(path)?;
                 if index < BigInt::ZERO || index >= length { return None; }
                 if !overrides.contains_key(&index) {
                     let selected = self.select_state(element, &[(path.clone(), value.clone())])?;
