@@ -7320,39 +7320,6 @@ fn link_checked_access_stdlib<'ctx>(
     Ok(())
 }
 
-fn emit_checked_place_guard<'ctx>(
-    context: &'ctx Context,
-    state: &mut EmitState<'ctx, '_>,
-    invalid: inkwell::values::IntValue<'ctx>,
-    panic_name: &str,
-    continue_name: &str,
-) -> Result<(), String> {
-    declare_core_runtime(context, state.module);
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| "checked place has no containing function".to_owned())?;
-    let panic_block = context.append_basic_block(function, panic_name);
-    let continue_block = context.append_basic_block(function, continue_name);
-    state
-        .builder
-        .build_conditional_branch(invalid, panic_block, continue_block)
-        .map_err(builder_error)?;
-    state.builder.position_at_end(panic_block);
-    let panic = state
-        .module
-        .get_function(CORE_SYSTEM_PANIC_SYMBOL)
-        .ok_or_else(|| "core system-panic runtime declaration is missing".to_owned())?;
-    state
-        .builder
-        .build_call(panic, &[], "system_panic")
-        .map_err(builder_error)?;
-    state.builder.build_unreachable().map_err(builder_error)?;
-    state.builder.position_at_end(continue_block);
-    Ok(())
-}
-
 fn materialize_assignment_values<'ctx, 'module, 'expected>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,

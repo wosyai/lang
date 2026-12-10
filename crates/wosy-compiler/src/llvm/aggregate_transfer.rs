@@ -1111,8 +1111,7 @@ pub(super) fn emit_checked_ordinary_snapshot<'ctx, 'module>(
         return Err("checked snapshot changed its prepared storage type".into());
     }
     let pointer = checked_fixed_element_pointer(
-        context, state, ty, global.as_pointer_value(), proof.length, index, project,
-        ("snapshot_index_out_of_bounds", "snapshot_index_panic", "snapshot_index_continue"),
+        context, state, ty, global.as_pointer_value(), index, project,
     )?;
     state.aggregate.as_mut().expect("checked snapshot frame").ordinary_indexed_emitted |= bit;
     Ok(Some(EmitValue::Basic(pointer.into())))

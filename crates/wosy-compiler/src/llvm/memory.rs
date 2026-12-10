@@ -630,17 +630,7 @@ pub(super) fn checked_value_field_element_pointer<'ctx>(
     index: &ScalarExpression,
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<PointerValue<'ctx>, String> {
-    let ScalarType::Array { length, .. } = ty else {
-        return Err("array field has no fixed extent".to_owned());
-    };
-    let index = emit_place_index(context, state, index, project)?;
-    let word = context.i64_type();
-    // Preserve the logical index width through the standard-library contract.
-    if !index.get_zero_extended_constant().is_some_and(|value| value < *length) {
-        emit_checked_access_call(state, CHECKED_IN_EXTENT,
-            &[index.into(), word.const_int(*length, false).into()], &[word.into(), word.into()])?;
-    }
-    fixed_array_element_pointer(context, state, ty, base, index)
+    checked_fixed_element_pointer(context, state, ty, base, index, project)
 }
 
 pub(super) fn checked_fixed_assignment_element_pointer<'ctx>(
@@ -650,14 +640,11 @@ pub(super) fn checked_fixed_assignment_element_pointer<'ctx>(
     index: &ScalarExpression,
     project: Option<ProjectCallScope<'_>>,
 ) -> Result<PointerValue<'ctx>, String> {
-    let Some(ty @ ScalarType::Array { length, .. }) = qualified_projected_place_type(state, base, project)? else {
+    let Some(ty @ ScalarType::Array { .. }) = qualified_projected_place_type(state, base, project)? else {
         return Err("checked fixed assignment requires a fixed array extent".to_owned());
     };
     let pointer = place_pointer(context, state, base, project)?;
-    checked_fixed_element_pointer(
-        context, state, &ty, pointer, length, index, project,
-        ("assignment_index_out_of_bounds", "assignment_index_panic", "assignment_index_continue"),
-    )
+    checked_fixed_element_pointer(context, state, &ty, pointer, index, project)
 }
 
 pub(super) fn checked_fixed_element_pointer<'ctx>(
@@ -665,21 +652,21 @@ pub(super) fn checked_fixed_element_pointer<'ctx>(
     state: &mut EmitState<'ctx, '_>,
     ty: &ScalarType,
     pointer: PointerValue<'ctx>,
-    length: u64,
     index: &ScalarExpression,
     project: Option<ProjectCallScope<'_>>,
-    labels: (&str, &str, &str),
 ) -> Result<PointerValue<'ctx>, String> {
+    let ScalarType::Array { length, .. } = ty else {
+        return Err("checked fixed address requires a fixed array extent".to_owned());
+    };
     let index = emit_place_index(context, state, index, project)?;
-    if !index.get_zero_extended_constant().is_some_and(|index| index < length) {
-        let invalid = state.builder.build_int_compare(
-            IntPredicate::UGE, index, context.i64_type().const_int(length, false), labels.0,
-        ).map_err(builder_error)?;
-        emit_checked_place_guard(context, state, invalid, labels.1, labels.2)?;
-    }
+    let word = context.i64_type();
+    // Preserve the authored policy, including project patches. The
+    // selected helper sees the actual extent and the full logical index
+    // before any pointer-width truncation. LLVM may inline its body.
+    emit_checked_access_call(state, CHECKED_IN_EXTENT,
+        &[index.into(), word.const_int(*length, false).into()], &[word.into(), word.into()])?;
     fixed_array_element_pointer(context, state, ty, pointer, index)
 }
-
 
 pub(super) fn byte_layout_field_pointer<'ctx>(
     context: &'ctx Context,

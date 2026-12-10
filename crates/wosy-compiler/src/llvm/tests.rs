@@ -927,6 +927,48 @@ if (inspect() != 7) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_fixed_write_calls_the_selected_std_policy_before_addressing() {
+    let source = r#"%%start
+struct copy Entry { u8 value; }
+Entry[2] entries = [{ .value = 1; }, { .value = 2; }];
+u8 selectors = 0;
+u64(u64) select_index = fn(index) {
+    selectors = core.add_wrapping<u8>(selectors, 1);
+    index
+};
+u8(u8) replacement = fn(value) { value };
+unit(u64, u8) update = fn(index, value) {
+    entries[select_index(index)] = { .value = replacement(value); };
+};
+update(1, 7);
+if (selectors != 1 || entries[1].value != 7) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(source, target);
+        let (standard_access, integer_modes) = super::test_stdlib_policies();
+        let checked_access = crate::StdlibPolicySource {
+            identity: standard_access.identity.clone(),
+            comment_categories: standard_access.comment_categories.clone(),
+            used: std::sync::atomic::AtomicBool::new(false),
+            text: standard_access.text.replace("if (index >= count)",
+                "if (index == 0 || index >= count)"),
+        };
+        assert_ne!(checked_access.text, standard_access.text);
+        let admitted = crate::scalar::PreparedOwnerBuild::derive(&prepared)
+            .unwrap_or_else(|why| panic!("{target:?}: {why}"));
+        let ir = super::emit_admitted_owner_build(admitted,
+            super::ResolvedStdlibPolicies { checked_access: Some(&checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
+        assert!(checked_access.used.load(std::sync::atomic::Ordering::Relaxed));
+        let body = ir.split_once("define void @").expect("compiled functions").1;
+        assert!(body.contains("call void @__wosy_std_check_index_in_extent(i64"), "{target:?}: {ir}");
+        assert!(!ir.contains("assignment_index_panic"), "{target:?}: {ir}");
+        run_linked_ownership_fixture("fixed-write-effective-stdlib", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_bypassed_assignment_starts_with_an_absent_receipt() {
     let source = r#"%%start
 struct Packet { u8 pad; u8 value; }
@@ -8918,12 +8960,11 @@ fn indexed_copy_aggregate_assignment_guards_the_single_saved_selector() {
         let rhs = body.find("call i8 @replacement(").expect("replacement");
         let selector_at = body.find(selector).expect("selector");
         assert_eq!(body.matches(selector).count(), 1);
-        let check = body.find("icmp uge i64").expect("full-width checked selector");
-        let branch = body.find("br i1 %assignment_index_out_of_bounds").expect("guard branch");
-        let continuation = body.find("\nassignment_index_continue:").expect("valid continuation");
-        let address = body[continuation..].find("getelementptr inbounds").expect("valid destination") + continuation;
-        assert!(rhs < selector_at && selector_at < check && check < branch && branch < continuation && continuation < address, "{body}");
-        assert!(body[..continuation].contains("call void @__wosy_core_system_panic()"), "{body}");
+        let check = body.find("call void @__wosy_std_check_index_in_extent(i64").expect("full-width std helper");
+        let address = body[check..].find("getelementptr inbounds").expect("valid destination") + check;
+        assert!(rhs < selector_at && selector_at < check && check < address, "{body}");
+        assert!(body[check..address].contains(", i64 2)"), "{body}");
+        assert!(!body.contains("call void @__wosy_core_system_panic()"), "{body}");
         assert!(body[address..].contains("@llvm.memmove"), "{body}");
     }
 }
