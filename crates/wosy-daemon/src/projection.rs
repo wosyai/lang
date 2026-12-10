@@ -4,12 +4,18 @@ use crate::graph::{
     Edge, EdgeKind, Error, GraphStore, LeaseGrant, Node, NodeId, NodeKind, RootKind, Snapshot,
     SnapshotId,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Producer {
     Build { version: [u8; 32] },
     Check { version: [u8; 32] },
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CheckRecord {
+    pub outcome: wosy_protocol::Outcome,
+    pub diagnostics: Vec<wosy_protocol::Diagnostic>,
 }
 
 pub struct ProjectionPublication {
@@ -102,4 +108,44 @@ pub async fn admit_projection(
         None
     };
     Ok(ReadyProjection { inputs, job, projection })
+}
+
+/// Reuse an actual persisted Check projection. The recorded job must consume
+/// this ready snapshot, the producer and exact Prepare/Comptime links must
+/// match, and the reattached root receives the caller's own new lease.
+pub async fn restore_check_projection(
+    store: &GraphStore,
+    ready: &ReadyProjection,
+    grant: LeaseGrant,
+    now: u64,
+) -> Result<Option<(SnapshotId, CheckRecord)>, Error> {
+    use crate::graph::JobPhase;
+    if ready.projection != wosy_protocol::Projection::Check { return Ok(None); }
+    let Some(job) = ready.job else { return Ok(None); };
+    let Some((_, read)) = store.read_authorized(ready.inputs.wire(), grant.principal, now).await?
+        else { return Ok(None); };
+    let Some((request, saved)) = read.completed_job_result(job)? else { return Ok(None); };
+    let mut selected = read.selected_snapshot()?;
+    drop(read);
+    let prepare = selected.roots.get(&RootKind::Preparation).copied()
+        .ok_or(Error::Invalid("cached Check lacks selected Prepare"))?;
+    let comptime = selected.roots.get(&RootKind::Comptime).copied()
+        .ok_or(Error::Invalid("cached Check lacks selected Comptime"))?;
+    let inputs = [
+        Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: prepare },
+        Edge { kind: EdgeKind::DerivedFrom, slot: 1, to: comptime },
+    ];
+    if saved.kind() != NodeKind::Check || request.phase != JobPhase::Check
+        || request.inputs != [prepare, comptime]
+        || !saved.edges().iter().filter(|edge| edge.kind == EdgeKind::DerivedFrom).eq(inputs.iter())
+    {
+        return Err(Error::Invalid("completed Check job does not apply to these compiler inputs"));
+    }
+    let (producer, result): (Producer, CheckRecord) = serde_json::from_slice(saved.data())?;
+    if producer != (Producer::Check { version: request.producer }) {
+        return Err(Error::Invalid("completed Check record came from a different producer"));
+    }
+    selected.roots.insert(RootKind::Check, saved.id()?);
+    let root = store.publish_with_lease(&selected, [], Some(grant)).await?;
+    Ok(Some((root, result)))
 }

@@ -4,7 +4,7 @@
 use crate::{
     comptime::{accept_results, ExpectedInvocation},
     graph::{Error, GraphStore, JobStatus, LeaseGrant, Retainer, RootKind, SnapshotId},
-    projection::{admit_projection, ReadyProjection},
+    projection::{admit_projection, restore_check_projection, ReadyProjection},
     prepare::{prepare_revision, PreparationRequest, PreparationResponse, PreparationScope, PreparedRevision, ResolvedInputs},
 };
 use std::collections::BTreeSet;
@@ -169,9 +169,14 @@ impl<P: CompilerProducers> Session<P> {
                     &self.store, prepared_snapshot.clone(), scope.derive_inputs, projection,
                     self.producers.projection_version(projection), root_id, nodes,
                 ).await?;
-                let result = self.producers.derive(
-                    &self.store, scope.result, pending.prepared, &ready,
-                ).await?;
+                let result = if let Some((root, retained)) = restore_check_projection(
+                    &self.store, &ready, scope.result, scope.now_unix_millis,
+                ).await? {
+                    ProjectionResult { root, outcome: retained.outcome,
+                        diagnostics: retained.diagnostics, artifacts: Vec::new() }
+                } else {
+                    self.producers.derive(&self.store, scope.result, pending.prepared, &ready).await?
+                };
                 let Some((_, authorized)) = self.store.read_authorized(
                     result.root.wire(), self.principal, scope.now_unix_millis,
                 ).await? else { return Err(Error::Invalid("producer returned no retained result root")); };

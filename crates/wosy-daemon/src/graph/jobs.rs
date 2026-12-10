@@ -1,4 +1,4 @@
-use super::{key, read_root, Error, GraphStore, NodeId, SnapshotId, NODE};
+use super::{key, load, read_root, Error, GraphRead, GraphStore, Node, NodeId, SnapshotId, NODE};
 use serde::{Deserialize, Serialize};
 use surrealkv::{Durability, LSMIterator, Mode};
 use std::collections::BTreeSet;
@@ -98,6 +98,21 @@ fn write_job(
 
 fn retryable(err: &surrealkv::Error) -> bool {
     matches!(err, surrealkv::Error::TransactionWriteConflict | surrealkv::Error::TransactionRetry)
+}
+
+impl GraphRead<'_> {
+    /// A persisted job result is reachable through this capability only if
+    /// this exact snapshot retained demand for the corresponding query.
+    pub(crate) fn completed_job_result(&self, id: JobId) -> Result<Option<(JobRequest, Node)>, Error> {
+        let Some(bytes) = self.tx.get(job_key(id))? else { return Ok(None); };
+        let job: Job = serde_json::from_slice(&bytes)?;
+        if job.request.id()? != id { return Err(Error::Invalid("stored job identity mismatch")); }
+        if !job.consumers.contains(&SnapshotId(self.root)) { return Ok(None); }
+        match job.status {
+            JobStatus::Complete(result) => Ok(Some((job.request, load(&self.tx, result)?))),
+            _ => Ok(None),
+        }
+    }
 }
 
 impl GraphStore {
