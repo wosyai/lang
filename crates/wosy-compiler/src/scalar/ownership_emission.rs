@@ -285,6 +285,29 @@ impl<Effects> InvocationEmission<'_, Effects> {
     }
 }
 
+/// A projected receiving group carries a single physical obligation even
+/// when several authored result lanes are retained. No caller may reduce
+/// it to a public reference plus a Boolean.
+pub(super) struct ProjectedInvocationResult<Effects> {
+    pub(super) owner_lane: usize,
+    pub(super) presence: OwnerResultPresence,
+    pub(super) effects: Effects,
+}
+
+impl OwnerResultAbi<'_> {
+    fn bind_projected_call(
+        &self, prepared: &PreparedScalarProject, callee: &Context, lane: usize,
+    ) -> Result<(usize, OwnerResultPresence), OpenReleaseSchedule> {
+        let output = match self.grouped_output_slot(prepared, callee, lane)? {
+            OwnerResultSlot::Projected => lane,
+            OwnerResultSlot::SharedAlias { owner_output }
+                if self.grouped_output_slot(prepared, callee, owner_output)? == OwnerResultSlot::Projected => owner_output,
+            _ => return Err(OpenReleaseSchedule::MissingAnchor),
+        };
+        Ok((output, self.result_presence(prepared, callee, output)?))
+    }
+}
+
 pub(super) struct OwnedArgumentPlacement {
     pub(super) selected: SemanticFlowPoint,
     pub(super) formal: usize,
@@ -624,6 +647,32 @@ impl<'p> OwnershipDerivation<'p> {
             }));
         }
         Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(), effects })
+    }
+
+    pub(super) fn projected_discard_emission_plan(
+        &self, caller: &Context, selection: SemanticFlowPoint, lane: usize, abi: &OwnerResultAbi<'_>,
+    ) -> Result<InvocationEmission<'p, ProjectedInvocationResult<DiscardedReferenceBoundary>>, OpenArgumentHandoff> {
+        let effects = self.discarded_reference_from_abi(caller, selection, lane, abi)?;
+        let (owner_lane, presence) = abi.bind_projected_call(self.prepared, &effects.callee, lane)
+            .map_err(OpenArgumentHandoff::Callee)?;
+        if effects.output != owner_lane {
+            return Err(OpenArgumentHandoff::Caller(OpenReleaseSchedule::MissingAnchor));
+        }
+        Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(),
+            effects: ProjectedInvocationResult { owner_lane, presence, effects } })
+    }
+
+    pub(super) fn projected_retained_emission_plan(
+        &self, caller: &Context, selection: SemanticFlowPoint, lane: usize, abi: &OwnerResultAbi<'_>,
+    ) -> Result<InvocationEmission<'p, ProjectedInvocationResult<ReturnedReferenceBoundary>>, OpenArgumentHandoff> {
+        let effects = self.returned_reference_from_abi(caller, selection, lane, abi)?;
+        let (owner_lane, presence) = abi.bind_projected_call(self.prepared, &effects.callee, lane)
+            .map_err(OpenArgumentHandoff::Callee)?;
+        if effects.receiving_backing != (ResourcePort::ReturnedBacking { executed: effects.executed, output: owner_lane }) {
+            return Err(OpenArgumentHandoff::Caller(OpenReleaseSchedule::MissingAnchor));
+        }
+        Ok(InvocationEmission { prepared: self.prepared, caller: caller.clone(),
+            effects: ProjectedInvocationResult { owner_lane, presence, effects } })
     }
 
     pub(super) fn standard_argument_emission_plan(

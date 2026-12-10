@@ -1723,11 +1723,14 @@ u8() inspect = fn {
             },
         }]).expect("one producer receipt");
         let selected = receiver.calls[0].invocation.selection;
-        let retained = plan.returned_reference_from_abi(&caller, selected, 0, &abi)
+        let retained = plan.projected_retained_emission_plan(&caller, selected, 0, &abi)
             .expect("the sibling lane was discarded at the call");
-        assert_eq!(retained.receiving_releases.len(), 1);
-        assert_eq!(retained.owner_handoff.returned_alias_outputs, [0, 1]);
-        assert!(plan.discarded_reference_from_abi(&caller, selected, 1, &abi).is_err());
+        let exact = retained.bind(&prepared, &caller).unwrap();
+        assert_eq!(exact.owner_lane, 0);
+        assert_eq!(exact.presence, super::super::ownership_emission::OwnerResultPresence::OnEveryNormalReturn);
+        assert_eq!(exact.effects.receiving_releases.len(), 1);
+        assert_eq!(exact.effects.owner_handoff.returned_alias_outputs, [0, 1]);
+        assert!(plan.projected_discard_emission_plan(&caller, selected, 1, &abi).is_err());
     }
 
     #[test]
