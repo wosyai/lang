@@ -1650,6 +1650,14 @@ impl<'p> OwnershipDerivation<'p> {
             let BodyDerivation::Observed { local, observed, .. } = body else { continue; };
             for &index in &observed.reachable_calls {
                 let call = &local.calls[index].invocation;
+                if call.call.signature.outputs.iter().all(|ty| matches!(ty,
+                    SemanticType::Primitive(_) | SemanticType::RawPointer(_)))
+                {
+                    // These outputs do not carry a checked owner's ABI
+                    // receipt. Their resource/alias effects are still
+                    // validated by the independent body observations.
+                    continue;
+                }
                 let Ok(callee) = self.unique_observed_callee(caller, index) else {
                     opaque_providers.insert((caller.clone(), call.selection));
                     continue;

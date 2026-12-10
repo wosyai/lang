@@ -1954,6 +1954,31 @@ u8() inspect = fn {
     }
 
     #[test]
+    fn ordinary_value_provider_does_not_enter_the_projected_owner_inventory() {
+        use super::super::ownership_analysis::derive_from_roots;
+        let (prepared, root) = prepare(r#"
+struct Packet { u8 left; u8 right; }
+*u8() make = fn {
+    Packet packet = { .left = 2; .right = 7; };
+    &packet.right
+};
+u8() plain = fn { 5 };
+u8() inspect = fn {
+    *u8 value = make();
+    u8 other = plain();
+    if (value == null) { other } else { *value }
+};
+"#);
+        let context = Context::validated(&root, None).unwrap();
+        let closure = derive_from_roots(&prepared, [context], |_, _| IndexRelation::Unknown, |_, _| None).unwrap();
+        let inventory = closure.analysis.projected_transport_inventory();
+        assert!(inventory.opaque_providers.is_empty());
+        assert_eq!(inventory.producers.len(), 1);
+        assert_eq!(inventory.invocations.len(), 1);
+        assert!(inventory.invocations.values().next().unwrap().is_ok());
+    }
+
+    #[test]
     fn distinct_prepared_callers_share_one_owner_layout_but_not_one_use_plan() {
         use super::super::ownership_analysis::derive_from_roots;
         use super::super::ownership_emission::ProjectedInvocationUse;
