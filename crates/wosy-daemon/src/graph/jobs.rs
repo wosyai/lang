@@ -33,6 +33,7 @@ pub struct JobRequest {
     /// Retained projection answers must not migrate to a different
     /// occurrence history just because their executable inputs are equal.
     pub occurrence_context: Option<super::RevisionEvent>,
+    pub check_options: Option<wosy_protocol::CheckOptions>,
     /// Ordered identities of all typed prerequisite nodes. Whole snapshot IDs
     /// are not part of the job identity; unchanged inputs are shareable.
     pub inputs: Vec<NodeId>,

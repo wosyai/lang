@@ -52,6 +52,7 @@ pub trait CompilerProducers {
 struct Pending {
     prepared: PreparedRevision,
     invocations: Vec<ExpectedInvocation>,
+    projection: Projection,
 }
 
 pub struct Session<P> {
@@ -135,11 +136,14 @@ impl<P: CompilerProducers> Session<P> {
                     diagnostics: Vec::new(), artifacts: Vec::new(),
                 })
             }
-            Request::Prepare { base, revision, lowered } => {
+            Request::Prepare { base, revision, lowered, projection } => {
                 if self.pending.is_some() {
                     return Err(Error::Invalid("prior preparation has not been consumed"));
                 }
-                let request = PreparationRequest { base, revision, deltas: lowered };
+                if projection == Projection::Parse {
+                    return Err(Error::Invalid("Parse has no typed Prepare phase"));
+                }
+                let request = PreparationRequest { base, revision, deltas: lowered, projection };
                 let inputs = self.producers.configuration(&request)?;
                 let source_lease = wire_lease(scope.source);
                 let prepared_lease = wire_lease(scope.prepared);
@@ -152,7 +156,7 @@ impl<P: CompilerProducers> Session<P> {
                         let SelectedComptime { expected, missing } = self.producers.select_comptime(&prepared)?;
                         validate_selection(&expected, &missing)?;
                         let preparation = prepared.snapshot.wire();
-                        self.pending = Some(Pending { prepared, invocations: expected });
+                        self.pending = Some(Pending { prepared, invocations: expected, projection });
                         Ok(Response::Prepared { preparation, lease: prepared_lease, fragments: missing })
                     }
                     Err(crate::prepare::PrepareError::Graph(error)) => Err(error),
@@ -166,7 +170,7 @@ impl<P: CompilerProducers> Session<P> {
                     return Err(Error::Invalid("Parse does not consume Comptime or a typed Prepare"));
                 }
                 let Some(pending) = self.pending.take() else { return Ok(Response::MissingPreparation); };
-                if pending.prepared.snapshot.wire() != preparation {
+                if pending.prepared.snapshot.wire() != preparation || pending.projection != projection {
                     self.pending = Some(pending);
                     return Err(Error::Invalid("derivation does not name the selected preparation"));
                 }
@@ -252,7 +256,7 @@ impl<P: CompilerProducers> Session<P> {
                             return Err(Error::Invalid("Build reply does not match retained artifact descriptors"));
                         }
                     }
-                    Projection::Check => {
+                    Projection::Check(_) => {
                         let Some(component) = authorized.component_async(RootKind::Check).await? else {
                             return Err(Error::Invalid("producer did not publish Check"));
                         };

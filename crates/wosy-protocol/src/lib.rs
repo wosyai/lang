@@ -8,7 +8,7 @@ use wosy_syntax::SyntaxKind;
 
 pub mod source;
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Wire identities are opaque. A daemon resolves them only in the supplied
 /// snapshot/workspace context, not as permission for global graph traversal.
@@ -82,6 +82,9 @@ pub struct WorkspaceRevision {
     pub grammar: Identity,
     pub lowering: Identity,
     pub profile: Identity,
+    /// Authored command overrides. The resolver applies and validates these
+    /// against real declarations before confirming the effective profile.
+    pub parameter_overrides: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -93,11 +96,17 @@ pub struct ComptimeResult {
     pub value: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CheckOptions {
+    pub main_flow_only: bool,
+    pub dependencies: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Projection {
     Parse,
     Build,
-    Check,
+    Check(CheckOptions),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -106,6 +115,7 @@ pub enum Request {
         base: Option<Identity>,
         revision: WorkspaceRevision,
         lowered: Vec<CstDelta>,
+        projection: Projection,
     },
     Derive {
         preparation: Identity,

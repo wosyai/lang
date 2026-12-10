@@ -91,7 +91,7 @@ where
             _ => Err(io::Error::new(io::ErrorKind::InvalidData, "daemon returned no syntax publication")),
         };
     }
-    let prepare_request = Request::Prepare { base: source.base, revision: wire, lowered: source.deltas };
+    let prepare_request = Request::Prepare { base: source.base, revision: wire, lowered: source.deltas, projection };
     // A reconnect can lose its transient preparation while the prior
     // acknowledged source remains usable. Repeat the same observation and
     // same delta once, without forgetting its independently retained base.

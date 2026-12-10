@@ -15,6 +15,7 @@ pub struct Inputs {
     pub lowering: Identity,
     pub profile: Identity,
     pub statement_limit: i64,
+    pub parameter_overrides: BTreeMap<String, String>,
 }
 
 pub struct SelectedFile {
@@ -151,6 +152,7 @@ pub(crate) fn observe_canonical_sources(
         executable_inputs: Identity(local.roots.input),
         git: inputs.git, project_config: inputs.project_config, dependencies: inputs.dependencies,
         grammar: inputs.grammar, lowering: inputs.lowering, profile: inputs.profile,
+        parameter_overrides: inputs.parameter_overrides,
     };
     Ok(Observation { request: RequestedRevision { wire, local, source, projection }, parsed, reused })
 }
@@ -181,6 +183,7 @@ fn raw_input(
     }
     sized(&mut observed, &serde_json::to_vec(&inputs.git).map_err(io::Error::other)?);
     observed.update(&inputs.statement_limit.to_be_bytes());
+    sized(&mut observed, &serde_json::to_vec(&inputs.parameter_overrides).map_err(io::Error::other)?);
     for ((package, path), (_, bytes, context)) in selected {
         observed.update(&package.0);
         sized(&mut observed, path.as_bytes());
@@ -226,7 +229,7 @@ mod tests {
             grammar: Identity([3; 32]),
             lowering: Identity([4; 32]),
             profile: Identity([5; 32]),
-            statement_limit: 1000,
+            statement_limit: 1000, parameter_overrides: BTreeMap::new(),
         };
         let file = || SelectedFile {
             package: Identity([6; 32]),

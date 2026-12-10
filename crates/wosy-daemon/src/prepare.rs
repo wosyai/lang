@@ -308,6 +308,7 @@ pub enum PreparationResponse {
 }
 
 pub struct PreparationRequest {
+    pub projection: wosy_protocol::Projection,
     pub base: Option<wosy_protocol::Identity>,
     pub revision: wosy_protocol::WorkspaceRevision,
     pub deltas: Vec<wosy_protocol::CstDelta>,
@@ -484,9 +485,10 @@ mod tests {
             executable_inputs: Identity([event; 32]), git: None,
             project_config: Identity([1; 32]), dependencies: Identity([2; 32]),
             grammar: schema.grammar, lowering: schema.lowering, profile: Identity([3; 32]),
+            parameter_overrides: Default::default(),
         };
         let PreparationResponse::Prepared(cold) = prepare_fixture(&store, scope(1), PreparationRequest {
-            base: None, revision: revision(1), deltas: vec![
+            projection: wosy_protocol::Projection::Build, base: None, revision: revision(1), deltas: vec![
                 a.delta(package, "a.w".into(), None).unwrap(),
                 b.delta(package, "b.w".into(), None).unwrap(),
             ],
@@ -498,19 +500,19 @@ mod tests {
         drop(store);
         let store = GraphStore::open(&directory, 1_048_576, 1_048_576).await.unwrap();
         let PreparationResponse::Prepared(warm) = prepare_fixture(&store, scope(2), PreparationRequest {
-            base: Some(base), revision: revision(2),
+            projection: wosy_protocol::Projection::Build, base: Some(base), revision: revision(2),
             deltas: vec![edited.delta(package, "b.w".into(), Some(&b)).unwrap()],
         }, &[("a.w", &a), ("b.w", &edited)], package).await.unwrap() else { panic!("edited Prepare was rejected"); };
         assert_eq!((warm.files_rederived, warm.files_reused), (1, 1));
         assert!(warm.typed_is_resident());
         let PreparationResponse::Prepared(same_inputs) = prepare_fixture(&store, scope(3), PreparationRequest {
-            base: Some(warm.snapshot.wire()), revision: revision(3), deltas: vec![],
+            projection: wosy_protocol::Projection::Build, base: Some(warm.snapshot.wire()), revision: revision(3), deltas: vec![],
         }, &[("a.w", &a), ("b.w", &edited)], package).await.unwrap() else { panic!("unchanged Prepare lost its root"); };
         assert_eq!((same_inputs.files_rederived, same_inputs.files_reused), (0, 2));
         assert!(!same_inputs.typed_is_resident());
         assert_eq!(same_inputs.occurrence_context, warm.occurrence_context);
         let PreparationResponse::Prepared(after_gap) = prepare_fixture(&store, scope(5), PreparationRequest {
-            base: Some(same_inputs.snapshot.wire()), revision: revision(5), deltas: vec![],
+            projection: wosy_protocol::Projection::Build, base: Some(same_inputs.snapshot.wire()), revision: revision(5), deltas: vec![],
         }, &[("a.w", &a), ("b.w", &edited)], package).await.unwrap() else { panic!("retained CST was not accepted after an observation without a CST"); };
         assert_eq!((after_gap.files_rederived, after_gap.files_reused), (0, 2));
         assert!(!after_gap.typed_is_resident());

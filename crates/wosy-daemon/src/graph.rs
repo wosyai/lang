@@ -26,7 +26,7 @@ pub use retention::{BlobId, CasStore, UploadedBlob, LeaseId, LeaseGrant, Retaine
 
 const FORMAT: u32 = 1;
 const STORE_HEADER: &[u8] = &[0];
-const STORE_SCHEMA: u32 = 7;
+const STORE_SCHEMA: u32 = 8;
 const NODE: u8 = 1;
 const INTERN: u8 = 2;
 const OUT: u8 = 3;
@@ -710,7 +710,7 @@ mod tests {
         let grant = |id| LeaseGrant {
             principal: owner, lease: LeaseId([id; 32]), expires_unix_millis: 1000,
         };
-        let ready = admit_projection(&graph, first.clone(), grant(10), Projection::Check,
+        let ready = admit_projection(&graph, first.clone(), grant(10), Projection::Check(wosy_protocol::CheckOptions::default()),
             Some([3; 32]), first.event, comptime_id, vec![comptime]).await.unwrap();
         let job = ready.job.unwrap();
         let claim = JobClaim { worker_event: [4; 32], expires_unix_millis: 700 };
@@ -730,7 +730,7 @@ mod tests {
         drop(graph);
         let graph = GraphStore::open(&dir.0, 1_048_576, 1_048_576).await.unwrap();
         let second = Snapshot { event: RevisionEvent::from_producer_event([2; 32]), roots: first.roots };
-        let ready = admit_projection(&graph, second.clone(), grant(13), Projection::Check,
+        let ready = admit_projection(&graph, second.clone(), grant(13), Projection::Check(wosy_protocol::CheckOptions::default()),
             Some([3; 32]), first.event, comptime_id, vec![]).await.unwrap();
         assert_eq!(ready.job, Some(job));
         let Some(RestoredProjection::Check(root, retained)) =
@@ -740,7 +740,7 @@ mod tests {
         assert_eq!(retained.outcome, Outcome::Accepted);
         assert_ne!(root, completed);
         assert_eq!(graph.snapshot(root).unwrap().unwrap().event, second.event);
-        let broken_continuity = admit_projection(&graph, second.clone(), grant(15), Projection::Check,
+        let broken_continuity = admit_projection(&graph, second.clone(), grant(15), Projection::Check(wosy_protocol::CheckOptions::default()),
             Some([3; 32]), second.event, comptime_id, vec![]).await.unwrap();
         assert_ne!(broken_continuity.job, Some(job));
         assert!(restore_projection(&graph, &broken_continuity, grant(16), 540).await.unwrap().is_none());
@@ -847,7 +847,7 @@ mod tests {
             graph.renew_lease(owner, LeaseId([event; 32]), root, deadline).await.unwrap();
             if event % 2 == 0 { keep.push(root); } else { expire.push(root); }
         }
-        let active = JobRequest { phase: JobPhase::Prepare, producer: [4; 32], occurrence_context: None, inputs: vec![shared] };
+        let active = JobRequest { phase: JobPhase::Prepare, producer: [4; 32], occurrence_context: None, check_options: None, inputs: vec![shared] };
         let job = graph.enqueue(first_id, active, JobPriority::Requested).await.unwrap();
         let claim = JobClaim { worker_event: [1; 32], expires_unix_millis: 650 };
         assert!(graph.claim_job(job, claim, 350).await.unwrap());

@@ -159,8 +159,8 @@ pub async fn admit_projection(
     use wosy_protocol::Projection;
     let job = match (projection, producer_version) {
         (Projection::Parse, None) => None,
-        (Projection::Check, Some(producer)) => Some((JobPhase::Check, producer)),
-        (Projection::Build, Some(producer)) => Some((JobPhase::Build, producer)),
+        (Projection::Check(options), Some(producer)) => Some((JobPhase::Check, producer, Some(options))),
+        (Projection::Build, Some(producer)) => Some((JobPhase::Build, producer, None)),
         _ => return Err(Error::Invalid("projection registration does not match the requested command")),
     };
     let prepare = snapshot.roots.get(&RootKind::Preparation).copied()
@@ -170,9 +170,9 @@ pub async fn admit_projection(
         snapshot.roots.remove(&RootKind::Check);
     }
     let inputs = store.publish_with_lease(&snapshot, nodes, Some(grant)).await?;
-    let job = if let Some((phase, producer)) = job {
+    let job = if let Some((phase, producer, check_options)) = job {
         let request = JobRequest {
-            phase, producer, occurrence_context: Some(occurrence_context), inputs: vec![prepare, comptime],
+            phase, producer, check_options, occurrence_context: Some(occurrence_context), inputs: vec![prepare, comptime],
         };
         Some(store.enqueue(inputs, request, JobPriority::Requested).await?)
     } else {
@@ -200,7 +200,7 @@ pub async fn restore_projection(
     let (phase, role, kind) = match ready.projection {
         Projection::Parse => return Ok(None),
         Projection::Build => (JobPhase::Build, RootKind::Build, NodeKind::Build),
-        Projection::Check => (JobPhase::Check, RootKind::Check, NodeKind::Check),
+        Projection::Check(_) => (JobPhase::Check, RootKind::Check, NodeKind::Check),
     };
     let Some(job) = ready.job else { return Ok(None); };
     let Some((_, read)) = store.read_authorized(ready.inputs.wire(), grant.principal, now).await?
@@ -218,6 +218,7 @@ pub async fn restore_projection(
     ];
     if saved.kind() != kind || request.phase != phase || request.inputs != [prepare, comptime]
         || request.occurrence_context != Some(ready.occurrence_context)
+        || request.check_options != match ready.projection { Projection::Check(options) => Some(options), _ => None }
         || !saved.edges().iter().filter(|edge| edge.kind == EdgeKind::DerivedFrom).eq(inputs.iter())
     {
         return Err(Error::Invalid("completed projection job does not apply to these compiler inputs"));
@@ -233,7 +234,7 @@ pub async fn restore_projection(
             let root = store.publish_with_lease(&selected, [], Some(grant)).await?;
             Ok(Some(RestoredProjection::Build(root, result)))
         }
-        Projection::Check => {
+        Projection::Check(_) => {
             let (producer, result): (Producer, CheckRecord) = serde_json::from_slice(saved.data())?;
             if producer != (Producer::Check { version: expected_version }) {
                 return Err(Error::Invalid("completed Check record came from a different producer"));
