@@ -152,23 +152,66 @@ impl<'p> ProjectedBodyFixture<'p> {
         let context = Context::validated(&scope, None).map_err(|_| OpenReleaseSchedule::MissingAnchor)?;
         let analysis = ownership_analysis::derive(prepared, [context.clone()], |_, _|
             super::ownership_prepare::IndexRelation::Unknown);
-        let Some(BodyDerivation::Observed { local, observed, .. }) = analysis.bodies.get(&context)
-            else { return Err(OpenReleaseSchedule::MissingAnchor); };
-        let [receiver] = local.bindings.as_slice() else { return Err(OpenReleaseSchedule::MissingAnchor); };
-        let [materialization] = local.topology().outgoing(receiver.install)
-            else { return Err(OpenReleaseSchedule::MissingAnchor); };
-        let projection = ownership_analysis::local_reference_owner_handoff(
-            local, observed, Placement { receiver: 0, materialization: *materialization }, 0)?;
-        let original = projection.original_backing.ok_or(OpenReleaseSchedule::MissingAnchor)?;
-        let abi = analysis.owner_result_abi(&context, &[OwnerResultPlacement {
-            output: 0,
-            allocation: LocalStoragePlan { receiver: original.resource, placement: LocalPlacement::Owned(original.acquired) },
-        }])?;
+        let abi = projected_fixture_abi(&analysis, &context, 0)?;
         Ok(Self { scope, context, abi })
     }
 
     pub(crate) fn resolved(&self, prepared: &PreparedScalarProject) -> Result<OwnerResultTransport<'_>, String> {
         self.abi.transport(prepared, &self.context).map_err(|failure| format!("{failure:?}"))
+    }
+}
+
+fn projected_fixture_abi<'p>(
+    analysis: &OwnershipDerivation<'p>, context: &Context, output: usize,
+) -> Result<OwnerResultAbi<'p>, OpenReleaseSchedule> {
+        let Some(BodyDerivation::Observed { local, observed, .. }) = analysis.bodies.get(context)
+            else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let [receiver] = local.bindings.as_slice() else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let [materialization] = local.topology().outgoing(receiver.install)
+            else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let projection = ownership_analysis::local_reference_owner_handoff(
+            local, observed, Placement { receiver: 0, materialization: *materialization }, output)?;
+        let original = projection.original_backing.ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        analysis.owner_result_abi(context, &[OwnerResultPlacement {
+            output,
+            allocation: LocalStoragePlan { receiver: original.resource, placement: LocalPlacement::Owned(original.acquired) },
+        }])
+}
+
+pub(crate) struct ProjectedDiscardFixture<'p> {
+    pub(crate) body: ProjectedBodyFixture<'p>,
+    discard: InvocationEmission<'p, ProjectedInvocationResult<DiscardedReferenceBoundary>>,
+}
+
+impl<'p> ProjectedDiscardFixture<'p> {
+    pub(crate) fn derive(
+        prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
+    ) -> Result<Self, String> {
+        use super::SemanticExecutionAddress::Callable;
+        let caller_template = prepared.bind_emission_template(caller.0, caller.1, None)
+            .ok_or("missing prepared caller template")?;
+        let producer_template = prepared.bind_emission_template(producer.0, producer.1, None)
+            .ok_or("missing prepared producer template")?;
+        let caller_context = Context::validated(&Callable(caller_template), None).map_err(|why| format!("{why:?}"))?;
+        let closed = ownership_analysis::derive_from_roots(prepared, [caller_context.clone()], |_, _|
+            super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|why| format!("{why:?}"))?;
+        let analysis = &closed.analysis;
+        let Some(BodyDerivation::Observed { local, .. }) = analysis.bodies.get(&caller_context)
+            else { return Err("missing observed caller".into()); };
+        let [call] = local.calls.as_slice() else { return Err("expected one authored invocation".into()); };
+        let context = analysis.unique_observed_callee(&caller_context, 0).map_err(|why| format!("{why:?}"))?;
+        let scope = Callable(producer_template);
+        if context.scope != scope {
+            return Err("the prepared call chose a different producer".into());
+        }
+        let abi = projected_fixture_abi(analysis, &context, output).map_err(|why| format!("{why:?}"))?;
+        let discard = analysis.projected_discard_emission_plan(&caller_context, call.invocation.selection, output, &abi)
+            .map_err(|why| format!("{why:?}"))?;
+        Ok(Self { body: ProjectedBodyFixture { scope, context, abi }, discard })
+    }
+
+    pub(crate) fn authorization(&self) -> Result<ProjectedDiscardEdge<'_>, String> {
+        self.discard.single_release_edge().map_err(|why| format!("{why:?}"))
     }
 }
 

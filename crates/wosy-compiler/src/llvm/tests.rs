@@ -79,6 +79,49 @@ struct Packet { u8 prefix; u32 payload; }
 }
 
 #[test]
+fn prepared_projected_discard_retires_the_original_backing_at_commit() {
+    let text = r#"%%start
+struct Packet { u8 first; u32 payload; }
+(u8, *u32)() make = fn {
+    Packet packet = { .first = 3; .payload = 7; };
+    1, &packet.payload
+};
+u8() inspect = fn {
+    u8 result = make();
+    result
+};
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let make = definition("make");
+        let inspect = definition("inspect");
+        let fixture = crate::scalar::ProjectedDiscardFixture::derive(&prepared, make, inspect, 1).unwrap();
+        let layout = fixture.body.resolved(&prepared).unwrap();
+        assert_eq!(layout.lanes, vec![(1, crate::scalar::OwnerResultSlot::Projected)]);
+        let plan = super::owner_receipt::ProjectedProducerDefinition {
+            prepared: &prepared, definition: make, scope: &fixture.body.scope,
+            lanes: layout.lanes, sites: layout.projected_sites,
+            discard_caller: Some((inspect, fixture.authorization().unwrap())),
+        };
+        let build = analyze_scalar_build(&prepared);
+        let partition = super::emit_project_llvm_inner(
+            prepared.project(), &|module| prepared.initialization_region(module),
+            super::GenericInitializerInput::PreparedRows(&prepared, &build),
+            &|reservations| build.aggregate(reservations),
+            &|module, item, arm, _| build.reference_cfg(module, item, arm),
+            Some(&build), super::PartitionMetadata::ExternsOnly, &[], Some(&plan),
+        ).unwrap_or_else(|error| panic!("{target:?}: {error}"));
+        let ir = partition.into_text();
+        assert!(ir.contains("returned_allocation_base"), "{target:?}: {ir}");
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
+        assert!(!ir.contains("projected_discard.live"), "must not retest an unconditional owner");
+    }
+}
+
+#[test]
 fn callable_array_factory_contract_through_checked_llvm_lowering() {
     let cases = [
         ("returned independent runtime arrays of captured callables", include_str!("../../../../tests/fixtures/build/array_factory_order/returned-callable-arrays.w")),
