@@ -160,6 +160,61 @@ fn retryable(err: &surrealkv::Error) -> bool {
     matches!(err, surrealkv::Error::TransactionWriteConflict | surrealkv::Error::TransactionRetry)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Completion {
+    pub id: JobId,
+    pub claim: JobClaim,
+    pub inputs_snapshot: SnapshotId,
+    pub now: u64,
+}
+
+pub(crate) fn finish_projection(
+    tx: &mut surrealkv::Transaction, completion: Completion, snapshot: &super::Snapshot,
+) -> Result<(), Error> {
+    use super::RootKind;
+    let address = job_key(completion.id);
+    let bytes = tx.get_for_update(&address)?.ok_or(Error::Invalid("projection job was not retained"))?;
+    let mut job: Job = serde_json::from_slice(&bytes)?;
+    if job.request.id()? != completion.id || job.status != JobStatus::Running(completion.claim)
+        || completion.claim.expires_unix_millis <= completion.now
+        || tx.get(consumer_key(completion.id, completion.inputs_snapshot))?.is_none()
+    {
+        return Err(Error::Invalid("projection job attempt expired or was superseded"));
+    }
+    let Some(prepared_root) = read_root(tx, completion.inputs_snapshot)? else {
+        return Err(Error::Invalid("projection inputs snapshot was retired"));
+    };
+    let selected: super::Snapshot = serde_json::from_slice(prepared_root.data())?;
+    let role = match job.request.phase {
+        JobPhase::Build => RootKind::Build,
+        JobPhase::Check => RootKind::Check,
+        JobPhase::Prepare => return Err(Error::Invalid("Prepare job is not a Build or Check projection")),
+    };
+    let Some(&result) = snapshot.roots.get(&role) else {
+        return Err(Error::Invalid("completed job lacks its result projection"));
+    };
+    if selected.event != snapshot.event
+        || selected.roots.iter().filter(|(input, _)| !matches!(input, RootKind::Build | RootKind::Check))
+            .any(|(input, node)| snapshot.roots.get(input) != Some(node))
+    {
+        return Err(Error::Invalid("completed job snapshot differs from selected derivation inputs"));
+    }
+    let record = load(tx, result)?;
+    let links: Vec<_> = record.edges().iter()
+        .filter(|edge| edge.kind == super::EdgeKind::DerivedFrom).map(|edge| edge.to).collect();
+    let declared: (crate::projection::Producer, serde_json::Value) = serde_json::from_slice(record.data())?;
+    let expected = match job.request.phase {
+        JobPhase::Build => crate::projection::Producer::Build { version: job.request.producer },
+        JobPhase::Check => crate::projection::Producer::Check { version: job.request.producer },
+        JobPhase::Prepare => unreachable!(),
+    };
+    if links != job.request.inputs || declared.0 != expected {
+        return Err(Error::Invalid("completed projection result belongs to different producer or inputs"));
+    }
+    job.status = JobStatus::Complete(result);
+    write_job(tx, address, completion.id, None, &job)
+}
+
 impl GraphRead<'_> {
     /// A persisted job result is reachable through this capability only if
     /// this exact snapshot retained demand for the corresponding query.

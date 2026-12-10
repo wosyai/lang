@@ -7,7 +7,7 @@ use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 use surrealkv::{Durability, LSMIterator, Mode, Transaction, Tree, TreeBuilder};
 
 mod retention;
-mod jobs;
+pub(crate) mod jobs;
 mod sources;
 pub use sources::{KnownFile, SourceDeltaPlan};
 mod wire;
@@ -236,6 +236,20 @@ impl GraphStore {
     pub async fn publish_with_lease(
         &self, snapshot: &Snapshot, nodes: impl IntoIterator<Item = Node>, grant: Option<LeaseGrant>,
     ) -> Result<SnapshotId, Error> {
+        self.publish_inner(snapshot, nodes, grant, None).await
+    }
+
+    pub(crate) async fn publish_completed_job(
+        &self, snapshot: &Snapshot, nodes: impl IntoIterator<Item = Node>,
+        grant: LeaseGrant, completion: jobs::Completion,
+    ) -> Result<SnapshotId, Error> {
+        self.publish_inner(snapshot, nodes, Some(grant), Some(completion)).await
+    }
+
+    async fn publish_inner(
+        &self, snapshot: &Snapshot, nodes: impl IntoIterator<Item = Node>,
+        grant: Option<LeaseGrant>, completion: Option<jobs::Completion>,
+    ) -> Result<SnapshotId, Error> {
         let _publication = self.publication.read().await;
         validate_root_roles(snapshot)?;
         let root = Node {
@@ -283,6 +297,9 @@ impl GraphStore {
             }
             tx.set(key(ROOT, id), id.0.to_vec())?;
             if let Some(grant) = grant { retention::write_lease(&mut tx, grant, SnapshotId(id))?; }
+            if let Some(completion) = completion {
+                jobs::finish_projection(&mut tx, completion, snapshot)?;
+            }
             match tx.commit().await {
                 Ok(()) => return Ok(SnapshotId(id)),
                 Err(surrealkv::Error::TransactionWriteConflict | surrealkv::Error::TransactionRetry) => continue,

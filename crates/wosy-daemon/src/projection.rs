@@ -105,6 +105,19 @@ impl ProjectionPublication {
     pub async fn commit(self, store: &GraphStore, grant: LeaseGrant) -> Result<SnapshotId, Error> {
         store.publish_with_lease(&self.snapshot, self.nodes, Some(grant)).await
     }
+    /// Commit the job result, closure and caller lease together. A replaced
+    /// worker cannot publish a new visible root, and recovery cannot find a
+    /// published verdict whose job-completion transaction never happened.
+    pub async fn complete(
+        self, store: &GraphStore, ready: &ReadyProjection, grant: LeaseGrant,
+        claim: crate::graph::JobClaim, now: u64,
+    ) -> Result<SnapshotId, Error> {
+        let id = ready.job.ok_or(Error::Invalid("projection was not scheduled"))?;
+        store.publish_completed_job(&self.snapshot, self.nodes, grant, crate::graph::jobs::Completion {
+            id, claim, inputs_snapshot: ready.inputs, now,
+        }).await
+    }
+
 }
 
 /// Comptime results are active independent immutable inputs, with their own
