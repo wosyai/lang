@@ -1401,6 +1401,36 @@ pub(super) fn local_qualified_field_schedule(
     }).collect()
 }
 
+/// A selected transfer reads the runtime-array descriptor in a live
+/// installed holder. Its original backing can outlive the holder itself.
+pub(super) struct AnchoredFieldPublication {
+    pub(super) field: ResourcePort,
+    pub(super) descriptor: super::ownership_subplaces::Path,
+    pub(super) edges: Vec<SemanticFlowEdge>,
+}
+
+pub(super) fn qualified_element_schedule(
+    local: &LocalOriginFacts, observed: &BodyObservations,
+    placement: ownership_resources::FieldPlacement, output: usize,
+) -> Result<AnchoredFieldPublication, OpenReleaseSchedule> {
+    let proof = ownership_resources::local_qualified_element_publication(
+        &mut ReleaseInputs::new(local, observed), placement, output,
+    ).map_err(OpenReleaseSchedule::Route)?;
+    require_no_violations(local, &proof.obligations)?;
+    if proof.live_terminal_owner { return Err(OpenReleaseSchedule::LiveTerminalOwner); }
+    // Earlier or alternative local releases must have their own
+    // projected descriptor operation; this receipt is publication only.
+    if !proof.obligations.release.is_empty() {
+        return Err(OpenReleaseSchedule::NoBranchPartition);
+    }
+    let field = local.resource_ports().fields.get(placement.qualification)
+        .ok_or(OpenReleaseSchedule::MissingAnchor)?.clone();
+    let descriptor = proof.published_descriptor.ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    let edges = proof.obligations.handoffs.iter().map(|handoff| edge_anchor(local, handoff.edge))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(AnchoredFieldPublication { field, descriptor, edges })
+}
+
 /// Local region evidence is distinct from an emitter release instruction:
 /// each discharge here is an authored call, associated with the exact
 /// owner acquisition and only the backed members that were supplied.

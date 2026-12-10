@@ -1419,11 +1419,28 @@ pub(super) struct LocalFieldRelease {
     pub(super) snapshots: BTreeMap<Holder, (Point, Path)>,
     pub(super) obligations: Obligations,
     pub(super) live_terminal_owner: bool,
+    /// The descriptor holder, not the checked element address, supplies
+    /// the original pointer and allocator callback at publication.
+    pub(super) published_descriptor: Option<Path>,
 }
 
 pub(super) fn local_qualified_field_release(
-    input: &mut ReleaseInputs<'_>,
-    placement: FieldPlacement,
+    input: &mut ReleaseInputs<'_>, placement: FieldPlacement,
+) -> Result<LocalFieldRelease, PendingRoute> {
+    local_qualified_field_route(input, placement, None)
+}
+
+/// The caller has checked the authored field is a runtime-array
+/// descriptor. Here prove that a published checked address denotes
+/// its independently backed element, never the containing descriptor.
+pub(super) fn local_qualified_element_publication(
+    input: &mut ReleaseInputs<'_>, placement: FieldPlacement, output: usize,
+) -> Result<LocalFieldRelease, PendingRoute> {
+    local_qualified_field_route(input, placement, Some(output))
+}
+
+fn local_qualified_field_route(
+    input: &mut ReleaseInputs<'_>, placement: FieldPlacement, published_output: Option<usize>,
 ) -> Result<LocalFieldRelease, PendingRoute> {
     let facts = input.facts;
     let observed = input.observed;
@@ -1468,6 +1485,33 @@ pub(super) fn local_qualified_field_release(
     };
     let family = input.loan_family(facts.sites.iter().filter(|borrow| overlaps(&borrow.place)).map(|borrow| borrow.loan));
     let dependent = |loan| family.contains(&loan);
+    let publication = if let Some(output) = published_output {
+        // Prove this lane independently. Multiple checked outputs
+        // need a composed transfer, including any container aliases.
+        let &[(position, at, origin)] = facts.checked_returns.as_slice() else {
+            return Err(PendingRoute::IndependentFieldPublication { output });
+        };
+        if position != output || at != facts.completion {
+            return Err(PendingRoute::IndependentFieldPublication { output });
+        }
+        let reached = reaching_loans(&mut input.solver, at, origin);
+        let [loan] = reached.as_slice() else {
+            return Err(PendingRoute::IndependentFieldPublication { output });
+        };
+        let returned = facts.sites.get(loan.0).filter(|site|
+            dependent(*loan) && !input.solver.can_reissue(site.creation)
+                && !input.topology.reachable_avoiding(facts.graph.entry, at, &[site.creation]))
+            .and_then(|site| place_path(&site.place))
+            .ok_or(PendingRoute::IndependentFieldPublication { output })?;
+        let mut selected = transfers.holders.iter().filter(|holder| holder.storage_root() == returned.storage_root()
+            && matches!(returned.suffix().strip_prefix(holder.suffix()),
+                Some([super::ownership_subplaces::Segment::Index(_)])));
+        let descriptor = selected.next().ok_or(PendingRoute::IndependentFieldPublication { output })?;
+        if selected.next().is_some() {
+            return Err(PendingRoute::IndependentFieldPublication { output });
+        }
+        Some((holders[descriptor], descriptor.clone()))
+    } else { None };
     // Only a statically matched whole projection may release the saved
     // field receipt. An overlapping parent or unknown index does not
     // identify the backing the assignment actually replaced.
@@ -1591,12 +1635,25 @@ pub(super) fn local_qualified_field_release(
         if let Some(moves) = stage.get(&step.from) {
             effects.entry(edge).or_default().extend(moves.iter().copied());
         }
+        if step.to == facts.completion {
+            if let Some((holder, _)) = &publication {
+                effects.entry(edge).or_default().push(Effect::TransferToCaller(*holder));
+            }
+        }
         if let Some(ends) = endpoints.get(&step.to) {
             effects.entry(edge).or_default().extend(ends.iter().copied().map(Effect::EndScope));
         }
     }
     let obligations = validate_anchored(input.topology, State::Unmaterialized, ReleasePolicy::Individual,
         &[facts.completion], &effects);
+    if let (Some(output), Some((holder, _))) = (published_output, &publication) {
+        if obligations.at.get(&facts.completion) != Some(&BTreeSet::from([State::Transferred]))
+            || obligations.handoffs.is_empty() || !obligations.conditional_handoffs.is_empty()
+            || obligations.handoffs.iter().any(|handoff| handoff.holder != *holder)
+        {
+            return Err(PendingRoute::IndependentFieldPublication { output });
+        }
+    }
     // Check dependent loans only at an actual release of this backing.
     // An earlier lexical scope that no longer owns it cannot discharge it.
     for action in &obligations.release {
@@ -1609,7 +1666,8 @@ pub(super) fn local_qualified_field_release(
     }
     let live_terminal_owner = facts.terminal.and_then(|point| obligations.at.get(&point))
         .is_some_and(|rows| rows.iter().any(|state| state.owner().is_some()));
-    Ok(LocalFieldRelease { holders: transfers.holders, snapshots, obligations, live_terminal_owner })
+    Ok(LocalFieldRelease { holders: transfers.holders, snapshots, obligations, live_terminal_owner,
+        published_descriptor: publication.map(|(_, descriptor)| descriptor) })
 }
 
 /// Schedule one already-materialized backing received into an exact

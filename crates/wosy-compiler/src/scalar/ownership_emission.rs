@@ -12,6 +12,23 @@ use super::ownership_specialization::Context;
 use super::{PreparedScalarProject, SemanticCaptureFact, SemanticFlowEdge, SemanticFlowGuard, SemanticFlowPoint, SemanticNode, SemanticProjection, SemanticType};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+fn select_field_form(
+    local: &LocalOriginFacts, allocation: &LocalStoragePlan,
+) -> Result<(FieldPlacement, AllocatorReceipt), OpenReleaseSchedule> {
+    use OpenReleaseSchedule::MissingAnchor;
+    let (LocalPlacement::Owned(edge), ResourcePort::Field { constructed, .. }) =
+        (allocation.placement, &allocation.receiver) else { return Err(MissingAnchor); };
+    if &edge.from != constructed { return Err(MissingAnchor); }
+    let mut fields = local.resource_ports().fields.iter().enumerate().filter_map(|(index, port)|
+        (port == &allocation.receiver).then_some(index));
+    let qualification = fields.next().ok_or(MissingAnchor)?;
+    if fields.next().is_some() { return Err(MissingAnchor); }
+    let materialization = local.find_emission_edge(edge)?;
+    let field = local.qualified_fields.get(qualification).ok_or(MissingAnchor)?;
+    let allocator = local.capture_allocator(&field.allocator, edge, materialization)?;
+    Ok((FieldPlacement { qualification, materialization }, allocator))
+}
+
 impl LocalOriginFacts {
     fn find_emission_edge(&self, edge: SemanticFlowEdge) -> Result<usize, OpenReleaseSchedule> {
         let from = *self.points.get(&edge.from).ok_or(OpenReleaseSchedule::MissingAnchor)?;
@@ -939,6 +956,23 @@ pub(super) struct QualifiedFieldEmissionPlan<'p> {
     rows: Vec<AnchoredFieldRelease>,
 }
 
+pub(super) struct QualifiedElementEmissionPlan<'p> {
+    prepared: &'p PreparedScalarProject,
+    context: Context,
+    pub(super) allocator: AllocatorReceipt,
+    pub(super) publication: ownership_analysis::AnchoredFieldPublication,
+    pub(super) reads: super::SemanticReads,
+}
+
+impl QualifiedElementEmissionPlan<'_> {
+    pub(super) fn bind(
+        &self, prepared: &PreparedScalarProject, context: &Context,
+    ) -> Option<(&AllocatorReceipt, &ownership_analysis::AnchoredFieldPublication)> {
+        (std::ptr::eq(self.prepared, prepared) && &self.context == context)
+            .then_some((&self.allocator, &self.publication))
+    }
+}
+
 /// The storage placement captures this actual selected callback. The
 /// release can never fetch a replacement allocator from the same slot.
 pub(super) struct AllocatorReceipt {
@@ -1567,19 +1601,45 @@ impl<'p> OwnershipDerivation<'p> {
         use OpenReleaseSchedule::MissingAnchor;
         let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(context)
             else { return Err(MissingAnchor); };
-        let (LocalPlacement::Owned(edge), ResourcePort::Field { constructed, .. }) =
-            (allocation.placement, &allocation.receiver) else { return Err(MissingAnchor); };
-        if &edge.from != constructed { return Err(MissingAnchor); }
-        let mut fields = local.resource_ports().fields.iter().enumerate().filter_map(|(index, port)|
-            (port == &allocation.receiver).then_some(index));
-        let qualification = fields.next().ok_or(MissingAnchor)?;
-        if fields.next().is_some() { return Err(MissingAnchor); }
-        let materialization = local.find_emission_edge(edge)?;
-        let field = local.qualified_fields.get(qualification).ok_or(MissingAnchor)?;
-        let allocator = local.capture_allocator(&field.allocator, edge, materialization)?;
+        let (placement, allocator) = select_field_form(local, allocation)?;
         let rows = ownership_analysis::local_qualified_field_schedule(local, observed,
-            &[FieldPlacement { qualification, materialization }]).pop().ok_or(MissingAnchor)??;
+            &[placement]).pop().ok_or(MissingAnchor)??;
         Ok(QualifiedFieldEmissionPlan { prepared: self.prepared, context: context.clone(), allocator, rows })
+    }
+
+    /// Prepare supplies the actual nominal field and return signature.
+    /// An address of the descriptor would also require the containing
+    /// object; an indexed element may take the separate backing alone.
+    pub(super) fn qualified_element_emission_plan(
+        &self, context: &Context, allocation: &LocalStoragePlan, output: usize,
+    ) -> Result<QualifiedElementEmissionPlan<'p>, OpenReleaseSchedule> {
+        use super::{SemanticDefinition, SemanticFact, SemanticQuery};
+        use OpenReleaseSchedule::{MissingAnchor, Route};
+        let Some(BodyDerivation::Observed { local, observed, .. }) = self.bodies.get(context)
+            else { return Err(MissingAnchor); };
+        let (placement, allocator) = select_field_form(local, allocation)?;
+        let site = local.qualified_fields.get(placement.qualification).ok_or(MissingAnchor)?;
+        let SemanticProjection::Field { owner, name, bits: None, raw_receiver: false } = &site.field else {
+            return Err(MissingAnchor);
+        };
+        let mut session = self.prepared.semantic_queries();
+        let read = |session: &mut super::SemanticQuerySession<'_>, query|
+            super::ownership_prepare::read(session, query).map_err(|_| MissingAnchor);
+        let SemanticFact::Definition(SemanticDefinition::Struct { fields, .. }) =
+            read(&mut session, SemanticQuery::NominalDefinition(owner.clone()))? else { return Err(MissingAnchor); };
+        let mut selected = fields.iter().filter(|field| field.name == *name);
+        let field = selected.next().ok_or(MissingAnchor)?;
+        if selected.next().is_some() { return Err(MissingAnchor); }
+        let SemanticFact::ExecutionSignature(signature) =
+            read(&mut session, SemanticQuery::ExecutionSignature(context.scope.clone()))? else { return Err(MissingAnchor); };
+        if !matches!(field.ty, SemanticType::RuntimeArray { .. }) || output != 0
+            || !matches!(signature.outputs.as_slice(), [SemanticType::CheckedReference { .. }])
+        {
+            return Err(Route(PendingRoute::IndependentFieldPublication { output }));
+        }
+        let publication = ownership_analysis::qualified_element_schedule(local, observed, placement, output)?;
+        Ok(QualifiedElementEmissionPlan { prepared: self.prepared, context: context.clone(), allocator,
+            publication, reads: session.finish() })
     }
 
     /// Bind the logical cell independently of the descriptor that

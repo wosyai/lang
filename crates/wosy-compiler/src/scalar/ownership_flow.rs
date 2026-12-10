@@ -1479,6 +1479,46 @@ mod tests {
     }
 
     #[test]
+    fn qualified_field_element_publication_uses_its_own_installed_descriptor() {
+        use super::super::ownership_analysis::{derive, edge_anchor, BodyDerivation};
+        use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan};
+        for (address, accepts) in [("packet.body[0]", true), ("packet.sibling", false)] {
+            let (prepared, root) = prepare(&format!(r#"
+struct Heap {{ *?u8(u64, u64) alloc; unit(*?u8) free; }}
+struct Packet {{ u8[] body; u8 sibling; }}
+*u8() inspect = fn {{
+    Heap heap = {{
+        .alloc = fn(size, align) {{ unsafe {{ core.alloc(size, align, core.global_region()) }} }};
+        .free = fn(address) {{ unsafe {{ core.free(address, core.global_region()); }} }};
+    }};
+    Packet packet = {{ $heap .body = [7, 9]; .sibling = 1; }};
+    &{address}
+}};
+"#));
+            let context = Context::validated(&root, None).unwrap();
+            let derived = derive(&prepared, [context.clone()], |_, _| IndexRelation::Unknown);
+            let Some(BodyDerivation::Observed { local, .. }) = derived.bodies.get(&context) else {
+                panic!("the typed field qualifier did not lower");
+            };
+            let [site] = local.qualified_fields.as_slice() else { panic!("one independently qualified field"); };
+            let [edge] = local.topology().outgoing(site.at) else { panic!("one field installation continuation"); };
+            let [port] = local.resource_ports().fields.as_slice() else { panic!("one field allocation identity"); };
+            let allocation = LocalStoragePlan { receiver: port.clone(),
+                placement: LocalPlacement::Owned(edge_anchor(local, *edge).unwrap()) };
+            let publication = derived.qualified_element_emission_plan(&context, &allocation, 0);
+            if accepts {
+                let publication = publication.unwrap_or_else(|why| panic!("{address}: {why:?}"));
+                let (_, result) = publication.bind(&prepared, &context).unwrap();
+                assert_eq!(result.field, allocation.receiver);
+                assert_eq!(result.descriptor.suffix().len(), 1);
+                assert!(!result.edges.is_empty());
+            } else {
+                assert!(publication.is_err(), "an unrelated sibling cannot transport the array");
+            }
+        }
+    }
+
+    #[test]
     fn merged_fallible_scope_uses_the_existing_materialization_receipt() {
         use super::super::ownership_analysis::{derive, edge_anchor, BodyDerivation, ReleaseGuard};
         use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan};
