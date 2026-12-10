@@ -4037,3 +4037,41 @@ fn power_of_two_float_scale_down_preserves_rank_cuts_and_subnormal_zero_sign() {
         order: wosy_compiler::symbolic::FiniteOrder::F64, intervals,
     } if matches!(&intervals[..], [range] if range.low == low && range.high == high)));
 }
+
+#[test]
+fn bitcasting_a_dense_float_projection_keeps_original_sign_partition_and_exact_bits() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "projected-bitcast.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        i64(f64) signed_bits = fn(input) { core.bitcast<i64>(input / 2.0) };
+        bool(f64) verify_sign = fn(input) {
+            u64 original = core.bitcast<u64>(input);
+            (signed_bits(input) < 0) == (original >= 9223372036854775808)
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let root = |name: &str| {
+        let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+            module: (&source).into(), name: name.into(),
+        }).result else { panic!("canonical type {name}"); };
+        body.template_id().unwrap().clone()
+    };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(verified) = eval.partition_symbolic_callable(&root("verify_sign"))
+        else { panic!("comparison across actual scale and bits"); };
+    assert!(verified.pending.is_empty(), "{:?}", verified.pending.iter().map(|row| row.point).collect::<Vec<_>>());
+    assert!(!verified.returns.is_empty() && verified.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+    let SemanticLookup::Found(projected) = eval.partition_symbolic_callable(&root("signed_bits"))
+        else { panic!("actual signed raw representations"); };
+    assert!(projected.pending.is_empty());
+    let values = projected.returns.iter().map(|row| (row.path.clone(), row.outputs[0].clone())).collect::<Vec<_>>();
+    let selected = eval.select_state(&SemanticType::Primitive(SemanticPrimitive::I64), &values).unwrap();
+    assert!(matches!(selected.value, wosy_compiler::symbolic::SelectedValue::Integer(intervals)
+        if matches!(&intervals[..], [negative, positive]
+            if negative.low == i64::MIN.into() && negative.high == ((f64::MIN / 2.0).to_bits() as i64).into()
+                && positive.low == 0.into() && positive.high == ((f64::MAX / 2.0).to_bits() as i64).into())));
+}

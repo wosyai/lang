@@ -11,6 +11,13 @@ enum Source {
     Ranked { order: FiniteOrder, rank: Arc<Value> },
     Rounded(super::RoundedIntegerFloat),
     Projected(super::FloatProjection),
+    Bits {
+        image: super::FloatProjection,
+        coordinate: Arc<Value>,
+        width: u32,
+        negative: bool,
+        signed: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -30,6 +37,35 @@ impl FloatIntegerProjection {
         let image = Self { source };
         let bounds = image.bounds(path)?;
         (&bounds.low? >= target.low() && &bounds.high? <= target.high()).then_some(image)
+    }
+
+    /// A contiguous projected rank range maps to contiguous raw bits
+    /// separately on each side of zero. Negative IEEE encodings run in
+    /// the opposite direction, so reflect the original coordinate there.
+    pub(super) fn bitcast_projected(
+        path: &PathCondition, image: &super::FloatProjection, target: &IntegerType, width: u32,
+    ) -> Option<Vec<(PathCondition, Value)>> {
+        if !image.has_contiguous_result_ranks()
+            || !matches!((image.order(), width), (FiniteOrder::F32, 32) | (FiniteOrder::F64, 64))
+        { return None; }
+        let negative = image.below_output_rank(path, image.order().negative_zero_rank()? + 1)?;
+        let mut rows = Vec::new();
+        for sign in [false, true] {
+            for lane in path.refine(&negative, sign) {
+                let coordinate = if sign { super::pure::reflected_integer_relation(&lane, image.coordinate())? }
+                    else { image.coordinate().clone() };
+                let image = Self { source: Source::Bits { image: image.clone(), coordinate: Arc::new(coordinate),
+                    width, negative: sign, signed: target.low() < &BigInt::ZERO } };
+                let bounds = image.bounds(&lane)?;
+                if &bounds.low? < target.low() || &bounds.high? > target.high() { return None; }
+                rows.push((lane, Value::FloatIntegerProjection(image)));
+            }
+        }
+        Some(rows)
+    }
+
+    pub(super) fn bit_interval(&self, path: &PathCondition) -> Option<IntegerBounds> {
+        matches!(self.source, Source::Bits { .. }).then(|| self.bounds(path)).flatten()
     }
 
     pub(super) fn ranked_bounds(&self, path: &PathCondition) -> Option<(FiniteOrder, IntegerBounds)> {
@@ -58,6 +94,7 @@ impl FloatIntegerProjection {
             Source::Ranked { rank, .. } => rank,
             Source::Rounded(image) => image.integer(),
             Source::Projected(image) => image.coordinate(),
+            Source::Bits { coordinate, .. } => coordinate,
         }
     }
 
@@ -66,6 +103,9 @@ impl FloatIntegerProjection {
             (Source::Ranked { order: a, .. }, Source::Ranked { order: b, .. }) => a == b,
             (Source::Rounded(a), Source::Rounded(b)) => a.same_rounding(b),
             (Source::Projected(a), Source::Projected(b)) => a.same_mapping(b),
+            (Source::Bits { image: a, width: aw, negative: an, signed: asg, .. },
+             Source::Bits { image: b, width: bw, negative: bn, signed: bsg, .. }) =>
+                (aw, an, asg) == (bw, bn, bsg) && a.same_mapping(b),
             _ => false,
         }
     }
@@ -75,6 +115,18 @@ impl FloatIntegerProjection {
             Source::Ranked { order, .. } => order.value_at(u64::try_from(input).ok()?)?,
             Source::Rounded(image) => image.at_lattice(input)?,
             Source::Projected(image) => image.observe_rank(input)?,
+            Source::Bits { image, width, negative, signed, .. } => {
+                let reflected;
+                let coordinate = if *negative { reflected = -input; &reflected } else { input };
+                let bits = match image.observe_rank(coordinate)? {
+                    Value::Float32(bits) => u64::from(bits),
+                    Value::Float64(bits) => bits,
+                    _ => return None,
+                };
+                if ((bits >> (*width - 1)) != 0) != *negative { return None; }
+                let raw = BigInt::from(bits);
+                return Some(if *negative && *signed { raw - (BigInt::from(1_u8) << *width) } else { raw });
+            },
         };
         integer(&value)
     }

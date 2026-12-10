@@ -180,6 +180,16 @@ impl FloatProjection {
         self.result.value_at(lo)
     }
 
+    pub(super) fn has_contiguous_result_ranks(&self) -> bool {
+        matches!(self.mapping, FloatMapping::Direct(CoreOperationId::FloatTrunc)
+            | FloatMapping::PowerOfTwoScaleDown { .. })
+    }
+
+    pub(super) fn below_output_rank(&self, path: &PathCondition, rank: u64) -> Option<Condition> {
+        let first = self.cut(path, rank, false)?;
+        super::pure::integer_comparison(path, self.coordinate(), &Value::Integer(Term::constant(first)), Relation::Lt)
+    }
+
     fn cut(&self, path: &PathCondition, rank: u64, strict: bool) -> Option<BigInt> {
         super::scalar_order::first_monotone_cut(path, &self.source_rank, |source| {
             let actual = self.at(source)?;

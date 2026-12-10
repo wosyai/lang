@@ -163,6 +163,10 @@ pub(super) fn bitcast_partition(
     if let (Some(order), Some(integer)) = (float_order(*source), IntegerType::from_primitive(*target)) {
         let width = bits(*source)?;
         if bits(*target)? != width { return None; }
+        if let Value::FloatProjection(image) = value {
+            if image.order() != order { return None; }
+            return super::FloatIntegerProjection::bitcast_projected(path, image, &integer, width);
+        }
         let (observed, rank) = FiniteOrder::rank_expression(value)?;
         if observed != order { return None; }
         let sign = BigInt::from(1) << (width - 1);

@@ -510,6 +510,9 @@ fn integral_float_bands(order: FiniteOrder, interval: &IntegerInterval) -> Optio
 fn project_float_integer(path: &PathCondition, image: &super::FloatIntegerProjection)
     -> Option<(Vec<IntegerInterval>, Vec<IntegerProgression>)>
 {
+    if let Some(bounds) = image.bit_interval(path) {
+        return Some((vec![IntegerInterval { low: bounds.low?, high: bounds.high? }], Vec::new()));
+    }
     if let Some(rounded) = image.rounded() {
         let order = rounded.lattice();
         let (ranks, integral) = project_dense_rounded_image(rounded, path)?;
