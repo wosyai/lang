@@ -1541,6 +1541,13 @@ pub(super) fn materialize_named_object<'ctx, 'module>(
     Ok((NamedObjectStorage { pointer, release }, present))
 }
 
+/// The storage and its liveness come from the same allocation.
+#[derive(Clone, Copy)]
+pub(super) struct MaterializedNamedBinding<'ctx> {
+    pub(super) storage: NamedObjectStorage<'ctx>,
+    pub(super) live: PointerValue<'ctx>,
+}
+
 /// Install a record in the selected physical storage only after allocation
 /// succeeds. Passing the final place to the literal lowering leaves the
 /// record's fields in that storage, not in a temporary copied into it.
@@ -1551,7 +1558,7 @@ pub(super) fn install_materialized_binding<'ctx, 'module>(
     value: &ScalarExpression,
     path: super::expression::ExpressionPath<'_>,
     fallible: bool,
-) -> Result<NamedObjectStorage<'ctx>, String> {
+) -> Result<MaterializedNamedBinding<'ctx>, String> {
     let selection = select_array_allocator(state, receiver.allocator.as_ref())?;
     let (storage, present) = materialize_named_object(context, state, &receiver.ty, selection, fallible)?;
     let live = storage.live_flag(context, state, present)?;
@@ -1595,7 +1602,7 @@ pub(super) fn install_materialized_binding<'ctx, 'module>(
         Some(receiver.name_span));
     state.storage.named_object_owners.insert(storage.pointer, (storage, live));
     associate_regional_storage(state, storage.pointer, &receiver.ty, receiver.allocator.as_ref())?;
-    Ok(storage)
+    Ok(MaterializedNamedBinding { storage, live })
 }
 
 /// Preserve the success of the allocator's actual branch. An array

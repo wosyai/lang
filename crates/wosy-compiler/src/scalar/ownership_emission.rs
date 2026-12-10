@@ -85,6 +85,30 @@ pub(super) struct OwnerResultAbi<'p> {
     outputs: BTreeMap<usize, std::sync::Arc<ownership_analysis::PlannedOwnerHandoff>>,
 }
 
+/// The backend's selected producer, already bound to the live Prepare
+/// context. Its binding address is structural; a matching name or type
+/// is not enough to capture the materialization.
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectedOwnerSite<'a> {
+    prepared: &'a PreparedScalarProject,
+    callee: &'a Context,
+    pub(crate) output: usize,
+    installed: SemanticFlowPoint,
+    receiver: usize,
+    pub(crate) captured_allocator: bool,
+}
+
+impl ProjectedOwnerSite<'_> {
+    pub(crate) fn matches(
+        &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
+        instance: Option<&super::SemanticInstanceId>, installed: SemanticFlowPoint, receiver: usize,
+    ) -> bool {
+        std::ptr::eq(self.prepared, prepared)
+            && &self.callee.scope == scope && self.callee.instance.as_ref() == instance
+            && self.installed == installed && self.receiver == receiver
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OwnerResultSlot {
     /// Standard, unconditional owner; the result remains the allocation.
@@ -105,6 +129,20 @@ impl OwnerResultAbi<'_> {
         } else {
             Err(OpenReleaseSchedule::MissingAnchor)
         }
+    }
+
+    pub(super) fn projected_owner_site(
+        &self, prepared: &PreparedScalarProject, callee: &Context, output: usize,
+    ) -> Result<ProjectedOwnerSite<'_>, OpenReleaseSchedule> {
+        let lane = self.bind(prepared, callee)?.get(&output).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+        let Some(backing) = &lane.original_backing else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        let ResourcePort::Binding { installed, receiver, .. } = &backing.resource
+            else { return Err(OpenReleaseSchedule::MissingAnchor); };
+        Ok(ProjectedOwnerSite {
+            prepared: self.prepared, callee: &self.callee,
+            output, installed: *installed, receiver: *receiver,
+            captured_allocator: lane.returned_allocator.is_some(),
+        })
     }
 
     pub(super) fn output_slot(

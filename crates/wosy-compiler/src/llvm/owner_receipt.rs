@@ -423,6 +423,35 @@ pub(super) fn projected_backing_retirement<'ctx, 'module>(
     emit
 }
 
+#[cfg(test)]
+pub(super) struct BoundProjectedMaterialization<'ctx, 'scope> {
+    output: usize,
+    allocated: ownership::MaterializedNamedBinding<'ctx>,
+    allocation_type: &'scope ScalarType,
+    captured_allocator: bool,
+}
+
+#[cfg(test)]
+impl<'ctx, 'scope> BoundProjectedMaterialization<'ctx, 'scope> {
+    pub(super) fn capture(
+        nodes: &CallableBodyCallNodes<'scope>, binding: &'scope crate::ScalarBinding,
+        prepared: &crate::PreparedScalarProject, scope: &crate::SemanticExecutionAddress,
+        instance: Option<&crate::SemanticInstanceId>, receiver: usize,
+        selected: crate::scalar::ProjectedOwnerSite<'_>, actual: ownership::MaterializedNamedBinding<'ctx>,
+    ) -> Result<Self, String> {
+        let installed = nodes.semantic_binding_install(binding)
+            .ok_or("emitter materialization has no prepared installation site")?;
+        if !selected.matches(prepared, scope, instance, installed, receiver) {
+            return Err("emitter materialization is not the selected original allocation".into());
+        }
+        let slot = binding.receivers.get(receiver).ok_or("missing selected owner receiver")?;
+        Ok(Self {
+            output: selected.output, allocated: actual, allocation_type: &slot.ty,
+            captured_allocator: selected.captured_allocator,
+        })
+    }
+}
+
 /// Lower one selected, already-live handoff edge. The materializer owns
 /// both the physical base and its saved callback. Publication writes the
 /// two transport pieces before clearing the original local retirement bit.
@@ -430,22 +459,21 @@ pub(super) fn projected_backing_retirement<'ctx, 'module>(
 pub(super) fn publish_projected_owner<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
-    output: usize,
     projected: &ProjectedBackingSlot<'ctx>,
-    materialized: ownership::NamedObjectStorage<'ctx>,
-    materialized_live: PointerValue<'ctx>,
-    allocation_type: &ScalarType,
-    captured_allocator: bool,
+    original: BoundProjectedMaterialization<'ctx, '_>,
 ) -> Result<(), String> {
+    let BoundProjectedMaterialization {
+        output, allocated: materialized, allocation_type, captured_allocator,
+    } = original;
     let receipt = state.return_owner_slots.get(&output).copied()
         .ok_or("projected backing has no selected return owner slot")?;
     let typed_retirement = projected_backing_retirement(context, state, allocation_type, captured_allocator)?;
-    projected.write_live_backing(context, state.builder, materialized.pointer, typed_retirement)?;
-    OwnerReceipt::write_release(context, state.builder, receipt, materialized.release)?;
-    let presence = state.builder.build_load(context.bool_type(), materialized_live, "published_backing_live")
+    projected.write_live_backing(context, state.builder, materialized.storage.pointer, typed_retirement)?;
+    OwnerReceipt::write_release(context, state.builder, receipt, materialized.storage.release)?;
+    let presence = state.builder.build_load(context.bool_type(), materialized.live, "published_backing_live")
         .map_err(builder_error)?.into_int_value();
     state.return_owner_flags.insert(output, presence);
-    state.builder.build_store(materialized_live, context.bool_type().const_zero()).map_err(builder_error)?;
+    state.builder.build_store(materialized.live, context.bool_type().const_zero()).map_err(builder_error)?;
     Ok(())
 }
 

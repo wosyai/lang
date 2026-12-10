@@ -1584,6 +1584,20 @@ struct Packet { u8 prefix; u32 payload; }
         assert_eq!(address.storage_root(), Some(&local.bindings[0].storage));
         assert!(matches!(address.suffix(), [Segment::Field { name, .. }] if name == "payload"));
         assert_eq!(result.returned_owner[0].guard, ReleaseGuard::ProvenLive);
+        use super::super::ownership_emission::{LocalPlacement, LocalStoragePlan, OwnerResultPlacement, OwnerResultSlot};
+        let abi = analysis.owner_result_abi(&context, &[OwnerResultPlacement {
+            output: 0,
+            allocation: LocalStoragePlan {
+                receiver: base.resource.clone(), placement: LocalPlacement::Owned(base.acquired),
+            },
+        }]).unwrap();
+        assert_eq!(abi.output_slot(&prepared, &context, 0), Ok(OwnerResultSlot::Projected));
+        let site = abi.projected_owner_site(&prepared, &context, 0).unwrap();
+        let point = local.point_anchors[installed.0];
+        assert!(site.matches(&prepared, &root, None, point, 0));
+        assert!(!site.matches(&prepared, &root, None, point, 1));
+        let other = prepare("u8() inspect = fn { 3 };").0;
+        assert!(!site.matches(&other, &root, None, point, 0));
     }
 
     #[test]

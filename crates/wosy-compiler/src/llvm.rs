@@ -4383,7 +4383,7 @@ fn emit_nominal_module_binding<'ctx, 'module>(
     let (global, _) = state.globals.get(&receiver.name).ok_or("materialized module binding lost storage")?;
     let anchor = global.as_pointer_value();
     let allocation = ownership::install_materialized_binding(context, state, receiver, &binding.value, path,
-        binding.fallible_allocation_span.is_some())?;
+        binding.fallible_allocation_span.is_some())?.storage;
     state.builder.build_store(anchor, allocation.pointer).map_err(builder_error)?;
     if !state.storage.region_members.iter().any(|(member, _, _)| *member == allocation.pointer) {
         ownership::store_module_nominal_release(context, state, *global, allocation.release)?;
