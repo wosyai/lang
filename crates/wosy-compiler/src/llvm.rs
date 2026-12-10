@@ -1417,6 +1417,9 @@ pub(crate) fn emit_prepared_owner_transport(
     if !std::ptr::eq(prepared, transport.prepared()) {
         return Err("owner result transport belongs to another Prepare snapshot".into());
     }
+    if let Some(finding) = transport.structural_diagnostics().first() {
+        return Err(format!("{}: {}", finding.code, finding.message));
+    }
     if !validation.diagnostics().is_empty() {
         return Err("cannot emit LLVM for an invalid prepared project".into());
     }

@@ -116,6 +116,8 @@ if (inspect() != 7) { core.system_panic(); };
         let prepared = prepare_initializer_test(source, target);
         let transport = crate::scalar::PreparedProjectedTransport::derive_for_validation(&prepared)
             .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert!(transport.structural_diagnostics().is_empty(), "{target:?}: {:?}",
+            transport.structural_diagnostics());
         assert!(transport.read_sets().any(|reads| reads.reads().next().is_some()), "{target:?}");
         let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
         assert_eq!(rows.len(), 1, "{target:?}");
