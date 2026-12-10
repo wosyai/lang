@@ -13,6 +13,7 @@ pub enum ArrayIndex {
     Quotient(IntegerQuotient),
     Modular(MachineResidue),
     Reciprocal(Arc<super::ReciprocalQuotient>),
+    Multiple(Arc<super::DivisorMultiple>),
 }
 
 impl From<Term> for ArrayIndex {
@@ -28,6 +29,7 @@ impl ArrayIndex {
             Value::IntegerQuotient(quotient) => Some(Self::Quotient(quotient.clone())),
             Value::MachineResidue(value) => Some(Self::Modular(value.clone())),
             Value::ReciprocalQuotient(value) => Some(Self::Reciprocal(Arc::clone(value))),
+            Value::DivisorMultiple(value) => Some(Self::Multiple(Arc::clone(value))),
             _ => None,
         }
     }
@@ -44,6 +46,7 @@ impl ArrayIndex {
             Self::Quotient(quotient) => Value::IntegerQuotient(quotient.clone()),
             Self::Modular(value) => Value::MachineResidue(value.clone()),
             Self::Reciprocal(value) => Value::ReciprocalQuotient(Arc::clone(value)),
+            Self::Multiple(value) => Value::DivisorMultiple(Arc::clone(value)),
         }
     }
 
@@ -55,12 +58,14 @@ impl ArrayIndex {
             Self::Relative(difference) => (difference.clone(), BigInt::from(bytes_per_element), BigInt::ZERO),
             Self::Strided(strided) => (strided.term.clone(), &strided.scale * bytes_per_element,
                 &strided.bias * bytes_per_element),
-            Self::Quotient(_) | Self::Modular(_) | Self::Reciprocal(_) if bytes_per_element == 0 => return Some(Value::Integer(Term::constant(0))),
+            Self::Quotient(_) | Self::Modular(_) | Self::Reciprocal(_) | Self::Multiple(_) if bytes_per_element == 0 => return Some(Value::Integer(Term::constant(0))),
             Self::Quotient(value) => return value.scaled(&BigInt::from(bytes_per_element))
                 .map(Value::IntegerQuotient),
             Self::Modular(value) => return value.affine_image(&BigInt::from(bytes_per_element), &BigInt::ZERO)
                 .map(Value::MachineResidue),
             Self::Reciprocal(value) => return Some(Value::ReciprocalQuotient(Arc::new(
+                value.affine_image(&BigInt::from(bytes_per_element), &BigInt::ZERO)?))),
+            Self::Multiple(value) => return Some(Value::DivisorMultiple(Arc::new(
                 value.affine_image(&BigInt::from(bytes_per_element), &BigInt::ZERO)?))),
 
         };
@@ -75,6 +80,7 @@ impl ArrayIndex {
             Self::Quotient(quotient) => quotient.bounds(path),
             Self::Modular(value) => value.extrema(path).unwrap_or_else(|| value.bounds(path)),
             Self::Reciprocal(value) => value.bounds(path).unwrap_or(IntegerBounds { low: None, high: None }),
+            Self::Multiple(value) => value.bounds(path).unwrap_or(IntegerBounds { low: None, high: None }),
         }
     }
 
@@ -100,6 +106,8 @@ impl ArrayIndex {
             Self::Modular(value) => return super::pure::integer_comparison(path, &Value::MachineResidue(value.clone()),
                 &Value::Integer(Term::constant(point.clone())), relation),
             Self::Reciprocal(value) => return value.compare_constant(path, point, relation),
+            Self::Multiple(value) => return super::pure::integer_comparison(path, &Value::DivisorMultiple(value.clone()),
+                &Value::Integer(Term::constant(point.clone())), relation),
         })
     }
 
@@ -129,6 +137,7 @@ impl ArrayIndex {
             Self::Quotient(quotient) => return quotient.uses_preexisting_inputs(boundary),
             Self::Modular(value) => return value.uses_preexisting_inputs(boundary),
             Self::Reciprocal(value) => return value.uses_preexisting_inputs(boundary),
+            Self::Multiple(value) => return value.uses_preexisting_inputs(boundary),
         };
         difference.left.uses_preexisting_inputs(boundary) &&
             difference.right.uses_preexisting_inputs(boundary)

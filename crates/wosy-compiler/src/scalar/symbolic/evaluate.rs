@@ -42,7 +42,7 @@ pub enum Value {
     IntegerProduct(Arc<super::IntegerProduct>),
     ReciprocalQuotient(Arc<super::ReciprocalQuotient>),
     DivisorRemainder(Arc<super::DivisorRemainder>),
-    DivisorMultiple(Arc<super::DivisorRemainder>),
+    DivisorMultiple(Arc<super::DivisorMultiple>),
     MachineResidue(super::MachineResidue),
     ScaledInteger(super::ScaledInteger),
     Char(char),

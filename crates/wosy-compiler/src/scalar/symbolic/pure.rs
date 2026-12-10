@@ -197,20 +197,34 @@ impl PureOp {
                 // not a summary inferred from unrelated numeric bounds.
                 match (left, right) {
                     (Value::DivisorMultiple(qd), Value::DivisorRemainder(r))
-                    | (Value::DivisorRemainder(r), Value::DivisorMultiple(qd)) if !subtract && qd == r => {
+                    | (Value::DivisorRemainder(r), Value::DivisorMultiple(qd)) if !subtract && qd.original().is_some_and(|product| product == r) => {
                         if let Some(value) = r.restored_numerator(ty, path) { return one(value); }
                     }
                     (numerator, Value::DivisorMultiple(qd)) if subtract => {
-                        if qd.restored_numerator(ty, path).is_some() && qd.matches_numerator(path, numerator) {
-                            return one(Value::DivisorRemainder(std::sync::Arc::clone(qd)));
+                        if let Some(product) = qd.original() {
+                            if product.restored_numerator(ty, path).is_some() && product.matches_numerator(path, numerator) {
+                                return one(Value::DivisorRemainder(product.clone()));
+                            }
                         }
                     }
                     (numerator, Value::DivisorRemainder(r)) if subtract => {
                         if r.restored_numerator(ty, path).is_some() && r.matches_numerator(path, numerator) {
-                            return one(Value::DivisorMultiple(std::sync::Arc::clone(r)));
+                            return one(Value::DivisorMultiple(std::sync::Arc::new(super::DivisorMultiple::exact(r.clone()))));
                         }
                     }
                     _ => {}
+                }
+                let translated_multiple = match (left, right) {
+                    (Value::DivisorMultiple(value), other) => exact_integer_value(path, other)
+                        .and_then(|delta| value.mathematical_affine(ty, path, &BigInt::from(1_u8),
+                            &if subtract { -delta } else { delta })),
+                    (other, Value::DivisorMultiple(value)) => exact_integer_value(path, other)
+                        .and_then(|delta| value.mathematical_affine(ty, path,
+                            &BigInt::from(if subtract { -1_i8 } else { 1_i8 }), &delta)),
+                    _ => None,
+                };
+                if let Some(value) = translated_multiple {
+                    return one(Value::DivisorMultiple(std::sync::Arc::new(value)));
                 }
                 let is_layout_u64 = || ty.low() == &BigInt::ZERO && ty.high() == &BigInt::from(u64::MAX);
                 // Layout atoms cancel only when they observe the same
@@ -362,7 +376,8 @@ impl PureOp {
                     for (quotient, divisor) in [(left, right), (right, left)] {
                         if let Value::ReciprocalQuotient(quotient) = quotient {
                             if let Some(value) = super::DivisorRemainder::multiple_for(ty, path, quotient, divisor) {
-                                return one(Value::DivisorMultiple(std::sync::Arc::new(value)));
+                                return one(Value::DivisorMultiple(std::sync::Arc::new(
+                                    super::DivisorMultiple::exact(std::sync::Arc::new(value)))));
                             }
                         }
                     }
@@ -379,6 +394,10 @@ impl PureOp {
                 }
                 if let Value::IntegerQuotient(quotient) = other {
                     return wrap_quotient(ty, path, quotient.scaled(&factor)?);
+                }
+                if let Value::DivisorMultiple(value) = other {
+                    return one(Value::DivisorMultiple(std::sync::Arc::new(
+                        value.mathematical_affine(ty, path, &factor, &BigInt::ZERO)?)));
                 }
                 if let Value::MachineResidue(value) = other {
                     let product = if value.same_type(ty) { value.scaled(&factor) }
@@ -711,10 +730,10 @@ pub(super) fn integer_comparison(path: &PathCondition, left: &Value, right: &Val
             return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
         }
         if let Value::DivisorMultiple(value) = left {
-            if let Some(test) = value.multiple_against(path, right, relation) { return Some(test); }
+            if let Some(test) = value.against(path, right, relation) { return Some(test); }
         }
         if let Value::DivisorMultiple(value) = right {
-            if let Some(test) = value.multiple_against(path, left, super::scalar_order::reverse_relation(relation)) {
+            if let Some(test) = value.against(path, left, super::scalar_order::reverse_relation(relation)) {
                 return Some(test);
             }
         }
@@ -1076,7 +1095,7 @@ pub(super) fn integer_bounds(path: &PathCondition, value: &Value) -> Option<supe
         Value::IntegerProduct(value) => value.bounds(path),
         Value::ReciprocalQuotient(value) => value.bounds(path),
         Value::DivisorRemainder(value) => value.bounds(path),
-        Value::DivisorMultiple(value) => value.multiple_bounds(path),
+        Value::DivisorMultiple(value) => value.bounds(path),
         Value::MachineResidue(value) => Some(value.bounds(path)),
         Value::ScaledInteger(value) => Some(value.bounds(path)),
         Value::FloatIntegerProjection(value) => value.bounds(path),

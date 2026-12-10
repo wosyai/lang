@@ -322,7 +322,7 @@ impl ReciprocalQuotient {
 
 /// Exact n - trunc(n/d)*d, with both observed operand coordinates.
 /// Its enclosure is not a new independent integer or a dense image.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct DivisorRemainder {
     quotient: ReciprocalQuotient,
     numerator_negative: bool,
@@ -401,15 +401,25 @@ impl DivisorRemainder {
         (path.fact(&same) == ConditionFact::AlwaysTrue).then_some(observation)
     }
 
-    pub(super) fn multiple_bounds(&self, path: &PathCondition) -> Option<IntegerBounds> {
-        let original = self.source_bounds(path)?;
-        // The mathematical quotient times the divisor has the sign of
-        // its numerator and cannot exceed that numerator in magnitude.
-        Some(if self.numerator_negative { IntegerBounds { low: original.low, high: Some(BigInt::ZERO) } }
-            else { IntegerBounds { low: Some(BigInt::ZERO), high: original.high } })
+    fn multiple_bounds(&self, path: &PathCondition) -> Option<IntegerBounds> {
+        let magnitude = self.quotient.numerator.bounds(path);
+        let divisor = self.quotient.denominator.bounds(path);
+        let (input_low, bound, divisor_high) = (magnitude.low?, divisor.low?, divisor.high?);
+        if input_low < BigInt::ZERO || bound <= BigInt::ZERO { return None; }
+        let mut smallest = input_low / divisor_high;
+        if smallest == BigInt::ZERO {
+            let nonzero = self.quotient.compare_constant(path, &BigInt::ZERO, Relation::Ne);
+            if nonzero.is_some_and(|condition| path.fact(&condition) == ConditionFact::AlwaysTrue) {
+                smallest = 1_u8.into();
+            }
+        }
+        let lower = smallest * bound;
+        let upper = magnitude.high?;
+        Some(if self.numerator_negative { IntegerBounds { low: Some(-upper), high: Some(-lower) } }
+            else { IntegerBounds { low: Some(lower), high: Some(upper) } })
     }
 
-    pub(super) fn multiple_against(&self, path: &PathCondition, other: &Value, relation: Relation)
+    fn multiple_against(&self, path: &PathCondition, other: &Value, relation: Relation)
         -> Option<Condition>
     {
         self.multiple_bounds(path)?;
@@ -465,6 +475,95 @@ impl DivisorRemainder {
             Relation::Eq | Relation::Ge => quotient_zero,
             Relation::Ne | Relation::Lt => Some(Condition::Not(Box::new(quotient_zero?))),
         }
+    }
+}
+
+/// An affine observation of q*d, tied to the same two live operands as
+/// the accompanying quotient/remainder. The offset is mathematical; an
+/// ordinary numeric operation must prove its result ABI before making it.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct DivisorMultiple {
+    product: std::sync::Arc<DivisorRemainder>,
+    scale: BigInt,
+    bias: BigInt,
+}
+
+impl DivisorMultiple {
+    pub(super) fn exact(product: std::sync::Arc<DivisorRemainder>) -> Self {
+        Self { product, scale: 1_u8.into(), bias: BigInt::ZERO }
+    }
+
+    pub(super) fn original(&self) -> Option<&std::sync::Arc<DivisorRemainder>> {
+        (&self.scale == &BigInt::from(1_u8) && self.bias == BigInt::ZERO).then_some(&self.product)
+    }
+
+    pub(super) fn bounds(&self, path: &PathCondition) -> Option<IntegerBounds> {
+        let mut bounds = self.product.multiple_bounds(path)?;
+        if self.scale < BigInt::ZERO { std::mem::swap(&mut bounds.low, &mut bounds.high); }
+        Some(IntegerBounds {
+            low: bounds.low.map(|value| value * &self.scale + &self.bias),
+            high: bounds.high.map(|value| value * &self.scale + &self.bias),
+        })
+    }
+
+    pub(super) fn affine_image(&self, scale: &BigInt, bias: &BigInt) -> Option<Self> {
+        if scale == &BigInt::ZERO { return None; }
+        Some(Self {
+            product: self.product.clone(), scale: &self.scale * scale, bias: &self.bias * scale + bias,
+        })
+    }
+
+    pub(super) fn mathematical_affine(&self, ty: &IntegerType, path: &PathCondition,
+        scale: &BigInt, bias: &BigInt) -> Option<Self>
+    {
+        let value = self.affine_image(scale, bias)?;
+        let bounds = value.bounds(path)?;
+        (bounds.low.as_ref()? >= ty.low() && bounds.high.as_ref()? <= ty.high()).then_some(value)
+    }
+
+    pub(super) fn uses_preexisting_inputs(&self, boundary: &InputBoundary) -> bool {
+        self.product.quotient.uses_preexisting_inputs(boundary)
+    }
+
+    pub(super) fn against(&self, path: &PathCondition, other: &Value, relation: Relation)
+        -> Option<Condition>
+    {
+        if let Value::DivisorMultiple(other) = other {
+            if self.product == other.product {
+                return Self::against_shifted(&self.product, path, &self.scale - &other.scale,
+                    &self.bias - &other.bias, relation);
+            }
+            return None;
+        }
+        if let Some(constant) = super::pure::exact_integer_value(path, other) {
+            return Self::against_shifted(&self.product, path, self.scale.clone(), &self.bias - constant, relation);
+        }
+        self.original()?.multiple_against(path, other, relation)
+    }
+
+    fn against_shifted(product: &DivisorRemainder, path: &PathCondition, mut scale: BigInt,
+        mut bias: BigInt, mut relation: Relation) -> Option<Condition>
+    {
+        if scale == BigInt::ZERO {
+            return IntegerBounds { low: Some(bias.clone()), high: Some(bias) }
+                .decide_zero(relation).map(Condition::Constant);
+        }
+        if scale < BigInt::ZERO {
+            scale = -scale;
+            bias = -bias;
+            relation = super::scalar_order::reverse_relation(relation);
+        }
+        let limit = -bias;
+        let exact = &limit % &scale == BigInt::ZERO;
+        let floor = super::scaled_integer::floor_quotient(limit, &scale);
+        let (point, relation) = match relation {
+            Relation::Eq | Relation::Ne if !exact => return Some(Condition::Constant(relation == Relation::Ne)),
+            Relation::Le | Relation::Eq | Relation::Ne => (floor, relation),
+            Relation::Lt => (if exact { floor - 1_u8 } else { floor }, Relation::Le),
+            Relation::Ge => (if exact { floor } else { floor + 1_u8 }, Relation::Ge),
+            Relation::Gt => (floor + 1_u8, Relation::Ge),
+        };
+        product.multiple_against(path, &Value::Integer(super::Term::constant(point)), relation)
     }
 }
 

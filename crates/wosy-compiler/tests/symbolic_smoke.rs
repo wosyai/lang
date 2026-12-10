@@ -6754,6 +6754,48 @@ fn an_authored_uniform_literal_does_not_need_to_name_an_individual_periodic_lane
 }
 
 #[test]
+fn a_truncated_multiple_keeps_the_last_sparse_lane_and_its_neighbours() {
+    struct FactoryGate;
+    impl RegionInputs for FactoryGate {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_exact_generator(&self, target: &SemanticInstanceId, _: &SemanticInvocationTarget) -> bool {
+            target.template.function.name == "factory"
+        }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "multiple-extent.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u64(u64) factory = fn(index) { index };
+        bool(u64,u64) observe = fn(numerator,width) {
+            if (width >= 2 && numerator >= width && numerator <= 1000000000000000) {
+                u64 quotient = core.div_trunc<u64>(numerator,width);
+                u64 count = core.mul_wrapping<u64>(quotient,width);
+                u64 last = core.sub_wrapping<u64>(count,1);
+                u64[] generated = [factory; count];
+                bool untouched = generated[last] == last;
+                generated[last] = 19;
+                untouched && generated[last] == 19 && generated[0] == 0 && core.array_len(&generated) == count
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("multiple extent function"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable_with_inputs(body.template_id().unwrap(), &mut FactoryGate)
+        else { panic!("sparse symbolic array"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.returns.iter().any(|row| row.trace.steps().iter().any(|step| matches!(step, TraceStep::ExactGenerator { .. }))));
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..], [Value::Bool(test)]
+        if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn a_custom_array_allocator_receives_the_real_scaled_reciprocal_extent() {
     struct FactoryGate;
     impl RegionInputs for FactoryGate {
