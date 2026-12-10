@@ -2872,3 +2872,31 @@ fn ieee_negation_and_signed_bits_use_one_origin_across_the_full_finite_domain() 
     assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
         [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
 }
+
+#[test]
+fn an_ordinary_external_raw_result_keeps_null_and_nonnull_as_the_same_opaque_value() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "extern-raw-result.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        env = extern wasm "env" { *?u8() read; };
+        bool() inspected = fn {
+            *?u8 pointer = env.read();
+            if (pointer == null) { pointer == null } else { pointer != null }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::WASM32 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "inspected".into(),
+    }).result else { panic!("typed ordinary extern root"); };
+    let mut eval = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = eval.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("actual ordinary foreign boundary"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert_eq!(run.terminal_paths.len(), 1);
+    assert_eq!(run.returns.len(), 2);
+    assert!(run.returns.iter().all(|row| matches!(&row.outputs[..],
+        [Value::Bool(result)] if row.path.fact(result) == ConditionFact::AlwaysTrue)));
+}

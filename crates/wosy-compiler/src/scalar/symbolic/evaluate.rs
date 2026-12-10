@@ -2817,13 +2817,16 @@ impl PreparedExecution<'_> {
                                     result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                                     break 'step;
                                 }
-                                // This boundary covers scalar-only ordinary
-                                // ABI exchange. The reachable memory and
-                                // returned raw pointers of unsafe ABIs
-                                // cannot be left unchanged by assumption.
-                                if link.requires_unsafe || inputs.iter().chain(&outputs).any(|ty|
-                                    !matches!(ty, SemanticType::Primitive(p) if !matches!(p,
-                                        SemanticPrimitive::ArtifactId | SemanticPrimitive::StorageRegion)))
+                                // Ordinary scalar inputs do not hand the
+                                // foreign function an address into this memory.
+                                // A raw result is an opaque address, not an
+                                // allocation, alias, or readable typed place.
+                                // Supplying raw inputs or selecting an unsafe
+                                // ABI needs an actual foreign memory contract.
+                                let scalar = |ty: &SemanticType| matches!(ty, SemanticType::Primitive(p)
+                                    if !matches!(p, SemanticPrimitive::ArtifactId | SemanticPrimitive::StorageRegion));
+                                if link.requires_unsafe || !inputs.iter().all(scalar)
+                                    || !outputs.iter().all(|ty| scalar(ty) || matches!(ty, SemanticType::RawPointer(_)))
                                 {
                                     result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                                     break 'step;
