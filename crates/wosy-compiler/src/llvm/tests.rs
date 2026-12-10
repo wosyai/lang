@@ -275,11 +275,12 @@ if (value != 7) { core.system_panic(); };
         assert!(matches!(rows[0].definition, crate::scalar::PreparedProducerPosition::StartupLexical(_)), "{target:?}");
         assert!(matches!(rows[0].calls[0], (crate::scalar::PreparedTransportCaller::Startup(_),
             crate::scalar::PreparedTransportUse::Retain(_))), "{target:?}");
-        let plans = rows.into_iter().map(|row|
-            super::owner_receipt::ProjectedProducerDefinition::from_prepared_row(transport.prepared(), row)).collect::<Vec<_>>();
-        let plans = plans.iter().collect::<Vec<_>>();
-        let ir = render_prepared_partition(&prepared, &plans)
-            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        // Do not seed LLVM with constructed fixture rows. The startup path
+        // must pass the same project admission as any authored function.
+        let (checked_access, integer_modes) = super::test_stdlib_policies();
+        let ir = super::emit_prepared_owner_transport(&prepared, &transport,
+            super::ResolvedStdlibPolicies { checked_access: Some(checked_access), integer_modes: Some(integer_modes) },
+            None).unwrap_or_else(|why| panic!("{target:?}: {why}")).to_text();
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
         run_linked_ownership_fixture("startup-lexical-producer", target, &ir);
     }
