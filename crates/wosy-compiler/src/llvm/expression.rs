@@ -311,7 +311,6 @@ pub(super) fn emit_expression<'ctx, 'module>(
                 }
                 None => (receiver.as_deref(), name.as_str()),
             };
-            #[cfg(test)]
             if matches!(selected, Some(PreparedCall::Core(CoreOperationId::Free)))
                 && emit_anchored_checked_free(context, state, expression, arguments, None)?
             {
@@ -780,7 +779,6 @@ pub(super) fn emit_project_expression<'ctx, 'module>(
                 }
                 None => (receiver.as_deref(), name.as_str()),
             };
-            #[cfg(test)]
             if matches!(selected, Some(PreparedCall::Core(CoreOperationId::Free)))
                 && emit_anchored_checked_free(context, state, expression, arguments, Some(ProjectCallScope { module, modules }))?
             {
@@ -1117,7 +1115,6 @@ fn emit_prepared_call<'ctx, 'module>(
             if !crate::scalar::scalar_type_equal(&actual, &expected) {
                 return Err("indirect callable storage differs from the exact checked signature".into());
             }
-            #[cfg(test)]
             if let Some((site, lanes)) = state.body_call_nodes.and_then(|nodes| {
                 let site = crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(nodes.expression_ordinal(expression)?));
                 state.projected_callers.call(site)?.descriptor_lanes(nodes, expression)
@@ -1165,15 +1162,12 @@ fn emit_prepared_call<'ctx, 'module>(
     let result = if let Some(entry) = specialized {
         emit_private_scalar_value_call(context, state, target, entry, values.values)?
     } else {
-        #[cfg(test)]
         {
             let occurrence = state.body_call_nodes.and_then(|nodes| nodes.expression_ordinal(expression))
                 .map(|ordinal| crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(ordinal)))
                 .or_else(|| state.projected_callers.startup()?.startup_call_site(state.initializer_nodes?, expression));
             emit_call_values_inner(context, state, target, values.values, occurrence)?
         }
-        #[cfg(not(test))]
-        emit_call_values(context, state, target, values.values)?
     };
     release_argument_frame_roots(state, values.roots)?;
     Ok(result)
@@ -1339,7 +1333,6 @@ fn finish_fallible_module_object<'ctx, 'module>(
     Ok(true)
 }
 
-#[cfg(test)]
 fn emit_anchored_checked_free<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>, expression: &ScalarExpression,
     arguments: &[ScalarExpression], project: Option<ProjectCallScope<'_>>,
@@ -3073,7 +3066,7 @@ fn emit_call_values<'ctx, 'module>(
     name: &str,
     values: Vec<EmitValue<'ctx>>,
 ) -> Result<EmitValue<'ctx>, String> {
-    emit_call_values_inner(context, state, name, values, #[cfg(test)] None)
+    emit_call_values_inner(context, state, name, values, None)
 }
 
 fn emit_call_values_inner<'ctx, 'module>(
@@ -3081,7 +3074,7 @@ fn emit_call_values_inner<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     name: &str,
     values: Vec<EmitValue<'ctx>>,
-    #[cfg(test)] occurrence: Option<crate::SemanticFlowPoint>,
+    occurrence: Option<crate::SemanticFlowPoint>,
 ) -> Result<EmitValue<'ctx>, String> {
     let function = *state
         .functions
@@ -3107,7 +3100,6 @@ fn emit_call_values_inner<'ctx, 'module>(
     else {
         return Err(format!("LLVM callable {name} has no callable signature"));
     };
-    #[cfg(test)]
     if let Some(projected) = occurrence.and_then(|site| state.projected_callers.call(site))
     {
         if !projected.matches_named(name) || !projected.staged.is_empty() {

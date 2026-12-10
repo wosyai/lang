@@ -15,9 +15,7 @@ use super::*;
 mod initializer_facts_tests;
 
 pub(crate) struct InitializerCallNodes<'a> {
-    #[cfg(test)]
     semantic_bindings: HashMap<*const ScalarBinding, BlockPosition>,
-    #[cfg(test)]
     semantic_blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     source: &'a SourceIdentity,
     targets: HashMap<*const ScalarExpression, (usize, &'a ModuleInitializationCallTarget)>,
@@ -37,7 +35,6 @@ pub(crate) struct InitializerCallNodes<'a> {
     module_introductions: std::collections::HashSet<*const ScalarPlace>,
     module_allocator_roots: std::collections::HashSet<*const ScalarExpression>,
     lexical_constructions: Vec<AuthoredLexicalOccurrence<'a>>,
-    #[cfg(test)]
     lexical_sites: Vec<crate::SemanticClosureSite>,
     items: PhantomData<&'a [ScalarItem]>,
 }
@@ -121,9 +118,7 @@ impl<'a> InitializerCallNodes<'a> {
             ));
         };
         let mut nodes = Self {
-            #[cfg(test)]
             semantic_bindings: HashMap::new(),
-            #[cfg(test)]
             semantic_blocks: HashMap::new(),
             source: &region.source,
             targets: HashMap::with_capacity(topology.calls.len()),
@@ -146,7 +141,6 @@ impl<'a> InitializerCallNodes<'a> {
                 Some(binding.receivers.iter().filter_map(|receiver| receiver.allocator.as_ref().map(std::ptr::from_ref)))
             }).flatten().collect(),
             lexical_constructions: Vec::new(),
-            #[cfg(test)]
             lexical_sites: Vec::new(),
             items: PhantomData,
         };
@@ -265,7 +259,6 @@ impl<'a> InitializerCallNodes<'a> {
             }
         };
         let mut proof = CallableProofNodes {
-            #[cfg(test)]
             initializer_bindings: true,
             initializer_lexical_calls: Some(&topology.lexical_calls),
             ..Default::default()
@@ -287,10 +280,8 @@ impl<'a> InitializerCallNodes<'a> {
         nodes.imported_places = proof.places
             .into_iter().filter_map(|(key, occurrence)|
                 imported.get(&occurrence).map(|site| (key, *site))).collect();
-        #[cfg(test)]
         { nodes.semantic_bindings = proof.bindings; nodes.semantic_blocks = proof.blocks; }
         nodes.lexical_constructions = proof.lexical_constructions;
-        #[cfg(test)]
         { nodes.lexical_sites = proof.lexical_sites; }
         if nodes.targets.len() != topology.calls.len() {
             return Err(format!(
@@ -305,7 +296,6 @@ impl<'a> InitializerCallNodes<'a> {
         &self.lexical_constructions
     }
 
-    #[cfg(test)]
     pub(crate) fn semantic_closure_site(&self, closure: AuthoredLexicalOccurrence<'_>) -> Option<crate::SemanticClosureSite> {
         exact_lexical_site(&self.lexical_constructions, &self.lexical_sites, closure)
     }
@@ -336,25 +326,21 @@ impl<'a> InitializerCallNodes<'a> {
         self.integer_conversion_sources.get(&std::ptr::from_ref(operand)).copied()
     }
 
-    #[cfg(test)]
     pub(crate) fn semantic_binding_install(&self, binding: &ScalarBinding) -> Option<super::super::SemanticFlowPoint> {
         let position = self.semantic_bindings.get(&std::ptr::from_ref(binding))?;
         Some(super::super::SemanticFlowPoint::Install { block: position.block.0, item: position.item })
     }
 
-    #[cfg(test)]
     pub(crate) fn semantic_scope_exit(&self, block: &ScalarBlock) -> Option<super::super::SemanticFlowPoint> {
         let position = self.semantic_blocks.get(&std::ptr::from_ref(block))?;
         Some(super::super::SemanticFlowPoint::Leave(super::super::SemanticNode::Block(position.0)))
     }
 
-    #[cfg(test)]
     pub(crate) fn matches_semantic_startup(&self, scope: &super::super::SemanticExecutionAddress) -> bool {
         let super::super::SemanticExecutionAddress::ModuleInitialization(module) = scope else { return false; };
         module.project == self.source.project && module.package == self.source.package && module.path == self.source.path
     }
 
-    #[cfg(test)]
     pub(crate) fn semantic_call_execution(&self, call: &ScalarExpression) -> Option<super::super::SemanticFlowPoint> {
         let (ordinal, _) = self.bound_call(call).ok()?;
         Some(super::super::SemanticFlowPoint::Execute(super::super::SemanticNode::Expression(ordinal)))
@@ -445,7 +431,6 @@ pub(crate) struct CallableBodyCallNodes<'a> {
     body: PhantomData<&'a ScalarBlock>,
 }
 
-#[cfg(test)]
 fn exact_lexical_site(
     candidates: &[AuthoredLexicalOccurrence<'_>], sites: &[crate::SemanticClosureSite],
     closure: AuthoredLexicalOccurrence<'_>,
@@ -465,12 +450,10 @@ struct CallableProofNodes<'a> {
     expressions: HashMap<*const ScalarExpression, OccurrenceOrdinal>,
     places: HashMap<*const ScalarPlace, OccurrenceOrdinal>,
     bindings: HashMap<*const ScalarBinding, BlockPosition>,
-    #[cfg(test)]
     assignments: HashMap<*const crate::ScalarAssignment, BlockPosition>,
     blocks: HashMap<*const ScalarBlock, BlockOrdinal>,
     final_outputs: HashMap<*const ScalarExpression, usize>,
     lexical_constructions: Vec<AuthoredLexicalOccurrence<'a>>,
-    #[cfg(test)]
     lexical_sites: Vec<crate::SemanticClosureSite>,
 }
 
@@ -1004,7 +987,6 @@ impl<'a> CallableBodyCallNodes<'a> {
         Some(super::super::SemanticFlowPoint::Install { block, item })
     }
 
-    #[cfg(test)]
     pub(crate) fn semantic_assignment_install(&self, assignment: &crate::ScalarAssignment) -> Option<super::super::SemanticFlowPoint> {
         let position = self.proof_nodes.assignments.get(&std::ptr::from_ref(assignment))?;
         Some(super::super::SemanticFlowPoint::Install { block: position.block.0, item: position.item })
@@ -1134,7 +1116,6 @@ impl<'a> CallableBodyCallNodes<'a> {
         &self.proof_nodes.lexical_constructions
     }
 
-    #[cfg(test)]
     pub(crate) fn semantic_closure_site(&self, closure: AuthoredLexicalOccurrence<'_>) -> Option<crate::SemanticClosureSite> {
         exact_lexical_site(&self.proof_nodes.lexical_constructions, &self.proof_nodes.lexical_sites, closure)
     }
@@ -1407,7 +1388,6 @@ impl<'a> Binder<'a, '_> {
                             return Err("literal differs from its checked lexical body receipt".into());
                         }
                         nodes.lexical_constructions.push(AuthoredLexicalOccurrence::Literal(literal, signature));
-                        #[cfg(test)]
                         nodes.lexical_sites.push(crate::SemanticClosureSite::Literal { occurrence: ordinal.0 });
                     }
                 }
@@ -1627,7 +1607,6 @@ impl<'a> Binder<'a, '_> {
                             return Err("declaration differs from its checked lexical body receipt".into());
                         }
                         nodes.lexical_constructions.push(AuthoredLexicalOccurrence::Declaration(function));
-                        #[cfg(test)]
                         nodes.lexical_sites.push(crate::SemanticClosureSite::LocalFunction { block: ordinal.0, item });
                     }
                 }
@@ -1644,7 +1623,6 @@ impl<'a> Binder<'a, '_> {
                 self.expression(parent, edge, expression)
             }
             ScalarBlockItem::Assignment(assignment) => {
-                #[cfg(test)]
                 if let (Some(nodes), Parent::Block(block)) = (&mut self.proof_nodes, parent) {
                     if nodes.calls.is_some() {
                         nodes.assignments.insert(std::ptr::from_ref(assignment), BlockPosition { block, item });

@@ -49,7 +49,6 @@ pub(super) fn with_release<'ctx>(
 /// Move one complete descriptor only after its precise installed owner has
 /// been selected. Extent and captured callback survive; the old inline
 /// descriptor is cleared before the enclosing object can be destroyed.
-#[cfg(test)]
 pub(super) fn take_installed_descriptor<'ctx>(
     context: &'ctx Context, builder: &Builder<'ctx>, source: PointerValue<'ctx>,
 ) -> Result<StructValue<'ctx>, String> {
@@ -100,7 +99,6 @@ pub(super) fn release_backing<'ctx, 'module>(
     Ok(())
 }
 
-#[cfg(test)]
 pub(super) fn read_descriptor_release<'ctx>(
     builder: &Builder<'ctx>, receipt: StructValue<'ctx>,
 ) -> Result<AllocatorRelease<'ctx>, String> {
@@ -134,7 +132,6 @@ fn invoke_release_view<'ctx>(
 /// The exact field plan required one individual allocator callback and
 /// excluded region-owned backing. Its teardown needs no presence or
 /// callback-type check once the transport was proved live.
-#[cfg(test)]
 pub(super) fn call_proven_individual_release<'ctx>(
     context: &'ctx Context, builder: &Builder<'ctx>, backing: PointerValue<'ctx>,
     release: AllocatorRelease<'ctx>,

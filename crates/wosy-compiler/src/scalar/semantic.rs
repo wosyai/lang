@@ -852,7 +852,6 @@ impl<'a> SemanticBody<'a> {
 
     /// Bind an already-selected emitter body to this declaration without
     /// consulting ByteSpan, spelling, or overload source order.
-    #[cfg(test)]
     pub(super) fn corresponds_to(&self, prepared: &reference::FunctionCallSites) -> bool {
         std::ptr::eq(self.prepared, prepared)
     }

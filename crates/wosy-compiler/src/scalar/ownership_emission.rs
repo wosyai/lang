@@ -148,12 +148,14 @@ pub(crate) enum OwnerResultPresence {
     SelectedByReceipt,
 }
 
+#[cfg(test)]
 pub(crate) struct ProjectedBodyFixture<'p> {
     pub(crate) scope: super::SemanticExecutionAddress,
     context: Context,
     abi: OwnerResultAbi<'p>,
 }
 
+#[cfg(test)]
 impl<'p> ProjectedBodyFixture<'p> {
     /// Use the real graph and placement result when validating the
     /// producer codec, not synthetic LLVM arguments or an address cast.
@@ -184,11 +186,13 @@ impl<'p> ProjectedBodyFixture<'p> {
 }
 
 
+#[cfg(test)]
 pub(crate) struct ProjectedDiscardFixture<'p> {
     pub(crate) body: ProjectedBodyFixture<'p>,
     discard: InvocationEmission<'p, ProjectedInvocationResult<DiscardedReferenceBoundary>>,
 }
 
+#[cfg(test)]
 impl<'p> ProjectedDiscardFixture<'p> {
     pub(crate) fn derive(
         prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
@@ -229,11 +233,13 @@ impl<'p> ProjectedDiscardFixture<'p> {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct ProjectedRetainedFixture<'p> {
     pub(crate) body: ProjectedBodyFixture<'p>,
     retained: InvocationEmission<'p, ProjectedInvocationResult<ReturnedReferenceBoundary>>,
 }
 
+#[cfg(test)]
 impl<'p> ProjectedRetainedFixture<'p> {
     pub(crate) fn derive(
         prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
@@ -305,11 +311,13 @@ impl<'p> ProjectedRetainedFixture<'p> {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct ProjectedRelayFixture<'p> {
     pub(crate) body: ProjectedBodyFixture<'p>,
     relay: InvocationEmission<'p, ProjectedRelay>,
 }
 
+#[cfg(test)]
 impl<'p> ProjectedRelayFixture<'p> {
     pub(crate) fn derive(
         prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
@@ -354,6 +362,7 @@ fn selected_context_inventory<'p>(
     Ok((producer, callers, inventory))
 }
 
+#[cfg(test)]
 pub(crate) struct ProjectedRepeatedCallFixture<'p> {
     prepared: &'p PreparedScalarProject,
     producer: Context,
@@ -361,6 +370,7 @@ pub(crate) struct ProjectedRepeatedCallFixture<'p> {
     inventory: ProjectedTransportInventory<'p>,
 }
 
+#[cfg(test)]
 impl<'p> ProjectedRepeatedCallFixture<'p> {
     pub(crate) fn derive(
         prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize),
@@ -414,6 +424,7 @@ impl<'p> ProjectedRepeatedCallFixture<'p> {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct ProjectedIndependentProducersFixture<'p> {
     prepared: &'p PreparedScalarProject,
     producers: [Context; 2],
@@ -421,6 +432,7 @@ pub(crate) struct ProjectedIndependentProducersFixture<'p> {
     inventory: ProjectedTransportInventory<'p>,
 }
 
+#[cfg(test)]
 impl<'p> ProjectedIndependentProducersFixture<'p> {
     pub(crate) fn derive(
         prepared: &'p PreparedScalarProject, producers: [(usize, usize); 2], caller: (usize, usize),
@@ -460,6 +472,7 @@ impl<'p> ProjectedIndependentProducersFixture<'p> {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct ProjectedSharedProducerFixture<'p> {
     prepared: &'p PreparedScalarProject,
     producer: Context,
@@ -468,6 +481,7 @@ pub(crate) struct ProjectedSharedProducerFixture<'p> {
     inventory: ProjectedTransportInventory<'p>,
 }
 
+#[cfg(test)]
 impl<'p> ProjectedSharedProducerFixture<'p> {
     pub(crate) fn derive(
         prepared: &'p PreparedScalarProject, producer: (usize, usize),
@@ -564,6 +578,7 @@ impl<'p> ProjectedSharedProducerFixture<'p> {
     }
 }
 
+#[cfg(test)]
 fn projected_call_fixture<'p>(
     prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize), output: usize,
 ) -> Result<(ProjectedBodyFixture<'p>, OwnershipDerivation<'p>, Context, SemanticFlowPoint), String> {
@@ -573,6 +588,7 @@ fn projected_call_fixture<'p>(
     projected_call_fixture_in(prepared, Some(producer), Callable(caller_template), None, output)
 }
 
+#[cfg(test)]
 fn projected_call_fixture_in<'p>(
     prepared: &'p PreparedScalarProject, producer: Option<(usize, usize)>, caller: super::SemanticExecutionAddress,
     instance: Option<&super::SemanticInstanceId>, output: usize,

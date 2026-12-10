@@ -173,7 +173,6 @@ impl<'a> SemanticQuerySession<'a> {
 
     /// Render provenance against this Prepare only; never keep byte spans
     /// in a memoized semantic answer or use them to select an occurrence.
-    #[cfg(test)]
     pub(in crate::scalar) fn current_source_span(
         &self, root: &SemanticExecutionAddress, node: SemanticNode,
     ) -> SemanticLookup<SourceSpan> {

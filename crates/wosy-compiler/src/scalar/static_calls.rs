@@ -299,7 +299,6 @@ impl PreparedScalarProject {
         self.semantic_modules().namespace_target(&self.project, module, binding)
     }
 
-    #[cfg(test)]
     pub(super) fn semantic_source(&self, module: &SemanticModuleId) -> SemanticLookup<&SourceIdentity> {
         self.semantic_modules().module(&self.project, module).map(|module| &module.source)
     }
@@ -350,7 +349,6 @@ impl PreparedScalarProject {
 
     /// Recover the nominal template of one already-selected prepared CFG
     /// row. This adapter does not choose an overload or type arguments.
-    #[cfg(test)]
     pub(crate) fn bind_emission_template(
         &self, module: usize, item: usize, arm: Option<usize>,
     ) -> Option<super::SemanticTemplateId> {
@@ -374,7 +372,6 @@ impl PreparedScalarProject {
     /// same nominal resolver as Prepare call receipts. Equal layouts,
     /// symbol spelling, and the iteration order of the substitutions
     /// cannot identify a specialization.
-    #[cfg(test)]
     pub(crate) fn bind_emission_instance(
         &self, module: usize, item: usize, arm: Option<usize>,
         substitutions: &std::collections::BTreeMap<String, ScalarType>,

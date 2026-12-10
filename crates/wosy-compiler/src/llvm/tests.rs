@@ -118,11 +118,14 @@ if (inspect() != 7) { core.system_panic(); };
         assert!(transport.read_sets().any(|reads| reads.reads().next().is_some()), "{target:?}");
         let rows = transport.rows().unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
         assert_eq!(rows.len(), 1, "{target:?}");
-        let plans = rows.into_iter().map(|row|
-            super::owner_receipt::ProjectedProducerDefinition::from_prepared_row(transport.prepared(), row)).collect::<Vec<_>>();
-        let plans = plans.iter().collect::<Vec<_>>();
-        let ir = render_prepared_partition(&prepared, &plans)
-            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let validation = analyze_scalar_build(&prepared);
+        let policies = super::test_stdlib_policies();
+        let policies = super::ResolvedStdlibPolicies { checked_access: Some(policies.0), integer_modes: Some(policies.1) };
+        let other = prepare_initializer_test(source, target);
+        assert!(super::emit_prepared_owner_transport(&analyze_scalar_build(&other), &transport, policies).is_err(),
+            "even equal text does not authorize a receipt from another live snapshot");
+        let ir = super::emit_prepared_owner_transport(&validation, &transport, policies)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}")).into_text();
         assert_eq!(ir.matches("call void %returned_backing_drop").count(), 1, "{target:?}: {ir}");
         run_linked_ownership_fixture("inventory-driven-transport", target, &ir);
     }

@@ -328,9 +328,7 @@ struct EmitState<'ctx, 'module> {
     call_owner_receipts: BTreeMap<usize, owner_receipt::CallOwnerReceipt<'ctx>>,
     return_owner_flags: BTreeMap<usize, inkwell::values::IntValue<'ctx>>,
     return_owner_slots: BTreeMap<usize, owner_receipt::BoundOwnerResultSlot<'ctx>>,
-    #[cfg(test)]
     projected_producer: Option<owner_receipt::ProjectedProducer<'ctx, 'module>>,
-    #[cfg(test)]
     projected_callers: owner_receipt::ProjectedBodyRoutes<'ctx, 'module>,
     // A constructed aggregate's extractvalue is not the original pointer
     // SSA instruction. Keep exact producer places for allocator provenance.
@@ -1145,7 +1143,7 @@ fn emit_single_module_llvm<'a>(
                 context: &context, llvm: &module, source, generic_input: &generic_input,
                 module: 0, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &structs, layouts: &layouts, target: target_layout,
                 substitutions: substitutions_by_symbol.get(name),
-                #[cfg(test)] projected_children: None,
+                projected_children: None,
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
         emit_function(
@@ -1214,7 +1212,7 @@ fn emit_single_module_llvm<'a>(
             module: 0, owner: closure_cells::LexicalReservationOwner::Initializer,
             structs: &structs, layouts: &layouts, target: target_layout,
             substitutions: None,
-            #[cfg(test)] projected_children: None,
+            projected_children: None,
         }.reserve("main", nodes.lexical_constructions()))
         .transpose()?;
     if let Some(prepared) = &startup {
@@ -1361,6 +1359,32 @@ fn emit_scalar_build_project_with_policy(
     )
 }
 
+/// Lower the authenticated result transport using the ordinary LLVM
+/// partition emitter. The consumer, not the emitter, owns the derivation.
+pub(crate) fn emit_prepared_owner_transport(
+    validation: &ScalarBuildValidation<'_>,
+    transport: &crate::scalar::PreparedProjectedTransport<'_>,
+    stdlib: ResolvedStdlibPolicies<'_>,
+) -> Result<LlvmPartition, String> {
+    let prepared = validation.prepared();
+    if !std::ptr::eq(prepared, transport.prepared()) {
+        return Err("owner result transport belongs to another Prepare snapshot".into());
+    }
+    if !validation.diagnostics().is_empty() {
+        return Err("cannot emit LLVM for an invalid prepared project".into());
+    }
+    let definitions = transport.rows()?.into_iter().map(|row|
+        owner_receipt::ProjectedProducerDefinition::from_prepared_row(prepared, row)).collect::<Vec<_>>();
+    let definitions = definitions.iter().collect::<Vec<_>>();
+    emit_project_llvm_inner(
+        prepared.project(), &|module| prepared.initialization_region(module),
+        GenericInitializerInput::PreparedRows(prepared, validation),
+        &|reservations| validation.aggregate(reservations),
+        &|module, item, arm, _| validation.reference_cfg(module, item, arm),
+        Some(validation), PartitionMetadata::CliExternsOnly(stdlib), &[], &definitions,
+    )
+}
+
 fn emit_project_llvm<'a>(
     project: &'a ScalarProject,
     initialization_region: &dyn Fn(usize) -> Option<&'a ModuleInitializationRegion>,
@@ -1377,7 +1401,7 @@ fn emit_project_llvm<'a>(
     exports: &[WasmRootExport<'_>],
 ) -> Result<LlvmPartition, String> {
     emit_project_llvm_inner(project, initialization_region, generic_input, close_aggregates, reference_cfg,
-        project_build, metadata, exports, #[cfg(test)] &[])
+        project_build, metadata, exports, &[])
 }
 
 fn emit_project_llvm_inner<'a>(
@@ -1394,9 +1418,8 @@ fn emit_project_llvm_inner<'a>(
     project_build: Option<&'a ScalarBuildValidation<'a>>,
     metadata: PartitionMetadata<'_>,
     exports: &[WasmRootExport<'_>],
-    #[cfg(test)] projected_definitions: &[&'a owner_receipt::ProjectedProducerDefinition<'a>],
+    projected_definitions: &[&'a owner_receipt::ProjectedProducerDefinition<'a>],
 ) -> Result<LlvmPartition, String> {
-    #[cfg(test)]
     let mut projected = owner_receipt::ProjectedPartition::new(project, projected_definitions)?;
     let mut module_ordinals = HashMap::with_capacity(project.modules.len());
     for (ordinal, module) in project.modules.iter().enumerate() {
@@ -1635,9 +1658,6 @@ fn emit_project_llvm_inner<'a>(
                     &context, function, cfg, target_layout, &inline_results, &layouts,
                     aggregates.body(module_ordinal, item_ordinal, None),
                 );
-                #[cfg(not(test))]
-                let ty = ordinary()?;
-                #[cfg(test)]
                 let ty = if let Some(selected) = projected.named((module_ordinal, item_ordinal)) {
                     authored_function_type_with_owner_slots(&context, &function.signature,
                         target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1))?
@@ -1681,14 +1701,11 @@ fn emit_project_llvm_inner<'a>(
                 substitutions,
             } = specialization;
             let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
-            #[cfg(test)]
             let projected_type = projected.reserve_specialization(
                 (module_ordinal, item_ordinal), arm_index, &substitutions, &name,
             )?.map(|selected| authored_function_type_with_owner_slots(
                 &context, &function.signature, target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1),
             )).transpose()?;
-            #[cfg(not(test))]
-            let projected_type: Option<inkwell::types::FunctionType<'_>> = None;
             let ty = match projected_type {
                 Some(ty) => ty,
                 None => definition_function_type(&context, &function, cfg, target_layout, &inline_results, &layouts)?,
@@ -1727,15 +1744,12 @@ fn emit_project_llvm_inner<'a>(
             let cfg = require_cfg(module_ordinal, item_ordinal, arm_index, template)?;
             let ordinary = || aggregate_transfer::definition_type(&context, &function, cfg,
                 target_layout, &inline_results, &layouts, aggregates.body(module_ordinal, item_ordinal, arm_index));
-            #[cfg(test)]
             let ty = if let Some(selected) = projected.reserve_specialization(
                 (module_ordinal, item_ordinal), arm_index, &substitutions, &name)?
             {
                 authored_function_type_with_owner_slots(&context, &function.signature,
                     target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1))?
             } else { ordinary()? };
-            #[cfg(not(test))]
-            let ty = ordinary()?;
             let value = module.add_function(&name, ty,
                 aggregate_transfer::linkage(aggregates.body(module_ordinal, item_ordinal, arm_index)));
             for (index, parameter) in function.parameters.iter().enumerate() {
@@ -1758,7 +1772,6 @@ fn emit_project_llvm_inner<'a>(
             ));
         }
     }
-    #[cfg(test)]
     projected.finish_specialization_reservations()?;
     functions.insert(
         "main".into(),
@@ -1864,7 +1877,6 @@ fn emit_project_llvm_inner<'a>(
             }
             _ => generic_input.bind_body(ordinal, item, arm, &function.body)?,
         };
-        #[cfg(test)]
         let projected_children = match nodes.as_ref() {
             Some(nodes) if original && arm.is_none() => projected.lexical((ordinal, item), nodes)?,
             _ => HashMap::new(),
@@ -1874,10 +1886,9 @@ fn emit_project_llvm_inner<'a>(
                 context: &context, llvm: &module, source: &source_module.source, generic_input: &generic_input,
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Body { item, arm }, structs: &all_structs, layouts: &layouts, target: target_layout,
                 substitutions: substitutions_by_symbol.get(name),
-                #[cfg(test)] projected_children: Some(&projected_children),
+                projected_children: Some(&projected_children),
             }.reserve(name, nodes.lexical_constructions()))
             .transpose()?;
-        #[cfg(test)]
         let mut projected_child_callers = projected.lexical_caller_bodies(
             (ordinal, item, arm), (!(original && arm.is_none())).then_some(name.as_str()),
             nodes.as_ref(), lexical.as_ref(),
@@ -1886,7 +1897,6 @@ fn emit_project_llvm_inner<'a>(
             prepared_render,
             aggregates.body(ordinal, item, arm),
             None,
-            #[cfg(test)]
             (
                 if original && arm.is_none() { projected.named((ordinal, item)) } else { projected.specialized(name) },
                 if original && arm.is_none() { projected.callers((ordinal, item)).to_vec() }
@@ -1925,7 +1935,7 @@ fn emit_project_llvm_inner<'a>(
             let forwarding = plan.forward.map(|(call, key)| (call, value_entries[&key]));
             emit_project_function(
                 prepared_render, None, Some((entry, forwarding)),
-                #[cfg(test)] (None, Vec::new()),
+                (None, Vec::new()),
                 &context, &builder, &functions, &call_targets, &signatures,
                 &runtime_array_results, &dynamic_owner_outputs, function.into(),
                 substitutions_by_symbol.get(name), cfg, nodes.as_ref(),
@@ -1941,7 +1951,7 @@ fn emit_project_llvm_inner<'a>(
                     prepared_render,
                     None,
                     None,
-                    #[cfg(test)] (
+                    (
                         projected_children.get(&std::ptr::from_ref(child.occurrence.body())).copied(),
                         projected_child_callers.remove(&std::ptr::from_ref(child.occurrence.body())).unwrap_or_default(),
                     ),
@@ -1973,7 +1983,6 @@ fn emit_project_llvm_inner<'a>(
                 )?;
             }
         }
-        #[cfg(test)]
         if !projected_child_callers.is_empty() {
             return Err("projected lexical caller has no emitted body".into());
         }
@@ -1990,7 +1999,7 @@ fn emit_project_llvm_inner<'a>(
                 module: ordinal, owner: closure_cells::LexicalReservationOwner::Initializer,
                 structs: &all_structs, layouts: &layouts, target: target_layout,
                 substitutions: None,
-                #[cfg(test)] projected_children: None,
+                projected_children: None,
             }.reserve(&project_function_name(&source_module.source, "main"), nodes.lexical_constructions())?;
             startup_promotions.merge(&prepared.promotions)?;
             startup[position] = Some(prepared);
@@ -2002,7 +2011,7 @@ fn emit_project_llvm_inner<'a>(
         for child in &prepared.bodies {
             let name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             emit_project_function(
-                prepared_render, None, None, #[cfg(test)] (None, Vec::new()), &context, &builder, &functions, &call_targets,
+                prepared_render, None, None, (None, Vec::new()), &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(&child.input),
                 Some(&child.entries),
@@ -2016,7 +2025,6 @@ fn emit_project_llvm_inner<'a>(
     emit_project_main(
         prepared_render,
         !exports.is_empty(),
-        #[cfg(test)]
         projected.startup,
         uses_owned_capture_runtime.then(|| (&startup_promotions, &modules[0].source)),
         &startup_entries,
@@ -2991,7 +2999,6 @@ fn store_binding_outputs<'ctx, 'module>(
         state.storage.track_capture_declarations(receiver_tokens);
     }
     if aggregate_transfer::store_received_binding(state, binding, &value)? {
-        #[cfg(test)]
         owner_receipt::capture_installed_field_binding(context, state, binding)?;
         return register_received_region_bindings(state, binding);
     }
@@ -3033,12 +3040,9 @@ fn store_binding_outputs<'ctx, 'module>(
             ownership::associate_regional_storage(state, slot, ty, receiver.allocator.as_ref())?;
         }
         transition_runtime_array_binding_initialization(state, name, ty, &binding.value, position)?;
-        #[cfg(test)]
         let projected_owner = projected_installation(state, binding)
             .and_then(|(install, site)| state.projected_callers.call(site).map(|caller| (caller, install)))
             .is_some_and(|(caller, install)| caller.owns_binding_receiver(install, position));
-        #[cfg(not(test))]
-        let projected_owner = false;
         if !projected_owner {
             transition_automatic_return_result_binding_initialization(
                 state,
@@ -3049,7 +3053,6 @@ fn store_binding_outputs<'ctx, 'module>(
             )?;
         }
     }
-    #[cfg(test)]
     owner_receipt::capture_installed_field_binding(context, state, binding)?;
     register_received_region_bindings(state, binding)?;
     if matches!(&binding.value, ScalarExpression::Assignment(_)) {
@@ -3688,9 +3691,7 @@ fn emit_function<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
-        #[cfg(test)]
         projected_producer: None,
-        #[cfg(test)]
         projected_callers: owner_receipt::ProjectedBodyRoutes::empty(),
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
@@ -3918,9 +3919,7 @@ fn emit_main<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
-        #[cfg(test)]
         projected_producer: None,
-        #[cfg(test)]
         projected_callers: owner_receipt::ProjectedBodyRoutes::empty(),
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
@@ -4032,7 +4031,7 @@ fn emit_project_function<'ctx, 'module>(
     prepared_render: bool,
     aggregate_plan: Option<&'module crate::scalar::ClosedBody>,
     value_entry: Option<(FunctionValue<'ctx>, Option<(usize, FunctionValue<'ctx>)>)>,
-    #[cfg(test)] projected: (
+    projected: (
         Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
         Vec<owner_receipt::ProjectedCallerCase<'module>>,
     ),
@@ -4062,9 +4061,7 @@ fn emit_project_function<'ctx, 'module>(
     layouts: &'module crate::scalar::layout::ScalarLayoutIndex<'module>,
     target_layout: ScalarTargetLayout,
 ) -> Result<(), String> {
-    #[cfg(test)]
     let (projected_definition, projected_cases) = projected;
-    #[cfg(test)]
     let relay_lanes = owner_receipt::compose_relay_layout(&projected_cases)?;
     let emitted_signature = if let (Some(_), Some(substitutions)) = (lexical_frame, generic_substitutions) {
         Cow::Owned(crate::scalar::substitute_type(function.signature, substitutions))
@@ -4079,9 +4076,6 @@ fn emit_project_function<'ctx, 'module>(
     let entry = context.append_basic_block(value, "entry");
     builder.position_at_end(entry);
     let ordinary_returns = || fresh_return_outputs(function.signature, function.body, function.span, reference_cfg);
-    #[cfg(not(test))]
-    let (fresh_return_outputs, branch_return_outputs) = ordinary_returns()?;
-    #[cfg(test)]
     let (fresh_return_outputs, branch_return_outputs) = if let Some(definition) = projected_definition {
         let physical = definition.lanes.iter().filter_map(|&(lane, shape)|
             matches!(shape, crate::scalar::OwnerResultSlot::Projected | crate::scalar::OwnerResultSlot::ProjectedArray).then_some(lane)).collect();
@@ -4146,11 +4140,9 @@ fn emit_project_function<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
-        #[cfg(test)]
         projected_producer: projected_definition.map(|definition| definition.bind_body(
             body_call_nodes.ok_or("projected producer has no prepared body nodes")?, function.body,
         )).transpose()?,
-        #[cfg(test)]
         projected_callers: owner_receipt::ProjectedBodyRoutes::bind(projected_cases)?,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
@@ -4201,9 +4193,6 @@ fn emit_project_function<'ctx, 'module>(
                 &mut state.return_owner_slots,
             )
         };
-        #[cfg(not(test))]
-        whole()?;
-        #[cfg(test)]
         if let Some(lanes) = projected_definition.map(|row| row.lanes.as_slice()).or(relay_lanes.as_deref()) {
             if value_entry.is_some() {
                 return Err("this projected producer needs the corresponding private entry ABI".into());
@@ -4266,10 +4255,7 @@ fn emit_project_function<'ctx, 'module>(
                 );
             }
     }
-    #[cfg(test)]
     let relays = state.projected_callers.relay().is_some();
-    #[cfg(not(test))]
-    let relays = false;
     let single_output = if state.capture_lifetimes.is_none() && function.body.items.len() == 1 && !relays {
         function.body.final_expressions().next()
     } else {
@@ -4343,7 +4329,6 @@ fn emit_project_function<'ctx, 'module>(
     {
         return Ok(returned);
     }
-    #[cfg(test)]
     {
         state.projected_callers.verify_consumed()?;
         if let Some(producer) = state.projected_producer.as_ref() {
@@ -4356,7 +4341,7 @@ fn emit_project_function<'ctx, 'module>(
 fn emit_project_main<'ctx, 'module>(
     prepared_render: bool,
     keep_exported_globals: bool,
-    #[cfg(test)] projected_startup: HashMap<wosy_syntax::SourceIdentity, Vec<owner_receipt::ProjectedCallerCase<'module>>>,
+    projected_startup: HashMap<wosy_syntax::SourceIdentity, Vec<owner_receipt::ProjectedCallerCase<'module>>>,
     capture_plan: Option<(&'module closure_cells::CapturePromotionIndex, &wosy_syntax::SourceIdentity)>,
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     scalar_value_startup: &'module HashMap<wosy_syntax::SourceIdentity, BTreeMap<usize, FunctionValue<'ctx>>>,
@@ -4432,9 +4417,7 @@ fn emit_project_main<'ctx, 'module>(
         call_owner_receipts: BTreeMap::new(),
         return_owner_flags: BTreeMap::new(),
         return_owner_slots: BTreeMap::new(),
-        #[cfg(test)]
         projected_producer: None,
-        #[cfg(test)]
         projected_callers: owner_receipt::ProjectedBodyRoutes::empty(),
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
@@ -4471,10 +4454,8 @@ fn emit_project_main<'ctx, 'module>(
         initializer_nodes,
         startup_entries,
         &mut initialized,
-        #[cfg(test)]
         &projected_startup,
     )?;
-    #[cfg(test)]
     if projected_startup.keys().any(|source| names.positions.get(source).is_none_or(|&position| !initialized[position])) {
         return Err("an initializer ownership plan did not execute its prepared module".into());
     }
@@ -4566,7 +4547,7 @@ fn initialize_project_module<'ctx, 'module>(
     initializer_nodes: Option<&'module [InitializerCallNodes<'module>]>,
     startup_entries: &[Option<&'module closure_cells::LexicalEntries<'ctx, 'module>>],
     initialized: &mut [bool],
-    #[cfg(test)] projected_startup: &HashMap<wosy_syntax::SourceIdentity, Vec<owner_receipt::ProjectedCallerCase<'module>>>,
+    projected_startup: &HashMap<wosy_syntax::SourceIdentity, Vec<owner_receipt::ProjectedCallerCase<'module>>>,
 ) -> Result<(), String> {
     let module = modules[position];
     let region = regions[position];
@@ -4576,7 +4557,6 @@ fn initialize_project_module<'ctx, 'module>(
     }
 
     aggregate_transfer::initializer_namespace_edge(state)?;
-    #[cfg(test)]
     let previous_projected = std::mem::replace(&mut state.projected_callers,
         owner_receipt::ProjectedBodyRoutes::bind(projected_startup.get(&module.source).into_iter().flatten().cloned())?);
     let previous_aggregate = std::mem::replace(&mut state.initializer_aggregate,
@@ -4631,7 +4611,6 @@ fn initialize_project_module<'ctx, 'module>(
                     initializer_nodes,
                     startup_entries,
                     initialized,
-                    #[cfg(test)]
                     projected_startup,
                 )?;
             }
@@ -4687,7 +4666,6 @@ fn initialize_project_module<'ctx, 'module>(
                     )?;
                 }
                 register_startup_region_receivers(state, binding)?;
-                #[cfg(test)]
                 if let Some((nodes, site)) = state.initializer_nodes.and_then(|nodes| {
                     let install = nodes.semantic_binding_install(binding)?;
                     Some((nodes, state.projected_callers.installed_at(install)?))
@@ -4757,7 +4735,6 @@ fn initialize_project_module<'ctx, 'module>(
     checked_release_receipts.extend(std::mem::take(&mut state.checked_release_receipts));
     state.checked_release_receipts = checked_release_receipts;
     state.checked_owner_flags = checked_owner_flags;
-    #[cfg(test)]
     {
         state.projected_callers.verify_consumed()?;
         state.projected_callers = previous_projected;
@@ -5040,7 +5017,6 @@ fn emit_project_block_at<'ctx, 'module>(
     release_scope_runtime_array_owners(context, state, &runtime_array_owners)?;
     ownership::release_scope_inline_array_owners(context, state, block, &storage_scope)?;
     // Retire a selected physical object separately from its nested values.
-    #[cfg(test)]
     if let Some((nodes, site)) = state.body_call_nodes.and_then(|nodes| {
         let endpoint = nodes.semantic_scope_exit(block)?;
         Some((nodes, state.projected_callers.leaving_at(endpoint)?))
@@ -7430,7 +7406,6 @@ fn emit_block_item<'ctx, 'module>(
     }
 }
 
-#[cfg(test)]
 fn projected_installation(
     state: &EmitState<'_, '_>, binding: &crate::ScalarBinding,
 ) -> Option<(crate::SemanticFlowPoint, crate::SemanticFlowPoint)> {
@@ -7457,12 +7432,8 @@ fn emit_project_block_item<'ctx, 'module>(
                 return Ok(EmitValue::Unit);
             }
             if let [receiver] = binding.receivers.as_slice() {
-                #[cfg(test)]
                 let explicit_projection = state.projected_producer.as_ref().zip(state.body_call_nodes)
                     .and_then(|(producer, nodes)| producer.request(nodes, binding, 0));
-                #[cfg(not(test))]
-                let force_typed_materialization = false;
-                #[cfg(test)]
                 let force_typed_materialization = explicit_projection.is_some();
                 if force_typed_materialization ||
                     (matches!(receiver.ty, ScalarType::Struct(_) | ScalarType::Array { .. })
@@ -7470,15 +7441,11 @@ fn emit_project_block_item<'ctx, 'module>(
                 {
                     let materialized = ownership::install_materialized_binding(context, state, receiver, &binding.value,
                         expression::ExpressionPath::Project { module, modules }, binding.fallible_allocation_span.is_some())?;
-                    #[cfg(test)]
                     if let Some(selected) = explicit_projection {
                         let nodes = state.body_call_nodes.ok_or("projected return lost its prepared binding nodes")?;
                         let producer = state.projected_producer.as_mut().ok_or("projected return lost its producer")?;
                         producer.install(nodes, binding, 0, selected, materialized)?;
                     }
-                    #[cfg(not(test))]
-                    let _ = materialized;
-                    #[cfg(test)]
                     owner_receipt::capture_installed_field_binding(context, state, binding)?;
                     return Ok(EmitValue::Unit);
                 }
@@ -7509,7 +7476,6 @@ fn emit_project_block_item<'ctx, 'module>(
             }
             let value = emit_project_binding_value(context, state, binding, module, modules)?;
             store_binding_outputs(context, state, binding, value)?;
-            #[cfg(test)]
             if let Some((install, site)) = projected_installation(state, binding) {
                 let mut caller = state.projected_callers.remove(site).ok_or("missing anchored ownership route")?;
                 caller.finish_binding(context, state.builder, install, binding.receivers.len())?;
@@ -7528,7 +7494,6 @@ fn emit_project_block_item<'ctx, 'module>(
         }
         ScalarBlockItem::Assignment(assignment) => {
             let result = emit_project_assignment(context, state, assignment, module, modules, 0)?;
-            #[cfg(test)]
             if let Some((install, site)) = state.body_call_nodes.and_then(|nodes| {
                 let install = nodes.semantic_assignment_install(assignment)?;
                 Some((install, state.projected_callers.installed_at(install)?))

@@ -451,7 +451,7 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
         structs: &[&ScalarStruct],
         layouts: &crate::scalar::layout::ScalarLayoutIndex<'_>,
         target: ScalarTargetLayout,
-        #[cfg(test)] projected: Option<&[(usize, crate::scalar::OwnerResultSlot)]>,
+        projected: Option<&[(usize, crate::scalar::OwnerResultSlot)]>,
     ) -> Result<LexicalFrameInput<'ctx, 'body>, String> {
         let span = occurrence.span();
         let key = (span.start, span.end);
@@ -468,9 +468,6 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
             return Err("fixed copy callable result cannot have an ownership sidecar".into());
         }
         let ordinary = || authored_function_type(context, signature, target, layouts, inline, authorities.dynamic.len());
-        #[cfg(not(test))]
-        let bare = ordinary()?;
-        #[cfg(test)]
         let bare = match projected {
             Some(lanes) if inline.is_none() => authored_function_type_with_owner_slots(
                 context, signature, target, layouts, None, lanes.iter().map(|lane| lane.1),
@@ -490,9 +487,6 @@ impl<'ctx, 'body> LexicalEntries<'ctx, 'body> {
                 context, llvm, &descriptor_name, signature, normalized, bare, entry, Some(&authorities), true,
             )?
         }) };
-        #[cfg(not(test))]
-        let descriptor_code = ordinary_descriptor()?;
-        #[cfg(test)]
         let descriptor_code = match projected {
             Some(lanes) => {
                 let ScalarType::Callable { parameters, .. } = signature else { unreachable!() };
@@ -623,7 +617,6 @@ pub(super) struct LexicalReservation<'ctx, 'body, 'outer> {
     pub(super) layouts: &'outer crate::scalar::layout::ScalarLayoutIndex<'outer>,
     pub(super) target: ScalarTargetLayout,
     pub(super) substitutions: Option<&'outer BTreeMap<String, ScalarType>>,
-    #[cfg(test)]
     pub(super) projected_children: Option<&'outer HashMap<*const ScalarBlock, &'body owner_receipt::ProjectedProducerDefinition<'body>>>,
 }
 
@@ -686,7 +679,6 @@ impl<'ctx, 'body> LexicalReservation<'ctx, 'body, '_> {
             let input = entries.declare(
                 self.context, self.llvm, self.source, occurrence, cfg, cells, &signature, view_confined,
                 self.structs, self.layouts, self.target,
-                #[cfg(test)]
                 self.projected_children.and_then(|plans| plans.get(&std::ptr::from_ref(occurrence.body())))
                     .map(|plan| plan.lanes.as_slice()),
             )?;

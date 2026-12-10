@@ -28,7 +28,6 @@ pub(super) fn record_forwarded_return_owner_at<'ctx>(
     source_output: usize,
     destination: usize,
 ) -> Result<(), String> {
-    #[cfg(test)]
     if state.projected_callers.relay().is_some_and(|caller| caller.relays_output(destination))
         || state.projected_producer.as_ref().is_some_and(|producer| producer.publishes(destination))
     {
@@ -139,7 +138,6 @@ pub(super) fn emit_automatic_return_result<'ctx, 'module>(
     if state.scalar_value_entry {
         return Ok(value);
     }
-    #[cfg(test)]
     if let (Some(output), Some(producer)) = (output, state.projected_producer.as_mut()) {
         if let Some(materialization) = producer.take(output)? {
             owner_receipt::publish_projected_owner(context, state, materialization)?;
@@ -367,7 +365,6 @@ pub(super) fn finish_block_return<'ctx, 'module>(
     value: EmitValue<'ctx>,
     emission: BlockEmission<'_, 'ctx>,
 ) -> Result<EmitValue<'ctx>, String> {
-    #[cfg(test)]
     owner_receipt::publish_installed_field_at_exit(context, state, block)?;
     let outputs = emission.ordered_outputs();
     let value = materialize_return_branch(context, state, block, value, outputs)?;

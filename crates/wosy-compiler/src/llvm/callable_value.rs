@@ -234,7 +234,6 @@ pub(super) fn owner_adapter<'ctx>(
 /// The descriptor uses the same exact, prepared result layout as the
 /// selected producer. A lexical entry already takes its environment;
 /// a module entry needs only an adapter that drops that extra argument.
-#[cfg(test)]
 pub(super) fn projected_descriptor_entry<'ctx>(
     context: &'ctx Context, module: &Module<'ctx>, adapter_name: &str,
     concrete: FunctionValue<'ctx>, bare: FunctionType<'ctx>, authored_arguments: usize,
@@ -370,7 +369,6 @@ fn invoke_with_arguments<'ctx, 'module>(
 }
 
 
-#[cfg(test)]
 pub(super) fn invoke_projected_descriptor<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,

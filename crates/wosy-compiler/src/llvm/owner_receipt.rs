@@ -54,7 +54,6 @@ impl<'ctx> OwnerReceipt<'ctx> {
         Ok(slot)
     }
 
-    #[cfg(test)]
     fn read_owned(
         context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
     ) -> Result<inkwell::values::IntValue<'ctx>, String> {
@@ -66,7 +65,6 @@ impl<'ctx> OwnerReceipt<'ctx> {
 
     /// Only called on the producer's actual owner branch. The inactive
     /// branch never reads these words and does not initialize them.
-    #[cfg(test)]
     fn read_live_release(
         context: &'ctx Context, builder: &Builder<'ctx>, slot: PointerValue<'ctx>,
     ) -> Result<runtime_array::AllocatorRelease<'ctx>, String> {
@@ -215,7 +213,6 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
 
     /// Forward the materialized allocation and teardown without walking
     /// the input's checked address a second time.
-    #[cfg(test)]
     pub(super) fn forward_live(
         &self, context: &'ctx Context, builder: &Builder<'ctx>, destination: &Self,
     ) -> Result<(), String> {
@@ -228,7 +225,6 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn write_live_backing(
         &self, context: &'ctx Context, builder: &Builder<'ctx>,
         backing: PointerValue<'ctx>, routine: FunctionValue<'ctx>,
@@ -236,7 +232,6 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
         self.write_backing_fields(context, builder, backing, routine, None)
     }
 
-    #[cfg(test)]
     pub(super) fn write_live_array(
         &self, context: &'ctx Context, builder: &Builder<'ctx>, backing: PointerValue<'ctx>,
         extent: inkwell::values::IntValue<'ctx>, routine: FunctionValue<'ctx>,
@@ -244,7 +239,6 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
         self.write_backing_fields(context, builder, backing, routine, Some(extent))
     }
 
-    #[cfg(test)]
     fn retirement_type(&self, context: &'ctx Context) -> inkwell::types::FunctionType<'ctx> {
         let pointer = context.ptr_type(AddressSpace::default());
         if self.1 {
@@ -255,7 +249,6 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
         }
     }
 
-    #[cfg(test)]
     fn write_backing_fields(
         &self, context: &'ctx Context, builder: &Builder<'ctx>, backing: PointerValue<'ctx>,
         routine: FunctionValue<'ctx>, extent: Option<inkwell::values::IntValue<'ctx>>,
@@ -276,7 +269,6 @@ impl<'ctx> ProjectedBackingSlot<'ctx> {
 
     /// Invoke only after the transported owner receipt is live; a branch
     /// that returns no owner has no backing to read and writes nothing here.
-    #[cfg(test)]
     pub(super) fn retire_live(
         &self, context: &'ctx Context, builder: &Builder<'ctx>,
         release: runtime_array::AllocatorRelease<'ctx>,
@@ -370,7 +362,6 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     /// Move a projected output into an empty prepared owner slot. Do not
     /// load a nonexistent original backing; clear only the old ownership
     /// bit, leaving the checked value's representation untouched.
-    #[cfg(test)]
     pub(super) fn transfer_projected_to_empty(
         self, destination: &Self, context: &'ctx Context, builder: &Builder<'ctx>,
     ) -> Result<(), String> {
@@ -378,7 +369,6 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
             crate::scalar::OwnerResultPresence::SelectedByReceipt).map(|_| ())
     }
 
-    #[cfg(test)]
     fn transfer_projected_to_empty_with_presence(
         self, destination: &Self, context: &'ctx Context, builder: &Builder<'ctx>,
         presence: crate::scalar::OwnerResultPresence,
@@ -423,7 +413,6 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
         Ok(owns_backing)
     }
 
-    #[cfg(test)]
     fn retire_at_proven_authored_event(
         &self, context: &'ctx Context, builder: &Builder<'ctx>, remains_owned_on_other_paths: bool,
     ) -> Result<(), String> {
@@ -441,7 +430,6 @@ impl<'ctx> BoundOwnerResultSlot<'ctx> {
     /// Consume a discarded projected output using the publication's
     /// ownership bit. Only the live path reads the backing companion;
     /// the checked address is neither inspected nor kept for retirement.
-    #[cfg(test)]
     pub(super) fn retire_unused_projected(
         self, context: &'ctx Context, builder: &Builder<'ctx>,
         presence: crate::scalar::OwnerResultPresence,
@@ -542,7 +530,6 @@ pub(super) fn ordered_transport_slots<'ctx>(
     Ok(())
 }
 
-#[cfg(test)]
 pub(super) fn retire_projected_call_at<'ctx>(
     context: &'ctx Context, builder: &Builder<'ctx>,
     slots: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
@@ -556,14 +543,12 @@ pub(super) fn retire_projected_call_at<'ctx>(
     slot.retire_unused_projected(context, builder, presence)
 }
 
-#[cfg(test)]
 pub(super) struct InstalledProjectedCall<'ctx> {
     pub(super) owner_lane: usize,
     pub(super) presence: crate::scalar::OwnerResultPresence,
     pub(super) slot: BoundOwnerResultSlot<'ctx>,
 }
 
-#[cfg(test)]
 impl<'ctx> InstalledProjectedCall<'ctx> {
     pub(super) fn retire_at_normal_scope_exit(
         self, context: &'ctx Context, builder: &Builder<'ctx>,
@@ -581,7 +566,6 @@ impl<'ctx> InstalledProjectedCall<'ctx> {
     }
 }
 
-#[cfg(test)]
 pub(super) fn move_projected_call_into_binding<'ctx>(
     published: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
     prepared: &crate::PreparedScalarProject, scope: &crate::SemanticExecutionAddress,
@@ -613,7 +597,6 @@ pub(super) fn move_projected_call_into_binding<'ctx>(
     Ok(InstalledProjectedCall { owner_lane, presence, slot })
 }
 
-#[cfg(test)]
 pub(super) fn relay_projected_call_at_return<'ctx>(
     context: &'ctx Context, state: &mut EmitState<'ctx, '_>,
     incoming: &mut BTreeMap<usize, BoundOwnerResultSlot<'ctx>>,
@@ -635,7 +618,6 @@ pub(super) fn relay_projected_call_at_return<'ctx>(
 /// consumer of a checked reference. Encode its retirement as callable LLVM
 /// code without storing heap metadata, recomputing the base from the result,
 /// or evaluating the allocator binding a second time.
-#[cfg(test)]
 pub(super) fn projected_backing_retirement<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,
@@ -676,7 +658,6 @@ pub(super) fn projected_backing_retirement<'ctx, 'module>(
 /// Installed descriptor in the genuine field slot. Never capture a
 /// construction temporary, a name lookup made after reassignment,
 /// or an address reconstructed from the returned element.
-#[cfg(test)]
 pub(super) struct InstalledFieldElement<'ctx, 'p> {
     container: PointerValue<'ctx>,
     descriptor: PointerValue<'ctx>,
@@ -685,7 +666,6 @@ pub(super) struct InstalledFieldElement<'ctx, 'p> {
     authorization: crate::scalar::ProjectedFieldElementSite<'p>,
 }
 
-#[cfg(test)]
 impl<'ctx, 'p> InstalledFieldElement<'ctx, 'p> {
     pub(super) fn capture(
         context: &'ctx Context, state: &EmitState<'ctx, '_>, nodes: &CallableBodyCallNodes<'_>,
@@ -733,7 +713,6 @@ impl<'ctx, 'p> InstalledFieldElement<'ctx, 'p> {
 /// Reuse the ordinary array element teardown; the transported backing
 /// already supplies the original data, exact extent when needed, and
 /// the selected individual allocator receipt.
-#[cfg(test)]
 fn projected_field_array_retirement<'ctx, 'module>(
     context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, backing: &ProjectedBackingSlot<'ctx>,
     element: &ScalarType,
@@ -775,7 +754,6 @@ fn projected_field_array_retirement<'ctx, 'module>(
     result
 }
 
-#[cfg(test)]
 pub(super) fn publish_projected_field_array<'ctx, 'module>(
     context: &'ctx Context, state: &mut EmitState<'ctx, 'module>,
     installed: InstalledFieldElement<'ctx, '_>, edge: crate::SemanticFlowEdge, output: usize,
@@ -801,7 +779,6 @@ pub(super) fn publish_projected_field_array<'ctx, 'module>(
     Ok(())
 }
 
-#[cfg(test)]
 pub(super) struct BoundProjectedMaterialization<'ctx> {
     output: usize,
     allocated: ownership::MaterializedNamedBinding<'ctx>,
@@ -810,7 +787,6 @@ pub(super) struct BoundProjectedMaterialization<'ctx> {
     presence: crate::scalar::OwnerResultPresence,
 }
 
-#[cfg(test)]
 impl<'ctx> BoundProjectedMaterialization<'ctx> {
     pub(super) fn capture(
         nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding,
@@ -837,7 +813,6 @@ impl<'ctx> BoundProjectedMaterialization<'ctx> {
 /// Experimental route for one already-selected authored body. The same
 /// lane row declares and binds the result parameters. None of these rows
 /// come from source text, names or the legacy return scanner.
-#[cfg(test)]
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(super) enum ProjectedCallerDefinition {
     Callable(usize, usize),
@@ -847,14 +822,12 @@ pub(super) enum ProjectedCallerDefinition {
     Startup(usize),
 }
 
-#[cfg(test)]
 pub(super) enum ProjectedCallUse<'p> {
     Discard(crate::scalar::ProjectedDiscardEdge<'p>),
     Retain(crate::scalar::ProjectedRetainedReceivers<'p>),
     Relay(crate::scalar::ProjectedRelaySite<'p>),
 }
 
-#[cfg(test)]
 impl ProjectedCallUse<'_> {
     fn owner_lane(&self) -> usize {
         match self { Self::Discard(row) => row.owner_lane(), Self::Retain(row) => row.owner_lane(),
@@ -896,7 +869,6 @@ impl ProjectedCallUse<'_> {
     }
 }
 
-#[cfg(test)]
 pub(super) struct ProjectedProducerDefinition<'p> {
     pub(super) prepared: &'p crate::PreparedScalarProject,
     pub(super) definition: (usize, usize),
@@ -908,7 +880,6 @@ pub(super) struct ProjectedProducerDefinition<'p> {
     pub(super) ordinary_callers: Vec<(ProjectedCallerDefinition, ProjectedCallUse<'p>)>,
 }
 
-#[cfg(test)]
 impl<'p> ProjectedProducerDefinition<'p> {
     pub(super) fn from_prepared_row(
         prepared: &'p crate::PreparedScalarProject, row: crate::scalar::PreparedTransportProducer<'p>,
@@ -1080,7 +1051,6 @@ impl<'p> ProjectedProducerDefinition<'p> {
     }
 }
 
-#[cfg(test)]
 pub(super) fn bind_projected_lexical_body<'ctx, 'p>(
     prepared: &'p crate::PreparedScalarProject,
     parent: &crate::SemanticExecutionAddress,
@@ -1112,7 +1082,6 @@ pub(super) fn bind_projected_lexical_body<'ctx, 'p>(
     bind_projected_producer_body(prepared, scope, instance, sites, &[], nodes, occurrence.body())
 }
 
-#[cfg(test)]
 fn bind_projected_producer_body<'ctx, 'p>(
     prepared: &'p crate::PreparedScalarProject, scope: &'p crate::SemanticExecutionAddress,
     instance: Option<&'p crate::SemanticInstanceId>, sites: &[crate::scalar::ProjectedOwnerSite<'p>],
@@ -1139,21 +1108,18 @@ fn bind_projected_producer_body<'ctx, 'p>(
 
 /// Exact prepared origins in one emitted partition. Independent
 /// producers are not given one common ABI or ordered by emitted name.
-#[cfg(test)]
 #[derive(Default)]
 struct ReservedTransport<'p> {
     plain: Option<&'p ProjectedProducerDefinition<'p>>,
     generic: BTreeMap<&'p crate::SemanticInstanceId, &'p ProjectedProducerDefinition<'p>>,
 }
 
-#[cfg(test)]
 #[derive(Default)]
 struct ReservedCallers<'p> {
     plain: Vec<ProjectedCallerCase<'p>>,
     generic: BTreeMap<&'p crate::SemanticInstanceId, Vec<ProjectedCallerCase<'p>>>,
 }
 
-#[cfg(test)]
 pub(super) struct ProjectedPartition<'p> {
     named: HashMap<(usize, usize), &'p ProjectedProducerDefinition<'p>>,
     reserved: HashMap<(usize, usize, Option<usize>), ReservedTransport<'p>>,
@@ -1168,7 +1134,6 @@ pub(super) struct ProjectedPartition<'p> {
     pub(super) startup: HashMap<wosy_syntax::SourceIdentity, Vec<ProjectedCallerCase<'p>>>,
 }
 
-#[cfg(test)]
 impl<'p> ProjectedPartition<'p> {
     pub(super) fn new(
         project: &ScalarProject, definitions: &[&'p ProjectedProducerDefinition<'p>],
@@ -1397,10 +1362,8 @@ impl<'p> ProjectedPartition<'p> {
     }
 }
 
-#[cfg(test)]
 enum ProjectedCallEndpoint { Named(String), Descriptor }
 
-#[cfg(test)]
 pub(super) struct ProjectedCaller<'ctx, 'p> {
     pub(super) executed: crate::SemanticFlowPoint,
     endpoint: ProjectedCallEndpoint,
@@ -1418,7 +1381,6 @@ pub(super) struct ProjectedCaller<'ctx, 'p> {
     parked: Option<InstalledProjectedCall<'ctx>>,
 }
 
-#[cfg(test)]
 #[derive(Clone)]
 pub(super) struct ProjectedCallerCase<'p> {
     definition: &'p ProjectedProducerDefinition<'p>,
@@ -1426,7 +1388,6 @@ pub(super) struct ProjectedCallerCase<'p> {
     specialized_symbol: Option<std::sync::Arc<str>>,
 }
 
-#[cfg(test)]
 impl<'p> ProjectedCallerCase<'p> {
     pub(super) fn relay_lanes(&self) -> Option<Vec<(usize, crate::scalar::OwnerResultSlot)>> {
         let ProjectedCallUse::Relay(relay) = self.use_site else { return None; };
@@ -1455,7 +1416,6 @@ impl<'p> ProjectedCallerCase<'p> {
 /// Private receipts can forward together without evaluating authored
 /// callbacks between groups. Combine only groups of the same execution
 /// and exact return edge; any conflicting destination is still open.
-#[cfg(test)]
 pub(super) fn compose_relay_layout(
     cases: &[ProjectedCallerCase<'_>],
 ) -> Result<Option<Vec<(usize, crate::scalar::OwnerResultSlot)>>, String> {
@@ -1479,7 +1439,6 @@ pub(super) fn compose_relay_layout(
     Ok(boundary.map(|_| outputs.into_iter().collect()))
 }
 
-#[cfg(test)]
 pub(super) struct ProjectedBodyRoutes<'ctx, 'p> {
     calls: HashMap<crate::SemanticFlowPoint, ProjectedCaller<'ctx, 'p>>,
     installs: HashMap<crate::SemanticFlowPoint, crate::SemanticFlowPoint>,
@@ -1488,7 +1447,6 @@ pub(super) struct ProjectedBodyRoutes<'ctx, 'p> {
     relay: Option<crate::SemanticFlowPoint>,
 }
 
-#[cfg(test)]
 impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
     pub(super) fn empty() -> Self {
         Self { calls: HashMap::new(), installs: HashMap::new(), scope_exits: HashMap::new(), authored_releases: HashMap::new(), relay: None }
@@ -1579,7 +1537,6 @@ impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
     }
 }
 
-#[cfg(test)]
 impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
     pub(super) fn bind_descriptor_call(
         prepared: &'p crate::PreparedScalarProject, producer: &'p crate::SemanticExecutionAddress,
@@ -1811,7 +1768,6 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
 
 /// Producer bindings are sparse: there is one entry per transported
 /// original backing, not per checked reference or projection.
-#[cfg(test)]
 pub(super) struct ProjectedProducer<'ctx, 'module> {
     prepared: &'module crate::PreparedScalarProject,
     scope: &'module crate::SemanticExecutionAddress,
@@ -1826,7 +1782,6 @@ pub(super) struct ProjectedProducer<'ctx, 'module> {
     detached_field_containers: HashMap<PointerValue<'ctx>, Vec<Vec<crate::scalar::ScalarStructFieldId>>>,
 }
 
-#[cfg(test)]
 impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
     pub(super) fn new(
         prepared: &'module crate::PreparedScalarProject, scope: &'module crate::SemanticExecutionAddress,
@@ -1927,7 +1882,6 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
     }
 }
 
-#[cfg(test)]
 pub(super) fn capture_installed_field_binding<'ctx, 'module>(
     context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, binding: &crate::ScalarBinding,
 ) -> Result<(), String> {
@@ -1950,7 +1904,6 @@ pub(super) fn capture_installed_field_binding<'ctx, 'module>(
     Ok(())
 }
 
-#[cfg(test)]
 pub(super) fn publish_installed_field_at_exit<'ctx, 'module>(
     context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, block: &ScalarBlock,
 ) -> Result<(), String> {
@@ -1977,7 +1930,6 @@ pub(super) fn publish_installed_field_at_exit<'ctx, 'module>(
 /// Lower one selected, already-live handoff edge. The materializer owns
 /// both the physical base and its saved callback. Publication writes the
 /// two transport pieces before clearing the original local retirement bit.
-#[cfg(test)]
 pub(super) fn publish_projected_owner<'ctx, 'module>(
     context: &'ctx Context,
     state: &mut EmitState<'ctx, 'module>,

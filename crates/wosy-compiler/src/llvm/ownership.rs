@@ -865,10 +865,7 @@ pub(super) fn release_scope_inline_array_owners<'ctx, 'module>(
         // Returning the data of a separately backed field does not
         // publish its descriptor holder. Only the exact proven holder
         // can override the legacy lexical name escape heuristic.
-        #[cfg(test)]
         let field_detached = state.projected_producer.as_mut().and_then(|producer| producer.take_detached_container(pointer));
-        #[cfg(not(test))]
-        let field_detached: Option<Vec<Vec<crate::scalar::ScalarStructFieldId>>> = None;
         let owned_by_capture_cell = state.capture_lifetimes.as_ref()
             .is_some_and(|lifetime| lifetime.names_managed_slot(pointer));
         if memory::uses_address_value(&ty, state.layouts) && (field_detached.is_some() || !escaped.contains(&name))

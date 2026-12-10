@@ -4306,46 +4306,28 @@ pub(crate) enum OwnerResultSlot {
     SharedAlias { owner_output: usize },
 }
 
-#[cfg(test)]
 mod ownership_analysis;
-#[cfg(test)]
 mod ownership_closures;
-#[cfg(test)]
 mod ownership_call_effects;
-#[cfg(test)]
 mod ownership_conflicts;
-#[cfg(test)]
 mod ownership_descriptor_summary;
-#[cfg(test)]
 mod ownership_index;
 pub(crate) mod specialization_graph;
-#[cfg(test)]
 mod ownership_contexts;
-#[cfg(test)]
 mod ownership_effects;
-#[cfg(test)]
 mod ownership_environment;
-#[cfg(test)]
 mod ownership_emission;
+pub(crate) use ownership_emission::{PreparedProjectedTransport, PreparedTransportProducer, PreparedTransportCaller, PreparedTransportUse, OwnerResultPresence, ProjectedDiscardEdge, ProjectedFieldElementSite, ProjectedOwnerSite, ProjectedRelaySite, ProjectedRetainedReceivers};
 #[cfg(test)]
-pub(crate) use ownership_emission::{PreparedProjectedTransport, PreparedTransportProducer, PreparedTransportCaller, PreparedTransportUse, OwnerResultPresence, ProjectedBodyFixture, ProjectedDiscardEdge, ProjectedDiscardFixture, ProjectedFieldElementSite, ProjectedOwnerSite, ProjectedRelayFixture, ProjectedRelaySite, ProjectedRetainedFixture, ProjectedRetainedReceivers, ProjectedSharedProducerFixture, ProjectedRepeatedCallFixture, ProjectedIndependentProducersFixture};
-#[cfg(test)]
+pub(crate) use ownership_emission::{ProjectedBodyFixture, ProjectedDiscardFixture, ProjectedRelayFixture, ProjectedRetainedFixture, ProjectedSharedProducerFixture, ProjectedRepeatedCallFixture, ProjectedIndependentProducersFixture};
 mod ownership_flow;
-#[cfg(test)]
 mod ownership_origins;
-#[cfg(test)]
 mod ownership_prepare;
-#[cfg(test)]
 mod ownership_resources;
-#[cfg(test)]
 mod ownership_region_effects;
-#[cfg(test)]
 mod ownership_specialization;
-#[cfg(test)]
 mod ownership_subplaces;
-#[cfg(test)]
 mod ownership_transport;
-#[cfg(test)]
 mod ownership_summaries;
 mod reference;
 pub(crate) use reference::PreparedCaptureCell;
