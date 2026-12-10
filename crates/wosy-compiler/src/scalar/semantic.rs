@@ -737,6 +737,29 @@ impl SemanticAssignment {
     }
 }
 
+/// Prepared expression assignment, publishing the previous value lanes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticExpressionAssignment {
+    pub compound: Option<BinaryOperator>,
+    pub outputs: Vec<(usize, usize)>,
+    pub destinations: Vec<usize>,
+}
+
+impl SemanticExpressionAssignment {
+    pub(super) fn from_prepared(
+        compound: Option<BinaryOperator>,
+        evaluations: Vec<control::AssignmentEvaluation>,
+        destinations: Vec<reference::OccurrenceOrdinal>,
+    ) -> Self {
+        Self {
+            compound,
+            outputs: evaluations.into_iter().flat_map(|producer|
+                (0..producer.output_count).map(move |lane| (producer.expression.0, lane))).collect(),
+            destinations: destinations.into_iter().map(|destination| destination.0).collect(),
+        }
+    }
+}
+
 /// Structural initialization steps. These describe evaluation rather than
 /// deciding ownership, aliasing or whether a particular branch is reachable.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

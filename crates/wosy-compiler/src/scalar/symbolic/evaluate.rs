@@ -564,6 +564,13 @@ pub trait RegionInputs {
     /// separately declared function proofs. The observer must account for
     /// every relevant declaration before sibling activations can be elided.
     fn permits_exact_cycle_summary(&self, _: &[SemanticTemplateId]) -> bool { false }
+
+    /// Mechanical nonreturn does not assert any proof conclusion and has no
+    /// continuation to refine. An observer can allow it while still forbidding
+    /// returning summaries for the same group.
+    fn permits_proven_nonreturn(&self, group: &[SemanticTemplateId]) -> bool {
+        self.permits_exact_cycle_summary(group)
+    }
     /// Must exclude proof declarations on both the selected original binding
     /// and the actual body. The mechanically proved family cannot silently
     /// bypass proof-visible activations.
@@ -666,6 +673,15 @@ struct Generation {
     count: u64,
 }
 
+/// Only one staging point is live per frame: an assignment's nested
+/// expressions all finish before its own previous-value stage.
+#[derive(Clone)]
+struct FrozenAssignment {
+    occurrence: usize,
+    installs: Vec<(SymbolicPlace, Value)>,
+    previous: Vec<Value>,
+}
+
 #[derive(Clone)]
 struct Frame {
     graph: Arc<ExecutionGraph>,
@@ -676,6 +692,7 @@ struct Frame {
     demand_authority: Arc<()>,
     demand_count: usize,
     values: HashMap<Node, Vec<Value>>,
+    expression_install: Option<FrozenAssignment>,
     match_views: HashMap<usize, SymbolicEnum>,
     generations: HashMap<usize, Generation>,
     selected: HashMap<usize, Selected>,
@@ -688,7 +705,7 @@ struct Frame {
 impl Frame {
     fn new(graph: Arc<ExecutionGraph>, arguments: Arc<[RegionInput]>, returns_to: Option<Resume>, demand_authority: Arc<()>) -> Self {
         let demand_count = arguments.iter().filter(|input| matches!(input, RegionInput::Demand(_))).count();
-        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default() }
+        Self { graph, instance: None, captures: Arc::from([]), has_capture_demands: false, arguments, demand_authority, demand_count, values: HashMap::new(), expression_install: None, match_views: HashMap::new(), generations: HashMap::new(), selected: HashMap::new(), locals: Arc::new(HashMap::new()), contracts: HashMap::new(), returns_to, frozen_indices: Default::default() }
     }
 
     fn attach_captures(&mut self, captures: Arc<[CapturedCell]>) {
@@ -1346,6 +1363,59 @@ impl PreparedExecution<'_> {
                 }
                 let graph = Arc::clone(&frame.graph);
                 let root = graph.root();
+                if let Point::PreviousValues(SemanticAssignmentSite::Expression { occurrence }) = point {
+                    let assignment = self.expression_assignment(root, occurrence);
+                    let prepared = (match assignment { SemanticLookup::Found(assignment) => Some(assignment), _ => None })
+                        .and_then(|assignment| {
+                        if assignment.compound.is_some() || assignment.outputs.len() != assignment.destinations.len() {
+                            return None;
+                        }
+                        assignment.outputs.iter().zip(&assignment.destinations).map(|(&(producer, lane), &destination)| {
+                            let value = frame.values.get(&Node::Expression(producer))?.get(lane)?.clone();
+                            let Value::Place(place) = one(&frame.values, Node::Place(destination))? else { return None; };
+                            Some((place.clone(), value))
+                        }).collect::<Option<Vec<_>>>()
+                    });
+                    let (Some(installs), [edge]) = (prepared, graph.successors(point)) else {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    };
+                    if edge.guard != Guard::Next || edge.to != Point::Execute(Node::Expression(occurrence)) {
+                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace, point, path: state.path });
+                        break 'step;
+                    }
+                    let mut rows = vec![(state.path.clone(), state.initial_arrays.clone(), Vec::<Value>::new())];
+                    for (place, _) in &installs {
+                        let mut next = Vec::new();
+                        for (path, arrays, previous) in rows {
+                            match self.read_place_from_prepare(place, &path, &state.memory, &arrays, ids) {
+                                Some(read) => {
+                                    for path in read.outside {
+                                        result.pending.push(PendingExecution { root: root.clone(), trace: state.trace.clone(), point, path });
+                                    }
+                                    for (path, value, arrays) in read.values {
+                                        let mut old = previous.clone();
+                                        old.push(value);
+                                        next.push((path, arrays, old));
+                                    }
+                                }
+                                None => result.pending.push(PendingExecution {
+                                    root: root.clone(), trace: state.trace.clone(), point, path,
+                                }),
+                            }
+                        }
+                        rows = next;
+                    }
+                    for (path, arrays, previous) in rows {
+                        let mut next = state.clone();
+                        next.path = path;
+                        next.initial_arrays = arrays;
+                        next.frames.last_mut().expect("assignment frame").expression_install =
+                            Some(FrozenAssignment { occurrence, installs: installs.clone(), previous });
+                        work.schedule((edge.to, next), current_activation.as_ref());
+                    }
+                    break 'step;
+                }
                 if let Point::Leave(node @ Node::Expression(occurrence)) = point {
                     if resolver.wants_operand_observation(root, occurrence) {
                         if let (Some(outputs), SemanticLookup::Found(rows)) =
@@ -1957,6 +2027,10 @@ impl PreparedExecution<'_> {
                             let same_arguments = args.len() == prior.arguments.len()
                                 && args.iter().zip(prior.arguments.iter()).all(|(entered, prior)|
                                     prior.ready().is_some_and(|earlier| state.path.same_observed_value(entered, earlier)));
+                            let unchanged_entry = same_arguments && !in_analysis_argument && previous.as_ref().and_then(|previous| {
+                                result.root_call.iter().chain(&result.calls)
+                                    .find(|call| call.activation.id() == previous)
+                            }).is_some_and(|earlier| state.memory.preserves_entry_cells(earlier.activation.entry_memory()));
                             let cycle = DeferredCycle {
                                 caller: root.clone(), occurrence: ordinal,
                                 caller_activation: current_activation.clone().or_else(||
@@ -1967,14 +2041,14 @@ impl PreparedExecution<'_> {
                                 observations: PlaceObservations::capture(&state), trace: state.trace.clone(),
                             };
                             if let Some(callee) = selected_target.nominal().filter(|callee|
-                                same_arguments && !in_analysis_argument
+                                unchanged_entry
                                     && matches!(purpose, EvalPurpose::Check | EvalPurpose::RuntimeObservation)
                                     && matches!(&cycle.selector, SemanticInvocationTarget::Instance(original) if original == *callee))
                             {
                                 let proven = repeated_cycle_groups.entry(callee.template.clone()).or_insert_with(||
                                     self.readonly_template_group(&callee.template));
                                 if proven.as_ref().is_some_and(|group| purpose == EvalPurpose::RuntimeObservation
-                                    || resolver.permits_exact_cycle_summary(group))
+                                    || resolver.permits_proven_nonreturn(group))
                                 {
                                     // Exact deterministic reentry is a non-return,
                                     // never evidence of a hypothetical result.
@@ -2439,7 +2513,9 @@ impl PreparedExecution<'_> {
                     }
                     Point::Execute(Node::Expression(ordinal)) => {
                         let SemanticLookup::Found(operation) = self.operation(&root, ordinal) else { return None; };
-                        if matches!(operation.operation, Op::Assign(_) | Op::ConstructCallable | Op::GenerateArray) {
+                        if matches!(operation.operation, Op::Assign(_) | Op::ConstructCallable | Op::GenerateArray)
+                            || (!observation && matches!(operation.operation, Op::RawAddress | Op::CheckedAddress(_)))
+                        {
                             return None;
                         }
                     }
@@ -2832,6 +2908,16 @@ impl PreparedExecution<'_> {
                 true
             },
             Point::Execute(node @ (Node::Expression(ordinal) | Node::Place(ordinal))) => {
+                if matches!(node, Node::Expression(_)) {
+                    if let Some(frozen) = state.expression_install.take() {
+                        if frozen.occurrence != ordinal { return false; }
+                        for (place, value) in frozen.installs {
+                            if !update_place(place, value, state, modules, memory, path, ids) { return false; }
+                        }
+                        state.values.insert(node, frozen.previous);
+                        return true;
+                    }
+                }
                 let SemanticLookup::Found(op) = self.operation(root, ordinal) else { return false; };
                 if op.operation == Op::NamedPlace {
                     let Some(place) = self.select_named_place(root, ordinal, state, memory, modules, ids)

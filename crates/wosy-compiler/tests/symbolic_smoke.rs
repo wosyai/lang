@@ -343,6 +343,29 @@ fn a_checked_pointer_write_updates_the_original_cell_across_actual_calls() {
 }
 
 #[test]
+fn nested_assignment_expressions_return_saved_values_not_the_replacements() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8 cell = 1;
+        u8 old = (cell = (cell = 2));
+        core.require(old == 2 && cell == 1,
+            {.stdout = ""; .stderr = "nested previous lane lost"; .code = 1; .files = [];});
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("typed target"); };
+    let SemanticLookup::Found(main) = &roots.main else { panic!("typed initialization"); };
+    let observed = main.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>();
+    assert!(observed.is_empty(), "pending {observed:?}");
+    assert_eq!(engine.finish_closed_contracts(&roots).unwrap(), Some(ClosedContracts::NoViolation));
+}
+
+#[test]
 fn an_opaque_raw_pointer_proves_null_tests_but_does_not_create_an_address() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
@@ -364,4 +387,36 @@ fn an_opaque_raw_pointer_proves_null_tests_but_does_not_create_an_address() {
     assert_eq!(run.returns.len(), 2);
     assert!(run.returns.iter().any(|row| row.path.fact(row.outputs[0].as_bool().unwrap()) == ConditionFact::AlwaysTrue));
     assert!(run.returns.iter().any(|row| row.path.fact(row.outputs[0].as_bool().unwrap()) == ConditionFact::AlwaysFalse));
+}
+
+#[test]
+fn a_certified_repeat_keeps_nonreturn_separate_from_possible_return() {
+    struct NoReturningSummary;
+    impl RegionInputs for NoReturningSummary {
+        fn demand(&mut self, _: &mut PreparedExecution<'_>, _: RegionDemand<'_>, _: &mut EvaluationIds)
+            -> Option<Vec<RegionInputOutcome>> { None }
+        fn permits_proven_nonreturn(&self, _: &[wosy_compiler::SemanticTemplateId]) -> bool { true }
+    }
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "main.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        u8(bool) sometimes = fn(looping) {
+            if (looping) { sometimes(looping) } else { 7 }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let id = SemanticBodyId { module: (&source).into(), name: "sometimes".into() };
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&id).result else { panic!("typed body"); };
+    let template = body.template_id().expect("template");
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(result) = engine.partition_symbolic_callable_with_inputs(template, &mut NoReturningSummary)
+        else { panic!("typed input domain"); };
+    assert!(result.pending.is_empty() && result.deferred_cycles.is_empty());
+    assert!(matches!(&result.returns[..], [row]
+        if matches!(&row.outputs[..], [Value::Integer(value)] if *value == Term::constant(7))));
+    let [(_, trace)] = result.terminal_paths.as_slice() else { panic!("one nonreturn path"); };
+    assert!(trace.steps().iter().any(|step| matches!(step, TraceStep::ProvenNonReturn { .. })));
 }

@@ -31,6 +31,7 @@ pub enum SemanticQuery {
     LocalClosureBinding { root: SemanticExecutionAddress, block: usize, item: usize },
     /// Actual prepared projections, not a new traversal of the assignment.
     AssignmentGroup { root: SemanticExecutionAddress, block: usize, item: usize },
+    ExpressionAssignment { root: SemanticExecutionAddress, ordinal: usize },
     BindingInstall { root: SemanticExecutionAddress, block: usize, item: usize },
     PublishedOutputs { root: SemanticExecutionAddress, block: usize },
     InitializationDispatch { module: SemanticModuleId, item: usize },
@@ -97,6 +98,7 @@ pub enum SemanticFact {
     Capture(SemanticCaptureFact),
     LocalClosureBinding { slot: SemanticLocalSlot, signature: SemanticType },
     AssignmentGroup(SemanticAssignment),
+    ExpressionAssignment(SemanticExpressionAssignment),
     BindingInstall(SemanticBindingInstall),
     PublishedOutputs(Vec<SemanticPublishedOutput>),
     OccurrenceLocation(wosy_syntax::SourceSpan),
@@ -777,6 +779,9 @@ fn compare_query(
             .bind(|scope| scope.local_closure_binding(*block, *item)),
         SemanticQuery::AssignmentGroup { root, block, item } => execution(prepared, root)
             .bind(|scope| scope.assignment_group(*block, *item).map(SemanticFact::AssignmentGroup)),
+        SemanticQuery::ExpressionAssignment { root, ordinal } => execution(prepared, root)
+            .bind(|scope| scope.structure().0.expression_assignments.get(&reference::OccurrenceOrdinal(*ordinal))
+                .cloned().map_or(SemanticLookup::Absent, |row| SemanticLookup::Found(SemanticFact::ExpressionAssignment(row)))),
         SemanticQuery::BindingInstall { root, block, item } => execution(prepared, root)
             .bind(|scope| scope.binding_install(*block, *item).map(SemanticFact::BindingInstall)),
         SemanticQuery::PublishedOutputs { root, block } => execution(prepared, root)

@@ -161,6 +161,14 @@ impl<'p> PreparedExecution<'p> {
         })
     }
 
+    pub(super) fn expression_assignment(&mut self, root: &SemanticExecutionAddress, ordinal: usize)
+        -> SemanticLookup<crate::SemanticExpressionAssignment>
+    {
+        only(self.reads.read(SemanticQuery::ExpressionAssignment { root: root.clone(), ordinal }), |fact| match fact {
+            SemanticFact::ExpressionAssignment(assignment) => Some(assignment), _ => None,
+        })
+    }
+
     pub fn assignment_group(&mut self, root: &SemanticExecutionAddress, block: usize, item: usize)
         -> SemanticLookup<SemanticAssignment>
     {
