@@ -1,7 +1,7 @@
 //! The real client source boundary: unchanged accepted files have no delta,
 //! and only an acknowledged root can be used as the base.
 use crate::cst_store::CstStore;
-use std::{collections::{BTreeMap, BTreeSet}, io};
+use std::{collections::BTreeMap, io};
 use wosy_project::incremental_state::FileRoots;
 use wosy_protocol::{source::FileStructure, CstDelta, Identity};
 use wosy_syntax::{CanonicalCstRoot, SyntaxKind};
@@ -9,7 +9,7 @@ use wosy_syntax::{CanonicalCstRoot, SyntaxKind};
 pub struct SourcePlan {
     pub base: Option<Identity>,
     table: BTreeMap<(Identity, String), FileRoots>,
-    observed: BTreeSet<(Identity, String)>,
+    selected: BTreeMap<(Identity, String), FileRoots>,
     statement_limit: i64,
     pub deltas: Vec<CstDelta>,
     pub edited_files: Vec<FileRoots>,
@@ -25,16 +25,17 @@ impl SourcePlan {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "file catalog without an acknowledged root"));
         }
         let table = accepted.into_iter().map(|file| ((Identity(file.package), file.path.clone()), file)).collect();
-        Ok(Self { base, table, observed: BTreeSet::new(), statement_limit, deltas: Vec::new(), edited_files: Vec::new(), removed: Vec::new() })
+        Ok(Self { base, table, selected: BTreeMap::new(), statement_limit, deltas: Vec::new(), edited_files: Vec::new(), removed: Vec::new() })
     }
 
     /// The caller only parses files whose source bytes changed or were never
     /// observed. Pass the accepted lowered CST from the canonical parser.
     pub fn changed_file(
-        &mut self, store: &CstStore, package: Identity, cst: &CanonicalCstRoot,
+        &mut self, store: &CstStore, package: Identity, raw: Identity,
+        syntax: Identity, cst: &CanonicalCstRoot,
     ) -> io::Result<()> {
         let path = cst.source.path.clone();
-        if !self.observed.insert((package, path.clone())) {
+        if self.selected.contains_key(&(package, path.clone())) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "file observed twice in one revision"));
         }
         let statements = i64::try_from(cst.root.descendants().filter(|node|
@@ -43,35 +44,43 @@ impl SourcePlan {
         self.check_limit(&path, statements)?;
         let current = FileStructure::from_lowered(&cst.snapshot().root)?;
         let previous = self.table.remove(&(package, path.clone()));
-        if previous.as_ref().is_some_and(|old|
-            Identity(old.executable) == current.executable && Identity(old.annotations) == current.annotations)
-        {
-            return Ok(());
+        let file = FileRoots {
+            package: package.0, path: path.clone(), executable: current.executable.0,
+            annotations: current.annotations.0, statements, raw_content: raw.0, syntax_context: syntax.0,
+        };
+        let same_structure = previous.as_ref().is_some_and(|old|
+            old.executable == file.executable && old.annotations == file.annotations);
+        if !same_structure {
+            let previous = previous.as_ref().map(|file| FileStructure::from_cached_roots(
+                Identity(file.executable), Identity(file.annotations), |id| store.get(id))).transpose()?;
+            let delta = current.delta(package, path.clone(), previous.as_ref())?;
+            store.remember_delta(&delta)?;
+            self.deltas.push(delta);
         }
-        let previous = previous.map(|file| FileStructure::from_cached_roots(
-            Identity(file.executable), Identity(file.annotations), |id| store.get(id))).transpose()?;
-        let delta = current.delta(package, path.clone(), previous.as_ref())?;
-        store.remember_delta(&delta)?;
-        self.edited_files.push(FileRoots {
-            package: package.0,
-            path,
-            executable: current.executable.0,
-            annotations: current.annotations.0,
-            statements,
-        });
-        self.deltas.push(delta);
+        if previous.as_ref() != Some(&file) { self.edited_files.push(file.clone()); }
+        self.selected.insert((package, path), file);
         Ok(())
     }
 
-    /// An unchanged file is retained without opening its CST or reparsing.
-    pub fn unchanged_file(&mut self, package: Identity, path: &str) -> io::Result<()> {
-        if !self.observed.insert((package, path.to_owned())) {
+    /// Do not parse or read prior CST elements when both the source bytes
+    /// and the parser/lowering policy match an acknowledged file.
+    pub fn accept_if_unchanged(
+        &mut self, package: Identity, path: &str, raw: Identity, syntax: Identity,
+    ) -> io::Result<bool> {
+        let key = (package, path.to_owned());
+        if self.selected.contains_key(&key) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "file observed twice in one revision"));
         }
-        let row = self.table.remove(&(package, path.to_owned())).ok_or_else(||
-            io::Error::new(io::ErrorKind::InvalidData, "unchanged file absent from the acknowledged root"))?;
-        self.check_limit(path, row.statements)
+        if !self.table.get(&key).is_some_and(|row| row.raw_content == raw.0 && row.syntax_context == syntax.0) {
+            return Ok(false);
+        }
+        let row = self.table.remove(&key).ok_or_else(|| io::Error::other("selected file lacked a base"))?;
+        self.check_limit(path, row.statements)?;
+        self.selected.insert(key, row);
+        Ok(true)
     }
+
+    pub fn selected_files(&self) -> impl Iterator<Item = &FileRoots> { self.selected.values() }
 
     fn check_limit(&self, path: &str, statements: i64) -> io::Result<()> {
         if statements > self.statement_limit {

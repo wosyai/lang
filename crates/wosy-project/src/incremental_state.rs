@@ -28,13 +28,15 @@ CREATE TABLE IF NOT EXISTS incremental_branch_root_v1 (
     branch TEXT PRIMARY KEY,
     root BLOB NOT NULL
 );
-CREATE TABLE IF NOT EXISTS incremental_file_base_v2 (
+CREATE TABLE IF NOT EXISTS incremental_file_base_v3 (
     workspace TEXT NOT NULL,
     package BLOB NOT NULL,
     path TEXT NOT NULL,
     executable BLOB NOT NULL,
     annotations BLOB NOT NULL,
     statements INTEGER NOT NULL CHECK(statements >= 0),
+    raw_content BLOB NOT NULL,
+    syntax_context BLOB NOT NULL,
     PRIMARY KEY (workspace, package, path)
 );
 CREATE TABLE IF NOT EXISTS incremental_explicit_pin_v1 (
@@ -108,6 +110,8 @@ pub struct FileRoots {
     pub executable: Identity,
     pub annotations: Identity,
     pub statements: i64,
+    pub raw_content: Identity,
+    pub syntax_context: Identity,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -197,20 +201,21 @@ impl ClientState {
         )?;
         if count != 1 { return Ok(false); }
         if revision.delta_base.is_none() {
-            tx.execute("DELETE FROM incremental_file_base_v2 WHERE workspace=?1", params![worktree])?;
+            tx.execute("DELETE FROM incremental_file_base_v3 WHERE workspace=?1", params![worktree])?;
         }
         for (package, path) in removed {
             tx.execute(
-                "DELETE FROM incremental_file_base_v2 WHERE workspace=?1 AND package=?2 AND path=?3",
+                "DELETE FROM incremental_file_base_v3 WHERE workspace=?1 AND package=?2 AND path=?3",
                 params![worktree, package, path],
             )?;
         }
         for file in edited_files {
             tx.execute(
-                "INSERT INTO incremental_file_base_v2 (workspace,package,path,executable,annotations,statements)
-                 VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(workspace,package,path) DO UPDATE SET
-                 executable=excluded.executable,annotations=excluded.annotations,statements=excluded.statements",
-                params![worktree, &file.package, &file.path, &file.executable, &file.annotations, file.statements],
+                "INSERT INTO incremental_file_base_v3 (workspace,package,path,executable,annotations,statements,raw_content,syntax_context)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(workspace,package,path) DO UPDATE SET
+                 executable=excluded.executable,annotations=excluded.annotations,statements=excluded.statements,
+                 raw_content=excluded.raw_content,syntax_context=excluded.syntax_context",
+                params![worktree, &file.package, &file.path, &file.executable, &file.annotations, file.statements, &file.raw_content, &file.syntax_context],
             )?;
         }
         tx.commit()?;
@@ -336,13 +341,13 @@ impl ClientState {
 
 fn accepted_files(db: &Connection, worktree: &str, root: Identity) -> Result<Vec<FileRoots>, Error> {
     let mut stmt = db.prepare(
-        "SELECT f.package,f.path,f.executable,f.annotations,f.statements FROM incremental_file_base_v2 f
+        "SELECT f.package,f.path,f.executable,f.annotations,f.statements,f.raw_content,f.syntax_context FROM incremental_file_base_v3 f
          JOIN incremental_worktree_v1 w ON w.name=f.workspace
          WHERE f.workspace=?1 AND w.delta_base=?2 ORDER BY f.package,f.path",
     )?;
     let rows = stmt.query_map(params![worktree, &root], |row| Ok(FileRoots {
         package: row.get(0)?, path: row.get(1)?, executable: row.get(2)?, annotations: row.get(3)?,
-        statements: row.get(4)?,
+        statements: row.get(4)?, raw_content: row.get(5)?, syntax_context: row.get(6)?,
     }))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
