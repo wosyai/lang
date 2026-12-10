@@ -364,6 +364,28 @@ impl PreparedScalarProject {
         selected.next().is_none().then_some(template)
     }
 
+    /// Authenticate an emitter's already selected substitution using the
+    /// same nominal resolver as Prepare call receipts. Equal layouts,
+    /// symbol spelling, and the iteration order of the substitutions
+    /// cannot identify a specialization.
+    #[cfg(test)]
+    pub(crate) fn bind_emission_instance(
+        &self, module: usize, item: usize, arm: Option<usize>,
+        substitutions: &std::collections::BTreeMap<String, ScalarType>,
+    ) -> Option<super::SemanticInstanceId> {
+        let template = self.bind_emission_template(module, item, arm)?;
+        let ScalarItem::Function(declaration) = self.project.modules.get(module)?.items.get(item)? else { return None; };
+        let body = match arm { Some(arm) => declaration.overload_arms.get(arm)?, None => declaration };
+        let binders = &body.generic_parameters;
+        if binders.len() != substitutions.len() || template.generic_arity != binders.len() {
+            return None;
+        }
+        let arguments = binders.iter().map(|binder| {
+            self.semantic_modules().resolved_type(&self.project, substitutions.get(&binder.name)?)
+        }).collect::<Option<Vec<_>>>()?;
+        template.instance(arguments)
+    }
+
     /// Observe the prepared initialization region without binding LLVM
     /// nodes or running startup validation.
     pub fn semantic_initialization(&self, module: &SemanticModuleId) -> SemanticInitializationRead<'_> {

@@ -243,7 +243,7 @@ impl SemanticModuleIndex {
         (actual.source == *source).then_some(actual)
     }
 
-    pub(super) fn resolved_type(&self, project: &ScalarProject, ty: &ScalarType) -> Option<SemanticType> {
+    pub(in crate::scalar) fn resolved_type(&self, project: &ScalarProject, ty: &ScalarType) -> Option<SemanticType> {
         self.resolve_bound_type(project, ty, &[])
     }
 
