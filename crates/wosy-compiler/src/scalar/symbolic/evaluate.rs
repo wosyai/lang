@@ -1242,7 +1242,7 @@ struct Frame {
     raw_object_initializers: BTreeMap<(usize, usize), BackedStorage>,
     allocator_release: BTreeMap<AllocatorSlot, SelectedCallee>,
     qualified_array_backings: BTreeMap<usize, RawArrayInitialization>,
-    qualified_array_commits: std::collections::BTreeSet<usize>,
+    qualified_array_commits: BTreeMap<usize, ArrayInstance>,
     release_on_return: BTreeMap<usize, ReleasedDescriptor>,
     match_views: HashMap<usize, SymbolicEnum>,
     generations: HashMap<usize, Generation>,
@@ -2842,20 +2842,22 @@ impl PreparedExecution<'_> {
                     }
                 }
                 if let Point::Enter(Node::Expression(value)) = point {
-                    let is_qualified = self.is_qualified_array_field_value(root, value);
-                    if is_qualified == Some(true) && matches!(self.operation(root, value),
-                        SemanticLookup::Found(operation) if matches!(operation.operation, Op::GenerateArray | Op::ConstructArray))
-                    {
-                        frame.qualified_array_commits.remove(&value);
-                    } else if is_qualified != Some(false) {
-                        // Without a classified acquisition, the ordinary
-                        // initializer may not run at all. In particular a
-                        // literal's elements are evaluated after allocation.
-                        // An unavailable allocation cannot license a false
-                        // Check diagnostic from an invented initializer path.
-                        result.pending.push(PendingExecution { root: root.clone(),
-                            trace: state.trace, point, path: state.path });
-                        break 'step;
+                    let qualified = self.is_qualified_array_field_value(root, value);
+                    if qualified != Some(false) {
+                        let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+                        let routable = qualified == Some(true) && matches!(self.operation(root, value),
+                            SemanticLookup::Found(operation) if matches!(operation.operation,
+                                Op::GenerateArray | Op::ConstructArray | Op::SelectValue | Op::Match | Op::Block));
+                        let site = if routable { self.qualified_array_field(root, value, arguments) }
+                            else { SemanticLookup::Unavailable };
+                        let SemanticLookup::Found(field) = site else {
+                            // Do not run a context that has no classified
+                            // allocation and could fail before initialization.
+                            result.pending.push(PendingExecution { root: root.clone(),
+                                trace: state.trace, point, path: state.path });
+                            break 'step;
+                        };
+                        if value == field.authored_initializer { frame.qualified_array_commits.remove(&value); }
                     }
                 }
                 let selected_access = self.requires_checked_access_policy || self.prepared.checked_access_policy().is_some();
@@ -2910,13 +2912,19 @@ impl PreparedExecution<'_> {
                 }
                 if let Point::Leave(node @ Node::Expression(occurrence)) = point {
                     if let Some(backing) = frame.qualified_array_backings.remove(&occurrence) {
+                        let arguments = frame.instance.as_ref().map_or(&[][..], ActivationTarget::type_arguments);
+                        let SemanticLookup::Found(field) = self.qualified_array_field(root, occurrence, arguments) else {
+                            result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
+                            break 'step;
+                        };
+                        let generation = backing.view.generation.clone();
                         let installed = one(&frame.values, node).and_then(|value|
                             initialize_raw_array(backing, value, &state.path, &mut state.memory, ids));
                         let Some(installed) = installed else {
                             result.pending.push(PendingExecution { root: root.clone(), point, trace: state.trace, path: state.path });
                             break 'step;
                         };
-                        frame.qualified_array_commits.insert(occurrence);
+                        frame.qualified_array_commits.insert(field.authored_initializer, generation);
                         frame.values.insert(node, vec![installed]);
                     }
                     if resolver.wants_operand_observation(root, occurrence) {
@@ -3263,7 +3271,7 @@ impl PreparedExecution<'_> {
                         if frame.checked_access_after == Some(point) {
                             frame.checked_access_after = None;
                         } else {
-                            match self.prepare_allocator_access(root, operand, point, &state) {
+                            match self.prepare_allocator_access(root, value, point, &state) {
                                 SemanticLookup::Found(call) => {
                                     for path in valid_paths {
                                         let mut next = state.clone();
@@ -6445,9 +6453,8 @@ impl PreparedExecution<'_> {
                     let Role::AggregateFieldAllocator(position) = operand.role else { unreachable!(); };
                     let value = child(Role::AggregateField(position))?;
                     let Node::Expression(field) = value else { return None; };
-                    if !state.qualified_array_commits.contains(&field) || !matches!(one(&state.values, value), Some(Value::ReboundArray(_))) {
-                        return None;
-                    }
+                    let Some(Value::ReboundArray(backing)) = one(&state.values, value) else { return None; };
+                    if state.qualified_array_commits.get(&field) != Some(&backing.generation) { return None; }
                 }
                 let mut fields = BTreeMap::new();
                 let mut projected_bits = false;

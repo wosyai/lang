@@ -186,6 +186,7 @@ pub struct SemanticAuthoredIndexedPlace {
 /// this exact initializer occurrence. No backing/region/lifetime is implied.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SemanticQualifiedArrayField {
+    pub authored_initializer: usize,
     pub literal: usize,
     pub position: usize,
     pub allocator: SemanticNode,
@@ -706,13 +707,16 @@ impl<'a> Execution<'a> {
     ) -> SemanticLookup<SemanticQualifiedArrayField> {
         let (structure, occurrences) = self.structure();
         if occurrences.get(value).is_none() { return SemanticLookup::Unavailable; }
-        let Some(selected) = super::qualified_array_fields(structure).get(&value) else { return SemanticLookup::Absent; };
-        let Some((literal, position, allocator)) = *selected else { return SemanticLookup::Unavailable; };
+        let Some(authored_initializer) = super::qualified_array_context(structure, occurrences).get(&value)
+            else { return SemanticLookup::Absent; };
+        let Some(authored_initializer) = *authored_initializer else { return SemanticLookup::Unavailable; };
+        let Some(Some((literal, position, allocator))) = super::qualified_array_fields(structure).get(&authored_initializer).copied()
+            else { return SemanticLookup::Unavailable; };
         if occurrences.get(literal).is_none_or(|row| row.operation != SemanticOperation::ConstructStruct) {
             return SemanticLookup::Unavailable;
         }
         let Some(projection @ SemanticProjection::Field { bits: None, raw_receiver: false, .. }) =
-            self.literal_field(value) else { return SemanticLookup::Unavailable; };
+            self.literal_field(authored_initializer) else { return SemanticLookup::Unavailable; };
         let SemanticProjection::Field { owner, name, .. } = &projection else { unreachable!() };
         let SemanticLookup::Found(SemanticDefinition::Struct { fields, .. }) = prepared.semantic_definition(owner)
             else { return SemanticLookup::Unavailable; };
@@ -727,7 +731,7 @@ impl<'a> Execution<'a> {
         if !matches!(prepared.semantic_allocator_protocol(&owner), SemanticLookup::Found(_)) {
             return SemanticLookup::Unavailable;
         }
-        SemanticLookup::Found(SemanticQualifiedArrayField { literal, position, allocator: SemanticNode::Expression(allocator),
+        SemanticLookup::Found(SemanticQualifiedArrayField { authored_initializer, literal, position, allocator: SemanticNode::Expression(allocator),
             allocator_type, projection, element: *element })
     }
 
@@ -767,14 +771,12 @@ impl<'a> Execution<'a> {
                 _ => SemanticLookup::Unavailable,
             };
         }
-        if let Some(value) = super::qualified_array_allocators(structure).get(&ordinal) {
-            let Some(value) = *value else { return SemanticLookup::Unavailable; };
-            if !occurrences.get(value).is_some_and(|row| matches!(row.operation, Op::GenerateArray | Op::ConstructArray)) {
-                return SemanticLookup::Unavailable;
-            }
-            return self.qualified_array_field(prepared, value, arguments).bind(|field| match field.allocator_type {
+        if occurrences.get(ordinal).is_some_and(|row| matches!(row.operation, Op::GenerateArray | Op::ConstructArray))
+            && super::qualified_array_context(structure, occurrences).contains_key(&ordinal)
+        {
+            return self.qualified_array_field(prepared, ordinal, arguments).bind(|field| match field.allocator_type {
                 SemanticType::CheckedReference { .. } => SemanticLookup::Found(Access::AllocatorNonNull {
-                    pointer: field.allocator, acquisition: SemanticFlowPoint::MaterializeQualifiedArray { value },
+                    pointer: field.allocator, acquisition: SemanticFlowPoint::MaterializeQualifiedArray { value: ordinal },
                 }),
                 SemanticType::Struct { .. } => SemanticLookup::Absent,
                 _ => SemanticLookup::Unavailable,
@@ -1067,8 +1069,10 @@ fn compare_query(
             }
         }),
         SemanticQuery::QualifiedArrayFieldValues(root) => execution(prepared, root)
-            .map(|body| SemanticFact::QualifiedArrayFieldValues(super::qualified_array_fields(body.structure().0)
-                .keys().copied().collect())),
+            .map(|body| {
+                let (structure, occurrences) = body.structure();
+                SemanticFact::QualifiedArrayFieldValues(super::qualified_array_context(structure, occurrences).keys().copied().collect())
+            }),
         SemanticQuery::QualifiedArrayField { root, value, type_arguments } => execution(prepared, root)
             .bind(|body| body.qualified_array_field(prepared, *value, type_arguments).map(SemanticFact::QualifiedArrayField)),
         SemanticQuery::AuthoredIndexedPlace { root, ordinal } => execution(prepared, root).bind(|body| {

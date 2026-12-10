@@ -750,7 +750,7 @@ fn qualified_generated_record_fields_use_callback_backing_before_the_factory() {
 }
 
 #[test]
-fn no_contract_failure_is_invented_after_an_unclassified_field_acquisition() {
+fn a_contextual_field_does_not_evaluate_the_selected_literal_after_allocation_fails() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "qualified-field-order.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
         struct Allocator { *?u8(u64, u64) alloc; unit() free_all; }
@@ -778,13 +778,11 @@ fn no_contract_failure_is_invented_after_an_unclassified_field_acquisition() {
     assert!(run.contract_failures.is_empty());
     assert!(!run.calls.iter().any(|call| call.activation.target.nominal().is_some_and(|target|
         target.template.function.name == "late")));
-    assert!(run.pending.iter().any(|pending| {
-        let wosy_compiler::SemanticFlowPoint::Enter(SemanticNode::Expression(value)) = pending.point
-            else { return false; };
-        matches!(prepared.semantic_queries().read(SemanticQuery::QualifiedArrayField {
-            root: pending.root.clone(), value, type_arguments: Vec::new(),
-        }), SemanticLookup::Found(SemanticFact::QualifiedArrayField(_)))
-    }));
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.terminal_paths.iter().any(|(_, trace)| trace.steps().iter().any(|step|
+        matches!(step, TraceStep::Branch { edge, .. }
+            if matches!(edge.from, wosy_compiler::SemanticFlowPoint::MaterializeQualifiedArray { .. })
+                && edge.to == wosy_compiler::SemanticFlowPoint::Terminal))));
 }
 
 #[test]

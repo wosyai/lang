@@ -190,7 +190,7 @@ pub(super) fn graph(
                 }
                 push(previous, eval, Guard::Next);
             }
-            SemanticOperation::ConstructArray if qualified_array_fields(structure).contains_key(&ordinal) => {
+            SemanticOperation::ConstructArray if qualified_array_context(structure, occurrences).contains_key(&ordinal) => {
                 let acquire = Point::MaterializeQualifiedArray { value: ordinal };
                 push(begin, acquire, Guard::Next);
                 push(acquire, Point::Terminal, Guard::Materialized { success: false });
@@ -218,7 +218,7 @@ pub(super) fn graph(
                     push(Point::Leave(extent), attempt, Guard::Next);
                     push(attempt, iteration, Guard::Materialized { success: true });
                     push(attempt, finish, Guard::Materialized { success: false });
-                } else if qualified_array_fields(structure).contains_key(&ordinal) {
+                } else if qualified_array_context(structure, occurrences).contains_key(&ordinal) {
                     let acquire = Point::MaterializeQualifiedArray { value: ordinal };
                     push(Point::Leave(extent), acquire, Guard::Next);
                     push(acquire, iteration, Guard::Materialized { success: true });

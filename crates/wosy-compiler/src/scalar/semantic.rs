@@ -296,7 +296,6 @@ pub struct SemanticOperand {
 pub(super) struct SemanticOperandCache {
     rows: std::sync::OnceLock<BTreeMap<SemanticNode, Vec<SemanticOperand>>>,
     qualified_array_context: std::sync::OnceLock<BTreeMap<usize, Option<usize>>>,
-    qualified_array_allocators: std::sync::OnceLock<BTreeMap<usize, Option<usize>>>,
     qualified_array_fields: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
     authored_indexed_places: std::sync::OnceLock<BTreeMap<usize, Option<SemanticAuthoredIndexedPlace>>>,
     binding_allocator_sites: std::sync::OnceLock<BTreeMap<usize, Option<(usize, usize, usize)>>>,
@@ -373,12 +372,12 @@ fn qualified_array_context<'a>(
     structure.semantic_operands.qualified_array_context.get_or_init(|| {
         let mut context = BTreeMap::new();
         let mut pending = qualified_array_fields(structure).keys().map(|value| (*value, *value)).collect::<Vec<_>>();
+        let mut visited = HashSet::new();
         while let Some((producer, authored)) = pending.pop() {
-            if let Some(existing) = context.get_mut(&producer) {
+            if !visited.insert((producer, authored)) { continue; }
+            context.entry(producer).and_modify(|existing| {
                 if *existing != Some(authored) { *existing = None; }
-                continue;
-            }
-            context.insert(producer, Some(authored));
+            }).or_insert(Some(authored));
             let Some(operation) = occurrences.get(producer) else { continue; };
             let blocks = operand_row(structure, SemanticNode::Expression(producer));
             for block in blocks {
@@ -398,18 +397,6 @@ fn qualified_array_context<'a>(
             }
         }
         context
-    })
-}
-
-fn qualified_array_allocators(structure: &reference::OccurrenceStructure) -> &BTreeMap<usize, Option<usize>> {
-    structure.semantic_operands.qualified_array_allocators.get_or_init(|| {
-        let mut index = BTreeMap::new();
-        for (value, field) in qualified_array_fields(structure) {
-            if let Some((_, _, allocator)) = field {
-                index.entry(*allocator).and_modify(|entry| *entry = None).or_insert(Some(*value));
-            }
-        }
-        index
     })
 }
 
