@@ -1302,6 +1302,32 @@ i32(i32)(i32) inspect = fn(amount) {
     }
 
     #[test]
+    fn selected_field_uses_its_own_callable_not_its_sibling() {
+        let (prepared, root) = prepare(r#"
+struct Handler {
+    u8(u8) invoke;
+    u8(u8) unused;
+}
+u8() inspect = fn {
+    u8 amount = 4;
+    u8(u8) add = fn(value) { value + amount };
+    u8(u8) identity = fn(value) { value };
+    Handler handler = {.invoke = add, .unused = identity};
+    handler.invoke(7)
+};
+"#);
+        let mut query = prepared.semantic_queries();
+        let facts = lower_local_origins(&mut query, &root).expect("prepared callable field");
+        let observed = observe_body(&facts, |_, _, _| IndexRelation::Unknown);
+        let selected = observed.descriptors.iter().find(|row| matches!(row.demand,
+            super::super::ownership_closures::DescriptorDemand::Invocation { .. }
+        )).expect("field selected at invocation");
+        let [provider] = selected.constructions.as_slice() else { panic!("one field provider"); };
+        assert!(!selected.includes_unresolved);
+        assert_eq!(facts.closures[*provider].construction.cells.len(), 1);
+    }
+
+    #[test]
     fn conditional_descriptor_uses_only_the_reaching_body_providers() {
         let (prepared, root) = prepare(r#"
 u8(bool) inspect = fn(choose) {

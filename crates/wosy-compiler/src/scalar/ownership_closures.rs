@@ -192,7 +192,17 @@ pub(super) fn observe_descriptors(facts: &LocalOriginFacts) -> Vec<DescriptorObs
     }
     for (timing, target, source) in &facts.descriptor_subplaces.transfers {
         let destination = table.origin(target.clone());
-        let source = table.origin(source.clone());
+        let source = match source {
+            OriginKey::Slot(storage) => table.storage(storage),
+            key @ OriginKey::Value { occurrence, output } => {
+                let id = table.origin(key.clone());
+                if !known_values.contains(&(*occurrence, *output)) {
+                    table.unresolved.insert(id);
+                }
+                id
+            }
+            key @ OriginKey::Subplace(_) => table.origin(key.clone()),
+        };
         match timing {
             Timing::Point(point) => table.replace(facts.points[point], destination, Some(source)),
             Timing::Edge(index) => {
