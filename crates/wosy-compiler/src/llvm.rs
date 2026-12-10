@@ -2990,13 +2990,20 @@ fn store_binding_outputs<'ctx, 'module>(
             ownership::associate_regional_storage(state, slot, ty, receiver.allocator.as_ref())?;
         }
         transition_runtime_array_binding_initialization(state, name, ty, &binding.value, position)?;
-        transition_automatic_return_result_binding_initialization(
-            state,
-            name,
-            ty,
-            &binding.value,
-            position,
-        )?;
+        #[cfg(test)]
+        let projected_owner = state.projected_caller.as_ref().zip(state.body_call_nodes)
+            .is_some_and(|(caller, nodes)| caller.owns_binding_receiver(nodes, binding, position));
+        #[cfg(not(test))]
+        let projected_owner = false;
+        if !projected_owner {
+            transition_automatic_return_result_binding_initialization(
+                state,
+                name,
+                ty,
+                &binding.value,
+                position,
+            )?;
+        }
     }
     register_received_region_bindings(state, binding)?;
     if matches!(&binding.value, ScalarExpression::Assignment(_)) {

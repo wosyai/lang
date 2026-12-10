@@ -723,6 +723,15 @@ impl<'p> ProjectedProducerDefinition<'p> {
 
 #[cfg(test)]
 impl<'ctx> ProjectedCaller<'ctx, '_> {
+    pub(super) fn owns_binding_receiver(
+        &self, nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding, receiver: usize,
+    ) -> bool {
+        let ProjectedCallUse::Retain(authorization) = self.authorization else { return false; };
+        nodes.semantic_binding_install(binding).is_some_and(|installed| installed == self.install &&
+            authorization.bind_receiver(self.prepared, authorization.caller(), None, self.executed,
+                installed, receiver).is_some())
+    }
+
     pub(super) fn finish_binding(
         &mut self, context: &'ctx Context, state: &EmitState<'ctx, '_>,
         nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding,
