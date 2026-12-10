@@ -8,6 +8,8 @@ pub enum SemanticQuery {
     OrdinaryBody(SemanticBodyId),
     ModuleInitialization(SemanticModuleId),
     CallableTemplates(SemanticBodyId),
+    /// Project-scope enumeration; no source location or Check result.
+    BuildInventory,
     InitializationSteps(SemanticModuleId),
     NamespaceTarget { module: SemanticModuleId, binding: String },
     TargetLayout(SemanticModuleId),
@@ -77,6 +79,7 @@ pub struct SemanticRead<T> {
 pub enum SemanticFact {
     MemberType(SemanticType),
     CallableTemplates(Vec<SemanticTemplateId>),
+    BuildInventory(SemanticBuildInventory),
     InitializationSteps(Vec<SemanticInitializationStep>),
     NamespaceTarget(SemanticModuleId),
     TargetLayout(ScalarTargetLayout),
@@ -97,6 +100,14 @@ pub enum SemanticFact {
     TransferPolicy(CopyPolicy),
     ClosureSites(Vec<SemanticClosureSite>),
     ClosureCaptures(Vec<SemanticCaptureFact>),
+}
+
+/// A Build root enumeration read. Changes of order or identity are
+/// observable even when every previously consulted callable still exists.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SemanticBuildInventory {
+    pub initialization_order: Vec<SemanticModuleId>,
+    pub callables: Vec<SemanticBodyId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -609,6 +620,17 @@ fn compare_query(
                 identities.sort_unstable();
                 SemanticFact::CallableTemplates(identities)
             }),
+        SemanticQuery::BuildInventory => {
+            let project = prepared.project();
+            let callables = project.modules.iter().flat_map(|module| module.items.iter().filter_map(|item| {
+                let ScalarItem::Function(declaration) = item else { return None; };
+                Some(SemanticBodyId { module: (&module.source).into(), name: declaration.name.clone() })
+            })).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+            SemanticLookup::Found(SemanticFact::BuildInventory(SemanticBuildInventory {
+                initialization_order: project.initialization_order.iter().map(SemanticModuleId::from).collect(),
+                callables,
+            }))
+        }
         SemanticQuery::InitializationSteps(module) =>
             prepared.semantic_initialization(module).result.map(|initialization| {
                 SemanticFact::InitializationSteps(initialization.steps().collect())

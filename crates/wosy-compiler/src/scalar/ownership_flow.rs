@@ -1428,6 +1428,7 @@ u8() inspect = fn { 7 };
         let SemanticExecutionAddress::Callable(main) = selected else { panic!("ordinary selected function"); };
         let id = SemanticBodyId { module: main.function.module.clone(), name: "identity".into() };
         assert!(base.inventory.receipts().any(|receipt| receipt.query == SemanticQuery::CallableTemplates(id.clone())));
+        assert!(base.inventory.receipts().any(|receipt| receipt.query == SemanticQuery::BuildInventory));
         let super::super::SemanticLookup::Found(declarations) = prepared.semantic_templates(&id).result
             else { panic!("declared generic callable"); };
         let [template] = declarations.as_slice() else { panic!("one generic template"); };

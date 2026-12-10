@@ -40,11 +40,11 @@ pub(super) fn build_roots(
     prepared: &PreparedScalarProject,
     exports: impl IntoIterator<Item = Context>,
 ) -> Result<BuildRoots, SelectionError> {
-    use super::{ScalarItem, SemanticBodyId, SemanticModuleId};
     let mut contexts = exports.into_iter().collect::<BTreeSet<_>>();
     let mut session = prepared.semantic_queries();
-    for module in &prepared.project().initialization_order {
-        let id = SemanticModuleId::from(module);
+    let SemanticFact::BuildInventory(build) = ownership_prepare::read(&mut session, SemanticQuery::BuildInventory)?
+    else { return Err(SelectionError::InvalidReceipt); };
+    for id in build.initialization_order {
         let root = Scope::ModuleInitialization(id.clone());
         let SemanticFact::InitializationSteps(_) =
             ownership_prepare::read(&mut session, SemanticQuery::InitializationSteps(id))?
@@ -53,19 +53,15 @@ pub(super) fn build_roots(
         };
         contexts.insert(Context::validated(&root, None).map_err(|_| SelectionError::InvalidReceipt)?);
     }
-    for module in &prepared.project().modules {
-        for item in &module.items {
-            let ScalarItem::Function(declaration) = item else { continue; };
-            let id = SemanticBodyId { module: (&module.source).into(), name: declaration.name.clone() };
-            let SemanticFact::CallableTemplates(templates) =
-                ownership_prepare::read(&mut session, SemanticQuery::CallableTemplates(id))?
-            else {
-                return Err(SelectionError::InvalidReceipt);
-            };
-            for template in templates.into_iter().filter(|template| template.generic_arity == 0) {
-                contexts.insert(Context::validated(&Scope::Callable(template), None)
-                    .map_err(|_| SelectionError::InvalidReceipt)?);
-            }
+    for id in build.callables {
+        let SemanticFact::CallableTemplates(templates) =
+            ownership_prepare::read(&mut session, SemanticQuery::CallableTemplates(id))?
+        else {
+            return Err(SelectionError::InvalidReceipt);
+        };
+        for template in templates.into_iter().filter(|template| template.generic_arity == 0) {
+            contexts.insert(Context::validated(&Scope::Callable(template), None)
+                .map_err(|_| SelectionError::InvalidReceipt)?);
         }
     }
     Ok(BuildRoots { contexts, inventory: session.finish() })
