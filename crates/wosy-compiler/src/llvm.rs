@@ -302,14 +302,20 @@ struct PreparedBodyView {
 }
 type PreparedBodyViews = BTreeMap<(crate::SemanticExecutionAddress, Option<crate::SemanticInstanceId>), PreparedBodyView>;
 
-fn prepared_body_views(transport: &crate::scalar::PreparedProjectedTransport<'_>) -> PreparedBodyViews {
+fn prepared_body_views(transport: &crate::scalar::PreparedProjectedTransport<'_>) -> Result<PreparedBodyViews, String> {
     use crate::{SemanticFlowGuard as Guard, SemanticFlowPoint as Point, SemanticNode as Node};
     let mut result = PreparedBodyViews::new();
     for (scope, instance, point, backing) in transport.local_fixed_bindings() {
-        result.entry((scope.clone(), instance.cloned())).or_default().local_fixed.insert(point, backing);
+        let view = result.entry((scope.clone(), instance.cloned())).or_default();
+        if view.local_fixed.insert(point, backing).is_some_and(|old| old != backing) {
+            return Err("inconsistent prepared backing for the same binding in one Build".into());
+        }
     }
     for (scope, instance, row) in transport.named_scope_retirements() {
-        result.entry((scope.clone(), instance.cloned())).or_default().named_retirements.insert(row.installed, row);
+        let view = result.entry((scope.clone(), instance.cloned())).or_default();
+        if view.named_retirements.insert(row.installed, row).is_some_and(|old| old != row) {
+            return Err("inconsistent prepared retirement for the same owner in one Build".into());
+        }
     }
     for (scope, instance, edge, _) in transport.runtime_unreachable_edges() {
         match edge.guard {
@@ -324,7 +330,7 @@ fn prepared_body_views(transport: &crate::scalar::PreparedProjectedTransport<'_>
             _ => {}
         }
     }
-    result
+    Ok(result)
 }
 
 struct EmitState<'ctx, 'module> {
@@ -1438,7 +1444,7 @@ fn emit_admitted_owner_build(
     let definitions = rows.into_iter().map(|row|
         owner_receipt::ProjectedProducerDefinition::from_prepared_row(prepared, row)).collect::<Vec<_>>();
     let definitions = definitions.iter().collect::<Vec<_>>();
-    let exclusions = prepared_body_views(transport);
+    let exclusions = prepared_body_views(transport)?;
     emit_project_llvm_inner(
         prepared.project(), &|module| prepared.initialization_region(module),
         GenericInitializerInput::PreparedRows(prepared, validation),
