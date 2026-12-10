@@ -455,7 +455,7 @@ impl AcceptedComptime {
             let Some(value_edge) = binding.edge(EdgeKind::Uses, 0) else {
                 return Err(Error::Invalid("comptime binding does not have one value edge"));
             };
-            if binding.edge(EdgeKind::AppliesTo, 0).is_some_and(|edge| edge.to.0 != invocation.0)
+            if binding.edge(EdgeKind::AppliesTo, 0).is_some_and(|edge| edge.to.wire().0 != invocation.0)
                 || bindings.insert(invocation, key).is_some()
             {
                 return Err(Error::Invalid("invalid comptime invocation value edge"));

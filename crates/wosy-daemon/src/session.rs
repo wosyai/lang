@@ -207,7 +207,7 @@ impl<P: CompilerProducers> Session<P> {
                         }
                         let sources: BTreeMap<_, _> = evidence.iter()
                             .filter(|node| node.kind() == crate::graph::NodeKind::ComptimeSource)
-                            .map(|node| node.id().map(|id| (id.0, id))).collect::<Result<_, _>>()?;
+                            .map(|node| node.id().map(|id| (id.wire().0, id))).collect::<Result<_, _>>()?;
                         if expected.iter().any(|row| !sources.contains_key(&row.fragment.0)) {
                             return Err(Error::Invalid("comptime invocation lacks a selected authored source node"));
                         }
