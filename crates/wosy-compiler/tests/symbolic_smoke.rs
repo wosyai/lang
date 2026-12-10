@@ -6149,6 +6149,36 @@ fn an_index_factory_with_an_authored_gate_keeps_its_real_failure() {
 }
 
 #[test]
+fn quotient_arithmetic_uses_operand_equality_and_sign_proved_in_this_row() {
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "related-signed-quotients.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(i64,i64,i64,i64) observe = fn(numerator,twin,width,peer) {
+            if (numerator >= 0 && twin == numerator && width > 0 && peer == width) {
+                i64 forward = core.div_trunc<i64>(numerator, width);
+                i64 repeat = core.div_trunc<i64>(twin, peer);
+                i64 negative = core.div_trunc<i64>(twin, core.sub_wrapping<i64>(0, peer));
+                forward == repeat && core.sub_wrapping<i64>(forward, repeat) == 0
+                    && core.add_wrapping<i64>(forward, negative) == 0
+            } else { true }
+        };
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let SemanticLookup::Found(body) = prepared.semantic_ordinary_body(&SemanticBodyId {
+        module: (&source).into(), name: "observe".into(),
+    }).result else { panic!("the original prepared function"); };
+    let mut evaluator = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(run) = evaluator.partition_symbolic_callable(body.template_id().unwrap())
+        else { panic!("symbolic root"); };
+    assert!(run.pending.is_empty(), "{:?}", run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    assert!(run.returns.len() >= 2 && run.returns.iter().all(|row|
+        matches!(&row.outputs[..], [Value::Bool(test)] if row.path.fact(test) == ConditionFact::AlwaysTrue)));
+}
+
+#[test]
 fn a_proved_displacement_combines_multi_band_wrapping_images() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "displaced-residue.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start

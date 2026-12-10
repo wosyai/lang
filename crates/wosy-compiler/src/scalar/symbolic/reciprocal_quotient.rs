@@ -19,6 +19,15 @@ enum Numerator {
 }
 
 impl Numerator {
+    fn same_magnitude(&self, other: &Self, path: &PathCondition) -> bool {
+        if self == other { return true; }
+        let value = |term: &Self| match term {
+            Self::Fixed(value) => Value::Integer(super::Term::constant(value.clone())),
+            Self::Affine(value) => Value::ScaledInteger(value.clone()),
+        };
+        observed_equal(path, &value(self), &value(other))
+    }
+
     fn bounds(&self, path: &PathCondition) -> IntegerBounds {
         match self {
             Self::Fixed(value) => IntegerBounds { low: Some(value.clone()), high: Some(value.clone()) },
@@ -39,6 +48,11 @@ impl Numerator {
                 && value.term.right.uses_preexisting_inputs(boundary),
         }
     }
+}
+
+fn observed_equal(path: &PathCondition, left: &Value, right: &Value) -> bool {
+    super::pure::integer_comparison(path, left, right, Relation::Eq)
+        .is_some_and(|comparison| path.fact(&comparison) == ConditionFact::AlwaysTrue)
 }
 
 fn magnitude(path: &PathCondition, value: &Value) -> Option<(ScaledInteger, bool)> {
@@ -94,12 +108,22 @@ impl ReciprocalQuotient {
         Some(Self { scale: &self.scale * factor, bias: &self.bias * factor + bias, ..self.clone() })
     }
 
-    pub(super) fn combine(&self, other: &Self, subtract: bool) -> Option<Value> {
-        if self.numerator != other.numerator || self.denominator != other.denominator
-            || self.negative != other.negative
+    fn matching_denominator(&self, other: &Self, path: &PathCondition, relation: Relation) -> bool {
+        super::pure::integer_comparison(path, &Value::ScaledInteger(self.denominator.clone()),
+            &Value::ScaledInteger(other.denominator.clone()), relation)
+            .is_some_and(|test| path.fact(&test) == ConditionFact::AlwaysTrue)
+    }
+
+    fn orientation_of(&self, other: &Self) -> i8 {
+        if self.negative == other.negative { 1 } else { -1 }
+    }
+
+    pub(super) fn combine(&self, other: &Self, subtract: bool, path: &PathCondition) -> Option<Value> {
+        if !self.numerator.same_magnitude(&other.numerator, path)
+            || (self.denominator != other.denominator && !self.matching_denominator(other, path, Relation::Eq))
         { return None; }
         let sign = if subtract { -1_i8 } else { 1_i8 };
-        let scale = &self.scale + &other.scale * sign;
+        let scale = &self.scale + &other.scale * (sign * self.orientation_of(other));
         let bias = &self.bias + &other.bias * sign;
         if scale == BigInt::ZERO {
             return Some(Value::Integer(super::Term::constant(bias)));
@@ -151,18 +175,13 @@ impl ReciprocalQuotient {
     }
 
     pub(super) fn compare_related(&self, path: &PathCondition, other: &Self, relation: Relation) -> Option<Condition> {
-        if self.numerator != other.numerator || self.negative != other.negative { return None; }
+        if !self.numerator.same_magnitude(&other.numerator, path) { return None; }
         if self.denominator.bounds(path).low? <= BigInt::ZERO
             || other.denominator.bounds(path).low? <= BigInt::ZERO || self.numerator.bounds(path).low? < BigInt::ZERO
         { return None; }
-        let compare_divisors = |relation| {
-            super::pure::integer_comparison(path, &Value::ScaledInteger(self.denominator.clone()),
-                &Value::ScaledInteger(other.denominator.clone()), relation)
-                .is_some_and(|test| path.fact(&test) == ConditionFact::AlwaysTrue)
-        };
-        if compare_divisors(Relation::Eq) {
+        if self.matching_denominator(other, path, Relation::Eq) {
             let bias = &self.bias - &other.bias;
-            let scale = &self.scale - &other.scale;
+            let scale = &self.scale - &other.scale * self.orientation_of(other);
             if scale == BigInt::ZERO {
                 let delta = IntegerBounds { low: Some(bias.clone()), high: Some(bias) };
                 return delta.decide_zero(relation).map(Condition::Constant);
@@ -170,7 +189,7 @@ impl ReciprocalQuotient {
             let basis = Self { scale: 1.into(), bias: BigInt::ZERO, ..self.clone() };
             return basis.compare_scaled_zero(path, &scale, &bias, relation);
         }
-        if self.bias != other.bias || self.scale != other.scale { return None; }
+        if self.negative != other.negative || self.bias != other.bias || self.scale != other.scale { return None; }
         let relation = if self.scale < BigInt::ZERO { super::scalar_order::reverse_relation(relation) } else { relation };
         // Positive reciprocal quotients reverse nonstrict denominator
         // order. A negative quotient reverses it once more. A strict
@@ -181,7 +200,7 @@ impl ReciprocalQuotient {
             Relation::Eq | Relation::Ne => return None,
         };
         let denominator = if self.negative { super::scalar_order::reverse_relation(denominator) } else { denominator };
-        compare_divisors(denominator).then_some(Condition::Constant(matches!(relation, Relation::Le | Relation::Ge)))
+        self.matching_denominator(other, path, denominator).then_some(Condition::Constant(matches!(relation, Relation::Le | Relation::Ge)))
     }
 
     pub(super) fn uses_preexisting_inputs(&self, boundary: &InputBoundary) -> bool {

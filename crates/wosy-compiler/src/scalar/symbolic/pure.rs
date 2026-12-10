@@ -280,7 +280,7 @@ impl PureOp {
                 };
                 if let Some(residue) = translated_residue { return one(Value::MachineResidue(residue)); }
                 if let (Value::ReciprocalQuotient(a), Value::ReciprocalQuotient(b)) = (left, right) {
-                    if let Some(combined) = a.combine(b, subtract) {
+                    if let Some(combined) = a.combine(b, subtract, path) {
                         return match combined {
                             Value::ReciprocalQuotient(value) =>
                                 reciprocal_arithmetic(ty, path, value.as_ref().clone(), wraps),
