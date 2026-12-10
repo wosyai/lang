@@ -1,7 +1,7 @@
 //! The client pipeline owns both observation and comptime execution; the
 //! daemon owns preparation and the requested independent derivation.
 use crate::{daemon_client::DaemonClient, source_plan::SourcePlan};
-use std::{future::Future, io};
+use std::{future::Future, io, path::Path};
 use wosy_project::incremental_state::{ClientState, Revision};
 use wosy_protocol::{
     Artifact, ComptimeFragment, ComptimeResult, Diagnostic, Identity, Outcome, Projection,
@@ -56,6 +56,7 @@ pub async fn execute<F, Fut>(
     daemon: &mut DaemonClient,
     state: &mut ClientState,
     worktree: &str,
+    workspace: &Path,
     request: RequestedRevision,
     mut execute_comptime: F,
 ) -> io::Result<Attempt>
@@ -98,7 +99,28 @@ where
     // acknowledged source remains usable. Repeat the same observation and
     // same delta once, without forgetting its independently retained base.
     for _ in 0..2 {
-        let response = daemon_response!(daemon.request_ref(&prepare_request));
+        let mut response = daemon_response!(daemon.request_ref(&prepare_request));
+        let mut observed_round = None;
+        if let Response::ComptimeWatchesNeeded { challenge, lease } = response {
+            let Request::Prepare { revision, .. } = &prepare_request else { unreachable!() };
+            let Some(selection) = watch_authority(workspace, revision)? else {
+                return Ok(Attempt::Reobserve);
+            };
+            let batch = match crate::comptime_runner::observe_watch_challenge(&selection, &challenge) {
+                Ok(batch) => batch,
+                Err(error) if crate::comptime_runner::is_inputs_changed(&error) => return Ok(Attempt::Reobserve),
+                Err(error) => return Err(error),
+            };
+            let report = Request::ReportComptimeWatches { batch };
+            response = daemon_response!(daemon.request_ref(&report));
+            if let Response::Prepared { preparation, lease: acknowledged, .. } = &response {
+                if *preparation != challenge.preparation || *acknowledged != lease {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "watch response switched preparation"));
+                }
+            }
+            let Request::ReportComptimeWatches { batch } = report else { unreachable!() };
+            observed_round = Some((selection, batch.reports));
+        }
         let (preparation, fragments) = match response {
             Response::Prepared { preparation, fragments, .. } => (preparation, fragments),
             Response::PreparationRejected { source_snapshot, lease, diagnostics } => {
@@ -116,6 +138,7 @@ where
                 }
                 return Ok(Attempt::ReconcileBase);
             }
+            Response::MissingPreparation => continue,
             Response::ObservationChanged => return Ok(Attempt::Reobserve),
             Response::Failed { message } => return Err(io::Error::other(message)),
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon preparation response")),
@@ -135,6 +158,13 @@ where
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "comptime result does not match prepared specialization"));
             }
             comptime.push(value);
+        }
+        if let Some((selection, reports)) = &observed_round {
+            match crate::comptime_runner::verify_watch_round(selection, reports) {
+                Ok(()) => {},
+                Err(error) if crate::comptime_runner::is_inputs_changed(&error) => return Ok(Attempt::Reobserve),
+                Err(error) => return Err(error),
+            }
         }
         match daemon_response!(daemon.request(Request::Derive { preparation, comptime, projection })) {
             Response::Published { snapshot, lease, projection: served, outcome, diagnostics, artifacts, witness }
@@ -162,6 +192,27 @@ where
         }
     }
     Ok(Attempt::ReconcilePreparation)
+}
+
+fn watch_authority(
+    workspace: &Path, revision: &WorkspaceRevision,
+) -> io::Result<Option<wosy_project::compilation_selection::Selection>> {
+    use wosy_project::compilation_selection::Selection;
+    let requested = revision.target.as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "watch request lacks selected target"))?;
+    let mut selected = Selection::load(workspace, Some(&requested.target), Some(&requested.profile),
+        &revision.parameter_overrides).map_err(io::Error::other)?;
+    if let Some(dependency) = &requested.dependency_check {
+        let Some(independent) = selected.check_dependency(&dependency.binding, dependency.manifest.0)
+            .map_err(io::Error::other)? else { return Ok(None); };
+        selected = independent;
+    }
+    if (Identity(selected.project_configuration), Identity(selected.dependency_inputs), Identity(selected.profile_inputs))
+        != (revision.project_config, revision.dependencies, revision.profile)
+    {
+        return Ok(None);
+    }
+    Ok(Some(selected))
 }
 
 fn acknowledge(

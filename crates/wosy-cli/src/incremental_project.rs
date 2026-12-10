@@ -237,7 +237,7 @@ where
             }
         }
         let outcome = incremental_session::execute(
-            &mut daemon, &mut state, command.worktree, observation.request, &mut execute_comptime,
+            &mut daemon, &mut state, command.worktree, command.project, observation.request, &mut execute_comptime,
         ).await?;
         let (result, preparation_rejected) = match outcome {
             Attempt::Published(result) => (result, false),
