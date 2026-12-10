@@ -2,6 +2,7 @@
 //! lowered, validated CST structures, not AST or semantic facts.
 use crate::graph::{Edge, EdgeKind, Error, KnownFile, Node, NodeKind};
 use serde::{Deserialize, Serialize};
+use std::sync::{Mutex, OnceLock};
 use wosy_compiler::{
     derive_scalar_declarations_from_cst, prepare_scalar_project, PreparedScalarProject,
     ScalarNamespaceBinding, ScalarPreparationInputs, ScalarProjectPreparationRejection,
@@ -77,11 +78,33 @@ pub fn prepare(
 
 /// Compiler consumer boundary: both projections receive the one real
 /// prepared project in memory, while the persisted tree records its inputs.
+type KernelInputs = (
+    Vec<(ScalarSourceDeclarations, Vec<ScalarNamespaceBinding>)>,
+    Vec<SourceIdentity>,
+    ScalarPreparationInputs,
+);
+
 pub struct PreparedRevision {
     pub snapshot: crate::graph::SnapshotId,
-    pub typed: PreparedScalarProject,
+    prepared: OnceLock<Result<PreparedScalarProject, ScalarProjectPreparationRejection>>,
+    pending: Mutex<Option<KernelInputs>>,
     pub files_rederived: usize,
     pub files_reused: usize,
+}
+
+impl PreparedRevision {
+    /// A retained validated Prepare can satisfy a completed projection without
+    /// constructing a second in-memory typed project. A new projection can
+    /// request that project lazily through the exact same compiler.
+    pub fn typed(&self) -> Result<&PreparedScalarProject, &ScalarProjectPreparationRejection> {
+        self.prepared.get_or_init(|| {
+            let (declarations, order, options) = self.pending.lock()
+                .unwrap_or_else(|error| error.into_inner()).take().expect("validated Prepare inputs");
+            prepare_scalar_project(declarations, order, options)
+        }).as_ref()
+    }
+
+    pub fn typed_is_resident(&self) -> bool { self.prepared.get().is_some() }
 }
 
 #[derive(Debug)]
@@ -108,12 +131,13 @@ pub struct SelectedSource {
 pub struct PrepareBatch {
     source: crate::graph::Snapshot,
     producer: [u8; 32],
+    validated_previous: Option<crate::graph::NodeId>,
     inputs: Vec<(LoweredFile, Vec<ScalarNamespaceBinding>)>,
 }
 
 impl PrepareBatch {
     pub fn new(source: crate::graph::Snapshot, producer: [u8; 32]) -> Self {
-        Self { source, producer, inputs: Vec::new() }
+        Self { source, producer, validated_previous: None, inputs: Vec::new() }
     }
 
     /// Use both snapshot capabilities instead of opening an arbitrary graph
@@ -121,6 +145,7 @@ impl PrepareBatch {
     fn from_previous_asts(
         current: &crate::graph::GraphRead<'_>,
         previous: Vec<Node>,
+        validated_previous: Option<crate::graph::NodeId>,
         producer: [u8; 32],
         files: impl IntoIterator<Item = SelectedSource>,
     ) -> Result<Self, Error> {
@@ -135,6 +160,7 @@ impl PrepareBatch {
             }
         }
         let mut batch = Self::new(current.selected_snapshot()?, producer);
+        batch.validated_previous = validated_previous;
         for entry in files {
             let (file_id, source) = current.selected_file_provenance(
                 entry.package, &entry.path, entry.project_name, entry.package_name,
@@ -196,12 +222,18 @@ impl PrepareBatch {
         let data = serde_json::to_vec(&(
             self.producer, options.target_layout, &initialization_order, routing,
         )).map_err(Error::from)?;
-        let typed = prepare_scalar_project(declarations, initialization_order, options).map_err(PrepareError::User)?;
         let root = Node::new(NodeKind::Lowered, data, edges)?;
-        source.roots.insert(RootKind::Preparation, root.id()?);
+        let root_id = root.id()?;
+        let (prepared, pending) = if self.validated_previous == Some(root_id) {
+            (OnceLock::new(), Some((declarations, initialization_order, options)))
+        } else {
+            let typed = prepare_scalar_project(declarations, initialization_order, options).map_err(PrepareError::User)?;
+            (OnceLock::from(Ok(typed)), None)
+        };
+        source.roots.insert(RootKind::Preparation, root_id);
         ast_nodes.push(root);
         let snapshot = store.publish_with_lease(&source, ast_nodes, Some(grant)).await?;
-        Ok(PreparedRevision { snapshot, typed, files_rederived, files_reused })
+        Ok(PreparedRevision { snapshot, prepared, pending: Mutex::new(pending), files_rederived, files_reused })
     }
 }
 
@@ -234,6 +266,7 @@ pub struct PreparationScope {
     pub result: crate::graph::LeaseGrant,
     pub now_unix_millis: u64,
     pub schema: crate::source_revision::ProducerSchema,
+    pub prepare_producer: [u8; 32],
 }
 
 /// Publish the CST delta, open the exact resulting root and run the
@@ -247,7 +280,7 @@ pub async fn prepare_revision(
     inputs: ResolvedInputs,
 ) -> Result<PreparationResponse, PrepareError> {
     use crate::source_revision::SourcePublication;
-    let PreparationScope { source, prepared, now_unix_millis, schema, .. } = scope;
+    let PreparationScope { source, prepared, now_unix_millis, schema, prepare_producer, .. } = scope;
     if source.principal != prepared.principal || source.lease == prepared.lease {
         return Err(Error::Invalid("source and Prepare require distinct leases of the same workspace").into());
     }
@@ -264,13 +297,18 @@ pub async fn prepare_revision(
     let publication = SourcePublication::prepare(
         base.as_ref(), &request.revision, &request.deltas, schema, inputs.dependency_roots,
     )?;
-    let previous = base.map(|read| read.component_children(crate::graph::RootKind::Preparation, EdgeKind::Contains))
-        .transpose()?.unwrap_or_default();
+    let (previous, validated_previous) = if let Some(read) = base {
+        let role = crate::graph::RootKind::Preparation;
+        let identity = read.component(role)?.as_ref().map(Node::id).transpose()?;
+        (read.component_children(role, EdgeKind::Contains)?, identity)
+    } else {
+        (Vec::new(), None)
+    };
     let current = publication.publish_for_session(store, source).await?;
     let batch = {
         let Some((_, read)) = store.read_authorized(current.wire(), source.principal, now_unix_millis).await?
             else { return Ok(PreparationResponse::ReconcileBase); };
-        PrepareBatch::from_previous_asts(&read, previous, schema.lowering.0, inputs.selected_files)?
+        PrepareBatch::from_previous_asts(&read, previous, validated_previous, prepare_producer, inputs.selected_files)?
     };
     match batch.finish(store, prepared, inputs.initialization_order, inputs.target).await {
         Ok(value) => Ok(PreparationResponse::Prepared(value)),
@@ -353,7 +391,7 @@ mod tests {
             derive_inputs: LeaseGrant { principal, lease: LeaseId([event * 4 + 2; 32]), expires_unix_millis: 1000 },
             result: LeaseGrant { principal, lease: LeaseId([event * 4 + 3; 32]), expires_unix_millis: 1000 },
             now_unix_millis: 500,
-            schema,
+            schema, prepare_producer: [12; 32],
         };
         let revision = |event: u8| WorkspaceRevision {
             event: Identity([event; 32]), executable_inputs: Identity([event; 32]), git: None,
@@ -377,6 +415,12 @@ mod tests {
             deltas: vec![edited.delta(package, "b.w".into(), Some(&b)).unwrap()],
         }, plan(&[("a.w", &a), ("b.w", &edited)], package)).await.unwrap() else { panic!("edited Prepare was rejected"); };
         assert_eq!((warm.files_rederived, warm.files_reused), (1, 1));
+        assert!(warm.typed_is_resident());
+        let PreparationResponse::Prepared(same_inputs) = prepare_revision(&store, scope(3), PreparationRequest {
+            base: Some(warm.snapshot.wire()), revision: revision(3), deltas: vec![],
+        }, plan(&[("a.w", &a), ("b.w", &edited)], package)).await.unwrap() else { panic!("unchanged Prepare lost its root"); };
+        assert_eq!((same_inputs.files_rederived, same_inputs.files_reused), (0, 2));
+        assert!(!same_inputs.typed_is_resident());
         store.close().await.unwrap();
     }
 }
