@@ -263,6 +263,9 @@ impl RawByteAddress {
     }
 
     pub(super) fn difference_bounds(&self, other: &Self, path: &PathCondition) -> IntegerBounds {
+        if self == other {
+            return IntegerBounds { low: Some(BigInt::ZERO), high: Some(BigInt::ZERO) };
+        }
         let mut bounds = self.linear_difference_bounds(other, path);
         if self.nonlinear.is_none() && other.nonlinear.is_none() { return bounds; }
         let nonlinear = self.nonlinear_difference(other, path);
@@ -319,6 +322,9 @@ impl RawByteAddress {
     }
 
     pub(super) fn compare(&self, other: &Self, path: &PathCondition, relation: Relation) -> Option<Condition> {
+        if self == other {
+            return Some(Condition::Constant(matches!(relation, Relation::Eq | Relation::Le | Relation::Ge)));
+        }
         let nonlinear = self.nonlinear_difference(other, path);
         let fixed = &nonlinear.fixed;
         if let ([], [(value, scale)]) = (nonlinear.quotients.as_slice(), nonlinear.periodics.as_slice()) {

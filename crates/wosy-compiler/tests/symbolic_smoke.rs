@@ -6027,12 +6027,19 @@ fn a_periodic_array_index_preserves_the_place_and_evaluated_write_version() {
 fn raw_byte_offsets_keep_the_actual_periodic_typed_array_lane() {
     let source = SourceIdentity::new("project".into(), "fixture".into(), "periodic-array-backing.w".into(), "r1".into());
     let parsed = parse_source(source.clone(), r#"%%start
+        generic T;
+        unit(*?u8, T) store_array = fn(raw, values) {
+            unsafe {
+                *?T view = core.pointer_cast<*?T>(raw);
+                core.store<T>(view, values);
+            }
+        };
         bool(i64) observed = fn(input) {
             unsafe {
                 *?u8 raw = core.alloc(8, 4, core.global_region());
                 if (raw == null) { true } else {
-                    *?u32[2] array = core.pointer_cast<*?u32[2]>(raw);
-                    core.store<u32[2]>(array, [17, 23]);
+                    u32[2] values = [17, 23];
+                    store_array<u32[2]>(raw, values);
                     *?u32 scalar = core.pointer_cast<*?u32>(raw);
                     *?u32 write_lane = core.offset<u32>(scalar, input & 1);
                     core.store<u32>(write_lane, 41);
