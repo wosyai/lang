@@ -210,9 +210,9 @@ impl CommandPlan {
     /// Project-specific files and evaluator mounts remain client-owned.
     pub fn admit_comptime_watches(
         &self, anchor: &crate::comptime::FragmentAnchor,
-        reported: &wosy_protocol::ComptimeDeclaration,
-        observed: &wosy_project::comptime_watch::WatchObservation,
+        report: wosy_protocol::comptime_key::WatchReport,
     ) -> Result<crate::comptime::WatchEvidence, Error> {
+        let reported = &report.declaration;
         let current = anchor.authored();
         let binding = (current.package.0 != self.selection.local_package)
             .then_some(current.source.package.as_str());
@@ -230,7 +230,9 @@ impl CommandPlan {
             }
         })?;
         crate::comptime::watch_evidence(anchor, Identity(self.selection.local_package),
-            binding, selected.rules(), observed)
+            binding, selected.rules(), &wosy_project::comptime_watch::WatchObservation {
+                owner: report.owner_files, consumer: report.consumer_files,
+            })
     }
 
     /// Reconcile the real semantic type observations with the package-local

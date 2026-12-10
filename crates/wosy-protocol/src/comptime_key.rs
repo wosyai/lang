@@ -44,6 +44,16 @@ impl EffectiveComptimeInputs {
 
 fn valid_local_name(name: &str) -> bool { !name.is_empty() && !name.contains(':') }
 
+/// Client-owned file content observations, not rules, file handles,
+/// mounts or authoritative compiler inputs. An observed empty map is
+/// explicit; it cannot substitute for an absent report.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WatchReport {
+    pub declaration: ComptimeDeclaration,
+    pub owner_files: BTreeMap<String, [u8; 32]>,
+    pub consumer_files: BTreeMap<String, [u8; 32]>,
+}
+
 /// A wire identity for client-observed files, independent of how the daemon
 /// stores a watch rule or file fact in its graph.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -104,6 +104,21 @@ pub fn observe_watches(
         &rules.owner, &rules.consumer, &observed.owner, &observed.consumer)
 }
 
+/// Observe the exact resolved owner and consumer roots for a selected
+/// declaration, before either looking for a retained value or running it.
+pub fn observe_watch_report(
+    selection: &wosy_project::compilation_selection::Selection,
+    declaration: &wosy_protocol::ComptimeDeclaration,
+) -> io::Result<wosy_protocol::comptime_key::WatchReport> {
+    let (_, selected) = admitted_declaration(selection, declaration)?;
+    let observed = selected.observe()?;
+    Ok(wosy_protocol::comptime_key::WatchReport {
+        declaration: declaration.clone(),
+        owner_files: observed.owner,
+        consumer_files: observed.consumer,
+    })
+}
+
 /// Stock invocation uses only commands and watched paths admitted by the
 /// consuming selection. The compiler adapter supplies the graph identities
 /// for the typed evaluator IR and these freshly observed client inputs.
