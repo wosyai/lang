@@ -507,6 +507,18 @@ impl GraphStore {
             if compare.is_some_and(|(expected, _)| expected != previous) {
                 return Ok(PinUpdate::Changed(previous));
             }
+            if previous == root {
+                // This exact immutable closure already had a durable pin.
+                // Do not scan/re-hash its CAS blobs on a no-op Build.
+                if let Some(root) = root {
+                    if read_root(&tx, root)?.is_none()
+                        || tx.get(authority_key(principal, root, PIN, name.as_bytes()))?.is_none()
+                    {
+                        return Err(Error::Invalid("unchanged pin lost its durable root or authority"));
+                    }
+                }
+                return Ok(PinUpdate::Retained);
+            }
             if let Some(root) = root {
                 if let Some(now) = authority_at {
                     if !has_authority(&tx, root, principal, now)? { return Ok(PinUpdate::Missing); }
