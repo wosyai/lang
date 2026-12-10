@@ -3619,16 +3619,19 @@ impl PreparedExecution<'_> {
                         break 'step;
                     }
                     if let SemanticLookup::Found(op) = self.operation(root, ordinal) {
-                        if op.constant.is_none() &&
-                            matches!(op.operation, Op::Binary(Bin::ShiftLeft | Bin::ShiftRight))
-                        {
+                        if let Some(operator) = partitioned_binary_operator(&op, frame) {
                             let node = Node::Expression(ordinal);
-                            match self.shift_transfer(root, node, &op, frame, &state.path) {
+                            match self.transfer_observed_binary(root, node, operator, frame, &state.path) {
                                 Some(transfer) => {
+                                    for path in transfer.arithmetic_violation {
+                                        result.pending.push(PendingExecution {
+                                            root: root.clone(), trace: state.trace.clone(), point, path,
+                                        });
+                                    }
                                     for (path, value) in transfer.values {
                                         let mut next = state.clone();
                                         next.path = path;
-                                        next.frames.last_mut().expect("shift frame")
+                                        next.frames.last_mut().expect("partitioned binary frame")
                                             .values.insert(node, vec![value]);
                                         work.schedule((Point::Leave(node), next), current_activation.as_ref());
                                     }
@@ -4865,16 +4868,12 @@ impl PreparedExecution<'_> {
         Some(std::str::from_utf8(bytes).ok()?.into())
     }
 
-    fn shift_transfer(&mut self, root: &Root, node: Node, operation: &ObservedOperation,
+    fn transfer_observed_binary(&mut self, root: &Root, node: Node, operator: PureOp,
         frame: &Frame, path: &PathCondition,
     ) -> Option<super::PurePartition> {
-        let Op::Binary(operator @ (Bin::ShiftLeft | Bin::ShiftRight)) = operation.operation else { return None; };
-        let SemanticType::Primitive(primitive) = operation.ty.substitute_arguments(
-            frame.instance.as_ref().map_or(&[], ActivationTarget::type_arguments))? else { return None; };
         let SemanticLookup::Found(operands) = self.operands(root, node) else { return None; };
         let value = |role| one(&frame.values, operands.iter().find(|operand| operand.role == role)?.child);
-        PureOp::Bitwise(operator, IntegerType::from_primitive(primitive)?).transfer(
-            path, &[value(Role::BinaryLeft)?.clone(), value(Role::BinaryRight)?.clone()])
+        operator.transfer(path, &[value(Role::BinaryLeft)?.clone(), value(Role::BinaryRight)?.clone()])
     }
 
     fn eval_observed(&mut self, root: &Root, node: Node, op: &ObservedOperation,
@@ -5036,13 +5035,6 @@ impl PreparedExecution<'_> {
                 let right = boolean(Role::BinaryRight)?.clone();
                 let operator = if op == Bin::And { PureOp::And } else { PureOp::Or };
                 let partition = operator.transfer(path, &[Value::Bool(left), Value::Bool(right)])?;
-                let [(_, value)] = partition.values.as_slice() else { return None; };
-                Some(vec![value.clone()])
-            }
-            Op::Binary(op @ (Bin::Add | Bin::Subtract | Bin::Multiply | Bin::Divide | Bin::Remainder)) => {
-                let left = one(&state.values, child(Role::BinaryLeft)?)?;
-                let right = one(&state.values, child(Role::BinaryRight)?)?;
-                let partition = PureOp::FloatBinary(op).transfer(path, &[left.clone(), right.clone()])?;
                 let [(_, value)] = partition.values.as_slice() else { return None; };
                 Some(vec![value.clone()])
             }
@@ -5352,6 +5344,23 @@ fn mechanical_core(
     };
     let partition = operator.transfer(path, arguments)?;
     partition.arithmetic_violation.is_empty().then_some(partition.values)
+}
+
+/// These mechanical operators may return several exact arriving states.
+/// Ordinary authored integer modes are selected by Prepare before here.
+fn partitioned_binary_operator(operation: &ObservedOperation, frame: &Frame) -> Option<PureOp> {
+    if operation.constant.is_some() { return None; }
+    let Op::Binary(operator) = operation.operation else { return None; };
+    if !matches!(operator, Bin::ShiftLeft | Bin::ShiftRight | Bin::Add | Bin::Subtract
+        | Bin::Multiply | Bin::Divide | Bin::Remainder) { return None; }
+    let SemanticType::Primitive(primitive) = operation.ty.substitute_arguments(
+        frame.instance.as_ref().map_or(&[], ActivationTarget::type_arguments))? else { return None; };
+    match operator {
+        Bin::ShiftLeft | Bin::ShiftRight =>
+            Some(PureOp::Bitwise(operator, IntegerType::from_primitive(primitive)?)),
+        _ if matches!(primitive, SemanticPrimitive::F32 | SemanticPrimitive::F64) => Some(PureOp::FloatBinary(operator)),
+        _ => None,
+    }
 }
 
 fn backed_place_geometry(
