@@ -1633,9 +1633,9 @@ impl<'a> Binder<'a, '_> {
             }
             ScalarBlockItem::Assignment(assignment) => {
                 if let (Some(nodes), Parent::Block(block)) = (&mut self.proof_nodes, parent) {
-                    if nodes.calls.is_some() {
-                        nodes.assignments.insert(std::ptr::from_ref(assignment), BlockPosition { block, item });
-                    }
+                    // Module startup has no callable table, but its
+                    // assignment occurs in this same checked block.
+                    nodes.assignments.insert(std::ptr::from_ref(assignment), BlockPosition { block, item });
                 }
                 for (output, value) in assignment.rhs().evaluations() {
                     self.expression(parent, Edge::AssignmentRhs { item, output }, value)?;
