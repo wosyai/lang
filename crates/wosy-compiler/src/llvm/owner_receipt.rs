@@ -659,6 +659,11 @@ pub(super) enum ProjectedCallUse<'p> {
 
 #[cfg(test)]
 impl ProjectedCallUse<'_> {
+    fn owner_lane(&self) -> usize {
+        match self { Self::Discard(row) => row.owner_lane(), Self::Retain(row) => row.owner_lane(),
+            Self::Relay(row) => row.owner_lane() }
+    }
+
     fn caller(&self) -> &crate::SemanticExecutionAddress {
         match self { Self::Discard(row) => row.caller(), Self::Retain(row) => row.caller(), Self::Relay(row) => row.caller() }
     }
@@ -716,8 +721,8 @@ impl<'p> ProjectedProducerDefinition<'p> {
         {
             return Err("each projected parameter must have one backing producer".into());
         }
-        let mut placements = HashSet::new();
-        let mut retirements = HashSet::new();
+        let mut placements = HashMap::<_, (crate::SemanticFlowPoint, BTreeSet<usize>)>::new();
+        let mut discards = HashSet::new();
         let mut scope_retirements = HashSet::new();
         for &(caller, ref authorization) in &self.ordinary_callers {
             use crate::SemanticExecutionAddress as Scope;
@@ -725,7 +730,13 @@ impl<'p> ProjectedProducerDefinition<'p> {
                 .ok_or("projected call lacks an exact execution and retirement edge")?;
             let scope_conflict = authorization.scope_retirement(self.prepared, self.scope)
                 .is_some_and(|endpoint| !scope_retirements.insert((caller, endpoint)));
-            if scope_conflict || !placements.insert((caller, executed)) || !retirements.insert((caller, retirement)) {
+            let layout = placements.entry((caller, executed)).or_insert_with(|| (retirement, BTreeSet::new()));
+            let discard_conflict = matches!(authorization, ProjectedCallUse::Discard(_))
+                && !discards.insert((caller, retirement));
+            if scope_conflict || discard_conflict || layout.0 != retirement
+                || !layout.1.insert(authorization.owner_lane())
+                || (matches!(authorization, ProjectedCallUse::Relay(_)) && lanes.len() != 1)
+            {
                 return Err("projected calls need distinct endpoints or an explicit joint cleanup order".into());
             }
             let scope = match caller {
@@ -739,10 +750,14 @@ impl<'p> ProjectedProducerDefinition<'p> {
             };
             if scope.as_ref() != Some(authorization.caller())
                 || (caller == ProjectedCallerDefinition::Callable(module, item)) == self.is_named()
-                || self.lanes.iter().filter(|(_, shape)| matches!(shape, Shape::Whole | Shape::Projected)).count() != 1
             {
-                return Err("projected experiment requires one exact call and one owned result".into());
+                return Err("projected call must belong to the exact prepared caller".into());
             }
+        }
+        if !placements.is_empty() && (self.lanes.iter().any(|(_, shape)| *shape == Shape::Whole)
+            || placements.values().any(|(_, selected)| selected != &lanes))
+        {
+            return Err("each call must discharge all owners in the exact producer ABI".into());
         }
         Ok(())
     }
@@ -911,6 +926,7 @@ pub(super) struct ProjectedCaller<'ctx, 'p> {
     prepared: &'p crate::PreparedScalarProject,
     producer: &'p crate::SemanticExecutionAddress,
     authorization: &'p ProjectedCallUse<'p>,
+    discard_alongside_retained: Option<&'p crate::scalar::ProjectedDiscardEdge<'p>>,
     install: crate::SemanticFlowPoint,
     parked: Option<InstalledProjectedCall<'ctx>>,
 }
@@ -941,7 +957,7 @@ impl<'p> ProjectedCallerCase<'p> {
         let source = &definition.prepared.project().modules[module].source;
         Ok(ProjectedCaller { executed, install, prepared: definition.prepared, producer: definition.scope, authorization,
             endpoint: ProjectedCallEndpoint::Named(crate::llvm::project_function_name(source, &template.function.name)),
-            lanes: &definition.lanes, staged: BTreeMap::new(), parked: None })
+            lanes: &definition.lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None })
     }
 }
 
@@ -964,21 +980,23 @@ impl<'ctx, 'p> ProjectedBodyRoutes<'ctx, 'p> {
         for case in cases {
             let caller = case.bind_caller()?;
             let site = caller.executed;
+            if let Some(existing) = routes.calls.get_mut(&site) {
+                existing.combine_install(caller)?;
+            } else {
+                routes.calls.insert(site, caller);
+            }
+        }
+        for (&site, caller) in &routes.calls {
             if caller.relays() && routes.relay.replace(site).is_some() {
                 return Err("multiple ownership publications need a joint return ABI".into());
             }
-            if !matches!(caller.authorization, ProjectedCallUse::Discard(_)) {
-                let leave = caller.authorization.scope_retirement(caller.prepared, caller.producer)
-                    .ok_or("transport has no exact lexical retirement point")?;
+            if let Some(leave) = caller.authorization.scope_retirement(caller.prepared, caller.producer) {
                 if routes.scope_exits.insert(leave, site).is_some() {
                     return Err("multiple owners on one endpoint need a joint scope-release order".into());
                 }
             }
             if !caller.relays() && routes.installs.insert(caller.install, site).is_some() {
                 return Err("two owner routes name the same installation".into());
-            }
-            if routes.calls.insert(site, caller).is_some() {
-                return Err("two owner routes name the same invocation".into());
             }
         }
         Ok(routes)
@@ -1037,7 +1055,27 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
         let (executed, install) = authorization.ordinary_event(prepared, producer)
             .ok_or("projected descriptor call lacks an exact matching use")?;
         Ok(Self { executed, install, prepared, producer, authorization, endpoint: ProjectedCallEndpoint::Descriptor,
-            lanes, staged: BTreeMap::new(), parked: None })
+            lanes, staged: BTreeMap::new(), parked: None, discard_alongside_retained: None })
+    }
+
+    fn combine_install(&mut self, other: Self) -> Result<(), String> {
+        if self.install != other.install || self.executed != other.executed
+            || !std::ptr::eq(self.prepared, other.prepared)
+            || !std::ptr::eq(self.producer, other.producer)
+            || !std::ptr::eq(self.lanes, other.lanes)
+            || self.authorization.owner_lane() == other.authorization.owner_lane()
+            || self.discard_alongside_retained.is_some()
+        {
+            return Err("multiple ownership groups do not name one exact invocation and installation".into());
+        }
+        let (retain, discard) = match (self.authorization, other.authorization) {
+            (retain @ ProjectedCallUse::Retain(_), ProjectedCallUse::Discard(discard))
+            | (ProjectedCallUse::Discard(discard), retain @ ProjectedCallUse::Retain(_)) => (retain, discard),
+            _ => return Err("multiple retirements at one endpoint require an ordered schedule".into()),
+        };
+        self.authorization = retain;
+        self.discard_alongside_retained = Some(discard);
+        Ok(())
     }
 
     pub(super) fn matches_named(&self, name: &str) -> bool {
@@ -1120,6 +1158,15 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
                     self.prepared, authorization.caller(), None, self.executed, nodes, binding, authorization)?);
             }
             ProjectedCallUse::Relay(_) => return Err("returned owner is not a local receiver".into()),
+        }
+        // Installing the retained receipt transfers only compiler-private
+        // state. The single discarded group then takes the one release edge
+        // here; the retained group's release is a different lexical edge.
+        if let Some(discard) = self.discard_alongside_retained {
+            let (_, release) = discard.ordinary_binding(self.prepared, self.producer)
+                .ok_or("missing exact discard endpoint alongside retained backing")?;
+            retire_projected_call_at(context, state.builder, &mut self.staged, self.prepared,
+                discard.caller(), None, self.executed, release, discard)?;
         }
         if !self.staged.is_empty() {
             return Err("projected caller has unmatched physical transport".into());

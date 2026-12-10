@@ -626,6 +626,8 @@ pub(crate) struct ProjectedDiscardEdge<'p> {
 }
 
 impl ProjectedDiscardEdge<'_> {
+    pub(crate) fn owner_lane(&self) -> usize { self.owner_lane }
+
     pub(crate) fn caller(&self) -> &super::SemanticExecutionAddress { &self.caller.scope }
 
     pub(crate) fn ordinary_binding(
@@ -681,6 +683,8 @@ pub(crate) struct ProjectedRetainedReceivers<'p> {
 }
 
 impl ProjectedRetainedReceivers<'_> {
+    pub(crate) fn owner_lane(&self) -> usize { self.use_site.owner_lane }
+
     pub(crate) fn bind_receiver(
         &self, prepared: &PreparedScalarProject, scope: &super::SemanticExecutionAddress,
         instance: Option<&super::SemanticInstanceId>, executed: SemanticFlowPoint,
@@ -797,6 +801,8 @@ pub(crate) struct ProjectedRelaySite<'p> {
 }
 
 impl ProjectedRelaySite<'_> {
+    pub(crate) fn owner_lane(&self) -> usize { self.relay.from_owner_lane }
+
     pub(crate) fn caller(&self) -> &super::SemanticExecutionAddress { &self.caller.scope }
 
     pub(crate) fn ordinary_return(
