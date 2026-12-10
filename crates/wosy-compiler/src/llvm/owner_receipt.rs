@@ -1576,7 +1576,7 @@ pub(super) struct ProjectedProducer<'ctx, 'module> {
     sites: HashMap<(crate::SemanticFlowPoint, usize), crate::scalar::ProjectedOwnerSite<'module>>,
     selected: BTreeSet<usize>,
     installed: BTreeMap<usize, BoundProjectedMaterialization<'ctx>>,
-    field_sites: HashMap<crate::SemanticFlowPoint, (usize, crate::scalar::ProjectedFieldElementSite<'module>)>,
+    field_sites: HashMap<crate::SemanticFlowPoint, Vec<(usize, crate::scalar::ProjectedFieldElementSite<'module>)>>,
     installed_fields: BTreeMap<usize, InstalledFieldElement<'ctx, 'module>>,
     detached_field_containers: HashSet<PointerValue<'ctx>>,
 }
@@ -1598,13 +1598,20 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
                 return Err("one original materialization can publish only one receipt".into());
             }
         }
-        let mut field_sites = HashMap::new();
+        let mut field_sites = HashMap::<_, Vec<(usize, crate::scalar::ProjectedFieldElementSite<'module>)>>::new();
         for field in requested_fields {
             let (install, position) = field.installation(prepared, scope, instance)
                 .ok_or("projected field does not belong to this exact prepared body")?;
-            if !selected.insert(field.output()) || field_sites.insert(install, (position, field)).is_some() {
-                return Err("multiple projected fields in one holder require a joint schedule".into());
+            let projection = field.installed_projection(prepared, scope, instance, install, position)
+                .ok_or("projected field has no exact installed descriptor")?;
+            let fields = field_sites.entry(install).or_default();
+            if !selected.insert(field.output()) || fields.iter().any(|(prior_position, prior)|
+                *prior_position == position &&
+                    prior.installed_projection(prepared, scope, instance, install, position) == Some(projection))
+            {
+                return Err("one installed field descriptor may publish only one independent receipt".into());
             }
+            fields.push((position, field));
         }
         Ok(Self { prepared, scope, instance, sites, selected, field_sites,
             installed: BTreeMap::new(), installed_fields: BTreeMap::new(), detached_field_containers: HashSet::new() })
@@ -1614,21 +1621,29 @@ impl<'ctx, 'module> ProjectedProducer<'ctx, 'module> {
         self.detached_field_containers.remove(&container)
     }
 
-    fn field_install(
+    fn field_installations(
         &self, nodes: &CallableBodyCallNodes<'_>, binding: &crate::ScalarBinding,
-    ) -> Option<(usize, crate::scalar::ProjectedFieldElementSite<'module>)> {
-        self.field_sites.get(&nodes.semantic_binding_install(binding)?).copied()
+    ) -> &[(usize, crate::scalar::ProjectedFieldElementSite<'module>)] {
+        nodes.semantic_binding_install(binding).and_then(|site| self.field_sites.get(&site))
+            .map_or(&[], Vec::as_slice)
     }
 
-    fn take_field_at_exit(&mut self, exit: crate::SemanticFlowPoint)
-        -> Result<Option<(usize, crate::SemanticFlowEdge, InstalledFieldElement<'ctx, 'module>)>, String>
+    fn take_fields_at_exit(&mut self, exit: crate::SemanticFlowPoint)
+        -> Result<Vec<(usize, crate::SemanticFlowEdge, InstalledFieldElement<'ctx, 'module>)>, String>
     {
-        let mut matching = self.field_sites.values().filter_map(|(_, site)| site.exit_edge(exit).map(|edge| (site.output(), edge)));
-        let Some((output, edge)) = matching.next() else { return Ok(None); };
-        if matching.next().is_some() { return Err("multiple field publications need their exact ordered edge schedule".into()); }
-        let installed = self.installed_fields.remove(&output)
-            .ok_or("projected field was not captured in the selected installed holder")?;
-        Ok(Some((output, edge, installed)))
+        let selected = self.field_sites.values().flatten()
+            .filter_map(|(_, site)| site.exit_edge(exit).map(|edge| (site.output(), edge)))
+            .collect::<BTreeMap<_, _>>();
+        if let Some(expected) = selected.values().next() {
+            if selected.values().any(|edge| edge != expected) {
+                return Err("joint field publication needs the same exact outgoing edge".into());
+            }
+        }
+        selected.into_iter().map(|(output, edge)| {
+            let installed = self.installed_fields.remove(&output)
+                .ok_or("projected field was not captured in the selected installed holder")?;
+            Ok((output, edge, installed))
+        }).collect()
     }
 
     pub(super) fn request(
@@ -1667,15 +1682,20 @@ pub(super) fn capture_installed_field_binding<'ctx, 'module>(
     context: &'ctx Context, state: &mut EmitState<'ctx, 'module>, binding: &crate::ScalarBinding,
 ) -> Result<(), String> {
     let Some((producer, nodes)) = state.projected_producer.as_ref().zip(state.body_call_nodes) else { return Ok(()); };
-    let Some((position, site)) = producer.field_install(nodes, binding) else { return Ok(()); };
-    let selected = binding.receivers.get(position).ok_or("missing field container receiver")?;
-    let (storage, ty) = state.storage.get(&selected.name).ok_or("field container has no installed LLVM storage")?;
-    if ty != &selected.ty { return Err("field container storage does not match its exact prepared receiver".into()); }
-    let installed = InstalledFieldElement::capture(context, state, nodes, binding, position, *storage,
-        producer.prepared, producer.scope, producer.instance, site)?;
+    let mut sites = Vec::new();
+    for &(position, site) in producer.field_installations(nodes, binding) {
+        let selected = binding.receivers.get(position).ok_or("missing field container receiver")?;
+        let (storage, ty) = state.storage.get(&selected.name).ok_or("field container has no installed LLVM storage")?;
+        if ty != &selected.ty { return Err("field container storage does not match its exact prepared receiver".into()); }
+        let installed = InstalledFieldElement::capture(context, state, nodes, binding, position, *storage,
+            producer.prepared, producer.scope, producer.instance, site)?;
+        sites.push((site.output(), installed));
+    }
     let producer = state.projected_producer.as_mut().ok_or("missing projected field producer")?;
-    if producer.installed_fields.insert(site.output(), installed).is_some() {
-        return Err("multiple installed field activations need an edge-specific transport".into());
+    for (output, installed) in sites {
+        if producer.installed_fields.insert(output, installed).is_some() {
+            return Err("multiple installed field activations need an edge-specific transport".into());
+        }
     }
     Ok(())
 }
@@ -1686,12 +1706,16 @@ pub(super) fn publish_installed_field_at_exit<'ctx, 'module>(
 ) -> Result<(), String> {
     let Some((producer, nodes)) = state.projected_producer.as_mut().zip(state.body_call_nodes) else { return Ok(()); };
     let Some(exit) = nodes.semantic_scope_exit(block) else { return Ok(()); };
-    let Some((output, edge, installed)) = producer.take_field_at_exit(exit)? else { return Ok(()); };
-    let container = installed.container;
-    publish_projected_field_array(context, state, installed, edge, output)?;
-    state.projected_producer.as_mut().ok_or("missing published field producer")?
-        .detached_field_containers.insert(container);
-    state.fresh_return_outputs.remove(&output);
+    // The rows are frozen, disjoint descriptors. These receipt moves
+    // do not invoke authored callbacks, so there is no teardown order
+    // imposed by the output iteration.
+    for (output, edge, installed) in producer.take_fields_at_exit(exit)? {
+        let container = installed.container;
+        publish_projected_field_array(context, state, installed, edge, output)?;
+        state.projected_producer.as_mut().ok_or("missing published field producer")?
+            .detached_field_containers.insert(container);
+        state.fresh_return_outputs.remove(&output);
+    }
     Ok(())
 }
 

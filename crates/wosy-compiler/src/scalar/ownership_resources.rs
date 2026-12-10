@@ -1494,13 +1494,22 @@ fn local_qualified_field_route(
     let family = input.loan_family(facts.sites.iter().filter(|borrow| overlaps(&borrow.place)).map(|borrow| borrow.loan));
     let dependent = |loan| family.contains(&loan);
     let publication = if let Some(output) = published_output {
-        // Prove this lane independently. Multiple checked outputs
-        // need a composed transfer, including any container aliases.
-        let &[(position, at, origin)] = facts.checked_returns.as_slice() else {
+        let mut slot = facts.checked_returns.iter().filter(|&&(position, _, _)| position == output);
+        let Some(&(_, at, origin)) = slot.next() else {
             return Err(PendingRoute::IndependentFieldPublication { output });
         };
-        if position != output || at != facts.completion {
+        if slot.next().is_some() || at != facts.completion {
             return Err(PendingRoute::IndependentFieldPublication { output });
+        }
+        // Multiple independent fields may move on one edge. A second
+        // lane aliasing this backing cannot acquire its own receipt.
+        // Likewise an unconstrained return supplies no disjoint proof.
+        for &(position, endpoint, other) in &facts.checked_returns {
+            if position == output { continue; }
+            let loans = reaching_loans(&mut input.solver, endpoint, other);
+            if loans.is_empty() || loans.into_iter().any(dependent) {
+                return Err(PendingRoute::IndependentFieldPublication { output });
+            }
         }
         let reached = reaching_loans(&mut input.solver, at, origin);
         let [loan] = reached.as_slice() else {

@@ -270,6 +270,53 @@ if (inspect() != 1) { core.system_panic(); };
 }
 
 #[test]
+fn prepared_projected_sibling_fields_can_publish_distinct_receipts_on_one_edge() {
+    let text = r#"%%start
+struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }
+struct Packet { u8[] first; u8[] second; }
+(*u8, *u8)() make = fn {
+    Heap heap = {
+        .alloc = fn(size, align) { unsafe { core.alloc(size, align, core.global_region()) } };
+        .free = fn(address) { unsafe { core.free(address, core.global_region()); } };
+    };
+    Packet packet = { $heap .first = [7, 9]; $heap .second = [1, 2]; };
+    &packet.first[0], &packet.second[1]
+};
+u8() inspect = fn {
+    *u8 value = make();
+    if (value != null && *value == 7) { 1 } else { 0 }
+};
+if (inspect() != 1) { core.system_panic(); };
+%%end
+"#;
+    for target in [ScalarTargetLayout::NATIVE64, ScalarTargetLayout::WASM32] {
+        let prepared = prepare_initializer_test(text, target);
+        let definition = |name| (0, prepared.project().modules[0].items.iter().position(|item|
+            matches!(item, ScalarItem::Function(function) if function.name == name)).unwrap());
+        let make = definition("make");
+        let inspect = definition("inspect");
+        let fixture = crate::scalar::ProjectedSharedProducerFixture::separate_fields_in_same_call(&prepared, make, inspect)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        let layout = fixture.layout().unwrap();
+        use super::owner_receipt::{ProjectedCallerDefinition, ProjectedCallUse, ProjectedProducerDefinition};
+        let caller = ProjectedCallerDefinition::Callable(inspect.0, inspect.1);
+        let plan = ProjectedProducerDefinition {
+            prepared: &prepared, definition: make, scope: fixture.scope(), instance: None,
+            lanes: layout.lanes, sites: layout.projected_sites, field_sites: layout.projected_fields,
+            ordinary_callers: vec![
+                (caller, ProjectedCallUse::Discard(fixture.discard().unwrap())),
+                (caller, ProjectedCallUse::Retain(fixture.retain().unwrap())),
+            ],
+        };
+        let ir = render_prepared_projected_case(&prepared, &plan)
+            .unwrap_or_else(|failure| panic!("{target:?}: {failure}"));
+        assert_eq!(ir.matches("call void %returned_backing_drop").count(), 2, "{target:?}: {ir}");
+        assert_eq!(ir.lines().filter(|line| line.contains("exported_field_descriptor") && line.contains(" = load ")).count(), 2, "{target:?}: {ir}");
+        run_linked_ownership_fixture("two-field-groups-one-call", target, &ir);
+    }
+}
+
+#[test]
 fn prepared_projected_field_authored_free_consumes_one_hidden_receipt_in_ir() {
     let text = r#"%%start
 struct Heap { *?u8(u64, u64) alloc; unit(*?u8) free; }

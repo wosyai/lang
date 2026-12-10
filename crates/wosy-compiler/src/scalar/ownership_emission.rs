@@ -100,7 +100,7 @@ pub(super) struct OwnerResultAbi<'p> {
     prepared: &'p PreparedScalarProject,
     callee: Context,
     outputs: BTreeMap<usize, std::sync::Arc<ownership_analysis::PlannedOwnerHandoff>>,
-    field: Option<(QualifiedElementEmissionPlan<'p>, OwnerResultSlot)>,
+    fields: BTreeMap<usize, (QualifiedElementEmissionPlan<'p>, OwnerResultSlot)>,
 }
 
 /// The backend's selected producer, already bound to the live Prepare
@@ -480,6 +480,52 @@ impl<'p> ProjectedSharedProducerFixture<'p> {
         Ok(Self { prepared, producer, discard: caller.clone(), retain: caller, inventory })
     }
 
+    pub(crate) fn separate_fields_in_same_call(
+        prepared: &'p PreparedScalarProject, producer: (usize, usize), caller: (usize, usize),
+    ) -> Result<Self, String> {
+        let producer = fixture_context(prepared, producer)?;
+        let caller = fixture_context(prepared, caller)?;
+        let derivation = ownership_analysis::derive_from_roots(prepared, [caller.clone()],
+            |_, _| super::ownership_prepare::IndexRelation::Unknown, |_, _| None)
+            .map_err(|why| format!("{why:?}"))?.analysis;
+        let Some(BodyDerivation::Observed { local, .. }) = derivation.bodies.get(&producer) else {
+            return Err("missing prepared field producer".into());
+        };
+        let [first, second] = local.qualified_fields.as_slice() else {
+            return Err("fixture needs two independent qualified field constructions".into());
+        };
+        let [first_field, second_field] = local.resource_ports().fields.as_slice() else {
+            return Err("fixture needs two actual prepared field slots".into());
+        };
+        let placement = |point, field: &ResourcePort| -> Result<LocalStoragePlan, String> {
+            let [edge] = local.topology().outgoing(point) else { return Err("ambiguous field materialization".into()); };
+            Ok(LocalStoragePlan { receiver: field.clone(), placement: LocalPlacement::Owned(
+                ownership_analysis::edge_anchor(local, *edge).map_err(|why| format!("{why:?}"))?) })
+        };
+        let first = placement(first.at, first_field)?;
+        let second = placement(second.at, second_field)?;
+        let abi = derivation.owner_result_abi_for_qualified_elements(&producer, [
+            (&first, 0, OwnerResultSlot::Projected), (&second, 1, OwnerResultSlot::Projected),
+        ]).map_err(|why| format!("{why:?}"))?;
+        let Some(BodyDerivation::Observed { local, .. }) = derivation.bodies.get(&caller) else {
+            return Err("missing prepared receiving body".into());
+        };
+        let mut calls = local.calls.iter().enumerate().filter(|(index, _)|
+            derivation.unique_observed_callee(&caller, *index).is_ok_and(|body| body == producer));
+        let (_, invocation) = calls.next().ok_or("missing exact field producer call")?;
+        if calls.next().is_some() { return Err("fixture needs one actual call".into()); }
+        let point = invocation.invocation.selection;
+        let mut invocations = HashMap::new();
+        for output in [0, 1] {
+            let disposition = derivation.projected_invocation_use(&caller, point, output, &abi);
+            invocations.insert((caller.clone(), point, output), disposition);
+        }
+        let inventory = ProjectedTransportInventory {
+            producers: BTreeMap::from([(producer.clone(), Ok(abi))]), invocations, opaque_providers: HashSet::new(),
+        };
+        Ok(Self { prepared, producer, discard: caller.clone(), retain: caller, inventory })
+    }
+
     pub(crate) fn scope(&self) -> &super::SemanticExecutionAddress { &self.producer.scope }
 
     pub(crate) fn layout(&self) -> Result<OwnerResultTransport<'_>, String> {
@@ -610,7 +656,7 @@ impl OwnerResultAbi<'_> {
         let mut projected_fields = Vec::new();
         for (&output, handoff) in outputs {
             let shape = self.grouped_output_slot(prepared, callee, output)?;
-            if let Some((field, _)) = self.field.as_ref().filter(|(field, _)| field.output == output) {
+            if let Some((field, _)) = self.fields.get(&output) {
                 projected_fields.push(field.projected_site().ok_or(OpenReleaseSchedule::MissingAnchor)?);
             } else if shape == OwnerResultSlot::Projected {
                 projected_sites.push(self.projected_site_from_lane(output, handoff)?);
@@ -648,7 +694,7 @@ impl OwnerResultAbi<'_> {
                 outputs: lane.returned_alias_outputs.clone(),
             });
         }
-        if let Some((_, shape)) = self.field.as_ref().filter(|(field, _)| field.output == output) {
+        if let Some((_, shape)) = self.fields.get(&output) {
             return Ok(*shape);
         }
         if lane.requires_original_base() {
@@ -1427,25 +1473,43 @@ impl<'p> OwnershipDerivation<'p> {
     pub(super) fn owner_result_abi_for_qualified_element(
         &self, callee: &Context, placement: &LocalStoragePlan, output: usize, shape: OwnerResultSlot,
     ) -> Result<OwnerResultAbi<'p>, OpenReleaseSchedule> {
-        if !matches!(shape, OwnerResultSlot::Projected | OwnerResultSlot::ProjectedArray) {
-            return Err(OpenReleaseSchedule::MissingAnchor);
+        self.owner_result_abi_for_qualified_elements(callee, [(placement, output, shape)])
+    }
+
+    pub(super) fn owner_result_abi_for_qualified_elements<'a>(
+        &self, callee: &Context,
+        selected: impl IntoIterator<Item = (&'a LocalStoragePlan, usize, OwnerResultSlot)>,
+    ) -> Result<OwnerResultAbi<'p>, OpenReleaseSchedule> {
+        let mut fields = BTreeMap::<usize, (QualifiedElementEmissionPlan<'p>, OwnerResultSlot)>::new();
+        let mut outputs = BTreeMap::new();
+        for (placement, output, shape) in selected {
+            if !matches!(shape, OwnerResultSlot::Projected | OwnerResultSlot::ProjectedArray)
+                || fields.contains_key(&output)
+            { return Err(OpenReleaseSchedule::MissingAnchor); }
+            let field = self.qualified_element_emission_plan(callee, placement, output)?;
+            let publication = &field.publication;
+            if fields.values().any(|(prior, _)| prior.publication.descriptor == publication.descriptor) {
+                // An alias of an already transported descriptor is not a
+                // second independent backing. It needs one shared group.
+                return Err(OpenReleaseSchedule::NoBranchPartition);
+            }
+            let plan = ownership_analysis::PlannedOwnerHandoff {
+                owns_on_all_normal_returns: true, local_releases: Vec::new(),
+                returned_owner: publication.handoffs.clone(),
+                returned_addresses: vec![publication.address.clone()],
+                returned_alias_outputs: vec![output],
+                original_backing: Some(ownership_analysis::OriginalBacking {
+                    resource: publication.field.clone(), acquired: field.allocator.acquired, ty: field.array_type.clone(),
+                }),
+                returned_allocator: Some(ownership_analysis::TransportedAllocator {
+                    owner: publication.allocator.clone(), captured_callback: field.allocator.clone(),
+                }),
+            };
+            outputs.insert(output, std::sync::Arc::new(plan));
+            fields.insert(output, (field, shape));
         }
-        let field = self.qualified_element_emission_plan(callee, placement, output)?;
-        let publication = &field.publication;
-        let plan = ownership_analysis::PlannedOwnerHandoff {
-            owns_on_all_normal_returns: true, local_releases: Vec::new(),
-            returned_owner: publication.handoffs.clone(),
-            returned_addresses: vec![publication.address.clone()],
-            returned_alias_outputs: vec![output],
-            original_backing: Some(ownership_analysis::OriginalBacking {
-                resource: publication.field.clone(), acquired: field.allocator.acquired, ty: field.array_type.clone(),
-            }),
-            returned_allocator: Some(ownership_analysis::TransportedAllocator {
-                owner: publication.allocator.clone(), captured_callback: field.allocator.clone(),
-            }),
-        };
-        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(),
-            outputs: BTreeMap::from([(output, std::sync::Arc::new(plan))]), field: Some((field, shape)) })
+        if fields.is_empty() { return Err(OpenReleaseSchedule::MissingAnchor); }
+        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs, fields })
     }
 
     pub(super) fn owner_result_abi_for_direct_local_return(
@@ -1482,7 +1546,7 @@ impl<'p> OwnershipDerivation<'p> {
             let placement = direct_local_return_placement(local, observed, output)?;
             add_producer_family(local, observed, placement, output, &mut outputs)?;
         }
-        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs, field: None })
+        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs, fields: BTreeMap::new() })
     }
 
     pub(super) fn owner_result_abi(
@@ -1498,7 +1562,7 @@ impl<'p> OwnershipDerivation<'p> {
             let request = placement_for_binding(local, &row.allocation)?;
             add_producer_family(local, observed, request, row.output, &mut outputs)?;
         }
-        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs, field: None })
+        Ok(OwnerResultAbi { prepared: self.prepared, callee: callee.clone(), outputs, fields: BTreeMap::new() })
     }
 
     fn callee_birth(
