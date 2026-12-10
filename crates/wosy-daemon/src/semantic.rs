@@ -1,7 +1,7 @@
 //! Storage boundary for Prepare facts. This module consumes recorded reads
 //! from the real compiler, never reinterprets ASTs or makes proof decisions.
 
-use crate::graph::{Edge, EdgeKind, Error, Node, NodeKind, RevisionEvent};
+use crate::graph::{Edge, EdgeKind, Error, Node, NodeId, NodeKind, RevisionEvent};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use wosy_compiler::{
     PreparedScalarProject, SemanticFact, SemanticInstanceId, SemanticLookup, SemanticOccurrenceId, SemanticQuery,
@@ -328,4 +328,59 @@ mod tests {
         let observations = capture(&session.finish(), |_| Some(a.clone())).unwrap();
         assert!(!revalidate(&later, &observations, |_| Some(b.clone())).unwrap());
     }
+}
+
+/// Exact context evidence from a live canonical producer session. Positional
+/// facts are linked to that Prepare, not exported as timeless promises.
+pub struct LiveReceipts {
+    pub root: NodeId,
+    pub nodes: Vec<Node>,
+}
+
+#[derive(Serialize)]
+enum LiveReadStatus {
+    Fact,
+    Absent,
+    Ambiguous,
+    Unavailable,
+}
+
+/// Record what the engine actually observed, including misses. These
+/// receipts document a finalized projection; they are not accepted by
+/// `reuse_at` as independently reusable evidence. That requires the live
+/// consumer's occurrence anchors and matching context dependencies.
+pub fn live_receipts(
+    prepared: &crate::prepare::PreparedRevision, preparation_root: NodeId, reads: &SemanticReads,
+) -> Result<LiveReceipts, Error> {
+    let mut nodes = Vec::new();
+    let mut members = vec![Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: preparation_root }];
+    for (slot, read) in reads.receipts().enumerate() {
+        if read.contract != SEMANTIC_QUERY_CONTRACT {
+            return Err(Error::Invalid("recorded compiler query contract does not match Prepare"));
+        }
+        let mut edges = vec![Edge { kind: EdgeKind::About, slot: 0, to: preparation_root }];
+        let status = match &read.result {
+            SemanticLookup::Found(value) => {
+                let fact = Node::new(NodeKind::PreparedFact, serde_json::to_vec(value)?, Vec::new())?;
+                edges.push(Edge { kind: EdgeKind::DerivedFrom, slot: 0, to: fact.id()? });
+                nodes.push(fact);
+                LiveReadStatus::Fact
+            }
+            SemanticLookup::Absent => LiveReadStatus::Absent,
+            SemanticLookup::AmbiguousModule => LiveReadStatus::Ambiguous,
+            SemanticLookup::Unavailable => LiveReadStatus::Unavailable,
+        };
+        let receipt = Node::new(NodeKind::ReadReceipt, serde_json::to_vec(&(
+            "live-prepare-receipt-v1", prepared.occurrence_context, read.contract, read.query, status,
+        ))?, edges)?;
+        let slot = u32::try_from(slot).map_err(|_| Error::Invalid("read set member exceeds format"))?;
+        members.push(Edge { kind: EdgeKind::Contains, slot, to: receipt.id()? });
+        nodes.push(receipt);
+    }
+    let set = Node::new(NodeKind::Provenance, serde_json::to_vec(&(
+        "live-prepare-receipt-set-v1", prepared.occurrence_context, preparation_root,
+    ))?, members)?;
+    let root = set.id()?;
+    nodes.push(set);
+    Ok(LiveReceipts { root, nodes })
 }
