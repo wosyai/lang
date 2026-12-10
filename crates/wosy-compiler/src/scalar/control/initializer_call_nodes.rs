@@ -941,6 +941,11 @@ impl<'a> CallableBodyCallNodes<'a> {
         Some(super::super::SemanticFlowPoint::Install { block, item })
     }
 
+    pub(crate) fn semantic_scope_exit(&self, block: &ScalarBlock) -> Option<super::super::SemanticFlowPoint> {
+        let block = self.block_ordinal(block)?;
+        Some(super::super::SemanticFlowPoint::Leave(super::super::SemanticNode::Block(block)))
+    }
+
     pub(in crate::scalar) fn bind(
         source: &'a SourceIdentity,
         body: &'a ScalarBlock,

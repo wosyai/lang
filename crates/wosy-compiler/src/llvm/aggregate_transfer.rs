@@ -1003,8 +1003,11 @@ pub(super) fn release_scope<'ctx>(
     if aggregate.plan.scope_exits.is_empty() {
         return Ok(());
     }
-    let ordinal = state.body_call_nodes.and_then(|nodes| nodes.block_ordinal(block))
-        .ok_or_else(|| "missing bound block for aggregate scope exit".to_owned())?;
+    let Some(crate::scalar::SemanticFlowPoint::Leave(crate::scalar::SemanticNode::Block(ordinal))) =
+        state.body_call_nodes.and_then(|nodes| nodes.semantic_scope_exit(block))
+    else {
+        return Err("missing bound block for aggregate scope exit".into());
+    };
     let Some(exit) = aggregate.plan.scope_exits.get(&ordinal) else {
         return Ok(());
     };
