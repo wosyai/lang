@@ -346,6 +346,12 @@ fn validate_selection(expected: &[ExpectedInvocation], missing: &[ComptimeFragme
     let mut all = BTreeSet::new();
     let mut needed = BTreeSet::new();
     for invocation in expected {
+        // A command must rank fresh typed evidence even when the actual
+        // selected watch set is empty; graph-only legacy input ids cannot
+        // authorize skipping the client evaluator in the live command.
+        if invocation.inputs.watch_fingerprints.is_none() {
+            return Err(Error::Invalid("comptime selection lacks client watch observations"));
+        }
         let position = (invocation.fragment, wosy_protocol::Identity(invocation.inputs.specialize));
         if !all.insert(position) {
             return Err(Error::Invalid("Prepare selected one comptime invocation more than once"));

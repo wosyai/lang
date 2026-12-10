@@ -219,6 +219,17 @@ impl ComptimeInputs {
         }
     }
 
+    /// Pair the client-observed wire identity with the canonical stored
+    /// watch policy and watched-file edges. The staged nodes must accompany
+    /// this admitted context so reinserting a warm result still owns them.
+    #[cfg(feature = "compiler-kernel")]
+    pub fn install_watches(&mut self, evidence: WatchEvidence) -> Vec<Node> {
+        self.watch_rules = evidence.rules;
+        self.matching_files = evidence.files;
+        self.watch_fingerprints = Some(evidence.fingerprints);
+        evidence.nodes
+    }
+
     pub fn wire_inputs(&self) -> wosy_protocol::comptime_key::EffectiveComptimeInputs {
         wosy_protocol::comptime_key::EffectiveComptimeInputs {
             package: self.package,
@@ -627,12 +638,12 @@ mod tests {
         assert_ne!(first.files["owner/table.bin"], second.files["owner/table.bin"]);
         assert_ne!(first.rules.wire(), first.fingerprints.rules);
         let mut input = inputs();
-        input.watch_rules = second.rules;
-        input.matching_files = second.files;
-        input.watch_fingerprints = Some(second.fingerprints.clone());
+        let expected = second.fingerprints.clone();
+        let watch_nodes = input.install_watches(second);
+        assert_eq!(watch_nodes.len(), 3);
         let wire = input.wire_inputs();
-        assert_eq!(wire.watch_rules, second.fingerprints.rules);
-        assert_eq!(wire.matching_files, second.fingerprints.files);
+        assert_eq!(wire.watch_rules, expected.rules);
+        assert_eq!(wire.matching_files, expected.files);
         assert!(input.key().is_ok());
         input.matching_files.clear();
         assert!(input.key().is_err());
