@@ -524,6 +524,48 @@ fn assert_fixed_authored_index_policy(label: &str, body: &str) {
 }
 
 #[test]
+fn an_indexed_call_freezes_the_callable_before_its_argument_mutates_the_slot() {
+    use wosy_compiler::StdlibPolicySource;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "indexed-call-before-argument.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool() probe = fn {
+            u8(u8)[2] handlers = [fn(input) { input }, fn(input) { core.add_wrapping<u8>(input, 10) }];
+            u8() argument = fn {
+                handlers[0] = handlers[1];
+                7
+            };
+            u8 first = handlers[0](argument());
+            u8 second = handlers[0](7);
+            first == 7 && second == 17
+        };
+        probe();
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+        identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+        text: include_str!("../../../stdlib/src/checked_access.w").into(),
+        comment_categories: Vec::new(), used: Default::default(),
+    }).expect("actual std policy");
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("selected main flow"); };
+    let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+    assert!(run.pending.is_empty() && run.contract_failures.is_empty(), "{:?}",
+        run.pending.iter().map(|row| (&row.root, row.point)).collect::<Vec<_>>());
+    let [first, second] = run.calls.iter().filter(|call| call.selector == SemanticInvocationTarget::Indirect)
+        .collect::<Vec<_>>()[..] else { panic!("two real indexed dispatches"); };
+    assert_ne!(first.activation.target.root(), second.activation.target.root());
+    for (call, expected) in [(first, 7), (second, 17)] {
+        assert!(run.call_returns.iter().any(|row| &row.activation == call.activation.id()
+            && matches!(&row.outputs[..], [Value::Integer(value)] if *value == Term::constant(expected))));
+    }
+}
+
+#[test]
 fn fixed_indexed_read_uses_the_selected_policy() {
     assert_fixed_authored_index_policy("read", "u8[2] values = [3, 7]; values[coordinate] == 7");
 }
