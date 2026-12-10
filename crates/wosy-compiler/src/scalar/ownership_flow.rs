@@ -1623,7 +1623,7 @@ u8() inspect = fn {
         &packet
     };
     *Packet result = make();
-    1
+    if (result == null) { 0 } else { 1 }
 };
 "#);
         let caller = Context::validated(&root, None).unwrap();
