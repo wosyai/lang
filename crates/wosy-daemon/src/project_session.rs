@@ -107,7 +107,7 @@ impl<E: Engines> CompilerProducers for ProjectSession<E> {
     }
 
     fn validate_draft_comptime(&mut self, store: &GraphStore, draft: &ComptimeDraft,
-        invocation: &ExpectedInvocation, value: &ComptimeValue) -> Result<(), Error> {
+        invocation: &ExpectedInvocation, schema: &Node, value: &ComptimeValue) -> Result<(), Error> {
         let plan = self.plan.as_ref().ok_or(Error::Invalid("no authenticated compiler project plan"))?;
         self.engines.validate_draft_comptime(store, plan, draft, invocation, schema, value)
     }
