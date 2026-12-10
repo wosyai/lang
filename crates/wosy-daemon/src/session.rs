@@ -117,6 +117,7 @@ pub struct ComptimeDraft {
 pub struct DraftReadScope {
     pub principal: Retainer,
     pub now: u64,
+    pub previous: Option<wosy_protocol::Identity>,
 }
 
 pub use crate::graph::AcceptedDraftBatch;
@@ -338,7 +339,7 @@ impl<P: CompilerProducers> Session<P> {
                     }
                     Ok(PreparationResponse::ComptimePending { draft, planning, occurrence_context, .. }) => {
                         let draft = std::sync::Arc::new(ComptimeDraft { snapshot: draft, planning, occurrence_context });
-                        let scope = DraftReadScope { principal: self.principal, now };
+                        let scope = DraftReadScope { principal: self.principal, now, previous: base };
                         let selected = self.producers.select_draft_comptime(
                             self.store.clone(), draft.clone(), scope,
                         ).await?;
@@ -430,7 +431,8 @@ impl<P: CompilerProducers> Session<P> {
                         ).await?;
                         let draft_id = draft.snapshot;
                         let occurrence = draft.occurrence_context;
-                        let read_scope = DraftReadScope { principal: self.principal, now: scope.now_unix_millis };
+                        let read_scope = DraftReadScope { principal: self.principal, now: scope.now_unix_millis,
+                            previous: pending.prior };
                         let prepared = match self.producers.finish_draft(
                             self.store.clone(), draft, batch, scope.prepared, read_scope,
                         ).await? {

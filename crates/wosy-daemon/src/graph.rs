@@ -477,6 +477,26 @@ impl GraphRead<'_> {
     #[cfg(feature = "compiler-kernel")]
     pub(crate) fn selected_root(&self) -> SnapshotId { SnapshotId(self.root) }
 
+    /// Select a component of an additionally authorized snapshot within
+    /// the same read transaction, without recursively taking the
+    /// publication lock while a writer might be waiting.
+    #[cfg(feature = "compiler-kernel")]
+    pub(crate) fn retained_component(
+        &self, root: wosy_protocol::Identity, principal: Retainer, now: u64, role: RootKind,
+    ) -> Result<Option<Node>, Error> {
+        let root = SnapshotId(NodeId(root.0));
+        if !retention::has_authority(&self.tx, root, principal, now)? { return Ok(None); }
+        let snapshot = read_root(&self.tx, root)?
+            .ok_or(Error::Invalid("authorized retained root is missing"))?;
+        let snapshot: Snapshot = serde_json::from_slice(snapshot.data())?;
+        let Some(&id) = snapshot.roots.get(&role) else { return Ok(None); };
+        let node = load(&self.tx, id)?;
+        if !root_matches(role, node.kind()) {
+            return Err(Error::Invalid("retained root disagrees with selected component"));
+        }
+        Ok(Some(node))
+    }
+
     pub fn selected_snapshot(&self) -> Result<Snapshot, Error> {
         Ok(self.snapshot.clone())
     }
