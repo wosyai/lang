@@ -706,11 +706,19 @@ impl<'p> ProjectedProducerDefinition<'p> {
         {
             return Err("each projected parameter must have one backing producer".into());
         }
-        let mut callers = HashSet::new();
+        let mut callers = HashMap::<_, Vec<(_, _, bool)>>::new();
         let mut starts = 0;
         for &(caller, ref authorization) in &self.ordinary_callers {
             use crate::SemanticExecutionAddress as Scope;
-            if !callers.insert(caller) { return Err("projected call site assigned more than once to one body".into()); }
+            let is_discard = matches!(authorization, ProjectedCallUse::Discard(_));
+            let (executed, retirement) = authorization.ordinary_event(self.prepared, self.scope)
+                .ok_or("projected call lacks an exact execution and retirement edge")?;
+            let events = callers.entry(caller).or_default();
+            if events.iter().any(|&(use_at, retire_at, discard)|
+                use_at == executed || retire_at == retirement || !discard || !is_discard) {
+                return Err("projected calls need distinct endpoints or an explicit joint cleanup order".into());
+            }
+            events.push((executed, retirement, is_discard));
             let scope = match caller {
                 ProjectedCallerDefinition::Callable(module, item) =>
                     self.prepared.bind_emission_template(module, item, None).map(Scope::Callable),
@@ -724,7 +732,6 @@ impl<'p> ProjectedProducerDefinition<'p> {
             };
             if scope.as_ref() != Some(authorization.caller())
                 || (caller == ProjectedCallerDefinition::Callable(module, item)) == self.is_named()
-                || authorization.ordinary_event(self.prepared, self.scope).is_none()
                 || self.lanes.iter().filter(|(_, shape)| matches!(shape, Shape::Whole | Shape::Projected)).count() != 1
             {
                 return Err("projected experiment requires one exact call and one owned result".into());
@@ -749,8 +756,10 @@ impl<'p> ProjectedProducerDefinition<'p> {
         Ok(Some(child.body()))
     }
 
-    pub(super) fn callable_case(&'p self, module: usize, item: usize) -> Option<ProjectedCallerCase<'p>> {
-        self.ordinary_callers.iter().find_map(|(address, use_site)|
+    pub(super) fn callable_cases(
+        &'p self, module: usize, item: usize,
+    ) -> impl Iterator<Item = ProjectedCallerCase<'p>> + 'p {
+        self.ordinary_callers.iter().filter_map(move |(address, use_site)|
             (*address == ProjectedCallerDefinition::Callable(module, item))
                 .then_some(ProjectedCallerCase { definition: self, use_site }))
     }
@@ -884,11 +893,11 @@ impl<'ctx, 'p> ProjectedCaller<'ctx, 'p> {
 
     pub(super) fn descriptor_lanes(
         &self, nodes: &CallableBodyCallNodes<'_>, expression: &ScalarExpression,
-    ) -> Option<&'p [(usize, crate::scalar::OwnerResultSlot)]> {
+    ) -> Option<(crate::SemanticFlowPoint, &'p [(usize, crate::scalar::OwnerResultSlot)])> {
         (matches!(&self.endpoint, ProjectedCallEndpoint::Descriptor)
             && nodes.expression_ordinal(expression)
                 .map(|ordinal| crate::SemanticFlowPoint::Execute(crate::SemanticNode::Expression(ordinal))) == Some(self.executed))
-            .then_some(self.lanes)
+            .then_some((self.executed, self.lanes))
     }
 
     pub(super) fn verify_consumed(&self) -> Result<(), String> {

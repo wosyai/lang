@@ -376,6 +376,7 @@ pub(super) fn invoke_projected_descriptor<'ctx, 'module>(
     state: &mut EmitState<'ctx, 'module>,
     location: PointerValue<'ctx>,
     signature: &ScalarType,
+    site: crate::SemanticFlowPoint,
     lanes: &[(usize, crate::scalar::OwnerResultSlot)],
     arguments: &[ScalarExpression],
     project: Option<ProjectCallScope<'_>>,
@@ -394,14 +395,16 @@ pub(super) fn invoke_projected_descriptor<'ctx, 'module>(
     let result = call_selected_descriptor(context, state, location, bare, parameters,
         |state, parameters| expression::emit_contextual_arguments(context, state, arguments, parameters, project),
         |state, values| {
-            if !state.projected_caller.as_ref().is_some_and(|caller| caller.lanes == lanes && caller.staged.is_empty()) {
+            if !state.projected_callers.iter().find(|caller| caller.executed == site)
+                .is_some_and(|caller| caller.lanes == lanes && caller.staged.is_empty()) {
                 return Err("projected descriptor lost its call or has an unmatched owner".into());
             }
             expression::stage_owner_result_slots(context, state, lanes.iter().copied(), values)
         },
         |state, slots| {
             state.call_owner_receipts.clear();
-            state.projected_caller.as_mut().ok_or("projected descriptor lost its exact invocation")?.staged = slots;
+            state.projected_callers.iter_mut().find(|caller| caller.executed == site)
+                .ok_or("projected descriptor lost its exact invocation")?.staged = slots;
             Ok(())
         },
     )?;

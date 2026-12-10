@@ -331,7 +331,7 @@ struct EmitState<'ctx, 'module> {
     #[cfg(test)]
     projected_producer: Option<owner_receipt::ProjectedProducer<'ctx, 'module>>,
     #[cfg(test)]
-    projected_caller: Option<owner_receipt::ProjectedCaller<'ctx, 'module>>,
+    projected_callers: Vec<owner_receipt::ProjectedCaller<'ctx, 'module>>,
     // A constructed aggregate's extractvalue is not the original pointer
     // SSA instruction. Keep exact producer places for allocator provenance.
     selected_return_places: HashMap<(StructValue<'ctx>, usize), PointerValue<'ctx>>,
@@ -1644,8 +1644,8 @@ fn emit_project_llvm_inner<'a>(
                     authored_function_type_with_owner_slots(&context, &function.signature,
                         target_layout, &layouts, None, selected.lanes.iter().map(|lane| lane.1))?
                 } else if let Some(lanes) = projected_definition
-                    .and_then(|selected| selected.callable_case(module_ordinal, item_ordinal))
-                    .and_then(owner_receipt::ProjectedCallerCase::relay_lanes)
+                    .and_then(|selected| selected.callable_cases(module_ordinal, item_ordinal)
+                        .find_map(owner_receipt::ProjectedCallerCase::relay_lanes))
                 {
                     authored_function_type_with_owner_slots(&context, &function.signature,
                         target_layout, &layouts, None, lanes.into_iter().map(|lane| lane.1))?
@@ -1872,8 +1872,8 @@ fn emit_project_llvm_inner<'a>(
             #[cfg(test)]
             (
                 projected_definition.filter(|selected| original && arm.is_none() && selected.is_named() && selected.definition == (ordinal, item)),
-                projected_definition.filter(|_| original && arm.is_none())
-                    .and_then(|definition| definition.callable_case(ordinal, item)),
+                projected_definition.filter(|_| original && arm.is_none()).into_iter()
+                    .flat_map(|definition| definition.callable_cases(ordinal, item)).collect(),
             ),
             &context,
             &builder,
@@ -1908,7 +1908,7 @@ fn emit_project_llvm_inner<'a>(
             let forwarding = plan.forward.map(|(call, key)| (call, value_entries[&key]));
             emit_project_function(
                 prepared_render, None, Some((entry, forwarding)),
-                #[cfg(test)] (None, None),
+                #[cfg(test)] (None, Vec::new()),
                 &context, &builder, &functions, &call_targets, &signatures,
                 &runtime_array_results, &dynamic_owner_outputs, function.into(),
                 substitutions_by_symbol.get(name), cfg, nodes.as_ref(),
@@ -1926,7 +1926,7 @@ fn emit_project_llvm_inner<'a>(
                     None,
                     #[cfg(test)] (
                         projected_definition.filter(|_| projected_child.is_some_and(|(body, _)| std::ptr::eq(body, child.occurrence.body()))),
-                        None,
+                        Vec::new(),
                     ),
                     &context,
                     &builder,
@@ -1981,7 +1981,7 @@ fn emit_project_llvm_inner<'a>(
         for child in &prepared.bodies {
             let name = child.input.entry.get_name().to_str().map_err(|error| error.to_string())?;
             emit_project_function(
-                prepared_render, None, None, #[cfg(test)] (None, None), &context, &builder, &functions, &call_targets,
+                prepared_render, None, None, #[cfg(test)] (None, Vec::new()), &context, &builder, &functions, &call_targets,
                 &signatures, &runtime_array_results, &dynamic_owner_outputs,
                 child.occurrence.into(), None, child.cfg, Some(&child.nodes), Some(&child.input),
                 Some(&child.entries),
@@ -3011,8 +3011,8 @@ fn store_binding_outputs<'ctx, 'module>(
         }
         transition_runtime_array_binding_initialization(state, name, ty, &binding.value, position)?;
         #[cfg(test)]
-        let projected_owner = state.projected_caller.as_ref().zip(state.body_call_nodes)
-            .is_some_and(|(caller, nodes)| caller.owns_binding_receiver(nodes, binding, position));
+        let projected_owner = state.body_call_nodes.is_some_and(|nodes| state.projected_callers.iter()
+            .any(|caller| caller.owns_binding_receiver(nodes, binding, position)));
         #[cfg(not(test))]
         let projected_owner = false;
         if !projected_owner {
@@ -3665,7 +3665,7 @@ fn emit_function<'ctx, 'module>(
         #[cfg(test)]
         projected_producer: None,
         #[cfg(test)]
-        projected_caller: None,
+        projected_callers: Vec::new(),
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
         regional_borrowed_pairs: &reference_cfg.regional_borrowed_pairs,
@@ -3895,7 +3895,7 @@ fn emit_main<'ctx, 'module>(
         #[cfg(test)]
         projected_producer: None,
         #[cfg(test)]
-        projected_caller: None,
+        projected_callers: Vec::new(),
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],
@@ -4008,7 +4008,7 @@ fn emit_project_function<'ctx, 'module>(
     value_entry: Option<(FunctionValue<'ctx>, Option<(usize, FunctionValue<'ctx>)>)>,
     #[cfg(test)] projected: (
         Option<&'module owner_receipt::ProjectedProducerDefinition<'module>>,
-        Option<owner_receipt::ProjectedCallerCase<'module>>,
+        Vec<owner_receipt::ProjectedCallerCase<'module>>,
     ),
     context: &'ctx Context,
     builder: &'ctx Builder<'ctx>,
@@ -4037,9 +4037,9 @@ fn emit_project_function<'ctx, 'module>(
     target_layout: ScalarTargetLayout,
 ) -> Result<(), String> {
     #[cfg(test)]
-    let (projected_definition, projected_caller_case) = projected;
+    let (projected_definition, projected_cases) = projected;
     #[cfg(test)]
-    let relay_lanes = projected_caller_case.and_then(owner_receipt::ProjectedCallerCase::relay_lanes);
+    let relay_lanes = projected_cases.iter().copied().find_map(owner_receipt::ProjectedCallerCase::relay_lanes);
     let emitted_signature = if let (Some(_), Some(substitutions)) = (lexical_frame, generic_substitutions) {
         Cow::Owned(crate::scalar::substitute_type(function.signature, substitutions))
     } else {
@@ -4125,7 +4125,7 @@ fn emit_project_function<'ctx, 'module>(
             body_call_nodes.ok_or("projected producer has no prepared body nodes")?, function.body,
         )).transpose()?,
         #[cfg(test)]
-        projected_caller: projected_caller_case.map(owner_receipt::ProjectedCallerCase::bind_caller).transpose()?,
+        projected_callers: projected_cases.into_iter().map(owner_receipt::ProjectedCallerCase::bind_caller).collect::<Result<Vec<_>, _>>()?,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &reference_cfg.regional_receiving_pairs,
         regional_borrowed_pairs: &reference_cfg.regional_borrowed_pairs,
@@ -4241,7 +4241,7 @@ fn emit_project_function<'ctx, 'module>(
             }
     }
     #[cfg(test)]
-    let relays = state.projected_caller.as_ref().is_some_and(owner_receipt::ProjectedCaller::relays);
+    let relays = state.projected_callers.iter().any(owner_receipt::ProjectedCaller::relays);
     #[cfg(not(test))]
     let relays = false;
     let single_output = if state.capture_lifetimes.is_none() && function.body.items.len() == 1 && !relays {
@@ -4318,7 +4318,7 @@ fn emit_project_function<'ctx, 'module>(
         return Ok(returned);
     }
     #[cfg(test)]
-    if let Some(caller) = state.projected_caller.as_ref() { caller.verify_consumed()?; }
+    for caller in &state.projected_callers { caller.verify_consumed()?; }
     emit_return(context, &mut state, result, outputs)
 }
 
@@ -4404,7 +4404,7 @@ fn emit_project_main<'ctx, 'module>(
         #[cfg(test)]
         projected_producer: None,
         #[cfg(test)]
-        projected_caller: projected_startup.map(owner_receipt::ProjectedCallerCase::bind_caller).transpose()?,
+        projected_callers: projected_startup.into_iter().map(owner_receipt::ProjectedCallerCase::bind_caller).collect::<Result<Vec<_>, _>>()?,
         selected_return_places: HashMap::new(),
         regional_receiving_pairs: &[],
         regional_borrowed_pairs: &[],
@@ -4441,7 +4441,7 @@ fn emit_project_main<'ctx, 'module>(
         &mut vec![false; modules.len()],
     )?;
     #[cfg(test)]
-    if let Some(caller) = state.projected_caller.as_ref() { caller.verify_consumed()?; }
+    for caller in &state.projected_callers { caller.verify_consumed()?; }
     if let Some(lifetime) = &mut state.capture_lifetimes {
         lifetime.leave_external_scope(context, builder)?;
     }
@@ -4646,8 +4646,10 @@ fn initialize_project_module<'ctx, 'module>(
                 }
                 register_startup_region_receivers(state, binding)?;
                 #[cfg(test)]
-                if let (Some(caller), Some(nodes)) = (state.projected_caller.as_mut(), state.initializer_nodes) {
-                    caller.finish_startup_binding(context, state.builder, nodes, binding)?;
+                if let Some(nodes) = state.initializer_nodes {
+                    for caller in &mut state.projected_callers {
+                        caller.finish_startup_binding(context, state.builder, nodes, binding)?;
+                    }
                 }
             }
             (ModuleInitializationStepKind::ExecutableItem, ScalarItem::Executable(item)) => {
@@ -4990,10 +4992,13 @@ fn emit_project_block_at<'ctx, 'module>(
     ownership::release_scope_inline_array_owners(context, state, block, &storage_scope)?;
     // Retire a selected physical object separately from its nested values.
     #[cfg(test)]
-    if let Some(mut caller) = state.projected_caller.take() {
+    if !state.projected_callers.is_empty() {
         let nodes = state.body_call_nodes.ok_or("projected caller lost its prepared scope nodes")?;
-        caller.finish_scope(context, state, nodes, block)?;
-        state.projected_caller = Some(caller);
+        let mut callers = std::mem::take(&mut state.projected_callers);
+        for caller in &mut callers {
+            caller.finish_scope(context, state, nodes, block)?;
+        }
+        state.projected_callers = callers;
     }
     ownership::release_scope_named_objects(context, state, &storage_scope)?;
     if matches!(emission, BlockEmission::Return(_)) {
@@ -7434,10 +7439,13 @@ fn emit_project_block_item<'ctx, 'module>(
             let value = emit_project_binding_value(context, state, binding, module, modules)?;
             store_binding_outputs(context, state, binding, value)?;
             #[cfg(test)]
-            if let Some(mut caller) = state.projected_caller.take() {
+            if !state.projected_callers.is_empty() {
                 let nodes = state.body_call_nodes.ok_or("projected caller lost its prepared binding nodes")?;
-                caller.finish_binding(context, state, nodes, binding)?;
-                state.projected_caller = Some(caller);
+                let mut callers = std::mem::take(&mut state.projected_callers);
+                for caller in &mut callers {
+                    caller.finish_binding(context, state, nodes, binding)?;
+                }
+                state.projected_callers = callers;
             }
             Ok(EmitValue::Unit)
         }
