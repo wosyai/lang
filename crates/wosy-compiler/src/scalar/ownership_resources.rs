@@ -1865,7 +1865,7 @@ fn route_owner(
                 // A region-owning result has a different token and
                 // transfer rule. This path certifies only an individual
                 // allocation and its exact sampled callback.
-                if !matches!(departure, OwnerDeparture::ThroughReference(_))
+                if !matches!(departure, OwnerDeparture::ThroughReference(_) | OwnerDeparture::Return(_))
                     || allocator.protocol.free.is_none() || allocator.protocol.free_all.is_some()
                 {
                     return Err(PendingRoute::Escape);

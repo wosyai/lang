@@ -1104,7 +1104,10 @@ pub(super) fn local_owner_handoff(
         .map_err(OpenReleaseSchedule::Route)?;
     let ports = local.resource_ports();
     let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
-    anchor_owner_handoff(local, ports, allocation, route, None)
+    let allocator = transported_allocator(local, ports, placement, route.returned_allocator_version)?;
+    let mut plan = anchor_owner_handoff(local, ports, allocation, route, None)?;
+    plan.returned_allocator = allocator;
+    Ok(plan)
 }
 
 pub(super) fn local_reference_owner_handoff(
@@ -1120,7 +1123,7 @@ pub(super) fn local_reference_owner_handoff(
     let allocation = ports.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
     let binding = &local.bindings[placement.receiver];
     let birth = binding.success_edge.filter(|&edge| edge == placement.materialization);
-    let returned_allocator_version = route.returned_allocator_version;
+    let allocator = transported_allocator(local, ports, placement, route.returned_allocator_version)?;
     let mut plan = anchor_owner_handoff(local, ports, allocation, route, birth)?;
     let acquired = edge_anchor(local, placement.materialization)?;
     if plan.requires_original_base() {
@@ -1128,16 +1131,26 @@ pub(super) fn local_reference_owner_handoff(
             resource: allocation.clone(), acquired, ty: binding.ty.clone(),
         });
     }
-    match (&binding.allocator, returned_allocator_version) {
-        (Some(allocator), Some(version)) => {
-            let owner = ports.bindings.get(version.binding).cloned().ok_or(OpenReleaseSchedule::MissingAnchor)?;
-            let captured_callback = local.capture_allocator(allocator, acquired, placement.materialization)?;
-            plan.returned_allocator = Some(TransportedAllocator { owner, captured_callback });
-        }
-        (None, None) => {}
-        _ => return Err(OpenReleaseSchedule::MissingAnchor),
-    }
+    plan.returned_allocator = allocator;
     Ok(plan)
+}
+
+fn transported_allocator(
+    local: &LocalOriginFacts, ports: &ResourcePorts, placement: Placement,
+    version: Option<ownership_resources::AllocatorVersion>,
+) -> Result<Option<TransportedAllocator>, OpenReleaseSchedule> {
+    let binding = local.bindings.get(placement.receiver).ok_or(OpenReleaseSchedule::MissingAnchor)?;
+    match (&binding.allocator, version) {
+        (Some(allocator), Some(version)) if local.bindings.get(version.binding)
+            .is_some_and(|owner| owner.install == version.installed_at) => {
+            let owner = ports.bindings.get(version.binding).cloned().ok_or(OpenReleaseSchedule::MissingAnchor)?;
+            let acquired = edge_anchor(local, placement.materialization)?;
+            let captured_callback = local.capture_allocator(allocator, acquired, placement.materialization)?;
+            Ok(Some(TransportedAllocator { owner, captured_callback }))
+        }
+        (None, None) => Ok(None),
+        _ => Err(OpenReleaseSchedule::MissingAnchor),
+    }
 }
 
 pub(super) fn formal_owner_schedule(
