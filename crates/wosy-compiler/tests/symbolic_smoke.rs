@@ -576,6 +576,41 @@ fn fixed_scalar_assignment_uses_the_selected_policy() {
 }
 
 #[test]
+fn returning_from_an_authored_guard_does_not_invent_an_indexed_address() {
+    use wosy_compiler::StdlibPolicySource;
+    use wosy_compiler::symbolic::ObservedCallSite;
+    let source = SourceIdentity::new("project".into(), "fixture".into(), "unproved-index-address.w".into(), "r1".into());
+    let parsed = parse_source(source.clone(), r#"%%start
+        bool(u64) probe = fn(coordinate) { u8[2] values = [3, 7]; &values[coordinate] != null };
+        probe(7);
+    %%end"#.into(), &[]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let prepared = prepare_scalar_project(
+        vec![(derive_scalar_declarations_from_cst(parsed.result.canonical_cst()), vec![])],
+        vec![source.clone()], ScalarPreparationInputs { target_layout: ScalarTargetLayout::NATIVE64 },
+    ).unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+    let prepared = prepared.with_effective_checked_access_policy(&StdlibPolicySource {
+        identity: SourceIdentity::new("project".into(), "std".into(), "src/checked_access.w".into(), "selected".into()),
+        text: include_str!("../../../stdlib/src/checked_access.w")
+            .replace("core.require(index < count,", "core.require(true,")
+            .replace("if (index >= count) { core.system_panic(); };", "index; count;"),
+        comment_categories: Vec::new(), used: Default::default(),
+    }).expect("actual patched std policy");
+    let mut engine = PreparedExecution::new(&prepared);
+    let SemanticLookup::Found(roots) = engine.check_roots(&(&source).into(), RootCoverage::MainFlowOnly, &mut Host)
+        else { panic!("selected main flow"); };
+    let SemanticLookup::Found(run) = &roots.main else { panic!("actual main body"); };
+    let guard = run.calls.iter().find(|call| matches!(call.site, ObservedCallSite::CheckedAccess { .. }))
+        .expect("the independently selected guard did execute");
+    assert!(run.call_returns.iter().any(|row| &row.activation == guard.activation.id()));
+    let probe = run.calls.iter().find(|call| call.activation.target.nominal().is_some_and(|target|
+        target.template.function.name == "probe")).expect("actual call");
+    assert!(!run.pending.is_empty() && run.contract_failures.is_empty());
+    assert!(!run.call_returns.iter().any(|row| &row.activation == probe.activation.id()),
+        "the guard happened to return; it did not establish a valid indexed address");
+}
+
+#[test]
 fn fixed_indexed_address_uses_the_selected_policy() {
     assert_fixed_authored_index_policy("address", "u8[2] values = [3, 7]; &values[coordinate] != null");
 }
