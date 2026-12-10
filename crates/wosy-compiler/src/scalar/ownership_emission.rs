@@ -157,6 +157,23 @@ impl<'p> ProjectedBodyFixture<'p> {
         Ok(Self { scope, context, abi })
     }
 
+    pub(crate) fn derive_selected(
+        prepared: &'p PreparedScalarProject, caller: &super::SemanticExecutionAddress, output: usize,
+    ) -> Result<Self, String> {
+        let caller = Context::validated(caller, None).map_err(|failure| format!("{failure:?}"))?;
+        let roots = ownership_analysis::derive_from_roots(prepared, [caller.clone()], |_, _|
+            super::ownership_prepare::IndexRelation::Unknown, |_, _| None).map_err(|failure| format!("{failure:?}"))?;
+        let Some(BodyDerivation::Observed { observed, .. }) = roots.analysis.bodies.get(&caller)
+            else { return Err("missing selected caller".into()); };
+        let mut calls = observed.reachable_calls.iter();
+        let first = *calls.next().ok_or("missing prepared call")?;
+        if calls.next().is_some() { return Err("fixture expected exactly one selected call".into()); }
+        let context = roots.analysis.unique_observed_callee(&caller, first).map_err(|failure| format!("{failure:?}"))?;
+        let abi = roots.analysis.owner_result_abi_for_direct_local_return(&context, output)
+            .map_err(|failure| format!("{failure:?}"))?;
+        Ok(Self { scope: context.scope.clone(), context, abi })
+    }
+
     pub(crate) fn resolved(&self, prepared: &PreparedScalarProject) -> Result<OwnerResultTransport<'_>, String> {
         self.abi.transport(prepared, &self.context).map_err(|failure| format!("{failure:?}"))
     }

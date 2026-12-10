@@ -317,6 +317,37 @@ fn prepared_projected_descriptor_forwards_one_group_and_preserves_the_lexical_en
 }
 
 #[test]
+fn prepared_projected_lexical_producer_is_bound_to_the_selected_occurrence() {
+    let text = r#"%%start
+struct Packet { u8 first; u32 payload; }
+u8() inspect = fn {
+    *u32() make = fn {
+        Packet packet = { .first = 3; .payload = 7; };
+        &packet.payload
+    };
+    *u32 value = make();
+    if (value == null) { 0 } else { 1 }
+};
+%%end
+"#;
+    let prepared = prepare_initializer_test(text, ScalarTargetLayout::NATIVE64);
+    let (item, function) = prepared.project().modules[0].items.iter().enumerate().find_map(|(item, row)|
+        match row { ScalarItem::Function(function) if function.name == "inspect" => Some((item, function)), _ => None }
+    ).unwrap();
+    let template = prepared.bind_emission_template(0, item, None).unwrap();
+    let parent = crate::SemanticExecutionAddress::Callable(template);
+    let fixture = crate::scalar::ProjectedBodyFixture::derive_selected(&prepared, &parent, 0).unwrap();
+    let layout = fixture.resolved(&prepared).unwrap();
+    let build = analyze_scalar_build(&prepared);
+    let parent_nodes = build.bind_original_project_body(0, item, function).unwrap();
+    let [selected] = parent_nodes.lexical_constructions() else { panic!("one authored callable"); };
+    let (bound, _, _) = build.bind_lexical_build_body(0, item, None, &[selected.span()], selected.body()).unwrap();
+    super::owner_receipt::bind_projected_lexical_body(
+        &prepared, &parent, &parent_nodes, *selected, &bound.nodes, &fixture.scope, None, &layout.projected_sites,
+    ).unwrap();
+}
+
+#[test]
 fn prepared_projected_multiple_callers_share_one_producer_abi() {
     let text = r#"%%start
 struct Packet { u32 first; u32 second; }
