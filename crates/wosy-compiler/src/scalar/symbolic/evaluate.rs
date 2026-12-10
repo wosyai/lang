@@ -319,6 +319,21 @@ impl ReleasedDescriptor {
     }
 }
 
+/// A selected generic invocation remains direct only after applying the
+/// caller's real binders to every parameter of this exact instance.
+fn selected_exact_nominal_repeat(
+    selector: &SemanticInvocationTarget, callee: &SemanticInstanceId, caller_arguments: &[SemanticType],
+) -> bool {
+    match selector {
+        SemanticInvocationTarget::Instance(original) => original == callee,
+        SemanticInvocationTarget::Template { target, arguments } if target == &callee.template =>
+            arguments.len() == callee.type_arguments.len()
+                && arguments.iter().zip(&callee.type_arguments).all(|(argument, actual)|
+                    argument.substitute_arguments(caller_arguments).as_ref() == Some(actual)),
+        _ => false,
+    }
+}
+
 fn live_array_element(value: &Value) -> Option<&SemanticType> {
     match value {
         Value::SparseArray(array) => Some(&array.cells.element),
@@ -3775,7 +3790,9 @@ impl PreparedExecution<'_> {
                             let nonreturn = unchanged_entry.then(|| match &selected_target {
                                 ActivationTarget::Nominal(callee)
                                     if matches!(purpose, EvalPurpose::Check | EvalPurpose::RuntimeObservation | EvalPurpose::SnapshotObservation)
-                                        && matches!(&cycle.selector, SemanticInvocationTarget::Instance(original) if original == callee) =>
+                                        && selected_exact_nominal_repeat(&cycle.selector, callee,
+                                            state.frames.last().and_then(|caller| caller.instance.as_ref())
+                                                .map_or(&[], ActivationTarget::type_arguments)) =>
                                 {
                                     let group = repeated_cycle_groups.entry(callee.clone()).or_insert_with(||
                                         self.readonly_template_applications(
@@ -4344,7 +4361,7 @@ impl PreparedExecution<'_> {
                         match call.target {
                             SemanticInvocationTarget::Instance(instance) =>
                                 work.push(Visit::Enter(instance.template, instance.type_arguments)),
-                            SemanticInvocationTarget::Template { target, arguments: selected } if observation || parametric => {
+                            SemanticInvocationTarget::Template { target, arguments: selected } if observation || parametric || observed_repeat => {
                                 let selected = selected.iter().map(|ty| ty.substitute_arguments(arguments))
                                     .collect::<Option<Vec<_>>>()?;
                                 if selected.len() != target.generic_arity
