@@ -227,6 +227,20 @@ struct SavedContractEntry {
 
 type ContractScope = (Root, usize, Option<ActivationId>);
 
+struct PendingGateReachability {
+    root: Root,
+    activation: ActivationId,
+    gates: HashSet<usize>,
+}
+
+impl PendingGateReachability {
+    fn excludes(&self, scope: &ContractScope) -> bool {
+        self.root == scope.0 && scope.2.as_ref() == Some(&self.activation)
+            && !self.gates.contains(&scope.1)
+    }
+}
+
+
 #[derive(Clone, Debug)]
 pub enum SymbolicPlace {
     Cell(CellId),
@@ -2061,12 +2075,14 @@ impl PreparedExecution<'_> {
                 if narrowed_away.is_empty() { break; }
                 let mut scheduled = false;
                 let mut blocked = Vec::new();
-                let mut gate_closed = HashMap::new();
+                let complete = result.pending.is_empty();
+                // All pending corridors of this root traverse the same
+                // immutable CFG. Compute the reachable gates once, rather
+                // than walking it once per possible diagnostic.
+                let reachable = (!complete).then(|| self.reachable_pending_gates(&result)).flatten();
                 for (scope, point, mut candidate) in narrowed_away.drain(..) {
                     if narrowed_through.contains(&scope) { continue; }
-                    if !*gate_closed.entry(scope.clone()).or_insert_with(||
-                        self.narrow_cannot_receive_pending(&result, &scope))
-                    {
+                    if !complete && !reachable.as_ref().is_some_and(|reachable| reachable.excludes(&scope)) {
                         blocked.push((scope, point, candidate));
                         continue;
                     }
@@ -2762,7 +2778,11 @@ impl PreparedExecution<'_> {
                         owner.values.insert(Node::Expression(occurrence), vec![Value::Unit]);
                         work.schedule((success.to, next), current_activation.as_ref());
                     }
-                    for path in output_states {
+                    // A survivor in this same activation already proves
+                    // this narrow gate does not need its authored output.
+                    // Discards remain recorded above for proof observation.
+                    let needs_report = kind != Contract::Narrow || !narrowed_through.contains(&scope);
+                    for path in output_states.into_iter().filter(|_| needs_report) {
                         let mut next = state.clone();
                         next.path = path;
                         next.trace.push(TraceStep::Contract { root: root.clone(), occurrence, kind });
@@ -4304,32 +4324,29 @@ impl PreparedExecution<'_> {
     /// The exact common flow supplies a reachability proof for a narrow
     /// gate only within its same live root activation. Unknown dispatch,
     /// other frames and implicit lifecycle operations are not local edges.
-    fn narrow_cannot_receive_pending(&mut self, execution: &ExecutionPartition, scope: &ContractScope) -> bool {
-        if execution.pending.is_empty() { return true; }
-        let (root, occurrence, activation) = scope;
-        let Some(call) = execution.root_call.as_ref() else { return false; };
-        if call.activation.target.root() != *root || activation.as_ref() != Some(call.activation.id())
-            || !execution.deferred_cycles.is_empty()
-            || execution.pending.iter().any(|pending| pending.root != *root)
+    fn reachable_pending_gates(&mut self, execution: &ExecutionPartition) -> Option<PendingGateReachability> {
+        let call = execution.root_call.as_ref()?;
+        let root = call.activation.target.root();
+        if !execution.deferred_cycles.is_empty()
+            || execution.pending.iter().any(|pending| pending.root != root)
             || execution.calls.iter().enumerate().any(|(observation, child)|
                 !execution.completed_call(observation, child.activation.id()).is_some_and(|completion| !completion.open))
-        { return false; }
-        let SemanticLookup::Found(graph) = self.graph(root) else { return false; };
+        { return None; }
+        let SemanticLookup::Found(graph) = self.graph(&root) else { return None; };
         let mut work = execution.pending.iter().map(|pending| pending.point).collect::<Vec<_>>();
         let mut visited = HashSet::new();
+        let mut gates = HashSet::new();
         while let Some(point) = work.pop() {
             if !visited.insert(point) { continue; }
-            if matches!(point, Point::AnalysisGate { occurrence: gate, .. } if gate == *occurrence) {
-                return false;
-            }
-            if !self.flow_point_stays_in_frame(root, point) { return false; }
+            if let Point::AnalysisGate { occurrence, .. } = point { gates.insert(occurrence); }
+            if !self.flow_point_stays_in_frame(&root, point) { return None; }
             let successors = graph.successors(point);
             if successors.is_empty() && point != graph.completion() && point != Point::Terminal {
-                return false;
+                return None;
             }
             work.extend(successors.iter().map(|edge| edge.to));
         }
-        true
+        Some(PendingGateReachability { root, activation: call.activation.id().clone(), gates })
     }
 
     pub(super) fn flow_point_stays_in_frame(&mut self, root: &Root, point: Point) -> bool {
