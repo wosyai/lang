@@ -65,6 +65,8 @@ impl ProjectionPublication {
             if inputs.variant_identity()? != artifact.variant || inputs.codegen_identity()? != artifact.codegen
                 || inputs.key()?.0 != artifact.key.0 || inputs.partitioned_ir.wire() != artifact.partition
                 || inputs.producer != version
+                || snapshot.roots.get(&RootKind::ExecutableSource) != Some(&inputs.source)
+                || snapshot.roots.get(&RootKind::Dependencies) != Some(&inputs.dependencies)
             {
                 return Err(Error::Invalid("Build artifact disagrees with its canonical recipe"));
             }
